@@ -56,7 +56,7 @@ fn listed(env: &str, value: &str) -> bool {
     })
 }
 
-fn host_allowed(authority: &str) -> bool {
+pub(crate) fn host_allowed(authority: &str) -> bool {
     let host = host_name(authority);
     host.parse::<IpAddr>().is_ok() || is_loopback_name(&host) || listed(ALLOWED_HOSTS_ENV, &host)
 }

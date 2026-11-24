@@ -57,6 +57,17 @@ use super::state::GatewayState;
 /// - `GET  /admin/api/*`        — JSON API endpoints
 pub fn build_gateway_router(mut state: GatewayState) -> Router {
     state.debug_routes_enabled = false;
+    let webapp_state = super::webapp::WebappState::from_gateway(state.clone());
+    build_gateway_router_with_webapp(state, webapp_state)
+}
+
+/// Build the gateway router with an explicit [`super::webapp::WebappState`]
+/// while preserving strict origin isolation between core routes and `/webapp/v1/*`.
+pub fn build_gateway_router_with_webapp(
+    mut state: GatewayState,
+    webapp_state: super::webapp::WebappState,
+) -> Router {
+    state.debug_routes_enabled = false;
     let ingress = state.ingress.clone();
     let body_max_bytes = ingress.limits().body_max_bytes;
     let rate_limit_enabled = ingress.limits().rate_limit_per_minute_per_ip > 0;
@@ -68,13 +79,25 @@ pub fn build_gateway_router(mut state: GatewayState) -> Router {
     ));
     if rate_limit_enabled {
         r = r.layer(middleware::from_fn_with_state(
+            ingress.clone(),
+            rate_limit_middleware,
+        ));
+    }
+    let core_router = r
+        .layer(middleware::from_fn(origin_guard))
+        .layer(cors_layer());
+
+    let mut webapp_router = super::webapp::build_webapp_subrouter(webapp_state, body_max_bytes);
+    if rate_limit_enabled {
+        webapp_router = webapp_router.layer(middleware::from_fn_with_state(
             ingress,
             rate_limit_middleware,
         ));
     }
-    r.layer(TraceLayer::new_for_http())
-        .layer(middleware::from_fn(origin_guard))
-        .layer(cors_layer())
+
+    core_router
+        .nest("/webapp/v1", webapp_router)
+        .layer(TraceLayer::new_for_http())
 }
 
 /// Build the gateway router, optionally attaching the admin UI sub-router.
@@ -93,6 +116,7 @@ pub fn build_gateway_router_with_admin(
     {
         state.debug_routes_enabled = admin_state.is_some();
     }
+    let webapp_state = super::webapp::WebappState::from_gateway(state.clone());
     let ingress = state.ingress.clone();
     let body_max_bytes = ingress.limits().body_max_bytes;
     let rate_limit_enabled = ingress.limits().rate_limit_per_minute_per_ip > 0;
@@ -104,7 +128,7 @@ pub fn build_gateway_router_with_admin(
     ));
     if rate_limit_enabled {
         router = router.layer(middleware::from_fn_with_state(
-            ingress,
+            ingress.clone(),
             rate_limit_middleware,
         ));
     }
@@ -125,10 +149,21 @@ pub fn build_gateway_router_with_admin(
         router
     };
 
-    router
-        .layer(TraceLayer::new_for_http())
+    let core_router = router
         .layer(middleware::from_fn(origin_guard))
-        .layer(cors_layer())
+        .layer(cors_layer());
+
+    let mut webapp_router = super::webapp::build_webapp_subrouter(webapp_state, body_max_bytes);
+    if rate_limit_enabled {
+        webapp_router = webapp_router.layer(middleware::from_fn_with_state(
+            ingress,
+            rate_limit_middleware,
+        ));
+    }
+
+    core_router
+        .nest("/webapp/v1", webapp_router)
+        .layer(TraceLayer::new_for_http())
 }
 
 fn build_base_router(state: GatewayState) -> Router {
