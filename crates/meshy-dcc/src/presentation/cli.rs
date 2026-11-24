@@ -234,7 +234,7 @@ fn parse_adapter_python(raw: &[String]) -> anyhow::Result<BTreeMap<String, PathB
 }
 
 /// Hand `url` to the system browser; false when that could not be started.
-fn open_in_browser(url: &str) -> bool {
+pub(crate) fn open_in_browser(url: &str) -> bool {
     let mut command = if cfg!(target_os = "macos") {
         std::process::Command::new("open")
     } else if cfg!(windows) {
@@ -1149,6 +1149,70 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 return Ok(());
             }
         }
+        Command::Auth { action } => super::auth_cmd::run_auth(action).await?,
+        Command::Assets { action } => super::auth_cmd::run_assets(action).await?,
+        Command::Import {
+            instance_id,
+            url,
+            task_id,
+            path,
+            format,
+            name,
+            conflict_policy,
+            region,
+        } => {
+            use crate::application::cloud_import::{
+                CliImportRequest, ImportSource, run_cli_import,
+            };
+            use std::str::FromStr;
+
+            let source = match (url, task_id, path) {
+                (Some(url), None, None) => ImportSource::Url { url, format },
+                (None, Some(task_id), None) => ImportSource::TaskId {
+                    task_id,
+                    format: format.context("--task-id requires --format")?,
+                },
+                (None, None, Some(path)) => ImportSource::Path { path, format },
+                _ => {
+                    return Err(crate::domain::refusal::Refusal::new(
+                        crate::domain::refusal::RefusalKind::InvalidInput,
+                        "missing_import_source",
+                        "import requires exactly one of --url, --task-id (with --format), or --path",
+                    )
+                    .into());
+                }
+            };
+            let parsed_region = region
+                .as_deref()
+                .map(meshy_dcc_cloud::Region::from_str)
+                .transpose()?;
+            run_cli_import(
+                &base_url,
+                &control,
+                CliImportRequest {
+                    instance_id,
+                    source,
+                    name,
+                    conflict_policy,
+                    region: parsed_region,
+                },
+            )
+            .await?
+        }
+        Command::Service { action } => super::service_cmd::run(action)?,
+        Command::HandleUrl { uri, yes } => {
+            run_handle_url(
+                &uri,
+                yes,
+                non_interactive,
+                &base_url,
+                no_auto_gateway,
+                auto_gateway_bin.clone(),
+                auto_gateway_timeout_secs,
+                &writer,
+            )
+            .await?
+        }
     };
 
     if let Some(marketplace_update_check) = marketplace_update_check
@@ -1187,6 +1251,144 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
         std::process::exit(exit_code.as_i32());
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_handle_url(
+    uri: &str,
+    yes: bool,
+    non_interactive: bool,
+    fallback_base_url: &str,
+    no_auto_gateway: bool,
+    auto_gateway_bin: Option<PathBuf>,
+    auto_gateway_timeout_secs: u64,
+    writer: &OutputWriter,
+) -> anyhow::Result<Value> {
+    use std::io::{IsTerminal, Write};
+
+    use crate::application::cloud_import::{
+        GatewayWebappImportRequest, resolve_task_download_url, submit_and_poll_gateway_import,
+    };
+    use crate::application::gateway_ctrl;
+    use crate::application::handle_url::{
+        HandledUrl, build_open_admin_url, parse_meshy_dcc_url, read_runtime_gateway_url,
+    };
+    use crate::domain::refusal::{Refusal, RefusalKind};
+
+    // Validate the URI and CDN allowlist strictly BEFORE starting any service.
+    let parsed = parse_meshy_dcc_url(uri)?;
+
+    let resolved_base_url =
+        read_runtime_gateway_url(&meshy_dcc_cloud::token_store::default_store_dir())
+            .unwrap_or_else(|| fallback_base_url.to_string());
+
+    if !no_auto_gateway {
+        let _ = gateway_ctrl::ensure_local_gateway_for_endpoint(
+            &Endpoint::new(&resolved_base_url),
+            auto_gateway_bin,
+            auto_gateway_timeout_secs,
+        )
+        .await?;
+    }
+
+    match parsed {
+        HandledUrl::Open(open) => {
+            let url = build_open_admin_url(&resolved_base_url, &open);
+            let opened = !non_interactive && open_in_browser(&url);
+            if !opened {
+                let _ = writer.diagnostic(&format!("Meshy DCC Core: {url}"));
+            }
+            Ok(serde_json::json!({
+                "action": "open",
+                "url": url,
+                "opened": opened,
+                "tab": open.tab,
+                "dcc": open.dcc,
+            }))
+        }
+        HandledUrl::Import(payload) => {
+            if !yes {
+                if non_interactive || !std::io::stdin().is_terminal() {
+                    return Err(Refusal::new(
+                        RefusalKind::InvalidInput,
+                        "confirmation_required",
+                        "meshy-dcc://import requires --yes in non-interactive mode",
+                    )
+                    .with_details(serde_json::json!({
+                        "dcc": payload.dcc,
+                        "format": payload.format,
+                        "name": payload.name,
+                        "request_id": payload.request_id,
+                    }))
+                    .into());
+                }
+
+                let label = payload.name.as_deref().unwrap_or("Meshy asset");
+                let format_hint = payload.format.as_deref().unwrap_or("auto");
+                let mut stderr = std::io::stderr().lock();
+                write!(
+                    stderr,
+                    "Import '{label}' ({format_hint}) into {}? [y/N]: ",
+                    payload.dcc
+                )?;
+                stderr.flush()?;
+                drop(stderr);
+
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                let confirmed = matches!(
+                    answer.trim().to_ascii_lowercase().as_str(),
+                    "y" | "yes"
+                );
+                if !confirmed {
+                    return Err(Refusal::new(
+                        RefusalKind::InvalidInput,
+                        "import_declined",
+                        "import cancelled by user",
+                    )
+                    .into());
+                }
+            }
+
+            let resolved_url = match (payload.url, payload.task_id) {
+                (Some(url), _) => url,
+                (None, Some(task_id)) => {
+                    let fmt = payload.format.as_deref().unwrap_or("glb");
+                    resolve_task_download_url(&task_id, fmt, &payload.dcc, None).await?
+                }
+                (None, None) => unreachable!("validated by parse_meshy_dcc_url"),
+            };
+
+            let resolved_format = payload
+                .format
+                .or_else(|| {
+                    url::Url::parse(&resolved_url).ok().and_then(|u| {
+                        std::path::Path::new(u.path())
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|s| s.to_ascii_lowercase())
+                    })
+                })
+                .unwrap_or_else(|| "glb".to_string());
+
+            submit_and_poll_gateway_import(
+                &resolved_base_url,
+                GatewayWebappImportRequest {
+                    request_id: payload.request_id,
+                    dcc_type: payload.dcc,
+                    instance_id: payload.instance_id,
+                    url: resolved_url,
+                    format: resolved_format,
+                    name: payload.name,
+                    conflict_policy: payload.conflict_policy,
+                    animation: payload.animation,
+                    frame_rate: payload.frame_rate,
+                    sim_ready: payload.sim_ready,
+                },
+            )
+            .await
+        }
+    }
 }
 
 /// Give each suggested `meshy-dcc` command this invocation's global flags

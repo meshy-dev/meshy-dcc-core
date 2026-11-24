@@ -10,7 +10,10 @@
   `archive/js-prototype-0.3.30`，不继续开发。
 - **Agent 入口**：`meshy-dcc` CLI + `skills/meshy-dcc/SKILL.md`；0.2.3 起另有 gateway 的原生 MCP 入口
   （`http://127.0.0.1:19765/mcp`），带工程生命周期（准备 adapter、配置工程、打开或复用确切实例、安全关闭）。
-  两条入口共用同一套实现。Meshy API、认证、计费和下载仍由外部已发布的 `meshy-cli` 负责。
+  两条入口共用同一套实现。Core 通过 `crates/meshy-dcc-cloud` 自带第一方 OAuth 2.1 公共客户端
+  （`client_id = "meshy-dcc"`，PKCE + Device Flow + 单飞刷新锁）、无状态 Hosted MCP 客户端
+  （`mcp.meshy.ai` / `mcp.meshy.cn`）与白名单 Meshy CDN 资产传输；仍不复制 Meshy 业务 REST API、
+  计费或生成编排逻辑。
 - **全部 Meshy 命名**：
   - CLI：`meshy-dcc`（二进制、crate、安装脚本、release 资产、PyPI 包统一这一个名字）；其余 crate 为 `meshy-dcc-*`；
   - Python 包：`meshy_dcc_core`；
@@ -87,6 +90,8 @@ Agent → skills/meshy-dcc (SKILL.md，编进 CLI，`agent-skill` 写入各 agen
           ├─ start-instance / list / wait-ready / stop-instance
           ├─ search / describe / load-skill / call   按实例路由，写操作须显式指定实例
           ├─ lint / reload-skills             自写 skill 校验与热加载
+          ├─ auth / assets / import           第一方 OAuth 2.1、Hosted MCP 资产查询与白名单 CDN/本地导入
+          ├─ service / handle-url             常驻服务安装与 `meshy-dcc://` 协议分发
           ├─ marketplace …                    Meshy marketplace（cdn.meshy.ai）上的包
           ├─ ui                               本机窗口：概览、连接器、Skill、Agent、设置
           └─ gateway / update / components    常驻 gateway、自更新
@@ -95,8 +100,8 @@ Agent → skills/meshy-dcc (SKILL.md，编进 CLI，`agent-skill` 写入各 agen
 ```
 
 计划过、目前**不存在**的命令：`uninstall`（卸载由 agent 照 Skill 的 `references/connectors.md`
-删确切路径）、`asset check / import`（导入由各宿主的导入工具完成并读回）、`meshy …` 透传
-（Meshy 生成仍直接用 `meshy` CLI；是否内置待定）。
+删确切路径）。资产导入现由 `meshy-dcc import`（对接本地 gateway `/webapp/v1/import` 与宿主
+`meshy-import` 能力）和各宿主导入工具共同支持，导入后仍需读回验证。
 
 工作流层面的 Meshy 能力放在 skill 包里。adapter 缺少的基础能力在 adapter 里补，例如 Unity 的
 模型导入与材质、Godot 的外部模型导入。PBR 通道与色彩空间规则参考 Send To 插件仓库的
@@ -155,7 +160,7 @@ request id 关联并拒绝错位的响应。
 | R1 对等 | Meshy Blender / Unity / Godot adapter；平台开启/关闭；Meshy marketplace 首批包 | 达到 0.3.30 的主矩阵验收；三个宿主导入、读回、保存重开 |
 | R2 扩宿主 | ZBrush、Unreal、Roblox 及其余内置宿主 | 各宿主导入、读回、保存重开（有宿主的） |
 | R3 评估 | 与既有 v2 对照同任务 | 单次调用延迟、turn 数、token、耗时；不夸大为质量结论 |
-| R4 统一 DCC 集成（待做） | webapp Send To 走 core 的精简导入路径（见第 1 节）；与 meshy-cli、Meshy Agent Desktop 进一步打通 | 网页一键发送到指定的已连接实例并读回；未装 core 时有引导；与现有 Send To 插件并存不冲突 |
+| R4 统一 DCC 集成（进行中） | webapp Send To 走 core 隔离 `/webapp/v1/*` 精简导入路径与 `meshy-dcc://` 兜底；core 内置 OAuth 2.1 + Hosted MCP (`meshy-dcc-cloud`) | 网页一键发送到指定的已连接实例并读回；未装 core 时有引导；与现有 Send To 插件并存不冲突 |
 
 进度：R0、0.2.0 分叉已完成；0.2.0 于 2026-10-19 随 13 个连接器发布。R1 除 Meshy marketplace 首批包外已完成；
 R2 已发布 ZBrush、Unreal、Roblox 等 10 个宿主，其余内置宿主以后做；R3 做过一轮内部评测；0.2.3 加了原生 MCP

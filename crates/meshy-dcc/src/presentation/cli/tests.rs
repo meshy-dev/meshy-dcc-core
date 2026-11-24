@@ -12,6 +12,126 @@ use crate::application::gateway_profile::GatewayTarget;
 use crate::presentation::feedback_cmd::FeedbackAction;
 
 #[test]
+fn auth_assets_import_service_and_handle_url_cli_surface_parses() {
+    use crate::presentation::auth_cmd::{AssetsAction, AuthAction};
+    use crate::presentation::service_cmd::ServiceAction;
+
+    let auth_login = Args::try_parse_from([
+        "meshy-dcc",
+        "auth",
+        "login",
+        "--device",
+        "--region",
+        "cn",
+    ])
+    .expect("parse auth login");
+    assert!(matches!(
+        auth_login.command,
+        Command::Auth {
+            action: AuthAction::Login { device: true, ref region }
+        } if region == "cn"
+    ));
+
+    let auth_status = Args::try_parse_from(["meshy-dcc", "auth", "status"]).expect("auth status");
+    assert!(matches!(
+        auth_status.command,
+        Command::Auth {
+            action: AuthAction::Status
+        }
+    ));
+
+    let auth_logout = Args::try_parse_from(["meshy-dcc", "auth", "logout"]).expect("auth logout");
+    assert!(matches!(
+        auth_logout.command,
+        Command::Auth {
+            action: AuthAction::Logout
+        }
+    ));
+
+    let assets_list = Args::try_parse_from([
+        "meshy-dcc",
+        "assets",
+        "list",
+        "--kind",
+        "models",
+        "--page",
+        "2",
+        "--page-size",
+        "25",
+    ])
+    .expect("parse assets list");
+    assert!(matches!(
+        assets_list.command,
+        Command::Assets {
+            action: AssetsAction::List {
+                kind: Some(ref kind),
+                page: Some(2),
+                page_size: Some(25),
+                ..
+            }
+        } if kind == "models"
+    ));
+
+    let import_task = Args::try_parse_from([
+        "meshy-dcc",
+        "import",
+        "--instance-id",
+        "abcd1234",
+        "--task-id",
+        "task-99",
+        "--format",
+        "glb",
+        "--name",
+        "Hero",
+        "--conflict-policy",
+        "import_resource",
+    ])
+    .expect("parse import --task-id");
+    assert!(matches!(
+        import_task.command,
+        Command::Import {
+            ref instance_id,
+            task_id: Some(ref task_id),
+            format: Some(ref fmt),
+            ref conflict_policy,
+            ..
+        } if instance_id == "abcd1234"
+            && task_id == "task-99"
+            && fmt == "glb"
+            && conflict_policy == "import_resource"
+    ));
+
+    let service_install =
+        Args::try_parse_from(["meshy-dcc", "service", "install", "--dry-run"])
+            .expect("parse service install");
+    assert!(matches!(
+        service_install.command,
+        Command::Service {
+            action: ServiceAction::Install { dry_run: true }
+        }
+    ));
+
+    let handle_url = Args::try_parse_from([
+        "meshy-dcc",
+        "handle-url",
+        "meshy-dcc://open?tab=connectors&dcc=blender",
+        "--yes",
+    ])
+    .expect("parse handle-url");
+    assert!(matches!(
+        handle_url.command,
+        Command::HandleUrl { yes: true, .. }
+    ));
+
+    let local = GatewayTarget::Local;
+    assert!(gateway_endpoint_for_command(DEFAULT_BASE_URL, &auth_status.command, &local).is_none());
+    assert!(gateway_endpoint_for_command(DEFAULT_BASE_URL, &assets_list.command, &local).is_none());
+    assert!(gateway_endpoint_for_command(DEFAULT_BASE_URL, &service_install.command, &local).is_none());
+    assert!(gateway_endpoint_for_command(DEFAULT_BASE_URL, &handle_url.command, &local).is_none());
+    assert!(gateway_endpoint_for_command(DEFAULT_BASE_URL, &import_task.command, &local).is_some());
+}
+
+#[test]
 fn require_gateway_is_a_global_fail_closed_control_flag() {
     let args = Args::try_parse_from([
         "meshy-dcc",

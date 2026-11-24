@@ -2973,6 +2973,7 @@ dependencies = [
  "meshy-dcc-actions",
  "meshy-dcc-attestation",
  "meshy-dcc-catalog",
+ "meshy-dcc-cloud",
  "meshy-dcc-gateway",
  "meshy-dcc-gateway-ensure",
  "meshy-dcc-http",
@@ -2995,6 +2996,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "toon-format",
+ "url",
  "uuid",
  "windows-sys 0.61.2",
  "workspace-hack",
@@ -3080,6 +3082,30 @@ dependencies = [
  "sha2 0.11.0",
  "tempfile",
  "thiserror",
+ "uuid",
+ "workspace-hack",
+]
+
+[[package]]
+name = "meshy-dcc-cloud"
+version = "0.2.4"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "dirs",
+ "fs4",
+ "http",
+ "parking_lot",
+ "rand 0.10.1",
+ "reqwest 0.13.4",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "url",
  "uuid",
  "workspace-hack",
 ]

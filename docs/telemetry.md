@@ -52,7 +52,7 @@ Every event name starts with `meshy_dcc_`.
 
 | Field | Example | Notes |
 |---|---|---|
-| `distinct_id` | `ff812f9c-…` | Random install ID (UUID v4) in `~/.meshy-dcc/telemetry/install_id`. Not tied to a Meshy account; never in bug reports or the `MESHY_CLI_CLIENT` tag. |
+| `distinct_id` | `ff812f9c-…` | Random install ID (UUID v4) in `~/.meshy-dcc/telemetry/install_id`. Not tied to a Meshy account; never in bug reports or cloud OAuth/MCP requests. |
 | `timestamp` | `2026-10-27T08:42:45.412Z` | Time of the rollup |
 | `$process_person_profile` | `false` | PostHog creates no person profile |
 | `$geoip_disable` | `true` | PostHog does not look up a location |
@@ -144,7 +144,7 @@ event: metadata `dcc_type`, `skill`, `outcome`, `p50`, `p95` (plus
 
 Tool arguments or outputs, file paths, project, scene or instance names,
 instance or request IDs, prompts, search queries, host or computer names, user
-names, Meshy account data.
+names, OAuth tokens or API keys, Meshy account data.
 
 ## Where the numbers come from
 

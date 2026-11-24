@@ -387,6 +387,60 @@ pub(crate) enum Command {
         #[command(flatten)]
         daemon: meshy_dcc_sidecar::gateway_daemon::GatewayArgs,
     },
+    /// Sign in, inspect status, or sign out of Meshy OAuth 2.1 credentials.
+    Auth {
+        #[command(subcommand)]
+        action: crate::presentation::auth_cmd::AuthAction,
+    },
+    /// Browse assets on your Meshy account through Hosted MCP.
+    Assets {
+        #[command(subcommand)]
+        action: crate::presentation::auth_cmd::AssetsAction,
+    },
+    /// Import a Meshy CDN URL, Hosted MCP task, or local file into a live DCC instance.
+    Import {
+        /// Full instance UUID or unique >=4-character prefix of the target live DCC instance.
+        #[arg(long)]
+        instance_id: String,
+        /// Signed Meshy CDN HTTPS URL to import.
+        #[arg(long, conflicts_with_all = ["task_id", "path"])]
+        url: Option<String>,
+        /// Meshy task ID to resolve via Hosted MCP `download_model` and import.
+        #[arg(long, conflicts_with_all = ["url", "path"], requires = "format")]
+        task_id: Option<String>,
+        /// Local model file path to import directly into the target DCC instance.
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["url", "task_id"])]
+        path: Option<PathBuf>,
+        /// Asset format (e.g. `glb`, `fbx`, `obj`). Required with `--task-id`.
+        #[arg(long)]
+        format: Option<String>,
+        /// Optional display name for the imported asset.
+        #[arg(long)]
+        name: Option<String>,
+        /// Conflict policy when the target host already has an open project.
+        #[arg(
+            long,
+            default_value = "ask",
+            value_parser = ["ask", "close_and_new", "import_resource"]
+        )]
+        conflict_policy: String,
+        /// Override Meshy cloud region (`global` or `cn`) when using `--task-id`.
+        #[arg(long, value_parser = ["global", "cn"])]
+        region: Option<String>,
+    },
+    /// Install, inspect, or uninstall the background gateway service and `meshy-dcc://` handler.
+    Service {
+        #[command(subcommand)]
+        action: crate::presentation::service_cmd::ServiceAction,
+    },
+    /// Validate and dispatch a `meshy-dcc://` URL (`import` or `open`).
+    HandleUrl {
+        /// Full `meshy-dcc://` URI to process.
+        uri: String,
+        /// Confirm execution without interactive prompting.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

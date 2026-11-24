@@ -1,0 +1,235 @@
+//! Region endpoint profiles, Meshy CDN allowlist validation, and DCC consumer mapping.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::CloudError;
+
+/// Environment override for the Hosted MCP resource endpoint (primarily for testing).
+pub const ENV_MCP_URL: &str = "MESHY_DCC_MCP_URL";
+/// Environment override for the OAuth 2.1 issuer base URL (primarily for testing).
+pub const ENV_OAUTH_ISSUER: &str = "MESHY_DCC_OAUTH_ISSUER";
+
+/// Exact Meshy CDN hostnames permitted for signed asset downloads.
+pub const CDN_ALLOWED_HOSTS: &[&str] = &[
+    "assets.meshy.ai",
+    "cdn.meshy.ai",
+    "assets.meshy.cn",
+    "cdn.meshy.cn",
+];
+
+/// Supported Meshy cloud regions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Region {
+    #[default]
+    Global,
+    Cn,
+}
+
+impl Region {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Cn => "cn",
+        }
+    }
+}
+
+impl fmt::Display for Region {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Region {
+    type Err = CloudError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "global" | "us" | "intl" => Ok(Self::Global),
+            "cn" | "china" => Ok(Self::Cn),
+            other => Err(CloudError::InvalidRegion(other.to_string())),
+        }
+    }
+}
+
+/// Concrete cloud endpoint profile for a region, with optional env overrides.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudProfile {
+    pub region: Region,
+    pub mcp_resource: String,
+    pub oauth_issuer: String,
+    pub web_origin: String,
+}
+
+impl CloudProfile {
+    /// Default production endpoints for `region`.
+    #[must_use]
+    pub fn for_region(region: Region) -> Self {
+        match region {
+            Region::Global => Self {
+                region,
+                mcp_resource: "https://mcp.meshy.ai/mcp".to_string(),
+                oauth_issuer: "https://api.meshy.ai".to_string(),
+                web_origin: "https://www.meshy.ai".to_string(),
+            },
+            Region::Cn => Self {
+                region,
+                mcp_resource: "https://mcp.meshy.cn/mcp".to_string(),
+                oauth_issuer: "https://api.meshy.cn".to_string(),
+                web_origin: "https://www.meshy.cn".to_string(),
+            },
+        }
+    }
+
+    /// Resolve a profile for `region`, applying `MESHY_DCC_MCP_URL` and
+    /// `MESHY_DCC_OAUTH_ISSUER` overrides when set.
+    #[must_use]
+    pub fn from_env(region: Region) -> Self {
+        let mut profile = Self::for_region(region);
+        if let Ok(mcp_url) = std::env::var(ENV_MCP_URL) {
+            let trimmed = mcp_url.trim();
+            if !trimmed.is_empty() {
+                profile.mcp_resource = trimmed.to_string();
+            }
+        }
+        if let Ok(issuer) = std::env::var(ENV_OAUTH_ISSUER) {
+            let trimmed = issuer.trim();
+            if !trimmed.is_empty() {
+                profile.oauth_issuer = trimmed.trim_end_matches('/').to_string();
+            }
+        }
+        profile
+    }
+}
+
+/// Validate that `raw` is a strict HTTPS URL pointing to an allowlisted Meshy CDN host.
+///
+/// Rejects `http://`, `javascript:`, `file:`, credentials in userinfo,
+/// non-default ports, and any host not in [`CDN_ALLOWED_HOSTS`].
+pub fn validate_meshy_cdn_url(raw: &str) -> Result<Url, CloudError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CloudError::InvalidUrl {
+            url: raw.to_string(),
+            reason: "URL must not be empty".to_string(),
+        });
+    }
+
+    let parsed = Url::parse(trimmed).map_err(|err| CloudError::InvalidUrl {
+        url: raw.to_string(),
+        reason: err.to_string(),
+    })?;
+
+    if parsed.scheme() != "https" {
+        return Err(CloudError::DisallowedCdnUrl(format!(
+            "scheme '{}' is not permitted; only https is allowed",
+            parsed.scheme()
+        )));
+    }
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CloudError::DisallowedCdnUrl(
+            "URL userinfo is not permitted".to_string(),
+        ));
+    }
+
+    if let Some(port) = parsed.port()
+        && port != 443
+    {
+        return Err(CloudError::DisallowedCdnUrl(format!(
+            "non-standard port {port} is not permitted"
+        )));
+    }
+
+    let Some(host) = parsed.host_str() else {
+        return Err(CloudError::DisallowedCdnUrl(
+            "URL must include a hostname".to_string(),
+        ));
+    };
+
+    let host_lower = host.to_ascii_lowercase();
+    if !CDN_ALLOWED_HOSTS.contains(&host_lower.as_str()) {
+        return Err(CloudError::DisallowedCdnUrl(host_lower));
+    }
+
+    Ok(parsed)
+}
+
+/// Map a Core `dcc_type` identifier to the Hosted MCP `download_model` consumer tag.
+#[must_use]
+pub fn dcc_type_to_consumer(dcc_type: &str) -> String {
+    let normalized = dcc_type.trim().to_ascii_lowercase().replace('-', "_");
+    let suffix = match normalized.as_str() {
+        "substance3d_painter" | "substance_painter" | "painter" => "painter",
+        "3ds_max" | "3dsmax" => "3dsmax",
+        "material_maker" | "materialmaker" => "material_maker",
+        "roblox_studio" | "roblox" => "roblox",
+        other => other,
+    };
+    format!("dcc:{suffix}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_profiles_match_frozen_endpoints() {
+        let global = CloudProfile::for_region(Region::Global);
+        assert_eq!(global.mcp_resource, "https://mcp.meshy.ai/mcp");
+        assert_eq!(global.oauth_issuer, "https://api.meshy.ai");
+        assert_eq!(global.web_origin, "https://www.meshy.ai");
+
+        let cn = CloudProfile::for_region(Region::Cn);
+        assert_eq!(cn.mcp_resource, "https://mcp.meshy.cn/mcp");
+        assert_eq!(cn.oauth_issuer, "https://api.meshy.cn");
+        assert_eq!(cn.web_origin, "https://www.meshy.cn");
+    }
+
+    #[test]
+    fn cdn_url_validation_accepts_allowlisted_https_only() {
+        for valid in [
+            "https://assets.meshy.ai/models/abc/model.glb?sig=1",
+            "https://cdn.meshy.ai/assets/model.fbx",
+            "https://assets.meshy.cn/models/abc/model.glb",
+            "https://cdn.meshy.cn/models/abc/model.obj",
+            "https://ASSETS.MESHY.AI/models/abc/model.glb",
+        ] {
+            assert!(
+                validate_meshy_cdn_url(valid).is_ok(),
+                "expected valid CDN URL: {valid}"
+            );
+        }
+
+        for rejected in [
+            "http://assets.meshy.ai/models/model.glb",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://evil.example/model.glb",
+            "https://assets.meshy.ai.evil.example/model.glb",
+            "https://sub.assets.meshy.ai/model.glb",
+            "https://user:pass@assets.meshy.ai/model.glb",
+            "https://assets.meshy.ai:8443/model.glb",
+            "https://127.0.0.1/model.glb",
+        ] {
+            assert!(
+                validate_meshy_cdn_url(rejected).is_err(),
+                "expected rejected URL: {rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn dcc_type_maps_to_expected_consumer_tags() {
+        assert_eq!(dcc_type_to_consumer("substance3d_painter"), "dcc:painter");
+        assert_eq!(dcc_type_to_consumer("blender"), "dcc:blender");
+        assert_eq!(dcc_type_to_consumer("3dsmax"), "dcc:3dsmax");
+        assert_eq!(dcc_type_to_consumer("material-maker"), "dcc:material_maker");
+    }
+}

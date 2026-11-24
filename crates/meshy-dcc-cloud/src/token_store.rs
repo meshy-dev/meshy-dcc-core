@@ -1,0 +1,480 @@
+//! Secure credential persistence (`auth.json` with `0600` permissions on Unix)
+//! and dual-layer single-flight refresh lock (in-process `tokio::sync::Mutex` +
+//! cross-process `fs4` OS file lock + monotonic `generation` counter).
+
+use std::collections::HashMap;
+use std::fmt;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use fs4::FileExt;
+use parking_lot::Mutex as SyncMutex;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+
+use crate::profile::Region;
+use crate::{CloudError, ENV_MESHY_API_KEY};
+
+/// Environment variable overriding the `meshy-dcc` state root (matches `meshy-dcc-paths`).
+const ENV_DATA_DIR: &str = "MESHY_DCC_DATA_DIR";
+const AUTH_FILE_NAME: &str = "auth.json";
+const AUTH_LOCK_FILE_NAME: &str = "auth.lock";
+
+/// Default proactive refresh window before access-token expiry (seconds).
+pub const REFRESH_WINDOW_SECS: u64 = 60;
+
+/// Process-wide map of async mutexes keyed by lock file path so concurrent
+/// callers in the same process serialize before touching the OS file lock.
+static IN_PROCESS_REFRESH_LOCKS: OnceLock<SyncMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> =
+    OnceLock::new();
+
+fn process_mutex_for(lock_path: &Path) -> Arc<AsyncMutex<()>> {
+    let map = IN_PROCESS_REFRESH_LOCKS.get_or_init(|| SyncMutex::new(HashMap::new()));
+    let mut guard = map.lock();
+    guard
+        .entry(lock_path.to_path_buf())
+        .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+        .clone()
+}
+
+/// Current Unix timestamp in whole seconds.
+#[must_use]
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Source of the active bearer credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialSource {
+    OAuthStore,
+    EnvApiKey,
+}
+
+/// Persisted OAuth 2.1 credentials stored in `<dir>/auth.json`.
+///
+/// The custom [`fmt::Debug`] implementation redacts all token values.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredCredentials {
+    pub region: Region,
+    pub issuer: String,
+    pub mcp_resource: String,
+    pub client_id: String,
+    pub access_token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(default = "default_token_type")]
+    pub token_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// Access token expiry timestamp (Unix epoch seconds).
+    pub expires_at: u64,
+    /// Monotonic counter incremented on every write/refresh to prevent replay.
+    #[serde(default = "default_generation")]
+    pub generation: u64,
+    /// Last update timestamp (Unix epoch seconds).
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+fn default_token_type() -> String {
+    "Bearer".to_string()
+}
+
+fn default_generation() -> u64 {
+    1
+}
+
+impl StoredCredentials {
+    /// Returns `true` if the access token has expired or expires within `window_secs`.
+    #[must_use]
+    pub fn is_expiring_within(&self, window_secs: u64, now_secs: u64) -> bool {
+        now_secs.saturating_add(window_secs) >= self.expires_at
+    }
+}
+
+impl fmt::Debug for StoredCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredCredentials")
+            .field("region", &self.region)
+            .field("issuer", &self.issuer)
+            .field("mcp_resource", &self.mcp_resource)
+            .field("client_id", &self.client_id)
+            .field("access_token", &"[REDACTED]")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("token_type", &self.token_type)
+            .field("scope", &self.scope)
+            .field("expires_at", &self.expires_at)
+            .field("generation", &self.generation)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+/// Active bearer credential ready for an outbound request.
+///
+/// The custom [`fmt::Debug`] implementation redacts the bearer token.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedCredential {
+    pub bearer_token: String,
+    pub source: CredentialSource,
+    pub generation: u64,
+    pub expires_at: Option<u64>,
+    pub region: Region,
+}
+
+impl fmt::Debug for ResolvedCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedCredential")
+            .field("bearer_token", &"[REDACTED]")
+            .field("source", &self.source)
+            .field("generation", &self.generation)
+            .field("expires_at", &self.expires_at)
+            .field("region", &self.region)
+            .finish()
+    }
+}
+
+/// Public-safe authentication status summary (contains no secret material).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthStatus {
+    pub signed_in: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<CredentialSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<Region>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_resource: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_in_secs: Option<i64>,
+    pub expired: bool,
+    pub has_refresh_token: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    pub store_path: PathBuf,
+}
+
+/// Guard holding both the in-process async mutex and the cross-process `fs4` file lock.
+pub struct RefreshLockGuard {
+    file: File,
+    _process_guard: OwnedMutexGuard<()>,
+}
+
+impl Drop for RefreshLockGuard {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.file);
+    }
+}
+
+/// Filesystem-backed OAuth credential store with `0600` Unix permissions and
+/// single-flight cross-process locking.
+#[derive(Debug, Clone)]
+pub struct TokenStore {
+    root_dir: PathBuf,
+}
+
+impl TokenStore {
+    /// Create a token store rooted at the default Meshy DCC directory:
+    /// `MESHY_DCC_DATA_DIR` when set, otherwise `~/.meshy-dcc`.
+    #[must_use]
+    pub fn default_store() -> Self {
+        Self::new(default_store_dir())
+    }
+
+    /// Create a token store rooted at an explicit directory.
+    #[must_use]
+    pub fn new(root_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            root_dir: root_dir.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    #[must_use]
+    pub fn auth_path(&self) -> PathBuf {
+        self.root_dir.join(AUTH_FILE_NAME)
+    }
+
+    #[must_use]
+    pub fn lock_path(&self) -> PathBuf {
+        self.root_dir.join(AUTH_LOCK_FILE_NAME)
+    }
+
+    /// Load stored OAuth credentials from `auth.json`, returning `Ok(None)` if absent.
+    pub fn load(&self) -> Result<Option<StoredCredentials>, CloudError> {
+        let path = self.auth_path();
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => {
+                let creds: StoredCredentials = serde_json::from_str(&raw)?;
+                Ok(Some(creds))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(CloudError::Io(err)),
+        }
+    }
+
+    /// Atomically persist `creds` to `auth.json` with `0600` permissions on Unix.
+    pub fn save(&self, creds: &StoredCredentials) -> Result<(), CloudError> {
+        std::fs::create_dir_all(&self.root_dir)?;
+        restrict_dir_permissions(&self.root_dir);
+
+        let payload = serde_json::to_vec_pretty(creds)?;
+        let tmp_name = format!(".auth.{}.tmp", uuid::Uuid::new_v4());
+        let tmp_path = self.root_dir.join(tmp_name);
+
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = create_restricted_file(&tmp_path)?;
+            file.write_all(&payload)?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp_path, self.auth_path())?;
+            restrict_file_permissions(&self.auth_path())?;
+            Ok(())
+        })();
+
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        write_result?;
+        Ok(())
+    }
+
+    /// Remove stored credentials cleanly. Returns `true` if a credential file existed.
+    pub fn clear(&self) -> Result<bool, CloudError> {
+        let path = self.auth_path();
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(CloudError::Io(err)),
+        }
+    }
+
+    /// Acquire both the in-process async mutex and the cross-process `fs4`
+    /// exclusive file lock on `auth.lock`.
+    pub async fn acquire_refresh_lock(&self) -> Result<RefreshLockGuard, CloudError> {
+        std::fs::create_dir_all(&self.root_dir)?;
+        let lock_path = self.lock_path();
+        let mutex = process_mutex_for(&lock_path);
+        let process_guard = mutex.lock_owned().await;
+
+        let lock_path_for_blocking = lock_path.clone();
+        let file = tokio::task::spawn_blocking(move || -> Result<File, std::io::Error> {
+            let file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path_for_blocking)?;
+            let _ = restrict_file_permissions(&lock_path_for_blocking);
+            FileExt::lock(&file)?;
+            Ok(file)
+        })
+        .await
+        .map_err(|err| CloudError::Io(std::io::Error::other(err.to_string())))??;
+
+        Ok(RefreshLockGuard {
+            file,
+            _process_guard: process_guard,
+        })
+    }
+
+    /// Return a public-safe status view of stored credentials and optional `MESHY_API_KEY`.
+    pub fn status(&self, include_env_api_key: bool) -> Result<AuthStatus, CloudError> {
+        let store_path = self.auth_path();
+        if include_env_api_key
+            && let Ok(key) = std::env::var(ENV_MESHY_API_KEY)
+            && !key.trim().is_empty()
+        {
+            return Ok(AuthStatus {
+                signed_in: true,
+                source: Some(CredentialSource::EnvApiKey),
+                region: None,
+                issuer: None,
+                mcp_resource: None,
+                expires_at: None,
+                expires_in_secs: None,
+                expired: false,
+                has_refresh_token: false,
+                generation: None,
+                store_path,
+            });
+        }
+
+        match self.load()? {
+            Some(creds) => {
+                let now = now_unix_secs();
+                let expires_in_secs = (creds.expires_at as i64) - (now as i64);
+                Ok(AuthStatus {
+                    signed_in: true,
+                    source: Some(CredentialSource::OAuthStore),
+                    region: Some(creds.region),
+                    issuer: Some(creds.issuer),
+                    mcp_resource: Some(creds.mcp_resource),
+                    expires_at: Some(creds.expires_at),
+                    expires_in_secs: Some(expires_in_secs),
+                    expired: expires_in_secs <= 0,
+                    has_refresh_token: creds
+                        .refresh_token
+                        .as_deref()
+                        .is_some_and(|t| !t.trim().is_empty()),
+                    generation: Some(creds.generation),
+                    store_path,
+                })
+            }
+            None => Ok(AuthStatus {
+                signed_in: false,
+                source: None,
+                region: None,
+                issuer: None,
+                mcp_resource: None,
+                expires_at: None,
+                expires_in_secs: None,
+                expired: false,
+                has_refresh_token: false,
+                generation: None,
+                store_path,
+            }),
+        }
+    }
+}
+
+/// Default credential directory: `MESHY_DCC_DATA_DIR` if set, else `~/.meshy-dcc`.
+#[must_use]
+pub fn default_store_dir() -> PathBuf {
+    if let Some(override_dir) = std::env::var_os(ENV_DATA_DIR).filter(|v| !v.is_empty()) {
+        return PathBuf::from(override_dir);
+    }
+    dirs::home_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".meshy-dcc")
+}
+
+fn create_restricted_file(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+fn restrict_file_permissions(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn restrict_dir_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_credentials() -> StoredCredentials {
+        StoredCredentials {
+            region: Region::Global,
+            issuer: "https://api.meshy.ai".to_string(),
+            mcp_resource: "https://mcp.meshy.ai/mcp".to_string(),
+            client_id: "meshy-dcc".to_string(),
+            access_token: "msy_secret_access_token_value_12345".to_string(),
+            refresh_token: Some("msy_secret_refresh_token_value_67890".to_string()),
+            token_type: "Bearer".to_string(),
+            scope: Some("mcp".to_string()),
+            expires_at: now_unix_secs() + 3600,
+            generation: 1,
+            updated_at: now_unix_secs(),
+        }
+    }
+
+    #[test]
+    fn debug_output_redacts_all_tokens() {
+        let creds = sample_credentials();
+        let debug_creds = format!("{creds:?}");
+        assert!(!debug_creds.contains("msy_secret_access_token_value_12345"));
+        assert!(!debug_creds.contains("msy_secret_refresh_token_value_67890"));
+        assert!(debug_creds.contains("[REDACTED]"));
+
+        let resolved = ResolvedCredential {
+            bearer_token: "msy_live_bearer_secret_xyz".to_string(),
+            source: CredentialSource::OAuthStore,
+            generation: 2,
+            expires_at: Some(creds.expires_at),
+            region: Region::Global,
+        };
+        let debug_resolved = format!("{resolved:?}");
+        assert!(!debug_resolved.contains("msy_live_bearer_secret_xyz"));
+        assert!(debug_resolved.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn save_sets_unix_0600_permissions_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(dir.path());
+        let creds = sample_credentials();
+
+        store.save(&creds).unwrap();
+        let loaded = store.load().unwrap().expect("credentials should exist");
+        assert_eq!(loaded, creds);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(store.auth_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "auth.json must have 0600 permissions on Unix");
+        }
+
+        let status = store.status(false).unwrap();
+        assert!(status.signed_in);
+        assert_eq!(status.source, Some(CredentialSource::OAuthStore));
+        assert_eq!(status.generation, Some(1));
+        assert!(status.has_refresh_token);
+        let status_json = serde_json::to_string(&status).unwrap();
+        assert!(!status_json.contains("msy_secret_access_token_value_12345"));
+        assert!(!status_json.contains("msy_secret_refresh_token_value_67890"));
+
+        assert!(store.clear().unwrap());
+        assert!(!store.clear().unwrap());
+        assert!(store.load().unwrap().is_none());
+    }
+}
