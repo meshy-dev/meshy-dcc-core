@@ -19,12 +19,18 @@ pub const MACOS_URL_APP_NAME: &str = "Meshy DCC.app";
 pub const MACOS_URL_BUNDLE_ID: &str = "ai.meshy.dcc.urlhandler";
 /// macOS `lsregister` tool path.
 pub const MACOS_LSREGISTER_PATH: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+/// macOS `osacompile` tool path used to generate a native Mach-O URL-handler applet.
+pub const MACOS_OSACOMPILE_PATH: &str = "/usr/bin/osacompile";
+/// macOS `PlistBuddy` tool path used to inject URL-handler keys into the applet `Info.plist`.
+pub const MACOS_PLIST_BUDDY_PATH: &str = "/usr/libexec/PlistBuddy";
+/// macOS `codesign` tool path used to ad-hoc sign the patched URL-handler bundle.
+pub const MACOS_CODESIGN_PATH: &str = "/usr/bin/codesign";
 /// Custom URL scheme registered on macOS and Windows.
 pub const URL_SCHEME: &str = "meshy-dcc";
 /// Windows Run key value name for gateway autostart.
 pub const WINDOWS_RUN_VALUE_NAME: &str = "MeshyDccGateway";
 
-/// Pure macOS installation plan (LaunchAgent plist + lightweight `Meshy DCC.app` URL bundle).
+/// Pure macOS installation plan (LaunchAgent plist + `Meshy DCC.app` URL bundle).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MacOsServicePlan {
     pub label: String,
@@ -33,6 +39,8 @@ pub struct MacOsServicePlan {
     pub app_bundle_path: PathBuf,
     pub info_plist_path: PathBuf,
     pub info_plist_xml: String,
+    pub applet_executable_path: PathBuf,
+    pub applescript_source: String,
     pub launcher_script_path: PathBuf,
     pub launcher_script: String,
     pub log_dir: PathBuf,
@@ -73,9 +81,11 @@ pub fn build_macos_plan(home_dir: &Path, cli_bin: &Path) -> MacOsServicePlan {
     let app_bundle_path = home_dir.join("Applications").join(MACOS_URL_APP_NAME);
     let contents_dir = app_bundle_path.join("Contents");
     let info_plist_path = contents_dir.join("Info.plist");
+    let applet_executable_path = contents_dir.join("MacOS").join("applet");
     let launcher_script_path = contents_dir.join("MacOS").join("meshy-dcc-url-handler");
 
     let info_plist_xml = render_url_handler_info_plist();
+    let applescript_source = render_url_handler_applescript(&cli_str);
     let launcher_script = render_url_handler_script(&cli_str);
 
     let lsregister_command = vec![
@@ -91,6 +101,8 @@ pub fn build_macos_plan(home_dir: &Path, cli_bin: &Path) -> MacOsServicePlan {
         app_bundle_path,
         info_plist_path,
         info_plist_xml,
+        applet_executable_path,
+        applescript_source,
         launcher_script_path,
         launcher_script,
         log_dir,
@@ -166,6 +178,84 @@ fn xml_escape(raw: &str) -> String {
 
 fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+fn applescript_escape(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn render_url_handler_applescript(cli_bin: &str) -> String {
+    let escaped_bin = applescript_escape(cli_bin);
+    format!(
+        "on open location this_URL\n    set cmd to (quoted form of \"{escaped_bin}\") & \" handle-url \" & (quoted form of this_URL) & \" >/dev/null 2>&1 &\"\n    do shell script cmd\nend open location\n"
+    )
+}
+
+/// Pure `PlistBuddy` command sequence to patch an `osacompile`-generated applet `Info.plist`.
+///
+/// Each pair is `(delete_cmd, add_cmds)` or standalone commands; we delete optional keys
+/// before adding so re-patching an existing plist never fails with "Entry Already Exists".
+#[allow(dead_code)]
+fn macos_plist_buddy_delete_commands() -> &'static [&'static str] {
+    &[
+        "Delete :CFBundleIdentifier",
+        "Delete :CFBundleName",
+        "Delete :CFBundleShortVersionString",
+        "Delete :LSUIElement",
+        "Delete :CFBundleURLTypes",
+    ]
+}
+
+#[allow(dead_code)]
+fn macos_plist_buddy_add_commands() -> Vec<String> {
+    vec![
+        format!("Add :CFBundleIdentifier string {MACOS_URL_BUNDLE_ID}"),
+        "Add :CFBundleName string Meshy DCC".to_string(),
+        format!(
+            "Add :CFBundleShortVersionString string {}",
+            env!("CARGO_PKG_VERSION")
+        ),
+        "Add :LSUIElement bool true".to_string(),
+        "Add :CFBundleURLTypes array".to_string(),
+        "Add :CFBundleURLTypes:0 dict".to_string(),
+        format!("Add :CFBundleURLTypes:0:CFBundleURLName string {MACOS_URL_BUNDLE_ID}"),
+        "Add :CFBundleURLTypes:0:CFBundleURLSchemes array".to_string(),
+        format!("Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string {URL_SCHEME}"),
+    ]
+}
+
+/// Pure XML fallback for injecting URL-handler metadata into an `osacompile` `Info.plist`
+/// when `PlistBuddy` is unavailable.
+#[allow(dead_code)]
+fn inject_applet_info_plist_xml(existing_xml: &str) -> anyhow::Result<String> {
+    let closing_idx = existing_xml
+        .rfind("</dict>")
+        .context("compiled applet Info.plist missing closing </dict>")?;
+    let mut additions = String::new();
+    if !existing_xml.contains("<key>CFBundleIdentifier</key>") {
+        additions.push_str(&format!(
+            "\t<key>CFBundleIdentifier</key>\n\t<string>{MACOS_URL_BUNDLE_ID}</string>\n"
+        ));
+    }
+    if !existing_xml.contains("<key>CFBundleShortVersionString</key>") {
+        additions.push_str(&format!(
+            "\t<key>CFBundleShortVersionString</key>\n\t<string>{}</string>\n",
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
+    if !existing_xml.contains("<key>LSUIElement</key>") {
+        additions.push_str("\t<key>LSUIElement</key>\n\t<true/>\n");
+    }
+    if !existing_xml.contains("<key>CFBundleURLTypes</key>") {
+        additions.push_str(&format!(
+            "\t<key>CFBundleURLTypes</key>\n\t<array>\n\t\t<dict>\n\t\t\t<key>CFBundleURLName</key>\n\t\t\t<string>{MACOS_URL_BUNDLE_ID}</string>\n\t\t\t<key>CFBundleURLSchemes</key>\n\t\t\t<array>\n\t\t\t\t<string>{URL_SCHEME}</string>\n\t\t\t</array>\n\t\t</dict>\n\t</array>\n"
+        ));
+    }
+    let mut patched = String::with_capacity(existing_xml.len() + additions.len());
+    patched.push_str(&existing_xml[..closing_idx]);
+    patched.push_str(&additions);
+    patched.push_str(&existing_xml[closing_idx..]);
+    Ok(patched)
 }
 
 fn render_launch_agent_plist(cli_bin: &str, stdout_log: &Path, stderr_log: &Path) -> String {
@@ -368,7 +458,8 @@ pub fn service_status() -> anyhow::Result<serde_json::Value> {
     {
         let plan = build_macos_plan(&home, &exe);
         let plist_installed = plan.plist_path.is_file();
-        let app_installed = plan.info_plist_path.is_file() && plan.launcher_script_path.is_file();
+        let app_installed = plan.info_plist_path.is_file()
+            && (plan.applet_executable_path.is_file() || plan.launcher_script_path.is_file());
         Ok(serde_json::json!({
             "platform": "macos",
             "installed": plist_installed && app_installed,
@@ -472,15 +563,121 @@ pub fn uninstall_service(dry_run: bool) -> anyhow::Result<serde_json::Value> {
 }
 
 #[cfg(target_os = "macos")]
-fn apply_macos_install(plan: &MacOsServicePlan) -> anyhow::Result<()> {
+struct StagingDirGuard(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn patch_macos_applet_info_plist(info_plist_path: &Path) -> anyhow::Result<()> {
+    if Path::new(MACOS_PLIST_BUDDY_PATH).is_file() {
+        for cmd in macos_plist_buddy_delete_commands() {
+            let _ = std::process::Command::new(MACOS_PLIST_BUDDY_PATH)
+                .args(["-c", cmd])
+                .arg(info_plist_path)
+                .output();
+        }
+        for cmd in macos_plist_buddy_add_commands() {
+            let out = std::process::Command::new(MACOS_PLIST_BUDDY_PATH)
+                .args(["-c", &cmd])
+                .arg(info_plist_path)
+                .output()
+                .with_context(|| format!("running PlistBuddy ({cmd})"))?;
+            anyhow::ensure!(
+                out.status.success(),
+                "PlistBuddy failed for command `{cmd}`: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        return Ok(());
+    }
+
+    let existing = std::fs::read_to_string(info_plist_path)
+        .with_context(|| format!("reading {}", info_plist_path.display()))?;
+    let patched = inject_applet_info_plist_xml(&existing)?;
+    std::fs::write(info_plist_path, patched)
+        .with_context(|| format!("writing {}", info_plist_path.display()))?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn try_install_macos_osacompile_app(plan: &MacOsServicePlan) -> anyhow::Result<bool> {
+    if !Path::new(MACOS_OSACOMPILE_PATH).is_file() {
+        return Ok(false);
+    }
+    let parent = plan
+        .app_bundle_path
+        .parent()
+        .context("URL handler app bundle path missing parent directory")?;
+    std::fs::create_dir_all(parent)?;
+
+    let staging_dir = parent.join(format!(".meshy-dcc-applet-staging-{}", std::process::id()));
+    if staging_dir.exists() {
+        std::fs::remove_dir_all(&staging_dir)?;
+    }
+    std::fs::create_dir_all(&staging_dir)?;
+    let _guard = StagingDirGuard(staging_dir.clone());
+
+    let script_path = staging_dir.join("url-handler.applescript");
+    let staged_app = staging_dir.join(MACOS_URL_APP_NAME);
+    std::fs::write(&script_path, &plan.applescript_source)?;
+
+    let compile_out = std::process::Command::new(MACOS_OSACOMPILE_PATH)
+        .arg("-o")
+        .arg(&staged_app)
+        .arg(&script_path)
+        .output()
+        .context("invoking osacompile for macOS URL handler applet")?;
+    if !compile_out.status.success() {
+        return Ok(false);
+    }
+
+    let staged_info_plist = staged_app.join("Contents").join("Info.plist");
+    let staged_applet = staged_app.join("Contents").join("MacOS").join("applet");
+    if !staged_info_plist.is_file() || !staged_applet.is_file() {
+        return Ok(false);
+    }
+
+    patch_macos_applet_info_plist(&staged_info_plist)?;
+
+    if Path::new(MACOS_CODESIGN_PATH).is_file() {
+        let sign_out = std::process::Command::new(MACOS_CODESIGN_PATH)
+            .args(["--force", "--deep", "--sign", "-"])
+            .arg(&staged_app)
+            .output()
+            .context("ad-hoc signing macOS URL handler applet")?;
+        anyhow::ensure!(
+            sign_out.status.success(),
+            "codesign failed for {}: {}",
+            staged_app.display(),
+            String::from_utf8_lossy(&sign_out.stderr).trim()
+        );
+    }
+
+    if plan.app_bundle_path.exists() {
+        if Path::new(MACOS_LSREGISTER_PATH).is_file() {
+            let _ = std::process::Command::new(MACOS_LSREGISTER_PATH)
+                .args(["-u"])
+                .arg(&plan.app_bundle_path)
+                .output();
+        }
+        std::fs::remove_dir_all(&plan.app_bundle_path)?;
+    }
+    std::fs::rename(&staged_app, &plan.app_bundle_path)?;
+    Ok(true)
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_shell_fallback_app(plan: &MacOsServicePlan) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    if let Some(parent) = plan.plist_path.parent() {
-        std::fs::create_dir_all(parent)?;
+    if plan.app_bundle_path.exists() {
+        std::fs::remove_dir_all(&plan.app_bundle_path)?;
     }
-    std::fs::create_dir_all(&plan.log_dir)?;
-    std::fs::write(&plan.plist_path, &plan.plist_xml)?;
-
     if let Some(parent) = plan.info_plist_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -493,6 +690,20 @@ fn apply_macos_install(plan: &MacOsServicePlan) -> anyhow::Result<()> {
         &plan.launcher_script_path,
         std::fs::Permissions::from_mode(0o755),
     )?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_install(plan: &MacOsServicePlan) -> anyhow::Result<()> {
+    if let Some(parent) = plan.plist_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::create_dir_all(&plan.log_dir)?;
+    std::fs::write(&plan.plist_path, &plan.plist_xml)?;
+
+    if !try_install_macos_osacompile_app(plan)? {
+        install_macos_shell_fallback_app(plan)?;
+    }
 
     if Path::new(MACOS_LSREGISTER_PATH).is_file() {
         let _ = std::process::Command::new(&plan.lsregister_command[0])
@@ -600,6 +811,16 @@ mod tests {
             plan.app_bundle_path,
             PathBuf::from("/tmp/fake-home/Applications/Meshy DCC.app")
         );
+        assert_eq!(
+            plan.applet_executable_path,
+            PathBuf::from("/tmp/fake-home/Applications/Meshy DCC.app/Contents/MacOS/applet")
+        );
+        assert!(plan.applescript_source.contains("on open location this_URL"));
+        assert!(plan.applescript_source.contains("do shell script"));
+        assert!(plan.applescript_source.contains("quoted form of \"/usr/local/bin/meshy-dcc\""));
+        assert!(plan.applescript_source.contains("handle-url"));
+        assert!(plan.applescript_source.contains("quoted form of this_URL"));
+        assert!(plan.applescript_source.contains(">/dev/null 2>&1 &"));
         assert!(plan.info_plist_xml.contains("<key>CFBundleURLTypes</key>"));
         assert!(plan.info_plist_xml.contains("<string>meshy-dcc</string>"));
         assert!(plan.info_plist_xml.contains("<key>LSUIElement</key>"));
@@ -666,6 +887,19 @@ mod tests {
                 .launcher_script
                 .contains("'/Users/Art & Design'\\''s Mac/.local/bin/meshy-dcc'")
         );
+        assert!(
+            mac_plan
+                .applescript_source
+                .contains("quoted form of \"/Users/Art & Design's Mac/.local/bin/meshy-dcc\"")
+        );
+
+        let quoted_bin = PathBuf::from(r#"/tmp/a"b\c/meshy-dcc"#);
+        let quoted_plan = build_macos_plan(&home, &quoted_bin);
+        assert!(
+            quoted_plan
+                .applescript_source
+                .contains(r#"quoted form of "/tmp/a\"b\\c/meshy-dcc""#)
+        );
 
         let win_bin = PathBuf::from(r"C:\Program Files\Meshy DCC\meshy-dcc.exe");
         let win_plan = build_windows_plan(&win_bin);
@@ -674,5 +908,42 @@ mod tests {
                 && e.value_data
                     == r#""C:\Program Files\Meshy DCC\meshy-dcc.exe" handle-url "%1""#
         }));
+    }
+
+    #[test]
+    fn macos_applet_plist_patching_preserves_applet_and_registers_url_scheme() {
+        let base_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key>
+	<string>applet</string>
+	<key>CFBundleName</key>
+	<string>Meshy DCC</string>
+</dict>
+</plist>
+"#;
+        let patched = inject_applet_info_plist_xml(base_plist).expect("patch applet Info.plist");
+        assert!(patched.contains("<key>CFBundleExecutable</key>"));
+        assert!(patched.contains("<string>applet</string>"));
+        assert!(patched.contains("<key>CFBundleIdentifier</key>"));
+        assert!(patched.contains("<string>ai.meshy.dcc.urlhandler</string>"));
+        assert!(patched.contains("<key>LSUIElement</key>"));
+        assert!(patched.contains("<true/>"));
+        assert!(patched.contains("<key>CFBundleURLTypes</key>"));
+        assert!(patched.contains("<string>meshy-dcc</string>"));
+
+        let buddy_cmds = macos_plist_buddy_add_commands();
+        assert!(
+            buddy_cmds
+                .iter()
+                .any(|c| c == "Add :CFBundleIdentifier string ai.meshy.dcc.urlhandler")
+        );
+        assert!(buddy_cmds.iter().any(|c| c == "Add :LSUIElement bool true"));
+        assert!(
+            buddy_cmds
+                .iter()
+                .any(|c| c == "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string meshy-dcc")
+        );
     }
 }
