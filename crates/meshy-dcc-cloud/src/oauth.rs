@@ -2,7 +2,7 @@
 //! - RFC 9728 Protected Resource Metadata + RFC 8414 Authorization Server Metadata discovery
 //! - Authorization Code + PKCE (`S256`) on ephemeral `127.0.0.1:0` `/callback`
 //! - Strict `state` and RFC 9207 `iss` validation
-//! - Device Authorization Grant fallback (`POST /openapi/v1/oauth/device_authorization` + polling)
+//! - Device Authorization Grant fallback (`POST /openapi/oauth/device_authorization` + polling)
 //! - Single-flight refresh lock (in-process mutex + `fs4` file lock + monotonic generation)
 
 use std::fmt;
@@ -128,7 +128,7 @@ impl OAuthMetadata {
             authorization_endpoint: format!("{issuer}/openapi/oauth/authorize"),
             token_endpoint: format!("{issuer}/openapi/oauth/token"),
             device_authorization_endpoint: format!(
-                "{issuer}/openapi/v1/oauth/device_authorization"
+                "{issuer}/openapi/oauth/device_authorization"
             ),
             issuer,
             resource: profile.mcp_resource.clone(),
@@ -184,7 +184,7 @@ impl OAuthMetadata {
                 device_authorization_endpoint: asm
                     .device_authorization_endpoint
                     .filter(|v| !v.trim().is_empty())
-                    .unwrap_or_else(|| format!("{issuer}/openapi/v1/oauth/device_authorization")),
+                    .unwrap_or_else(|| format!("{issuer}/openapi/oauth/device_authorization")),
                 issuer,
                 resource,
                 require_iss: asm
