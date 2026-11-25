@@ -447,10 +447,15 @@ pub(crate) fn parse_adapter_import_result(raw: &Value) -> ImportExecutionOutcome
             .or_else(|| payload.get("message").and_then(Value::as_str))
             .unwrap_or("Host requires user action before completing the import")
             .to_string();
+        let details = needs_action
+            .get("details")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| needs_action.clone());
         return ImportExecutionOutcome::NeedsAction {
             code,
             message,
-            details: needs_action.clone(),
+            details,
         };
     }
 
