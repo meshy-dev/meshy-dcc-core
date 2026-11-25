@@ -38,6 +38,10 @@ const MAX_REDIRECT_HOPS: usize = 5;
 /// Maximum files permitted inside a single zip archive.
 const MAX_ZIP_ENTRIES: usize = 1024;
 
+/// Environment variable specifying additional exact HTTPS asset hostnames
+/// (comma-separated, no wildcards, no IP literals) for local/development testing.
+pub const ALLOWED_ASSET_HOSTS_ENV: &str = "MESHY_DCC_ALLOWED_ASSET_HOSTS";
+
 /// Default allowlisted HTTPS CDN hosts for Meshy assets.
 pub const DEFAULT_ALLOWED_ASSET_HOSTS: &[&str] = &[
     "assets.meshy.ai",
@@ -128,6 +132,25 @@ impl Default for AssetUrlPolicy {
 }
 
 impl AssetUrlPolicy {
+    /// Construct the default policy, appending any exact validated hostnames
+    /// from [`ALLOWED_ASSET_HOSTS_ENV`].
+    #[must_use]
+    pub fn from_env() -> Self {
+        let mut policy = Self::default();
+        if let Ok(raw) = std::env::var(ALLOWED_ASSET_HOSTS_ENV) {
+            for host in parse_extra_asset_hosts(&raw) {
+                if !policy
+                    .allowed_hosts
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&host))
+                {
+                    policy.allowed_hosts.push(host);
+                }
+            }
+        }
+        policy
+    }
+
     /// Validate a parsed URL against scheme, userinfo, host allowlist, port, and IP rules.
     pub fn validate_parsed_url(&self, url: &Url) -> Result<(), AssetFetchError> {
         let scheme = url.scheme();
@@ -213,6 +236,38 @@ impl AssetUrlPolicy {
     }
 }
 
+fn parse_extra_asset_hosts(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .filter_map(|entry| normalize_exact_asset_host(entry))
+        .collect()
+}
+
+fn normalize_exact_asset_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed.len() > 253
+        || trimmed.contains('*')
+        || trimmed.contains('/')
+        || trimmed.contains(':')
+        || trimmed.contains('@')
+        || trimmed.contains(char::is_whitespace)
+        || !trimmed.contains('.')
+        || trimmed.parse::<IpAddr>().is_ok()
+    {
+        return None;
+    }
+    let valid_labels = trimmed.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    });
+    if valid_labels { Some(trimmed) } else { None }
+}
+
 fn parse_host_ip(url: &Url) -> Option<IpAddr> {
     match url.host()? {
         url::Host::Ipv4(ip) => Some(IpAddr::V4(ip)),
@@ -279,7 +334,7 @@ impl AssetFetcher {
     pub fn new() -> Self {
         let staging_root = default_staging_root();
         Self::with_policy(
-            AssetUrlPolicy::default(),
+            AssetUrlPolicy::from_env(),
             staging_root,
             DEFAULT_MAX_DOWNLOAD_BYTES,
             DEFAULT_MAX_DOWNLOAD_BYTES.saturating_mul(2),
@@ -826,4 +881,17 @@ fn hex_encode(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_extra_asset_hosts;
+
+    #[test]
+    fn extra_asset_hosts_accept_exact_dns_and_reject_wildcards_or_ips() {
+        let parsed = parse_extra_asset_hosts(
+            " assets.example.test , CDN.EXAMPLE.TEST. , *.example.test , 127.0.0.1 , https://bad.example.test , localhost , bad:443 , user@host.test ",
+        );
+        assert_eq!(parsed, vec!["assets.example.test", "cdn.example.test"]);
+    }
 }

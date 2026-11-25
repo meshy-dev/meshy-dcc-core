@@ -12,6 +12,8 @@ use crate::CloudError;
 pub const ENV_MCP_URL: &str = "MESHY_DCC_MCP_URL";
 /// Environment override for the OAuth 2.1 issuer base URL (primarily for testing).
 pub const ENV_OAUTH_ISSUER: &str = "MESHY_DCC_OAUTH_ISSUER";
+/// Environment variable adding exact HTTPS asset hostnames (comma-separated, no wildcards).
+pub const ENV_ALLOWED_ASSET_HOSTS: &str = "MESHY_DCC_ALLOWED_ASSET_HOSTS";
 
 /// Exact Meshy CDN hostnames permitted for signed asset downloads.
 pub const CDN_ALLOWED_HOSTS: &[&str] = &[
@@ -153,12 +155,30 @@ pub fn validate_meshy_cdn_url(raw: &str) -> Result<Url, CloudError> {
         ));
     };
 
-    let host_lower = host.to_ascii_lowercase();
-    if !CDN_ALLOWED_HOSTS.contains(&host_lower.as_str()) {
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    let extra_allowed = std::env::var(ENV_ALLOWED_ASSET_HOSTS)
+        .ok()
+        .map(|raw| is_in_extra_asset_hosts(&raw, &host_lower))
+        .unwrap_or(false);
+    if !CDN_ALLOWED_HOSTS.contains(&host_lower.as_str()) && !extra_allowed {
         return Err(CloudError::DisallowedCdnUrl(host_lower));
     }
 
     Ok(parsed)
+}
+
+fn is_in_extra_asset_hosts(raw: &str, candidate: &str) -> bool {
+    raw.split(',').any(|entry| {
+        let trimmed = entry.trim().trim_end_matches('.').to_ascii_lowercase();
+        !trimmed.is_empty()
+            && !trimmed.contains('*')
+            && !trimmed.contains('/')
+            && !trimmed.contains(':')
+            && !trimmed.contains('@')
+            && trimmed.contains('.')
+            && trimmed.parse::<std::net::IpAddr>().is_err()
+            && trimmed == candidate
+    })
 }
 
 /// Map a Core `dcc_type` identifier to the Hosted MCP `download_model` consumer tag.
