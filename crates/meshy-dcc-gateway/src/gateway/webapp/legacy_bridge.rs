@@ -337,8 +337,8 @@ impl ImportExecutor for LegacyBridgeExecutor {
                     .unwrap_or_else(|| "Meshy_Asset".to_string()),
             ),
         );
-        if let Some(sim_ready) = request.sim_ready {
-            body.insert("simReady".to_string(), Value::Bool(sim_ready));
+        if let Some(ref sim_ready) = request.sim_ready {
+            body.insert("simReady".to_string(), sim_ready.clone());
         }
 
         let endpoint = format!("http://127.0.0.1:{port}/import");

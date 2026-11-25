@@ -210,7 +210,7 @@ pub(crate) fn spawn_import_job(
             name: request.name.clone(),
             animation: request.animation,
             frame_rate: request.frame_rate,
-            sim_ready: request.sim_ready,
+            sim_ready: request.sim_ready.clone(),
             conflict_policy: request.conflict_policy,
             staged_asset,
         };
@@ -366,7 +366,7 @@ pub(crate) fn spawn_auto_launch_import_job(
             name: request.name.clone(),
             animation: request.animation,
             frame_rate: request.frame_rate,
-            sim_ready: request.sim_ready,
+            sim_ready: request.sim_ready.clone(),
             conflict_policy: request.conflict_policy,
             staged_asset: Some(staged),
         };

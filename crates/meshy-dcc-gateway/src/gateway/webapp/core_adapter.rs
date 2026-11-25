@@ -286,6 +286,9 @@ impl ImportExecutor for CoreAdapterExecutor {
         if let Some(frame_rate) = request.frame_rate {
             args.insert("frame_rate".to_string(), json!(frame_rate));
         }
+        if let Some(ref sim_ready) = request.sim_ready {
+            args.insert("sim_ready".to_string(), sim_ready.clone());
+        }
         args.insert(
             "conflict_policy".to_string(),
             Value::String(request.conflict_policy.as_str().to_string()),

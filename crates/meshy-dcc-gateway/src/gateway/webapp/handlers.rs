@@ -511,8 +511,26 @@ fn validate_import_payload(
 
     let sim_ready = match obj.get("sim_ready") {
         None | Some(Value::Null) => None,
-        Some(Value::Bool(b)) => Some(*b),
-        Some(_) => return Err(bad_request("invalid_sim_ready", "sim_ready must be a boolean")),
+        Some(Value::Bool(b)) => Some(Value::Bool(*b)),
+        Some(Value::Object(map)) => {
+            if map.len() > 32
+                || serde_json::to_string(map)
+                    .map(|s| s.len() > 4096)
+                    .unwrap_or(true)
+            {
+                return Err(bad_request(
+                    "invalid_sim_ready",
+                    "sim_ready object exceeds maximum allowed size",
+                ));
+            }
+            Some(Value::Object(map.clone()))
+        }
+        Some(_) => {
+            return Err(bad_request(
+                "invalid_sim_ready",
+                "sim_ready must be a boolean or object",
+            ));
+        }
     };
 
     let conflict_policy = match obj.get("conflict_policy") {

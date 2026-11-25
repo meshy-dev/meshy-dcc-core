@@ -36,7 +36,7 @@ pub struct ImportExecutionRequest {
     pub name: Option<String>,
     pub animation: Option<bool>,
     pub frame_rate: Option<f64>,
-    pub sim_ready: Option<bool>,
+    pub sim_ready: Option<Value>,
     pub conflict_policy: ConflictPolicy,
     /// Present for `CoreAdapter` executions (populated by `AssetFetcher` and
     /// reused across `/resolve` calls without re-downloading).

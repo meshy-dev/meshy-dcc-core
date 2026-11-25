@@ -187,7 +187,7 @@ pub struct ValidatedImportRequest {
     pub name: Option<String>,
     pub animation: Option<bool>,
     pub frame_rate: Option<f64>,
-    pub sim_ready: Option<bool>,
+    pub sim_ready: Option<Value>,
     pub conflict_policy: ConflictPolicy,
     pub auto_launch_confirmed: bool,
 }
