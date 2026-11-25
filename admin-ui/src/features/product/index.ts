@@ -1,6 +1,8 @@
 export { AgentsPanel } from './AgentsPanel';
 export { ConnectorsPanel } from './ConnectorsPanel';
 export { HomePanel, type HomeData } from './HomePanel';
+export { LibraryPanel } from './LibraryPanel';
+export { PendingImportBanner } from './PendingImportBanner';
 export { SettingsPanel, TelemetryBanner } from './SettingsPanel';
 export { SkillsPanel } from './SkillsPanel';
 export { ProductSidebar, type DevLink } from './Sidebar';

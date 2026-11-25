@@ -654,4 +654,25 @@ mod tests {
         assert_eq!(commands[0][0], "reg");
         assert_eq!(commands[0][1], "add");
     }
+
+    #[test]
+    fn macos_and_windows_plans_handle_spaces_and_special_characters() {
+        let home = PathBuf::from("/Users/Art & Design's Mac");
+        let mac_bin = PathBuf::from("/Users/Art & Design's Mac/.local/bin/meshy-dcc");
+        let mac_plan = build_macos_plan(&home, &mac_bin);
+        assert!(mac_plan.plist_xml.contains("Art &amp; Design&apos;s Mac"));
+        assert!(
+            mac_plan
+                .launcher_script
+                .contains("'/Users/Art & Design'\\''s Mac/.local/bin/meshy-dcc'")
+        );
+
+        let win_bin = PathBuf::from(r"C:\Program Files\Meshy DCC\meshy-dcc.exe");
+        let win_plan = build_windows_plan(&win_bin);
+        assert!(win_plan.entries.iter().any(|e| {
+            e.key == r"HKCU\Software\Classes\meshy-dcc\shell\open\command"
+                && e.value_data
+                    == r#""C:\Program Files\Meshy DCC\meshy-dcc.exe" handle-url "%1""#
+        }));
+    }
 }

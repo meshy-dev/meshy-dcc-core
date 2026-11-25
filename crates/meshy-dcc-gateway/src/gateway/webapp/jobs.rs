@@ -9,7 +9,9 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::asset_fetcher::AssetFetcher;
-use super::core_adapter::{CoreAdapterExecutor, launch_plan_file, normalize_dcc};
+use super::core_adapter::{
+    CoreAdapterExecutor, catalog_launch_template, launch_plan_file, normalize_dcc,
+};
 use super::legacy_bridge::LegacyBridgeExecutor;
 use super::traits::{
     ImportExecutionOutcome, ImportExecutionRequest, ImportExecutor, StagedAsset, TargetSource,
@@ -241,7 +243,7 @@ pub(crate) fn spawn_auto_launch_import_job(
     request: ValidatedImportRequest,
 ) -> (String, String) {
     let job_id = format!("job-{}", Uuid::new_v4().simple());
-    let initial_stage = "launching".to_string();
+    let initial_stage = "launching_host".to_string();
 
     let record = JobRecord {
         job_id: job_id.clone(),
@@ -265,31 +267,43 @@ pub(crate) fn spawn_auto_launch_import_job(
     let spawned_job_id = job_id.clone();
     tokio::spawn(async move {
         let plan_path = launch_plan_file(&registry_dir, &request.dcc_type);
-        if let Err(err) = launch_from_plan(&plan_path) {
-            jobs.update(&spawned_job_id, |job| {
-                job.status = JobStatus::Error;
-                job.stage = Some("launching".to_string());
-                job.code = Some("launch_failed".to_string());
-                job.message = Some(err);
-                job.retryable = Some(false);
-                job.duration_ms = Some(
-                    job.created_at
-                        .elapsed()
-                        .as_millis()
-                        .min(u128::from(u64::MAX)) as u64,
-                );
-            });
-            return;
-        }
+        let launched_instance_id = if plan_path.is_file() {
+            // Fast path when a launch plan file is already published (either by
+            // `meshy-dcc install` or an isolated test fixture).
+            match launch_via_lifecycle_or_plan(&registry_dir, &request.dcc_type, &plan_path).await {
+                Ok(instance_id) => instance_id,
+                Err((code, msg, retryable)) => {
+                    fail_launch_job(&jobs, &spawned_job_id, code, msg, retryable);
+                    return;
+                }
+            }
+        } else {
+            // Real-host path when `/tmp` registry launch plans were cleared or not yet
+            // written: resolve the host binary via the bundled catalog & invoke
+            // `meshy_dcc_lifecycle::application::instance_launch::start_instance`.
+            match launch_global_host_via_lifecycle(&registry_dir, &request.dcc_type).await {
+                Ok(instance_id) => instance_id,
+                Err((code, msg, retryable)) => {
+                    fail_launch_job(&jobs, &spawned_job_id, code, msg, retryable);
+                    return;
+                }
+            }
+        };
 
-        // Wait up to 60 seconds for the launched host to register with the gateway.
-        let deadline = Instant::now() + Duration::from_secs(60);
+        // Wait up to 90 seconds for the launched host to register with the gateway.
+        let deadline = Instant::now() + Duration::from_secs(90);
         let dcc_key = normalize_dcc(&request.dcc_type);
         let mut target: Option<WebappTarget> = None;
         while Instant::now() < deadline {
             let live = core_executor
                 .discover_targets(&std::collections::HashSet::new())
                 .await;
+            if let Some(ref expected_id) = launched_instance_id
+                && let Some(found) = live.iter().find(|t| &t.instance_id == expected_id).cloned()
+            {
+                target = Some(found);
+                break;
+            }
             if let Some(found) = live.into_iter().find(|t| t.dcc_type == dcc_key) {
                 target = Some(found);
                 break;
@@ -298,22 +312,16 @@ pub(crate) fn spawn_auto_launch_import_job(
         }
 
         let Some(target) = target else {
-            jobs.update(&spawned_job_id, |job| {
-                job.status = JobStatus::Error;
-                job.stage = Some("launching".to_string());
-                job.code = Some("launch_timeout".to_string());
-                job.message = Some(format!(
+            fail_launch_job(
+                &jobs,
+                &spawned_job_id,
+                "launch_timeout",
+                format!(
                     "launched {} did not connect to gateway within timeout",
                     request.dcc_type
-                ));
-                job.retryable = Some(true);
-                job.duration_ms = Some(
-                    job.created_at
-                        .elapsed()
-                        .as_millis()
-                        .min(u128::from(u64::MAX)) as u64,
-                );
-            });
+                ),
+                true,
+            );
             return;
         };
 
@@ -474,6 +482,199 @@ fn apply_execution_outcome(
             }
         }
     });
+}
+
+fn fail_launch_job(
+    jobs: &WebappJobStore,
+    job_id: &str,
+    code: &str,
+    message: String,
+    retryable: bool,
+) {
+    jobs.update(job_id, |job| {
+        job.status = JobStatus::Error;
+        job.stage = Some("launching_host".to_string());
+        job.code = Some(code.to_string());
+        job.message = Some(message);
+        job.retryable = Some(retryable);
+        job.duration_ms = Some(
+            job.created_at
+                .elapsed()
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64,
+        );
+    });
+}
+
+/// Workspace directory passed to `start_instance` for global (non-per-project) hosts.
+fn auto_launch_project_dir(registry_dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let dir = registry_dir.join("webapp-auto-launch");
+    std::fs::create_dir_all(&dir)
+        .map_err(|err| format!("failed to prepare auto-launch workspace directory: {err}"))?;
+    Ok(dir)
+}
+
+/// Launch via `meshy_dcc_lifecycle::application::instance_launch::start_instance`
+/// when `plan_path` conforms to `LaunchPlanDocument`, falling back to `launch_from_plan`
+/// only for lightweight test fixtures without `schema_version`.
+async fn launch_via_lifecycle_or_plan(
+    registry_dir: &std::path::Path,
+    dcc_type: &str,
+    plan_path: &std::path::Path,
+) -> Result<Option<String>, (&'static str, String, bool)> {
+    let has_schema_version = std::fs::read_to_string(plan_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|doc| doc.get("schema_version").and_then(Value::as_u64))
+        .is_some();
+
+    if !has_schema_version {
+        launch_from_plan(plan_path).map_err(|err| ("launch_failed", err, false))?;
+        return Ok(None);
+    }
+
+    run_lifecycle_start_instance(registry_dir, dcc_type, plan_path).await
+}
+
+/// Discover the installed host binary from the bundled catalog's `dcc_paths`,
+/// write a canonical `LaunchPlanDocument`, and invoke Core's `start_instance`.
+async fn launch_global_host_via_lifecycle(
+    registry_dir: &std::path::Path,
+    dcc_type: &str,
+) -> Result<Option<String>, (&'static str, String, bool)> {
+    let Some(argv) = catalog_launch_template(dcc_type) else {
+        return Err((
+            "launch_failed",
+            format!("no auto-launch template is declared in the catalog for '{dcc_type}'"),
+            false,
+        ));
+    };
+
+    let target_key =
+        meshy_dcc_lifecycle::application::instance_launch::plan::normalized_dcc_key(dcc_type);
+    let observed = tokio::task::spawn_blocking(move || {
+        meshy_dcc_lifecycle::application::install::InstallService::bundled().observe_software(None)
+    })
+    .await
+    .map_err(|err| ("launch_failed", format!("host detection task failed: {err}"), false))?
+    .map_err(|err| ("launch_failed", format!("host detection failed: {err}"), false))?;
+
+    let executable = observed
+        .get("software")
+        .and_then(Value::as_array)
+        .and_then(|rows| {
+            rows.iter().find(|row| {
+                row.get("dcc_type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|d| {
+                        meshy_dcc_lifecycle::application::instance_launch::plan::normalized_dcc_key(
+                            d,
+                        ) == target_key
+                    })
+            })
+        })
+        .and_then(|row| row.get("candidates").and_then(Value::as_array))
+        .and_then(|cands| {
+            cands.iter().find_map(|cand| {
+                let p = cand.get("path").and_then(Value::as_str)?;
+                let path = std::path::PathBuf::from(p);
+                path.is_file().then_some(path)
+            })
+        })
+        .ok_or_else(|| {
+            (
+                "launch_failed",
+                format!(
+                    "could not locate an installed executable for '{dcc_type}'; open {dcc_type} manually and retry"
+                ),
+                false,
+            )
+        })?;
+
+    let plan_path = launch_plan_file(registry_dir, dcc_type);
+    if let Some(parent) = plan_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            (
+                "launch_failed",
+                format!("failed to create launch-plans directory: {err}"),
+                false,
+            )
+        })?;
+    }
+    let document = serde_json::json!({
+        "schema_version": meshy_dcc_lifecycle::domain::start_instance::LAUNCH_PLAN_SCHEMA_VERSION,
+        "dcc_type": dcc_type,
+        "executable": executable,
+        "argv": argv,
+        "project_markers": [],
+    });
+    let payload = serde_json::to_string_pretty(&document).map_err(|err| {
+        (
+            "launch_failed",
+            format!("failed to serialize launch plan: {err}"),
+            false,
+        )
+    })?;
+    std::fs::write(&plan_path, payload).map_err(|err| {
+        (
+            "launch_failed",
+            format!("failed to write launch plan: {err}"),
+            false,
+        )
+    })?;
+
+    run_lifecycle_start_instance(registry_dir, dcc_type, &plan_path).await
+}
+
+async fn run_lifecycle_start_instance(
+    registry_dir: &std::path::Path,
+    dcc_type: &str,
+    plan_path: &std::path::Path,
+) -> Result<Option<String>, (&'static str, String, bool)> {
+    let project = auto_launch_project_dir(registry_dir)
+        .map_err(|err| ("launch_failed", err, false))?;
+    let request = meshy_dcc_lifecycle::domain::start_instance::StartInstanceRequest {
+        dcc_type: dcc_type.to_string(),
+        project,
+        launch_plan: Some(plan_path.to_path_buf()),
+        version: None,
+        wait_ready: true,
+        timeout: Duration::from_secs(90),
+        interval: Duration::from_millis(500),
+        required: Vec::new(),
+        authorized: true,
+        dry_run: false,
+        registry_dir: registry_dir.to_path_buf(),
+        instance_id: None,
+        invocation: Default::default(),
+    };
+    let report = meshy_dcc_lifecycle::application::instance_launch::start_instance(request)
+        .await
+        .map_err(|err| ("launch_failed", format!("host auto-launch failed: {err}"), false))?;
+
+    if report.get("ok").and_then(Value::as_bool) == Some(true) {
+        let instance_id = report
+            .pointer("/instance/instance_id")
+            .or_else(|| report.get("instance_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        return Ok(instance_id);
+    }
+
+    let blocking = report
+        .get("blocking_state")
+        .and_then(Value::as_str)
+        .unwrap_or("launch_failed");
+    let message = report
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("failed to launch host")
+        .to_string();
+    if blocking == "timeout" {
+        Err(("launch_timeout", message, true))
+    } else {
+        Err(("launch_failed", message, false))
+    }
 }
 
 fn launch_from_plan(plan_path: &std::path::Path) -> Result<(), String> {

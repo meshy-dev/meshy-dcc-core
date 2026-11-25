@@ -14,6 +14,9 @@ pub(super) mod agent_trace;
 pub mod artifacts;
 
 #[cfg(feature = "admin")]
+pub mod cloud;
+
+#[cfg(feature = "admin")]
 pub(super) mod debug_response;
 
 #[cfg(feature = "admin")]

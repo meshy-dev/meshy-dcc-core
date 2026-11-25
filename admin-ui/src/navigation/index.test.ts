@@ -151,11 +151,20 @@ describe('readPanelFromUrl', () => {
   });
 
   it('accepts discover and overview as valid panel ids', async () => {
-    for (const panel of ['discover', 'overview'] as const) {
+    for (const panel of ['discover', 'overview', 'library'] as const) {
       mockLocation(`?panel=${panel}`);
       const { readPanelFromUrl } = await loadNavigation();
       expect(readPanelFromUrl()).toBe(panel);
     }
+  });
+
+  it('resolves ?tab= deep links from meshy-dcc://open and reads pending_import', async () => {
+    mockLocation('?tab=connectors&dcc=blender');
+    const nav = await loadNavigation();
+    expect(nav.readPanelFromUrl()).toBe('connectors');
+
+    mockLocation('?panel=home&pending_import=pend-99');
+    expect(nav.readPendingImportIdFromUrl()).toBe('pend-99');
   });
 });
 

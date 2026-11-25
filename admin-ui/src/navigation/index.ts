@@ -23,6 +23,7 @@ export type ReliabilityTab = 'status' | 'policy';
 
 export const PANELS: PanelDefinition[] = [
   { id: 'home', labelKey: 'product.nav.overview', groupKey: 'product.nav.overview' },
+  { id: 'library', labelKey: 'product.nav.library', groupKey: 'product.nav.overview' },
   { id: 'connectors', labelKey: 'product.nav.connectors', groupKey: 'product.nav.overview' },
   { id: 'skills', labelKey: 'product.nav.skills', groupKey: 'product.nav.overview' },
   { id: 'agents', labelKey: 'product.nav.agents', groupKey: 'product.nav.overview' },
@@ -283,7 +284,7 @@ export function publicToolFamily(tool: string | null | undefined, method: string
 
 export function readPanelFromUrl(): Panel {
   const u = new URL(window.location.href);
-  const raw = u.searchParams.get('panel');
+  const raw = u.searchParams.get('panel') ?? u.searchParams.get('tab');
 
   // Fast path: valid known panel id.
   if (isPanelId(raw)) return raw;
@@ -344,6 +345,12 @@ export function readTracesTabFromUrl(): string {
 export function readSessionsTabFromUrl(): SessionsTab {
   const tab = new URL(window.location.href).searchParams.get('sessionsTab');
   return tab === 'memory' ? 'memory' : 'sessions';
+}
+
+/** Read an optional `pending_import` query parameter opened by `meshy-dcc://import`. */
+export function readPendingImportIdFromUrl(): string | null {
+  const id = new URL(window.location.href).searchParams.get('pending_import')?.trim();
+  return id || null;
 }
 
 /** Read the active sub-tab within the Reliability panel from the URL. */

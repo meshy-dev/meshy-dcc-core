@@ -1284,3 +1284,179 @@ fn gateway_discovery_file_writes_atomically_cleans_up_and_preserves_successor() 
     let still_present = read_discovery_record(&custom_path).unwrap();
     assert_eq!(still_present.port, 19765);
 }
+
+#[test]
+fn discover_installed_dccs_classifies_global_hosts_as_auto_launchable_and_project_hosts_as_per_project() {
+    use super::core_adapter::{catalog_launch_template, classify_installed_dccs_from_receipts};
+    use meshy_dcc_lifecycle::application::install::receipt::InstallReceipt;
+    use std::path::PathBuf;
+
+    const CATALOG_YAML: &str = include_str!("../../../../../meshy-dcc-catalog.yml");
+    let entries = meshy_dcc_catalog::load_from_str(CATALOG_YAML).expect("load bundled catalog");
+    let dir = tempfile::tempdir().unwrap();
+
+    let make_receipt = |dcc: &str, project: Option<PathBuf>| InstallReceipt {
+        dcc_type: dcc.to_string(),
+        adapter_version: "0.1.3".to_string(),
+        core_version: "0.2.4".to_string(),
+        installed_at: 1_700_000_000,
+        project,
+        package_dir: None,
+    };
+
+    // Even if a global host receipt happens to record an incidental project path,
+    // catalog metadata keeps it global and auto-launchable.
+    let receipts = vec![
+        make_receipt("blender", Some(PathBuf::from("/tmp/incidental-project"))),
+        make_receipt("substance3d_painter", None),
+        make_receipt("maya", None),
+        make_receipt("3dsmax", None),
+        make_receipt("houdini", None),
+        make_receipt("unity", Some(PathBuf::from("/tmp/unity-proj"))),
+        make_receipt("unreal", Some(PathBuf::from("/tmp/unreal-proj"))),
+        make_receipt("godot", Some(PathBuf::from("/tmp/godot-proj"))),
+        make_receipt("freecad", Some(PathBuf::from("/tmp/freecad-proj"))),
+        make_receipt("openscad", Some(PathBuf::from("/tmp/openscad-proj"))),
+        make_receipt("material-maker", Some(PathBuf::from("/tmp/mm-proj"))),
+    ];
+
+    let classified = classify_installed_dccs_from_receipts(&entries, &receipts, dir.path());
+    let find = |dcc: &str| {
+        classified
+            .iter()
+            .find(|item| item.dcc_type == dcc)
+            .unwrap_or_else(|| panic!("missing classified entry for {dcc}"))
+    };
+
+    for global in ["blender", "substance3d_painter", "maya", "3dsmax", "houdini"] {
+        let info = find(global);
+        assert!(!info.per_project, "expected {global} per_project == false");
+        assert!(
+            info.can_auto_launch,
+            "expected {global} can_auto_launch == true"
+        );
+        assert!(
+            catalog_launch_template(global).is_some(),
+            "expected catalog launch template for {global}"
+        );
+    }
+
+    for per_proj in ["unity", "unreal", "godot", "freecad", "openscad", "material-maker"] {
+        let info = find(per_proj);
+        assert!(info.per_project, "expected {per_proj} per_project == true");
+        assert!(
+            !info.can_auto_launch,
+            "expected {per_proj} can_auto_launch == false"
+        );
+        assert!(
+            catalog_launch_template(per_proj).is_none(),
+            "expected no global launch template for {per_proj}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn webapp_status_and_targets_expose_ui_url_and_auto_launch_uses_launching_host_stage() {
+    let dir = tempfile::tempdir().unwrap();
+    let gw = make_gateway_state(dir.path());
+    let mut webapp = WebappState::from_gateway(gw.clone());
+    webapp.core_executor = CoreAdapterExecutor::with_installed_provider(
+        gw.clone(),
+        Arc::new(|| {
+            vec![InstalledDccInfo {
+                dcc_type: "blender".into(),
+                display_name: "Blender".into(),
+                adapter_version: Some("0.1.3".into()),
+                per_project: false,
+                can_auto_launch: true,
+                installed: true,
+            }]
+        }),
+    );
+    let app = build_gateway_router_with_webapp(gw, webapp);
+
+    let (st, _, status_body) = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/webapp/v1/status")
+                    .header(header::HOST, "127.0.0.1:19765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(status_body["ui_url"], "http://127.0.0.1:19765/admin");
+
+    let (st, _, targets_body) = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/webapp/v1/targets")
+                    .header(header::HOST, "127.0.0.1:19765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(targets_body["ui_url"], "http://127.0.0.1:19765/admin");
+
+    // Confirmed auto-launch immediately returns 202 Accepted with stage "launching_host".
+    let (st, _, accepted) = read_json(
+        app.oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/webapp/v1/import")
+                .header(header::HOST, "127.0.0.1:19765")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "dcc_type": "blender",
+                        "url": "https://assets.meshy.ai/models/abc/hero.glb",
+                        "format": "glb",
+                        "auto_launch_confirmed": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert_eq!(accepted["stage"], "launching_host");
+}
+
+#[cfg(feature = "admin")]
+#[tokio::test]
+async fn root_route_redirects_to_admin_preserving_query_params() {
+    let dir = tempfile::tempdir().unwrap();
+    let gw = make_gateway_state(dir.path());
+    let admin = crate::gateway::admin::state::AdminState::new(gw.clone());
+    let app = crate::gateway::router::build_gateway_router_with_admin(gw, Some(admin), "/admin");
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/?tab=connectors&dcc=blender")
+                .header(header::HOST, "127.0.0.1:19765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        resp.headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/admin?tab=connectors&dcc=blender")
+    );
+}

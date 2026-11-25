@@ -187,7 +187,7 @@ pub fn dcc_type_to_consumer(dcc_type: &str) -> String {
     let normalized = dcc_type.trim().to_ascii_lowercase().replace('-', "_");
     let suffix = match normalized.as_str() {
         "substance3d_painter" | "substance_painter" | "painter" => "painter",
-        "3ds_max" | "3dsmax" => "3dsmax",
+        "3ds_max" | "3dsmax" | "max" => "max",
         "material_maker" | "materialmaker" => "material_maker",
         "roblox_studio" | "roblox" => "roblox",
         other => other,
@@ -249,7 +249,11 @@ mod tests {
     fn dcc_type_maps_to_expected_consumer_tags() {
         assert_eq!(dcc_type_to_consumer("substance3d_painter"), "dcc:painter");
         assert_eq!(dcc_type_to_consumer("blender"), "dcc:blender");
-        assert_eq!(dcc_type_to_consumer("3dsmax"), "dcc:3dsmax");
+        assert_eq!(dcc_type_to_consumer("3dsmax"), "dcc:max");
+        assert_eq!(dcc_type_to_consumer("3ds_max"), "dcc:max");
+        assert_eq!(dcc_type_to_consumer("houdini"), "dcc:houdini");
+        assert_eq!(dcc_type_to_consumer("freecad"), "dcc:freecad");
+        assert_eq!(dcc_type_to_consumer("openscad"), "dcc:openscad");
         assert_eq!(dcc_type_to_consumer("material-maker"), "dcc:material_maker");
     }
 }

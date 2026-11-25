@@ -595,31 +595,66 @@ pub(crate) fn normalize_dcc(dcc: &str) -> String {
 /// Strictly omits every absolute path (`project`, `package_dir`, `executable`).
 pub(crate) fn discover_installed_dccs(registry_dir: &Path) -> Vec<InstalledDccInfo> {
     let catalog_entries = meshy_dcc_catalog::load_from_str(BUNDLED_CATALOG).unwrap_or_default();
+    let receipts = meshy_dcc_lifecycle::application::install::receipt::list();
+    classify_installed_dccs_from_receipts(&catalog_entries, &receipts, registry_dir)
+}
+
+/// Pure classifier combining bundled catalog declarations, install receipts,
+/// and launch plan files so global vs per-project auto-launch rules stay
+/// deterministic and unit-testable.
+pub(crate) fn classify_installed_dccs_from_receipts(
+    catalog_entries: &[meshy_dcc_catalog::CatalogEntry],
+    receipts: &[meshy_dcc_lifecycle::application::install::receipt::InstallReceipt],
+    registry_dir: &Path,
+) -> Vec<InstalledDccInfo> {
     let mut catalog_by_dcc: BTreeMap<String, (bool, bool)> = BTreeMap::new();
-    for entry in &catalog_entries {
+    for entry in catalog_entries {
         if !entry.tags.iter().any(|t| t.eq_ignore_ascii_case("adapter")) {
             continue;
         }
-        let host = entry.install.as_ref().and_then(|i| i.host.as_ref());
-        let per_project = host.is_some_and(|h| !h.project_steps.is_empty());
-        let has_launch_template = host.is_some_and(|h| h.launch.is_some());
+        let per_project = entry.install.as_ref().is_some_and(|install| {
+            install
+                .host
+                .iter()
+                .chain(install.platforms.values().filter_map(|p| p.host.as_ref()))
+                .any(|host| !host.project_steps.is_empty())
+        });
+        let has_launch_template = entry.install.as_ref().is_some_and(|install| {
+            install
+                .host
+                .iter()
+                .chain(install.platforms.values().filter_map(|p| p.host.as_ref()))
+                .any(|host| host.launch.is_some())
+        });
         for dcc in &entry.dcc {
-            catalog_by_dcc.insert(normalize_dcc(dcc), (per_project, has_launch_template));
+            let key = meshy_dcc_lifecycle::application::instance_launch::plan::normalized_dcc_key(dcc);
+            if !key.is_empty() {
+                catalog_by_dcc.insert(key, (per_project, has_launch_template));
+            }
         }
     }
 
-    let receipts = meshy_dcc_lifecycle::application::install::receipt::list();
     let mut installed: BTreeMap<String, InstalledDccInfo> = BTreeMap::new();
 
     for receipt in receipts {
         let dcc = normalize_dcc(&receipt.dcc_type);
-        let (catalog_per_project, catalog_launchable) = catalog_by_dcc
-            .get(&dcc)
-            .copied()
-            .unwrap_or((receipt.project.is_some(), receipt.project.is_none()));
-        let per_project = catalog_per_project || receipt.project.is_some();
+        let lookup_key =
+            meshy_dcc_lifecycle::application::instance_launch::plan::normalized_dcc_key(&dcc);
         let launch_plan_exists = launch_plan_file(registry_dir, &dcc).is_file();
-        let can_auto_launch = !per_project && (launch_plan_exists || catalog_launchable);
+
+        // Catalog declarations are authoritative for built-in hosts: an incidental
+        // `project` path on an older receipt must not turn a global host (e.g.
+        // Blender, Painter, Maya, 3ds Max, Houdini) into a non-launchable per-project host.
+        let (per_project, can_auto_launch) = match catalog_by_dcc.get(&lookup_key).copied() {
+            Some((catalog_per_project, catalog_launchable)) => (
+                catalog_per_project,
+                !catalog_per_project && (launch_plan_exists || catalog_launchable),
+            ),
+            None => {
+                let is_per_project = receipt.project.is_some();
+                (is_per_project, !is_per_project && launch_plan_exists)
+            }
+        };
 
         installed.insert(
             dcc.clone(),
@@ -628,7 +663,7 @@ pub(crate) fn discover_installed_dccs(registry_dir: &Path) -> Vec<InstalledDccIn
                     .display_name()
                     .to_string(),
                 dcc_type: dcc,
-                adapter_version: Some(receipt.adapter_version),
+                adapter_version: Some(receipt.adapter_version.clone()),
                 per_project,
                 can_auto_launch,
                 installed: true,
@@ -639,9 +674,66 @@ pub(crate) fn discover_installed_dccs(registry_dir: &Path) -> Vec<InstalledDccIn
     installed.into_values().collect()
 }
 
+/// Resolve the launch argv template declared in the bundled catalog for a global host.
+pub(crate) fn catalog_launch_template(dcc_type: &str) -> Option<Vec<String>> {
+    let target_key =
+        meshy_dcc_lifecycle::application::instance_launch::plan::normalized_dcc_key(dcc_type);
+    let entries = meshy_dcc_catalog::load_from_str(BUNDLED_CATALOG).ok()?;
+    for entry in entries {
+        if !entry.tags.iter().any(|t| t.eq_ignore_ascii_case("adapter")) {
+            continue;
+        }
+        let matches_dcc = entry.dcc.iter().any(|d| {
+            meshy_dcc_lifecycle::application::instance_launch::plan::normalized_dcc_key(d)
+                == target_key
+        });
+        if !matches_dcc {
+            continue;
+        }
+        let install = entry.install.as_ref()?;
+        let per_project = install
+            .host
+            .iter()
+            .chain(install.platforms.values().filter_map(|p| p.host.as_ref()))
+            .any(|h| !h.project_steps.is_empty());
+        if per_project {
+            return None;
+        }
+        let platform_key = current_catalog_platform_key();
+        if let Some(platform) = install.platforms.get(platform_key)
+            && let Some(launch) = platform.host.as_ref().and_then(|h| h.launch.clone())
+        {
+            return Some(launch);
+        }
+        if let Some(launch) = install.host.as_ref().and_then(|h| h.launch.clone()) {
+            return Some(launch);
+        }
+    }
+    None
+}
+
+fn current_catalog_platform_key() -> &'static str {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        "macos-arm64"
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        "windows-x86_64"
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64")
+    )))]
+    {
+        "linux-x86_64"
+    }
+}
+
 /// Path to a global host's launch plan in the gateway registry directory.
 pub(crate) fn launch_plan_file(registry_dir: &Path, dcc_type: &str) -> std::path::PathBuf {
+    let key = meshy_dcc_lifecycle::application::instance_launch::plan::normalized_dcc_key(dcc_type);
     registry_dir
         .join(meshy_dcc_lifecycle::domain::start_instance::LAUNCH_PLAN_DIR_NAME)
-        .join(format!("{}.json", normalize_dcc(dcc_type)))
+        .join(format!("{key}.json"))
 }

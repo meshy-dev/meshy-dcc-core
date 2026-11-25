@@ -138,10 +138,26 @@ pub fn build_gateway_router_with_admin(
     let router = if let Some(admin_st) = admin_state {
         let debug_router = super::admin::build_v1_debug_router(admin_st.clone());
         let admin_router = super::admin::build_admin_router(admin_st.clone());
+        let redirect_target = admin_path.trim_end_matches('/').to_string();
         // nest adds the prefix; requests to e.g. `/admin/api/health` are
         // forwarded to the sub-router as `/api/health`.
+        // Also redirect `GET /?...` to `/admin?...` so callers opening
+        // `http://127.0.0.1:<port>/?tab=connectors&dcc=...` land directly in the UI.
         tracing::info!("Admin UI mounted at {admin_path}");
         router
+            .route(
+                "/",
+                routing::get(move |uri: axum::http::Uri| {
+                    let target = redirect_target.clone();
+                    async move {
+                        let dest = match uri.query() {
+                            Some(q) if !q.is_empty() => format!("{target}?{q}"),
+                            _ => target,
+                        };
+                        axum::response::Redirect::temporary(&dest)
+                    }
+                }),
+            )
             .nest(admin_path, admin_router)
             .merge(debug_router)
             .merge(marketplace_ws_router(admin_st))

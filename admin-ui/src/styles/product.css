@@ -1548,3 +1548,237 @@ button.pd-linkbtn {
     overflow-y: auto;
   }
 }
+
+
+/* ── Pending meshy-dcc://import confirmation card ───────────────────── */
+
+.pd-pending-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.pd-pending-card {
+  border: 1px solid var(--pd-line);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+}
+
+.pd-pending-card.highlight {
+  border-color: var(--pd-accent);
+}
+
+.pd-pending-head {
+  align-items: flex-start;
+  display: flex;
+  gap: 12px;
+  justify-content: space-between;
+}
+
+.pd-pending-title-wrap {
+  align-items: center;
+  display: flex;
+  gap: 12px;
+  min-width: 0;
+}
+
+.pd-pending-title {
+  align-items: center;
+  color: var(--pd-title);
+  display: flex;
+  flex-wrap: wrap;
+  font-size: 14px;
+  font-weight: 600;
+  gap: 8px;
+}
+
+.pd-pending-controls {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.pd-pending-field {
+  align-items: center;
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pd-pending-meta {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pd-pending-check {
+  align-items: center;
+  color: var(--pd-text);
+  display: inline-flex;
+  font-size: 13px;
+  gap: 8px;
+}
+
+.pd-pending-alert {
+  background: var(--pd-sub);
+  border: 1px solid var(--pd-line);
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+}
+
+.pd-pending-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pd-pending-foot {
+  align-items: center;
+  border-top: 1px solid var(--pd-line);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  justify-content: space-between;
+  padding-top: 12px;
+}
+
+/* ── Meshy Library ──────────────────────────────────────────────────── */
+
+.pd-library-auth {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  justify-content: space-between;
+  margin-bottom: 16px;
+  padding: 16px;
+}
+
+.pd-library-auth-info {
+  display: flex;
+  flex: 1 1 280px;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.pd-library-auth-title {
+  align-items: center;
+  color: var(--pd-title);
+  display: flex;
+  flex-wrap: wrap;
+  font-size: 14px;
+  font-weight: 600;
+  gap: 8px;
+}
+
+.pd-library-auth-actions {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pd-library-toolbar {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  justify-content: space-between;
+  margin-bottom: 16px;
+  padding: 12px 14px;
+}
+
+.pd-library-toolbar-group {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.pd-library-search {
+  align-items: center;
+  display: inline-flex;
+  gap: 6px;
+}
+
+.pd-library-grid {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+}
+
+.pd-library-card {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.pd-library-thumb {
+  align-items: center;
+  aspect-ratio: 4 / 3;
+  background: var(--pd-sub);
+  display: flex;
+  justify-content: center;
+  overflow: hidden;
+  width: 100%;
+}
+
+.pd-library-thumb img {
+  height: 100%;
+  object-fit: cover;
+  width: 100%;
+}
+
+.pd-library-thumb-empty {
+  color: var(--pd-muted);
+}
+
+.pd-library-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+}
+
+.pd-library-card-title {
+  color: var(--pd-title);
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pd-library-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.pd-library-card-foot {
+  margin-top: auto;
+  padding-top: 6px;
+}
+
+.pd-library-card-foot .pd-btn {
+  justify-content: center;
+  width: 100%;
+}
+
+.pd-library-pager {
+  align-items: center;
+  display: flex;
+  gap: 12px;
+  justify-content: center;
+  margin-top: 18px;
+}

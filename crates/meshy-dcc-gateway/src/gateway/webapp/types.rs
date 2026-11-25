@@ -68,6 +68,8 @@ pub struct StatusResponse {
     pub service_mode: ServiceMode,
     pub legacy_bridge_compat: bool,
     pub port_conflict_fallback: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ui_url: Option<String>,
 }
 
 /// Capabilities advertised by an import target.
@@ -150,6 +152,8 @@ pub struct TargetsResponse {
     pub protocol_version: u32,
     pub instances: Vec<WebappTarget>,
     pub installed_dccs: Vec<InstalledDccInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ui_url: Option<String>,
 }
 
 /// Disambiguation candidate returned on `409 ambiguous_instance`.

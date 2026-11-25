@@ -1271,7 +1271,8 @@ async fn run_handle_url(
     };
     use crate::application::gateway_ctrl;
     use crate::application::handle_url::{
-        HandledUrl, build_open_admin_url, parse_meshy_dcc_url, read_runtime_gateway_url,
+        HandledUrl, build_open_admin_url, build_pending_import_admin_url, enqueue_pending_import,
+        parse_meshy_dcc_url, read_runtime_gateway_url,
     };
     use crate::domain::refusal::{Refusal, RefusalKind};
 
@@ -1308,11 +1309,53 @@ async fn run_handle_url(
         }
         HandledUrl::Import(payload) => {
             if !yes {
-                if non_interactive || !std::io::stdin().is_terminal() {
+                if non_interactive {
                     return Err(Refusal::new(
                         RefusalKind::InvalidInput,
                         "confirmation_required",
                         "meshy-dcc://import requires --yes in non-interactive mode",
+                    )
+                    .with_details(serde_json::json!({
+                        "dcc": payload.dcc,
+                        "format": payload.format,
+                        "name": payload.name,
+                        "request_id": payload.request_id,
+                    }))
+                    .into());
+                }
+
+                // Prefer queueing a local confirmation card in `meshy-dcc ui` so
+                // OS protocol launches (which have no terminal stdin) and desktop
+                // users can inspect the target DCC, pick an instance, or choose
+                // Painter conflict handling before importing.
+                if let Ok(pending_id) = enqueue_pending_import(&resolved_base_url, &payload).await {
+                    let ui_url = build_pending_import_admin_url(&resolved_base_url, &pending_id);
+                    let opened = open_in_browser(&ui_url);
+                    if !opened {
+                        let _ = writer.diagnostic(&format!(
+                            "Confirm import in Meshy DCC Core: {ui_url}"
+                        ));
+                    }
+                    return Ok(serde_json::json!({
+                        "action": "import",
+                        "status": "pending_confirmation",
+                        "pending_id": pending_id,
+                        "request_id": payload.request_id,
+                        "dcc": payload.dcc,
+                        "format": payload.format,
+                        "name": payload.name,
+                        "ui_url": ui_url,
+                        "opened": opened,
+                    }));
+                }
+
+                // Fallback for gateways without `/admin/api/pending-imports`:
+                // prompt in a terminal or fail closed if no TTY is attached.
+                if !std::io::stdin().is_terminal() {
+                    return Err(Refusal::new(
+                        RefusalKind::InvalidInput,
+                        "confirmation_required",
+                        "meshy-dcc://import requires local UI confirmation or --yes",
                     )
                     .with_details(serde_json::json!({
                         "dcc": payload.dcc,

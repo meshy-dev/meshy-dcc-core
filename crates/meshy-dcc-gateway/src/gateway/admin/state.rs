@@ -42,6 +42,15 @@ pub struct AdminState {
     pub recording_subscription: Arc<Mutex<Option<u64>>>,
     /// Address of the LAN listener, when it is open.
     pub remote_listener: Option<std::net::SocketAddr>,
+    /// Bounded queue of `meshy-dcc://import` requests awaiting local confirmation in `meshy-dcc ui`.
+    #[cfg(feature = "admin")]
+    pub pending_imports: Arc<super::application::cloud::PendingImportStore>,
+    /// Tracks an in-flight OAuth 2.1 browser authorization flow initiated from `meshy-dcc ui`.
+    #[cfg(feature = "admin")]
+    pub cloud_login: Arc<super::application::cloud::CloudLoginTracker>,
+    /// Optional cloud endpoint / store directory overrides (used in hermetic tests).
+    #[cfg(feature = "admin")]
+    pub cloud_overrides: super::application::cloud::CloudAdminOverrides,
 }
 
 impl AdminState {
@@ -62,6 +71,12 @@ impl AdminState {
             recordings: crate::gateway::record_replay::RecordReplayStore::default(),
             recording_subscription: Arc::new(Mutex::new(None)),
             remote_listener: None,
+            #[cfg(feature = "admin")]
+            pending_imports: Arc::new(super::application::cloud::PendingImportStore::new()),
+            #[cfg(feature = "admin")]
+            cloud_login: Arc::new(super::application::cloud::CloudLoginTracker::default()),
+            #[cfg(feature = "admin")]
+            cloud_overrides: super::application::cloud::CloudAdminOverrides::default(),
         }
     }
 

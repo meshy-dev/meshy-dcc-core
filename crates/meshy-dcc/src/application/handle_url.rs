@@ -343,6 +343,71 @@ pub fn build_open_admin_url(gateway_base_url: &str, open: &OpenUriPayload) -> St
     base
 }
 
+/// Build the local Admin UI URL that opens the confirmation card for a queued
+/// `meshy-dcc://import` item.
+#[must_use]
+pub fn build_pending_import_admin_url(gateway_base_url: &str, pending_id: &str) -> String {
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query.append_pair("panel", "home");
+    query.append_pair("pending_import", pending_id);
+    format!(
+        "{}/admin?{}",
+        gateway_base_url.trim_end_matches('/'),
+        query.finish()
+    )
+}
+
+/// Enqueue a validated `meshy-dcc://import` request into the local gateway's
+/// pending confirmation queue so `meshy-dcc ui` can present a local confirmation card.
+pub async fn enqueue_pending_import(
+    gateway_base_url: &str,
+    payload: &ImportUriPayload,
+) -> anyhow::Result<String> {
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()?;
+    let endpoint = format!(
+        "{}/admin/api/pending-imports",
+        gateway_base_url.trim_end_matches('/')
+    );
+    let body = serde_json::json!({
+        "request_id": payload.request_id,
+        "dcc_type": payload.dcc,
+        "format": payload.format,
+        "url": payload.url,
+        "task_id": payload.task_id,
+        "name": payload.name,
+        "instance_id": payload.instance_id,
+        "conflict_policy": payload.conflict_policy,
+        "animation": payload.animation,
+        "frame_rate": payload.frame_rate,
+        "sim_ready": payload.sim_ready,
+    });
+    let resp = http
+        .post(&endpoint)
+        .header("content-type", "application/json")
+        .header("accept", "application/json")
+        .json(&body)
+        .send()
+        .await?;
+    let status = resp.status();
+    let json: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+    if !status.is_success() {
+        let message = json
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("gateway rejected pending import");
+        anyhow::bail!(
+            "gateway /admin/api/pending-imports returned HTTP {}: {message}",
+            status.as_u16()
+        );
+    }
+    json.pointer("/item/id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("gateway pending import response missing item.id"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,5 +495,59 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_runtime_gateway_url(dir.path()), None);
+    }
+
+    #[test]
+    fn builds_pending_import_admin_url_safely() {
+        let url = build_pending_import_admin_url("http://127.0.0.1:19765/", "pend-123");
+        assert_eq!(
+            url,
+            "http://127.0.0.1:19765/admin?panel=home&pending_import=pend-123"
+        );
+    }
+
+    #[tokio::test]
+    async fn enqueue_pending_import_posts_payload_to_gateway() {
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        let app = Router::new().route(
+            "/admin/api/pending-imports",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                assert_eq!(body["dcc_type"], "blender");
+                assert_eq!(body["format"], "glb");
+                assert_eq!(body["name"], "Sci-Fi Crate");
+                (
+                    StatusCode::CREATED,
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "item": {
+                            "id": "pending-abc-123",
+                            "request_id": body["request_id"],
+                        }
+                    })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let parsed = parse_meshy_dcc_url(
+            "meshy-dcc://import?v=1&dcc=blender&format=glb&url=https%3A%2F%2Fassets.meshy.ai%2Fmodels%2F1%2Fcrate.glb&name=Sci-Fi%20Crate&request_id=req-55",
+        )
+        .unwrap();
+        let HandledUrl::Import(payload) = parsed else {
+            panic!("expected import payload");
+        };
+
+        let pending_id = enqueue_pending_import(&format!("http://{addr}"), &payload)
+            .await
+            .unwrap();
+        assert_eq!(pending_id, "pending-abc-123");
+        server.abort();
     }
 }

@@ -182,6 +182,50 @@ python -m http.server 8765 --bind 127.0.0.1 --directory <builds>     # 另一个
 - 报告：`meshy-dcc report --summary "..."` 只预览；加 `--yes` 发到本地接收端；窗口里的 Report a problem 走同样流程；
   报告内容里没有本机路径、端口、PID、实例 ID、主机名。
 
+## 6.1 第三轮（0.2.4）：统一 Send To、`meshy-dcc://` 协议、`service install` 与多宿主 `meshy-import`
+
+本轮重点验证 0.2.4 新增的 `/webapp/v1/*` 隔离导入面、第一方 OAuth 2.1 + Hosted MCP（`meshy-dcc-cloud`）、`meshy-dcc ui` 云端资产库与本地确认卡、`service install` / `meshy-dcc://` HKCU 协议分发，以及 8 个新增标准化 `meshy-import` 宿主的 Windows 真机链路。
+
+> 注意：执行 `service install` 会写入当前用户的 `HKCU\Software\Classes\meshy-dcc` 与 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`。测试前先用 `--dry-run` 核对注册表计划，并在用户同意后再实装、测后执行 `meshy-dcc service uninstall` 复原。
+
+### A. `service install`、`install-cli.ps1` 与 `meshy-dcc://` HKCU 协议处理器
+
+- [ ] `scripts\install-cli.ps1` 语法与 ASCII/无 BOM 检查：
+  - PowerShell 5.1 语法解析通过；核对 `-NoService` 与 `$env:MESHY_DCC_NO_SERVICE = "1"` 均跳过 `service install`。
+- [ ] `meshy-dcc --output json service install --dry-run`：
+  - 核对计划包含 `HKCU\Software\Classes\meshy-dcc`（含 `URL Protocol` 空值与 `shell\open\command` -> `"<exe>" handle-url "%1"`）以及 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\MeshyDccGateway`（`"<exe>" gateway --daemon`）。
+- [ ] 经用户确认后执行 `meshy-dcc service install` 与 `meshy-dcc --output json service status`：
+  - 确认 `url_handler.registered == true` 且 `startup.registered == true`；
+  - 用 `reg query HKCU\Software\Classes\meshy-dcc\shell\open\command` 确认带空格路径的引号包裹无误。
+- [ ] 协议拉起与本地确认卡（不花费 Meshy credits，可使用指向本地回环测试文件的白名单域名覆盖 `MESHY_DCC_ALLOWED_ASSET_HOSTS=127.0.0.1` 仅用于隔离测试，或使用已有 Meshy CDN 测试模型 URL）：
+  - `Start-Process "meshy-dcc://open?tab=connectors&dcc=blender"` → 浏览器打开 `/admin?tab=connectors&dcc=blender`，且页面自动落到 Connectors 面板；
+  - `Start-Process "meshy-dcc://import?v=1&dcc=substance3d_painter&format=glb&url=<允许的URL>&name=TestAsset&conflict_policy=ask"` → 自动读取 `gateway.json` 确认网关存活，写入 `/admin/api/pending-imports`，打开 `meshy-dcc ui` 并在顶部展示 **Confirm Send To Import** 确认卡；
+  - 在确认卡中测试 **Cancel**（确认未发起导入且队列清空），再次触发后测试 **Confirm & Import**（验证实例选择、自动启动确认、冲突策略与导入读回）；
+  - 安全拒绝：`meshy-dcc handle-url "meshy-dcc://import?v=1&dcc=blender&format=glb&url=https%3A%2F%2Fevil.example%2Fbad.glb"` 与 `javascript:alert(1)` 均在启动网关前即被拒绝并返回非零退出码。
+- [ ] `meshy-dcc service uninstall` 与 `service status`：
+  - 确认 `HKCU\Software\Classes\meshy-dcc` 与 `Run\MeshyDccGateway` 已干净移除，`installed == false`。
+
+### B. `meshy-dcc ui` OAuth 2.1 状态与 Meshy Library
+
+- [ ] 打开 `meshy-dcc ui`（`http://127.0.0.1:<端口>/admin`），在 **Settings** 与 **Meshy Library** 页确认未登录状态正常显示，且四种语言（`en` / `zh-CN` / `ja` / `ko`）无截断、无缺失文案。
+- [ ] 网络响应审查：`GET /admin/api/cloud/auth/status`、`GET /admin/api/pending-imports` 在本机返回 200，**不包含** `access_token`、`refresh_token`、`MESHY_API_KEY` 或 `store_path`；从非回环地址访问返回 `403 local_only`。
+- [ ] 若用户允许登录测试账号：点击 **Sign in with Meshy**（PKCE 回环）或运行 `meshy-dcc auth login`，确认页面自动刷新为 **Signed in**，**Meshy Library** 列出云端任务，选择已连接 DCC 实例点击 **Send to <DCC>** 走 `/webapp/v1/import` 完成导入与读回，随后点击 **Sign out** 确认凭据清除。
+
+### C. 多宿主 `meshy-import` 与 `/webapp/v1/import` Windows 真机检查表
+
+除继续走第 5 节的 6 步基本验收外，对以下 8 个宿主逐一验证 `capabilities.meshy_import` 声明、`GET /webapp/v1/targets` 发现结果与 `POST /webapp/v1/import`（含 Unicode 文件名与导入读回）：
+
+| 宿主 | `GET /webapp/v1/targets` 与 `meshy-import` 重点检查项 | 专项回归点 |
+|---|---|---|
+| **Substance 3D Painter** | 声明 `supports_project_open_options: true`，支持 `glb`/`fbx`/`obj` | 1) 空会话导入 GLB/FBX 成功并读回；2) 已有打开工程且 `conflict_policy: "ask"` 时，`/webapp/v1/jobs/{id}` 返回 `status: "needs_action"`，通过 `POST /webapp/v1/jobs/{id}/resolve` 分别验证 `close_and_new` 与 `import_resource`（无需重下资产）；3) 中文文件名导入后材质与层栈读回正确 |
+| **3ds Max** | 声明 `fbx`/`obj`、`accepts_animation: true` | Physical Material PBR 贴图接线核对 glTF ORM 通道（G=roughness、B=metalness），OCIO 数据贴图 Raw/gamma 1.0，法线强度 1.0；Unicode 节点命名安全；读回 `imported_objects` 与 `materials` |
+| **Maya** | 声明 `fbx`/`glb`/`obj`、`accepts_animation: true` | `standardSurface` PBR 材质接线核对（G=roughness、B=metalness，BaseColor sRGB，Normal Raw）；Unicode 节点命名安全；场景读回 `imported_objects` 与 `materials` |
+| **ZBrush** | 声明 `obj`、`accepts_animation: false` | 1) 静态 OBJ 导入建 SubTool 并读回；2) 传入 `animation: true` 时显式拒绝并返回清晰错误（不静默降级）；3) 记录启动模态 Note / 签名状态 |
+| **Houdini** | 声明 `glb`/`fbx`/`obj`、`accepts_animation: true` | 创建 OBJ/SOP 几何导入节点与材质接线，多材质与贴图读回如实报告 `imported_objects` 与 `materials`；确认 `HOME` / `HOUDINI_USER_PREF_DIR` 隔离无污染 |
+| **FreeCAD** | 声明 `glb`/`stl`/`obj`、`accepts_animation: false` | 导入网格生成 `Mesh::Feature`（活动文档或新建文档），中文路径与文件名正常，非零退出不覆盖用户文件，读回顶点数/面数 |
+| **OpenSCAD** | 声明 `stl`/`obj`/`glb`、`accepts_animation: false` | 资产安全暂存到项目工作区（拒绝路径穿越/符号链接逃逸），正确生成 `import(...)` 引用并读回场景状态 |
+| **Material Maker** | 声明 `glb`/`obj`（及 PBR 贴图集暂存）、`accepts_animation: false` | 暂存到当前材质工作区并读回节点/资源状态，确认无 `WinError 32` 临时文件句柄占用 |
+
 ## 7. 产出
 
 - 问题：能修的在 `windows/<主题>` 分支修并加测试；修不了的写清复现步骤。

@@ -1,12 +1,15 @@
 param(
     [string] $Version = $env:MESHY_DCC_VERSION,
-    [string] $InstallDir = $env:MESHY_DCC_INSTALL_DIR
+    [string] $InstallDir = $env:MESHY_DCC_INSTALL_DIR,
+    [switch] $NoService
 )
 
 # Installs meshy-dcc and its gateway from the Meshy CDN, or from the GitHub
 # Release when the CDN cannot be reached (meshy.ai is not reachable everywhere):
 # checks the release manifest's URLs and SHA-256 digests before replacing an
-# existing meshy-dcc, then installs the meshy-dcc Skill for the agents it finds.
+# existing meshy-dcc, installs the meshy-dcc Skill for the agents it finds, and
+# registers the HKCU meshy-dcc:// URL handler and startup service (unless
+# -NoService or MESHY_DCC_NO_SERVICE=1 is set).
 # A download that fails moves on to the next source; a failed check stops.
 
 $ErrorActionPreference = "Stop"
@@ -179,6 +182,19 @@ $skill = Start-Process -FilePath $cli -ArgumentList @(
 ) -Wait -PassThru -NoNewWindow
 if ($skill.ExitCode -ne 0) {
     Write-Warning "The meshy-dcc Skill was not installed for every agent; run: meshy-dcc agent-skill"
+}
+
+$skipService = $NoService.IsPresent -or ($env:MESHY_DCC_NO_SERVICE -in @("1", "true", "TRUE", "yes", "YES"))
+if ($skipService) {
+    Write-Host "Skipping background service and meshy-dcc:// registration (-NoService / MESHY_DCC_NO_SERVICE=1)."
+} else {
+    Write-Host "Registering the background gateway service and meshy-dcc:// URL handler:"
+    $svc = Start-Process -FilePath $cli -ArgumentList @(
+        "--output", "human", "service", "install"
+    ) -Wait -PassThru -NoNewWindow
+    if ($svc.ExitCode -ne 0) {
+        Write-Warning "Could not register the background service automatically; run: meshy-dcc service install"
+    }
 }
 
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")

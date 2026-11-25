@@ -53,6 +53,14 @@ fn bad_request(code: &str, message: impl Into<String>) -> Response {
     err_response(StatusCode::BAD_REQUEST, WebappErrorResponse::new(code, message))
 }
 
+fn gateway_ui_url(state: &WebappState) -> Option<String> {
+    let port = state.gateway.own_port;
+    if port == 0 {
+        return None;
+    }
+    Some(format!("http://127.0.0.1:{port}/admin"))
+}
+
 /// `GET /webapp/v1/status`
 pub async fn handle_status(State(state): State<WebappState>) -> Response {
     let payload = StatusResponse {
@@ -61,6 +69,7 @@ pub async fn handle_status(State(state): State<WebappState>) -> Response {
         service_mode: state.service_mode(),
         legacy_bridge_compat: state.legacy_executor.is_enabled(),
         port_conflict_fallback: state.port_conflict_fallback(),
+        ui_url: gateway_ui_url(&state),
     };
     (StatusCode::OK, Json(payload)).into_response()
 }
@@ -73,6 +82,7 @@ pub async fn handle_targets(State(state): State<WebappState>) -> Response {
         protocol_version: WEBAPP_PROTOCOL_VERSION,
         instances,
         installed_dccs,
+        ui_url: gateway_ui_url(&state),
     };
     (StatusCode::OK, Json(payload)).into_response()
 }

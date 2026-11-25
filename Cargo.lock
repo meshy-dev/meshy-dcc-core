@@ -3178,6 +3178,7 @@ dependencies = [
  "meshy-dcc-actions",
  "meshy-dcc-attestation",
  "meshy-dcc-catalog",
+ "meshy-dcc-cloud",
  "meshy-dcc-db",
  "meshy-dcc-gateway-admin",
  "meshy-dcc-gateway-core",

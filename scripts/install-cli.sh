@@ -14,6 +14,7 @@ case "${MESHY_DCC_NO_MODIFY_PATH:-}" in
     "" | 0 | [Ff][Aa][Ll][Ss][Ee] | [Nn][Oo] | [Oo][Ff][Ff]) NO_MODIFY_PATH="" ;;
     *) NO_MODIFY_PATH=1 ;;
 esac
+NO_SERVICE="${MESHY_DCC_NO_SERVICE:-0}"
 
 usage() {
     cat <<'EOF'
@@ -21,12 +22,13 @@ Install meshy-dcc and its gateway from the Meshy CDN, or from the GitHub
 Release when the CDN cannot be reached.
 
 Usage:
-  install-cli.sh [--version 0.2.0] [--install-dir ~/.local/bin] [--no-modify-path]
+  install-cli.sh [--version 0.2.0] [--install-dir ~/.local/bin] [--no-modify-path] [--no-service]
 
 Download this script first, inspect it, then run the local file.
 The installer checks the release manifest's URLs and SHA-256 digests before
-replacing an existing meshy-dcc, then installs the meshy-dcc Skill for the
-agents it finds (Claude Code, Codex).
+replacing an existing meshy-dcc, installs the meshy-dcc Skill for the agents
+it finds (Claude Code, Codex), and registers the local background service and
+meshy-dcc:// URL handler (unless --no-service or MESHY_DCC_NO_SERVICE=1).
 
 When the install directory is not on PATH, the installer adds it in ~/.zshrc
 ($ZDOTDIR/.zshrc when set) or ~/.bash_profile, by SHELL; --no-modify-path
@@ -36,6 +38,7 @@ Environment:
   MESHY_DCC_VERSION         Release version, default latest
   MESHY_DCC_INSTALL_DIR     Install directory, default ~/.local/bin
   MESHY_DCC_NO_MODIFY_PATH  1 leaves shell profiles unchanged, as --no-modify-path
+  MESHY_DCC_NO_SERVICE      1 skips `meshy-dcc service install`, as --no-service
 EOF
 }
 
@@ -71,6 +74,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --no-modify-path)
             NO_MODIFY_PATH=1
+            shift
+            ;;
+        --no-service)
+            NO_SERVICE=1
             shift
             ;;
         -h|--help)
@@ -271,6 +278,17 @@ printf 'Installed verified meshy-dcc %s to %s\n' "$REQUESTED_VERSION" "$INSTALL_
 echo "Installing the meshy-dcc Skill for the agents on this computer:"
 "$TARGET" --output human agent-skill --execute \
     || echo "The meshy-dcc Skill was not installed for every agent; run: meshy-dcc agent-skill" >&2
+
+case "$NO_SERVICE" in
+    1|true|TRUE|yes|YES)
+        echo "Skipping background service and meshy-dcc:// registration (--no-service / MESHY_DCC_NO_SERVICE=1)."
+        ;;
+    *)
+        echo "Registering the background gateway service and meshy-dcc:// URL handler:"
+        "$TARGET" --output human service install \
+            || echo "Could not register the background service automatically; run: meshy-dcc service install" >&2
+        ;;
+esac
 
 # Like the Windows installer, which adds it to the user PATH.
 case "${SHELL:-}" in

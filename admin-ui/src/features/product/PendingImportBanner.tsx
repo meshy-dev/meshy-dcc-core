@@ -1,0 +1,380 @@
+import { useEffect, useMemo, useState } from 'react';
+
+import type { Panel } from '../../admin-types';
+import { readPendingImportIdFromUrl } from '../../navigation';
+import {
+  errorMessage,
+  pollWebappJobUntilSettled,
+  resolveWebappJob,
+  submitWebappImport,
+  useConfirmPendingImport,
+  useDismissPendingImport,
+  usePendingImportsQuery,
+  useWebappTargets,
+  type PendingImportItem,
+  type WebappCandidateInstance,
+  type WebappJobStatus,
+} from './api';
+import { dccName } from './catalog';
+import { DccLogo, Tag, type T } from './ui';
+
+type ImportPhase =
+  | { kind: 'idle' }
+  | { kind: 'running'; stage: string }
+  | { kind: 'ambiguous'; message: string; candidates: WebappCandidateInstance[] }
+  | { kind: 'confirm_launch'; message: string }
+  | { kind: 'needs_action'; jobId: string; message: string }
+  | { kind: 'ok'; message: string }
+  | { kind: 'error'; message: string };
+
+function PendingImportCard(props: {
+  t: T;
+  item: PendingImportItem;
+  highlighted: boolean;
+  onNavigate: (panel: Panel) => void;
+}) {
+  const { t, item } = props;
+  const targetsQuery = useWebappTargets(true);
+  const confirmMutation = useConfirmPendingImport();
+  const dismissMutation = useDismissPendingImport();
+
+  const matchingInstances = useMemo(
+    () => (targetsQuery.data?.instances ?? []).filter((inst) => inst.dcc_type === item.dcc_type),
+    [targetsQuery.data?.instances, item.dcc_type],
+  );
+  const installedInfo = useMemo(
+    () => (targetsQuery.data?.installed_dccs ?? []).find((d) => d.dcc_type === item.dcc_type),
+    [targetsQuery.data?.installed_dccs, item.dcc_type],
+  );
+
+  const [selectedInstance, setSelectedInstance] = useState(item.instance_id ?? '');
+  const [conflictPolicy, setConflictPolicy] = useState(item.conflict_policy ?? 'ask');
+  const [autoLaunch, setAutoLaunch] = useState(false);
+  const [phase, setPhase] = useState<ImportPhase>({ kind: 'idle' });
+
+  useEffect(() => {
+    if (!selectedInstance && matchingInstances.length === 1) {
+      setSelectedInstance(matchingInstances[0].instance_id);
+    }
+  }, [matchingInstances, selectedInstance]);
+
+  const showConflictPolicy =
+    item.dcc_type === 'substance3d_painter' ||
+    matchingInstances.some((inst) => inst.import_contract.supports_project_open_options) ||
+    Boolean(item.conflict_policy);
+
+  const dccLabel = dccName(item.dcc_type);
+  const assetLabel = item.name || item.task_id || t('product.pendingImport.unnamedAsset');
+  const formatLabel = (item.format || 'glb').toUpperCase();
+
+  async function runImport(overrides?: { instanceId?: string; autoLaunchConfirmed?: boolean }) {
+    setPhase({ kind: 'running', stage: t('product.pendingImport.stage.preparing') });
+    try {
+      const effectiveInstanceId = overrides?.instanceId ?? (selectedInstance || undefined);
+      const effectiveAutoLaunch = overrides?.autoLaunchConfirmed ?? autoLaunch;
+
+      const confirmed = await confirmMutation.mutateAsync({
+        id: item.id,
+        instance_id: effectiveInstanceId,
+        conflict_policy: showConflictPolicy ? conflictPolicy : undefined,
+        auto_launch_confirmed: effectiveAutoLaunch,
+      });
+
+      const submission = await submitWebappImport(confirmed.import_request);
+      if ('conflict' in submission) {
+        const { conflict } = submission;
+        if (conflict.code === 'ambiguous_instance' && conflict.candidates && conflict.candidates.length > 0) {
+          setPhase({
+            kind: 'ambiguous',
+            message: conflict.message,
+            candidates: conflict.candidates,
+          });
+          return;
+        }
+        if (conflict.code === 'host_not_running' && conflict.can_auto_launch) {
+          setPhase({ kind: 'confirm_launch', message: conflict.message });
+          return;
+        }
+        setPhase({ kind: 'error', message: conflict.message });
+        return;
+      }
+
+      setPhase({ kind: 'running', stage: submission.accepted.stage || t('product.pendingImport.stage.importing') });
+      const finalJob: WebappJobStatus = await pollWebappJobUntilSettled(
+        submission.accepted.job_id,
+        (job) => {
+          if (job.stage) setPhase({ kind: 'running', stage: job.stage });
+        },
+      );
+
+      if (finalJob.status === 'needs_action') {
+        setPhase({
+          kind: 'needs_action',
+          jobId: finalJob.job_id,
+          message: finalJob.message || t('product.pendingImport.painterConflict'),
+        });
+        return;
+      }
+      if (finalJob.status === 'ok') {
+        await dismissMutation.mutateAsync(item.id);
+        setPhase({
+          kind: 'ok',
+          message: t('product.pendingImport.imported', { asset: assetLabel, app: dccLabel }),
+        });
+        return;
+      }
+      setPhase({
+        kind: 'error',
+        message: finalJob.message || t('product.pendingImport.failed'),
+      });
+    } catch (err) {
+      setPhase({ kind: 'error', message: errorMessage(err) });
+    }
+  }
+
+  async function resolvePainterConflict(policy: 'close_and_new' | 'import_resource') {
+    if (phase.kind !== 'needs_action') return;
+    const { jobId } = phase;
+    setPhase({ kind: 'running', stage: t('product.pendingImport.stage.importing') });
+    try {
+      await resolveWebappJob(jobId, policy);
+      const finalJob = await pollWebappJobUntilSettled(jobId, (job) => {
+        if (job.stage) setPhase({ kind: 'running', stage: job.stage });
+      });
+      if (finalJob.status === 'ok') {
+        await dismissMutation.mutateAsync(item.id);
+        setPhase({
+          kind: 'ok',
+          message: t('product.pendingImport.imported', { asset: assetLabel, app: dccLabel }),
+        });
+        return;
+      }
+      setPhase({ kind: 'error', message: finalJob.message || t('product.pendingImport.failed') });
+    } catch (err) {
+      setPhase({ kind: 'error', message: errorMessage(err) });
+    }
+  }
+
+  const busy = phase.kind === 'running' || confirmMutation.isPending || dismissMutation.isPending;
+
+  return (
+    <div
+      className={props.highlighted ? 'pd-card round pd-pending-card highlight' : 'pd-card round pd-pending-card'}
+      role="region"
+      aria-label={t('product.pendingImport.title')}
+    >
+      <div className="pd-pending-head">
+        <div className="pd-pending-title-wrap">
+          <DccLogo dccType={item.dcc_type} name={dccLabel} size={24} />
+          <div>
+            <div className="pd-pending-title">
+              {t('product.pendingImport.title')}
+              <Tag tone="info">{formatLabel}</Tag>
+            </div>
+            <p className="pd-note">
+              {t('product.pendingImport.summary', {
+                asset: assetLabel,
+                app: dccLabel,
+                source: item.source_host || item.task_id || 'meshy.ai',
+              })}
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          className="pd-btn sm secondary"
+          disabled={busy}
+          onClick={() => dismissMutation.mutate(item.id)}
+        >
+          {t('product.action.cancel')}
+        </button>
+      </div>
+
+      <div className="pd-pending-controls">
+        {matchingInstances.length > 1 ? (
+          <label className="pd-pending-field">
+            <span className="pd-note">{t('product.pendingImport.instanceLabel')}</span>
+            <select
+              className="pd-select"
+              value={selectedInstance}
+              disabled={busy}
+              onChange={(e) => setSelectedInstance(e.target.value)}
+            >
+              <option value="">{t('product.pendingImport.selectInstance')}</option>
+              {matchingInstances.map((inst) => (
+                <option key={inst.instance_id} value={inst.instance_id}>
+                  {inst.display_name} ({inst.instance_short})
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : matchingInstances.length === 1 ? (
+          <div className="pd-pending-meta">
+            <Tag tone="ok" dot>
+              {matchingInstances[0].display_name} ({matchingInstances[0].instance_short})
+            </Tag>
+          </div>
+        ) : installedInfo?.installed ? (
+          installedInfo.per_project ? (
+            <p className="pd-note">{t('product.pendingImport.perProjectHint', { app: dccLabel })}</p>
+          ) : installedInfo.can_auto_launch ? (
+            <label className="pd-pending-check">
+              <input
+                type="checkbox"
+                checked={autoLaunch}
+                disabled={busy}
+                onChange={(e) => setAutoLaunch(e.target.checked)}
+              />
+              <span>{t('product.pendingImport.autoLaunchCheck', { app: dccLabel })}</span>
+            </label>
+          ) : (
+            <p className="pd-note">{t('product.pendingImport.notRunningHint', { app: dccLabel })}</p>
+          )
+        ) : (
+          <div className="pd-pending-meta">
+            <span className="pd-note">{t('product.pendingImport.notInstalledHint', { app: dccLabel })}</span>
+            <button type="button" className="pd-btn sm secondary" onClick={() => props.onNavigate('connectors')}>
+              {t('product.nav.connectors')}
+            </button>
+          </div>
+        )}
+
+        {showConflictPolicy ? (
+          <label className="pd-pending-field">
+            <span className="pd-note">{t('product.pendingImport.conflictPolicyLabel')}</span>
+            <select
+              className="pd-select"
+              value={conflictPolicy}
+              disabled={busy}
+              onChange={(e) => setConflictPolicy(e.target.value)}
+            >
+              <option value="ask">{t('product.pendingImport.policy.ask')}</option>
+              <option value="close_and_new">{t('product.pendingImport.policy.closeAndNew')}</option>
+              <option value="import_resource">{t('product.pendingImport.policy.importResource')}</option>
+            </select>
+          </label>
+        ) : null}
+      </div>
+
+      {phase.kind === 'ambiguous' ? (
+        <div className="pd-pending-alert">
+          <p className="pd-note">{phase.message}</p>
+          <div className="pd-pending-actions">
+            {phase.candidates.map((cand) => (
+              <button
+                key={cand.instance_id}
+                type="button"
+                className="pd-btn sm primary"
+                disabled={busy}
+                onClick={() => {
+                  setSelectedInstance(cand.instance_id);
+                  void runImport({ instanceId: cand.instance_id });
+                }}
+              >
+                {cand.display_name} ({cand.instance_short})
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      {phase.kind === 'confirm_launch' ? (
+        <div className="pd-pending-alert">
+          <p className="pd-note">{phase.message}</p>
+          <div className="pd-pending-actions">
+            <button
+              type="button"
+              className="pd-btn sm primary"
+              disabled={busy}
+              onClick={() => {
+                setAutoLaunch(true);
+                void runImport({ autoLaunchConfirmed: true });
+              }}
+            >
+              {t('product.pendingImport.launchAndImport', { app: dccLabel })}
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {phase.kind === 'needs_action' ? (
+        <div className="pd-pending-alert">
+          <p className="pd-note">{phase.message}</p>
+          <div className="pd-pending-actions">
+            <button
+              type="button"
+              className="pd-btn sm primary"
+              disabled={busy}
+              onClick={() => void resolvePainterConflict('close_and_new')}
+            >
+              {t('product.pendingImport.policy.closeAndNew')}
+            </button>
+            <button
+              type="button"
+              className="pd-btn sm secondary"
+              disabled={busy}
+              onClick={() => void resolvePainterConflict('import_resource')}
+            >
+              {t('product.pendingImport.policy.importResource')}
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {phase.kind === 'error' ? <p className="pd-error">{phase.message}</p> : null}
+      {phase.kind === 'ok' ? <Tag tone="ok">{phase.message}</Tag> : null}
+
+      <div className="pd-pending-foot">
+        {phase.kind === 'running' ? (
+          <Tag tone="info">{phase.stage}</Tag>
+        ) : (
+          <span className="pd-note">{t('product.pendingImport.localConfirmHint')}</span>
+        )}
+        <button
+          type="button"
+          className="pd-btn primary"
+          disabled={busy || (matchingInstances.length > 1 && !selectedInstance)}
+          onClick={() => void runImport()}
+        >
+          {busy ? t('product.pendingImport.importing') : t('product.pendingImport.confirm')}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/// Renders local confirmation cards whenever `meshy-dcc handle-url "meshy-dcc://import?..."`
+/// queues an incoming asset import request.
+export function PendingImportBanner({
+  t,
+  local,
+  onNavigate,
+}: {
+  t: T;
+  local: boolean;
+  onNavigate: (panel: Panel) => void;
+}) {
+  const pendingQuery = usePendingImportsQuery(local);
+  const highlightedId = readPendingImportIdFromUrl();
+  const items = useMemo(() => {
+    const raw = pendingQuery.data?.items ?? [];
+    if (!highlightedId) return raw;
+    return [...raw].sort((a, b) => (a.id === highlightedId ? -1 : b.id === highlightedId ? 1 : 0));
+  }, [pendingQuery.data?.items, highlightedId]);
+
+  if (!local || items.length === 0) return null;
+
+  return (
+    <div className="pd-pending-stack">
+      {items.map((item) => (
+        <PendingImportCard
+          key={item.id}
+          t={t}
+          item={item}
+          highlighted={item.id === highlightedId}
+          onNavigate={onNavigate}
+        />
+      ))}
+    </div>
+  );
+}
