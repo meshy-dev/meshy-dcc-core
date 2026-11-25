@@ -858,7 +858,7 @@ pub(crate) fn sanitize_filename_component(raw: &str, fallback: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            if ch.is_alphanumeric() || ch == '-' || ch == '_' {
                 ch
             } else {
                 '_'
