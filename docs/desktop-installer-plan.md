@@ -1,6 +1,6 @@
 # Meshy DCC Core — Phase 3 Signed Desktop Installer Technical Plan
 
-**Status**: Stage 1 built in 0.3.0 (section 0): the macOS app and disk image and the Windows per-user installer, built and published by the release workflow. The tray / menu-bar shell and Windows signing are still planned; macOS signing waits for its secrets.  
+**Status**: Stage 1 built in 0.3.0 (section 0): the macOS app and disk image and the Windows per-user installer, the Windows one published by the release workflow. The tray / menu-bar shell, Windows signing and the signed macOS release are still planned.  
 **Targets**: macOS (Apple Silicon / Universal2 signed & notarized `.dmg`) and Windows x64 (Authenticode-signed `.exe` / `.msi`)  
 **Product Goal**: Zero-terminal installation, persistent system tray / menu-bar presence, native `meshy-dcc://` protocol handling, and signed silent auto-updates without sacrificing Core's single-version-line or security invariants.
 
@@ -20,8 +20,8 @@ Stage 1 gives artists a download that sets everything up without a terminal. It 
 | Start at sign-in | LaunchAgent `ai.meshy.dcc.gateway` | `HKCU\...\Run\MeshyDccGateway` through the launcher |
 | Gateway lifetime | `gateway --daemon --gateway-persist`: keeps running with no DCC app connected | the same |
 | Signing | Developer ID + hardened runtime + notarization when credentials are given; ad hoc otherwise | not signed yet |
-| Release | `macos-installer` job, only once signing is set up (below) | built in the `build` job |
-| Published as | GitHub Release and CDN: `meshy-dcc-installer-macos-arm64.dmg` | GitHub: `meshy-dcc-installer-windows-x86_64.exe`; CDN: `meshy-dcc-installer-windows-x64.exe` |
+| Release | not yet: signed where Meshy's Apple credentials are kept (below) | built in the `build` job |
+| Published as | `meshy-dcc-installer-macos-arm64.dmg`, once signed | GitHub: `meshy-dcc-installer-windows-x86_64.exe`; CDN: `meshy-dcc-installer-windows-x64.exe` |
 
 Decisions:
 
@@ -33,11 +33,12 @@ Decisions:
 - **Windows installer steps:** stop an earlier gateway, replace the files (a file in use is renamed), run `service install`, add the folder to the user PATH, add a Start menu shortcut (`launcher ui`) and an uninstall entry, then start the gateway. The finish page offers to open the window. Uninstalling reverses each step and keeps `~\.meshy-dcc`.
 - **The service's gateway is persistent.** Without `--gateway-persist` the gateway stops 30 s after the last DCC app disconnects, and Send To from the website would find nothing listening. `service install` also restarts a standalone gateway of another version (an earlier install's) onto what it installed; a gateway a DCC app hosts is left alone.
 - **The CLI install gets the launcher too.** On Windows the update manifest lists `meshy-dcc-launcher`, and `install.ps1` installs it next to the CLI before `service install`, so a CLI install also opens no console window. `meshy-dcc update` does not replace the launcher; it changes rarely, and the installer or `install.ps1` refreshes it.
-- **Release wiring.** The `build` job builds both installers; the Windows one ships from there. The ad hoc signed macOS one stays a run artifact, because an unnotarized app downloaded from the web is blocked by Gatekeeper. The `macos-installer` job signs with Developer ID, notarizes and staples the app and the disk image; it runs only when the repository variable `MACOS_INSTALLER_SIGNING` is `on`, reading the certificate and the notary key from AWS Secrets Manager (format in `scripts/release/aws/setup.sh`). Until then a release goes out without a macOS installer. Both installers get build provenance. The website links to `https://github.com/meshy-dev/meshy-dcc-core/releases/latest/download/<name>`.
+- **Release wiring.** The `build` job builds both installers; the Windows one ships from there, with build provenance. The ad hoc signed macOS one stays a run artifact, because an unnotarized app downloaded from the web is blocked by Gatekeeper. The website links to `https://github.com/meshy-dev/meshy-dcc-core/releases/latest/download/<name>`.
+- **Apple credentials are not copied.** Meshy's Developer ID certificate and App Store Connect key stay in the one release pipeline that already holds them, and are used only there. This repository's release workflow holds no Apple credential. The macOS installer is signed and notarized in that pipeline from this repository's released, attested binaries (`build_macos_app.sh --sign` with the notary key does the signing steps).
 
 Open in stage 1:
 
-- **macOS signing secrets.** macOS signing reuses Meshy's existing Developer ID certificate and App Store Connect key. Someone with access exports a `.p12` and the `.p8` key into the two secrets, an AWS administrator applies `scripts/release/aws/setup.sh` (the role gains read access to them), and `MACOS_INSTALLER_SIGNING` is set to `on`. Notarization has not run with real credentials yet.
+- **Signed macOS release.** The signing job in the pipeline that holds the Apple credentials, and where its disk image is published, are still to be set up with that pipeline's owners. Notarization has not run with real credentials yet.
 - **Windows signing.** No route yet; see 4.3.
 - **Windows real-host check:** `docs/windows-validation.md` 6.2.
 
@@ -172,7 +173,7 @@ Signed Desktop Shell (Menu Bar / System Tray + Native URL Handler)
 - [x] Add `scripts/release/build_macos_app.sh` (`.app` assembly, `codesign`, `.dmg`, `notarytool`, `stapler`, `spctl` gate). Notarization runs when credentials are given; it has not run with real credentials yet.
 - [x] Add `scripts/release/build_windows_installer.sh` (NSIS; see section 0). Not done: `signtool` signing and the `signtool verify /pa` gate, which wait for a signing route.
 - [ ] Extend `scripts/release/scrub_artifacts.py` to scan desktop shell binaries for build-host paths.
-- [x] Extend `.github/workflows/release.yml` to build, sign, notarize and publish the `.dmg` and the `.exe` with the CLI binaries to the GitHub Release and `cdn.meshy.ai` (section 0). Not done: Windows signing, and a first run with the macOS signing secrets.
+- [x] Extend `.github/workflows/release.yml` to build both installers and publish the `.exe` with the CLI binaries to the GitHub Release and `cdn.meshy.ai` (section 0). Not done: Windows signing; signing and publishing the `.dmg` where the Apple credentials are kept.
 
 ### Milestone P3-C: Real-Machine Verification Gates (Before Public GA)
 - [ ] **macOS clean VM**: Download `.dmg` from HTTPS (with `com.apple.quarantine` xattr), verify zero Gatekeeper warnings, launch app, click `meshy-dcc://open?tab=connectors` and `meshy-dcc://import?...` from Safari and Chrome, verify Confirmation Card appears and imports into Blender.
