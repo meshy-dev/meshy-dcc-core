@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Release build for this machine's platform: the CLI, the gateway and the core
-# wheel, with the `dist` profile and no paths of the build machine inside.
+# Release build for this machine's platform: the CLI, the gateway (and on
+# Windows the launcher) and the core wheel, with the `dist` profile and no
+# paths of the build machine inside.
 #
 #   scripts/release/build_release.sh [out_dir]      (default: dist/release)
 set -euo pipefail
@@ -43,7 +44,17 @@ else
     uvx --from 'maturin>=1.0,<2.0' maturin build --profile dist --out "$out"
 fi
 
-cargo build --profile dist -p meshy-dcc -p meshy-dcc-server
-cp "target/dist/meshy-dcc$exe" "target/dist/meshy-dcc-server$exe" "$out/"
+# Windows also gets meshy-dcc-launcher.exe, which runs the link handler and
+# the startup entry without a console window.
+packages=(-p meshy-dcc -p meshy-dcc-server)
+binaries=(meshy-dcc meshy-dcc-server)
+if [[ -n "$exe" ]]; then
+    packages+=(-p meshy-dcc-launcher)
+    binaries+=(meshy-dcc-launcher)
+fi
+cargo build --profile dist "${packages[@]}"
+for binary in "${binaries[@]}"; do
+    cp "target/dist/$binary$exe" "$out/"
+done
 
 "$python" scripts/release/scrub_artifacts.py "$repo" "$out"

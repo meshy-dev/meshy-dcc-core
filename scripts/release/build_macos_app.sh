@@ -151,7 +151,17 @@ mkdir -p "$STAGE"
 /usr/bin/ditto "$APP" "$STAGE/$APP_NAME.app"
 ln -s /Applications "$STAGE/Applications"
 rm -f "$DMG"
-/usr/bin/hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG" >/dev/null
+# hdiutil now and then fails with "Resource busy" on CI runners; retry.
+for attempt in 1 2 3; do
+    if /usr/bin/hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG" >/dev/null; then
+        break
+    fi
+    if [ "$attempt" = 3 ]; then
+        echo "error: hdiutil could not create $DMG" >&2
+        exit 1
+    fi
+    sleep 5
+done
 
 if [ "$IDENTITY" != "-" ]; then
     /usr/bin/codesign --force --timestamp --sign "$IDENTITY" "$DMG"

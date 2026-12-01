@@ -192,8 +192,11 @@ python -m http.server 8765 --bind 127.0.0.1 --directory <builds>     # 另一个
 
 - [ ] `scripts\install-cli.ps1` 语法与 ASCII/无 BOM 检查：
   - PowerShell 5.1 语法解析通过；核对 `-NoService` 与 `$env:MESHY_DCC_NO_SERVICE = "1"` 均跳过 `service install`。
+  - 安装后 `~\.local\bin` 里除了 `meshy-dcc.exe`、`meshy-dcc-server.exe`，还有 `meshy-dcc-launcher.exe`（清单里列出、校验过 sha256）。
+  - 已有旧版本 gateway 在运行时再跑一次安装：输出的 `gateway_restart.status` 是 `restarted`，`meshy-dcc gateway status` 显示新版本。
 - [ ] `meshy-dcc --output json service install --dry-run`：
-  - 核对计划包含 `HKCU\Software\Classes\meshy-dcc`（含 `URL Protocol` 空值与 `shell\open\command` -> `"<exe>" handle-url "%1"`）以及 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\MeshyDccGateway`（`"<exe>" gateway --daemon`）。
+  - 核对计划包含 `HKCU\Software\Classes\meshy-dcc`（含 `URL Protocol` 空值与 `shell\open\command` -> `"<exe>" handle-url "%1"`）以及 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\MeshyDccGateway`（`"<exe>" gateway --daemon --gateway-persist`）。
+  - `<exe>` 是 CLI 旁边的 `meshy-dcc-launcher.exe`（`install-cli.ps1` 会装上它）；没有启动器时才是 `meshy-dcc.exe`。
 - [ ] 经用户确认后执行 `meshy-dcc service install` 与 `meshy-dcc --output json service status`：
   - 确认 `url_handler.registered == true` 且 `startup.registered == true`；
   - 用 `reg query HKCU\Software\Classes\meshy-dcc\shell\open\command` 确认带空格路径的引号包裹无误。
@@ -244,7 +247,7 @@ python -m http.server 8765 --bind 127.0.0.1 --directory <builds>     # 另一个
   - 完成页勾选"打开 Meshy DCC"后浏览器打开 `/admin`，**不出现控制台窗口**。
 - [ ] **安装结果**：
   - `%LOCALAPPDATA%\Programs\Meshy DCC` 下有三个 exe、`meshy-dcc.ico` 和 `uninstall.exe`。
-  - `reg query HKCU\Software\Classes\meshy-dcc\shell\open\command` 和 `reg query HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v MeshyDccGateway` 都指向 `meshy-dcc-launcher.exe`（带引号）。
+  - `reg query HKCU\Software\Classes\meshy-dcc\shell\open\command` 和 `reg query HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v MeshyDccGateway` 都指向 `meshy-dcc-launcher.exe`（带引号）；Run 值以 `gateway --daemon --gateway-persist` 结尾。
   - 新开的 PowerShell 里 `meshy-dcc --version` 显示 0.3.0（PATH 已加）。
   - 开始菜单有 "Meshy DCC"，点击打开窗口，不出现控制台窗口。
   - "设置 → 应用"里有 Meshy DCC 0.3.0，发布者 Meshy。
@@ -254,6 +257,7 @@ python -m http.server 8765 --bind 127.0.0.1 --directory <builds>     # 另一个
   - `meshy-dcc://import?v=1&dcc=blender&format=glb&url=https%3A%2F%2Fevil.example%2Fbad.glb` → 弹出"Meshy DCC"错误框，内容是 URL 不在白名单；
   - 6.1 A 里的 import 链接 → 窗口顶部出现确认卡。
 - [ ] **登录后自启**：注销再登录（或重启），不出现控制台窗口，`meshy-dcc gateway status` 显示 gateway 在运行。
+- [ ] **gateway 常驻**：打开一个 DCC（如 Blender）连上 gateway，再关掉它，等 1 分钟以上，`meshy-dcc gateway status` 仍显示 gateway 在运行（`persist: true`）。
 - [ ] **覆盖安装**：gateway 运行时再装一次同一个安装包。
   - 不报"文件被占用"。
   - 装完 gateway 仍是 0.3.0。

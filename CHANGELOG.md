@@ -30,7 +30,9 @@ one version line.
   per-user installer set up the gateway service and link handler without a
   terminal. The macOS app copies the binaries to `~/.local/bin`, where
   `meshy-dcc update` keeps them current. On Windows, `meshy-dcc-launcher.exe`
-  runs link and startup commands without opening a console window.
+  runs link and startup commands without opening a console window. Both
+  installers are attached to each GitHub Release and copied to the Meshy CDN;
+  `install.ps1` installs the launcher too.
 - The macOS installer takes `MESHY_DCC_NO_MODIFY_PATH=1`, or
   `--no-modify-path`, to leave shell profiles unchanged; it prints the PATH
   line instead.
@@ -40,6 +42,10 @@ one version line.
 - `service install` never replaces or removes an app it did not generate:
   with the Meshy DCC app installed, the app handles `meshy-dcc://` links and the
   generated handler app is removed.
+- The gateway the service starts at sign-in keeps running when the last DCC app
+  disconnects, so links and Send To from the website work at any time.
+  `service install` also restarts a standalone gateway of another version (one
+  an earlier install started) onto the version just installed.
 
 ### Fixed
 

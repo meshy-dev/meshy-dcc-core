@@ -97,8 +97,12 @@ function Get-File([string] $uri, [string] $outFile) {
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 $manifestTmp = Join-Path $InstallDir (".meshy-dcc-manifest-" + [System.Guid]::NewGuid() + ".json")
 $binaries = @("meshy-dcc", "meshy-dcc-server")
+# meshy-dcc-launcher runs link and startup commands without a console window;
+# releases before 0.3.0 have none, so it is installed only when listed.
+$optionalBinaries = @("meshy-dcc-launcher")
+$fetched = @()
 $downloads = @{}
-foreach ($binary in $binaries) {
+foreach ($binary in $binaries + $optionalBinaries) {
     $downloads[$binary] = Join-Path $InstallDir (".$binary-" + [System.Guid]::NewGuid() + ".exe")
 }
 
@@ -111,7 +115,11 @@ function Get-VerifiedBinaries([string] $source) {
         throw "Official release manifest is not valid JSON: $($_.Exception.Message)"
     }
 
-    foreach ($binary in $binaries) {
+    $listed = @($optionalBinaries | Where-Object {
+        [regex]::Matches($manifestText, '"' + $_ + '"\s*:').Count -gt 0
+    })
+    $script:fetched = @($binaries) + $listed
+    foreach ($binary in $script:fetched) {
         if ([regex]::Matches($manifestText, '"' + $binary + '"\s*:').Count -ne 1) {
             throw "Official release manifest must contain one $binary entry"
         }
@@ -163,6 +171,19 @@ try {
             [System.IO.File]::Replace($downloads[$binary], $target, $null)
         } else {
             [System.IO.File]::Move($downloads[$binary], $target)
+        }
+    }
+    # Before `service install`, which registers the launcher when it is there.
+    if ($fetched -contains "meshy-dcc-launcher") {
+        $target = Join-Path $InstallDir "meshy-dcc-launcher.exe"
+        try {
+            if (Test-Path -LiteralPath $target) {
+                [System.IO.File]::Replace($downloads["meshy-dcc-launcher"], $target, $null)
+            } else {
+                [System.IO.File]::Move($downloads["meshy-dcc-launcher"], $target)
+            }
+        } catch {
+            Write-Warning "Could not replace meshy-dcc-launcher.exe (in use?); links keep the previous one."
         }
     }
 } finally {

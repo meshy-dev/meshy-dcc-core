@@ -71,3 +71,16 @@ def test_latest_never_goes_back_or_to_a_prerelease(release: Path, version: str, 
     result, calls = _run(release, version, current_latest=current)
     assert result.returncode == 0, result.stderr
     assert not any("latest.txt --content-type" in call for call in calls)
+
+
+def test_installers_go_up_once_with_their_content_types(release: Path) -> None:
+    (release / "release" / "meshy-dcc-installer-macos-arm64.dmg").write_bytes(b"dmg")
+    (release / "release" / "meshy-dcc-installer-windows-x64.exe").write_bytes(b"exe")
+    result, calls = _run(release, "0.3.0", current_latest="0.2.4")
+    assert result.returncode == 0, result.stderr
+    puts = [call for call in calls if call.startswith("s3api put-object")]
+    dmg = [call for call in puts if "meshy-dcc-installer-macos-arm64.dmg" in call]
+    exe = [call for call in puts if "meshy-dcc-installer-windows-x64.exe" in call]
+    assert len(dmg) == 1 and "--content-type application/x-apple-diskimage" in dmg[0]
+    assert len(exe) == 1 and "--content-type application/octet-stream" in exe[0]
+    assert all("--if-none-match *" in call for call in dmg + exe)

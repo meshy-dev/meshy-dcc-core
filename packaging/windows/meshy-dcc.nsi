@@ -146,8 +146,9 @@ Section "Install"
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
 
-  ; Start the gateway now, so a Send To from the browser works right away.
-  Exec '"$INSTDIR\meshy-dcc-launcher.exe" gateway --daemon'
+  ; Start the gateway now (persistent, as the startup entry starts it), so a
+  ; Send To from the browser works right away.
+  Exec '"$INSTDIR\meshy-dcc-launcher.exe" gateway --daemon --gateway-persist'
 SectionEnd
 
 Section "Uninstall"

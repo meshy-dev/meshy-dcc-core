@@ -10,6 +10,10 @@ use anyhow::Context;
 use serde::Serialize;
 
 /// macOS LaunchAgent reverse-DNS label.
+///
+/// The service starts `gateway --daemon --gateway-persist`: a gateway that
+/// stops when the last DCC app disconnects would leave the Meshy website with
+/// nothing to reach until a `meshy-dcc://` link starts it again.
 pub const MACOS_LAUNCH_AGENT_LABEL: &str = "ai.meshy.dcc.gateway";
 /// macOS LaunchAgent plist filename.
 pub const MACOS_LAUNCH_AGENT_PLIST: &str = "ai.meshy.dcc.gateway.plist";
@@ -257,7 +261,7 @@ pub fn build_windows_plan(cli_bin: &Path, launcher: Option<&Path>) -> WindowsSer
         WindowsRegistryEntry {
             key: run_key.clone(),
             value_name: Some(WINDOWS_RUN_VALUE_NAME.to_string()),
-            value_data: format!("\"{exe}\" gateway --daemon"),
+            value_data: format!("\"{exe}\" gateway --daemon --gateway-persist"),
         },
     ];
 
@@ -391,6 +395,7 @@ fn render_launch_agent_plist(cli_bin: &str, stdout_log: &Path, stderr_log: &Path
         <string>{bin}</string>
         <string>gateway</string>
         <string>--daemon</string>
+        <string>--gateway-persist</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -1236,6 +1241,10 @@ mod tests {
         );
         assert!(plan.plist_xml.contains("<string>gateway</string>"));
         assert!(plan.plist_xml.contains("<string>--daemon</string>"));
+        assert!(
+            plan.plist_xml
+                .contains("<string>--gateway-persist</string>")
+        );
         assert!(plan.plist_xml.contains("<key>RunAtLoad</key>"));
 
         assert_eq!(
@@ -1296,7 +1305,7 @@ mod tests {
         assert!(plan.entries.iter().any(|e| {
             e.key == r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
                 && e.value_name.as_deref() == Some("MeshyDccGateway")
-                && e.value_data.contains("gateway --daemon")
+                && e.value_data.ends_with("gateway --daemon --gateway-persist")
         }));
         assert!(
             plan.reg_script
@@ -1395,7 +1404,7 @@ mod tests {
             &r#""C:\Users\artist\AppData\Local\Programs\Meshy DCC\meshy-dcc-launcher.exe" handle-url "%1""#
         ));
         assert!(data.contains(
-            &r#""C:\Users\artist\AppData\Local\Programs\Meshy DCC\meshy-dcc-launcher.exe" gateway --daemon"#
+            &r#""C:\Users\artist\AppData\Local\Programs\Meshy DCC\meshy-dcc-launcher.exe" gateway --daemon --gateway-persist"#
         ));
         assert!(!data.iter().any(|d| d.contains(r"\meshy-dcc.exe")));
     }

@@ -34,7 +34,13 @@ import tempfile
 BUCKET = "meshy-cdn"
 ROOT = "meshy-dcc-core"
 KEY_NAME = re.compile(r"^[a-z0-9-]+(\.[a-z0-9]+)?$")
-CONTENT_TYPES = {".json": "application/json", ".sh": "text/plain", ".ps1": "text/plain", ".txt": "text/plain"}
+CONTENT_TYPES = {
+    ".json": "application/json",
+    ".sh": "text/plain",
+    ".ps1": "text/plain",
+    ".txt": "text/plain",
+    ".dmg": "application/x-apple-diskimage",
+}
 STABLE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 
 

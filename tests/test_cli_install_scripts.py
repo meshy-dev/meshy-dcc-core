@@ -234,7 +234,9 @@ try {
     )
 
 
-def _manifest(*, platform: str, binary: bytes, url=None, sha256=None, source: str = "cdn") -> dict:
+def _manifest(
+    *, platform: str, binary: bytes, url=None, sha256=None, source: str = "cdn", launcher: bool = False
+) -> dict:
     ext = ".exe" if platform.startswith("windows") else ""
     if source == "cdn":
         base, label = f"{OFFICIAL_RELEASE}/v0-2-0", platform.replace("x86_64", "x64")
@@ -247,7 +249,7 @@ def _manifest(*, platform: str, binary: bytes, url=None, sha256=None, source: st
             "sha256": sha256 or hashlib.sha256(binary).hexdigest(),
             "release_notes": None,
         }
-        for name in ("meshy-dcc", "meshy-dcc-server")
+        for name in ("meshy-dcc", "meshy-dcc-server") + (("meshy-dcc-launcher",) if launcher else ())
     }
     if source == "cdn":
         # As generate_update_manifest.py writes them; the installers ignore mirrors.
@@ -312,9 +314,11 @@ def test_sh_latest_uses_manifest_pinned_urls_and_installs_verified_binaries(tmp_
         f"{OFFICIAL_RELEASE}/v0-2-0/meshy-dcc-macos-arm64",
         f"{OFFICIAL_RELEASE}/v0-2-0/meshy-dcc-server-macos-arm64",
     ]
-    # The Skill is written for the agents found, one readable line per agent.
+    # The Skill is written for the agents found, one readable line per agent;
+    # then the gateway service and link handler are registered.
     assert (tmp_path / "args.log").read_text(encoding="utf-8").splitlines() == [
         "--output human agent-skill --execute",
+        "--output human service install",
     ]
 
 
@@ -982,6 +986,32 @@ def test_powershell_latest_uses_manifest_pinned_url_and_installs_verified_binary
         f"{OFFICIAL_RELEASE}/v0-2-0/meshy-dcc-windows-x64.exe",
         f"{OFFICIAL_RELEASE}/v0-2-0/meshy-dcc-server-windows-x64.exe",
     ]
+
+
+def test_powershell_installs_the_launcher_when_the_manifest_lists_it(tmp_path: Path) -> None:
+    binary = b"verified windows cli"
+    result = _run_ps_installer(
+        tmp_path,
+        _manifest(platform="windows-x86_64", binary=binary, launcher=True),
+        binary,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "install" / "meshy-dcc-launcher.exe").read_bytes() == binary
+    requests = (tmp_path / "requests.log").read_text(encoding="utf-8").splitlines()
+    assert requests[-1] == f"{OFFICIAL_RELEASE}/v0-2-0/meshy-dcc-launcher-windows-x64.exe"
+
+
+def test_powershell_launcher_checksum_mismatch_installs_nothing(tmp_path: Path) -> None:
+    binary = b"verified windows cli"
+    manifest = _manifest(platform="windows-x86_64", binary=binary, launcher=True)
+    manifest["meshy-dcc-launcher"]["sha256"] = "0" * 64
+    result = _run_ps_installer(tmp_path, manifest, binary)
+
+    assert result.returncode != 0
+    assert "SHA-256" in result.stderr
+    assert not (tmp_path / "install" / "meshy-dcc.exe").exists()
+    assert not (tmp_path / "install" / "meshy-dcc-launcher.exe").exists()
 
 
 def test_powershell_checksum_mismatch_preserves_existing_binary(tmp_path: Path) -> None:
