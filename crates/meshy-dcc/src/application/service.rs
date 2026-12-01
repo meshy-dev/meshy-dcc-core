@@ -29,6 +29,124 @@ pub const MACOS_CODESIGN_PATH: &str = "/usr/bin/codesign";
 pub const URL_SCHEME: &str = "meshy-dcc";
 /// Windows Run key value name for gateway autostart.
 pub const WINDOWS_RUN_VALUE_NAME: &str = "MeshyDccGateway";
+/// Bundle identifier of the downloadable Meshy DCC app (`packaging/macos`).
+pub const MACOS_DESKTOP_BUNDLE_ID: &str = "ai.meshy.dcc.desktop";
+/// Windows launcher shipped next to `meshy-dcc.exe` by the installer: it runs
+/// `meshy-dcc.exe` without opening a console window.
+pub const WINDOWS_LAUNCHER_EXE: &str = "meshy-dcc-launcher.exe";
+/// Binaries the Meshy DCC app copies out of its bundle, server first so a new
+/// CLI never starts an old server.
+pub const RUNTIME_BINARIES: [&str; 2] = ["meshy-dcc-server", "meshy-dcc"];
+
+/// What `service install` does.
+#[derive(Debug, Clone, Default)]
+pub struct InstallOptions {
+    /// Print the plan without changing the system.
+    pub dry_run: bool,
+    /// macOS: the Meshy DCC app running the setup. Its binaries are copied to
+    /// `~/.local/bin` (unless the same or a newer version is already there),
+    /// the service runs that copy, so `meshy-dcc update` never modifies the
+    /// signed app, and the app itself handles `meshy-dcc://` links in place
+    /// of a generated applet.
+    pub app: Option<PathBuf>,
+}
+
+/// Whether `service install --app` copies the app's binaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeCopyAction {
+    /// Nothing usable is installed, or the installed version is older.
+    Copy,
+    /// The same or a newer version is installed (for example after `meshy-dcc update`).
+    KeepInstalled,
+}
+
+/// How `service install --app` places the app's binaries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RuntimeCopyPlan {
+    pub from_dir: PathBuf,
+    pub to_dir: PathBuf,
+    pub bundled_version: String,
+    pub installed_version: Option<String>,
+    pub action: RuntimeCopyAction,
+}
+
+/// Decide whether to copy a bundled runtime over an installed one. A version
+/// that does not parse counts as not installed.
+#[must_use]
+pub fn decide_runtime_copy(bundled: &str, installed: Option<&str>) -> RuntimeCopyAction {
+    let installed = installed.and_then(|v| semver::Version::parse(v).ok());
+    match (installed, semver::Version::parse(bundled)) {
+        (Some(installed), Ok(bundled)) if installed >= bundled => RuntimeCopyAction::KeepInstalled,
+        _ => RuntimeCopyAction::Copy,
+    }
+}
+
+/// The version `meshy-dcc --version` prints (`meshy-dcc 0.3.0`).
+#[must_use]
+pub fn parse_cli_version_output(output: &str) -> Option<String> {
+    let line = output.lines().next()?.trim();
+    let version = line.strip_prefix("meshy-dcc ")?.trim();
+    semver::Version::parse(version).ok()?;
+    Some(version.to_string())
+}
+
+/// The shell profile `service install --app` adds the install directory to:
+/// zsh (the macOS default, also when `SHELL` is unset) and bash, as
+/// `install-cli.sh` does; other shells are left alone.
+#[must_use]
+pub fn shell_profile_for(shell: Option<&str>, home: &Path) -> Option<PathBuf> {
+    match shell.map(|s| s.rsplit('/').next().unwrap_or(s)) {
+        None | Some("zsh") => Some(home.join(".zshrc")),
+        Some("bash") => Some(home.join(".bash_profile")),
+        Some(_) => None,
+    }
+}
+
+/// The PATH line `install-cli.sh` writes for `dir`.
+#[must_use]
+pub fn path_export_line(dir: &Path) -> String {
+    format!("export PATH=\"{}:$PATH\"", dir.display())
+}
+
+/// Whether a profile still needs the PATH line for `dir`: not when it has the
+/// line already or names the directory some other way.
+#[must_use]
+pub fn profile_needs_path_line(profile_text: &str, home: &Path, dir: &Path) -> bool {
+    if profile_text.contains(&path_export_line(dir)) {
+        return false;
+    }
+    let shown = dir.display().to_string();
+    let relative = dir
+        .strip_prefix(home)
+        .map(|rel| rel.display().to_string())
+        .unwrap_or_else(|_| shown.clone());
+    !(profile_text.contains(&shown) || profile_text.contains(&relative))
+}
+
+/// Why an app path cannot be the registered `meshy-dcc://` handler, if it
+/// cannot: a disk image that will be ejected, or the read-only copy macOS runs
+/// when an app is opened before it is moved out of Downloads.
+#[must_use]
+pub fn transient_app_location(app: &Path) -> Option<&'static str> {
+    let shown = app.display().to_string();
+    if shown.starts_with("/Volumes/") {
+        Some("it is running from the disk image")
+    } else if shown.contains("/AppTranslocation/") {
+        Some("macOS is running it from a temporary read-only location")
+    } else {
+        None
+    }
+}
+
+/// Where the Meshy DCC app is looked for.
+#[must_use]
+pub fn packaged_app_candidates(home: &Path) -> [PathBuf; 2] {
+    [
+        PathBuf::from("/Applications").join(MACOS_URL_APP_NAME),
+        home.join("Applications").join(MACOS_URL_APP_NAME),
+    ]
+}
 
 /// Pure macOS installation plan (LaunchAgent plist + `Meshy DCC.app` URL bundle).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -111,9 +229,11 @@ pub fn build_macos_plan(home_dir: &Path, cli_bin: &Path) -> MacOsServicePlan {
 }
 
 /// Build the pure Windows `HKCU` URL-scheme and startup plan for `cli_bin`.
+/// With `launcher` (the installer's `meshy-dcc-launcher.exe`), both entries
+/// run through it, so a link click or sign-in opens no console window.
 #[must_use]
-pub fn build_windows_plan(cli_bin: &Path) -> WindowsServicePlan {
-    let exe = cli_bin.display().to_string();
+pub fn build_windows_plan(cli_bin: &Path, launcher: Option<&Path>) -> WindowsServicePlan {
+    let exe = launcher.unwrap_or(cli_bin).display().to_string();
     let url_scheme_key = format!(r"HKCU\Software\Classes\{URL_SCHEME}");
     let command_key = format!(r"{url_scheme_key}\shell\open\command");
     let run_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".to_string();
@@ -394,34 +514,84 @@ pub fn windows_reg_add_commands(plan: &WindowsServicePlan) -> Vec<Vec<String>> {
 }
 
 /// Install the background gateway service and `meshy-dcc://` URL handler for the current OS.
-pub fn install_service(dry_run: bool) -> anyhow::Result<serde_json::Value> {
+pub fn install_service(opts: &InstallOptions) -> anyhow::Result<serde_json::Value> {
     let exe = std::env::current_exe().context("resolving current meshy-dcc executable")?;
     let home = dirs::home_dir().context("could not determine user home directory")?;
 
     #[cfg(target_os = "macos")]
     {
-        let plan = build_macos_plan(&home, &exe);
-        if dry_run {
+        let (cli_bin, runtime, handler) = match &opts.app {
+            Some(app) => {
+                let app = validate_packaged_app(app)?;
+                let from_dir = exe
+                    .parent()
+                    .context("meshy-dcc executable has no parent directory")?
+                    .to_path_buf();
+                let to_dir = home.join(".local").join("bin");
+                let runtime = plan_runtime_copy(&from_dir, &to_dir);
+                (
+                    to_dir.join("meshy-dcc"),
+                    Some(runtime),
+                    MacUrlHandler::App(app),
+                )
+            }
+            None => match find_packaged_app(&home) {
+                Some(app) => (exe.clone(), None, MacUrlHandler::App(app)),
+                None => (exe.clone(), None, MacUrlHandler::Generated),
+            },
+        };
+        let plan = build_macos_plan(&home, &cli_bin);
+        let profile = opts.app.as_ref().and_then(|_| {
+            let dir = cli_bin.parent()?;
+            let profile = shell_profile_for(login_shell().as_deref(), &home)?;
+            let text = std::fs::read_to_string(&profile).unwrap_or_default();
+            profile_needs_path_line(&text, &home, dir).then(|| (profile, path_export_line(dir)))
+        });
+        if opts.dry_run {
             return Ok(serde_json::json!({
                 "status": "dry_run",
                 "platform": "macos",
                 "plan": plan,
+                "url_handler": handler.describe(&plan),
+                "runtime": runtime,
+                "path_profile": profile.as_ref().map(|(path, line)| serde_json::json!({
+                    "path": path,
+                    "line": line,
+                })),
             }));
         }
-        apply_macos_install(&plan)?;
+        if let Some(runtime) = &runtime {
+            apply_runtime_copy(runtime)?;
+        }
+        let reload = runtime
+            .as_ref()
+            .is_none_or(|runtime| runtime.action == RuntimeCopyAction::Copy);
+        apply_macos_install(&plan, &handler, reload)?;
+        if let Some((path, line)) = &profile {
+            append_path_line(path, line)?;
+        }
         Ok(serde_json::json!({
             "status": "installed",
             "platform": "macos",
             "launch_agent": plan.plist_path,
-            "url_handler_app": plan.app_bundle_path,
+            "url_handler": handler.describe(&plan),
+            "url_handler_app": handler.app_path(&plan),
+            "runtime": runtime,
+            "path_profile": profile.map(|(path, _)| path),
             "scheme": URL_SCHEME,
         }))
     }
 
     #[cfg(windows)]
     {
-        let plan = build_windows_plan(&exe);
-        if dry_run {
+        anyhow::ensure!(
+            opts.app.is_none(),
+            "--app is for the Meshy DCC app on macOS; the Windows installer runs `service install`"
+        );
+        let launcher = exe.with_file_name(WINDOWS_LAUNCHER_EXE);
+        let launcher = launcher.is_file().then_some(launcher);
+        let plan = build_windows_plan(&exe, launcher.as_deref());
+        if opts.dry_run {
             return Ok(serde_json::json!({
                 "status": "dry_run",
                 "platform": "windows",
@@ -434,13 +604,14 @@ pub fn install_service(dry_run: bool) -> anyhow::Result<serde_json::Value> {
             "platform": "windows",
             "url_scheme_key": plan.url_scheme_key,
             "run_key": plan.run_key,
+            "launcher": launcher,
             "scheme": URL_SCHEME,
         }))
     }
 
     #[cfg(not(any(target_os = "macos", windows)))]
     {
-        let _ = (home, exe, dry_run);
+        let _ = (home, exe, opts);
         Ok(serde_json::json!({
             "status": "unsupported",
             "platform": std::env::consts::OS,
@@ -458,11 +629,18 @@ pub fn service_status() -> anyhow::Result<serde_json::Value> {
     {
         let plan = build_macos_plan(&home, &exe);
         let plist_installed = plan.plist_path.is_file();
-        let app_installed = plan.info_plist_path.is_file()
-            && (plan.applet_executable_path.is_file() || plan.launcher_script_path.is_file());
+        let (kind, app_path, handler_installed) = match find_packaged_app(&home) {
+            Some(app) => ("app", app, true),
+            None => {
+                let generated = macos_bundle_id(&plan.app_bundle_path).as_deref()
+                    == Some(MACOS_URL_BUNDLE_ID)
+                    || (plan.info_plist_path.is_file() && plan.launcher_script_path.is_file());
+                ("generated", plan.app_bundle_path.clone(), generated)
+            }
+        };
         Ok(serde_json::json!({
             "platform": "macos",
-            "installed": plist_installed && app_installed,
+            "installed": plist_installed && handler_installed,
             "launch_agent": {
                 "label": plan.label,
                 "path": plan.plist_path,
@@ -470,18 +648,18 @@ pub fn service_status() -> anyhow::Result<serde_json::Value> {
             },
             "url_handler": {
                 "scheme": URL_SCHEME,
-                "app_path": plan.app_bundle_path,
-                "exists": app_installed,
+                "kind": kind,
+                "app_path": app_path,
+                "exists": handler_installed,
             }
         }))
     }
 
     #[cfg(windows)]
     {
-        let plan = build_windows_plan(&exe);
+        let plan = build_windows_plan(&exe, None);
         let url_registered = query_windows_reg_key(&plan.url_scheme_key);
-        let startup_registered =
-            query_windows_reg_value(&plan.run_key, WINDOWS_RUN_VALUE_NAME);
+        let startup_registered = query_windows_reg_value(&plan.run_key, WINDOWS_RUN_VALUE_NAME);
         Ok(serde_json::json!({
             "platform": "windows",
             "installed": url_registered && startup_registered,
@@ -510,6 +688,8 @@ pub fn service_status() -> anyhow::Result<serde_json::Value> {
 }
 
 /// Remove the background gateway service and `meshy-dcc://` URL handler for the current OS.
+/// On macOS the Meshy DCC app stays where the user put it; only the generated
+/// applet is removed.
 pub fn uninstall_service(dry_run: bool) -> anyhow::Result<serde_json::Value> {
     let exe = std::env::current_exe().context("resolving current meshy-dcc executable")?;
     let home = dirs::home_dir().context("could not determine user home directory")?;
@@ -517,11 +697,18 @@ pub fn uninstall_service(dry_run: bool) -> anyhow::Result<serde_json::Value> {
     #[cfg(target_os = "macos")]
     {
         let plan = build_macos_plan(&home, &exe);
+        let generated = is_generated_applet(&plan.app_bundle_path);
+        let mut remove = vec![plan.plist_path.clone()];
+        if generated {
+            remove.push(plan.app_bundle_path.clone());
+        }
+        let kept_app = find_packaged_app(&home);
         if dry_run {
             return Ok(serde_json::json!({
                 "status": "dry_run",
                 "platform": "macos",
-                "remove": [plan.plist_path, plan.app_bundle_path],
+                "remove": remove,
+                "keep_app": kept_app,
             }));
         }
         apply_macos_uninstall(&plan)?;
@@ -529,13 +716,14 @@ pub fn uninstall_service(dry_run: bool) -> anyhow::Result<serde_json::Value> {
             "status": "uninstalled",
             "platform": "macos",
             "launch_agent": plan.plist_path,
-            "url_handler_app": plan.app_bundle_path,
+            "removed": remove,
+            "kept_app": kept_app,
         }))
     }
 
     #[cfg(windows)]
     {
-        let plan = build_windows_plan(&exe);
+        let plan = build_windows_plan(&exe, None);
         if dry_run {
             return Ok(serde_json::json!({
                 "status": "dry_run",
@@ -560,6 +748,192 @@ pub fn uninstall_service(dry_run: bool) -> anyhow::Result<serde_json::Value> {
             "platform": std::env::consts::OS,
         }))
     }
+}
+
+/// Which app handles `meshy-dcc://` on macOS.
+#[cfg(target_os = "macos")]
+enum MacUrlHandler {
+    /// The applet `service install` generates in `~/Applications`.
+    Generated,
+    /// The Meshy DCC app.
+    App(PathBuf),
+}
+
+#[cfg(target_os = "macos")]
+impl MacUrlHandler {
+    fn app_path<'a>(&'a self, plan: &'a MacOsServicePlan) -> &'a Path {
+        match self {
+            Self::Generated => &plan.app_bundle_path,
+            Self::App(app) => app,
+        }
+    }
+
+    fn describe(&self, plan: &MacOsServicePlan) -> serde_json::Value {
+        serde_json::json!({
+            "kind": match self { Self::Generated => "generated", Self::App(_) => "app" },
+            "app_path": self.app_path(plan),
+        })
+    }
+}
+
+/// The bundle identifier in an app's `Info.plist`, if it has one.
+#[cfg(target_os = "macos")]
+fn macos_bundle_id(app: &Path) -> Option<String> {
+    let info = app.join("Contents").join("Info.plist");
+    if !info.is_file() {
+        return None;
+    }
+    let out = std::process::Command::new(MACOS_PLIST_BUDDY_PATH)
+        .args(["-c", "Print :CFBundleIdentifier"])
+        .arg(&info)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Whether `path` is the applet `service install` generates (and may replace or remove).
+#[cfg(target_os = "macos")]
+fn is_generated_applet(path: &Path) -> bool {
+    macos_bundle_id(path).as_deref() == Some(MACOS_URL_BUNDLE_ID)
+}
+
+/// The Meshy DCC app in `/Applications` or `~/Applications`, if installed.
+#[cfg(target_os = "macos")]
+fn find_packaged_app(home: &Path) -> Option<PathBuf> {
+    packaged_app_candidates(home)
+        .into_iter()
+        .find(|app| macos_bundle_id(app).as_deref() == Some(MACOS_DESKTOP_BUNDLE_ID))
+}
+
+/// Check the `--app` path: the Meshy DCC app, somewhere it will stay.
+#[cfg(target_os = "macos")]
+fn validate_packaged_app(app: &Path) -> anyhow::Result<PathBuf> {
+    let app = std::fs::canonicalize(app)
+        .with_context(|| format!("Meshy DCC app not found at {}", app.display()))?;
+    anyhow::ensure!(
+        macos_bundle_id(&app).as_deref() == Some(MACOS_DESKTOP_BUNDLE_ID),
+        "{} is not the Meshy DCC app",
+        app.display()
+    );
+    if let Some(reason) = transient_app_location(&app) {
+        anyhow::bail!(
+            "Move Meshy DCC to the Applications folder and open it from there ({reason})."
+        );
+    }
+    Ok(app)
+}
+
+/// Plan copying the binaries next to the running CLI into `to_dir`.
+#[cfg(target_os = "macos")]
+fn plan_runtime_copy(from_dir: &Path, to_dir: &Path) -> RuntimeCopyPlan {
+    let bundled_version = env!("CARGO_PKG_VERSION").to_string();
+    let complete = RUNTIME_BINARIES
+        .iter()
+        .all(|name| to_dir.join(name).is_file());
+    let installed_version = complete
+        .then(|| {
+            let out = std::process::Command::new(to_dir.join("meshy-dcc"))
+                .arg("--version")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .ok()?;
+            out.status
+                .success()
+                .then(|| parse_cli_version_output(&String::from_utf8_lossy(&out.stdout)))
+                .flatten()
+        })
+        .flatten();
+    let action = decide_runtime_copy(&bundled_version, installed_version.as_deref());
+    RuntimeCopyPlan {
+        from_dir: from_dir.to_path_buf(),
+        to_dir: to_dir.to_path_buf(),
+        bundled_version,
+        installed_version,
+        action,
+    }
+}
+
+/// Copy the binaries (each through a temporary file and a rename, so a running
+/// gateway keeps its open file), executable and without the quarantine flag
+/// the app may carry from the download.
+#[cfg(target_os = "macos")]
+fn apply_runtime_copy(plan: &RuntimeCopyPlan) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if plan.action != RuntimeCopyAction::Copy {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&plan.to_dir)
+        .with_context(|| format!("creating {}", plan.to_dir.display()))?;
+    for name in RUNTIME_BINARIES {
+        let src = plan.from_dir.join(name);
+        let dst = plan.to_dir.join(name);
+        let tmp = plan.to_dir.join(format!(".{name}.{}", std::process::id()));
+        let result = (|| -> anyhow::Result<()> {
+            std::fs::copy(&src, &tmp).with_context(|| {
+                format!("copying {} to {}", src.display(), plan.to_dir.display())
+            })?;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+            clear_quarantine(&tmp);
+            std::fs::rename(&tmp, &dst).with_context(|| format!("replacing {}", dst.display()))?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn clear_quarantine(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    let name = c"com.apple.quarantine";
+    // Missing attribute is the usual case; nothing to report either way.
+    let _ = unsafe { libc::removexattr(c_path.as_ptr(), name.as_ptr(), 0) };
+}
+
+/// The account's login shell (what Terminal starts), else `SHELL`: an app
+/// opened from Finder may have no `SHELL`, or not the login one.
+#[cfg(target_os = "macos")]
+fn login_shell() -> Option<String> {
+    // SAFETY: getpwuid returns a pointer into static storage or null; the
+    // shell string is copied before any other call can overwrite it.
+    let from_account = unsafe {
+        let entry = libc::getpwuid(libc::getuid());
+        if entry.is_null() || (*entry).pw_shell.is_null() {
+            None
+        } else {
+            std::ffi::CStr::from_ptr((*entry).pw_shell)
+                .to_str()
+                .ok()
+                .filter(|shell| !shell.is_empty())
+                .map(str::to_string)
+        }
+    };
+    from_account.or_else(|| std::env::var("SHELL").ok())
+}
+
+/// Append the PATH line to a shell profile, as `install-cli.sh` does.
+#[cfg(target_os = "macos")]
+fn append_path_line(profile: &Path, line: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(profile)
+        .with_context(|| format!("opening {}", profile.display()))?;
+    write!(file, "\n# meshy-dcc\n{line}\n")
+        .with_context(|| format!("writing {}", profile.display()))?;
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -694,33 +1068,81 @@ fn install_macos_shell_fallback_app(plan: &MacOsServicePlan) -> anyhow::Result<(
 }
 
 #[cfg(target_os = "macos")]
-fn apply_macos_install(plan: &MacOsServicePlan) -> anyhow::Result<()> {
+/// `reload` restarts the service even when its LaunchAgent is unchanged and
+/// loaded (the CLI's own `service install`, or new binaries copied in);
+/// otherwise opening the Meshy DCC app again leaves a running gateway alone.
+fn apply_macos_install(
+    plan: &MacOsServicePlan,
+    handler: &MacUrlHandler,
+    reload: bool,
+) -> anyhow::Result<()> {
+    // Only the generated applet may be replaced: anything else at that path
+    // (the Meshy DCC app dragged to ~/Applications is found as `App` above)
+    // belongs to the user.
+    if matches!(handler, MacUrlHandler::Generated)
+        && plan.app_bundle_path.exists()
+        && !is_generated_applet(&plan.app_bundle_path)
+    {
+        anyhow::bail!(
+            "{} is not the URL handler meshy-dcc generates; move it away and run `meshy-dcc service install` again",
+            plan.app_bundle_path.display()
+        );
+    }
+
     if let Some(parent) = plan.plist_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::create_dir_all(&plan.log_dir)?;
-    std::fs::write(&plan.plist_path, &plan.plist_xml)?;
-
-    if !try_install_macos_osacompile_app(plan)? {
-        install_macos_shell_fallback_app(plan)?;
+    let unchanged =
+        std::fs::read_to_string(&plan.plist_path).is_ok_and(|existing| existing == plan.plist_xml);
+    if !unchanged {
+        std::fs::write(&plan.plist_path, &plan.plist_xml)?;
     }
 
-    if Path::new(MACOS_LSREGISTER_PATH).is_file() {
-        let _ = std::process::Command::new(&plan.lsregister_command[0])
-            .args(&plan.lsregister_command[1..])
-            .status();
+    match handler {
+        MacUrlHandler::Generated => {
+            if !try_install_macos_osacompile_app(plan)? {
+                install_macos_shell_fallback_app(plan)?;
+            }
+            if Path::new(MACOS_LSREGISTER_PATH).is_file() {
+                let _ = std::process::Command::new(&plan.lsregister_command[0])
+                    .args(&plan.lsregister_command[1..])
+                    .status();
+            }
+        }
+        MacUrlHandler::App(app) => {
+            // The app replaces an applet an earlier CLI install generated.
+            if is_generated_applet(&plan.app_bundle_path) {
+                remove_generated_applet(&plan.app_bundle_path)?;
+            }
+            if Path::new(MACOS_LSREGISTER_PATH).is_file() {
+                let _ = std::process::Command::new(MACOS_LSREGISTER_PATH)
+                    .arg("-f")
+                    .arg(app)
+                    .status();
+            }
+        }
     }
 
     let uid = unsafe { libc::getuid() };
     let domain = format!("gui/{uid}");
-    let _ = std::process::Command::new("launchctl")
-        .args(["bootout", &domain])
-        .arg(&plan.plist_path)
-        .status();
-    let _ = std::process::Command::new("launchctl")
-        .args(["bootstrap", &domain])
-        .arg(&plan.plist_path)
-        .status();
+    let loaded = std::process::Command::new("launchctl")
+        .arg("print")
+        .arg(format!("{domain}/{}", plan.label))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if reload || !unchanged || !loaded {
+        let _ = std::process::Command::new("launchctl")
+            .args(["bootout", &domain])
+            .arg(&plan.plist_path)
+            .status();
+        let _ = std::process::Command::new("launchctl")
+            .args(["bootstrap", &domain])
+            .arg(&plan.plist_path)
+            .status();
+    }
 
     Ok(())
 }
@@ -736,16 +1158,21 @@ fn apply_macos_uninstall(plan: &MacOsServicePlan) -> anyhow::Result<()> {
             .status();
         std::fs::remove_file(&plan.plist_path)?;
     }
-    if plan.app_bundle_path.exists() {
-        if Path::new(MACOS_LSREGISTER_PATH).is_file() {
-            let _ = std::process::Command::new(MACOS_LSREGISTER_PATH)
-                .args(["-u"])
-                .arg(&plan.app_bundle_path)
-                .status();
-        }
-        std::fs::remove_dir_all(&plan.app_bundle_path)?;
+    if is_generated_applet(&plan.app_bundle_path) {
+        remove_generated_applet(&plan.app_bundle_path)?;
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn remove_generated_applet(path: &Path) -> anyhow::Result<()> {
+    if Path::new(MACOS_LSREGISTER_PATH).is_file() {
+        let _ = std::process::Command::new(MACOS_LSREGISTER_PATH)
+            .arg("-u")
+            .arg(path)
+            .status();
+    }
+    std::fs::remove_dir_all(path).with_context(|| format!("removing {}", path.display()))
 }
 
 #[cfg(windows)]
@@ -763,9 +1190,7 @@ fn apply_windows_install(plan: &WindowsServicePlan) -> anyhow::Result<()> {
 #[cfg(windows)]
 fn apply_windows_uninstall(plan: &WindowsServicePlan) -> anyhow::Result<()> {
     for cmd in &plan.uninstall_commands {
-        let _ = std::process::Command::new(&cmd[0])
-            .args(&cmd[1..])
-            .status();
+        let _ = std::process::Command::new(&cmd[0]).args(&cmd[1..]).status();
     }
     Ok(())
 }
@@ -801,8 +1226,14 @@ mod tests {
             plan.plist_path,
             PathBuf::from("/tmp/fake-home/Library/LaunchAgents/ai.meshy.dcc.gateway.plist")
         );
-        assert!(plan.plist_xml.contains("<string>ai.meshy.dcc.gateway</string>"));
-        assert!(plan.plist_xml.contains("<string>/usr/local/bin/meshy-dcc</string>"));
+        assert!(
+            plan.plist_xml
+                .contains("<string>ai.meshy.dcc.gateway</string>")
+        );
+        assert!(
+            plan.plist_xml
+                .contains("<string>/usr/local/bin/meshy-dcc</string>")
+        );
         assert!(plan.plist_xml.contains("<string>gateway</string>"));
         assert!(plan.plist_xml.contains("<string>--daemon</string>"));
         assert!(plan.plist_xml.contains("<key>RunAtLoad</key>"));
@@ -815,9 +1246,15 @@ mod tests {
             plan.applet_executable_path,
             PathBuf::from("/tmp/fake-home/Applications/Meshy DCC.app/Contents/MacOS/applet")
         );
-        assert!(plan.applescript_source.contains("on open location this_URL"));
+        assert!(
+            plan.applescript_source
+                .contains("on open location this_URL")
+        );
         assert!(plan.applescript_source.contains("do shell script"));
-        assert!(plan.applescript_source.contains("quoted form of \"/usr/local/bin/meshy-dcc\""));
+        assert!(
+            plan.applescript_source
+                .contains("quoted form of \"/usr/local/bin/meshy-dcc\"")
+        );
         assert!(plan.applescript_source.contains("handle-url"));
         assert!(plan.applescript_source.contains("quoted form of this_URL"));
         assert!(plan.applescript_source.contains(">/dev/null 2>&1 &"));
@@ -837,7 +1274,7 @@ mod tests {
     #[test]
     fn windows_plan_generates_hkcu_url_scheme_and_startup_entries() {
         let bin = PathBuf::from(r"C:\Users\artist\AppData\Local\meshy-dcc\meshy-dcc.exe");
-        let plan = build_windows_plan(&bin);
+        let plan = build_windows_plan(&bin, None);
 
         assert_eq!(plan.url_scheme_key, r"HKCU\Software\Classes\meshy-dcc");
         assert_eq!(
@@ -902,11 +1339,10 @@ mod tests {
         );
 
         let win_bin = PathBuf::from(r"C:\Program Files\Meshy DCC\meshy-dcc.exe");
-        let win_plan = build_windows_plan(&win_bin);
+        let win_plan = build_windows_plan(&win_bin, None);
         assert!(win_plan.entries.iter().any(|e| {
             e.key == r"HKCU\Software\Classes\meshy-dcc\shell\open\command"
-                && e.value_data
-                    == r#""C:\Program Files\Meshy DCC\meshy-dcc.exe" handle-url "%1""#
+                && e.value_data == r#""C:\Program Files\Meshy DCC\meshy-dcc.exe" handle-url "%1""#
         }));
     }
 
@@ -945,5 +1381,180 @@ mod tests {
                 .iter()
                 .any(|c| c == "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string meshy-dcc")
         );
+    }
+
+    #[test]
+    fn windows_plan_runs_through_the_launcher_when_installed() {
+        let bin = PathBuf::from(r"C:\Users\artist\AppData\Local\Programs\Meshy DCC\meshy-dcc.exe");
+        let launcher = PathBuf::from(
+            r"C:\Users\artist\AppData\Local\Programs\Meshy DCC\meshy-dcc-launcher.exe",
+        );
+        let plan = build_windows_plan(&bin, Some(&launcher));
+        let data: Vec<&str> = plan.entries.iter().map(|e| e.value_data.as_str()).collect();
+        assert!(data.contains(
+            &r#""C:\Users\artist\AppData\Local\Programs\Meshy DCC\meshy-dcc-launcher.exe" handle-url "%1""#
+        ));
+        assert!(data.contains(
+            &r#""C:\Users\artist\AppData\Local\Programs\Meshy DCC\meshy-dcc-launcher.exe" gateway --daemon"#
+        ));
+        assert!(!data.iter().any(|d| d.contains(r"\meshy-dcc.exe")));
+    }
+
+    #[test]
+    fn runtime_copy_keeps_the_same_or_a_newer_installed_version() {
+        use RuntimeCopyAction::{Copy, KeepInstalled};
+        assert_eq!(decide_runtime_copy("0.3.0", None), Copy);
+        assert_eq!(decide_runtime_copy("0.3.0", Some("0.2.4")), Copy);
+        assert_eq!(decide_runtime_copy("0.3.0", Some("0.3.0")), KeepInstalled);
+        assert_eq!(decide_runtime_copy("0.3.0", Some("0.3.1")), KeepInstalled);
+        assert_eq!(decide_runtime_copy("0.3.0", Some("0.3.0-rc.1")), Copy);
+        assert_eq!(decide_runtime_copy("0.3.0", Some("garbage")), Copy);
+
+        assert_eq!(
+            parse_cli_version_output("meshy-dcc 0.3.0\n").as_deref(),
+            Some("0.3.0")
+        );
+        assert_eq!(
+            parse_cli_version_output("meshy-dcc 0.3.0-rc.1").as_deref(),
+            Some("0.3.0-rc.1")
+        );
+        assert_eq!(parse_cli_version_output("something 0.3.0"), None);
+        assert_eq!(parse_cli_version_output("meshy-dcc not-a-version"), None);
+        assert_eq!(parse_cli_version_output(""), None);
+    }
+
+    #[test]
+    fn path_line_goes_to_the_login_shell_profile_once() {
+        let home = PathBuf::from("/Users/artist");
+        let dir = home.join(".local").join("bin");
+        assert_eq!(shell_profile_for(None, &home), Some(home.join(".zshrc")));
+        assert_eq!(
+            shell_profile_for(Some("/bin/zsh"), &home),
+            Some(home.join(".zshrc"))
+        );
+        assert_eq!(
+            shell_profile_for(Some("/opt/homebrew/bin/bash"), &home),
+            Some(home.join(".bash_profile"))
+        );
+        assert_eq!(
+            shell_profile_for(Some("/opt/homebrew/bin/fish"), &home),
+            None
+        );
+
+        let line = path_export_line(&dir);
+        assert_eq!(line, r#"export PATH="/Users/artist/.local/bin:$PATH""#);
+        assert!(profile_needs_path_line("", &home, &dir));
+        assert!(profile_needs_path_line("alias ll='ls -l'\n", &home, &dir));
+        assert!(!profile_needs_path_line(
+            &format!("\n# meshy-dcc\n{line}\n"),
+            &home,
+            &dir
+        ));
+        assert!(!profile_needs_path_line(
+            r#"export PATH="$HOME/.local/bin:$PATH""#,
+            &home,
+            &dir
+        ));
+    }
+
+    #[test]
+    fn app_on_a_disk_image_or_translocated_is_not_registered() {
+        assert!(transient_app_location(Path::new("/Volumes/Meshy DCC/Meshy DCC.app")).is_some());
+        assert!(
+            transient_app_location(Path::new(
+                "/private/var/folders/x/T/AppTranslocation/ABC/d/Meshy DCC.app"
+            ))
+            .is_some()
+        );
+        assert!(transient_app_location(Path::new("/Applications/Meshy DCC.app")).is_none());
+        assert!(
+            transient_app_location(Path::new("/Users/artist/Applications/Meshy DCC.app")).is_none()
+        );
+        let candidates = packaged_app_candidates(Path::new("/Users/artist"));
+        assert_eq!(candidates[0], PathBuf::from("/Applications/Meshy DCC.app"));
+        assert_eq!(
+            candidates[1],
+            PathBuf::from("/Users/artist/Applications/Meshy DCC.app")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn fake_app(dir: &Path, bundle_id: &str) -> PathBuf {
+        let app = dir.join(MACOS_URL_APP_NAME);
+        std::fs::create_dir_all(app.join("Contents")).unwrap();
+        std::fs::write(
+            app.join("Contents").join("Info.plist"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>{bundle_id}</string></dict></plist>
+"#
+            ),
+        )
+        .unwrap();
+        app
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_the_generated_applet_counts_as_replaceable() {
+        let dir = tempfile::tempdir().unwrap();
+        let generated = fake_app(&dir.path().join("a"), MACOS_URL_BUNDLE_ID);
+        let packaged = fake_app(&dir.path().join("b"), MACOS_DESKTOP_BUNDLE_ID);
+        let other = fake_app(&dir.path().join("c"), "com.example.other");
+        assert!(is_generated_applet(&generated));
+        assert!(!is_generated_applet(&packaged));
+        assert!(!is_generated_applet(&other));
+        assert!(!is_generated_applet(&dir.path().join("missing.app")));
+
+        assert!(validate_packaged_app(&packaged).is_ok());
+        assert!(validate_packaged_app(&other).is_err());
+        assert!(validate_packaged_app(&dir.path().join("missing.app")).is_err());
+
+        let home = dir.path().join("home");
+        assert_eq!(find_packaged_app(&home), None);
+        let in_home = fake_app(&home.join("Applications"), MACOS_DESKTOP_BUNDLE_ID);
+        // `/Applications` is checked first; this test only relies on the home copy.
+        if macos_bundle_id(Path::new("/Applications/Meshy DCC.app")).as_deref()
+            != Some(MACOS_DESKTOP_BUNDLE_ID)
+        {
+            assert_eq!(find_packaged_app(&home), Some(in_home));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn runtime_copy_replaces_binaries_and_leaves_no_temporary_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("bundle");
+        let to = dir.path().join("bin");
+        std::fs::create_dir_all(&from).unwrap();
+        for name in RUNTIME_BINARIES {
+            std::fs::write(from.join(name), format!("new {name}")).unwrap();
+        }
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(to.join("meshy-dcc"), "old").unwrap();
+
+        let plan = plan_runtime_copy(&from, &to);
+        assert_eq!(plan.action, RuntimeCopyAction::Copy);
+        assert_eq!(plan.installed_version, None);
+        apply_runtime_copy(&plan).unwrap();
+
+        let mut names: Vec<String> = std::fs::read_dir(&to)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["meshy-dcc", "meshy-dcc-server"]);
+        assert_eq!(
+            std::fs::read_to_string(to.join("meshy-dcc")).unwrap(),
+            "new meshy-dcc"
+        );
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(to.join("meshy-dcc-server"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755);
     }
 }

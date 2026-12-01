@@ -1,0 +1,20 @@
+[package]
+name = "meshy-dcc-launcher"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Runs meshy-dcc without a console window, for the Windows installer's link handler, startup entry and shortcut"
+publish = false
+
+[[bin]]
+name = "meshy-dcc-launcher"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }

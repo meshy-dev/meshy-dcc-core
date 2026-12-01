@@ -11,7 +11,7 @@ pub use cache::{
     cached_cli_update, is_background_refresh, just_applied_status, record_cli_update,
     spawn_cli_update_refresh, update_checks_turned_off,
 };
-pub use gateway_restart::restart_local_gateway;
+pub use gateway_restart::{restart_local_gateway, restart_local_gateway_with};
 
 /// Installed binary name; the crate keeps its upstream package name.
 pub const CLI_BINARY_NAME: &str = "meshy-dcc";

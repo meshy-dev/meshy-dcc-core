@@ -1199,7 +1199,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             )
             .await?
         }
-        Command::Service { action } => super::service_cmd::run(action)?,
+        Command::Service { action } => super::service_cmd::run(action, &base_url).await?,
         Command::HandleUrl { uri, yes } => {
             run_handle_url(
                 &uri,

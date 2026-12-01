@@ -3,7 +3,43 @@
 Meshy DCC Core release notes. Crates, the Python wheel and the product share
 one version line.
 
-## Unreleased
+## 0.3.0 (unreleased)
+
+### Added
+
+- Send to a DCC app from the Meshy website. The gateway serves a separate
+  `/webapp/v1` surface for the Meshy website only (exact Meshy origins, CORS
+  preflight): it lists the connected apps and imports a model from an
+  allowlisted Meshy CDN URL into the chosen instance, then reads the result
+  back. Substance 3D Painter asks before replacing an open project.
+- `meshy-dcc://` links. `meshy-dcc://open` opens a panel of the Meshy DCC
+  window; `meshy-dcc://import` checks the URL against the Meshy CDN allowlist
+  before anything starts, then asks for confirmation in the window before it
+  imports. `meshy-dcc handle-url` handles them.
+- `meshy-dcc service install | status | uninstall` registers the gateway to
+  start at sign-in and the `meshy-dcc://` link handler (a LaunchAgent and a
+  small handler app on macOS; per-user registry entries on Windows). The
+  install scripts run it unless told not to.
+- Sign in with Meshy (`meshy-dcc auth login`, browser or device code;
+  `auth status`, `auth logout`). Tokens are stored for the user only and never
+  printed, logged or sent in bug reports or telemetry.
+- `meshy-dcc assets list` and the window's Meshy Library list the models on
+  your Meshy account; `meshy-dcc import` imports a Meshy task, a Meshy CDN URL
+  or a local file into a live instance.
+- Installers. A macOS app (`Meshy DCC.app`, in a disk image) and a Windows
+  per-user installer set up the gateway service and link handler without a
+  terminal. The macOS app copies the binaries to `~/.local/bin`, where
+  `meshy-dcc update` keeps them current. On Windows, `meshy-dcc-launcher.exe`
+  runs link and startup commands without opening a console window.
+- The macOS installer takes `MESHY_DCC_NO_MODIFY_PATH=1`, or
+  `--no-modify-path`, to leave shell profiles unchanged; it prints the PATH
+  line instead.
+
+### Changed
+
+- `service install` never replaces or removes an app it did not generate:
+  with the Meshy DCC app installed, the app handles `meshy-dcc://` links and the
+  generated handler app is removed.
 
 ### Fixed
 
@@ -22,12 +58,6 @@ one version line.
 - A shell profile that can't be written no longer fails the install; the
   installer prints the line to add.
 - With `ZDOTDIR` set, the zsh line goes to `$ZDOTDIR/.zshrc`, which zsh reads.
-
-### Added
-
-- The macOS installer takes `MESHY_DCC_NO_MODIFY_PATH=1`, or
-  `--no-modify-path`, to leave shell profiles unchanged; it prints the PATH
-  line instead.
 
 ## 0.2.4 (2026-11-09)
 

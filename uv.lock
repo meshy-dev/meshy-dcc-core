@@ -1688,7 +1688,7 @@ wheels = [
 
 [[package]]
 name = "meshy-dcc-core"
-version = "0.2.4"
+version = "0.3.0"
 source = { editable = "." }
 
 [package.optional-dependencies]

@@ -1,14 +1,46 @@
 # Meshy DCC Core — Phase 3 Signed Desktop Installer Technical Plan
 
-**Status**: Planned (Phase 3, following CLI + `service install` in 0.2.4)  
+**Status**: Stage 1 built in 0.3.0 (section 0): the macOS app and disk image and the Windows per-user installer. The tray / menu-bar shell, signing in CI and publishing are still planned.  
 **Targets**: macOS (Apple Silicon / Universal2 signed & notarized `.dmg`) and Windows x64 (Authenticode-signed `.exe` / `.msi`)  
 **Product Goal**: Zero-terminal installation, persistent system tray / menu-bar presence, native `meshy-dcc://` protocol handling, and signed silent auto-updates without sacrificing Core's single-version-line or security invariants.
 
 ---
 
+## 0. Stage 1 as built (0.3.0)
+
+Stage 1 gives artists a download that sets everything up without a terminal. It has no tray icon yet. The pieces:
+
+| | macOS | Windows |
+|---|---|---|
+| Download | `meshy-dcc-installer-macos-arm64.dmg`: `Meshy DCC.app` and an Applications link | `meshy-dcc-installer-windows-x86_64.exe` (NSIS, per user, no administrator rights) |
+| Build | `scripts/release/build_macos_app.sh --bin-dir <dir>` | `scripts/release/build_windows_installer.sh --bin-dir <dir>` (makensis runs on Windows, macOS or Linux) |
+| Sources | `packaging/macos/MeshyDCC.applescript`, `packaging/macos/AppIcon.icns` | `packaging/windows/meshy-dcc.nsi`, `packaging/windows/meshy-dcc.ico` |
+| Where the binaries run from | `~/.local/bin` (copied out of the app) | `%LOCALAPPDATA%\Programs\Meshy DCC` |
+| Link handler | the app itself (`CFBundleURLTypes`, bundle ID `ai.meshy.dcc.desktop`) | `meshy-dcc-launcher.exe handle-url "%1"` |
+| Start at sign-in | LaunchAgent `ai.meshy.dcc.gateway` | `HKCU\...\Run\MeshyDccGateway` through the launcher |
+| Signing | Developer ID + hardened runtime + notarization when credentials are given; ad hoc otherwise | not signed yet |
+
+Decisions:
+
+- **The macOS app copies its binaries out.** Opening the app runs the bundled `meshy-dcc service install --app <app>`. That copies `meshy-dcc` and `meshy-dcc-server` to `~/.local/bin` (the CLI install's directory) unless the same or a newer version is already there. It points the LaunchAgent at the copy, registers the app for `meshy-dcc://`, and adds `~/.local/bin` to the login shell's profile when missing. Then it restarts a standalone gateway of another version onto the copy. `meshy-dcc update` replaces the copy as it does for a CLI install, so nothing ever writes into the signed app: changing it would break its seal, and macOS blocks other programs from modifying apps. Opening the app again only opens the window; it restarts nothing that is unchanged.
+- **The macOS app is an AppleScript applet.** An applet receives `meshy-dcc://` links through its `open location` handler, which a plain Rust binary cannot do without AppKit code. The applet only runs `meshy-dcc` commands and shows their errors in an alert. It refuses to set up from the disk image or from a translocated copy, and asks the user to move it to Applications first. The tray shell (section 3) replaces it later under the same bundle ID.
+- **`service install` never touches an app it did not generate.** Only an app with the generated handler's bundle ID (`ai.meshy.dcc.urlhandler`) is replaced or removed. When the Meshy DCC app is in `/Applications` or `~/Applications`, the CLI's `service install` leaves link handling to it, and `service uninstall` keeps it.
+- **Windows uses NSIS, not WiX.** NSIS builds on any OS, makes a per-user installer with an uninstaller and an Add/Remove Programs entry in one script, and produces a single `.exe`. An `.msi` for managed deployment can come later.
+- **`meshy-dcc-launcher.exe`** (`crates/meshy-dcc-launcher`) is a GUI-subsystem program that runs the `meshy-dcc.exe` next to it with no console window. `meshy-dcc.exe` is a console program, so starting it from a link, the Run key or a shortcut would open a console window. When `service install` finds the launcher next to the CLI, it registers the launcher. A failed `handle-url` or `ui` shows its error in a message box.
+- **Windows installer steps:** stop an earlier gateway, replace the files (a file in use is renamed), run `service install`, add the folder to the user PATH, add a Start menu shortcut (`launcher ui`) and an uninstall entry, then start the gateway. The finish page offers to open the window. Uninstalling reverses each step and keeps `~\.meshy-dcc`.
+
+Open in stage 1:
+
+- **Signing.** macOS signing reuses Meshy's existing Developer ID certificate and App Store Connect key. They go into this repository's release secrets before CI can sign. Windows has no signing route yet; see 4.3.
+- **CI.** `release.yml` does not build the installers yet, and the release manifest and CDN do not carry them.
+- **Gateway lifetime.** The service starts `gateway --daemon` without `--gateway-persist`, so the gateway stops 30 s after the last DCC app disconnects. The website then reaches Core through a `meshy-dcc://` link, which starts the gateway again.
+- **Windows real-host check:** `docs/windows-validation.md` 6.2.
+
+---
+
 ## 1. Motivation & User Experience Goals
 
-In 0.2.4, users install `meshy-dcc` and `meshy-dcc-server` through `install.sh` / `install.ps1` (which now auto-runs `meshy-dcc service install`). That works cleanly for developers and agent users, but mainstream 3D artists still encounter three friction points:
+With the CLI scripts, users install `meshy-dcc` and `meshy-dcc-server` through `install.sh` / `install.ps1` (which now auto-runs `meshy-dcc service install`). That works cleanly for developers and agent users, but mainstream 3D artists still encounter three friction points:
 
 1. **Terminal friction**: Artists coming from the Meshy web app expect a standard double-click `.dmg` or `.exe` / `.msi` installer rather than pasting a shell command.
 2. **OS security warnings**: Unsigned binaries trigger macOS Gatekeeper quarantine prompts and Windows SmartScreen / Smart App Control blocks.
@@ -95,7 +127,7 @@ Signed Desktop Shell (Menu Bar / System Tray + Native URL Handler)
 - Graceful shutdown sends `/gateway/yield` or terminates the child gateway cleanly before exiting.
 
 ### 4.3 Code Signing (Authenticode)
-1. **Certificate**: EV Code Signing certificate or cloud HSM signing (e.g., Azure Trusted Signing / DigiCert KeyLocker) to establish immediate SmartScreen & Smart App Control reputation.
+1. **Certificate**: an EV certificate no longer gives SmartScreen reputation at once; EV- and OV-signed files build reputation the same way over time. Microsoft recommends Azure Artifact Signing (formerly Trusted Signing), which needs a legal entity in the US, Canada, the EU or the UK with at least three years of tax history. Otherwise, an OV or EV certificate in a cloud HSM (for example DigiCert KeyLocker). Until one exists, the installer ships unsigned, and SmartScreen shows "Windows protected your PC" on first download (More info → Run anyway). Smart App Control blocks it outright.
 2. **Sign order**:
    - Sign every payload binary (`meshy-dcc.exe`, `meshy-dcc-server.exe`, `meshy-dcc-tray.exe`) with SHA-256 + RFC 3161 timestamp (`signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256`).
    - Build `.msi` / `.exe` installer.
@@ -132,12 +164,12 @@ Signed Desktop Shell (Menu Bar / System Tray + Native URL Handler)
 - [ ] Add tray icon live polling (`GET /admin/api/health` and `GET /webapp/v1/targets`) and clean shutdown.
 
 ### Milestone P3-B: Signed Packaging & CI Automation
-- [ ] Add `scripts/release/build_macos_dmg.sh` (`.app` assembly, `codesign`, `.dmg`, `notarytool`, `stapler`, `spctl` gate).
-- [ ] Add `scripts/release/build_windows_installer.ps1` (WiX v4 `.wxs` manifest, `signtool` payload + installer signing, `signtool verify /pa` gate).
+- [x] Add `scripts/release/build_macos_app.sh` (`.app` assembly, `codesign`, `.dmg`, `notarytool`, `stapler`, `spctl` gate). Notarization runs when credentials are given; it has not run with real credentials yet.
+- [x] Add `scripts/release/build_windows_installer.sh` (NSIS; see section 0). Not done: `signtool` signing and the `signtool verify /pa` gate, which wait for a signing route.
 - [ ] Extend `scripts/release/scrub_artifacts.py` to scan desktop shell binaries for build-host paths.
 - [ ] Extend `.github/workflows/release.yml` to build, sign, notarize, verify, and publish `.dmg` and `.msi`/`.exe` alongside CLI binaries and update manifests on `cdn.meshy.ai` / `cdn.meshy.cn` / GitHub Releases.
 
 ### Milestone P3-C: Real-Machine Verification Gates (Before Public GA)
 - [ ] **macOS clean VM**: Download `.dmg` from HTTPS (with `com.apple.quarantine` xattr), verify zero Gatekeeper warnings, launch app, click `meshy-dcc://open?tab=connectors` and `meshy-dcc://import?...` from Safari and Chrome, verify Confirmation Card appears and imports into Blender.
 - [ ] **Windows 11 clean VM (SmartScreen + Smart App Control enabled)**: Download signed `.exe`/`.msi` with MOTW (`Zone.Identifier`), verify zero SmartScreen block, verify `HKCU\Software\Classes\meshy-dcc` and tray autostart, test `meshy-dcc://import` from Edge and Chrome, test clean uninstall leaves zero orphan registry keys or running processes.
-- [ ] **Upgrade test**: Upgrade from CLI-only 0.2.4 (`install-cli.sh` / `install-cli.ps1` + `service install`) to Phase 3 Desktop Installer and confirm legacy LaunchAgent / `Run\MeshyDccGateway` is cleanly migrated without port `19765` conflicts.
+- [ ] **Upgrade test**: Upgrade from a CLI-only install (0.2.4, or 0.3.0 with `service install`) to Phase 3 Desktop Installer and confirm legacy LaunchAgent / `Run\MeshyDccGateway` is cleanly migrated without port `19765` conflicts.

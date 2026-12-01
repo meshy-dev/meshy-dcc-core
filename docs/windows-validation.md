@@ -182,9 +182,9 @@ python -m http.server 8765 --bind 127.0.0.1 --directory <builds>     # 另一个
 - 报告：`meshy-dcc report --summary "..."` 只预览；加 `--yes` 发到本地接收端；窗口里的 Report a problem 走同样流程；
   报告内容里没有本机路径、端口、PID、实例 ID、主机名。
 
-## 6.1 第三轮（0.2.4）：统一 Send To、`meshy-dcc://` 协议、`service install` 与多宿主 `meshy-import`
+## 6.1 第三轮（0.3.0）：统一 Send To、`meshy-dcc://` 协议、`service install` 与多宿主 `meshy-import`
 
-本轮重点验证 0.2.4 新增的 `/webapp/v1/*` 隔离导入面、第一方 OAuth 2.1 + Hosted MCP（`meshy-dcc-cloud`）、`meshy-dcc ui` 云端资产库与本地确认卡、`service install` / `meshy-dcc://` HKCU 协议分发，以及 8 个新增标准化 `meshy-import` 宿主的 Windows 真机链路。
+本轮重点验证 0.3.0 新增的 `/webapp/v1/*` 隔离导入面、第一方 OAuth 2.1 + Hosted MCP（`meshy-dcc-cloud`）、`meshy-dcc ui` 云端资产库与本地确认卡、`service install` / `meshy-dcc://` HKCU 协议分发，以及 8 个新增标准化 `meshy-import` 宿主的 Windows 真机链路。
 
 > 注意：执行 `service install` 会写入当前用户的 `HKCU\Software\Classes\meshy-dcc` 与 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`。测试前先用 `--dry-run` 核对注册表计划，并在用户同意后再实装、测后执行 `meshy-dcc service uninstall` 复原。
 
@@ -225,6 +225,52 @@ python -m http.server 8765 --bind 127.0.0.1 --directory <builds>     # 另一个
 | **FreeCAD** | 声明 `glb`/`stl`/`obj`、`accepts_animation: false` | 导入网格生成 `Mesh::Feature`（活动文档或新建文档），中文路径与文件名正常，非零退出不覆盖用户文件，读回顶点数/面数 |
 | **OpenSCAD** | 声明 `stl`/`obj`/`glb`、`accepts_animation: false` | 资产安全暂存到项目工作区（拒绝路径穿越/符号链接逃逸），正确生成 `import(...)` 引用并读回场景状态 |
 | **Material Maker** | 声明 `glb`/`obj`（及 PBR 贴图集暂存）、`accepts_animation: false` | 暂存到当前材质工作区并读回节点/资源状态，确认无 `WinError 32` 临时文件句柄占用 |
+
+## 6.2 第三轮（0.3.0）：Windows 安装包
+
+安装包是 `meshy-dcc-installer-windows-x86_64.exe`（`scripts/release/build_windows_installer.sh` 构建，NSIS，按用户安装，不要管理员权限，**未签名**）。它把三个程序装到 `%LOCALAPPDATA%\Programs\Meshy DCC`：
+- `meshy-dcc.exe`、`meshy-dcc-server.exe`；
+- `meshy-dcc-launcher.exe`：不带控制台窗口地运行 `meshy-dcc.exe`。
+
+> 注意：安装会写入当前用户的 `HKCU\Software\Classes\meshy-dcc`、`HKCU\...\Run\MeshyDccGateway`、`HKCU\...\Uninstall\MeshyDCC`、用户 PATH 和开始菜单。测试机上若已有 CLI 安装（`~\.local\bin`），先记下 `meshy-dcc service status` 的结果，测完卸载后再用 CLI 的 `meshy-dcc service install` 恢复。
+
+- [ ] **下载与 SmartScreen**：从浏览器下载安装包（带 MOTW），双击。
+  - 记录 SmartScreen 的提示（预期是"Windows 已保护你的电脑"，点"更多信息 → 仍要运行"）。
+  - 记录智能应用控制是否开启；开启时预期直接拦截。
+  - 截图。
+- [ ] **安装**：
+  - 不弹 UAC。
+  - 欢迎页、安装进度、完成页正常；中文系统显示中文。
+  - 完成页勾选"打开 Meshy DCC"后浏览器打开 `/admin`，**不出现控制台窗口**。
+- [ ] **安装结果**：
+  - `%LOCALAPPDATA%\Programs\Meshy DCC` 下有三个 exe、`meshy-dcc.ico` 和 `uninstall.exe`。
+  - `reg query HKCU\Software\Classes\meshy-dcc\shell\open\command` 和 `reg query HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v MeshyDccGateway` 都指向 `meshy-dcc-launcher.exe`（带引号）。
+  - 新开的 PowerShell 里 `meshy-dcc --version` 显示 0.3.0（PATH 已加）。
+  - 开始菜单有 "Meshy DCC"，点击打开窗口，不出现控制台窗口。
+  - "设置 → 应用"里有 Meshy DCC 0.3.0，发布者 Meshy。
+  - 安装完不打开窗口，`meshy-dcc gateway status` 也显示 gateway 在运行。
+- [ ] **链接**：在 Edge 和 Chrome 地址栏输入，或从网页点击：
+  - `meshy-dcc://open?tab=connectors` → 打开连接器面板，不出现控制台窗口；
+  - `meshy-dcc://import?v=1&dcc=blender&format=glb&url=https%3A%2F%2Fevil.example%2Fbad.glb` → 弹出"Meshy DCC"错误框，内容是 URL 不在白名单；
+  - 6.1 A 里的 import 链接 → 窗口顶部出现确认卡。
+- [ ] **登录后自启**：注销再登录（或重启），不出现控制台窗口，`meshy-dcc gateway status` 显示 gateway 在运行。
+- [ ] **覆盖安装**：gateway 运行时再装一次同一个安装包。
+  - 不报"文件被占用"。
+  - 装完 gateway 仍是 0.3.0。
+  - 目录里可能留下 `.old` 文件，下次安装或卸载时会清掉。
+- [ ] **从 CLI 安装升级**：机器上已有 `install-cli.ps1` 装的版本时运行安装包。
+  - 注册表改为指向安装目录的启动器。
+  - 运行中的 gateway 换成 0.3.0。
+  - 记录 `~\.local\bin` 和安装目录两份 `meshy-dcc` 在 PATH 里谁在前。
+- [ ] **卸载**（"设置 → 应用"或 `uninstall.exe`）：
+  - gateway 停止。
+  - `HKCU\Software\Classes\meshy-dcc`、`Run\MeshyDccGateway`、`Uninstall\MeshyDCC` 被删除。
+  - PATH 中去掉安装目录，开始菜单项删除，安装目录删空。
+  - `~\.meshy-dcc` 保留。
+  - 任务管理器里没有残留的 `meshy-dcc*` 进程。
+- [ ] **静默安装/卸载**：
+  - `meshy-dcc-installer-windows-x86_64.exe /S` 安装成功。
+  - `"%LOCALAPPDATA%\Programs\Meshy DCC\uninstall.exe" /S` 卸载成功。
 
 ## 7. 产出
 

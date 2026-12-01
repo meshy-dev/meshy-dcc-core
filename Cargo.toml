@@ -48,6 +48,7 @@ members = [
     "crates/meshy-dcc-marketplace",
     "crates/meshy-dcc-catalog",
     "crates/meshy-dcc-cloud",
+    "crates/meshy-dcc-launcher",
     "crates/meshy-dcc-db",
     "crates/meshy-dcc-semantic",
     "crates/meshy-dcc-updater",
@@ -58,7 +59,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.2.4"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Meshy <support@meshy.ai>"]

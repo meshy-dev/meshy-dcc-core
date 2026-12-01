@@ -107,8 +107,23 @@ fn auth_assets_import_service_and_handle_url_cli_surface_parses() {
     assert!(matches!(
         service_install.command,
         Command::Service {
-            action: ServiceAction::Install { dry_run: true }
+            action: ServiceAction::Install { dry_run: true, app: None }
         }
+    ));
+
+    let app_install = Args::try_parse_from([
+        "meshy-dcc",
+        "service",
+        "install",
+        "--app",
+        "/Applications/Meshy DCC.app",
+    ])
+    .expect("parse service install --app");
+    assert!(matches!(
+        app_install.command,
+        Command::Service {
+            action: ServiceAction::Install { dry_run: false, app: Some(ref app) }
+        } if app == std::path::Path::new("/Applications/Meshy DCC.app")
     ));
 
     let handle_url = Args::try_parse_from([

@@ -47,6 +47,16 @@ impl Running {
 /// Restart the gateway at `base_url` when it runs a version other than
 /// `target_version`, and report `status` with the old and new version.
 pub async fn restart_local_gateway(base_url: &str, target_version: Option<&str>) -> Value {
+    restart_local_gateway_with(base_url, target_version, None).await
+}
+
+/// As [`restart_local_gateway`], starting `gateway_bin` in place of the server
+/// next to this CLI (the Meshy DCC app restarts onto the copy it installed).
+pub async fn restart_local_gateway_with(
+    base_url: &str,
+    target_version: Option<&str>,
+    gateway_bin: Option<std::path::PathBuf>,
+) -> Value {
     let Some((host, port)) = local_auto_gateway_target(&Endpoint::new(base_url)) else {
         return skipped(
             "not_local",
@@ -71,8 +81,10 @@ pub async fn restart_local_gateway(base_url: &str, target_version: Option<&str>)
     if let Some(outcome) = refuse(&before, target_version) {
         return outcome;
     }
+    let mut start = start_request(&host, port, &before);
+    start.gateway_bin = gateway_bin;
     let restart = gateway_ctrl::run_gateway_daemon(GatewayDaemonRequest::Restart {
-        start: start_request(&host, port, &before),
+        start,
         stop_timeout_secs: STOP_TIMEOUT_SECS,
     })
     .await;
