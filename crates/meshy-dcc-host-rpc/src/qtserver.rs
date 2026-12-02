@@ -103,6 +103,33 @@ pub const URI_SCHEME: &str = "qtserver";
 /// shape of `params` and the `dispatch_payload` contract.
 pub const DISPATCH_METHOD: &str = "dispatch";
 
+/// Upper bound on late responses skipped within one call. Each stale
+/// line belongs to one abandoned request, so a healthy connection
+/// never comes close; the bound only keeps a misbehaving peer from
+/// stalling a call indefinitely.
+const MAX_STALE_RESPONSES: usize = 64;
+
+/// Total wall-clock bound for the response-read phase of a single
+/// `call`. The qtserver wire has no request timeout of its own: a DCC
+/// action may legitimately run a long time before its response line
+/// arrives, and cancellation is cooperative (the gateway drops the
+/// `call` future). That path cannot help when the dispatcher wedges
+/// *after* emitting a late response: the read loop would then hold the
+/// connection lock forever and wedge `close()` and every later call.
+/// This deadline is a last-resort bound over the whole read phase
+/// (including every skipped stale line and any half-line that never
+/// completes); on expiry the connection is invalidated. It is
+/// deliberately generous so legitimate long-running actions are never
+/// cut short.
+const DEFAULT_READ_DEADLINE: Duration = Duration::from_secs(600);
+
+/// A response is stale when it carries a string id other than the one
+/// the current call is waiting for. Envelopes without an id (for
+/// example a dispatcher `parse-error`) are never treated as stale.
+fn is_stale_response(envelope: &Value, request_id: &str) -> bool {
+    matches!(envelope.get("id"), Some(Value::String(id)) if id != request_id)
+}
+
 /// Universal in-DCC dispatcher Python source.
 ///
 /// Embedded directly from the canonical source at
@@ -135,12 +162,50 @@ pub const BOOTSTRAP_PY: &str = include_str!("../python/dcc_qt_dispatcher_bootstr
 #[derive(Debug)]
 pub struct QtServerClient {
     state: Arc<Mutex<Option<Connection>>>,
+    /// Dial target captured from the last successful `connect`. A call that
+    /// invalidates the stream (read deadline, EOF, terminal I/O error) leaves
+    /// `state` empty; the next `call` re-dials from here. The sidecar connects
+    /// only once at startup and its reconnect worker is scoped to a *failed*
+    /// startup, so this is the only recovery path for a sidecar that was
+    /// healthy when it booted.
+    ///
+    /// Lock order: always `state` first, then `reconnect_target`.
+    reconnect_target: Arc<Mutex<Option<ReconnectTarget>>>,
+    read_deadline: Duration,
 }
 
 #[derive(Debug)]
 struct Connection {
     writer: OwnedWriteHalf,
     reader: BufReader<OwnedReadHalf>,
+}
+
+/// Everything needed to re-open the channel after a call invalidated it.
+/// Cleared by [`HostRpcClient::close`] so an explicit shutdown stays final.
+#[derive(Clone, Debug)]
+struct ReconnectTarget {
+    endpoint: String,
+    connect_timeout: Duration,
+}
+
+/// Open a fresh connection to the Qt dispatcher. Shared by the initial
+/// `connect` and by `call`'s recovery path so both produce the same
+/// `Connection` shape and the same error envelopes.
+async fn open_connection(endpoint: &str, timeout: Duration) -> Result<Connection, HostRpcError> {
+    let (host, port) = parse_endpoint(endpoint)?;
+    let stream = tokio::time::timeout(timeout, TcpStream::connect((host.as_str(), port)))
+        .await
+        .map_err(|_| HostRpcError::Timeout {})?
+        .map_err(|e| HostRpcError::transport(format!("qtserver connect {endpoint}: {e}")))?;
+    // Same Nagle-off rationale as `CommandPortClient`: each JSON
+    // request/response is a single line; we never benefit from
+    // kernel-level coalescing here.
+    let _ = stream.set_nodelay(true);
+    let (read_half, write_half) = stream.into_split();
+    Ok(Connection {
+        writer: write_half,
+        reader: BufReader::new(read_half),
+    })
 }
 
 impl QtServerClient {
@@ -150,6 +215,8 @@ impl QtServerClient {
     pub fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(None)),
+            reconnect_target: Arc::new(Mutex::new(None)),
+            read_deadline: DEFAULT_READ_DEADLINE,
         }
     }
 }
@@ -174,19 +241,13 @@ impl HostRpcClient for QtServerClient {
     }
 
     async fn connect(&mut self, endpoint: &str, timeout: Duration) -> Result<(), HostRpcError> {
-        let (host, port) = parse_endpoint(endpoint)?;
-        let stream = tokio::time::timeout(timeout, TcpStream::connect((host.as_str(), port)))
-            .await
-            .map_err(|_| HostRpcError::Timeout {})?
-            .map_err(|e| HostRpcError::transport(format!("qtserver connect {endpoint}: {e}")))?;
-        // Same Nagle-off rationale as `CommandPortClient`: each JSON
-        // request/response is a single line; we never benefit from
-        // kernel-level coalescing here.
-        let _ = stream.set_nodelay(true);
-        let (read_half, write_half) = stream.into_split();
-        *self.state.lock().await = Some(Connection {
-            writer: write_half,
-            reader: BufReader::new(read_half),
+        let conn = open_connection(endpoint, timeout).await?;
+        *self.state.lock().await = Some(conn);
+        // Remember the target so `call` can recover a stream invalidated by
+        // a later read deadline or EOF without a process restart.
+        *self.reconnect_target.lock().await = Some(ReconnectTarget {
+            endpoint: endpoint.to_string(),
+            connect_timeout: timeout,
         });
         Ok(())
     }
@@ -230,6 +291,20 @@ impl HostRpcClient for QtServerClient {
         wire_line.push(b'\n');
 
         let mut guard = self.state.lock().await;
+        if guard.is_none() {
+            // A previous call invalidated the stream (read deadline, peer
+            // close, or terminal I/O error). Re-dial the endpoint captured
+            // by `connect`: without this every later call would fail with
+            // "call before connect" until the process restarts. `close()`
+            // clears the target, so an explicit shutdown stays final.
+            let target = self.reconnect_target.lock().await.clone();
+            let Some(target) = target else {
+                return Err(HostRpcError::transport(
+                    "QtServerClient::call before connect",
+                ));
+            };
+            *guard = Some(open_connection(&target.endpoint, target.connect_timeout).await?);
+        }
         let conn = guard
             .as_mut()
             .ok_or_else(|| HostRpcError::transport("QtServerClient::call before connect"))?;
@@ -253,35 +328,76 @@ impl HostRpcClient for QtServerClient {
             ));
         }
 
-        let mut buf = String::new();
-        match conn.reader.read_line(&mut buf).await {
-            Ok(0) => {
-                // Peer closed mid-call — same host-died handling as
-                // commandport.
-                *guard = None;
-                Err(HostRpcError::host_died(action, Some(args)))
-            }
-            Ok(_) => {
-                let line = buf.trim_end_matches(['\r', '\n']);
-                if line.is_empty() {
-                    return Err(HostRpcError::transport(
-                        "qtserver returned an empty line — protocol violation",
+        // A previous call on this connection may have been abandoned
+        // after its request was written (the caller's future was dropped
+        // on an HTTP disconnect or gateway timeout). The dispatcher still
+        // answers it, so that late response line arrives ahead of ours.
+        // Skip responses that belong to other request ids instead of
+        // failing: reading exactly one line would shift every following
+        // call by one response for the rest of the connection's life.
+        //
+        // Bound the *entire* read phase with one deadline. `timeout_at`
+        // (rather than a fresh `timeout` per iteration) is deliberate: a
+        // peer that keeps emitting stale lines, or that sends a half-line
+        // and then goes silent, must not reset the clock on each read.
+        // Without this bound a silent peer would hold `guard` forever and
+        // wedge `close()` and every later call.
+        let deadline = tokio::time::Instant::now() + self.read_deadline;
+        let mut skipped = 0usize;
+        loop {
+            let mut buf = String::new();
+            match tokio::time::timeout_at(deadline, conn.reader.read_line(&mut buf)).await {
+                Err(_elapsed) => {
+                    // A partial line may be buffered; the stream is no
+                    // longer trustworthy. Drop the connection so the next
+                    // call reconnects, then release the lock by returning.
+                    *guard = None;
+                    break Err(HostRpcError::Timeout {});
+                }
+                Ok(Ok(0)) => {
+                    // Peer closed mid-call — same host-died handling as
+                    // commandport.
+                    *guard = None;
+                    break Err(HostRpcError::host_died(action, Some(args)));
+                }
+                Ok(Ok(_)) => {
+                    let line = buf.trim_end_matches(['\r', '\n']);
+                    if line.is_empty() {
+                        break Err(HostRpcError::transport(
+                            "qtserver returned an empty line — protocol violation",
+                        ));
+                    }
+                    let envelope: Value = serde_json::from_str(line).map_err(|e| {
+                        HostRpcError::transport(format!(
+                            "qtserver returned non-JSON line ({e}); raw: {line:?}",
+                        ))
+                    })?;
+                    if is_stale_response(&envelope, request_id) && skipped < MAX_STALE_RESPONSES {
+                        skipped += 1;
+                        let stale_id = envelope
+                            .get("id")
+                            .map(ToString::to_string)
+                            .unwrap_or_default();
+                        tracing::warn!(
+                            action,
+                            request_id,
+                            stale_id = %stale_id,
+                            "qtserver: skipped a late response to an abandoned request",
+                        );
+                        continue;
+                    }
+                    break interpret_envelope(envelope, action, request_id);
+                }
+                Ok(Err(e)) => {
+                    break Err(io_error_to_host_rpc(
+                        e,
+                        "qtserver read",
+                        action,
+                        args,
+                        guard,
                     ));
                 }
-                let envelope: Value = serde_json::from_str(line).map_err(|e| {
-                    HostRpcError::transport(format!(
-                        "qtserver returned non-JSON line ({e}); raw: {line:?}",
-                    ))
-                })?;
-                interpret_envelope(envelope, action, request_id)
             }
-            Err(e) => Err(io_error_to_host_rpc(
-                e,
-                "qtserver read",
-                action,
-                args,
-                guard,
-            )),
         }
     }
 
@@ -290,16 +406,34 @@ impl HostRpcClient for QtServerClient {
         // means a call is in flight, which means the socket was alive
         // up to the read syscall.
         match self.state.try_lock() {
-            Ok(guard) => guard.is_some(),
+            Ok(guard) => {
+                if guard.is_some() {
+                    return true;
+                }
+                // An invalidated stream is still recoverable: the next
+                // `call` re-dials from the remembered target. Report alive
+                // so readiness probes keep routing the calls that perform
+                // that recovery. `close()` clears the target, making
+                // shutdown final.
+                match self.reconnect_target.try_lock() {
+                    Ok(target) => target.is_some(),
+                    Err(_) => true,
+                }
+            }
             Err(_) => true,
         }
     }
 
     async fn close(&self) {
+        // Keep `state` locked until the reconnect target is cleared. `call`
+        // takes `state` before `reconnect_target`, so clearing both under the
+        // same guard leaves no window where a concurrent call can read the
+        // old target and re-open the channel after `close()` returns.
         let mut guard = self.state.lock().await;
         if let Some(conn) = guard.take() {
             drop(conn);
         }
+        *self.reconnect_target.lock().await = None;
     }
 }
 
@@ -801,6 +935,329 @@ mod tests {
             }
             other => panic!("expected TransportError, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn call_skips_late_response_of_an_abandoned_call() {
+        // The dispatcher answers strictly in order on the host's main
+        // thread. A caller that gives up on a slow call leaves that
+        // call's response in flight; the next call must still receive
+        // its own response, not the late one (and not fail forever).
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (read_half, mut write_half) = stream.split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+                let request: Value = serde_json::from_str(line.trim_end()).expect("request json");
+                let delay = request
+                    .pointer("/params/args/delay_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                let action = request
+                    .pointer("/params/action")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let mut reply = serde_json::to_vec(&json!({
+                    "id": request.get("id").cloned().unwrap_or(Value::Null),
+                    "result": {"action": action},
+                }))
+                .expect("encode");
+                reply.push(b'\n');
+                if write_half.write_all(&reply).await.is_err() {
+                    return;
+                }
+            }
+        });
+
+        let mut client = QtServerClient::new();
+        client
+            .connect(
+                &format!("qtserver://127.0.0.1:{port}"),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("connect");
+
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(50),
+            client.call(
+                "maya_render__slow_export",
+                json!({"delay_ms": 300}),
+                "req-slow",
+            ),
+        )
+        .await;
+        assert!(
+            abandoned.is_err(),
+            "slow call must time out on the caller side"
+        );
+
+        for (action, id) in [
+            ("maya_scene__info", "req-next"),
+            ("houdini_node__list", "req-after"),
+        ] {
+            let result = client
+                .call(action, json!({}), id)
+                .await
+                .unwrap_or_else(|e| panic!("{id} must get its own response, got {e:?}"));
+            assert_eq!(result, json!({"action": action}));
+        }
+    }
+
+    #[tokio::test]
+    async fn call_times_out_and_releases_lock_when_peer_goes_silent_after_a_stale_response() {
+        // A peer that emits one late response and then goes silent must
+        // not hold the connection lock indefinitely. The read phase has a
+        // single total deadline; on expiry the connection is invalidated
+        // so `close()` and later calls are never wedged.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (read_half, mut write_half) = stream.split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            // First (abandoned) call, then the second call's request.
+            if reader.read_line(&mut line).await.is_err() {
+                return;
+            }
+            line.clear();
+            if reader.read_line(&mut line).await.is_err() {
+                return;
+            }
+            // Send only a stale line, then stay silent while keeping the
+            // socket open (no FIN).
+            let _ = write_half
+                .write_all(
+                    br#"{"jsonrpc":"2.0","id":"req-slow","result":{"marker":"ALPHA"}}
+"#,
+                )
+                .await;
+            let _ = write_half.flush().await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        });
+
+        let mut client = QtServerClient::new();
+        client.read_deadline = Duration::from_millis(250);
+        client
+            .connect(
+                &format!("qtserver://127.0.0.1:{port}"),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("connect");
+
+        // Abandon a slow call so its response stays in flight.
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(40),
+            client.call("maya_render__slow_export", json!({}), "req-slow"),
+        )
+        .await;
+        assert!(
+            abandoned.is_err(),
+            "slow call must time out on the caller side"
+        );
+
+        // The next call reads a stale line and then silence. It must return
+        // a timeout on its own and must invalidate the connection.
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.call("maya_scene__info", json!({}), "req-fast"),
+        )
+        .await
+        .expect("call must finish within the read deadline, not hang");
+        assert!(
+            matches!(result, Err(HostRpcError::Timeout { .. })),
+            "expected a timeout after stale-then-silence, got {result:?}"
+        );
+
+        // The lock must be free and close() must not be wedged.
+        tokio::time::timeout(Duration::from_secs(1), client.close())
+            .await
+            .expect("close() must acquire the lock promptly");
+    }
+
+    #[tokio::test]
+    async fn call_reconnects_after_read_timeout_and_the_next_call_succeeds() {
+        // A sidecar connected at startup has no reconnect worker (that
+        // worker only exists when the *initial* connect failed). A read
+        // deadline invalidates the stream; without a recovery path every
+        // later call fails with "call before connect" until the process
+        // restarts.
+        //
+        // The fake dispatcher stays silent on the first connection (forcing
+        // the deadline to expire) and answers normally on the second one,
+        // which only arrives if `call` re-dials the remembered endpoint.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        tokio::spawn(async move {
+            let mut connection_index = 0u32;
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                connection_index += 1;
+                let index = connection_index;
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.split();
+                    let mut reader = BufReader::new(read_half);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {}
+                        }
+                        if index == 1 {
+                            // Never answer and keep the socket open (no FIN),
+                            // so the client's read deadline expires.
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            return;
+                        }
+                        let request: Value =
+                            serde_json::from_str(line.trim_end()).expect("request json");
+                        let id = request.get("id").cloned().unwrap_or(Value::Null);
+                        let action = request
+                            .pointer("/params/action")
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        let mut reply = serde_json::to_vec(&json!({
+                            "id": id,
+                            "result": {"action": action},
+                        }))
+                        .expect("encode");
+                        reply.push(b'\n');
+                        if write_half.write_all(&reply).await.is_err() {
+                            return;
+                        }
+                        let _ = write_half.flush().await;
+                    }
+                });
+            }
+        });
+
+        let mut client = QtServerClient::new();
+        client.read_deadline = Duration::from_millis(250);
+        client
+            .connect(
+                &format!("qtserver://127.0.0.1:{port}"),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("connect");
+
+        // This call times out and invalidates the stream. The failure
+        // itself must still be a Timeout.
+        let first = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.call("maya_scene__slow", json!({}), "req-timeout"),
+        )
+        .await
+        .expect("first call must finish within the read deadline, not hang");
+        assert!(
+            matches!(first, Err(HostRpcError::Timeout { .. })),
+            "first call must surface the read deadline, got {first:?}"
+        );
+
+        // The invalidated connection is recoverable, so readiness probes
+        // must keep routing the calls that perform the recovery.
+        assert!(
+            client.is_alive(),
+            "invalidated-but-recoverable connection must not look permanently dead"
+        );
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.call("maya_scene__info", json!({}), "req-after-timeout"),
+        )
+        .await
+        .expect("second call must finish, not hang")
+        .expect("second call must succeed after the reconnect");
+        assert_eq!(result, json!({"action": "maya_scene__info"}));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn close_clears_reconnect_target_while_state_is_locked() {
+        // Deterministic close()/call() interleaving. `call()` locks `state`
+        // before `reconnect_target`, so `close()` must keep holding `state`
+        // until the target is cleared. Releasing `state` first leaves a
+        // window where a concurrent call can read the stale target and
+        // install a fresh connection after `close()` has returned.
+        //
+        // We hold the `reconnect_target` mutex ourselves and let `close()`
+        // park on it. A oneshot handshake plus the single-threaded runtime
+        // makes that park point deterministic: the spawned task runs until
+        // its first pending await, then the receiver wakes us. No sleeps.
+        let mut handlers = std::collections::HashMap::<&'static str, Handler>::new();
+        handlers.insert("dispatch", Box::new(|_| json!({"ok": true})));
+        let port = spawn_fake_qt_server(handlers).await;
+
+        let mut client = QtServerClient::new();
+        client
+            .connect(
+                &format!("qtserver://127.0.0.1:{port}"),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("connect");
+
+        // The race precondition: the stream was invalidated, so the next
+        // `call()` would take the reconnect path. (`close()` must win.)
+        *client.state.lock().await = None;
+
+        let client = Arc::new(client);
+        let target_guard = client.reconnect_target.lock().await;
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let closing = Arc::clone(&client);
+        let close_task = tokio::spawn(async move {
+            let _ = started_tx.send(());
+            closing.close().await;
+        });
+        started_rx.await.expect("close task must start");
+
+        // `close()` must still own the state lock while it waits for
+        // `reconnect_target`.
+        let state_probe = client.state.try_lock();
+        assert!(
+            state_probe.is_err(),
+            "close() released state before clearing reconnect_target; \
+             a concurrent call could re-open the channel after close() returned"
+        );
+        drop(state_probe);
+
+        // A genuinely concurrent call must not resurrect the channel.
+        let calling = Arc::clone(&client);
+        let call_task = tokio::spawn(async move {
+            calling
+                .call("maya_scene__info", json!({}), "req-close-race")
+                .await
+        });
+
+        drop(target_guard);
+        close_task.await.expect("close task must finish");
+        let call_result = call_task.await.expect("call task must finish");
+        assert!(
+            matches!(call_result, Err(HostRpcError::TransportError { .. })),
+            "call racing with close must fail, got {call_result:?}"
+        );
+
+        assert!(client.state.lock().await.is_none());
+        assert!(client.reconnect_target.lock().await.is_none());
+        assert!(!client.is_alive());
     }
 
     #[tokio::test]
