@@ -144,7 +144,9 @@ jobs:
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
       # The tests get a home of their own, with a marked copy of each shell
       # profile. A test that writes to the profiles of whoever runs pytest
-      # turns this job red.
+      # turns this job red. SHELL is zsh, the macOS default: install-cli.sh
+      # edits a profile only for zsh and bash, so a test that runs it with the
+      # caller's environment writes to the marked .zshrc and gets caught.
       - name: A test home with marked shell profiles
         id: test-home
         run: |
@@ -156,7 +158,7 @@ jobs:
       - name: pytest
         timeout-minutes: 20
         run: |
-          export HOME="$RUNNER_TEMP/home" CFFIXED_USER_HOME="$RUNNER_TEMP/home" SHELL=/bin/sh
+          export HOME="$RUNNER_TEMP/home" CFFIXED_USER_HOME="$RUNNER_TEMP/home" SHELL=/bin/zsh
           unset ZDOTDIR
           PYTHONPATH="$PWD/python" .venv/bin/pytest tests/ -q --tb=short -n 3 --dist loadfile -rfEs \
             --junitxml="$RUNNER_TEMP/pytest.xml"
