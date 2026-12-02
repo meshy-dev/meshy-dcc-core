@@ -46,6 +46,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+mod command;
+use command::parse_command;
+
 use anyhow::Context as _;
 use axum::Router;
 use axum::body::Body;
@@ -174,7 +177,12 @@ fn build_translate_gateway_daemon_options(
 /// Bridge any stdio MCP server to HTTP/SSE/Streamable-HTTP.
 #[derive(Debug, Args)]
 pub struct TranslateArgs {
-    /// Shell command to launch the stdio MCP server (e.g. "uvx mcp-server-git").
+    /// Command to launch the stdio MCP server (e.g. "uvx mcp-server-git").
+    ///
+    /// Runs the program directly, without a shell. Single and double quotes
+    /// group text as they do in a shell, so quote paths and arguments that
+    /// contain spaces or a literal quote character. Windows paths keep their
+    /// backslashes.
     #[arg(long, value_name = "CMD")]
     pub stdio: String,
 
@@ -494,17 +502,9 @@ impl StdioBridge {
     }
 }
 
-/// Parse a shell command string into program + args (very basic: splits on whitespace).
-fn parse_command(cmd: &str) -> (String, Vec<String>) {
-    let mut parts = cmd.split_whitespace();
-    let program = parts.next().unwrap_or_default().to_string();
-    let args = parts.map(String::from).collect();
-    (program, args)
-}
-
 /// Spawn the child stdio MCP server and return it.
 fn spawn_child(cmd: &str) -> anyhow::Result<Child> {
-    let (program, args) = parse_command(cmd);
+    let (program, args) = parse_command(cmd)?;
     let child = Command::new(&program)
         .args(&args)
         .stdin(std::process::Stdio::piped())
@@ -629,17 +629,36 @@ async fn run_bridge_actor(
                                 continue;
                             };
                             if let Some(resp_tx) = bridge_req.response_tx {
-                                // Known race: if the actor is backpressured in
-                                // `stdin.write_all`, a caller's wait bound can
-                                // expire before its request is filed here, so
-                                // its `release()` was a no-op and the entry is
-                                // filed afterwards. That id then stays blocked
-                                // until the child answers it or exits. It is
-                                // self-healing and only reachable with a small
-                                // `--bridge-timeout-secs` and a stuck child,
-                                // so the insert is left unconditional rather
-                                // than re-checking a bound nobody owns here.
                                 let mut map = pending.lock().await;
+                                // A caller whose wait bound expired while the
+                                // actor was backpressured in `stdin.write_all`
+                                // has already dropped its receiver, and its
+                                // `release()` found nothing to withdraw because
+                                // this request had not been filed yet. Filing
+                                // it now would leave an entry nobody waits on:
+                                // it blocks the id against a fresh call and, if
+                                // that call reuses the id, the abandoned call's
+                                // late response reaches the wrong caller. Drop
+                                // the request instead and do not forward it, so
+                                // the child never answers this abandoned call.
+                                //
+                                // This covers callers that gave up before their
+                                // request was filed. One that gives up after is
+                                // withdrawn by its own `release()`.
+                                //
+                                // Checked under the `pending` lock: a timed-out
+                                // caller drops its receiver before `release()`
+                                // takes this lock, so either the drop is visible
+                                // here or `release()` runs after the insert and
+                                // withdraws the entry.
+                                if resp_tx.is_closed() {
+                                    drop(map);
+                                    warn!(
+                                        request_id = %id_key,
+                                        "caller gave up before the request was filed; dropping it"
+                                    );
+                                    continue;
+                                }
                                 if map.contains_key(&id_key) {
                                     // Two live calls want the same id. Filing
                                     // the newer one would evict the older

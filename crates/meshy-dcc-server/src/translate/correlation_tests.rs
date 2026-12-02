@@ -63,6 +63,7 @@ mod id_key {
 }
 
 mod bridge {
+    use super::command::quote_argument;
     use super::*;
 
     /// A stdio child that answers the first request correctly and every later
@@ -254,11 +255,10 @@ while time.time() < deadline and os.path.exists(marker):
     /// Like [`child_command`], but with the `__MARKER__` placeholder replaced
     /// by `marker`, and with the child launched through `program`.
     ///
-    /// The path is baked into the script instead of passed as an argument
-    /// because [`parse_command`] splits the command on whitespace, so a path
-    /// containing spaces would reach the child mangled. It lands in a raw
-    /// Python string, so backslashes are rewritten to forward slashes (which
-    /// Windows accepts) and nothing else needs escaping.
+    /// The path is baked into the script instead of passed as an argument so
+    /// the marker survives regardless of where the temp dir lands. It sits in a
+    /// raw Python string, so backslashes are rewritten to forward slashes
+    /// (which Windows accepts) and nothing else needs escaping.
     fn child_command_with(
         source: &str,
         marker: &std::path::Path,
@@ -276,6 +276,11 @@ while time.time() < deadline and os.path.exists(marker):
     /// Write a stdio child script to a temp file and return a command line
     /// that runs it with `program`.
     ///
+    /// `program` is quoted: [`parse_command`] understands quotes, and a
+    /// resolved interpreter under `C:\Program Files\...` has to reach
+    /// [`spawn_child`] as one token. The script path is quoted for the same
+    /// reason: a temp dir can contain spaces too.
+    ///
     /// The handle is returned as well: dropping it deletes the script while the
     /// child may still be starting up.
     fn write_child_script_with(source: &str, program: &str) -> (String, tempfile::NamedTempFile) {
@@ -286,7 +291,15 @@ while time.time() < deadline and os.path.exists(marker):
             .expect("tempfile");
         script.write_all(source.as_bytes()).expect("write script");
         script.flush().expect("flush");
-        (format!("{program} {}", script.path().display()), script)
+        let script_path = script.path().to_string_lossy().into_owned();
+        (
+            format!(
+                "{} {}",
+                quote_argument(program),
+                quote_argument(&script_path)
+            ),
+            script,
+        )
     }
 
     /// Block until the child has closed its stdin: until the marker it writes
@@ -343,9 +356,12 @@ while time.time() < deadline and os.path.exists(marker):
     /// open, so the child closing its own fd 0 never breaks the pipe.
     ///
     /// `None` when the interpreter cannot be resolved, or when it is not
-    /// something this test can launch on its own -- notably when the path
-    /// contains whitespace, which [`parse_command`] would split. Callers fall
-    /// back to [`child_program`] in that case.
+    /// something this test can launch on its own. Callers fall back to
+    /// [`child_program`] in that case.
+    ///
+    /// A resolved path containing whitespace is fine: [`parse_command`] is
+    /// quote-aware, and [`write_child_script_with`] quotes the program before
+    /// it builds the command line.
     fn resolved_interpreter() -> Option<String> {
         let probe = std::process::Command::new(child_program())
             .arg("-c")
@@ -358,7 +374,7 @@ while time.time() < deadline and os.path.exists(marker):
             return None;
         }
         let path = String::from_utf8_lossy(&probe.stdout).trim().to_string();
-        if path.is_empty() || path.contains(char::is_whitespace) || !interpreter_runs(&path) {
+        if path.is_empty() || !interpreter_runs(&path) {
             return None;
         }
         Some(path)
@@ -401,6 +417,95 @@ while time.time() < deadline and os.path.exists(marker):
             "skipping: no usable python interpreter on PATH; the stdio bridge tests need one"
         );
         true
+    }
+
+    /// Exercise the actual spawn boundary: a quoted script path, Windows
+    /// arguments and hash-prefixed tokens must reach the child unchanged.
+    #[tokio::test]
+    async fn spawn_child_preserves_quoted_paths_and_literal_arguments() {
+        if skip_without_python() {
+            return;
+        }
+        let temp = tempfile::Builder::new()
+            .prefix("stdio argv ")
+            .tempdir()
+            .expect("tempdir with spaces");
+        let script = temp.path().join("echo args.py");
+        std::fs::write(
+            &script,
+            "import json, sys\nprint(json.dumps(sys.argv[1:]))\n",
+        )
+        .expect("write argv child");
+        let interpreter = resolved_interpreter().expect("resolve Python interpreter");
+        // A symlink proves that the program itself may contain spaces, even
+        // when Python is installed under a whitespace-free prefix. Windows
+        // uses the resolved interpreter because symlinks require privileges.
+        #[cfg(unix)]
+        let interpreter = {
+            let alias = temp.path().join("python with spaces");
+            std::os::unix::fs::symlink(interpreter, &alias).expect("symlink interpreter");
+            alias.to_string_lossy().into_owned()
+        };
+        let cmd = format!(
+            "{} {} {}\u{2003}{}",
+            quote_argument(&interpreter),
+            quote_argument(&script.to_string_lossy()),
+            concat!(
+                r#"C:\scripts\bridge.py "C:\scene files\bridge.py" \\server\share\bridge.py "#,
+                r#"C:\cache\ .\data\ --output=C:\cache\ --output=\\server\share\ \ #tag "#,
+                r#""two words" '' data\ next sub\dir\ --flag --root=data\sub\ next "#,
+                r#"%TEMP%\ next foo=a=C:\cache\ next "my dir\" next "a\\b" "a\\" next "#,
+                r#""C:\Program Files\dir\" next"#,
+            ),
+            "last"
+        );
+        let mut child = spawn_child(&cmd).expect("spawn argv child");
+        let stdout = child.stdout.take().expect("child stdout");
+        let mut lines = BufReader::new(stdout).lines();
+        let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await;
+        // Always reap the child before asserting so a failed regression leaves
+        // no process running.
+        child.kill().await.ok();
+        child.wait().await.expect("reap argv child");
+        let line = line
+            .expect("argv child response timeout")
+            .expect("read argv")
+            .expect("argv line");
+        let args: Vec<String> = serde_json::from_str(&line).expect("JSON argv");
+        assert_eq!(
+            args,
+            [
+                r"C:\scripts\bridge.py",
+                r"C:\scene files\bridge.py",
+                r"\\server\share\bridge.py",
+                r"C:\cache\",
+                r".\data\",
+                r"--output=C:\cache\",
+                r"--output=\\server\share\",
+                r"\",
+                "#tag",
+                "two words",
+                "",
+                r"data\",
+                "next",
+                r"sub\dir\",
+                "--flag",
+                r"--root=data\sub\",
+                "next",
+                r"%TEMP%\",
+                "next",
+                r"foo=a=C:\cache\",
+                "next",
+                r"my dir\",
+                "next",
+                r"a\\b",
+                r"a\",
+                "next",
+                r"C:\Program Files\dir\",
+                "next",
+                "last"
+            ]
+        );
     }
 
     fn request(id: i64) -> JsonRpcRequest {
@@ -581,7 +686,10 @@ while time.time() < deadline and os.path.exists(marker):
             return;
         }
         let (cmd, _script) = child_command(SILENT_FIRST_CHILD_PY);
-        let bridge = start_bridge_with(cmd, Some(Duration::from_millis(300)), false);
+        // The retry gets the same bound, and the child may still be starting
+        // when the first call is sent: leave room for a Python start-up on a
+        // loaded machine running the suite in parallel.
+        let bridge = start_bridge_with(cmd, Some(Duration::from_secs(2)), false);
 
         // The child never answers the first request, so this call must fail on
         // the wait bound rather than hang forever.
@@ -743,5 +851,128 @@ while time.time() < deadline and os.path.exists(marker):
         // Removing the marker lets the child exit instead of sleeping out its
         // full deadline; dropping the handle would do the same.
         let _ = marker.close();
+    }
+
+    /// A stdio child that answers each request with the request's params and
+    /// how many requests it has seen so far, after a short delay. A test can
+    /// then tell whose payload a response carries and whether the child was
+    /// ever sent a request it should not have received.
+    const ECHO_PARAMS_CHILD_PY: &str = r#"
+import sys, json, time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+seen = 0
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    try:
+        msg = json.loads(raw)
+    except Exception:
+        continue
+    req_id = msg.get("id")
+    if req_id is None:
+        continue
+    seen += 1
+    time.sleep(0.2)
+    send({"jsonrpc": "2.0", "id": req_id, "result": {"params": msg.get("params"), "seen": seen}})
+"#;
+
+    fn request_with_marker(id: i64, marker: &str) -> JsonRpcRequest {
+        JsonRpcRequest {
+            params: Some(serde_json::json!({"marker": marker})),
+            ..request(id)
+        }
+    }
+
+    /// File a request for id 7 marked "abandoned" whose caller has already
+    /// dropped its receiver, by the time the actor gets to filing it.
+    async fn send_abandoned_request(bridge: &StdioBridge) -> oneshot::Receiver<JsonRpcResponse> {
+        let (tx, rx) = oneshot::channel();
+        bridge
+            .inner
+            .tx
+            .send(BridgeRequest {
+                message: JsonRpcMessage::Request(request_with_marker(7, "abandoned")),
+                response_tx: Some(tx),
+                owner: u64::MAX,
+            })
+            .await
+            .expect("bridge actor is alive");
+        rx
+    }
+
+    /// A fresh call reusing id 7 must be served with its own payload, and the
+    /// child must never have been sent the abandoned request.
+    async fn assert_fresh_call_is_served_alone(bridge: &StdioBridge) {
+        let response = bridge
+            .call(request_with_marker(7, "fresh"))
+            .await
+            .expect("a fresh call must be served after an abandoned one");
+        assert!(
+            response.error.is_none(),
+            "the fresh call must not be rejected as a duplicate: {:?}",
+            response.error
+        );
+        assert_eq!(
+            request_id_key(response.id.as_ref()),
+            Some("7".to_string()),
+            "the fresh call must receive its own response id"
+        );
+        let result = response.result.expect("the fresh call must get a result");
+        assert_eq!(
+            result.pointer("/params/marker"),
+            Some(&serde_json::json!("fresh")),
+            "the fresh call must receive its own payload, not the abandoned call's: {result}"
+        );
+        assert_eq!(
+            result.get("seen"),
+            Some(&serde_json::json!(1)),
+            "the abandoned request must never reach the child: {result}"
+        );
+    }
+
+    /// A caller that gives up before the actor files its request must not
+    /// leave a pending entry behind, and the request must not be forwarded.
+    /// Otherwise the stale entry rejects a fresh call reusing the id as a
+    /// duplicate, or the child's answer to the abandoned request is handed to
+    /// that fresh call. Dropping the receiver before sending pins the race
+    /// deterministically, without reproducing pipe backpressure.
+    #[tokio::test]
+    async fn abandoned_call_does_not_block_or_misdeliver_a_reused_id() {
+        if skip_without_python() {
+            return;
+        }
+        let (cmd, _script) = child_command(ECHO_PARAMS_CHILD_PY);
+        let bridge = start_bridge(cmd);
+
+        drop(send_abandoned_request(&bridge).await);
+        assert_fresh_call_is_served_alone(&bridge).await;
+    }
+
+    /// The abandonment check must run under the `pending` lock. Here the
+    /// caller gives up while the actor already holds the request and waits
+    /// for that lock: a check made before taking the lock would have seen a
+    /// live caller, filed an orphan entry and forwarded the request.
+    #[tokio::test]
+    async fn abandonment_while_the_actor_waits_for_the_pending_lock_is_honoured() {
+        if skip_without_python() {
+            return;
+        }
+        let (cmd, _script) = child_command(ECHO_PARAMS_CHILD_PY);
+        let bridge = start_bridge(cmd);
+
+        // Hold the pending map so the actor parks on it with the request in
+        // hand, then let the caller give up before releasing it.
+        let held = bridge.inner.pending.lock().await;
+        let rx = send_abandoned_request(&bridge).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(rx);
+        drop(held);
+
+        assert_fresh_call_is_served_alone(&bridge).await;
     }
 }

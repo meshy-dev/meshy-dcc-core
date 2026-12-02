@@ -22,6 +22,28 @@ fn configured_persistence_is_unavailable_in_dispatch_only_sidecar() {
     assert_eq!(health["last_error_kind"], "feature_disabled");
 }
 
+#[test]
+fn not_sent_host_error_is_reported_as_safe_to_retry() {
+    // A request that never reached the host maps to the sidecar's existing
+    // `not-applied` envelope, which the gateway keeps and marks retryable,
+    // and the transport detail survives.
+    let body = super::handlers::host_rpc_error_to_jsonrpc(
+        json!(7),
+        meshy_dcc_host_rpc::HostRpcError::NotSent {
+            message: "qtserver reconnect qtserver://127.0.0.1:1: connect timed out".to_string(),
+        },
+    );
+    assert_eq!(body["id"], 7);
+    assert_eq!(body["error"]["data"]["kind"], "not-applied");
+    assert_eq!(body["error"]["data"]["retryable"], true);
+    assert!(
+        body["error"]["data"]["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("connect timed out")),
+        "{body}"
+    );
+}
+
 async fn connected_stub_client() -> Box<dyn HostRpcClient> {
     let mut client = StubHostRpcClient::new();
     client
@@ -50,7 +72,7 @@ async fn post_mcp(url: &str, body: Value) -> reqwest::Response {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn qtserver_sidecar_fails_closed_when_a_fast_call_receives_the_slow_call_response() {
+async fn qtserver_sidecar_skips_late_responses_and_returns_the_fast_call_result() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let qt_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -70,7 +92,13 @@ async fn qtserver_sidecar_fails_closed_when_a_fast_call_receives_the_slow_call_r
             .await
             .expect("read slow call");
         let slow_request: Value = serde_json::from_str(&slow_line).expect("slow call JSON");
-        assert_eq!(slow_request["id"], "sidecar-slow");
+        assert_eq!(slow_request["params"]["request_id"], "sidecar-slow");
+        // The client allocates the wire id; the dispatcher echoes it.
+        let slow_id = slow_request["id"].clone();
+        let slow_response = format!(
+            "{}\n",
+            json!({"jsonrpc": "2.0", "id": slow_id, "result": {"marker": "ALPHA"}})
+        );
         assert_eq!(
             slow_request["params"]["action"],
             "3dsmax_scripting__execute_maxscript"
@@ -78,10 +106,7 @@ async fn qtserver_sidecar_fails_closed_when_a_fast_call_receives_the_slow_call_r
         let _ = slow_frame_tx.send(());
         let _ = slow_response_release_rx.await;
         write_half
-            .write_all(
-                br#"{"jsonrpc":"2.0","id":"sidecar-slow","result":{"marker":"ALPHA"}}
-"#,
-            )
+            .write_all(slow_response.as_bytes())
             .await
             .expect("write slow response");
         write_half.flush().await.expect("flush slow response");
@@ -92,15 +117,26 @@ async fn qtserver_sidecar_fails_closed_when_a_fast_call_receives_the_slow_call_r
             .await
             .expect("read fast call");
         let fast_request: Value = serde_json::from_str(&fast_line).expect("fast call JSON");
-        assert_eq!(fast_request["id"], "sidecar-fast");
+        assert_eq!(fast_request["params"]["request_id"], "sidecar-fast");
+        // Emit another late response to the slow call, then keep the
+        // connection open and answer the fast call with its own result.
+        // Skipping stale lines must end in a successful round-trip, not a
+        // transport error or a dead host.
         write_half
-            .write_all(
-                br#"{"jsonrpc":"2.0","id":"sidecar-slow","result":{"marker":"ALPHA"}}
-"#,
-            )
+            .write_all(slow_response.as_bytes())
             .await
             .expect("write stale response");
-        write_half.flush().await.expect("flush stale response");
+        let fast_response = format!(
+            "{}\n",
+            json!({"jsonrpc": "2.0", "id": fast_request["id"], "result": {"marker": "BRAVO"}})
+        );
+        write_half
+            .write_all(fast_response.as_bytes())
+            .await
+            .expect("write matching fast response");
+        write_half.flush().await.expect("flush responses");
+        // Hold the socket open until the sidecar has consumed both lines.
+        tokio::time::sleep(Duration::from_millis(200)).await;
     });
 
     let mut qt_client = QtServerClient::new();
@@ -169,13 +205,11 @@ async fn qtserver_sidecar_fails_closed_when_a_fast_call_receives_the_slow_call_r
         .expect("fast sidecar response JSON");
 
     assert_eq!(fast["id"], "sidecar-fast");
-    assert_eq!(fast["error"]["message"], "transport-error");
-    let transport_message = fast["error"]["data"]["message"]
-        .as_str()
-        .expect("transport desync details");
-    assert!(transport_message.contains("transport desync"), "{fast}");
-    assert!(transport_message.contains("sidecar-fast"), "{fast}");
-    assert!(transport_message.contains("sidecar-slow"), "{fast}");
+    assert!(
+        fast.get("error").is_none(),
+        "fast call must receive its own result, got error: {fast}"
+    );
+    assert_eq!(fast["result"]["marker"], "BRAVO", "{fast}");
 
     fake_host.await.expect("fake Qt host task");
     sidecar.shutdown().await;
@@ -881,7 +915,7 @@ async fn sidecar_forwards_metadata_and_keeps_expired_calls_off_the_rpc_channel()
         read.read_line(&mut line).await.unwrap();
         let request: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(
-            request["id"], "after-timeout",
+            request["params"]["request_id"], "after-timeout",
             "expired calls must never reach RPC"
         );
         write

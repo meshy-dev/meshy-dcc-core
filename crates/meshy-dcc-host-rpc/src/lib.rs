@@ -120,8 +120,8 @@ use std::time::Duration;
 /// # Wire format
 ///
 /// All variants are internally tagged on `kind`, with kebab-case tags
-/// (`"host-died"` / `"transport-error"` / `"timeout"` / `"cancelled"`
-/// / `"backend-error"`).  Every variant uses **struct-style** fields
+/// (`"host-died"` / `"transport-error"` / `"not-sent"` / `"timeout"` /
+/// `"cancelled"` / `"backend-error"`).  Every variant uses **struct-style** fields
 /// (no newtype tuples) so `serde(tag = …)` round-trips cleanly — pin
 /// this at the type level rather than per-variant so future additions
 /// stay consistent.
@@ -156,6 +156,17 @@ pub enum HostRpcError {
         /// Human-readable description of the underlying transport
         /// failure.  Not parsed by the gateway — surfaced verbatim in
         /// the structured error envelope sent to MCP clients.
+        message: String,
+    },
+
+    /// The request was never written to the host: the channel was down
+    /// and could not be re-opened (connection refused, connect timeout).
+    /// Nothing ran, so the caller can safely retry. A
+    /// [`HostRpcError::TransportError`], by contrast, can follow a request
+    /// that already reached the host.
+    #[error("not sent: {message}")]
+    NotSent {
+        /// Why the request could not be sent.
         message: String,
     },
 
@@ -535,6 +546,12 @@ mod tests {
                 HostRpcError::transport("connection refused"),
                 "transport-error",
             ),
+            (
+                HostRpcError::NotSent {
+                    message: "connection refused".to_string(),
+                },
+                "not-sent",
+            ),
             (HostRpcError::Timeout {}, "timeout"),
             (HostRpcError::Cancelled {}, "cancelled"),
             (
@@ -552,6 +569,12 @@ mod tests {
     fn is_terminal_only_true_for_host_died() {
         assert!(HostRpcError::host_died("x", None).is_terminal());
         assert!(!HostRpcError::transport("x").is_terminal());
+        assert!(
+            !HostRpcError::NotSent {
+                message: "x".to_string()
+            }
+            .is_terminal()
+        );
         assert!(!HostRpcError::Timeout {}.is_terminal());
         assert!(!HostRpcError::Cancelled {}.is_terminal());
         assert!(!HostRpcError::backend(serde_json::json!({})).is_terminal());
