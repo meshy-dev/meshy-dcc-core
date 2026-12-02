@@ -54,7 +54,7 @@ def _isolated_env(tmp_path: Path) -> dict[str, str]:
 
 
 def _write_fake_unix_tools(bin_dir: Path, os_name: str = "Darwin", arch: str = "arm64") -> None:
-    bin_dir.mkdir()
+    bin_dir.mkdir(exist_ok=True)
     curl = bin_dir / "curl"
     with curl.open("w", encoding="utf-8", newline="\n") as stream:
         stream.write(
@@ -111,7 +111,16 @@ def _run_sh_installer(
     arch: str = "arm64",
     unreachable: str = "",
     shell: str = "/bin/sh",
+    *,
+    args: tuple[str, ...] = (),
+    env: dict[str, str | None] | None = None,
+    path_prefix: str = "",
+    cwd: Path | None = None,
+    piped_to_bash: bool = False,
 ) -> subprocess.CompletedProcess[str]:
+    # env sets or (with None) removes variables; MESHY_DCC_INSTALL_DIR defaults
+    # to tmp_path/install. piped_to_bash runs it the way the README does,
+    # `curl ... | bash`, instead of as a file through its sh shebang.
     fake_bin = tmp_path / "bin"
     _write_fake_unix_tools(fake_bin, os_name, arch)
     manifest_path = tmp_path / "manifest.json"
@@ -120,8 +129,8 @@ def _run_sh_installer(
     install_dir = tmp_path / "install"
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     binary_path.write_bytes(binary)
-    env = _isolated_env(tmp_path)
-    env.update(
+    run_env = _isolated_env(tmp_path)
+    run_env.update(
         {
             "MESHY_DCC_VERSION": "latest",
             "MESHY_DCC_INSTALL_DIR": _shell_path(install_dir),
@@ -134,17 +143,27 @@ def _run_sh_installer(
             "SHELL": shell,
         }
     )
+    run_env.pop("MESHY_DCC_NO_MODIFY_PATH", None)
+    if cwd is not None and os.name != "nt":
+        # The working folder as the shell sees it, symlinks included.
+        run_env["PWD"] = str(cwd)
+    for name, value in (env or {}).items():
+        if value is None:
+            run_env.pop(name, None)
+        else:
+            run_env[name] = value
+    path = f"{_shell_path(fake_bin)}:/usr/bin:/bin"
+    if path_prefix:
+        path = f"{path_prefix}:{path}"
+    if piped_to_bash:
+        command = 'PATH="$1"; export PATH; script="$2"; shift 2; cat "$script" | bash -s -- "$@"'
+    else:
+        command = 'PATH="$1"; export PATH; shift; exec "$@"'
     return subprocess.run(
-        [
-            _shell(),
-            "-c",
-            'PATH="$1:/usr/bin:/bin"; export PATH; exec "$2"',
-            "installer-test",
-            _shell_path(fake_bin),
-            _shell_path(SH_INSTALLER),
-        ],
+        [_shell(), "-c", command, "installer-test", path, _shell_path(SH_INSTALLER), *args],
         capture_output=True,
-        env=env,
+        env=run_env,
+        cwd=cwd,
         text=True,
         timeout=30,
         check=False,
@@ -319,6 +338,524 @@ def test_sh_adds_the_install_dir_to_path_in_the_profile_of_the_users_shell(
         assert f"  {line}" in result.stdout.splitlines()
     else:
         assert written == {profile: f"\n# meshy-dcc\n{line}\n"}
+
+
+SH_BINARY = b'#!/bin/sh\necho "$*" >> "$ARG_LOG"\n'
+SH_SHELLS = [("/bin/zsh", ".zshrc"), ("/bin/bash", ".bash_profile")]
+NEEDS_SYMLINKS = pytest.mark.skipif(
+    os.name == "nt", reason="POSIX only: needs a symlinked working folder or home that the shell sees through PWD"
+)
+# Folder names with what a double-quoted shell line treats specially; Windows
+# folder names can't hold " or \, nor a line break or ':'.
+SPECIAL_DIR_NAMES = ["dollar$(touch PWNED)x", "tick`touch PWNED`x", "sp ace$HOME"]
+UNUSABLE_DIRS = [("{tmp}/a:b", None)]
+if os.name != "nt":
+    SPECIAL_DIR_NAMES += ['quote"x', "back\\slash\\tx\\cEND"]
+    UNUSABLE_DIRS += [("{tmp}/a\nb", None), ("rel/bin", "a:b")]
+
+
+def _install_sh(tmp_path: Path, **kwargs) -> subprocess.CompletedProcess[str]:
+    return _run_sh_installer(tmp_path, _manifest(platform="macos-arm64", binary=SH_BINARY), SH_BINARY, **kwargs)
+
+
+def _home(tmp_path: Path) -> Path:
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    return home
+
+
+def _home_files(tmp_path: Path) -> dict[str, str]:
+    home = _home(tmp_path)
+    return {
+        path.relative_to(home).as_posix(): path.read_text(encoding="utf-8")
+        for path in sorted(home.rglob("*"))
+        if path.is_file()
+    }
+
+
+def _path_block(directory: str) -> str:
+    # What every release so far has appended to the profile.
+    return f'\n# meshy-dcc\nexport PATH="{directory}:$PATH"\n'
+
+
+def _quoted(directory: str) -> str:
+    return re.sub(r'([\\"$`])', r"\\\1", directory)
+
+
+def _source_and_read_path(tmp_path: Path, profile: Path) -> list[str]:
+    result = subprocess.run(
+        [_shell(), "-c", 'PATH=/usr/bin:/bin; . "$1" && printf "%s" "$PATH"', "source-profile", _shell_path(profile)],
+        capture_output=True,
+        env=_isolated_env(tmp_path),
+        cwd=tmp_path,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.split(":")
+
+
+@pytest.mark.parametrize(("shell", "profile"), SH_SHELLS)
+@pytest.mark.parametrize("piped_to_bash", [False, True])
+def test_sh_default_install_writes_the_same_profile_block_as_before(
+    tmp_path: Path, shell: str, profile: str, piped_to_bash: bool
+) -> None:
+    result = _install_sh(tmp_path, shell=shell, env={"MESHY_DCC_INSTALL_DIR": None}, piped_to_bash=piped_to_bash)
+
+    assert result.returncode == 0, result.stderr
+    home = _shell_path(_home(tmp_path))
+    assert (_home(tmp_path) / profile).read_text(encoding="utf-8") == (
+        f'\n# meshy-dcc\nexport PATH="{home}/.local/bin:$PATH"\n'
+    )
+    assert sorted(path.name for path in _home(tmp_path).iterdir()) == sorted([".local", profile])
+    assert (_home(tmp_path) / ".local" / "bin" / "meshy-dcc").read_bytes() == SH_BINARY
+    lines = result.stdout.splitlines()
+    assert f"Added {home}/.local/bin to PATH in {home}/{profile}." in lines
+    assert "Open a new terminal to run meshy-dcc by name." in lines
+    assert lines[-1] == f"Next: run '{home}/.local/bin/meshy-dcc ui' to pick the apps to connect."
+
+
+@pytest.mark.parametrize(("shell", "profile"), SH_SHELLS)
+def test_sh_rerun_keeps_the_line_an_earlier_install_wrote(tmp_path: Path, shell: str, profile: str) -> None:
+    home = _shell_path(_home(tmp_path))
+    seeded = "# mine\n" + _path_block(f"{home}/.local/bin")
+    (_home(tmp_path) / profile).write_text(seeded, encoding="utf-8")
+
+    result = _install_sh(tmp_path, shell=shell, env={"MESHY_DCC_INSTALL_DIR": None})
+
+    assert result.returncode == 0, result.stderr
+    assert (_home(tmp_path) / profile).read_text(encoding="utf-8") == seeded
+    assert f"{home}/.local/bin is already added to PATH in {home}/{profile}." in result.stdout.splitlines()
+    assert "Open a new terminal" not in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("given", "value", "folder"),
+    [("argument", "rel/bin", "rel/bin"), ("environment", "./rel/../rel/bin/", "rel/bin"), ("argument", "-", "-")],
+)
+def test_sh_resolves_a_relative_install_dir_from_the_working_folder(
+    tmp_path: Path, given: str, value: str, folder: str
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    if given == "argument":
+        result = _install_sh(
+            tmp_path, shell="/bin/zsh", args=("--install-dir", value), env={"MESHY_DCC_INSTALL_DIR": None}, cwd=work
+        )
+    else:
+        result = _install_sh(tmp_path, shell="/bin/zsh", env={"MESHY_DCC_INSTALL_DIR": value}, cwd=work)
+
+    assert result.returncode == 0, result.stderr
+    installed = _shell_path(work / folder)
+    assert (work / folder / "meshy-dcc").read_bytes() == SH_BINARY
+    assert _home_files(tmp_path) == {".zshrc": _path_block(installed)}
+    assert result.stdout.splitlines()[-1] == f"Next: run '{installed}/meshy-dcc ui' to pick the apps to connect."
+
+
+@NEEDS_SYMLINKS
+@pytest.mark.parametrize("logical_folder_exists", [False, True])
+def test_sh_a_relative_install_dir_through_a_symlink_is_the_folder_it_creates(
+    tmp_path: Path, logical_folder_exists: bool
+) -> None:
+    # From user/proj -> real/deep/proj, mkdir puts ../bin in real/deep; the
+    # shell's spelling user/bin is another folder, or none.
+    real = tmp_path / "real" / "deep" / "proj"
+    real.mkdir(parents=True)
+    (tmp_path / "user").mkdir()
+    link = tmp_path / "user" / "proj"
+    link.symlink_to(real, target_is_directory=True)
+    if logical_folder_exists:
+        (tmp_path / "user" / "bin").mkdir()
+
+    result = _install_sh(tmp_path, shell="/bin/zsh", env={"MESHY_DCC_INSTALL_DIR": "../bin"}, cwd=link)
+
+    assert result.returncode == 0, result.stderr
+    installed = tmp_path / "real" / "deep" / "bin"
+    assert (installed / "meshy-dcc").read_bytes() == SH_BINARY
+    assert not (tmp_path / "user" / "bin" / "meshy-dcc").exists()
+    assert _home_files(tmp_path) == {".zshrc": _path_block(str(installed))}
+
+
+@NEEDS_SYMLINKS
+def test_sh_refuses_a_folder_ending_in_a_line_break_reached_through_a_symlink(tmp_path: Path) -> None:
+    # layout/link -> real/"tools\n"/bin, so layout/link/.. is real/"tools\n".
+    # The given path has no line break; the folder it resolves to ends in one,
+    # and a real/tools next to it must not be taken for it.
+    target = tmp_path / "real" / "tools\n" / "bin"
+    target.mkdir(parents=True)
+    sibling = tmp_path / "real" / "tools"
+    sibling.mkdir()
+    (tmp_path / "layout").mkdir()
+    (tmp_path / "layout" / "link").symlink_to(target, target_is_directory=True)
+
+    result = _install_sh(
+        tmp_path, shell="/bin/zsh", env={"MESHY_DCC_INSTALL_DIR": f"{_shell_path(tmp_path)}/layout/link/.."}
+    )
+
+    assert result.returncode != 0
+    assert "Error:" in result.stderr
+    assert _home_files(tmp_path) == {}
+    assert list(sibling.iterdir()) == []
+    left = {path.name for path in tmp_path.iterdir()} - {"bin", "home", "manifest.json", "cli.bin", "requests.log"}
+    assert left == {"real", "layout"}
+    assert sorted(path.name for path in (tmp_path / "real").iterdir()) == ["tools", "tools\n"]
+    assert list((tmp_path / "real" / "tools\n").iterdir()) == [target]
+
+
+@NEEDS_SYMLINKS
+def test_sh_default_install_keeps_the_spelling_of_a_symlinked_home(tmp_path: Path) -> None:
+    real_home = tmp_path / "real-home"
+    real_home.mkdir()
+    home = tmp_path / "linked-home"
+    home.symlink_to(real_home, target_is_directory=True)
+
+    result = _install_sh(
+        tmp_path,
+        shell="/bin/zsh",
+        env={"MESHY_DCC_INSTALL_DIR": None, "HOME": str(home), "CFFIXED_USER_HOME": str(home)},
+    )
+
+    assert result.returncode == 0, result.stderr
+    expected = f'\n# meshy-dcc\nexport PATH="{home}/.local/bin:$PATH"\n'
+    assert (real_home / ".zshrc").read_text(encoding="utf-8") == expected
+
+
+@pytest.mark.parametrize("given", ["argument", "environment"])
+def test_sh_expands_a_leading_tilde_in_the_install_dir_to_home(tmp_path: Path, given: str) -> None:
+    # As when the usage example's ~/.local/bin is passed in quotes.
+    work = tmp_path / "work"
+    work.mkdir()
+    if given == "argument":
+        result = _install_sh(
+            tmp_path,
+            shell="/bin/zsh",
+            args=("--install-dir", "~/tools/bin"),
+            env={"MESHY_DCC_INSTALL_DIR": None},
+            cwd=work,
+        )
+    else:
+        result = _install_sh(tmp_path, shell="/bin/zsh", env={"MESHY_DCC_INSTALL_DIR": "~/tools/bin"}, cwd=work)
+
+    assert result.returncode == 0, result.stderr
+    installed = _home(tmp_path) / "tools" / "bin"
+    assert (installed / "meshy-dcc").read_bytes() == SH_BINARY
+    assert list(work.iterdir()) == []
+    assert (_home(tmp_path) / ".zshrc").read_text(encoding="utf-8") == _path_block(_shell_path(installed))
+
+
+def test_sh_install_dir_with_a_trailing_slash_matches_the_folder_on_path(tmp_path: Path) -> None:
+    installed = _shell_path(tmp_path / "install")
+    result = _install_sh(
+        tmp_path, shell="/bin/zsh", env={"MESHY_DCC_INSTALL_DIR": f"{installed}/"}, path_prefix=installed
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert _home_files(tmp_path) == {}
+    assert result.stdout.splitlines()[-1] == "Next: run 'meshy-dcc ui' to pick the apps to connect."
+
+
+@pytest.mark.parametrize(("given", "earlier"), [("{dir}/", "{dir}"), ("{dir}/", "{dir}/"), ("{dir}", "{dir}/")])
+def test_sh_install_dir_with_a_trailing_slash_does_not_add_the_line_again(
+    tmp_path: Path, given: str, earlier: str
+) -> None:
+    # Earlier installers wrote the folder as given, trailing / included.
+    installed = _shell_path(tmp_path / "install")
+    profile = _home(tmp_path) / ".zshrc"
+    profile.write_text(_path_block(earlier.format(dir=installed)), encoding="utf-8")
+
+    result = _install_sh(tmp_path, shell="/bin/zsh", env={"MESHY_DCC_INSTALL_DIR": given.format(dir=installed)})
+
+    assert result.returncode == 0, result.stderr
+    assert profile.read_text(encoding="utf-8") == _path_block(earlier.format(dir=installed))
+    assert f"{installed} is already added to PATH in {_shell_path(profile)}." in result.stdout.splitlines()
+
+
+def test_sh_a_path_entry_with_a_trailing_slash_counts_as_on_path(tmp_path: Path) -> None:
+    installed = _shell_path(tmp_path / "install")
+    result = _install_sh(tmp_path, shell="/bin/zsh", path_prefix=f"{installed}/")
+
+    assert result.returncode == 0, result.stderr
+    assert _home_files(tmp_path) == {}
+    assert result.stdout.splitlines()[-1] == "Next: run 'meshy-dcc ui' to pick the apps to connect."
+
+
+@pytest.mark.parametrize(
+    ("entries", "by_name"),
+    [
+        (["{old}", "{dir}/"], False),
+        (["{old}", "{dir}"], False),
+        (["{dir}/", "{old}"], True),
+        (["{dir}"], True),
+        (["{old}"], False),
+        ([], False),
+    ],
+    ids=[
+        "earlier-copy-first-dir-slash",
+        "earlier-copy-first",
+        "dir-slash-first",
+        "only-dir",
+        "only-earlier-copy",
+        "none",
+    ],
+)
+def test_sh_next_step_names_meshy_dcc_alone_only_when_that_runs_the_new_install(
+    tmp_path: Path, entries: list[str], by_name: bool
+) -> None:
+    # {old} holds an earlier meshy-dcc; the shell runs whichever comes first.
+    old = tmp_path / "old"
+    old.mkdir()
+    with (old / "meshy-dcc").open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write("#!/bin/sh\necho old\n")
+    (old / "meshy-dcc").chmod(0o755)
+    installed = _shell_path(tmp_path / "install")
+    prefix = ":".join(entry.format(dir=installed, old=_shell_path(old)) for entry in entries)
+
+    result = _install_sh(tmp_path, shell="/bin/zsh", path_prefix=prefix)
+
+    assert result.returncode == 0, result.stderr
+    shown = "meshy-dcc" if by_name else f"{installed}/meshy-dcc"
+    assert result.stdout.splitlines()[-2:] == ["", f"Next: run '{shown} ui' to pick the apps to connect."]
+    # Only the message changes: the profile line is added when the folder isn't on PATH.
+    on_path = any("{dir}" in entry for entry in entries)
+    assert _home_files(tmp_path) == ({} if on_path else {".zshrc": _path_block(installed)})
+
+
+@NEEDS_SYMLINKS
+@pytest.mark.parametrize("linked", ["folder", "file"])
+def test_sh_next_step_names_meshy_dcc_alone_when_a_symlink_on_path_leads_to_the_new_install(
+    tmp_path: Path, linked: str
+) -> None:
+    install = tmp_path / "install"
+    install.mkdir()
+    on_path = tmp_path / "linked"
+    if linked == "folder":
+        on_path.symlink_to(install, target_is_directory=True)
+    else:
+        on_path.mkdir()
+        (on_path / "meshy-dcc").symlink_to(install / "meshy-dcc")
+
+    result = _install_sh(tmp_path, shell="/bin/zsh", path_prefix=f"{on_path}/")
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == "Next: run 'meshy-dcc ui' to pick the apps to connect."
+
+
+EARLIER_SPELLINGS = ["//", "/./"]
+if os.name != "nt":
+    # A HOME ending in /. Git Bash rewrites a Windows HOME when it starts.
+    EARLIER_SPELLINGS.append("home ending in /")
+
+
+@pytest.mark.parametrize("on_path", [False, True])
+@pytest.mark.parametrize("spelling", EARLIER_SPELLINGS)
+def test_sh_rerun_finds_the_folder_as_an_earlier_install_spelled_it(
+    tmp_path: Path, spelling: str, on_path: bool
+) -> None:
+    # Earlier installers wrote an absolute folder as given, // and /./ included.
+    home = _shell_path(_home(tmp_path))
+    if spelling == "home ending in /":
+        installed, earlier = f"{home}/.local/bin", f"{home}//.local/bin"
+        env = {"MESHY_DCC_INSTALL_DIR": None, "HOME": f"{home}/", "CFFIXED_USER_HOME": f"{home}/"}
+        shown_profile = f"{home}//.zshrc"
+    else:
+        installed, earlier = _shell_path(tmp_path / "install"), f"{_shell_path(tmp_path)}{spelling}install"
+        env = {"MESHY_DCC_INSTALL_DIR": earlier}
+        shown_profile = f"{home}/.zshrc"
+    profile = _home(tmp_path) / ".zshrc"
+    profile.write_text(_path_block(earlier), encoding="utf-8")
+
+    result = _install_sh(tmp_path, shell="/bin/zsh", env=env, path_prefix=earlier if on_path else "")
+
+    assert result.returncode == 0, result.stderr
+    assert profile.read_text(encoding="utf-8") == _path_block(earlier)
+    assert "Open a new terminal" not in result.stdout
+    lines = result.stdout.splitlines()
+    if on_path:
+        assert lines[-1] == "Next: run 'meshy-dcc ui' to pick the apps to connect."
+    else:
+        assert f"{installed} is already added to PATH in {shown_profile}." in lines
+
+
+def test_sh_refuses_an_empty_install_dir_argument(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    result = _install_sh(
+        tmp_path, shell="/bin/zsh", args=("--install-dir", ""), env={"MESHY_DCC_INSTALL_DIR": None}, cwd=work
+    )
+
+    assert result.returncode != 0
+    assert "Error:" in result.stderr
+    assert list(work.iterdir()) == []
+    assert _home_files(tmp_path) == {}
+
+
+@pytest.mark.parametrize("legacy", ["bin", "~/.local/bin"])
+def test_sh_warns_about_a_relative_path_line_an_earlier_install_wrote(tmp_path: Path, legacy: str) -> None:
+    profile = _home(tmp_path) / ".zshrc"
+    profile.write_text(_path_block(legacy), encoding="utf-8")
+
+    result = _install_sh(tmp_path, shell="/bin/zsh")
+
+    assert result.returncode == 0, result.stderr
+    # Left for the user to remove; the absolute line is added after it.
+    assert profile.read_text(encoding="utf-8") == _path_block(legacy) + _path_block(_shell_path(tmp_path / "install"))
+    assert f'  export PATH="{legacy}:$PATH"' in result.stderr.splitlines()
+    assert "/.zshrc" in result.stderr
+
+
+@pytest.mark.parametrize("name", SPECIAL_DIR_NAMES)
+def test_sh_quotes_the_install_dir_in_the_path_line(tmp_path: Path, name: str) -> None:
+    installed = tmp_path / name
+    result = _install_sh(tmp_path, shell="/bin/zsh", env={"MESHY_DCC_INSTALL_DIR": _shell_path(installed)})
+
+    # A backslash also used to break the SHA-256 check (shasum escapes the name).
+    assert result.returncode == 0, result.stderr
+    assert (installed / "meshy-dcc").read_bytes() == SH_BINARY
+    profile = _home(tmp_path) / ".zshrc"
+    assert _source_and_read_path(tmp_path, profile)[0] == _shell_path(installed)
+    assert not list(tmp_path.rglob("PWNED"))
+    lines = result.stdout.splitlines()
+    assert f"Added {_shell_path(installed)} to PATH in {_shell_path(profile)}." in lines
+    assert lines[-1] == f"Next: run '{_shell_path(installed)}/meshy-dcc ui' to pick the apps to connect."
+
+
+@pytest.mark.parametrize("piped_to_bash", [False, True])
+def test_sh_prints_the_path_line_as_is(tmp_path: Path, piped_to_bash: bool) -> None:
+    # Outside Windows, the last name has backslashes echo would read as escapes.
+    installed = _shell_path(tmp_path / SPECIAL_DIR_NAMES[-1])
+    result = _install_sh(tmp_path, env={"MESHY_DCC_INSTALL_DIR": installed}, piped_to_bash=piped_to_bash)
+
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert f"Add {installed} to PATH to run meshy-dcc from any terminal:" in lines
+    assert f'  export PATH="{_quoted(installed)}:$PATH"' in lines
+    assert lines[-1] == f"Next: run '{installed}/meshy-dcc ui' to pick the apps to connect."
+
+
+@pytest.mark.parametrize(("value", "work"), UNUSABLE_DIRS)
+def test_sh_refuses_an_install_dir_that_cannot_go_on_path(tmp_path: Path, value: str, work: str | None) -> None:
+    cwd = None
+    if work is not None:
+        # A relative folder under a working folder with ':'.
+        cwd = tmp_path / work
+        cwd.mkdir()
+    value = value.format(tmp=_shell_path(tmp_path))
+    result = _install_sh(tmp_path, shell="/bin/zsh", env={"MESHY_DCC_INSTALL_DIR": value}, cwd=cwd)
+
+    assert result.returncode != 0
+    assert "Error:" in result.stderr
+    assert _home_files(tmp_path) == {}
+    # Refused before anything is created.
+    left = {path.name for path in tmp_path.iterdir()} - {"bin", "home", "manifest.json", "cli.bin", "requests.log"}
+    assert left == ({work} if work else set())
+    assert cwd is None or list(cwd.iterdir()) == []
+
+
+@pytest.mark.parametrize(("shell", "profile"), SH_SHELLS)
+def test_sh_writes_the_zsh_line_in_zdotdir(tmp_path: Path, shell: str, profile: str) -> None:
+    zdotdir = _home(tmp_path) / ".config" / "zsh"
+    zdotdir.mkdir(parents=True)
+
+    result = _install_sh(tmp_path, shell=shell, env={"ZDOTDIR": _shell_path(zdotdir)})
+
+    assert result.returncode == 0, result.stderr
+    written = ".config/zsh/.zshrc" if shell.endswith("zsh") else profile
+    assert _home_files(tmp_path) == {written: _path_block(_shell_path(tmp_path / "install"))}
+
+
+@pytest.mark.parametrize("commented", ["# {line}", "#{line}", "# old: {line}"])
+def test_sh_adds_the_line_when_the_profile_only_has_it_commented_out(tmp_path: Path, commented: str) -> None:
+    installed = _shell_path(tmp_path / "install")
+    seeded = "\n# meshy-dcc\n" + commented.format(line=f'export PATH="{installed}:$PATH"') + "\n"
+    profile = _home(tmp_path) / ".zshrc"
+    profile.write_text(seeded, encoding="utf-8")
+
+    result = _install_sh(tmp_path, shell="/bin/zsh")
+
+    assert result.returncode == 0, result.stderr
+    assert profile.read_text(encoding="utf-8") == seeded + _path_block(installed)
+    assert "Open a new terminal to run meshy-dcc by name." in result.stdout.splitlines()
+
+
+@pytest.mark.parametrize(("shell", "profile"), SH_SHELLS)
+def test_sh_matches_the_whole_line_ignoring_surrounding_blanks(tmp_path: Path, shell: str, profile: str) -> None:
+    installed = _shell_path(tmp_path / "install")
+    seeded = f'# mine\n  \texport PATH="{installed}:$PATH" \t\n'
+    path = _home(tmp_path) / profile
+    path.write_text(seeded, encoding="utf-8")
+
+    result = _install_sh(tmp_path, shell=shell)
+
+    assert result.returncode == 0, result.stderr
+    assert path.read_text(encoding="utf-8") == seeded
+    assert f"{installed} is already added to PATH in {_shell_path(path)}." in result.stdout.splitlines()
+    assert "Open a new terminal" not in result.stdout
+
+
+UNWRITABLE_PROFILES = ["missing folder"]
+if os.name != "nt" and os.geteuid() != 0:
+    UNWRITABLE_PROFILES.append("read-only file")
+
+
+@pytest.mark.parametrize("unwritable", UNWRITABLE_PROFILES)
+def test_sh_an_unwritable_profile_does_not_fail_the_install(tmp_path: Path, unwritable: str) -> None:
+    installed = _shell_path(tmp_path / "install")
+    if unwritable == "missing folder":
+        profile = _home(tmp_path) / "missing" / ".zshrc"
+        env = {"ZDOTDIR": _shell_path(profile.parent)}
+    else:
+        profile = _home(tmp_path) / ".zshrc"
+        profile.write_text("# managed elsewhere\n", encoding="utf-8")
+        profile.chmod(0o444)
+        env = {}
+
+    result = _install_sh(tmp_path, shell="/bin/zsh", env=env)
+
+    assert result.returncode == 0, result.stderr
+    assert _home_files(tmp_path) == ({} if unwritable == "missing folder" else {".zshrc": "# managed elsewhere\n"})
+    lines = result.stdout.splitlines()
+    assert (
+        f"Could not write to {_shell_path(profile)}. Add this line to it to run meshy-dcc from any terminal:" in lines
+    )
+    assert f'  export PATH="{installed}:$PATH"' in lines
+    assert "Open a new terminal" not in result.stdout
+    assert (tmp_path / "install" / "meshy-dcc").read_bytes() == SH_BINARY
+
+
+@pytest.mark.parametrize(("shell", "profile"), SH_SHELLS)
+@pytest.mark.parametrize("given", ["--no-modify-path", "1", "true", "YES"])
+def test_sh_no_modify_path_leaves_profiles_unchanged(tmp_path: Path, shell: str, profile: str, given: str) -> None:
+    (_home(tmp_path) / profile).write_text("# mine\n", encoding="utf-8")
+    if given == "--no-modify-path":
+        result = _install_sh(tmp_path, shell=shell, args=(given,))
+    else:
+        result = _install_sh(tmp_path, shell=shell, env={"MESHY_DCC_NO_MODIFY_PATH": given})
+
+    assert result.returncode == 0, result.stderr
+    assert _home_files(tmp_path) == {profile: "# mine\n"}
+    installed = _shell_path(tmp_path / "install")
+    lines = result.stdout.splitlines()
+    assert f"Add {installed} to PATH to run meshy-dcc from any terminal:" in lines
+    assert f'  export PATH="{installed}:$PATH"' in lines
+    assert "Open a new terminal" not in result.stdout
+
+
+@pytest.mark.parametrize("value", ["", "0", "false", "No", "OFF"])
+def test_sh_no_modify_path_set_to_off_still_adds_the_line(tmp_path: Path, value: str) -> None:
+    result = _install_sh(tmp_path, shell="/bin/zsh", env={"MESHY_DCC_NO_MODIFY_PATH": value})
+
+    assert result.returncode == 0, result.stderr
+    assert _home_files(tmp_path) == {".zshrc": _path_block(_shell_path(tmp_path / "install"))}
+
+
+def test_sh_usage_and_readme_document_no_modify_path(tmp_path: Path) -> None:
+    result = _install_sh(tmp_path, args=("--help",))
+
+    assert result.returncode == 0, result.stderr
+    assert "--no-modify-path" in result.stdout
+    assert "MESHY_DCC_NO_MODIFY_PATH" in result.stdout
+    assert "MESHY_DCC_NO_MODIFY_PATH=1" in (ROOT / "README.md").read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize(("os_name", "arch"), [("Darwin", "x86_64"), ("Linux", "x86_64")])
