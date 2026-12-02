@@ -324,13 +324,25 @@ mod tests {
             HostExecutionStatus::from_diagnostics(Some(&before), false),
             HostExecutionStatus::Ready
         );
+        // Age the green report so a fresh probe time is distinguishable.
+        store
+            .inner
+            .write()
+            .get_mut(&id)
+            .unwrap()
+            .probed_at_unix_secs = Some(1);
 
         // Only a legacy /health answered: no report, no failure.
+        let probed_from = unix_now_secs();
         store.record_probe(id, None, None);
         let diag = store.get(&id).unwrap();
         assert!(diag.readiness.is_none(), "{diag:?}");
         assert!(diag.probe_failure.is_none());
-        assert!(diag.probed_at_unix_secs.is_some());
+        assert!(
+            diag.probed_at_unix_secs
+                .is_some_and(|probed| probed >= probed_from),
+            "{diag:?}"
+        );
         assert_eq!(
             HostExecutionStatus::from_diagnostics(Some(&diag), false),
             HostExecutionStatus::Unknown

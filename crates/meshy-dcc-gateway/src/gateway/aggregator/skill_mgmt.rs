@@ -91,7 +91,7 @@ pub(crate) async fn skill_mgmt_dispatch(
                     }
                     // The discovery endpoint when the row has one (full MCP
                     // surface), else the advertised URL of a dispatch-only
-                    // sidecar (issue #1664).
+                    // sidecar.
                     let url = entry_dispatch_mcp_url(&entry);
                     let params = json!({"name": tool, "arguments": forward_args});
                     let mutation_gate = gs.capability_index.refresh_gate(entry.instance_id);

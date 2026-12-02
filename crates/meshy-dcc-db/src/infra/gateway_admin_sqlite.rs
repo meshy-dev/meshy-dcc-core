@@ -4,7 +4,9 @@
 //! into its own trace/audit types.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_channel};
+use std::sync::mpsc::{
+    Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel,
+};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -378,6 +380,12 @@ impl GatewayAdminSqliteReader {
 /// Longest [`GatewayAdminSqliteLane::flush`] waits, queueing included.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// A lane logs a flush timeout at most once per this interval.
+const FLUSH_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Writes that can wait for the writer thread before new ones are dropped.
+const QUEUE_CAPACITY: usize = 8_192;
+
 enum PersistMsg {
     TraceJson(String),
     AuditJson(String),
@@ -409,6 +417,7 @@ struct LaneShared {
     reader: GatewayAdminSqliteReader,
     tx: Mutex<Option<SyncSender<PersistMsg>>>,
     join: Mutex<Option<JoinHandle<()>>>,
+    last_flush_warning: Mutex<Option<Instant>>,
 }
 
 impl Drop for LaneShared {
@@ -439,7 +448,7 @@ impl GatewayAdminSqliteLane {
             conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
         }
 
-        let (tx, rx) = sync_channel::<PersistMsg>(8_192);
+        let (tx, rx) = sync_channel::<PersistMsg>(QUEUE_CAPACITY);
         let path_thread = path.clone();
         let join = std::thread::Builder::new()
             .name("meshy-dcc-admin-sqlite".into())
@@ -451,6 +460,7 @@ impl GatewayAdminSqliteLane {
                 reader: GatewayAdminSqliteReader::new(path),
                 tx: Mutex::new(Some(tx)),
                 join: Mutex::new(Some(join)),
+                last_flush_warning: Mutex::new(None),
             }),
         })
     }
@@ -473,8 +483,9 @@ impl GatewayAdminSqliteLane {
     /// The `try_persist_*` helpers are fire-and-forget, so a read that must
     /// see a row the caller just queued calls this first. Returns `false`
     /// when the writer thread is gone, or when five seconds pass before the
-    /// barrier is queued and applied (for example while the queue is full);
-    /// the caller then reads whatever is already on disk.
+    /// barrier is queued and applied (for example while the queue is full or
+    /// the database is locked); the caller then reads whatever is already on
+    /// disk. A timeout is logged as a warning, at most once a minute.
     #[must_use]
     pub fn flush(&self) -> bool {
         let Some(tx) = self.inner.tx.lock().ok().and_then(|g| g.as_ref().cloned()) else {
@@ -486,16 +497,40 @@ impl GatewayAdminSqliteLane {
         loop {
             match tx.try_send(msg) {
                 Ok(()) => break,
-                Err(TrySendError::Full(back)) if Instant::now() < deadline => {
+                Err(TrySendError::Full(back)) => {
+                    if Instant::now() >= deadline {
+                        self.warn_flush_timeout("the write queue stayed full");
+                        return false;
+                    }
                     msg = back;
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(_) => return false,
+                Err(TrySendError::Disconnected(_)) => return false,
             }
         }
-        ack_rx
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .is_ok()
+        match ack_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(()) => true,
+            Err(RecvTimeoutError::Timeout) => {
+                self.warn_flush_timeout("the writer did not reach the barrier");
+                false
+            }
+            Err(RecvTimeoutError::Disconnected) => false,
+        }
+    }
+
+    fn warn_flush_timeout(&self, cause: &'static str) {
+        let now = Instant::now();
+        if let Ok(mut last) = self.inner.last_flush_warning.lock() {
+            if last.is_some_and(|at| now.duration_since(at) < FLUSH_WARN_INTERVAL) {
+                return;
+            }
+            *last = Some(now);
+        }
+        tracing::warn!(
+            timeout_secs = FLUSH_TIMEOUT.as_secs(),
+            cause,
+            "admin sqlite: flush timed out; reading the rows already on disk, recent writes may be missing"
+        );
     }
 
     pub fn try_persist_audit_json(&self, audit_json: &str) {
@@ -989,6 +1024,84 @@ mod tests {
                 .get_trace_json(&format!("flush-{}", total - 1))
                 .is_some()
         );
+    }
+
+    fn trace_json(request_id: &str) -> String {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        format!(
+            r#"{{"request_id":"{request_id}","method":"tools/call","started_at":{now_ms},"total_ms":1,"ok":true,"spans":[]}}"#
+        )
+    }
+
+    /// Take the database's write lock. The writer's next insert then waits
+    /// for rusqlite's 5 s busy timeout before it gives up and moves on.
+    fn lock_database(db: &Path) -> Connection {
+        let conn = Connection::open(db).unwrap();
+        conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        conn
+    }
+
+    /// Run `flush` on its own thread, so a flush without a deadline fails the
+    /// test instead of hanging it.
+    fn timed_flush(lane: &GatewayAdminSqliteLane) -> (bool, Duration) {
+        let lane = lane.clone();
+        let (done_tx, done_rx) = channel();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let flushed = lane.flush();
+            let _ = done_tx.send((flushed, started.elapsed()));
+        });
+        done_rx
+            .recv_timeout(FLUSH_TIMEOUT + Duration::from_secs(4))
+            .expect("flush must give up at its deadline")
+    }
+
+    fn assert_gave_up_at_the_deadline((flushed, waited): (bool, Duration)) {
+        assert!(!flushed, "the writer cannot have reached the barrier");
+        assert!(
+            waited >= FLUSH_TIMEOUT - Duration::from_millis(200)
+                && waited < FLUSH_TIMEOUT + Duration::from_secs(2),
+            "flush waited {waited:?}"
+        );
+    }
+
+    #[test]
+    fn flush_gives_up_after_five_seconds_when_the_writer_is_stuck() {
+        assert_eq!(FLUSH_TIMEOUT, Duration::from_secs(5));
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("stuck.sqlite");
+        let lane = GatewayAdminSqliteLane::spawn(db.clone(), 30).expect("spawn");
+        assert!(lane.flush(), "the writer is running");
+
+        let lock = lock_database(&db);
+        // Three blocked inserts keep the writer busy for about 15 s.
+        for i in 0..3 {
+            lane.try_persist_trace_json(&trace_json(&format!("stuck-{i}")));
+        }
+        assert_gave_up_at_the_deadline(timed_flush(&lane));
+        drop(lock);
+    }
+
+    #[test]
+    fn flush_gives_up_after_five_seconds_when_the_queue_stays_full() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("full.sqlite");
+        let lane = GatewayAdminSqliteLane::spawn(db.clone(), 30).expect("spawn");
+        assert!(lane.flush(), "the writer is running");
+
+        let lock = lock_database(&db);
+        for i in 0..3 {
+            lane.try_persist_trace_json(&trace_json(&format!("full-{i}")));
+        }
+        // Fill the rest of the queue with rows the writer skips without a write.
+        for _ in 0..QUEUE_CAPACITY {
+            lane.try_persist_trace_json("{}");
+        }
+        assert_gave_up_at_the_deadline(timed_flush(&lane));
+        drop(lock);
     }
 
     #[test]
