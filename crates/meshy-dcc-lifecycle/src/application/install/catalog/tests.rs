@@ -133,3 +133,56 @@ fn authenticated_cached_metadata_preserves_revocations_and_refuses_expiry() {
     assert_eq!(observed.entries[0].policy, accepted.entries[0].policy);
     assert!(cached_or_bundled(Some(accepted), 2000).is_err());
 }
+
+/// One host-package entry per place a package URL can appear: the entry's
+/// url and mirrors, and a platform build's url and mirrors.
+fn package_url_slots(url: &str) -> [serde_json::Value; 4] {
+    let sha = "a".repeat(64);
+    let https = "https://cdn.example/pkg.zip";
+    let host = serde_json::json!({"steps": [["{dcc_path}", "{package}"]]});
+    let entry = |install: serde_json::Value| {
+        serde_json::json!({"name": "meshy-dcc-probe", "description": "probe", "dcc": ["probe"],
+            "install": install})
+    };
+    [
+        entry(serde_json::json!({"type": "host-package", "url": url, "sha256": sha, "host": host})),
+        entry(
+            serde_json::json!({"type": "host-package", "url": https, "sha256": sha,
+            "mirrors": [url], "host": host}),
+        ),
+        entry(serde_json::json!({"type": "host-package", "host": host,
+            "platforms": {"macos-arm64": {"url": url, "sha256": sha}}})),
+        entry(serde_json::json!({"type": "host-package", "host": host,
+            "platforms": {"macos-arm64": {"url": https, "sha256": sha, "mirrors": [url]}}})),
+    ]
+}
+
+fn payload_with(entry: serde_json::Value) -> Payload {
+    let mut candidate = payload();
+    candidate.entries = vec![serde_json::from_value(entry).unwrap()];
+    candidate
+}
+
+/// Local catalogs may serve packages from loopback HTTP; the signed feed may not.
+#[test]
+fn payload_rejects_loopback_http_package_urls_that_local_catalogs_accept() {
+    for slot in package_url_slots("https://cdn.example/other.zip") {
+        validate_payload(&payload_with(slot), 1500, true).unwrap();
+    }
+    for url in [
+        "http://127.0.0.1:8765/pkg.zip",
+        "http://localhost/pkg.zip",
+        "http://[::1]:9/pkg.zip",
+    ] {
+        for (index, slot) in package_url_slots(url).into_iter().enumerate() {
+            let entries = payload_with(slot.clone()).entries;
+            check_entries(&entries, true).unwrap_or_else(|error| {
+                panic!("{url} slot {index} is not a valid local entry: {error}")
+            });
+            assert!(
+                validate_payload(&payload_with(slot), 1500, true).is_err(),
+                "signed payload accepted {url} in slot {index}"
+            );
+        }
+    }
+}

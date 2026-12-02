@@ -60,8 +60,9 @@ Planning reads the same local catalog as observations. With `--execute`, Core
 refreshes its existing signed installation feed before planning and acquisition,
 using the same rollback, expiry and withdrawal checks as `install`. An unavailable
 official feed does not authorize acquisition from cached or bundled metadata.
-Explicit `--catalog` files retain their existing local behavior and do not refresh
-or replace the official cache.
+Explicit `--catalog` files do not refresh or replace the official cache. They
+must exist and pass the signed feed's entry rules (one entry list, unique names,
+valid entries); only their package URLs may also point to a loopback HTTP server.
 
 Preparation does not run project steps, create a native project or open a project
 session. Global installer commands may invoke a host's installation CLI.
