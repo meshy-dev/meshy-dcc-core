@@ -117,8 +117,60 @@ fn resolve_installed_dcc_requires_a_host_for_ambiguous_packages() {
 
     assert!(matches!(
         service.resolve_installed_dcc("shared-tools", None),
-        Err(MarketplaceError::AmbiguousInstalledDcc { name }) if name == "shared-tools"
+        Err(MarketplaceError::AmbiguousInstalledDcc { name, .. }) if name == "shared-tools"
     ));
+}
+
+#[test]
+fn ambiguous_installed_dcc_lists_the_hosts_it_is_installed_under() {
+    // Uninstall and update rejections name the selectable hosts the same way
+    // the install path does, so `--dcc` is never a guess.
+    let temp = tempfile::tempdir().unwrap();
+    let service = MarketplaceService::new(temp.path().to_path_buf());
+    for dcc in ["maya", "blender"] {
+        service
+            .upsert_installed(installed_package("shared-tools", dcc))
+            .unwrap();
+    }
+
+    let err = service
+        .resolve_installed_dcc("shared-tools", None)
+        .unwrap_err();
+    assert!(
+        matches!(&err, MarketplaceError::AmbiguousInstalledDcc { supported, .. }
+            if supported == &["blender".to_string(), "maya".to_string()]),
+        "{err}"
+    );
+    let message = err.to_string();
+    assert!(message.contains("supported: blender, maya"), "{message}");
+    assert!(message.contains("pass --dcc"), "{message}");
+}
+
+#[test]
+fn resolve_installed_target_names_the_hosts_of_a_package_installed_for_several_dccs() {
+    // The CLI resolves `uninstall <name>` through the generic target path, so
+    // a package installed for two hosts must get the same host-selection error.
+    let temp = tempfile::tempdir().unwrap();
+    let service = MarketplaceService::new(temp.path().to_path_buf());
+    for dcc in ["maya", "blender"] {
+        service
+            .upsert_installed(installed_package("shared-tools", dcc))
+            .unwrap();
+    }
+
+    let err = service
+        .resolve_installed_target("shared-tools", None)
+        .unwrap_err();
+    assert!(
+        matches!(&err, MarketplaceError::AmbiguousInstalledDcc { name, supported }
+            if name == "shared-tools" && supported == &["blender".to_string(), "maya".to_string()]),
+        "{err}"
+    );
+    assert!(
+        err.to_string()
+            .contains("pass --dcc (supported: blender, maya)"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -138,11 +190,11 @@ fn installed_state_keys_packages_by_name_and_generic_target() {
     }
 
     assert_eq!(service.list_installed_for_target(None).unwrap().count, 2);
-    assert!(
-        service
-            .resolve_installed_target("shared-profile", None)
-            .is_err()
-    );
+    let err = service
+        .resolve_installed_target("shared-profile", None)
+        .unwrap_err();
+    // Non-DCC targets are chosen with --target, not --dcc.
+    assert!(err.to_string().contains("pass --target"), "{err}");
 }
 
 /// Answer exactly one request on `stream` with `body`, then close cleanly.
@@ -692,15 +744,214 @@ fn multi_host_entry_still_rejects_an_unsupported_host() {
     assert!(!message.contains("pass --dcc"), "{message}");
 }
 
+/// An entry declaring both `dcc` and `targets`, which the catalog schema allows.
+fn catalog_entry_with_targets(
+    name: &str,
+    dcc: &[&str],
+    targets: &[(CatalogTargetKind, &str)],
+) -> CatalogEntry {
+    let mut entry = catalog_entry(name, dcc);
+    entry.targets = targets
+        .iter()
+        .map(|(kind, id)| CatalogTarget {
+            kind: *kind,
+            id: (*id).to_string(),
+        })
+        .collect();
+    entry
+}
+
+fn write_catalog(dir: &Path, entries: &[CatalogEntry]) -> String {
+    let catalog_path = dir.join("marketplace.json");
+    let catalog = serde_json::json!({ "version": "1", "entries": entries });
+    fs::write(
+        &catalog_path,
+        serde_json::to_string_pretty(&catalog).unwrap(),
+    )
+    .unwrap();
+    catalog_path.display().to_string()
+}
+
 #[test]
-fn entry_without_any_dcc_stays_ambiguous() {
+fn entry_without_any_dcc_reports_that_no_host_is_declared() {
+    // "targets multiple DCCs ... (supported: none)" contradicted itself: an
+    // entry with no host at all is a different failure from an ambiguous one.
     let entry = catalog_entry("unscoped", &[]);
     let err = resolve_install_dcc(&entry, None).unwrap_err();
 
     assert!(
-        matches!(err, MarketplaceError::AmbiguousDcc { .. }),
+        matches!(err, MarketplaceError::NoDeclaredDcc { .. }),
         "{err}"
     );
+    let message = err.to_string();
+    assert!(message.contains("declares no DCC"), "{message}");
+    assert!(!message.contains("targets multiple DCCs"), "{message}");
+    assert!(!message.contains("supported: none"), "{message}");
+}
+
+#[test]
+fn entry_with_only_non_dcc_targets_points_at_the_target_it_declares() {
+    let mut entry = catalog_entry_with_targets(
+        "app-only",
+        &[],
+        &[(CatalogTargetKind::Application, "photoshop")],
+    );
+    entry.package = Some(meshy_dcc_catalog::CatalogPackage {
+        format: CatalogPackageFormat::CuaProfile,
+        skills: vec![],
+        components: vec![],
+    });
+    let err = resolve_install_dcc(&entry, None).unwrap_err();
+
+    assert!(
+        matches!(err, MarketplaceError::NoDeclaredDcc { .. }),
+        "{err}"
+    );
+    let message = err.to_string();
+    assert!(message.contains("application:photoshop"), "{message}");
+    assert!(message.contains("--target"), "{message}");
+}
+
+#[test]
+fn entry_without_dcc_or_target_package_does_not_suggest_target() {
+    // `install --target` takes only cua-profile packages, so suggesting it for
+    // any other entry would lead straight to a second failure.
+    let entry = catalog_entry_with_targets(
+        "app-only-skill",
+        &[],
+        &[(CatalogTargetKind::Application, "photoshop")],
+    );
+    let err = resolve_install_dcc(&entry, None).unwrap_err();
+
+    assert!(
+        matches!(&err, MarketplaceError::NoDeclaredDcc { targets, .. } if targets.is_empty()),
+        "{err}"
+    );
+    let message = err.to_string();
+    assert!(message.contains("declares no DCC"), "{message}");
+    assert!(!message.contains("--target"), "{message}");
+}
+
+#[test]
+fn dcc_declared_alongside_non_dcc_targets_stays_selectable() {
+    // `dcc` and `targets` are independent fields. Both count, otherwise the
+    // mismatch error lists a host that the install path then refuses.
+    let entry = catalog_entry_with_targets(
+        "mixed",
+        &["maya"],
+        &[(CatalogTargetKind::Application, "photoshop")],
+    );
+
+    assert!(entry_targets_dcc(&entry, "maya"));
+    assert_eq!(entry_dcc_ids(&entry), vec!["maya".to_string()]);
+    assert_eq!(resolve_install_dcc(&entry, Some("maya")).unwrap(), "maya");
+    assert_eq!(resolve_install_dcc(&entry, None).unwrap(), "maya");
+    assert!(entry_targets(&entry).contains(&CatalogTarget {
+        kind: CatalogTargetKind::Application,
+        id: "photoshop".into(),
+    }));
+}
+
+#[test]
+fn dcc_declared_alongside_dcc_targets_is_merged_without_duplicates() {
+    let entry = catalog_entry_with_targets(
+        "merged",
+        &["maya", "Blender"],
+        &[
+            (CatalogTargetKind::Dcc, "blender"),
+            (CatalogTargetKind::Game, "the-bazaar"),
+        ],
+    );
+
+    assert_eq!(
+        entry_targets(&entry),
+        vec![
+            CatalogTarget {
+                kind: CatalogTargetKind::Dcc,
+                id: "blender".into(),
+            },
+            CatalogTarget {
+                kind: CatalogTargetKind::Game,
+                id: "the-bazaar".into(),
+            },
+            CatalogTarget {
+                kind: CatalogTargetKind::Dcc,
+                id: "maya".into(),
+            },
+        ]
+    );
+    assert_eq!(entry_dcc_ids(&entry), vec!["blender", "maya"]);
+}
+
+#[tokio::test]
+async fn listing_and_install_agree_on_a_host_declared_under_dcc_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = write_catalog(
+        temp.path(),
+        &[
+            catalog_entry_with_targets(
+                "dcc-asset-mixed",
+                &["maya"],
+                &[(CatalogTargetKind::Application, "photoshop")],
+            ),
+            catalog_entry("host-neutral", &["any"]),
+            catalog_entry("capitalised", &["Maya"]),
+            catalog_entry("blender-only", &["blender"]),
+        ],
+    );
+    let service = MarketplaceService::new(temp.path().join("root"));
+    let names = |result: MarketplaceSearchResult| {
+        result
+            .hits
+            .into_iter()
+            .map(|hit| hit.entry.name)
+            .collect::<Vec<_>>()
+    };
+    let expected = vec!["dcc-asset-mixed", "host-neutral", "capitalised"];
+
+    let by_dcc = service
+        .search(None, Some("maya".into()), vec![catalog.clone()], None, true)
+        .await
+        .unwrap();
+    assert_eq!(names(by_dcc), expected);
+    let by_target = service
+        .search_for_target(
+            None,
+            CatalogTarget {
+                kind: CatalogTargetKind::Dcc,
+                id: "maya".into(),
+            },
+            vec![catalog.clone()],
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(names(by_target), expected);
+
+    let hit = service
+        .resolve_install_hit("dcc-asset-mixed", Some("maya"), vec![catalog], true)
+        .await
+        .unwrap();
+    assert_eq!(hit.entry.name, "dcc-asset-mixed");
+}
+
+#[tokio::test]
+async fn install_without_dcc_reports_an_entry_that_declares_no_host() {
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = write_catalog(temp.path(), &[catalog_entry("unscoped", &[])]);
+    let service = MarketplaceService::new(temp.path().join("root"));
+
+    let err = service
+        .install("unscoped".into(), None, vec![catalog], false, true)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(err, MarketplaceError::NoDeclaredDcc { .. }),
+        "{err}"
+    );
+    assert!(!temp.path().join("root").join("any").exists());
 }
 
 #[tokio::test]

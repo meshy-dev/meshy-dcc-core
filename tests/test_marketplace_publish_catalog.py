@@ -15,6 +15,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -150,20 +151,82 @@ def test_parse_skill_md_unterminated_frontmatter_raises(tmp_path: Path) -> None:
         _PUBLISH._parse_skill_md(path)
 
 
-def test_parse_skill_md_bom_prefixed_file_is_rejected(tmp_path: Path) -> None:
-    """Characterization: a UTF-8 BOM hides the opening `---` and the file is rejected."""
-    path = _write_skill_md(tmp_path / "ext")
+def test_parse_skill_md_bom_prefixed_file_is_accepted(tmp_path: Path) -> None:
+    """A UTF-8 BOM must not hide the opening `---`."""
+    path = _write_skill_md(tmp_path / "ext", "---\nname: bom-skill\ndcc: maya\n---\n\n# Body\n")
     path.write_text("\ufeff" + path.read_text(encoding="utf-8"), encoding="utf-8")
 
-    with pytest.raises(ValueError, match="no YAML frontmatter"):
+    assert _PUBLISH._parse_skill_md(path) == {"name": "bom-skill", "dcc": "maya"}
+
+
+def test_parse_skill_md_inline_dashes_are_not_a_closing_delimiter(tmp_path: Path) -> None:
+    """`---` inside a value is content, so the frontmatter is unclosed and must raise."""
+    path = _write_skill_md(tmp_path / "ext", "---\nname: truncated\ndescription: alpha---beta\n")
+
+    with pytest.raises(ValueError, match="unclosed YAML frontmatter"):
         _PUBLISH._parse_skill_md(path)
 
 
-def test_parse_skill_md_unterminated_frontmatter_is_silently_truncated_at_inline_dashes(tmp_path: Path) -> None:
-    """Characterization: the fallback scan matches `---` mid-line and truncates the value."""
-    path = _write_skill_md(tmp_path / "ext", "---\nname: truncated\ndescription: alpha---beta\n")
+def test_parse_skill_md_indented_dashes_are_not_a_closing_delimiter(tmp_path: Path) -> None:
+    """Only a `---` line starting at column 0 closes the frontmatter."""
+    path = _write_skill_md(
+        tmp_path / "ext",
+        "---\nname: dashes\ndescription: >-\n  before\n  ---\n  after\n---\n\n# Body\n",
+    )
 
-    assert _PUBLISH._parse_skill_md(path) == {"name": "truncated", "description": "alpha"}
+    assert _PUBLISH._parse_skill_md(path) == {"name": "dashes", "description": "before --- after"}
+
+
+def test_parse_skill_md_closing_delimiter_may_be_a_longer_dash_run(tmp_path: Path) -> None:
+    path = _write_skill_md(tmp_path / "ext", "---\nname: dashed\n---- \n\n# Body\n")
+
+    assert _PUBLISH._parse_skill_md(path) == {"name": "dashed"}
+
+
+def test_parse_skill_md_unclosed_frontmatter_running_into_a_body_rule_raises(tmp_path: Path) -> None:
+    """A missing closing fence must not let the Markdown body parse as frontmatter.
+
+    The body's `---` rule is the first fence, so the heading and paragraph land
+    in the frontmatter; the paragraph is not YAML and is reported with its line
+    number in the file.
+    """
+    path = _write_skill_md(
+        tmp_path / "ext",
+        "---\nname: unclosed\ndescription: alpha\n\n# Heading\n\nSome paragraph text.\n\n---\n\nMore body.\n",
+    )
+
+    with pytest.raises(ValueError, match=r"invalid YAML frontmatter: line 7: expected 'key: value'"):
+        _PUBLISH._parse_skill_md(path)
+
+
+def test_main_does_not_write_the_catalog_when_frontmatter_is_invalid(tmp_path: Path, monkeypatch, capsys) -> None:
+    ext_dir = tmp_path / "ext"
+    _write_skill_md(ext_dir, "---\nname: broken\nmetadata:\n  meshy-dcc:\n    dcc: maya\n    - blender\n---\n")
+    catalog_path = tmp_path / "marketplace.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "publish.py",
+            "--extension_dir",
+            str(ext_dir),
+            "--marketplace_source",
+            str(catalog_path),
+            "--install_url",
+            "https://github.com/meshy-dev/example.git",
+            "--install_ref",
+            _GIT_REF,
+        ],
+    )
+
+    with pytest.raises(SystemExit) as excinfo:
+        _PUBLISH.main()
+
+    assert excinfo.value.code == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["success"] is False
+    assert "line 6" in result["message"]
+    assert not catalog_path.exists()
 
 
 # ── _build_catalog_entry: metadata-derived fields ─────────────────────────────
@@ -254,6 +317,87 @@ def test_build_catalog_entry_includes_optional_fields_when_set() -> None:
 def test_build_catalog_entry_requires_a_name() -> None:
     with pytest.raises(ValueError, match="missing required 'name' field"):
         _build_entry({"description": "d"})
+
+
+@pytest.mark.parametrize(
+    ("skill_md", "field"),
+    [
+        pytest.param(
+            {"name": "skill", "description": "d", "metadata": {"meshy-dcc": {"dcc": [{"name": "maya"}]}}},
+            "metadata.meshy-dcc.dcc",
+            id="dcc-list-of-mappings",
+        ),
+        pytest.param(
+            {"name": "skill", "description": "d", "metadata": {"meshy-dcc": {"dcc": {"maya": "yes"}}}},
+            "metadata.meshy-dcc.dcc",
+            id="dcc-mapping",
+        ),
+        pytest.param(
+            {"name": "skill", "description": "d", "metadata": {"meshy-dcc": {"tags": [{"a": "b"}]}}},
+            "metadata.meshy-dcc.tags",
+            id="tags-list-of-mappings",
+        ),
+        pytest.param({"name": "skill", "description": ["a", "b"]}, "description", id="description-list"),
+        pytest.param({"name": {"first": "x"}, "description": "d"}, "name", id="name-mapping"),
+        pytest.param(
+            {"name": "skill", "description": "d", "metadata": {"meshy-dcc": {"version": ["1"]}}},
+            "metadata.meshy-dcc.version",
+            id="version-list",
+        ),
+        pytest.param({"name": "skill", "description": "d", "metadata": ["a"]}, "metadata", id="metadata-list"),
+        pytest.param(
+            {"name": "skill", "description": "d", "metadata": {"meshy-dcc": "maya"}},
+            "metadata.meshy-dcc",
+            id="meshy-dcc-scalar",
+        ),
+    ],
+)
+def test_build_catalog_entry_rejects_fields_of_the_wrong_shape(skill_md: dict, field: str) -> None:
+    """A field the entry reads must never land in the catalog as a list or mapping."""
+    with pytest.raises(ValueError, match=f"SKILL.md field '{field}'"):
+        _build_entry(skill_md)
+
+
+def test_build_catalog_entry_trims_and_deduplicates_list_fields() -> None:
+    """Empty or repeated DCC names would make the entry uninstallable or invalid."""
+    skill_md = {
+        "name": "skill",
+        "description": "d",
+        "metadata": {"meshy-dcc": {"dcc": ["maya", "", " blender ", "maya"], "tags": [" a ", "a", ""]}},
+    }
+
+    entry = _build_entry(skill_md)
+
+    assert entry["dcc"] == ["maya", "blender"]
+    assert entry["tags"] == ["a"]
+
+
+def test_build_catalog_entry_reads_a_release_please_annotated_version(tmp_path: Path) -> None:
+    path = _write_skill_md(
+        tmp_path / "ext",
+        "---\nname: annotated\ndescription: d\nmetadata:\n  meshy-dcc:\n"
+        '    version: "0.18.9"  # x-release-please-version\n---\n',
+    )
+
+    assert _build_entry(_PUBLISH._parse_skill_md(path))["version"] == "0.18.9"
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "skills/marketplace-publish-extension/SKILL.md",
+        "skills/marketplace-create-extension/SKILL.md",
+        "examples/skills/clawhub-compat/SKILL.md",
+    ],
+)
+def test_repository_extension_skills_parse_into_entries(relative: str) -> None:
+    """Skills this repository ships as publishable examples keep publishing."""
+    skill_md = _PUBLISH._parse_skill_md(REPO_ROOT / relative)
+    entry = _build_entry(skill_md)
+
+    assert entry["name"] == skill_md["name"]
+    assert "#" not in entry.get("version", "")
+    assert all(isinstance(tag, str) for tag in entry.get("tags", []))
 
 
 # ── _upsert_entry ─────────────────────────────────────────────────────────────

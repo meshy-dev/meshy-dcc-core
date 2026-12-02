@@ -1,15 +1,14 @@
 """P0 coverage for the hand-rolled SKILL.md frontmatter parser.
 
-``_parse_simple_yaml`` and its helpers (``_path_from_indent``, ``_set_nested``,
-``_parse_flow_sequence``) live in
-``skills/marketplace-publish-extension/scripts/publish.py`` and parse the
+``_parse_simple_yaml`` and its helpers (``_set_nested``, ``_parse_flow_sequence``)
+live in ``skills/marketplace-publish-extension/scripts/publish.py`` and parse the
 frontmatter of every extension that gets published. One mis-parsed character
 silently lands a wrong description, tag list, or DCC list in ``marketplace.json``
 and no downstream step asserts otherwise.
 
-Cases marked *characterization* pin behaviour that diverges from the YAML spec.
-They document the divergence instead of endorsing it; each one is reported as a
-follow-up defect and must be updated together with the parser fix.
+Expected values match what a YAML loader returns for the same text, with every
+scalar kept as a string. Input the parser cannot represent faithfully raises
+``ValueError`` naming the line instead of producing a different value.
 """
 
 from __future__ import annotations
@@ -29,7 +28,6 @@ _SPEC.loader.exec_module(_PUBLISH)
 
 _parse_simple_yaml = _PUBLISH._parse_simple_yaml
 _parse_flow_sequence = _PUBLISH._parse_flow_sequence
-_path_from_indent = _PUBLISH._path_from_indent
 _set_nested = _PUBLISH._set_nested
 
 
@@ -64,12 +62,25 @@ _set_nested = _PUBLISH._set_nested
         ),
         pytest.param("meshy-dcc: yes\n", {"meshy-dcc": "yes"}, id="dashed-key"),
         pytest.param("name: a\nname: b\n", {"name": "b"}, id="duplicate-key-last-wins"),
+        pytest.param("name: a\nname:\n", {}, id="duplicate-key-without-value-clears-it"),
         pytest.param(
-            "name: x  # trailing comment\n",
-            {"name": "x  # trailing comment"},
-            id="characterization-trailing-comment-not-stripped",
+            "metadata:\n  meshy-dcc:\n    dcc: maya\nmetadata:\n  other: x\n",
+            {"metadata": {"other": "x"}},
+            id="duplicate-block-key-replaces-the-block",
         ),
+        pytest.param("name: x  # trailing comment\n", {"name": "x"}, id="trailing-comment-stripped"),
+        pytest.param(
+            'version: "0.18.9"  # x-release-please-version\n',
+            {"version": "0.18.9"},
+            id="trailing-comment-after-a-quoted-value",
+        ),
+        pytest.param("note: a#b c #d\n", {"note": "a#b c"}, id="hash-without-leading-space-is-content"),
+        pytest.param('note: "a # b"\n', {"note": "a # b"}, id="hash-inside-quotes-is-content"),
+        pytest.param("note: it's # c\n", {"note": "it's"}, id="apostrophe-inside-a-plain-value"),
+        pytest.param("name: 'it''s'\n", {"name": "it's"}, id="single-quote-escape"),
+        pytest.param('name: "say \\"hi\\"\\tnow"\n', {"name": 'say "hi"\tnow'}, id="double-quote-escapes"),
         pytest.param("name:\n", {}, id="key-without-value-creates-no-entry"),
+        pytest.param("name: x\n# a: comment\nversion: 1\n", {"name": "x", "version": "1"}, id="comment-line-skipped"),
     ],
 )
 def test_plain_key_value_pairs(text: str, expected: dict) -> None:
@@ -135,11 +146,67 @@ def test_values_containing_colons(text: str, expected: dict) -> None:
             {"metadata": {"meshy-dcc": {"search-hint": "alpha beta gamma"}}},
             id="fold-inside-nested-block",
         ),
+        # The folded key stays in the block it was opened in, whatever line
+        # ends the fold.
+        pytest.param(
+            "metadata:\n  meshy-dcc:\n    description: >-\n      A\n      B\n  other: x\n",
+            {"metadata": {"meshy-dcc": {"description": "A B"}, "other": "x"}},
+            id="fold-ends-at-a-dedented-sibling",
+        ),
+        pytest.param(
+            "metadata:\n  meshy-dcc:\n    description: >-\n      A\n      B\nname: x\n",
+            {"metadata": {"meshy-dcc": {"description": "A B"}}, "name": "x"},
+            id="fold-ends-at-a-top-level-key",
+        ),
+        pytest.param(
+            "metadata:\n  meshy-dcc:\n    description: >-\n      A\n      B\n    version: 1.0.0\n",
+            {"metadata": {"meshy-dcc": {"description": "A B", "version": "1.0.0"}}},
+            id="fold-ends-at-a-sibling-in-the-same-block",
+        ),
+        # Blank lines inside the fold become newlines; trailing ones are chomped.
         pytest.param(
             "description: >-\n  Line one\n  Line two\n\n  Line three\n",
-            {"description": "Line one Line two  Line three"},
-            id="characterization-blank-line-becomes-double-space",
+            {"description": "Line one Line two\nLine three"},
+            id="blank-line-folds-to-a-newline",
         ),
+        pytest.param(
+            "description: >-\n  Line one\n\n  Line two\n\n  Line three\n",
+            {"description": "Line one\nLine two\nLine three"},
+            id="each-blank-line-folds-to-a-newline",
+        ),
+        pytest.param(
+            "description: >-\n  A\n\n\n  B\n",
+            {"description": "A\n\nB"},
+            id="two-blank-lines-keep-two-newlines",
+        ),
+        pytest.param(
+            "description: >-\n  A\n\nlicense: MIT\n",
+            {"description": "A", "license": "MIT"},
+            id="trailing-blank-line-is-not-part-of-the-scalar",
+        ),
+        pytest.param(
+            "description: >-\n  A\n\n  B\n\n\nlicense: MIT\n",
+            {"description": "A\nB", "license": "MIT"},
+            id="trailing-blank-lines-dropped-between-paragraphs-kept",
+        ),
+        # More-indented lines keep their line breaks and extra indent.
+        pytest.param(
+            "description: >-\n  Intro\n    code line\n  Outro\n",
+            {"description": "Intro\n  code line\nOutro"},
+            id="more-indented-line-keeps-its-breaks",
+        ),
+        pytest.param(
+            "description: >-\n  # not a comment\n  text\n",
+            {"description": "# not a comment text"},
+            id="hash-inside-fold-is-content",
+        ),
+        pytest.param(
+            "description: >-\n  keep the  ---  dashes\n  ---\n",
+            {"description": "keep the  ---  dashes ---"},
+            id="dashes-inside-fold-are-content",
+        ),
+        pytest.param("description: >-\nname: x\n", {"description": "", "name": "x"}, id="empty-fold"),
+        pytest.param("description: >-  # note\n  A\n", {"description": "A"}, id="comment-after-fold-header"),
     ],
 )
 def test_folded_block_scalars(text: str, expected: dict) -> None:
@@ -179,22 +246,22 @@ def test_folded_block_scalars(text: str, expected: dict) -> None:
         pytest.param("tags: []\n", {"tags": []}, id="empty-sequence"),
         pytest.param("tags: [   ]\n", {"tags": []}, id="whitespace-only-sequence"),
         pytest.param(
-            'tags: ["a, b]\n',
-            {"tags": ["a, b"]},
-            id="characterization-unterminated-quote-swallows-the-rest-of-the-item",
-        ),
-        pytest.param(
             "tags: [a, b]\nname: x\n",
             {"tags": ["a", "b"], "name": "x"},
             id="sequence-followed-by-scalar",
         ),
+        pytest.param('tags: [" a ", b]\n', {"tags": [" a ", "b"]}, id="quoted-item-keeps-its-spaces"),
+        pytest.param("tags: [don't, x]\n", {"tags": ["don't", "x"]}, id="apostrophe-inside-a-plain-item"),
+        pytest.param("tags: [a, b,]\n", {"tags": ["a", "b"]}, id="trailing-comma"),
+        pytest.param("tags: [a, b]  # note\n", {"tags": ["a", "b"]}, id="trailing-comment-after-the-sequence"),
+        pytest.param("side-effects: {}  # none\nname: x\n", {"side-effects": {}, "name": "x"}, id="empty-flow-mapping"),
     ],
 )
 def test_flow_sequences(text: str, expected: dict) -> None:
     assert _parse_simple_yaml(text) == expected
 
 
-# 5. Nested blocks (2-space indent)
+# 5. Nested blocks and block sequences
 
 
 @pytest.mark.parametrize(
@@ -217,8 +284,8 @@ def test_flow_sequences(text: str, expected: dict) -> None:
         ),
         pytest.param(
             "metadata:\n  meshy-dcc:\n    dcc: maya\n  other: x\n",
-            {"metadata": {"meshy-dcc": {"dcc": "maya", "other": "x"}}},
-            id="characterization-sibling-scalar-dedent-is-swallowed-by-the-open-block",
+            {"metadata": {"meshy-dcc": {"dcc": "maya"}, "other": "x"}},
+            id="sibling-scalar-after-nested-block-lands-next-to-it",
         ),
         pytest.param(
             "a:\n  b:\n    c:\n      d: leaf\n",
@@ -228,18 +295,95 @@ def test_flow_sequences(text: str, expected: dict) -> None:
         pytest.param("a:\n    b: 1\n", {"a": {"b": "1"}}, id="four-space-indent-under-parent"),
         pytest.param(
             "metadata:\n  meshy-dcc:\n    dcc: maya\nlicense: MIT-0\n",
-            {"metadata": {"meshy-dcc": {"dcc": "maya", "license": "MIT-0"}}},
-            id="characterization-scalar-after-nested-block-is-swallowed",
+            {"metadata": {"meshy-dcc": {"dcc": "maya"}}, "license": "MIT-0"},
+            id="top-level-scalar-after-nested-block-is-not-swallowed",
         ),
         pytest.param(
-            "metadata:\n\tmeshy-dcc:\n\t\tdcc: maya\n",
-            {"meshy-dcc": {"dcc": "maya"}},
-            id="characterization-tab-indent-drops-the-metadata-root",
+            "metadata:\n  meshy-dcc:\n    dcc: maya\n\n# comment\nlicense: MIT-0\n",
+            {"metadata": {"meshy-dcc": {"dcc": "maya"}}, "license": "MIT-0"},
+            id="blank-and-comment-lines-between-blocks",
+        ),
+        pytest.param(
+            "metadata:\n\tmeshy-dcc:\n\t\tdcc: maya\n\tother: x\nlicense: MIT-0\n",
+            {"metadata": {"meshy-dcc": {"dcc": "maya"}, "other": "x"}, "license": "MIT-0"},
+            id="tab-indent-nests-under-metadata",
+        ),
+        pytest.param(
+            "metadata:\n\tmeshy-dcc:\n\t\tdescription: >-\n\t\t\tA\n\t\t\tB\n",
+            {"metadata": {"meshy-dcc": {"description": "A B"}}},
+            id="tab-indented-fold",
         ),
         pytest.param(
             "items:\n  - a\n  - b\n",
-            {},
-            id="characterization-block-sequence-items-are-dropped",
+            {"items": ["a", "b"]},
+            id="block-sequence",
+        ),
+        pytest.param(
+            "items:\n  - a\n  - b\nname: x\n",
+            {"items": ["a", "b"], "name": "x"},
+            id="block-sequence-followed-by-a-scalar",
+        ),
+        pytest.param(
+            "items:\n- a\n- b\n",
+            {"items": ["a", "b"]},
+            id="block-sequence-at-the-indent-of-its-key",
+        ),
+        pytest.param(
+            "items:\n- a\nname: x\n",
+            {"items": ["a"], "name": "x"},
+            id="same-indent-block-sequence-followed-by-a-scalar",
+        ),
+        pytest.param(
+            "metadata:\n  meshy-dcc:\n    tags:\n      - maya\n      - blender\n",
+            {"metadata": {"meshy-dcc": {"tags": ["maya", "blender"]}}},
+            id="block-sequence-inside-a-nested-block",
+        ),
+        pytest.param(
+            "metadata:\n  meshy-dcc:\n    dcc:\n    - maya\n    - blender\n    version: 1.0.0\n",
+            {"metadata": {"meshy-dcc": {"dcc": ["maya", "blender"], "version": "1.0.0"}}},
+            id="same-indent-block-sequence-inside-a-nested-block",
+        ),
+        pytest.param(
+            "items:\n\n  # first\n  - 'a, b'\n  - \"c\"\n",
+            {"items": ["a, b", "c"]},
+            id="block-sequence-with-quoted-items-and-comments",
+        ),
+        pytest.param(
+            "links:\n  - https://example.com/a:b\n",
+            {"links": ["https://example.com/a:b"]},
+            id="block-sequence-item-with-a-colon-but-no-space",
+        ),
+        pytest.param("items:\n  -\n", {"items": [""]}, id="bare-dash-yields-one-empty-item"),
+        pytest.param("items:\n  - maya  # primary\n", {"items": ["maya"]}, id="block-sequence-item-comment"),
+        pytest.param(
+            "metadata:  # host data\n  meshy-dcc:\n    dcc: maya\n",
+            {"metadata": {"meshy-dcc": {"dcc": "maya"}}},
+            id="comment-after-a-parent-key",
+        ),
+        pytest.param(
+            "install:\n  - kind: node\n    package: prettier\n    bins: [prettier]\n  - kind: brew\nname: x\n",
+            {"install": [{"kind": "node", "package": "prettier", "bins": ["prettier"]}, {"kind": "brew"}], "name": "x"},
+            id="block-sequence-of-mappings",
+        ),
+        pytest.param(
+            'pre:\n- type: software\n  version: ">=4.0"\n  opts:\n    strict: yes\n  tags:\n  - a\n- type: selection\n',
+            {
+                "pre": [
+                    {"type": "software", "version": ">=4.0", "opts": {"strict": "yes"}, "tags": ["a"]},
+                    {"type": "selection"},
+                ]
+            },
+            id="mapping-items-with-nested-blocks",
+        ),
+        pytest.param(
+            "install:\n\t- kind: node\n\t  package: x\n\t- kind: brew\n",
+            {"install": [{"kind": "node", "package": "x"}, {"kind": "brew"}]},
+            id="tab-indented-mapping-items",
+        ),
+        pytest.param(
+            "pre:\n  - name: x\n    description: >-\n      A\n      B\n  - name: y\n",
+            {"pre": [{"name": "x", "description": "A B"}, {"name": "y"}]},
+            id="fold-inside-a-mapping-item",
         ),
     ],
 )
@@ -247,7 +391,93 @@ def test_nested_blocks(text: str, expected: dict) -> None:
     assert _parse_simple_yaml(text) == expected
 
 
-# 6. Empty / comment-only input
+# 6. Input outside the supported subset raises instead of guessing
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        pytest.param('tags: ["a, b]\n', "unterminated quoted item", id="flow-unterminated-double-quote"),
+        pytest.param("tags: ['a, b]\n", "unterminated quoted item", id="flow-unterminated-single-quote"),
+        pytest.param('tags: [ok, "broken]\n', "unterminated quoted item", id="flow-unterminated-quote-later-item"),
+        pytest.param("tags: [a, b\n", "must close on the same line", id="flow-sequence-not-closed"),
+        pytest.param("tags: [a, b] note\n", "must close on the same line", id="flow-sequence-trailing-text"),
+        pytest.param("tags: [[a], b]\n", "nested", id="flow-sequence-nested"),
+        pytest.param("tags: [a], [b]\n", "nested", id="flow-sequence-two-groups"),
+        pytest.param('name: "unterminated\n', "unterminated quoted value", id="scalar-unterminated-quote"),
+        pytest.param('name: "quoted" tail\n', "unexpected text after the quoted value", id="scalar-text-after-quote"),
+        pytest.param('name: "bad \\q escape"\n', "unsupported escape sequence", id="scalar-unsupported-escape"),
+        pytest.param('tags: ["a" b, c]\n', "unexpected text after a quoted item", id="flow-text-after-quote"),
+        pytest.param("description: |-\n  text: here\n", "block scalar style '|-'", id="literal-block-scalar"),
+        pytest.param("description: >\n  text\n", "block scalar style '>'", id="clipped-folded-scalar"),
+        pytest.param("links: {repo: x}\n", "not supported", id="flow-mapping"),
+        pytest.param("{repo: x}\n", "not supported", id="flow-mapping-line"),
+        pytest.param("install:\n  - {kind: node}\n", "not supported", id="flow-mapping-item"),
+        pytest.param("tags: [kind: tool, x]\n", "nested", id="flow-sequence-mapping-item"),
+        pytest.param('name: "bad \\ud83d here"\n', "unsupported escape sequence", id="lone-surrogate-escape"),
+        pytest.param(
+            "metadata:\n\tmeshy-dcc:\n\t\tversion: 1\n    dcc: maya\n",
+            "mixes tabs and spaces",
+            id="tab-block-continued-with-spaces",
+        ),
+        pytest.param(
+            "metadata:\n  meshy-dcc: x\n\tother: y\n",
+            "mixes tabs and spaces",
+            id="space-block-continued-with-a-tab",
+        ),
+        pytest.param("name: &anchor x\n", "not supported", id="anchor"),
+        pytest.param("no colon anywhere\n", "expected 'key: value'", id="line-without-colon"),
+        pytest.param("dcc:maya\n", "expected 'key: value'", id="colon-without-space"),
+        pytest.param(
+            "description: first line\n  continues here\n",
+            "unexpected indentation",
+            id="multi-line-plain-scalar",
+        ),
+        pytest.param("name: x\n  version: 1\n", "unexpected indentation", id="indented-key-after-scalar"),
+        pytest.param(
+            "metadata:\n    a: 1\n  b: 2\n",
+            "unexpected indentation",
+            id="dedent-to-an-indent-no-block-uses",
+        ),
+        pytest.param("- a\n- b\n", "does not belong to a key", id="top-level-sequence"),
+        pytest.param("name: x\n- a\n", "does not belong to a key", id="sequence-after-a-scalar"),
+        pytest.param(
+            "metadata:\n  meshy-dcc:\n    dcc: maya\n    - blender\n",
+            "does not belong to a key",
+            id="sequence-item-inside-a-mapping",
+        ),
+        pytest.param(
+            "metadata:\n  meshy-dcc:\n    dcc: maya\n  - blender\n",
+            "does not belong to a key",
+            id="sequence-item-at-a-mapping-indent",
+        ),
+        pytest.param("items:\n  - a\n - b\n", "does not belong to a key", id="sequence-items-misaligned"),
+        pytest.param(
+            "links:\n  - repo: x\n   bad: y\n",
+            "unexpected indentation",
+            id="mapping-item-key-misaligned",
+        ),
+        pytest.param("items:\n  - - a\n", "nested lists", id="nested-block-sequence"),
+        pytest.param("items:\n  - [a, b]\n", "nested lists", id="flow-sequence-in-block-sequence"),
+        pytest.param(
+            "description: >-\n    deep\n  shallow\n",
+            "less indented than its first line",
+            id="fold-line-less-indented-than-first",
+        ),
+    ],
+)
+def test_unsupported_yaml_raises_with_the_line(text: str, message: str) -> None:
+    with pytest.raises(ValueError, match=r"line \d+") as excinfo:
+        _parse_simple_yaml(text)
+    assert message in str(excinfo.value)
+
+
+def test_error_line_numbers_are_offset_by_first_line() -> None:
+    with pytest.raises(ValueError, match=r"^line 12: "):
+        _parse_simple_yaml("name: x\n- a\n", first_line=11)
+
+
+# 7. Empty / comment-only input
 
 
 @pytest.mark.parametrize(
@@ -258,14 +488,13 @@ def test_nested_blocks(text: str, expected: dict) -> None:
         pytest.param("\n\n\n", id="blank-lines-only"),
         pytest.param("   \n  \n", id="whitespace-only"),
         pytest.param("# just a comment\n", id="comment-only"),
-        pytest.param("no colon anywhere\n", id="line-without-colon"),
     ],
 )
-def test_empty_and_unparseable_input_yields_empty_mapping(text: str) -> None:
+def test_empty_input_yields_empty_mapping(text: str) -> None:
     assert _parse_simple_yaml(text) == {}
 
 
-# 7. CRLF line endings
+# 8. CRLF line endings
 
 
 @pytest.mark.parametrize(
@@ -296,6 +525,11 @@ def test_empty_and_unparseable_input_yields_empty_mapping(text: str) -> None:
             {"tags": ["a", "b, c"]},
             id="crlf-flow-sequence",
         ),
+        pytest.param(
+            "tags:\r\n- a\r\n- b\r\n",
+            {"tags": ["a", "b"]},
+            id="crlf-block-sequence",
+        ),
     ],
 )
 def test_crlf_line_endings(text: str, expected: dict) -> None:
@@ -322,12 +556,10 @@ def test_parse_flow_sequence(inner: str, expected: list) -> None:
     assert _parse_flow_sequence(inner) == expected
 
 
-def test_path_from_indent_descends_and_dedents() -> None:
-    assert _path_from_indent({}, 0, "top", []) == ["top"]
-    assert _path_from_indent({}, 2, "child", ["top"]) == ["top", "child"]
-    assert _path_from_indent({}, 4, "grandchild", ["top", "child"]) == ["top", "child", "grandchild"]
-    assert _path_from_indent({}, 2, "sibling", ["top", "child"]) == ["top", "sibling"]
-    assert _path_from_indent({}, 0, "other", ["top", "child"]) == ["other"]
+@pytest.mark.parametrize("inner", ['"a, b', "ok, 'broken"])
+def test_parse_flow_sequence_rejects_an_unterminated_quote(inner: str) -> None:
+    with pytest.raises(ValueError, match="unterminated quoted item"):
+        _parse_flow_sequence(inner)
 
 
 def test_set_nested_creates_intermediate_dicts_and_overwrites_leaves() -> None:
@@ -341,3 +573,57 @@ def test_set_nested_creates_intermediate_dicts_and_overwrites_leaves() -> None:
     _set_nested(root, ["a", "sibling"], 1)
     assert root["a"]["sibling"] == 1
     assert root["a"]["b"] == {"c": "replaced"}
+
+
+def test_set_nested_replaces_a_scalar_that_a_later_block_reopens() -> None:
+    root: dict = {"metadata": "x"}
+    _set_nested(root, ["metadata", "meshy-dcc"], "y")
+    assert root == {"metadata": {"meshy-dcc": "y"}}
+
+
+def test_a_skill_md_using_every_supported_form_builds_the_expected_entry(tmp_path: Path) -> None:
+    """Block lists, tabs, siblings after nested blocks and folded paragraphs all
+    reach the catalog entry unchanged.
+    """
+    skill_md = tmp_path / "SKILL.md"
+    skill_md.write_text(
+        "---\n"
+        "name: maya-pipeline-tools\n"
+        "description: >-\n"
+        "  Publish Maya pipeline tools.\n"
+        "\n"
+        "  Second paragraph.\n"
+        "metadata:\n"
+        "\tmeshy-dcc:\n"
+        "\t\tdcc:\n"
+        "\t\t- maya\n"
+        "\t\t- blender\n"
+        "\t\ttags:\n"
+        "\t\t\t- rigging\n"
+        "\t\t\t- 'export, fbx'\n"
+        "\tother: x\n"
+        "license: MIT-0\n"
+        "---\n"
+        "\n"
+        "# Body\n",
+        encoding="utf-8",
+    )
+
+    entry = _PUBLISH._build_catalog_entry(
+        skill_md=_PUBLISH._parse_skill_md(skill_md),
+        install_url="https://github.com/meshy-dev/example.git",
+        install_type="git",
+        install_ref="a" * 40,
+        sha256=None,
+        version=None,
+        maintainer=None,
+        icon=None,
+        tags=[],
+        min_core_version=None,
+        extension_url=None,
+    )
+
+    assert entry["name"] == "maya-pipeline-tools"
+    assert entry["description"] == "Publish Maya pipeline tools.\nSecond paragraph."
+    assert entry["dcc"] == ["maya", "blender"]
+    assert entry["tags"] == ["rigging", "export, fbx"]

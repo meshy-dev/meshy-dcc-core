@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use meshy_dcc_catalog::{self, CatalogEntry, CatalogInstall};
+use meshy_dcc_catalog::{
+    self, CatalogEntry, CatalogInstall, CatalogPackageFormat, CatalogTarget, CatalogTargetKind,
+};
 use semver::Version;
 use sha2::{Digest, Sha256};
 
@@ -173,6 +175,9 @@ pub fn save_config(path: &Path, config: &MarketplaceSourceConfig) -> Result<(), 
 /// - A host id the catalog declares under that exact name wins over the
 ///   `any`/`all` alias: the catalog owns its host ids, so a host genuinely
 ///   called `all` stays installable under its own name.
+/// - An entry declaring no host at all is rejected as such, since no
+///   `--dcc` value can satisfy it; the error names the targets
+///   `install --target` can use instead, if any.
 pub fn resolve_install_dcc(
     entry: &CatalogEntry,
     requested: Option<&str>,
@@ -206,12 +211,32 @@ pub fn resolve_install_dcc(
 
     match dccs.as_slice() {
         [dcc] => Ok(dcc.clone()),
-        _ if dccs.len() > 1 => Ok(HOST_NEUTRAL_DCC.to_string()),
-        _ => Err(MarketplaceError::AmbiguousDcc {
+        [] => Err(MarketplaceError::NoDeclaredDcc {
             name: entry.name.clone(),
-            supported: dccs,
+            targets: target_install_options(entry),
         }),
+        _ => Ok(HOST_NEUTRAL_DCC.to_string()),
     }
+}
+
+/// The non-DCC targets `install --target` can install `entry` for.
+///
+/// Generic targets install only cua-profile packages, so any other entry has
+/// none, and the error does not suggest a `--target` that would fail next.
+fn target_install_options(entry: &CatalogEntry) -> Vec<CatalogTarget> {
+    let installs_by_target = entry
+        .package
+        .as_ref()
+        .is_some_and(|package| package.format == CatalogPackageFormat::CuaProfile);
+    if !installs_by_target {
+        return Vec::new();
+    }
+    entry
+        .targets
+        .iter()
+        .filter(|target| target.kind != CatalogTargetKind::Dcc)
+        .cloned()
+        .collect()
 }
 
 /// The shared landing spot for an entry, when it has one.

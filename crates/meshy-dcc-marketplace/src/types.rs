@@ -359,31 +359,36 @@ pub fn package_serves_dcc(package: &InstalledMarketplacePackage, dcc: &str) -> b
 /// hosts the entry supports, so a rejected `--dcc` never looks like a
 /// misspelled name.
 pub fn entry_dcc_ids(entry: &CatalogEntry) -> Vec<String> {
-    let mut dccs: Vec<String> = entry_targets(entry)
+    let mut seen = HashSet::new();
+    entry_targets(entry)
         .into_iter()
         .filter(|target| target.kind == CatalogTargetKind::Dcc)
         .map(|target| target.id.to_lowercase())
-        .collect();
-    if dccs.is_empty() {
-        dccs = entry.dcc.iter().map(|dcc| dcc.to_lowercase()).collect();
-    }
-    let mut seen = HashSet::new();
-    dccs.retain(|dcc| seen.insert(dcc.clone()));
-    dccs
+        .filter(|dcc| seen.insert(dcc.clone()))
+        .collect()
 }
 
+/// Every target an entry declares: its `targets`, then each `dcc` host that
+/// `targets` does not already list (compared case-insensitively).
+///
+/// `dcc` and `targets` are independent catalog fields and an entry may set
+/// both. Listing (`search`, `search_for_target`) and the install checks
+/// (`entry_targets_dcc`, `entry_dcc_ids`) all read this one list, so a host
+/// the catalog advertises is never one the install path then refuses.
 pub fn entry_targets(entry: &CatalogEntry) -> Vec<CatalogTarget> {
-    if !entry.targets.is_empty() {
-        return entry.targets.clone();
+    let mut targets = entry.targets.clone();
+    for id in &entry.dcc {
+        let listed = targets.iter().any(|target| {
+            target.kind == CatalogTargetKind::Dcc && target.id.eq_ignore_ascii_case(id)
+        });
+        if !listed {
+            targets.push(CatalogTarget {
+                kind: CatalogTargetKind::Dcc,
+                id: id.clone(),
+            });
+        }
     }
-    entry
-        .dcc
-        .iter()
-        .map(|id| CatalogTarget {
-            kind: CatalogTargetKind::Dcc,
-            id: id.clone(),
-        })
-        .collect()
+    targets
 }
 
 pub fn parse_target(value: &str) -> Result<CatalogTarget, MarketplaceTargetParseError> {

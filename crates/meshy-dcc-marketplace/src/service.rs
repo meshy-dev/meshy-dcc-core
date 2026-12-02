@@ -219,10 +219,11 @@ impl MarketplaceService {
         let mut result = self
             .search(query, None, explicit_sources, None, skip_validation)
             .await?;
-        result.hits.retain(|hit| {
-            entry_targets(&hit.entry)
-                .iter()
-                .any(|candidate| candidate == &target)
+        // A DCC target uses the same check as `search --dcc` and `install`, so
+        // the listing never hides an entry the install path accepts.
+        result.hits.retain(|hit| match target.kind {
+            CatalogTargetKind::Dcc => entry_targets_dcc(&hit.entry, &target.id),
+            _ => entry_targets(&hit.entry).contains(&target),
         });
         if let Some(limit) = limit {
             result.hits.truncate(limit);
@@ -673,7 +674,10 @@ impl MarketplaceService {
         match dccs.as_slice() {
             [dcc] => Ok(dcc.clone()),
             [] => Err(MarketplaceError::InstalledPackageNotFound(name)),
-            _ => Err(MarketplaceError::AmbiguousInstalledDcc { name }),
+            _ => Err(MarketplaceError::AmbiguousInstalledDcc {
+                name,
+                supported: dccs.clone(),
+            }),
         }
     }
 
@@ -698,6 +702,19 @@ impl MarketplaceService {
         match targets.as_slice() {
             [target] => Ok(target.clone()),
             [] => Err(MarketplaceError::InstalledPackageNotFound(name)),
+            // Every copy is a DCC install, so `--dcc` picks one: name the hosts.
+            _ if targets
+                .iter()
+                .all(|target| target.kind == CatalogTargetKind::Dcc) =>
+            {
+                let mut supported = targets
+                    .iter()
+                    .map(|target| target.id.to_lowercase())
+                    .collect::<Vec<_>>();
+                supported.sort();
+                supported.dedup();
+                Err(MarketplaceError::AmbiguousInstalledDcc { name, supported })
+            }
             _ => Err(MarketplaceError::CommandFailed(format!(
                 "installed package '{name}' targets multiple applications; pass --target"
             ))),

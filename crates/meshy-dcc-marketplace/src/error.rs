@@ -1,5 +1,6 @@
 //! Unified error types for marketplace operations.
 
+use meshy_dcc_catalog::CatalogTarget;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -49,6 +50,9 @@ pub enum MarketplaceError {
         current: String,
     },
 
+    /// Not raised by host selection any more: an entry declaring several hosts
+    /// installs into the shared directory, and one declaring none reports
+    /// [`MarketplaceError::NoDeclaredDcc`].
     #[error(
         "marketplace entry '{name}' targets multiple DCCs; pass --dcc (supported: {})",
         format_dcc_list(supported)
@@ -58,8 +62,25 @@ pub enum MarketplaceError {
         supported: Vec<String>,
     },
 
-    #[error("installed package '{name}' targets multiple DCCs; pass --dcc")]
-    AmbiguousInstalledDcc { name: String },
+    #[error(
+        "installed package '{name}' targets multiple DCCs; pass --dcc (supported: {})",
+        format_dcc_list(supported)
+    )]
+    AmbiguousInstalledDcc {
+        name: String,
+        supported: Vec<String>,
+    },
+
+    /// An entry that declares no DCC, installed without `--dcc`.
+    ///
+    /// No host can be picked for it, so this is not reported as "targets
+    /// multiple DCCs (supported: none)".
+    #[error("{}", format_no_declared_dcc(name, targets))]
+    NoDeclaredDcc {
+        name: String,
+        /// The targets `install --target` can install the entry for, if any.
+        targets: Vec<CatalogTarget>,
+    },
 
     #[error("installed marketplace package '{0}' was not found")]
     InstalledPackageNotFound(String),
@@ -130,4 +151,24 @@ fn format_dcc_list(dccs: &[String]) -> String {
         return "none".to_string();
     }
     dccs.join(", ")
+}
+
+/// Render the host-selection failure for an entry that declares no DCC.
+///
+/// When `install --target` can install the entry, the message lists those
+/// targets and points at it.
+fn format_no_declared_dcc(name: &str, targets: &[CatalogTarget]) -> String {
+    if targets.is_empty() {
+        return format!(
+            "marketplace entry '{name}' declares no DCC, so it cannot be installed for one"
+        );
+    }
+    let declared = targets
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "marketplace entry '{name}' declares no DCC; install it with --target (declared: {declared})"
+    )
 }
