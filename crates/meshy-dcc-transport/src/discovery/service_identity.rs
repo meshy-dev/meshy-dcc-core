@@ -117,19 +117,27 @@ pub fn system_time_to_unix_secs(time: SystemTime) -> Option<u64> {
 /// When the running process `pid` started, at one-second resolution.
 ///
 /// `None` when no such process is running, including a zombie that has exited
-/// but was not reaped yet. Comparing the result with the time a pid was
-/// recorded tells the recorded process apart from a later one that reuses its
-/// id.
+/// but was not reaped yet, and when its start time cannot be read: on macOS a
+/// process owned by another user reports a start time of 0. Comparing the
+/// result with the time a pid was recorded tells the recorded process apart
+/// from a later one that reuses its id, so a caller must treat `None` as "not
+/// the recorded process".
 #[must_use]
 pub fn running_process_started_at(pid: u32) -> Option<SystemTime> {
     let pid = Pid::from_u32(pid);
     let mut system = System::new();
     system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
     let process = system.process(pid)?;
-    if process.status() == ProcessStatus::Zombie {
+    known_start_time(process.status(), process.start_time())
+}
+
+/// A start time that identifies a running process, or `None` for an exited
+/// (zombie) process and for an unreadable start time, which reads as 0.
+fn known_start_time(status: ProcessStatus, start_time_secs: u64) -> Option<SystemTime> {
+    if status == ProcessStatus::Zombie || start_time_secs == 0 {
         return None;
     }
-    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(process.start_time()))
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(start_time_secs))
 }
 
 #[cfg(test)]

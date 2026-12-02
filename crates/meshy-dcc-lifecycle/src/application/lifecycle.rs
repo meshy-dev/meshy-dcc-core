@@ -435,14 +435,18 @@ fn update(
     result: Option<Value>,
     error: Option<String>,
 ) -> anyhow::Result<()> {
-    let store = LifecycleStore::new(registry);
-    let mut operation = store.load(id)?.context("accepted operation was removed")?;
-    let managed = operation.management.as_mut().context("missing admission")?;
-    managed.state = state.into();
-    managed.result = result;
-    managed.error = error;
-    operation.touch();
-    store.save(&operation)
+    // Another start can claim this launch's late registration at the same
+    // time; change the current record so neither write is lost.
+    let saved = LifecycleStore::new(registry).modify(id, |operation| {
+        let managed = operation.management.as_mut().context("missing admission")?;
+        managed.state = state.into();
+        managed.result = result;
+        managed.error = error;
+        operation.touch();
+        Ok(true)
+    })?;
+    anyhow::ensure!(saved, "accepted operation was removed");
+    Ok(())
 }
 
 async fn execute(registry: PathBuf, operation: LifecycleOperation, request: LifecycleRequest) {

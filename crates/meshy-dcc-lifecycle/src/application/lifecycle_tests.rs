@@ -17,6 +17,139 @@ fn request(action: &str, project: &Path, request_id: &str) -> LifecycleRequest {
     .unwrap()
 }
 
+/// A start that claims a launch's late registration and the launch's own
+/// caller recording its outcome write the same record at the same time.
+/// Neither change may be lost.
+#[test]
+fn a_late_claim_and_the_launch_outcome_both_survive_concurrent_writes() {
+    use std::sync::{Arc, Barrier};
+    let temp = tempfile::tempdir().unwrap();
+    let registry = temp.path().join("registry");
+    let project = temp.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let store = LifecycleStore::new(&registry);
+    let entry = ServiceEntry::new("fixture", "127.0.0.1", 18080);
+    for round in 0..40 {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut launch =
+            LifecycleOperation::new(&id, "fixture", &project, Path::new("/bin/sh"), None);
+        launch.launched = true;
+        launch.owned = true;
+        launch.pid = entry.pid;
+        launch.management = Some(ManagedOperation {
+            request_id: format!("launch-{round}"),
+            action: "start".into(),
+            owner: "owner".into(),
+            payload_digest: "fixture".into(),
+            state: "running".into(),
+            controller_pid: std::process::id(),
+            agent_context: json!({}),
+            result: None,
+            error: None,
+        });
+        store.save(&launch).unwrap();
+
+        let start = Arc::new(Barrier::new(2));
+        let claim = {
+            let (start, registry, id, entry) =
+                (start.clone(), registry.clone(), id.clone(), entry.clone());
+            std::thread::spawn(move || {
+                start.wait();
+                instance_launch::claim_late_registration(
+                    &LifecycleStore::new(&registry),
+                    &id,
+                    &entry,
+                )
+                .unwrap();
+            })
+        };
+        let outcome = {
+            let (start, registry, id) = (start.clone(), registry.clone(), id.clone());
+            std::thread::spawn(move || {
+                start.wait();
+                update(&registry, &id, "failed", Some(json!({"ok": false})), None).unwrap();
+            })
+        };
+        claim.join().unwrap();
+        outcome.join().unwrap();
+
+        let stored = store.load(&id).unwrap().unwrap();
+        assert_eq!(
+            stored.instance_id,
+            Some(entry.instance_id.to_string()),
+            "round {round}: the claim was lost"
+        );
+        assert_eq!(
+            stored.management.unwrap().state,
+            "failed",
+            "round {round}: the launch outcome was lost"
+        );
+    }
+}
+
+/// An agent launch records its outcome after it released the project, when
+/// a newer launch may own the project already.
+#[test]
+fn a_launch_outcome_does_not_take_the_project_back_from_a_newer_launch() {
+    let temp = tempfile::tempdir().unwrap();
+    let registry = temp.path().join("registry");
+    let project = temp.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let store = LifecycleStore::new(&registry);
+    let launch = |id: &str| {
+        let mut operation =
+            LifecycleOperation::new(id, "fixture", &project, Path::new("/bin/sh"), None);
+        operation.launched = true;
+        operation.owned = true;
+        operation.management = Some(ManagedOperation {
+            request_id: id.into(),
+            action: "start".into(),
+            owner: "owner".into(),
+            payload_digest: "fixture".into(),
+            state: "running".into(),
+            controller_pid: std::process::id(),
+            agent_context: json!({}),
+            result: None,
+            error: None,
+        });
+        store.save(&operation).unwrap();
+    };
+    let (older, newer) = (
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+    );
+    launch(&older);
+    launch(&newer);
+
+    update(
+        &registry,
+        &older,
+        "failed",
+        Some(json!({"ok": false})),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(
+        store
+            .load(&older)
+            .unwrap()
+            .unwrap()
+            .management
+            .unwrap()
+            .state,
+        "failed"
+    );
+    assert_eq!(
+        store
+            .find_owned("fixture", &project)
+            .unwrap()
+            .unwrap()
+            .operation_id,
+        newer
+    );
+}
+
 #[tokio::test]
 async fn admission_is_durable_idempotent_scoped_and_reconciles_without_dispatch_replay() {
     let temp = tempfile::tempdir().unwrap();

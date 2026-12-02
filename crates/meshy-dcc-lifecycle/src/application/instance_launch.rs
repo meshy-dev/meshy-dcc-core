@@ -112,7 +112,12 @@ pub async fn project_lock(
     project: &Path,
 ) -> anyhow::Result<std::fs::File> {
     use sha2::{Digest, Sha256};
-    let key = format!("{dcc_type}|{}", project.canonicalize()?.display());
+    // Same DCC type, however it is spelled, must share one lock.
+    let key = format!(
+        "{}|{}",
+        dcc_type.trim().to_ascii_lowercase(),
+        project.canonicalize()?.display()
+    );
     let path = registry_dir.join("start-instance/locks").join(format!(
         "{}.lock",
         Sha256::digest(key.as_bytes())
@@ -334,7 +339,7 @@ async fn run_start_instance(
                         (None, _) => true,
                     }
             });
-            operation.pid = entry.pid.or(entry.host_pid);
+            operation.record_pid(entry.pid.or(entry.host_pid));
             if let Some(owner) = owner.filter(|owner| owner.operation_id != operation_id) {
                 claim_late_registration(&store, &owner.operation_id, &entry)?;
             }
@@ -365,7 +370,7 @@ async fn run_start_instance(
 
             operation.launched = true;
             operation.owned = true;
-            operation.pid = Some(pid);
+            operation.record_pid(Some(pid));
             operation.touch();
             store.save(&operation)?;
 
@@ -560,8 +565,12 @@ fn follow_reregistered_instance(
         })
         .collect();
     if let [entry] = bound.as_slice() {
-        operation.instance_id = Some(entry.instance_id.to_string());
-        store.save(operation)?;
+        let instance_id = entry.instance_id.to_string();
+        store.modify(&operation.operation_id, |stored| {
+            stored.instance_id = Some(instance_id.clone());
+            Ok(true)
+        })?;
+        operation.instance_id = Some(instance_id);
     }
     Ok(())
 }
@@ -613,7 +622,13 @@ fn find_reusable(
     instance_hint: Option<&str>,
 ) -> anyhow::Result<Reuse> {
     let entries = local_instance::select_entries(registry_dir, Some(dcc_type), instance_hint)?;
-    let owning_operation = store.find_owned(dcc_type, project)?;
+    let owning_operation = match store.find_owned(dcc_type, project) {
+        Ok(owner) => owner,
+        // With no live row an unreadable owner record cannot be reused, and
+        // the start never needed it before a pending launch was tracked.
+        Err(_) if entries.is_empty() => None,
+        Err(error) => return Err(error),
+    };
     let launch_pid = owning_operation.as_ref().and_then(running_launch_pid);
     let launched_by_owner = |entry: &ServiceEntry| {
         owning_operation
@@ -702,11 +717,16 @@ const PID_RECORD_SLACK_SECS: u64 = 2;
 fn running_launch_pid(operation: &LifecycleOperation) -> Option<u32> {
     let pid = operation.pid?;
     let started = system_time_to_unix_secs(running_process_started_at(pid)?)?;
-    (started
-        <= operation
-            .updated_at_unix
-            .saturating_add(PID_RECORD_SLACK_SECS))
-    .then_some(pid)
+    let recorded = operation
+        .pid_recorded_at_unix
+        .unwrap_or(operation.updated_at_unix);
+    started_by_record(started, recorded).then_some(pid)
+}
+
+/// A process that started by `recorded_unix` (within the clock slack) can be
+/// the one a record of its pid names; one that started later cannot.
+fn started_by_record(started_unix: u64, recorded_unix: u64) -> bool {
+    started_unix <= recorded_unix.saturating_add(PID_RECORD_SLACK_SECS)
 }
 
 /// Whether `entry` is the host `operation` launched: its row names the
@@ -722,28 +742,33 @@ fn launched_by(
 }
 
 /// Record a late registration on the owned launch that started it, so the
-/// guarded stop path can reach the instance. Reloads first: the launch's own
-/// caller may have updated the record since this request read it.
-fn claim_late_registration(
+/// guarded stop path can reach the instance. The launch's own caller may still
+/// be writing its outcome to the same record, so the change is applied to the
+/// current record under the store's record lock.
+pub(crate) fn claim_late_registration(
     store: &LifecycleStore,
     operation_id: &str,
     entry: &ServiceEntry,
 ) -> anyhow::Result<()> {
-    let Some(mut owner) = store.load(operation_id)? else {
-        return Ok(());
-    };
-    if !owner.owned || owner.instance_id.is_some() {
-        return Ok(());
-    }
-    owner.instance_id = Some(entry.instance_id.to_string());
-    owner.pid = owner.pid.or(entry.pid).or(entry.host_pid);
-    owner.blocking_state = Some(
-        classify_blocking_state(&entry.metadata)
-            .as_str()
-            .to_string(),
-    );
-    owner.touch();
-    store.save(&owner)
+    store.modify(operation_id, |owner| {
+        if !owner.owned || owner.instance_id.is_some() {
+            return Ok(false);
+        }
+        owner.instance_id = Some(entry.instance_id.to_string());
+        if owner.pid.is_none() {
+            // The pid the ownership checks compare: the host's, when the row
+            // is a sidecar's.
+            owner.record_pid(entry.host_pid.or(entry.pid));
+        }
+        owner.blocking_state = Some(
+            classify_blocking_state(&entry.metadata)
+                .as_str()
+                .to_string(),
+        );
+        owner.touch();
+        Ok(true)
+    })?;
+    Ok(())
 }
 
 // ── Registration wait ──────────────────────────────────────────────────────

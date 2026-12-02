@@ -994,7 +994,11 @@ fn test_entry_to_json_nulls_identity_envelope_when_unstamped() {
 
     let json = entry_to_json(&e, Duration::from_secs(30), None);
     for key in ["launch_id", "parent_pid", "role", "started_at"] {
-        assert!(json[key].is_null(), "{key} must be null, got {}", json[key]);
+        assert_eq!(
+            json.as_object().unwrap().get(key),
+            Some(&Value::Null),
+            "{key} must be present and null"
+        );
     }
 }
 

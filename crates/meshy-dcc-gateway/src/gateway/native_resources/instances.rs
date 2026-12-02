@@ -357,7 +357,7 @@ pub fn compact_instance_json(e: &ServiceEntry, stale_timeout: std::time::Duratio
     // ADR 018: unified instance_status block (canonical status representation).
     let instance_status = instance_status_from_entry(e, stale);
 
-    json!({
+    let mut row = json!({
         "instance_id":    e.instance_id.to_string(),
         "instance_short": meshy_dcc_gateway_core::capability_naming::instance_short(&e.instance_id),
         "display_id":     e.display_id(),
@@ -383,7 +383,31 @@ pub fn compact_instance_json(e: &ServiceEntry, stale_timeout: std::time::Duratio
             "ready":    dispatch_ready_value,
             "status":   dispatch_status.as_deref().unwrap_or("not_reported"),
         },
-    })
+    });
+    // Lineage envelope, only where the producer stamped it: rows from
+    // connectors that predate it keep the compact shape.
+    let lineage = [
+        ("launch_id", e.launch_id.clone().map(Value::from)),
+        ("parent_pid", e.parent_pid.map(Value::from)),
+        (
+            "role",
+            e.role.as_ref().map(|role| Value::from(role.as_str())),
+        ),
+        (
+            "started_at",
+            e.started_at
+                .and_then(
+                    meshy_dcc_transport::discovery::service_identity::system_time_to_unix_secs,
+                )
+                .map(Value::from),
+        ),
+    ];
+    for (key, value) in lineage {
+        if let Some(value) = value {
+            row[key] = value;
+        }
+    }
+    row
 }
 
 /// Check whether an instance matches a substring query across
@@ -760,6 +784,31 @@ mod tests {
         // ADR 018: instance_status for dispatch-ready entry
         assert_eq!(json["instance_status"]["dispatch_status"], "ready");
         assert_eq!(json["instance_status"]["retryable"], true);
+    }
+
+    #[test]
+    fn compact_json_shows_the_lineage_envelope_only_when_stamped() {
+        const KEYS: [&str; 4] = ["launch_id", "parent_pid", "role", "started_at"];
+        let legacy = ServiceEntry::new("blender", "127.0.0.1", 9879);
+        let json = compact_instance_json(&legacy, std::time::Duration::from_secs(30));
+        for key in KEYS {
+            assert!(
+                json.get(key).is_none(),
+                "unstamped row gained {key}: {json}"
+            );
+        }
+
+        let started_at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_712_345_600);
+        let stamped = ServiceEntry::new("blender", "127.0.0.1", 9880)
+            .with_launch_id("launch-7f3c")
+            .with_parent_pid(4241)
+            .with_role("host")
+            .with_started_at(started_at);
+        let json = compact_instance_json(&stamped, std::time::Duration::from_secs(30));
+        assert_eq!(json["launch_id"], "launch-7f3c");
+        assert_eq!(json["parent_pid"], 4241);
+        assert_eq!(json["role"], "host");
+        assert_eq!(json["started_at"], 1_712_345_600);
     }
 
     // ── Query matching tests ─────────────────────────────────────────────

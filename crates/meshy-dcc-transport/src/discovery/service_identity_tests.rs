@@ -5,7 +5,7 @@
 //! same parse, same wire shape, no new keys. Rows written **with** it must
 //! survive `services.json`.
 
-use super::{ServiceRole, running_process_started_at, system_time_to_unix_secs};
+use super::{ServiceRole, known_start_time, running_process_started_at, system_time_to_unix_secs};
 use crate::discovery::file_registry::FileRegistry;
 use crate::discovery::types::{ServiceEntry, ServiceKey};
 use std::time::{Duration, SystemTime};
@@ -251,10 +251,24 @@ fn malformed_envelope_values_degrade_to_none_instead_of_failing_the_row() {
         ("parent_pid", serde_json::json!("1234")),
         ("role", serde_json::json!(1)),
         ("started_at", serde_json::json!("not-a-timestamp")),
+        // Values of the right type that still carry no lineage: a negative
+        // timestamp would otherwise read as the epoch, and a blank label as
+        // an identity every blank row shares.
+        ("started_at", serde_json::json!(-100)),
+        ("started_at", serde_json::json!(-0.5)),
+        ("launch_id", serde_json::json!("")),
+        ("launch_id", serde_json::json!("   ")),
+        ("role", serde_json::json!("")),
+        ("role", serde_json::json!("   ")),
     ] {
         let mut row = released_connector_row();
         row[key] = bad.clone();
         let entry = parse_row(row);
+        let written = serde_json::to_value(&entry).unwrap();
+        assert!(
+            written.get(key).is_none(),
+            "{key} = {bad} must not be written back: {written}"
+        );
         assert_eq!(
             (
                 entry.launch_id,
@@ -268,6 +282,18 @@ fn malformed_envelope_values_degrade_to_none_instead_of_failing_the_row() {
         assert_eq!(entry.dcc_type, "blender");
         assert_eq!(entry.pid, Some(4321));
     }
+}
+
+#[test]
+fn labels_are_read_without_surrounding_whitespace() {
+    let mut row = released_connector_row();
+    row["launch_id"] = serde_json::json!("  launch-9  ");
+    row["role"] = serde_json::json!(" Host ");
+    let entry = parse_row(row);
+    assert_eq!(entry.launch_id.as_deref(), Some("launch-9"));
+    assert_eq!(entry.role, Some(ServiceRole::Host));
+    let sibling = ServiceEntry::new("blender", "127.0.0.1", 18813).with_launch_id("launch-9");
+    assert!(entry.same_launch(&sibling));
 }
 
 #[test]
@@ -392,7 +418,7 @@ fn released_connector_services_json_reads_without_the_envelope() {
 fn running_process_start_time_identifies_the_live_process() {
     let started =
         running_process_started_at(std::process::id()).expect("the test process is running");
-    assert!(started <= SystemTime::now());
+    assert!(started > SystemTime::UNIX_EPOCH && started <= SystemTime::now());
 
     // A reaped child no longer has a start time: its pid is not running.
     let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "true" })
@@ -406,4 +432,52 @@ fn running_process_start_time_identifies_the_live_process() {
     let pid = child.id();
     child.wait().unwrap();
     assert_eq!(running_process_started_at(pid), None);
+}
+
+#[test]
+fn only_a_readable_start_time_of_a_live_process_identifies_it() {
+    use sysinfo::ProcessStatus;
+    let started = 1_712_345_600;
+    assert_eq!(
+        known_start_time(ProcessStatus::Run, started),
+        Some(SystemTime::UNIX_EPOCH + Duration::from_secs(started))
+    );
+    // An exited process that was not reaped yet still has its pid.
+    assert_eq!(known_start_time(ProcessStatus::Zombie, started), None);
+    // A start time the OS would not report reads as 0; it identifies nothing.
+    assert_eq!(known_start_time(ProcessStatus::Run, 0), None);
+    assert_eq!(known_start_time(ProcessStatus::Sleep, 0), None);
+}
+
+/// macOS reports a start time of 0 for a process owned by another user, such
+/// as launchd (pid 1, root).
+#[test]
+#[cfg(target_os = "macos")]
+fn another_users_process_has_no_known_start_time() {
+    assert_eq!(running_process_started_at(1), None);
+}
+
+#[test]
+#[cfg(unix)]
+fn an_unreaped_child_has_no_start_time() {
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    // Wait for the exit without reaping it, so the pid stays a zombie.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        if String::from_utf8_lossy(&state.stdout)
+            .trim()
+            .starts_with('Z')
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "child never exited");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(running_process_started_at(pid), None);
+    child.wait().unwrap();
 }

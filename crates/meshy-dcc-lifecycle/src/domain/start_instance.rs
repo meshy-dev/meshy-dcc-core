@@ -612,6 +612,10 @@ pub struct LifecycleOperation {
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    /// When `pid` was recorded. A running process that started later only
+    /// reuses the pid. Records written before this field read as unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_recorded_at_unix: Option<u64>,
     /// True when this operation spawned the process itself.
     pub launched: bool,
     /// True when this operation owns the process and may stop it.
@@ -661,6 +665,7 @@ impl LifecycleOperation {
             executable: executable.to_path_buf(),
             version,
             pid: None,
+            pid_recorded_at_unix: None,
             launched: false,
             owned: false,
             instance_id: None,
@@ -673,6 +678,12 @@ impl LifecycleOperation {
 
     pub fn touch(&mut self) {
         self.updated_at_unix = unix_now_secs();
+    }
+
+    /// Record the process this operation refers to, and when it was recorded.
+    pub fn record_pid(&mut self, pid: Option<u32>) {
+        self.pid = pid;
+        self.pid_recorded_at_unix = pid.map(|_| unix_now_secs());
     }
 }
 

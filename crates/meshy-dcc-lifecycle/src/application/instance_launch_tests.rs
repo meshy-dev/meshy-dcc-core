@@ -875,6 +875,167 @@ async fn a_reused_pid_does_not_tie_an_unrelated_instance_to_a_stale_launch() {
     );
 }
 
+/// macOS reports no start time for a process another user owns, such as
+/// launchd (pid 1). A launch whose pid now names such a process cannot be told
+/// apart from a reused pid, so it must not block new launches.
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn a_launch_pid_now_held_by_another_users_process_does_not_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "ProjectA", &argv_for(&executable, flag));
+    let registry = dir.path().join("registry");
+    let store = LifecycleStore::new(&registry);
+    let mut pending = pending_launch(&store, &project, &executable);
+    pending.pid = Some(1);
+    store.save(&pending).unwrap();
+
+    let value = start_instance(request(&project, &registry, 300))
+        .await
+        .unwrap();
+
+    assert_eq!(value["launched"], true, "{value}");
+    assert_eq!(value["converged_on_operation_id"], serde_json::Value::Null);
+}
+
+/// The pid comparison uses the time the pid was recorded. Later writes to
+/// the record (a registration timeout, an agent recording the outcome) do not
+/// move it, so a process that took the pid in between is not the host.
+#[tokio::test]
+async fn a_pid_reused_before_the_last_record_write_does_not_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "ProjectA", &argv_for(&executable, flag));
+    let registry = dir.path().join("registry");
+    let store = LifecycleStore::new(&registry);
+    let mut pending = pending_launch(&store, &project, &executable);
+    // Recorded before this test process (now holding the pid) started, and
+    // written again just now.
+    pending.pid_recorded_at_unix = Some(1);
+    pending.touch();
+    store.save(&pending).unwrap();
+
+    let value = start_instance(request(&project, &registry, 300))
+        .await
+        .unwrap();
+
+    assert_eq!(value["launched"], true, "{value}");
+    assert_eq!(value["converged_on_operation_id"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn an_unreadable_owner_record_does_not_block_a_launch_when_nothing_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "ProjectA", &argv_for(&executable, flag));
+    let registry = dir.path().join("registry");
+    let store = LifecycleStore::new(&registry);
+    pending_launch(&store, &project, &executable);
+    std::fs::write(store.dir().join("pending-op.json"), b"{ not json").unwrap();
+
+    let value = start_instance(request(&project, &registry, 300))
+        .await
+        .unwrap();
+
+    assert_eq!(value["launched"], true, "{value}");
+}
+
+#[test]
+fn a_process_counts_as_recorded_only_if_it_started_by_the_record() {
+    let recorded = 1_712_345_600;
+    assert!(started_by_record(recorded - 600, recorded));
+    assert!(started_by_record(recorded, recorded));
+    // Clock rounding between the process table and the record.
+    assert!(started_by_record(
+        recorded + PID_RECORD_SLACK_SECS,
+        recorded
+    ));
+    // Any later start is a different process reusing the pid.
+    assert!(!started_by_record(recorded + 3, recorded));
+    assert!(!started_by_record(recorded + 600, recorded));
+    assert_eq!(PID_RECORD_SLACK_SECS, 2);
+}
+
+#[test]
+fn a_late_registration_is_claimed_only_by_an_owned_unregistered_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = dir.path().join("registry");
+    let store = LifecycleStore::new(&registry);
+    let project = dir.path().join("ProjectA");
+    let entry = ServiceEntry::new("unity", "127.0.0.1", 18080);
+    let record = |id: &str, owned: bool, instance: Option<&str>| {
+        let mut operation =
+            LifecycleOperation::new(id, "unity", &project, Path::new("/bin/sh"), None);
+        operation.launched = owned;
+        operation.owned = owned;
+        operation.pid = entry.pid;
+        operation.instance_id = instance.map(str::to_string);
+        store.save_unbound(&operation).unwrap();
+    };
+    record("owned-op", true, None);
+    record("observer-op", false, None);
+    record("registered-op", true, Some("earlier-instance"));
+    let mut unpidded =
+        LifecycleOperation::new("unpidded-op", "unity", &project, Path::new("/bin/sh"), None);
+    unpidded.launched = true;
+    unpidded.owned = true;
+    store.save_unbound(&unpidded).unwrap();
+
+    for id in ["owned-op", "observer-op", "registered-op"] {
+        claim_late_registration(&store, id, &entry).unwrap();
+    }
+    claim_late_registration(&store, "missing-op", &entry).unwrap();
+    // A sidecar row: the ownership checks compare the host's pid.
+    let mut sidecar = ServiceEntry::new("unity", "127.0.0.1", 18081);
+    sidecar.host_pid = Some(4242);
+    claim_late_registration(&store, "unpidded-op", &sidecar).unwrap();
+    let claimed = store.load("unpidded-op").unwrap().unwrap();
+    assert_eq!(claimed.pid, Some(4242));
+    assert!(claimed.pid_recorded_at_unix.is_some());
+
+    let instance = |id: &str| store.load(id).unwrap().unwrap().instance_id;
+    assert_eq!(instance("owned-op"), Some(entry.instance_id.to_string()));
+    assert_eq!(
+        instance("observer-op"),
+        None,
+        "a launch that does not own its process is never claimed"
+    );
+    assert_eq!(
+        instance("registered-op").as_deref(),
+        Some("earlier-instance")
+    );
+    assert!(store.load("missing-op").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn project_lock_is_shared_by_every_spelling_of_a_dcc_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = dir.path().join("registry");
+    let project = dir.path().join("ProjectA");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let held = project_lock(&registry, "unity", &project).await.unwrap();
+    for spelling in ["Unity", " UNITY "] {
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(200),
+                project_lock(&registry, spelling, &project)
+            )
+            .await
+            .is_err(),
+            "'{spelling}' must wait for the lock 'unity' holds"
+        );
+    }
+    drop(held);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        project_lock(&registry, "Unity", &project),
+    )
+    .await
+    .expect("the lock is free again")
+    .unwrap();
+}
+
 #[tokio::test]
 async fn reuse_keeps_the_launch_owner_and_caller_scoped_ownership() {
     let dir = tempfile::tempdir().unwrap();

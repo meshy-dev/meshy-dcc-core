@@ -130,10 +130,10 @@ async fn instances_listing_passes_the_identity_envelope_through() {
     assert_eq!(stamped["started_at"], 1_712_345_600);
     let legacy = row(&legacy);
     for key in ["launch_id", "parent_pid", "role", "started_at"] {
-        assert!(
-            legacy[key].is_null(),
-            "{key} must be null, got {}",
-            legacy[key]
+        assert_eq!(
+            legacy.as_object().unwrap().get(key),
+            Some(&serde_json::Value::Null),
+            "{key} must be present and null"
         );
     }
 }

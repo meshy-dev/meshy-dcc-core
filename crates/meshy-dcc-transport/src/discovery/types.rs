@@ -60,14 +60,15 @@ where
     D: serde::Deserializer<'de>,
 {
     let value = serde_json::Value::deserialize(deserializer)?;
-    if value.is_null() {
+    // A negative number would otherwise saturate to the epoch.
+    if value.is_null() || value.as_f64().is_some_and(|secs| secs < 0.0) {
         return Ok(None);
     }
     Ok(system_time_from_json_value(&value).ok())
 }
 
 /// Lenient deserializer for the other informational envelope fields
-/// (`launch_id`, `parent_pid`, `role`): a value of the wrong shape degrades to
+/// (`parent_pid`, and the labels below): a value of the wrong shape degrades to
 /// `None` for the same reason as [`deserialize_optional_system_time_lossy`].
 fn deserialize_optional_lossy<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
@@ -76,6 +77,21 @@ where
 {
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(serde_json::from_value(value).ok())
+}
+
+/// [`deserialize_optional_lossy`] for text labels (`launch_id`, `role`): the
+/// value is trimmed, and a blank one carries no identity, so it reads as unset.
+fn deserialize_optional_label_lossy<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: From<String>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_str()
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .map(|label| T::from(label.to_string())))
 }
 
 fn system_time_from_json_value(value: &serde_json::Value) -> Result<SystemTime, String> {
@@ -335,7 +351,7 @@ pub struct ServiceEntry {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_lossy"
+        deserialize_with = "deserialize_optional_label_lossy"
     )]
     pub launch_id: Option<String>,
     /// OS process ID of the process that launched this one, when known.
@@ -357,7 +373,7 @@ pub struct ServiceEntry {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_lossy"
+        deserialize_with = "deserialize_optional_label_lossy"
     )]
     pub role: Option<ServiceRole>,
     /// When the owning process started, which may precede `registered_at`.
