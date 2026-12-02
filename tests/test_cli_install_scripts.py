@@ -342,7 +342,9 @@ def test_sh_adds_the_install_dir_to_path_in_the_profile_of_the_users_shell(
 
 SH_BINARY = b'#!/bin/sh\necho "$*" >> "$ARG_LOG"\n'
 SH_SHELLS = [("/bin/zsh", ".zshrc"), ("/bin/bash", ".bash_profile")]
-NEEDS_SYMLINKS = pytest.mark.skipif(os.name == "nt", reason="needs a symlinked folder the shell sees through PWD")
+NEEDS_SYMLINKS = pytest.mark.skipif(
+    os.name == "nt", reason="POSIX only: needs a symlinked working folder or home that the shell sees through PWD"
+)
 # Folder names with what a double-quoted shell line treats specially; Windows
 # folder names can't hold " or \, nor a line break or ':'.
 SPECIAL_DIR_NAMES = ["dollar$(touch PWNED)x", "tick`touch PWNED`x", "sp ace$HOME"]
