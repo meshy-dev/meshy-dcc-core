@@ -299,8 +299,12 @@ def decode_ppm(data: bytes) -> Tuple[int, int, int, bytes]:
         # even when a dark sample has a whitespace value.
         if index >= len(data) or not data[index : index + 1].isspace():
             raise ValueError("PPM maxval must be followed by whitespace")
-        index += 1
         sample_bytes = 2 if maxval > 255 else 1
+        # A CRLF header leaves the raster one byte too long. Reject it rather
+        # than read a shifted image; a lone CR before an LF sample stays valid.
+        if data[index : index + 2] == b"\r\n" and len(data) - index - 2 == pixel_count * sample_bytes:
+            raise ValueError("binary PPM header must end with one whitespace byte, not CRLF")
+        index += 1
         raw = data[index : index + pixel_count * sample_bytes]
         if len(raw) < pixel_count * sample_bytes:
             raise ValueError("truncated PPM pixel data")

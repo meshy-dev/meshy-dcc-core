@@ -162,3 +162,16 @@ def test_decoded_16bit_white_is_not_classified_as_black(magic, channels) -> None
 def test_decode_ppm_requires_a_raster_separator(magic) -> None:
     with pytest.raises(ValueError, match="whitespace"):
         decode_ppm(magic + b"\n1 1\n255")
+
+
+@pytest.mark.parametrize(("magic", "channels"), [(b"P5", 1), (b"P6", 3)])
+@pytest.mark.parametrize("maxval", [255, 65535])
+def test_decode_ppm_rejects_a_crlf_header_instead_of_shifting_the_raster(magic, channels, maxval) -> None:
+    sample = b"\xaa" * (2 if maxval > 255 else 1)
+    header = magic + f"\r\n2 1\r\n{maxval}".encode("ascii")
+    # A lone CR followed by LF-valued samples is valid and decodes as written.
+    lf_raster = b"\x0a" * len(sample) * 2 * channels
+    assert decode_ppm(header + b"\r" + lf_raster) == (2, 1, channels, b"\x0a" * 2 * channels)
+    # CRLF leaves exactly one byte too many for the raster; never shift it.
+    with pytest.raises(ValueError, match="CRLF"):
+        decode_ppm(header + b"\r\n" + sample * 2 * channels)

@@ -653,6 +653,83 @@ def test_ui_control_log_keeps_error_codes_and_falls_back_to_a_structured_code(
         assert f"error={code}" in row["detail"]
 
 
+@pytest.mark.parametrize("fallback", ["audit", "result"])
+def test_ui_control_log_drops_free_text_in_the_fallback_error_code(
+    tmp_path: Path,
+    monkeypatch: Any,
+    fallback: str,
+) -> None:
+    entrypoint = _load_entrypoint_module()
+    monkeypatch.setenv("MESHY_DCC_LOG_DIR", str(tmp_path))
+    monkeypatch.delenv("MESHY_DCC_DISABLE_FILE_LOGGING", raising=False)
+
+    entrypoint._record_operation(
+        "act_tool",
+        {"session_id": "fallback", "action": "type"},
+        {
+            "success": False,
+            "error": "Typing failed",
+            "context": {
+                "session_id": "fallback",
+                fallback: {"error_code": "Timed out typing typed-password into /Users/artist/login.txt"},
+            },
+        },
+    )
+
+    log_text, row = _last_ui_control_log_row(tmp_path)
+    assert row["error"] is None
+    assert "error=" not in row["detail"]
+    for fragment in ("typed-password", "artist", "Typing failed"):
+        assert fragment not in log_text
+
+
+_LOGGED_IDS = {
+    "action": "set_text",
+    "session_id": "3f2a9c1e-7b4d-4e7a-9c1e-2b3d4e5f6a7b",
+    "snapshot_id": "3f2a9c1e-7b4d-4e7a-9c1e-2b3d4e5f6a7b:12",
+    "condition": {"kind": "element_exists"},
+}
+
+
+@pytest.mark.parametrize("field", ["action", "session_id", "snapshot_id", "condition"])
+@pytest.mark.parametrize(
+    "leak",
+    [
+        "/Users/artist/hero-show/typed-password.txt",
+        "type typed-password into the login field",
+        '{"password": "typed-password"}',
+        "id-" + "x" * 126,
+    ],
+)
+def test_ui_control_log_drops_free_text_identifiers(
+    tmp_path: Path,
+    monkeypatch: Any,
+    field: str,
+    leak: str,
+) -> None:
+    entrypoint = _load_entrypoint_module()
+    monkeypatch.setenv("MESHY_DCC_LOG_DIR", str(tmp_path))
+    monkeypatch.delenv("MESHY_DCC_DISABLE_FILE_LOGGING", raising=False)
+    params: dict[str, Any] = dict(_LOGGED_IDS)
+    params[field] = {"kind": leak} if field == "condition" else leak
+
+    # No result context: an early failure logs what the caller passed.
+    entrypoint._record_operation("wait_for_tool", params, {"success": False, "error": "invalid_action"})
+
+    log_text, row = _last_ui_control_log_row(tmp_path)
+    for fragment in ("typed-password", "artist", "x" * 64):
+        assert fragment not in log_text
+    session_id = _LOGGED_IDS["session_id"]
+    kept = {
+        "action": row["action"] == "set_text" and "action=set_text" in row["detail"],
+        "session_id": row["session_id"] == session_id and f"session={session_id}" in row["detail"],
+        "snapshot_id": row.get("snapshot_id") == _LOGGED_IDS["snapshot_id"],
+        "condition": "condition=element_exists" in row["detail"],
+    }
+    # The leaked field is dropped; every real id next to it is kept.
+    assert kept == {name: name != field for name in kept}
+
+
 def test_ui_control_mock_observe_act_wait_verify_loop(tmp_path: Path) -> None:
     session_id = "loop"
     snapshot = _run_tool("snapshot", {"session_id": session_id}, tmp_path)
