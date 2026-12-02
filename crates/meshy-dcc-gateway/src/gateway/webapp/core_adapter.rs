@@ -24,9 +24,7 @@ use crate::gateway::http_registration::entry_mcp_url;
 use crate::gateway::state::GatewayState;
 use crate::gateway::tools::tool_load_skill;
 
-use super::traits::{
-    ImportExecutionOutcome, ImportExecutionRequest, ImportExecutor, TargetSource,
-};
+use super::traits::{ImportExecutionOutcome, ImportExecutionRequest, ImportExecutor, TargetSource};
 use super::types::{
     DEFAULT_MAX_FILE_SIZE_MB, ImportContract, InstalledDccInfo, TargetExecutionMeta,
     TargetTransport, WebappTarget,
@@ -51,9 +49,8 @@ impl CoreAdapterExecutor {
     #[must_use]
     pub fn new(gateway: GatewayState) -> Self {
         let registry_dir = gateway.registry.registry_dir().to_path_buf();
-        let installed_provider: InstalledDccProvider = Arc::new(move || {
-            discover_installed_dccs(&registry_dir)
-        });
+        let installed_provider: InstalledDccProvider =
+            Arc::new(move || discover_installed_dccs(&registry_dir));
         Self {
             gateway,
             installed_provider,
@@ -248,7 +245,10 @@ impl ImportExecutor for CoreAdapterExecutor {
         let tool_name = target.execution_meta.tool.as_str();
 
         // Ensure the import skill is loaded on the target instance before invoking the tool.
-        if self.find_indexed_import_slug(instance_uuid, tool_name).is_none() {
+        if self
+            .find_indexed_import_slug(instance_uuid, tool_name)
+            .is_none()
+        {
             let load_args = json!({
                 "skill_name": skill_name,
                 "instance_id": target.instance_id,
@@ -583,7 +583,9 @@ fn sanitized_display_name(entry: &ServiceEntry) -> String {
 fn looks_like_absolute_path(s: &str) -> bool {
     s.starts_with('/')
         || s.starts_with("\\\\")
-        || (s.len() >= 3 && s.as_bytes()[1] == b':' && (s.as_bytes()[2] == b'\\' || s.as_bytes()[2] == b'/'))
+        || (s.len() >= 3
+            && s.as_bytes()[1] == b':'
+            && (s.as_bytes()[2] == b'\\' || s.as_bytes()[2] == b'/'))
 }
 
 pub(crate) fn normalize_dcc(dcc: &str) -> String {
@@ -627,7 +629,8 @@ pub(crate) fn classify_installed_dccs_from_receipts(
                 .any(|host| host.launch.is_some())
         });
         for dcc in &entry.dcc {
-            let key = meshy_dcc_lifecycle::application::instance_launch::plan::normalized_dcc_key(dcc);
+            let key =
+                meshy_dcc_lifecycle::application::instance_launch::plan::normalized_dcc_key(dcc);
             if !key.is_empty() {
                 catalog_by_dcc.insert(key, (per_project, has_launch_template));
             }

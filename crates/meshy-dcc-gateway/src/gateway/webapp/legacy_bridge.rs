@@ -18,9 +18,7 @@ use parking_lot::RwLock;
 use serde_json::{Map, Value, json};
 
 use super::core_adapter::normalize_dcc;
-use super::traits::{
-    ImportExecutionOutcome, ImportExecutionRequest, ImportExecutor, TargetSource,
-};
+use super::traits::{ImportExecutionOutcome, ImportExecutionRequest, ImportExecutor, TargetSource};
 use super::types::{
     DEFAULT_MAX_FILE_SIZE_MB, ImportContract, TargetExecutionMeta, TargetTransport, WebappTarget,
 };
@@ -286,7 +284,8 @@ impl TargetSource for LegacyBridgeExecutor {
             .iter()
             .filter(|slot| !exclude_dccs.contains(&normalize_dcc(&slot.dcc_type)))
             .map(|slot| self.probe_slot(slot));
-        let mut discovered: Vec<WebappTarget> = join_all(futs).await.into_iter().flatten().collect();
+        let mut discovered: Vec<WebappTarget> =
+            join_all(futs).await.into_iter().flatten().collect();
         discovered.sort_by(|a, b| a.dcc_type.cmp(&b.dcc_type));
         discovered
     }

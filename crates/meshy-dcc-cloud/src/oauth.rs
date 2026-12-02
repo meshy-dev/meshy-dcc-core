@@ -127,9 +127,7 @@ impl OAuthMetadata {
         Self {
             authorization_endpoint: format!("{issuer}/openapi/oauth/authorize"),
             token_endpoint: format!("{issuer}/openapi/oauth/token"),
-            device_authorization_endpoint: format!(
-                "{issuer}/openapi/oauth/device_authorization"
-            ),
+            device_authorization_endpoint: format!("{issuer}/openapi/oauth/device_authorization"),
             issuer,
             resource: profile.mcp_resource.clone(),
             require_iss: true,
@@ -925,7 +923,10 @@ mod tests {
         // RFC 7636 Appendix B test vector.
         let pkce = PkceChallenge::from_verifier("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
         assert_eq!(pkce.method, "S256");
-        assert_eq!(pkce.challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+        assert_eq!(
+            pkce.challenge,
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
 
         let debug_str = format!("{pkce:?}");
         assert!(!debug_str.contains("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"));
@@ -969,10 +970,7 @@ mod tests {
             Err(CloudError::IssuerMismatch { .. })
         ));
 
-        let missing_iss = CallbackParams {
-            iss: None,
-            ..valid
-        };
+        let missing_iss = CallbackParams { iss: None, ..valid };
         assert!(matches!(
             validate_callback_query(&missing_iss, "expected_state", "https://api.meshy.ai", true),
             Err(CloudError::IssuerMismatch { .. })
@@ -1082,7 +1080,10 @@ mod tests {
         let persisted = store.load().unwrap().unwrap();
         assert_eq!(persisted.generation, 2);
         assert_eq!(persisted.access_token, "access_v2_call_1");
-        assert_eq!(persisted.refresh_token.as_deref(), Some("refresh_v2_call_1"));
+        assert_eq!(
+            persisted.refresh_token.as_deref(),
+            Some("refresh_v2_call_1")
+        );
 
         server.abort();
     }
@@ -1138,8 +1139,14 @@ mod tests {
                     .query_pairs()
                     .map(|(k, v)| (k.into_owned(), v.into_owned()))
                     .collect();
-                assert_eq!(params.get("code_challenge_method").map(String::as_str), Some("S256"));
-                assert_eq!(params.get("client_id").map(String::as_str), Some("meshy-dcc"));
+                assert_eq!(
+                    params.get("code_challenge_method").map(String::as_str),
+                    Some("S256")
+                );
+                assert_eq!(
+                    params.get("client_id").map(String::as_str),
+                    Some("meshy-dcc")
+                );
                 let redirect_uri = params.get("redirect_uri").unwrap().clone();
                 let state = params.get("state").unwrap().clone();
                 let iss = issuer_for_cb.clone();

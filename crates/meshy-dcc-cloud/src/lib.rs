@@ -25,7 +25,9 @@ pub use profile::{
     CDN_ALLOWED_HOSTS, CloudProfile, ENV_MCP_URL, ENV_OAUTH_ISSUER, Region, dcc_type_to_consumer,
     validate_meshy_cdn_url,
 };
-pub use token_store::{AuthStatus, CredentialSource, ResolvedCredential, StoredCredentials, TokenStore};
+pub use token_store::{
+    AuthStatus, CredentialSource, ResolvedCredential, StoredCredentials, TokenStore,
+};
 
 /// First-party public OAuth 2.1 client identifier for Meshy DCC Core.
 pub const OAUTH_CLIENT_ID: &str = "meshy-dcc";

@@ -23,9 +23,18 @@ const LOCAL_IMPORT_TOOL_TIMEOUT: Duration = Duration::from_secs(180);
 /// Input source for `meshy-dcc import`.
 #[derive(Debug, Clone)]
 pub enum ImportSource {
-    Url { url: String, format: Option<String> },
-    TaskId { task_id: String, format: String },
-    Path { path: PathBuf, format: Option<String> },
+    Url {
+        url: String,
+        format: Option<String>,
+    },
+    TaskId {
+        task_id: String,
+        format: String,
+    },
+    Path {
+        path: PathBuf,
+        format: Option<String>,
+    },
 }
 
 /// Request parameters for `meshy-dcc import`.
@@ -71,7 +80,15 @@ pub async fn run_cli_import(
 
     match req.source {
         ImportSource::Path { path, format } => {
-            import_local_path(control, &instance, &path, format.as_deref(), req.name.as_deref(), &req.conflict_policy).await
+            import_local_path(
+                control,
+                &instance,
+                &path,
+                format.as_deref(),
+                req.name.as_deref(),
+                &req.conflict_policy,
+            )
+            .await
         }
         ImportSource::Url { url, format } => {
             let validated = validate_meshy_cdn_url(&url).map_err(|err| {
@@ -109,13 +126,9 @@ pub async fn run_cli_import(
             .await
         }
         ImportSource::TaskId { task_id, format } => {
-            let signed_url = resolve_task_download_url(
-                &task_id,
-                &format,
-                &instance.dcc_type,
-                req.region,
-            )
-            .await?;
+            let signed_url =
+                resolve_task_download_url(&task_id, &format, &instance.dcc_type, req.region)
+                    .await?;
 
             submit_and_poll_gateway_import(
                 base_url,
@@ -227,19 +240,22 @@ pub async fn submit_and_poll_gateway_import(
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or("gateway reported a conflict while admitting import");
-        return Err(Refusal::new(RefusalKind::Conflict, "import_conflict", message)
-            .with_details(json!({ "code": code, "response": payload }))
-            .into());
+        return Err(
+            Refusal::new(RefusalKind::Conflict, "import_conflict", message)
+                .with_details(json!({ "code": code, "response": payload }))
+                .into(),
+        );
     }
 
     if status == reqwest::StatusCode::NOT_FOUND {
-        let message = payload
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("local gateway does not expose /webapp/v1/import or target adapter is not installed");
-        return Err(Refusal::new(RefusalKind::NotFound, "import_target_not_found", message)
-            .with_details(payload)
-            .into());
+        let message = payload.get("message").and_then(Value::as_str).unwrap_or(
+            "local gateway does not expose /webapp/v1/import or target adapter is not installed",
+        );
+        return Err(
+            Refusal::new(RefusalKind::NotFound, "import_target_not_found", message)
+                .with_details(payload)
+                .into(),
+        );
     }
 
     if !status.is_success() {
@@ -247,7 +263,10 @@ pub async fn submit_and_poll_gateway_import(
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or("gateway import request failed");
-        anyhow::bail!("gateway /webapp/v1/import returned HTTP {}: {message}", status.as_u16());
+        anyhow::bail!(
+            "gateway /webapp/v1/import returned HTTP {}: {message}",
+            status.as_u16()
+        );
     }
 
     let Some(job_id) = payload.get("job_id").and_then(Value::as_str) else {
@@ -304,7 +323,10 @@ async fn import_local_path(
         return Err(Refusal::new(
             RefusalKind::NotFound,
             "file_not_found",
-            format!("local asset path does not exist or is not a file: {}", path.display()),
+            format!(
+                "local asset path does not exist or is not a file: {}",
+                path.display()
+            ),
         )
         .into());
     }

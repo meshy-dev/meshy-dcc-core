@@ -50,7 +50,10 @@ fn err_response(status: StatusCode, body: WebappErrorResponse) -> Response {
 }
 
 fn bad_request(code: &str, message: impl Into<String>) -> Response {
-    err_response(StatusCode::BAD_REQUEST, WebappErrorResponse::new(code, message))
+    err_response(
+        StatusCode::BAD_REQUEST,
+        WebappErrorResponse::new(code, message),
+    )
 }
 
 fn gateway_ui_url(state: &WebappState) -> Option<String> {
@@ -88,10 +91,7 @@ pub async fn handle_targets(State(state): State<WebappState>) -> Response {
 }
 
 /// `POST /webapp/v1/import`
-pub async fn handle_import(
-    State(state): State<WebappState>,
-    Json(raw): Json<Value>,
-) -> Response {
+pub async fn handle_import(State(state): State<WebappState>, Json(raw): Json<Value>) -> Response {
     let validated = match validate_import_payload(&state, &raw) {
         Ok(req) => req,
         Err(resp) => return resp,
@@ -170,10 +170,7 @@ pub async fn handle_import(
     }
 }
 
-fn handle_no_live_instance(
-    state: &WebappState,
-    validated: ValidatedImportRequest,
-) -> Response {
+fn handle_no_live_instance(state: &WebappState, validated: ValidatedImportRequest) -> Response {
     let installed = state.core_executor.installed_dccs();
     let Some(info) = installed
         .into_iter()
@@ -183,10 +180,7 @@ fn handle_no_live_instance(
             StatusCode::NOT_FOUND,
             WebappErrorResponse::new(
                 "adapter_not_installed",
-                format!(
-                    "no {} adapter is installed or running",
-                    validated.dcc_type
-                ),
+                format!("no {} adapter is installed or running", validated.dcc_type),
             ),
         );
     };
@@ -413,14 +407,24 @@ fn validate_import_payload(
         .and_then(Value::as_str)
         .map(normalize_dcc)
         .filter(|s| valid_identifier(s, 64))
-        .ok_or_else(|| bad_request("invalid_dcc_type", "dcc_type is required and must be a valid identifier"))?;
+        .ok_or_else(|| {
+            bad_request(
+                "invalid_dcc_type",
+                "dcc_type is required and must be a valid identifier",
+            )
+        })?;
 
     let format = obj
         .get("format")
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| valid_format(s))
-        .ok_or_else(|| bad_request("invalid_format", "format is required and must be a valid asset format"))?;
+        .ok_or_else(|| {
+            bad_request(
+                "invalid_format",
+                "format is required and must be a valid asset format",
+            )
+        })?;
 
     let url_raw = obj
         .get("url")
@@ -437,9 +441,7 @@ fn validate_import_payload(
         None | Some(Value::Null) => Uuid::new_v4().to_string(),
         Some(Value::String(s)) => {
             let trimmed = s.trim();
-            if trimmed.is_empty()
-                || trimmed.len() > 128
-                || trimmed.chars().any(|c| c.is_control())
+            if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(|c| c.is_control())
             {
                 return Err(bad_request(
                     "invalid_request_id",
@@ -494,13 +496,20 @@ fn validate_import_payload(
     let animation = match obj.get("animation") {
         None | Some(Value::Null) => None,
         Some(Value::Bool(b)) => Some(*b),
-        Some(_) => return Err(bad_request("invalid_animation", "animation must be a boolean")),
+        Some(_) => {
+            return Err(bad_request(
+                "invalid_animation",
+                "animation must be a boolean",
+            ));
+        }
     };
 
     let frame_rate = match obj.get("frame_rate") {
         None | Some(Value::Null) => None,
         Some(Value::Number(n)) => {
-            let fps = n.as_f64().filter(|f| f.is_finite() && *f > 0.0 && *f <= 240.0);
+            let fps = n
+                .as_f64()
+                .filter(|f| f.is_finite() && *f > 0.0 && *f <= 240.0);
             match fps {
                 Some(v) => Some(v),
                 None => {
@@ -598,7 +607,5 @@ fn valid_identifier(value: &str, max_len: usize) -> bool {
 }
 
 fn valid_format(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 16
-        && value.bytes().all(|b| b.is_ascii_alphanumeric())
+    !value.is_empty() && value.len() <= 16 && value.bytes().all(|b| b.is_ascii_alphanumeric())
 }

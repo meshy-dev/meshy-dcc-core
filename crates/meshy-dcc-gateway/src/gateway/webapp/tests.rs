@@ -114,7 +114,8 @@ async fn read_json(resp: axum::response::Response) -> (StatusCode, axum::http::H
     let value = if bytes.is_empty() {
         Value::Null
     } else {
-        serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
     };
     (status, headers, value)
 }
@@ -143,8 +144,16 @@ async fn origin_isolation_blocks_meshy_origin_on_core_routes_and_allows_webapp_r
 
     // `Origin: https://www.meshy.ai` MUST get 403 on `/v1/call` and `/mcp`.
     for (method, uri, body) in [
-        (Method::POST, "/v1/call", r#"{"tool_slug":"blender.scene.list","arguments":{}}"#),
-        (Method::POST, "/mcp", r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#),
+        (
+            Method::POST,
+            "/v1/call",
+            r#"{"tool_slug":"blender.scene.list","arguments":{}}"#,
+        ),
+        (
+            Method::POST,
+            "/mcp",
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        ),
         (Method::GET, "/health", ""),
     ] {
         let req = Request::builder()
@@ -506,9 +515,12 @@ async fn asset_fetcher_rejects_disallowed_urls_ssrf_redirects_oversized_and_zip_
         writer.write_all(b"pwned").unwrap();
         writer.finish().unwrap();
     }
-    let err = extract_zip_safely(&traversal_zip, &zip_dir.path().join("out1"), 4096, 64)
-        .unwrap_err();
-    assert!(matches!(err, AssetFetchError::UnsafeArchive(_)), "got {err:?}");
+    let err =
+        extract_zip_safely(&traversal_zip, &zip_dir.path().join("out1"), 4096, 64).unwrap_err();
+    assert!(
+        matches!(err, AssetFetchError::UnsafeArchive(_)),
+        "got {err:?}"
+    );
 
     // 3b. Symlink entry
     let symlink_zip = zip_dir.path().join("symlink.zip");
@@ -524,9 +536,11 @@ async fn asset_fetcher_rejects_disallowed_urls_ssrf_redirects_oversized_and_zip_
             .unwrap();
         writer.finish().unwrap();
     }
-    let err = extract_zip_safely(&symlink_zip, &zip_dir.path().join("out2"), 4096, 64)
-        .unwrap_err();
-    assert!(matches!(err, AssetFetchError::UnsafeArchive(_)), "got {err:?}");
+    let err = extract_zip_safely(&symlink_zip, &zip_dir.path().join("out2"), 4096, 64).unwrap_err();
+    assert!(
+        matches!(err, AssetFetchError::UnsafeArchive(_)),
+        "got {err:?}"
+    );
 
     // 3c. Decompression size bomb (exceeds max_extracted_bytes)
     let bomb_zip = zip_dir.path().join("bomb.zip");
@@ -655,9 +669,10 @@ async fn async_import_conflict_resolution_resumes_without_redownloading() {
     entry.version = Some("12.1.5".into());
     entry.adapter_version = Some("0.2.0".into());
     entry.display_name = Some("Painter-Hero".into());
-    entry
-        .metadata
-        .insert("mcp_url".into(), format!("http://127.0.0.1:{adapter_port}/mcp"));
+    entry.metadata.insert(
+        "mcp_url".into(),
+        format!("http://127.0.0.1:{adapter_port}/mcp"),
+    );
     entry.extras.insert(
         "capabilities".into(),
         json!({
@@ -677,10 +692,7 @@ async fn async_import_conflict_resolution_resumes_without_redownloading() {
 
     let webapp_state = WebappState {
         gateway: gs.clone(),
-        core_executor: CoreAdapterExecutor::with_installed_provider(
-            gs.clone(),
-            Arc::new(Vec::new),
-        ),
+        core_executor: CoreAdapterExecutor::with_installed_provider(gs.clone(), Arc::new(Vec::new)),
         legacy_executor: LegacyBridgeExecutor::new(false, Vec::new()),
         asset_fetcher: AssetFetcher::for_loopback_test(
             vec!["127.0.0.1".to_string()],
@@ -716,10 +728,7 @@ async fn async_import_conflict_resolution_resumes_without_redownloading() {
         targets_body["instances"][0]["import_contract"]["supports_project_open_options"],
         true
     );
-    assert_eq!(
-        targets_body["instances"][0]["transport"],
-        "core_adapter"
-    );
+    assert_eq!(targets_body["instances"][0]["transport"], "core_adapter");
 
     // Start async import -> 202 Accepted.
     let (status, _, accepted) = read_json(
@@ -845,7 +854,8 @@ async fn async_import_conflict_resolution_resumes_without_redownloading() {
 // ── 5. Pluggable LegacyBridgeExecutor ────────────────────────────────────────
 
 #[tokio::test]
-async fn legacy_bridge_discovers_forwards_normalizes_zbrush_error_and_hides_when_disabled_or_native_online() {
+async fn legacy_bridge_discovers_forwards_normalizes_zbrush_error_and_hides_when_disabled_or_native_online()
+ {
     let reg_dir = tempfile::tempdir().unwrap();
     let gs = make_gateway_state(reg_dir.path());
 
@@ -854,7 +864,10 @@ async fn legacy_bridge_discovers_forwards_normalizes_zbrush_error_and_hides_when
     let forwarded_clone = forwarded_payload.clone();
     let (legacy_blender_port, _stop_legacy_blender) = spawn_axum(
         Router::new()
-            .route("/ping", get(|| async { Json(json!({"status": "ok", "version": "4.5.0"})) }))
+            .route(
+                "/ping",
+                get(|| async { Json(json!({"status": "ok", "version": "4.5.0"})) }),
+            )
             .route(
                 "/import",
                 post(move |Json(body): Json<Value>| {
@@ -906,15 +919,16 @@ async fn legacy_bridge_discovers_forwards_normalizes_zbrush_error_and_hides_when
     let enabled = LegacyBridgeExecutor::new(true, slots.clone());
     let discovered = enabled.discover_targets(&HashSet::new()).await;
     assert_eq!(discovered.len(), 2);
-    assert!(discovered.iter().all(|t| t.transport == TargetTransport::LegacyPlugin));
+    assert!(
+        discovered
+            .iter()
+            .all(|t| t.transport == TargetTransport::LegacyPlugin)
+    );
 
     // 5c. Mount with enabled legacy bridge & test forwarding + ZBrush error normalization.
     let webapp_state = WebappState {
         gateway: gs.clone(),
-        core_executor: CoreAdapterExecutor::with_installed_provider(
-            gs.clone(),
-            Arc::new(Vec::new),
-        ),
+        core_executor: CoreAdapterExecutor::with_installed_provider(gs.clone(), Arc::new(Vec::new)),
         legacy_executor: enabled.clone(),
         asset_fetcher: AssetFetcher::new(),
         jobs: WebappJobStore::new(),
@@ -1256,7 +1270,10 @@ fn gateway_discovery_file_writes_atomically_cleans_up_and_preserves_successor() 
     assert_eq!(custom_path, dir.path().join("gateway.json"));
 
     let default_path = gateway_discovery_path_with(None, Some(dir.path().to_path_buf()));
-    assert_eq!(default_path, dir.path().join(".meshy-dcc").join("gateway.json"));
+    assert_eq!(
+        default_path,
+        dir.path().join(".meshy-dcc").join("gateway.json")
+    );
 
     let addr: SocketAddr = "127.0.0.1:29765".parse().unwrap();
     let record = GatewayDiscoveryRecord::from_addr(addr, "0.2.4");
@@ -1278,15 +1295,15 @@ fn gateway_discovery_file_writes_atomically_cleans_up_and_preserves_successor() 
     let old_guard = GatewayDiscoveryFileGuard::create_at(custom_path.clone(), &record).unwrap();
     let successor = GatewayDiscoveryRecord::from_addr("127.0.0.1:19765".parse().unwrap(), "0.2.4");
     assert!(!successor.port_conflict_fallback);
-    let _new_guard =
-        GatewayDiscoveryFileGuard::create_at(custom_path.clone(), &successor).unwrap();
+    let _new_guard = GatewayDiscoveryFileGuard::create_at(custom_path.clone(), &successor).unwrap();
     drop(old_guard);
     let still_present = read_discovery_record(&custom_path).unwrap();
     assert_eq!(still_present.port, 19765);
 }
 
 #[test]
-fn discover_installed_dccs_classifies_global_hosts_as_auto_launchable_and_project_hosts_as_per_project() {
+fn discover_installed_dccs_classifies_global_hosts_as_auto_launchable_and_project_hosts_as_per_project()
+ {
     use super::core_adapter::{catalog_launch_template, classify_installed_dccs_from_receipts};
     use meshy_dcc_lifecycle::application::install::receipt::InstallReceipt;
     use std::path::PathBuf;
@@ -1328,7 +1345,13 @@ fn discover_installed_dccs_classifies_global_hosts_as_auto_launchable_and_projec
             .unwrap_or_else(|| panic!("missing classified entry for {dcc}"))
     };
 
-    for global in ["blender", "substance3d_painter", "maya", "3dsmax", "houdini"] {
+    for global in [
+        "blender",
+        "substance3d_painter",
+        "maya",
+        "3dsmax",
+        "houdini",
+    ] {
         let info = find(global);
         assert!(!info.per_project, "expected {global} per_project == false");
         assert!(
@@ -1341,7 +1364,14 @@ fn discover_installed_dccs_classifies_global_hosts_as_auto_launchable_and_projec
         );
     }
 
-    for per_proj in ["unity", "unreal", "godot", "freecad", "openscad", "material-maker"] {
+    for per_proj in [
+        "unity",
+        "unreal",
+        "godot",
+        "freecad",
+        "openscad",
+        "material-maker",
+    ] {
         let info = find(per_proj);
         assert!(info.per_project, "expected {per_proj} per_project == true");
         assert!(

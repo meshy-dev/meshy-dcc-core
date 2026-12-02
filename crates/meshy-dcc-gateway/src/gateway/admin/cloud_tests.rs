@@ -308,9 +308,15 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(confirmed["import_request"]["dcc_type"], "substance3d_painter");
+        assert_eq!(
+            confirmed["import_request"]["dcc_type"],
+            "substance3d_painter"
+        );
         assert_eq!(confirmed["import_request"]["instance_id"], "inst-9999");
-        assert_eq!(confirmed["import_request"]["conflict_policy"], "import_resource");
+        assert_eq!(
+            confirmed["import_request"]["conflict_policy"],
+            "import_resource"
+        );
         assert_eq!(confirmed["import_request"]["auto_launch_confirmed"], true);
         assert_eq!(
             confirmed["import_request"]["url"],
@@ -369,7 +375,9 @@ mod tests {
                     }
                 })),
                 "download_model" => {
-                    let task_id = body["params"]["arguments"]["task_id"].as_str().unwrap_or("");
+                    let task_id = body["params"]["arguments"]["task_id"]
+                        .as_str()
+                        .unwrap_or("");
                     let url = if task_id == "task-evil" {
                         "https://evil.example/bad.glb"
                     } else {

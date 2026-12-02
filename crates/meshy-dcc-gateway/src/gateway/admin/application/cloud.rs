@@ -73,9 +73,7 @@ fn valid_slug(value: &str, max_len: usize) -> bool {
 }
 
 fn valid_format(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 16
-        && value.bytes().all(|b| b.is_ascii_alphanumeric())
+    !value.is_empty() && value.len() <= 16 && value.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 fn validate_optional_name(name: Option<String>) -> Result<Option<String>, String> {
@@ -177,7 +175,10 @@ impl PendingImportStore {
     }
 
     /// Validate and enqueue a `meshy-dcc://import` payload.
-    pub fn enqueue(&self, body: EnqueuePendingImportBody) -> Result<PendingImportItem, (String, String)> {
+    pub fn enqueue(
+        &self,
+        body: EnqueuePendingImportBody,
+    ) -> Result<PendingImportItem, (String, String)> {
         let dcc_type = body.dcc_type.trim().to_ascii_lowercase();
         if !valid_slug(&dcc_type, 64) {
             return Err((
@@ -186,7 +187,8 @@ impl PendingImportStore {
             ));
         }
 
-        let (url, source_host) = match body.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let (url, source_host) = match body.url.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
             Some(raw) => {
                 let parsed = validate_meshy_cdn_url(raw).map_err(|err| {
                     (
@@ -268,8 +270,8 @@ impl PendingImportStore {
             ));
         }
 
-        let name = validate_optional_name(body.name)
-            .map_err(|msg| ("invalid_name".to_string(), msg))?;
+        let name =
+            validate_optional_name(body.name).map_err(|msg| ("invalid_name".to_string(), msg))?;
 
         let instance_id = body
             .instance_id
@@ -287,10 +289,9 @@ impl PendingImportStore {
         prune_expired(&mut guard, now);
 
         // Deduplicate active pending requests with the same request_id.
-        if let Some(existing) = guard
-            .iter()
-            .find(|item| item.request_id == request_id && item.status == PendingImportStatus::Pending)
-        {
+        if let Some(existing) = guard.iter().find(|item| {
+            item.request_id == request_id && item.status == PendingImportStatus::Pending
+        }) {
             return Ok(existing.clone());
         }
 
@@ -460,7 +461,11 @@ fn map_cloud_error(err: CloudError) -> Response {
         CloudError::DisallowedCdnUrl(_) => {
             error_response(StatusCode::BAD_GATEWAY, "disallowed_url", err.to_string())
         }
-        other => error_response(StatusCode::BAD_GATEWAY, "cloud_mcp_error", other.to_string()),
+        other => error_response(
+            StatusCode::BAD_GATEWAY,
+            "cloud_mcp_error",
+            other.to_string(),
+        ),
     }
 }
 

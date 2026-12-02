@@ -96,9 +96,7 @@ fn env_extra_origins(env_value: Option<&str>) -> Vec<String> {
     let Some(raw) = env_value else {
         return Vec::new();
     };
-    raw.split(',')
-        .filter_map(normalize_exact_origin)
-        .collect()
+    raw.split(',').filter_map(normalize_exact_origin).collect()
 }
 
 /// Check whether `origin` is permitted to access `/webapp/v1/*`.
@@ -140,11 +138,7 @@ fn forbidden(code: &str, message: String) -> Response {
         .into_response()
 }
 
-fn attach_cors_headers(
-    headers: &mut HeaderMap,
-    origin: Option<&str>,
-    is_preflight: bool,
-) {
+fn attach_cors_headers(headers: &mut HeaderMap, origin: Option<&str>, is_preflight: bool) {
     if let Some(origin) = origin
         && let Ok(val) = HeaderValue::from_str(origin)
     {
@@ -262,7 +256,8 @@ mod tests {
 
     #[test]
     fn env_extra_origins_accept_exact_entries_and_ignore_wildcards() {
-        let extra = Some("https://staging.example.com, *, https://*.example.com, http://10.0.0.2:3000");
+        let extra =
+            Some("https://staging.example.com, *, https://*.example.com, http://10.0.0.2:3000");
         assert!(webapp_origin_allowed_with_extra(
             "https://staging.example.com",
             extra

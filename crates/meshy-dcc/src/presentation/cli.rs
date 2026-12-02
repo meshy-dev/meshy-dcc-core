@@ -1332,9 +1332,8 @@ async fn run_handle_url(
                     let ui_url = build_pending_import_admin_url(&resolved_base_url, &pending_id);
                     let opened = open_in_browser(&ui_url);
                     if !opened {
-                        let _ = writer.diagnostic(&format!(
-                            "Confirm import in Meshy DCC Core: {ui_url}"
-                        ));
+                        let _ = writer
+                            .diagnostic(&format!("Confirm import in Meshy DCC Core: {ui_url}"));
                     }
                     return Ok(serde_json::json!({
                         "action": "import",
@@ -1379,10 +1378,7 @@ async fn run_handle_url(
 
                 let mut answer = String::new();
                 std::io::stdin().read_line(&mut answer)?;
-                let confirmed = matches!(
-                    answer.trim().to_ascii_lowercase().as_str(),
-                    "y" | "yes"
-                );
+                let confirmed = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
                 if !confirmed {
                     return Err(Refusal::new(
                         RefusalKind::InvalidInput,

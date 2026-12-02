@@ -123,13 +123,14 @@ fn parse_import_params(params: &BTreeMap<String, String>) -> anyhow::Result<Impo
         .ok_or_else(|| invalid_uri("missing_dcc", "meshy-dcc://import requires 'dcc' parameter"))?;
     validate_slug("dcc", dcc)?;
 
-    let url = match params.get("url").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    let url = match params
+        .get("url")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         Some(raw_url) => {
             let validated = validate_meshy_cdn_url(raw_url).map_err(|err| {
-                invalid_uri(
-                    "disallowed_url",
-                    format!("rejected import URL: {err}"),
-                )
+                invalid_uri("disallowed_url", format!("rejected import URL: {err}"))
             })?;
             Some(validated.to_string())
         }

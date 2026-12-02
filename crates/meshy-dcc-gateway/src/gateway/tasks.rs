@@ -1357,8 +1357,9 @@ pub(crate) async fn start_gateway_tasks(
 
     // `gateway.json` is published only once the self-probe below passes. The
     // supervisor holds this slot, so the record is removed when it ends.
-    let discovery_slot: Arc<std::sync::Mutex<Option<super::webapp::discovery_file::GatewayDiscoveryFileGuard>>> =
-        Arc::new(std::sync::Mutex::new(None));
+    let discovery_slot: Arc<
+        std::sync::Mutex<Option<super::webapp::discovery_file::GatewayDiscoveryFileGuard>>,
+    > = Arc::new(std::sync::Mutex::new(None));
     let supervisor_discovery = Arc::clone(&discovery_slot);
     let combined = tokio::spawn(async move {
         let _discovery = supervisor_discovery;
@@ -1437,10 +1438,11 @@ pub(crate) async fn start_gateway_tasks(
     // Publish actual bound loopback address/port + PID to `gateway.json` now
     // that the listener is verified ready; the supervisor drops the guard on
     // exit, which cleans it up.
-    let discovery_guard = super::webapp::discovery_file::GatewayDiscoveryFileGuard::publish_for_listener(
-        actual,
-        &discovery_version,
-    );
+    let discovery_guard =
+        super::webapp::discovery_file::GatewayDiscoveryFileGuard::publish_for_listener(
+            actual,
+            &discovery_version,
+        );
     if let Ok(mut slot) = discovery_slot.lock() {
         *slot = discovery_guard;
     }

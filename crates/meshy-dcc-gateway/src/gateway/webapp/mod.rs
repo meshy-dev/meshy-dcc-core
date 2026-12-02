@@ -71,9 +71,7 @@ impl WebappState {
 
     #[must_use]
     pub fn service_mode(&self) -> ServiceMode {
-        if self.gateway.gateway_persist
-            || self.gateway.adapter_dcc.as_deref() == Some("gateway")
-        {
+        if self.gateway.gateway_persist || self.gateway.adapter_dcc.as_deref() == Some("gateway") {
             ServiceMode::Daemon
         } else {
             ServiceMode::Ephemeral

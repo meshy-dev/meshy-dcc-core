@@ -53,7 +53,12 @@ impl JobRecord {
     #[must_use]
     pub fn to_response(&self) -> JobStatusResponse {
         let duration_ms = self.duration_ms.or_else(|| {
-            Some(self.created_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
+            Some(
+                self.created_at
+                    .elapsed()
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64,
+            )
         });
         JobStatusResponse {
             job_id: self.job_id.clone(),
@@ -432,11 +437,7 @@ pub(crate) fn spawn_resolve_job(
     });
 }
 
-fn apply_execution_outcome(
-    jobs: &WebappJobStore,
-    job_id: &str,
-    outcome: ImportExecutionOutcome,
-) {
+fn apply_execution_outcome(jobs: &WebappJobStore, job_id: &str, outcome: ImportExecutionOutcome) {
     jobs.update(job_id, |job| {
         let elapsed = job
             .created_at
@@ -556,8 +557,20 @@ async fn launch_global_host_via_lifecycle(
         meshy_dcc_lifecycle::application::install::InstallService::bundled().observe_software(None)
     })
     .await
-    .map_err(|err| ("launch_failed", format!("host detection task failed: {err}"), false))?
-    .map_err(|err| ("launch_failed", format!("host detection failed: {err}"), false))?;
+    .map_err(|err| {
+        (
+            "launch_failed",
+            format!("host detection task failed: {err}"),
+            false,
+        )
+    })?
+    .map_err(|err| {
+        (
+            "launch_failed",
+            format!("host detection failed: {err}"),
+            false,
+        )
+    })?;
 
     let executable = observed
         .get("software")
@@ -631,8 +644,8 @@ async fn run_lifecycle_start_instance(
     dcc_type: &str,
     plan_path: &std::path::Path,
 ) -> Result<Option<String>, (&'static str, String, bool)> {
-    let project = auto_launch_project_dir(registry_dir)
-        .map_err(|err| ("launch_failed", err, false))?;
+    let project =
+        auto_launch_project_dir(registry_dir).map_err(|err| ("launch_failed", err, false))?;
     let request = meshy_dcc_lifecycle::domain::start_instance::StartInstanceRequest {
         dcc_type: dcc_type.to_string(),
         project,
@@ -650,7 +663,13 @@ async fn run_lifecycle_start_instance(
     };
     let report = meshy_dcc_lifecycle::application::instance_launch::start_instance(request)
         .await
-        .map_err(|err| ("launch_failed", format!("host auto-launch failed: {err}"), false))?;
+        .map_err(|err| {
+            (
+                "launch_failed",
+                format!("host auto-launch failed: {err}"),
+                false,
+            )
+        })?;
 
     if report.get("ok").and_then(Value::as_bool) == Some(true) {
         let instance_id = report
@@ -680,8 +699,8 @@ async fn run_lifecycle_start_instance(
 fn launch_from_plan(plan_path: &std::path::Path) -> Result<(), String> {
     let raw = std::fs::read_to_string(plan_path)
         .map_err(|_| "no published launch plan found for this host".to_string())?;
-    let doc: Value = serde_json::from_str(&raw)
-        .map_err(|err| format!("malformed launch plan: {err}"))?;
+    let doc: Value =
+        serde_json::from_str(&raw).map_err(|err| format!("malformed launch plan: {err}"))?;
     let executable = doc
         .get("executable")
         .and_then(Value::as_str)

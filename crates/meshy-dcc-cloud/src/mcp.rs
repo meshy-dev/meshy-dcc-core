@@ -99,7 +99,9 @@ impl HostedMcpClient {
             args.insert("no_zip".to_string(), Value::Bool(no_zip));
         }
 
-        let payload = self.call_tool("download_model", Value::Object(args)).await?;
+        let payload = self
+            .call_tool("download_model", Value::Object(args))
+            .await?;
         let url = extract_download_url(&payload).ok_or_else(|| CloudError::InvalidResponse {
             endpoint: self.mcp_url.clone(),
             message: "download_model response did not contain a download URL".to_string(),

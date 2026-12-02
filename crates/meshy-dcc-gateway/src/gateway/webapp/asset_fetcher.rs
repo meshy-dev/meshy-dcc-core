@@ -50,8 +50,12 @@ pub const DEFAULT_ALLOWED_ASSET_HOSTS: &[&str] = &[
     "cdn.meshy.cn",
 ];
 
-const MODEL_EXTENSIONS: &[&str] = &["glb", "gltf", "fbx", "obj", "usdz", "usd", "stl", "ply", "3mf"];
-const TEXTURE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "tga", "exr", "webp", "bmp", "tif", "tiff"];
+const MODEL_EXTENSIONS: &[&str] = &[
+    "glb", "gltf", "fbx", "obj", "usdz", "usd", "stl", "ply", "3mf",
+];
+const TEXTURE_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "tga", "exr", "webp", "bmp", "tif", "tiff",
+];
 
 /// Structured error returned by [`AssetFetcher`].
 #[derive(Debug, thiserror::Error)]
@@ -171,7 +175,9 @@ impl AssetUrlPolicy {
         }
 
         let Some(host_str) = url.host_str() else {
-            return Err(AssetFetchError::InvalidUrl("URL is missing a host".to_string()));
+            return Err(AssetFetchError::InvalidUrl(
+                "URL is missing a host".to_string(),
+            ));
         };
         let normalized_host = host_str.trim_end_matches('.').to_ascii_lowercase();
 
@@ -229,8 +235,8 @@ impl AssetUrlPolicy {
                 "local filesystem paths are not accepted".to_string(),
             ));
         }
-        let parsed = Url::parse(trimmed)
-            .map_err(|err| AssetFetchError::InvalidUrl(err.to_string()))?;
+        let parsed =
+            Url::parse(trimmed).map_err(|err| AssetFetchError::InvalidUrl(err.to_string()))?;
         self.validate_parsed_url(&parsed)?;
         Ok(parsed)
     }
@@ -357,7 +363,12 @@ impl AssetFetcher {
             allow_private_ips: true,
             allowed_ports,
         };
-        Self::with_policy(policy, staging_root, max_download_bytes, max_extracted_bytes)
+        Self::with_policy(
+            policy,
+            staging_root,
+            max_download_bytes,
+            max_extracted_bytes,
+        )
     }
 
     fn with_policy(
@@ -375,9 +386,7 @@ impl AssetFetcher {
                 )));
             }
             if let Err(err) = redirect_policy_cfg.validate_parsed_url(attempt.url()) {
-                return attempt.error(io::Error::other(format!(
-                    "redirect target blocked: {err}"
-                )));
+                return attempt.error(io::Error::other(format!("redirect target blocked: {err}")));
             }
             attempt.follow()
         });
@@ -421,29 +430,22 @@ impl AssetFetcher {
         }
 
         let effective_cap = match adapter_max_file_size_mb {
-            Some(mb) if mb > 0 => self
-                .default_max_bytes
-                .min(mb.saturating_mul(1024 * 1024)),
+            Some(mb) if mb > 0 => self.default_max_bytes.min(mb.saturating_mul(1024 * 1024)),
             _ => self.default_max_bytes,
         };
 
         // Never attach Authorization or Cookie headers to signed CDN URLs.
-        let response = self
-            .client
-            .get(url.clone())
-            .send()
-            .await
-            .map_err(|err| {
-                let detail = format!("{err:?}");
-                if err.is_redirect()
-                    || detail.contains("redirect target blocked")
-                    || detail.contains("redirect limit")
-                {
-                    AssetFetchError::BlockedRedirect(err.to_string())
-                } else {
-                    AssetFetchError::DownloadFailed(err.to_string())
-                }
-            })?;
+        let response = self.client.get(url.clone()).send().await.map_err(|err| {
+            let detail = format!("{err:?}");
+            if err.is_redirect()
+                || detail.contains("redirect target blocked")
+                || detail.contains("redirect limit")
+            {
+                AssetFetchError::BlockedRedirect(err.to_string())
+            } else {
+                AssetFetchError::DownloadFailed(err.to_string())
+            }
+        })?;
 
         // Re-validate the final URL after any redirects.
         if let Err(err) = self.policy.validate_parsed_url(response.url()) {
@@ -596,9 +598,9 @@ impl AssetFetcher {
             return Err(AssetFetchError::InvalidUrl("missing host".to_string()));
         };
         let port = url.port_or_known_default().unwrap_or(443);
-        let addrs = tokio::net::lookup_host((host, port))
-            .await
-            .map_err(|err| AssetFetchError::DownloadFailed(format!("DNS resolution failed: {err}")))?;
+        let addrs = tokio::net::lookup_host((host, port)).await.map_err(|err| {
+            AssetFetchError::DownloadFailed(format!("DNS resolution failed: {err}"))
+        })?;
         let mut saw_any = false;
         for addr in addrs {
             saw_any = true;
@@ -838,8 +840,8 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), AssetFetchErr
     for entry in entries {
         let entry = entry.map_err(|err| AssetFetchError::Io(err.to_string()))?;
         let path = entry.path();
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|err| AssetFetchError::Io(err.to_string()))?;
+        let meta =
+            fs::symlink_metadata(&path).map_err(|err| AssetFetchError::Io(err.to_string()))?;
         if meta.file_type().is_symlink() {
             return Err(AssetFetchError::UnsafeArchive(
                 "extracted tree contains symlink".to_string(),
