@@ -52,8 +52,12 @@
 //! ```text
 //! method = "dispatch"
 //! params = { "action": <action>, "args": <args>, "request_id": <request_id> }
-//! id     = <request_id>
+//! id     = "<request_id>#<n>"
 //! ```
+//!
+//! The wire `id` is unique per call (`<n>` counts up per client), so a late
+//! response to an abandoned call can never match a later call that reuses
+//! the caller's `request_id`. The dispatcher only echoes it back.
 //!
 //! The adapter Python (e.g. `meshy_dcc_maya.sidecar._dispatcher`)
 //! registers a `dispatch` handler on the Qt dispatcher's registry at
@@ -82,6 +86,7 @@
 //! sidecar usage pattern (one outstanding gateway call per session).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -121,18 +126,21 @@ const MAX_STALE_RESPONSES: usize = 64;
 /// completes); on expiry the connection is invalidated. It is
 /// deliberately generous so legitimate long-running actions are never
 /// cut short, and a call whose `_meta` budget is longer waits for that
-/// budget instead.
+/// budget instead, up to [`MAX_READ_DEADLINE`].
 const DEFAULT_READ_DEADLINE: Duration = Duration::from_secs(600);
 
-/// Stand-in for a budget too large to add to an `Instant`, the same
-/// far-future bound `tokio::time::sleep` uses for `Duration::MAX`.
-const FAR_FUTURE: Duration = Duration::from_secs(86_400 * 365 * 30);
+/// Upper bound on how far a caller's `_meta` budget can extend the read
+/// deadline. Calls routed through the gateway already carry a budget no
+/// longer than its backend timeout; this caps a direct caller that passes
+/// an unbounded budget, so a silent peer still releases the connection
+/// lock, and `close()`, within the hour.
+const MAX_READ_DEADLINE: Duration = Duration::from_secs(3600);
 
 /// A response is stale when it carries a string id other than the one
 /// the current call is waiting for. Envelopes without an id (for
 /// example a dispatcher `parse-error`) are never treated as stale.
-fn is_stale_response(envelope: &Value, request_id: &str) -> bool {
-    matches!(envelope.get("id"), Some(Value::String(id)) if id != request_id)
+fn is_stale_response(envelope: &Value, wire_id: &str) -> bool {
+    matches!(envelope.get("id"), Some(Value::String(id)) if id != wire_id)
 }
 
 /// Universal in-DCC dispatcher Python source.
@@ -176,7 +184,15 @@ pub struct QtServerClient {
     ///
     /// Lock order: always `state` first, then `reconnect_target`.
     reconnect_target: Arc<Mutex<Option<ReconnectTarget>>>,
+    /// Set when the dispatcher is known to be gone: the peer closed the
+    /// stream, a terminal I/O error hit it, or a re-dial failed. Cleared by
+    /// a successful connect or re-dial. [`HostRpcClient::is_alive`] treats a
+    /// dropped stream as recoverable only while this is clear.
+    dispatcher_lost: AtomicBool,
+    /// Suffix for the wire ids this client allocates (see `call`).
+    next_wire_id: AtomicU64,
     read_deadline: Duration,
+    max_read_deadline: Duration,
 }
 
 #[derive(Debug)]
@@ -221,7 +237,10 @@ impl QtServerClient {
         Self {
             state: Arc::new(Mutex::new(None)),
             reconnect_target: Arc::new(Mutex::new(None)),
+            dispatcher_lost: AtomicBool::new(false),
+            next_wire_id: AtomicU64::new(0),
             read_deadline: DEFAULT_READ_DEADLINE,
+            max_read_deadline: MAX_READ_DEADLINE,
         }
     }
 }
@@ -248,6 +267,7 @@ impl HostRpcClient for QtServerClient {
     async fn connect(&mut self, endpoint: &str, timeout: Duration) -> Result<(), HostRpcError> {
         let conn = open_connection(endpoint, timeout).await?;
         *self.state.lock().await = Some(conn);
+        self.dispatcher_lost.store(false, Ordering::Release);
         // Remember the target so `call` can recover a stream invalidated by
         // a later read deadline or EOF without a process restart.
         *self.reconnect_target.lock().await = Some(ReconnectTarget {
@@ -285,15 +305,29 @@ impl HostRpcClient for QtServerClient {
         }
         // The default read deadline is a last resort, not the caller's
         // budget: a call allowed to run longer must not be cut short by it.
-        let read_deadline = meshy_dcc_jsonrpc::timeout_ms_from_meta(meta.as_ref())
-            .map_or(self.read_deadline, |budget_ms| {
-                self.read_deadline.max(Duration::from_millis(budget_ms))
-            });
+        // A budget past the cap is clamped, so an unbounded one still ends.
+        let read_deadline = meshy_dcc_jsonrpc::timeout_ms_from_meta(meta.as_ref()).map_or(
+            self.read_deadline,
+            |budget_ms| {
+                Duration::from_millis(budget_ms)
+                    .max(self.read_deadline)
+                    .min(self.max_read_deadline)
+            },
+        );
         if let Some(meta) = meta {
             params["_meta"] = meta;
         }
+        // The wire id is allocated here rather than taken from the caller.
+        // Caller ids repeat (every MCP session numbers its requests from 1),
+        // so a late response to an abandoned call could otherwise carry the
+        // id of a fresh call and be returned as its result. The dispatcher
+        // echoes the id verbatim; `params.request_id` keeps the caller's id.
+        let wire_id = format!(
+            "{request_id}#{}",
+            self.next_wire_id.fetch_add(1, Ordering::Relaxed)
+        );
         let request = WireRequest {
-            id: request_id,
+            id: &wire_id,
             method: DISPATCH_METHOD,
             params,
         };
@@ -314,17 +348,24 @@ impl HostRpcClient for QtServerClient {
                     "QtServerClient::call before connect",
                 ));
             };
-            let conn = open_connection(&target.endpoint, target.connect_timeout)
-                .await
-                .map_err(|error| match error {
-                    // Nothing has been sent yet. A `Timeout` would report the
-                    // call as dispatched with an unknown outcome.
-                    HostRpcError::Timeout {} => HostRpcError::transport(format!(
-                        "qtserver reconnect {}: connect timed out",
-                        target.endpoint
-                    )),
-                    other => other,
-                })?;
+            let conn = match open_connection(&target.endpoint, target.connect_timeout).await {
+                Ok(conn) => conn,
+                Err(error) => {
+                    // Nothing has been written, so the call is safe to retry.
+                    // The dispatcher is not there: report the client down
+                    // until a later re-dial succeeds.
+                    self.dispatcher_lost.store(true, Ordering::Release);
+                    let message = match error {
+                        HostRpcError::Timeout {} => {
+                            format!("qtserver reconnect {}: connect timed out", target.endpoint)
+                        }
+                        HostRpcError::TransportError { message } => message,
+                        other => other.to_string(),
+                    };
+                    return Err(HostRpcError::NotSent { message });
+                }
+            };
+            self.dispatcher_lost.store(false, Ordering::Release);
             *guard = Some(conn);
         }
         let conn = guard
@@ -338,6 +379,7 @@ impl HostRpcClient for QtServerClient {
                 action,
                 args,
                 guard,
+                &self.dispatcher_lost,
             ));
         }
         if let Err(e) = conn.writer.flush().await {
@@ -347,6 +389,7 @@ impl HostRpcClient for QtServerClient {
                 action,
                 args,
                 guard,
+                &self.dispatcher_lost,
             ));
         }
 
@@ -364,10 +407,7 @@ impl HostRpcClient for QtServerClient {
         // and then goes silent, must not reset the clock on each read.
         // Without this bound a silent peer would hold `guard` forever and
         // wedge `close()` and every later call.
-        let now = tokio::time::Instant::now();
-        let deadline = now
-            .checked_add(read_deadline)
-            .unwrap_or_else(|| now + FAR_FUTURE);
+        let deadline = tokio::time::Instant::now() + read_deadline;
         let mut skipped = 0usize;
         loop {
             let mut buf = String::new();
@@ -383,6 +423,7 @@ impl HostRpcClient for QtServerClient {
                     // Peer closed mid-call — same host-died handling as
                     // commandport.
                     *guard = None;
+                    self.dispatcher_lost.store(true, Ordering::Release);
                     break Err(HostRpcError::host_died(action, Some(args)));
                 }
                 Ok(Ok(_)) => {
@@ -397,7 +438,7 @@ impl HostRpcClient for QtServerClient {
                             "qtserver returned non-JSON line ({e}); raw: {line:?}",
                         ))
                     })?;
-                    if is_stale_response(&envelope, request_id) && skipped < MAX_STALE_RESPONSES {
+                    if is_stale_response(&envelope, &wire_id) && skipped < MAX_STALE_RESPONSES {
                         skipped += 1;
                         let stale_id = envelope
                             .get("id")
@@ -406,12 +447,13 @@ impl HostRpcClient for QtServerClient {
                         tracing::warn!(
                             action,
                             request_id,
+                            wire_id = %wire_id,
                             stale_id = %stale_id,
                             "qtserver: skipped a late response to an abandoned request",
                         );
                         continue;
                     }
-                    break interpret_envelope(envelope, action, request_id);
+                    break interpret_envelope(envelope, action, &wire_id);
                 }
                 Ok(Err(e)) => {
                     break Err(io_error_to_host_rpc(
@@ -420,6 +462,7 @@ impl HostRpcClient for QtServerClient {
                         action,
                         args,
                         guard,
+                        &self.dispatcher_lost,
                     ));
                 }
             }
@@ -431,15 +474,18 @@ impl HostRpcClient for QtServerClient {
         // means a call is in flight, which means the socket was alive
         // up to the read syscall.
         match self.state.try_lock() {
-            Ok(guard) => {
-                if guard.is_some() {
-                    return true;
-                }
-                // An invalidated stream is still recoverable: the next
-                // `call` re-dials from the remembered target. Report alive
-                // so readiness probes keep routing the calls that perform
-                // that recovery. `close()` clears the target, making
+            Ok(guard) if guard.is_some() => true,
+            Ok(_) => {
+                // The stream was dropped. When this client dropped it on its
+                // own read deadline, the dispatcher may still be there and the
+                // next `call` re-dials, so keep reporting alive for readiness
+                // probes to route that call. Once the peer closed, a terminal
+                // I/O error hit, or a re-dial failed, report down until a
+                // re-dial succeeds. `close()` clears the target, making
                 // shutdown final.
+                if self.dispatcher_lost.load(Ordering::Acquire) {
+                    return false;
+                }
                 match self.reconnect_target.try_lock() {
                     Ok(target) => target.is_some(),
                     Err(_) => true,
@@ -474,6 +520,7 @@ fn io_error_to_host_rpc(
     action: &str,
     args: Value,
     mut guard: tokio::sync::MutexGuard<'_, Option<Connection>>,
+    dispatcher_lost: &AtomicBool,
 ) -> HostRpcError {
     use std::io::ErrorKind;
     let is_terminal = matches!(
@@ -486,6 +533,7 @@ fn io_error_to_host_rpc(
     );
     if is_terminal {
         *guard = None;
+        dispatcher_lost.store(true, Ordering::Release);
         return HostRpcError::host_died(action, Some(args));
     }
     HostRpcError::transport(format!("{op}: {error}"))
@@ -503,15 +551,11 @@ fn io_error_to_host_rpc(
 ///   violation. The Qt dispatcher must produce one of the two
 ///   well-formed shapes per request; a malformed reply is a wire
 ///   contract violation, not a user-visible error.
-fn interpret_envelope(
-    envelope: Value,
-    action: &str,
-    request_id: &str,
-) -> Result<Value, HostRpcError> {
-    let expected_id = Value::String(request_id.to_string());
+fn interpret_envelope(envelope: Value, action: &str, wire_id: &str) -> Result<Value, HostRpcError> {
+    let expected_id = Value::String(wire_id.to_string());
     if envelope.get("id") != Some(&expected_id) {
         return Err(HostRpcError::transport(format!(
-            "qtserver transport desync for {action}: expected response id {request_id:?}, got {}",
+            "qtserver transport desync for {action}: expected response id {wire_id:?}, got {}",
             envelope
                 .get("id")
                 .map_or_else(|| "<missing>".to_string(), Value::to_string),
@@ -1291,11 +1335,262 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_deadline_is_capped_for_an_unbounded_budget() {
+        // A caller budget extends the read deadline only up to the cap, so a
+        // silent peer cannot hold the connection lock indefinitely even when
+        // a direct caller passes an effectively unbounded budget.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (read_half, _write_half) = stream.split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line).await;
+            // Never answer, and keep the socket open (no FIN).
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let mut client = QtServerClient::new();
+        client.read_deadline = Duration::from_millis(100);
+        client.max_read_deadline = Duration::from_millis(400);
+        client
+            .connect(
+                &format!("qtserver://127.0.0.1:{port}"),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("connect");
+
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.call_with_metadata(
+                "houdini_render__bake",
+                json!({}),
+                "req-unbounded",
+                None,
+                Some(json!({"meshy-dcc/timeout_ms": u64::MAX})),
+            ),
+        )
+        .await
+        .expect("an unbounded budget must still end at the cap");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(result, Err(HostRpcError::Timeout { .. })),
+            "expected the capped read deadline to expire, got {result:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(350),
+            "the budget must extend the read past the default deadline, ended after {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "the cap must bound the read phase, ended after {elapsed:?}"
+        );
+        assert!(MAX_READ_DEADLINE >= DEFAULT_READ_DEADLINE);
+    }
+
+    #[tokio::test]
+    async fn read_deadline_covers_the_whole_read_phase() {
+        // One deadline bounds the whole read phase. A peer that keeps
+        // trickling late responses must not reset the clock on every line;
+        // with a per-read timeout this call would run on for seconds.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (read_half, mut write_half) = stream.split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.is_err() {
+                return;
+            }
+            for n in 0..200 {
+                let mut stale =
+                    serde_json::to_vec(&json!({"id": format!("old-{n}"), "result": {}}))
+                        .expect("encode");
+                stale.push(b'\n');
+                if write_half.write_all(&stale).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        });
+
+        let mut client = QtServerClient::new();
+        client.read_deadline = Duration::from_millis(300);
+        client
+            .connect(
+                &format!("qtserver://127.0.0.1:{port}"),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("connect");
+
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.call("maya_scene__info", json!({}), "req-trickle"),
+        )
+        .await
+        .expect("the read phase must end at its deadline");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(result, Err(HostRpcError::Timeout { .. })),
+            "a trickle of late responses must not outlive the read deadline, got {result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "the deadline must not restart on each line, ended after {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_response_skipping_is_bounded() {
+        // A peer that floods late responses must not keep a call skipping
+        // forever: one line past the bound fails the call instead.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (read_half, mut write_half) = stream.split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.is_err() {
+                return;
+            }
+            let request: Value = serde_json::from_str(line.trim_end()).expect("request json");
+            let mut burst = Vec::new();
+            for n in 0..=MAX_STALE_RESPONSES {
+                burst.extend(
+                    serde_json::to_vec(&json!({"id": format!("old-{n}"), "result": {}}))
+                        .expect("encode"),
+                );
+                burst.push(b'\n');
+            }
+            burst.extend(
+                serde_json::to_vec(&json!({"id": request["id"], "result": {"ok": true}}))
+                    .expect("encode"),
+            );
+            burst.push(b'\n');
+            if write_half.write_all(&burst).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let mut client = QtServerClient::new();
+        client.read_deadline = Duration::from_secs(3);
+        client
+            .connect(
+                &format!("qtserver://127.0.0.1:{port}"),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("connect");
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.call("maya_scene__info", json!({}), "req-flooded"),
+        )
+        .await
+        .expect("a flooded call must end");
+        match result {
+            Err(HostRpcError::TransportError { message }) => {
+                assert!(message.contains("desync"), "{message}");
+            }
+            other => panic!("skipping must stop at the bound, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn late_response_never_answers_a_call_that_reuses_its_caller_id() {
+        // Caller ids repeat across MCP sessions. Abandon a call with id A,
+        // then one with id B, then send a fresh call that reuses B: the late
+        // responses to both abandoned calls must be skipped, and the fresh
+        // call must get its own result rather than the abandoned B's.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (read_half, mut write_half) = stream.split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+                let request: Value = serde_json::from_str(line.trim_end()).expect("request json");
+                let delay = request
+                    .pointer("/params/args/delay_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                let mut reply = serde_json::to_vec(&json!({
+                    "id": request.get("id").cloned().unwrap_or(Value::Null),
+                    "result": {"marker": request.pointer("/params/args/marker")},
+                }))
+                .expect("encode");
+                reply.push(b'\n');
+                if write_half.write_all(&reply).await.is_err() {
+                    return;
+                }
+            }
+        });
+
+        let mut client = QtServerClient::new();
+        client
+            .connect(
+                &format!("qtserver://127.0.0.1:{port}"),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("connect");
+
+        for (id, marker) in [("req-a", "old-a"), ("req-b", "old-b")] {
+            let abandoned = tokio::time::timeout(
+                Duration::from_millis(50),
+                client.call(
+                    "maya_scene__info",
+                    json!({"delay_ms": 300, "marker": marker}),
+                    id,
+                ),
+            )
+            .await;
+            assert!(abandoned.is_err(), "{id} must time out on the caller side");
+        }
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.call("maya_scene__info", json!({"marker": "new-b"}), "req-b"),
+        )
+        .await
+        .expect("the fresh call must finish")
+        .expect("the fresh call must succeed");
+        assert_eq!(
+            result,
+            json!({"marker": "new-b"}),
+            "a late response to an abandoned call must never answer a call that reuses its id"
+        );
+    }
+
+    #[tokio::test]
     async fn reconnect_timeout_is_reported_as_not_sent() {
-        // When the re-dial itself times out, nothing reached the host, so the
-        // error must not be the read-phase `Timeout` that callers report as a
-        // dispatched call with an unknown outcome. 192.0.2.0/24 is reserved
-        // for documentation and never answers.
+        // When the re-dial itself times out, nothing reached the host: the
+        // call must be reported as not sent (safe to retry), not as the
+        // read-phase `Timeout` that callers treat as an unknown outcome.
+        // 192.0.2.0/24 is reserved for documentation and never answers.
         let client = QtServerClient::new();
         *client.reconnect_target.lock().await = Some(ReconnectTarget {
             endpoint: "qtserver://192.0.2.1:9".to_string(),
@@ -1306,8 +1601,80 @@ mod tests {
             .await
             .expect_err("re-dialing an unreachable endpoint must fail");
         assert!(
-            matches!(err, HostRpcError::TransportError { .. }),
-            "a failed re-dial sent nothing and must be a transport error, got {err:?}"
+            matches!(err, HostRpcError::NotSent { .. }),
+            "a failed re-dial sent nothing and must be reported as not sent, got {err:?}"
+        );
+        assert!(!client.is_alive(), "a failed re-dial must read as down");
+    }
+
+    #[tokio::test]
+    async fn failed_redial_reports_down_until_a_redial_succeeds() {
+        // The stream is dropped on this client's own read deadline, then the
+        // dispatcher's port stops listening while the DCC process lives on.
+        // Readiness must go down once the re-dial fails, and come back once
+        // a later re-dial succeeds.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        // The listener is dropped when this task ends, so nothing can re-dial
+        // the port afterwards.
+        let accept = tokio::spawn(async move { listener.accept().await.map(|(stream, _)| stream) });
+
+        let mut client = QtServerClient::new();
+        client.read_deadline = Duration::from_millis(150);
+        client
+            .connect(
+                &format!("qtserver://127.0.0.1:{port}"),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("connect");
+        // Keep the accepted socket open and silent.
+        let _silent_peer = accept.await.expect("accept task").expect("accept");
+
+        let first = client
+            .call("maya_scene__info", json!({}), "req-silent")
+            .await;
+        assert!(
+            matches!(first, Err(HostRpcError::Timeout { .. })),
+            "the silent peer must hit the read deadline, got {first:?}"
+        );
+        assert!(
+            client.is_alive(),
+            "a stream this client dropped on its own deadline is still recoverable"
+        );
+
+        let second = client
+            .call("maya_scene__info", json!({}), "req-redial")
+            .await;
+        assert!(
+            matches!(second, Err(HostRpcError::NotSent { .. })),
+            "a refused re-dial wrote nothing and must be reported as not sent, got {second:?}"
+        );
+        assert!(
+            !client.is_alive(),
+            "readiness must go down once a re-dial fails"
+        );
+
+        // The dispatcher comes back (here on a fresh port): the next call
+        // re-dials, succeeds, and readiness recovers.
+        let mut handlers = std::collections::HashMap::<&'static str, Handler>::new();
+        handlers.insert("dispatch", Box::new(|_| json!({"ok": true})));
+        let new_port = spawn_fake_qt_server(handlers).await;
+        client
+            .reconnect_target
+            .lock()
+            .await
+            .as_mut()
+            .expect("the re-dial target survives a failed re-dial")
+            .endpoint = format!("qtserver://127.0.0.1:{new_port}");
+        let third = client
+            .call("maya_scene__info", json!({}), "req-recovered")
+            .await
+            .expect("a successful re-dial must serve the call");
+        assert_eq!(third, json!({"ok": true}));
+        assert!(
+            client.is_alive(),
+            "a successful re-dial must restore readiness"
         );
     }
 
@@ -1416,6 +1783,22 @@ mod tests {
             matches!(err, HostRpcError::HostDied { .. }),
             "expected HostDied, got {err:?}",
         );
+        assert!(
+            !client.is_alive(),
+            "a closed peer must read as down until a re-dial succeeds"
+        );
+
+        // The listener is gone too, so the re-dial is refused and nothing is
+        // sent.
+        let err = client
+            .call("any_action", json!({}), "req-4")
+            .await
+            .expect_err("re-dialing a closed port must fail");
+        assert!(
+            matches!(err, HostRpcError::NotSent { .. }),
+            "expected NotSent, got {err:?}",
+        );
+        assert!(!client.is_alive());
     }
 
     #[tokio::test]

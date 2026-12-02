@@ -450,7 +450,13 @@ while time.time() < deadline and os.path.exists(marker):
             "{} {} {}\u{2003}{}",
             quote_argument(&interpreter),
             quote_argument(&script.to_string_lossy()),
-            r#"C:\scripts\bridge.py "C:\scene files\bridge.py" \\server\share\bridge.py C:\cache\ --output=C:\cache\ --output=\\server\share\ \ #tag "two words" one\ two ''"#,
+            concat!(
+                r#"C:\scripts\bridge.py "C:\scene files\bridge.py" \\server\share\bridge.py "#,
+                r#"C:\cache\ .\data\ --output=C:\cache\ --output=\\server\share\ \ #tag "#,
+                r#""two words" '' data\ next sub\dir\ --flag --root=data\sub\ next "#,
+                r#"%TEMP%\ next foo=a=C:\cache\ next "my dir\" next "a\\b" "a\\" next "#,
+                r#""C:\Program Files\dir\" next"#,
+            ),
             "last"
         );
         let mut child = spawn_child(&cmd).expect("spawn argv child");
@@ -473,13 +479,30 @@ while time.time() < deadline and os.path.exists(marker):
                 r"C:\scene files\bridge.py",
                 r"\\server\share\bridge.py",
                 r"C:\cache\",
+                r".\data\",
                 r"--output=C:\cache\",
                 r"--output=\\server\share\",
                 r"\",
                 "#tag",
                 "two words",
-                "one two",
                 "",
+                r"data\",
+                "next",
+                r"sub\dir\",
+                "--flag",
+                r"--root=data\sub\",
+                "next",
+                r"%TEMP%\",
+                "next",
+                r"foo=a=C:\cache\",
+                "next",
+                r"my dir\",
+                "next",
+                r"a\\b",
+                r"a\",
+                "next",
+                r"C:\Program Files\dir\",
+                "next",
                 "last"
             ]
         );
@@ -663,7 +686,10 @@ while time.time() < deadline and os.path.exists(marker):
             return;
         }
         let (cmd, _script) = child_command(SILENT_FIRST_CHILD_PY);
-        let bridge = start_bridge_with(cmd, Some(Duration::from_millis(300)), false);
+        // The retry gets the same bound, and the child may still be starting
+        // when the first call is sent: leave room for a Python start-up on a
+        // loaded machine running the suite in parallel.
+        let bridge = start_bridge_with(cmd, Some(Duration::from_secs(2)), false);
 
         // The child never answers the first request, so this call must fail on
         // the wait bound rather than hang forever.
@@ -827,39 +853,63 @@ while time.time() < deadline and os.path.exists(marker):
         let _ = marker.close();
     }
 
-    /// A caller that gives up before the actor files its request must not
-    /// leave a pending entry behind. Without the guard, that stale entry
-    /// rejects a fresh call reusing the id as a duplicate and can hand that
-    /// fresh call the abandoned call's late response. Dropping the receiver
-    /// before filing pins the race deterministically, without reproducing
-    /// pipe backpressure.
-    #[tokio::test]
-    async fn abandoned_call_does_not_block_or_misdeliver_a_reused_id() {
-        if skip_without_python() {
-            return;
-        }
-        let (cmd, _script) = child_command(SLOW_ECHO_CHILD_PY);
-        let bridge = start_bridge(cmd);
+    /// A stdio child that answers each request with the request's params and
+    /// how many requests it has seen so far, after a short delay. A test can
+    /// then tell whose payload a response carries and whether the child was
+    /// ever sent a request it should not have received.
+    const ECHO_PARAMS_CHILD_PY: &str = r#"
+import sys, json, time
 
-        // A request whose caller already timed out: its receiver is gone
-        // before the actor ever files it.
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+seen = 0
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    try:
+        msg = json.loads(raw)
+    except Exception:
+        continue
+    req_id = msg.get("id")
+    if req_id is None:
+        continue
+    seen += 1
+    time.sleep(0.2)
+    send({"jsonrpc": "2.0", "id": req_id, "result": {"params": msg.get("params"), "seen": seen}})
+"#;
+
+    fn request_with_marker(id: i64, marker: &str) -> JsonRpcRequest {
+        JsonRpcRequest {
+            params: Some(serde_json::json!({"marker": marker})),
+            ..request(id)
+        }
+    }
+
+    /// File a request for id 7 marked "abandoned" whose caller has already
+    /// dropped its receiver, by the time the actor gets to filing it.
+    async fn send_abandoned_request(bridge: &StdioBridge) -> oneshot::Receiver<JsonRpcResponse> {
         let (tx, rx) = oneshot::channel();
-        drop(rx);
         bridge
             .inner
             .tx
             .send(BridgeRequest {
-                message: JsonRpcMessage::Request(request(7)),
+                message: JsonRpcMessage::Request(request_with_marker(7, "abandoned")),
                 response_tx: Some(tx),
                 owner: u64::MAX,
             })
             .await
             .expect("bridge actor is alive");
+        rx
+    }
 
-        // A fresh call reusing the same id must be served, not rejected as a
-        // duplicate and not handed the abandoned call's response.
+    /// A fresh call reusing id 7 must be served with its own payload, and the
+    /// child must never have been sent the abandoned request.
+    async fn assert_fresh_call_is_served_alone(bridge: &StdioBridge) {
         let response = bridge
-            .call(request(7))
+            .call(request_with_marker(7, "fresh"))
             .await
             .expect("a fresh call must be served after an abandoned one");
         assert!(
@@ -872,10 +922,57 @@ while time.time() < deadline and os.path.exists(marker):
             Some("7".to_string()),
             "the fresh call must receive its own response id"
         );
+        let result = response.result.expect("the fresh call must get a result");
         assert_eq!(
-            response.result.as_ref().and_then(|r| r.get("ok")),
-            Some(&serde_json::json!(7)),
-            "the fresh call must receive its own payload"
+            result.pointer("/params/marker"),
+            Some(&serde_json::json!("fresh")),
+            "the fresh call must receive its own payload, not the abandoned call's: {result}"
         );
+        assert_eq!(
+            result.get("seen"),
+            Some(&serde_json::json!(1)),
+            "the abandoned request must never reach the child: {result}"
+        );
+    }
+
+    /// A caller that gives up before the actor files its request must not
+    /// leave a pending entry behind, and the request must not be forwarded.
+    /// Otherwise the stale entry rejects a fresh call reusing the id as a
+    /// duplicate, or the child's answer to the abandoned request is handed to
+    /// that fresh call. Dropping the receiver before sending pins the race
+    /// deterministically, without reproducing pipe backpressure.
+    #[tokio::test]
+    async fn abandoned_call_does_not_block_or_misdeliver_a_reused_id() {
+        if skip_without_python() {
+            return;
+        }
+        let (cmd, _script) = child_command(ECHO_PARAMS_CHILD_PY);
+        let bridge = start_bridge(cmd);
+
+        drop(send_abandoned_request(&bridge).await);
+        assert_fresh_call_is_served_alone(&bridge).await;
+    }
+
+    /// The abandonment check must run under the `pending` lock. Here the
+    /// caller gives up while the actor already holds the request and waits
+    /// for that lock: a check made before taking the lock would have seen a
+    /// live caller, filed an orphan entry and forwarded the request.
+    #[tokio::test]
+    async fn abandonment_while_the_actor_waits_for_the_pending_lock_is_honoured() {
+        if skip_without_python() {
+            return;
+        }
+        let (cmd, _script) = child_command(ECHO_PARAMS_CHILD_PY);
+        let bridge = start_bridge(cmd);
+
+        // Hold the pending map so the actor parks on it with the request in
+        // hand, then let the caller give up before releasing it.
+        let held = bridge.inner.pending.lock().await;
+        let rx = send_abandoned_request(&bridge).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(rx);
+        drop(held);
+
+        assert_fresh_call_is_served_alone(&bridge).await;
     }
 }

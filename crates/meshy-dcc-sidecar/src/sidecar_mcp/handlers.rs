@@ -276,7 +276,20 @@ fn deadline_error(id: Value, dispatched: bool) -> Value {
     })
 }
 
-fn host_rpc_error_to_jsonrpc(id: Value, err: HostRpcError) -> Value {
+/// The host could not be reached and nothing was written to it. Report it as
+/// `not-applied` so callers, and the gateway, treat the call as safe to retry,
+/// and keep the transport detail.
+fn not_sent_error(id: Value, detail: &str) -> Value {
+    let message =
+        "The host could not be reached, so the call was not sent to it. It is safe to retry.";
+    json!({
+        "jsonrpc": "2.0", "id": id,
+        "error": {"code": -32000, "message": message,
+            "data": {"kind": "not-applied", "message": message, "detail": detail, "retryable": true}},
+    })
+}
+
+pub(super) fn host_rpc_error_to_jsonrpc(id: Value, err: HostRpcError) -> Value {
     let (code, message, data) = match err {
         HostRpcError::HostDied {
             last_call_slug,
@@ -296,6 +309,7 @@ fn host_rpc_error_to_jsonrpc(id: Value, err: HostRpcError) -> Value {
             "transport-error".to_string(),
             json!({"kind": "transport-error", "message": message}),
         ),
+        HostRpcError::NotSent { message } => return not_sent_error(id, &message),
         HostRpcError::Timeout {} => return deadline_error(id, true),
         HostRpcError::Cancelled {} => (
             -32000,

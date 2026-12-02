@@ -5,14 +5,23 @@
 /// Parse a command into a program and arguments without shell interpretation.
 ///
 /// Unquoted Unicode whitespace separates arguments, just as `split_whitespace`
-/// did. Single/double quotes group text, including empty arguments. Outside
-/// quotes, a backslash can escape whitespace or a quote; inside double quotes,
-/// it can escape a double quote. Other backslashes and `#` stay literal.
+/// did, and a command without quote characters splits exactly as it always
+/// has: outside quotes, backslashes and `#` are literal, so Windows paths and
+/// their trailing separators (`data\`, `C:\cache\`) stay intact.
 ///
-/// Windows drive, rooted and relative paths (also after `=`) keep backslashes,
-/// including trailing separators before whitespace or a closing double quote.
-/// A bare `\` stays a root path; quote arguments with leading spaces. Use
-/// quotes for spaces in these paths rather than backslash escapes.
+/// Quotes group text, including empty arguments:
+///
+/// - Inside single quotes every character is literal.
+/// - Inside double quotes backslashes are literal unless they come right
+///   before a double quote. A quote followed by whitespace or the end of the
+///   command closes the argument, and the backslashes before it follow the
+///   Windows convention for a trailing separator: `"C:\dir\"` and
+///   `"C:\dir\\"` both give `C:\dir\`. Anywhere else `\"` is a literal quote,
+///   so `"say \"hi\""` gives `say "hi"`.
+/// - Outside quotes, a backslash right before a quote makes that quote
+///   literal (`it\'s`).
+///
+/// An unterminated quote is an error rather than a silently truncated spawn.
 pub(super) fn parse_command(cmd: &str) -> anyhow::Result<(String, Vec<String>)> {
     let mut parts = Vec::new();
     let mut token = String::new();
@@ -23,9 +32,35 @@ pub(super) fn parse_command(cmd: &str) -> anyhow::Result<(String, Vec<String>)> 
     while let Some(ch) = chars.next() {
         match (quote, ch) {
             (Some('\''), '\'') | (Some('"'), '"') => quote = None,
-            (Some('\''), _) => token.push(ch),
+            (Some('"'), '\\') => {
+                let mut run = 1;
+                while chars.next_if_eq(&'\\').is_some() {
+                    run += 1;
+                }
+                if chars.next_if_eq(&'"').is_none() {
+                    token.extend(std::iter::repeat_n('\\', run));
+                } else if chars.peek().is_none_or(|next| next.is_whitespace()) {
+                    // The quote ends the argument: trailing separator(s).
+                    token.extend(std::iter::repeat_n('\\', run.div_ceil(2)));
+                    quote = None;
+                } else {
+                    // Pairs of backslashes collapse; an odd one escapes the
+                    // quote, an even run leaves the quote to close the segment.
+                    token.extend(std::iter::repeat_n('\\', run / 2));
+                    if run % 2 == 1 {
+                        token.push('"');
+                    } else {
+                        quote = None;
+                    }
+                }
+            }
+            (Some(_), _) => token.push(ch),
             (None, '\'' | '"') => {
                 quote = Some(ch);
+                started = true;
+            }
+            (None, '\\') if matches!(chars.peek(), Some('\'' | '"')) => {
+                token.extend(chars.next());
                 started = true;
             }
             (None, ch) if ch.is_whitespace() => {
@@ -33,37 +68,6 @@ pub(super) fn parse_command(cmd: &str) -> anyhow::Result<(String, Vec<String>)> 
                     parts.push(std::mem::take(&mut token));
                     started = false;
                 }
-            }
-            (_, '\\') => {
-                // Drive-qualified and rooted paths use backslashes as path
-                // separators, even when a quoted segment occurs in the token.
-                let windows_path = std::iter::once(token.as_str())
-                    .chain(token.split_once('=').map(|(_, value)| value))
-                    .any(|path| {
-                        path.starts_with('\\')
-                            || path == "."
-                            || path == ".."
-                            || path.starts_with(".\\")
-                            || path.starts_with("..\\")
-                            || (path.as_bytes().get(1) == Some(&b':')
-                                && path.as_bytes()[0].is_ascii_alphabetic())
-                            || (path.is_empty()
-                                && chars.peek().is_some_and(|next| {
-                                    *next == '\\' || (quote.is_none() && next.is_whitespace())
-                                }))
-                    });
-                if chars.peek().is_some_and(|next| {
-                    (quote.is_none() && *next == '\'')
-                        || (!windows_path
-                            && ((quote.is_none() && next.is_whitespace()) || *next == '"'))
-                }) {
-                    if let Some(escaped) = chars.next() {
-                        token.push(escaped);
-                    }
-                } else {
-                    token.push(ch);
-                }
-                started = true;
             }
             _ => {
                 token.push(ch);
@@ -188,12 +192,98 @@ mod tests {
         assert_eq!(args, vec!["/srv/a".to_string(), "b/bridge.py".to_string()]);
     }
 
+    /// Outside quotes a backslash never escapes whitespace: it is a literal
+    /// character, the way `split_whitespace` always treated it. Spaces in a
+    /// path need quotes.
     #[test]
-    fn parse_command_honours_backslash_escaped_spaces() {
+    fn parse_command_keeps_a_backslash_before_whitespace_literal() {
         let (program, args) = parse_command(r"/opt/my\ tools/python3 one\ two")
-            .expect("backslash escapes must split");
-        assert_eq!(program, "/opt/my tools/python3");
-        assert_eq!(args, vec!["one two".to_string()]);
+            .expect("a backslash before whitespace is literal");
+        assert_eq!(program, r"/opt/my\");
+        assert_eq!(args, [r"tools/python3", r"one\", "two"]);
+    }
+
+    /// A tiny deterministic generator, so the property test below needs no
+    /// extra dependency and fails the same way every run.
+    fn next_random(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// Any command without quote characters splits exactly as the historic
+    /// `split_whitespace` did, whatever backslashes, `#`, `=`, `%` or Unicode
+    /// whitespace it contains.
+    #[test]
+    fn parse_command_matches_plain_splitting_for_every_unquoted_command() {
+        const ALPHABET: &[char] = &[
+            'a', 'b', 'C', 'x', '0', '1', '\\', '\\', '\\', '/', ':', '=', '.', '-', '#', '%', '$',
+            '~', ' ', ' ', '\t', '\n', '\u{00a0}', '\u{2003}', '\u{3000}',
+        ];
+        let mut state = 0x5EED_0084_C0FF_EE01_u64;
+        for _ in 0..30_000 {
+            let len = (next_random(&mut state) % 24) as usize;
+            let cmd: String = (0..len)
+                .map(|_| ALPHABET[(next_random(&mut state) % ALPHABET.len() as u64) as usize])
+                .collect();
+            assert_eq!(
+                parse_command(&cmd).expect("an unquoted command must split"),
+                legacy_split(&cmd),
+                "unquoted command mismatch for {cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_command_keeps_unquoted_trailing_backslashes() {
+        for (cmd, args) in [
+            (r"prog data\ next", vec![r"data\", "next"]),
+            (r"prog sub\dir\ --flag", vec![r"sub\dir\", "--flag"]),
+            (
+                r"prog --root=data\sub\ next",
+                vec![r"--root=data\sub\", "next"],
+            ),
+            (r"prog %TEMP%\ next", vec![r"%TEMP%\", "next"]),
+            (
+                r"prog foo=a=C:\cache\ next",
+                vec![r"foo=a=C:\cache\", "next"],
+            ),
+            (
+                r"prog C:\cache\ .\data\ --out=C:\cache\ next",
+                vec![r"C:\cache\", r".\data\", r"--out=C:\cache\", "next"],
+            ),
+        ] {
+            let (program, parsed) = parse_command(cmd).expect("unquoted paths must split");
+            assert_eq!(program, "prog");
+            assert_eq!(parsed, args, "command mismatch for {cmd:?}");
+        }
+    }
+
+    /// A double-quoted argument ending in a separator keeps it, whether the
+    /// separator is written once (`"dir\"`) or doubled (`"dir\\"`, the
+    /// Windows convention), and the quote still closes the argument.
+    #[test]
+    fn parse_command_closes_quoted_paths_with_trailing_backslashes() {
+        for (cmd, args) in [
+            (r#"prog "my dir\" next"#, vec![r"my dir\", "next"]),
+            (r#"prog "sub\dir\" next"#, vec![r"sub\dir\", "next"]),
+            (r#"prog "a\\b" "a\\" next"#, vec![r"a\\b", r"a\", "next"]),
+            (
+                r#"prog "C:\Program Files\dir\" next"#,
+                vec![r"C:\Program Files\dir\", "next"],
+            ),
+            (
+                r#"prog "C:\Program Files\dir\\" next"#,
+                vec![r"C:\Program Files\dir\", "next"],
+            ),
+            (r#"prog "C:\cache\""#, vec![r"C:\cache\"]),
+            (r#"prog "\\server\share\""#, vec![r"\\server\share\"]),
+        ] {
+            let (program, parsed) = parse_command(cmd).expect("quoted paths must split");
+            assert_eq!(program, "prog");
+            assert_eq!(parsed, args, "command mismatch for {cmd:?}");
+        }
     }
 
     /// `''` and `""` are preserved as empty arguments rather than dropped,
@@ -265,7 +355,7 @@ mod tests {
         let (_, args) =
             parse_command("python\u{2003}\"one\u{2003}two\"\u{00a0}three\\\u{3000}four")
                 .expect("Unicode whitespace must follow the same quoting rules");
-        assert_eq!(args, ["one\u{2003}two", "three\u{3000}four"]);
+        assert_eq!(args, ["one\u{2003}two", "three\\", "four"]);
     }
 
     #[test]
