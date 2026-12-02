@@ -1678,6 +1678,87 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn successful_redial_clears_the_lost_dispatcher_mark() {
+        // After the peer closes, the client reads as down. Once a re-dial
+        // succeeds, that mark must be cleared: a later stream this client
+        // drops on its own read deadline is recoverable again. While the
+        // fresh connection is open `is_alive()` is true either way, so the
+        // check has to come after that second, deadline-driven drop.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        tokio::spawn(async move {
+            // First connection: read the request, then close (the host went
+            // away). Second connection (the re-dial): answer the first
+            // request, then stay silent with the socket open.
+            for connection in 1..=2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let (read_half, mut write_half) = stream.split();
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.is_err() {
+                    return;
+                }
+                if connection == 1 {
+                    continue;
+                }
+                let request: Value = serde_json::from_str(line.trim_end()).expect("request json");
+                let mut reply = serde_json::to_vec(&json!({
+                    "id": request.get("id").cloned().unwrap_or(Value::Null),
+                    "result": {"ok": true},
+                }))
+                .expect("encode");
+                reply.push(b'\n');
+                if write_half.write_all(&reply).await.is_err() {
+                    return;
+                }
+                line.clear();
+                let _ = reader.read_line(&mut line).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let mut client = QtServerClient::new();
+        client.read_deadline = Duration::from_millis(150);
+        client
+            .connect(
+                &format!("qtserver://127.0.0.1:{port}"),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("connect");
+
+        let closed = client
+            .call("maya_scene__info", json!({}), "req-closed")
+            .await;
+        assert!(
+            matches!(closed, Err(HostRpcError::HostDied { .. })),
+            "the closed peer must surface as host-died, got {closed:?}"
+        );
+        assert!(!client.is_alive(), "a closed peer must read as down");
+
+        let recovered = client
+            .call("maya_scene__info", json!({}), "req-recovered")
+            .await
+            .expect("the re-dial must serve the call");
+        assert_eq!(recovered, json!({"ok": true}));
+
+        let silent = client
+            .call("maya_scene__info", json!({}), "req-silent")
+            .await;
+        assert!(
+            matches!(silent, Err(HostRpcError::Timeout { .. })),
+            "the silent peer must hit the read deadline, got {silent:?}"
+        );
+        assert!(
+            client.is_alive(),
+            "after a successful re-dial, a stream dropped on this client's own \
+             read deadline must read as recoverable, not as a lost dispatcher"
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn close_clears_reconnect_target_while_state_is_locked() {
         // Deterministic close()/call() interleaving. `call()` locks `state`
