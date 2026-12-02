@@ -69,3 +69,9 @@ def get_spec_template(
 def main(**kwargs):
     """Return a fresh Modeling Spec v2 template."""
     return get_spec_template(**kwargs)
+
+
+if __name__ == "__main__":
+    from meshy_dcc_core.skill import run_main
+
+    run_main(main)

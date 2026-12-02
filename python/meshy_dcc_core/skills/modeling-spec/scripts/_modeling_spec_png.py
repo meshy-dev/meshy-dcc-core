@@ -74,7 +74,9 @@ def resolve_output(path_text: str, *, overwrite: bool, inputs: set[Path]) -> Pat
     if not parent.is_dir():
         raise ValueError("output parent must be a directory")
     output = parent / candidate.name
-    if output in inputs:
+    # Compare files, not spellings: on a case-insensitive file system, or
+    # through a hard link, another name can still point at an input.
+    if output in inputs or (output.exists() and any(output.samefile(item) for item in inputs)):
         raise ValueError("output_path must not replace an input image")
     if output.is_symlink():
         raise ValueError("symbolic-link outputs are not accepted")

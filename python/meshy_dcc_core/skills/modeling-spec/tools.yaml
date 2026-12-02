@@ -280,6 +280,11 @@ tools:
           type: string
           minLength: 1
           maxLength: 4096
+          description: >-
+            Where the sheet is written. It must end in .png, its folder must
+            already exist, and it may not be a symbolic link or one of the input
+            images. Any folder the host process can write to is accepted, so
+            pass a path inside the project.
         labels:
           type: array
           minItems: 2
@@ -304,13 +309,16 @@ tools:
         overwrite:
           type: boolean
           default: false
+          description: >-
+            Replace a regular file already at output_path. When false, an
+            existing file is left untouched and the call fails.
     output_schema:
       type: object
       required: [success, message, context]
       properties:
         success: {type: boolean}
         message: {type: string}
-        error: {type: string}
+        error: {type: [string, "null"]}
         context:
           type: object
           properties:
@@ -377,7 +385,7 @@ tools:
       properties:
         success: {type: boolean}
         message: {type: string}
-        error: {type: string}
+        error: {type: [string, "null"]}
         context:
           type: object
           properties:

@@ -109,3 +109,9 @@ def image_stats(
 def main(**kwargs):
     """Compute bounded PNG statistics for one review frame."""
     return image_stats(**kwargs)
+
+
+if __name__ == "__main__":
+    from meshy_dcc_core.skill import run_main
+
+    run_main(main)

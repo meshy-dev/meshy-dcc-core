@@ -616,3 +616,9 @@ def validate_spec(spec: dict, strict_quality: bool = True, **kwargs) -> dict:
 def main(**kwargs):
     """Gate a filled Modeling Spec v2 before scene work begins."""
     return validate_spec(**kwargs)
+
+
+if __name__ == "__main__":
+    from meshy_dcc_core.skill import run_main
+
+    run_main(main)

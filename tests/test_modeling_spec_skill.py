@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import importlib.util
+import os
 from pathlib import Path
 import struct
 import sys
@@ -471,6 +472,40 @@ def test_max_count_comparison_sheet_roundtrips_at_dimension_boundary(tmp_path: P
     assert result["context"]["tile_count"] == 9
     assert roundtrip["success"] is True
     assert roundtrip["context"]["width"] == 8190
+
+
+def test_comparison_sheet_never_writes_over_an_input_under_another_name(tmp_path: Path) -> None:
+    """A case variant or a hard link names the same file as an input."""
+    sheet = load_script("make_comparison_sheet").main
+    reference = tmp_path / "case_input.png"
+    front = tmp_path / "front.png"
+    _write_png(reference, 2, 2, (255, 0, 0))
+    _write_png(front, 2, 2, (0, 0, 255))
+    reference_bytes = reference.read_bytes()
+    alias = tmp_path / "alias.png"
+    os.link(reference, alias)
+    case_variant = tmp_path / "CASE_INPUT.PNG"
+    case_insensitive = case_variant.exists()
+
+    def make(output: Path):
+        return sheet(
+            reference_path=str(reference),
+            capture_paths=[str(front)],
+            output_path=str(output),
+            tile_width=64,
+            tile_height=32,
+            overwrite=True,
+        )
+
+    via_link = make(alias)
+    via_case = make(case_variant)
+
+    assert via_link["success"] is False
+    assert "must not replace an input image" in via_link["context"]["reason"]
+    assert via_case["success"] is not case_insensitive
+    if case_insensitive:
+        assert "must not replace an input image" in via_case["context"]["reason"]
+    assert reference.read_bytes() == reference_bytes
 
 
 def test_comparison_sheet_only_replaces_what_the_caller_allowed(tmp_path: Path) -> None:

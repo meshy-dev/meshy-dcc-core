@@ -304,3 +304,9 @@ def validate_stage(
 def main(**kwargs):
     """Validate measured facts for the standard LookDev turntable."""
     return validate_stage(**kwargs)
+
+
+if __name__ == "__main__":
+    from meshy_dcc_core.skill import run_main
+
+    run_main(main)

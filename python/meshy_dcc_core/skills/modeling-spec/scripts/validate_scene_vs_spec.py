@@ -408,3 +408,9 @@ def validate_scene_vs_spec(spec: dict, scene: dict, stage: str = "final", **kwar
 def main(**kwargs):
     """Compare measured scene facts with one declared spec stage."""
     return validate_scene_vs_spec(**kwargs)
+
+
+if __name__ == "__main__":
+    from meshy_dcc_core.skill import run_main
+
+    run_main(main)
