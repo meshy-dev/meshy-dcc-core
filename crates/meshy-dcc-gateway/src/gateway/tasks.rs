@@ -71,10 +71,10 @@ pub(crate) struct GatewayTasks {
     /// fix for the "Run A: TIMEOUT" leg of issue #303.
     pub(crate) supervisor: tokio::task::JoinHandle<()>,
     /// Yield signal used by the caller to trigger graceful shutdown.
-    #[allow(dead_code)]
     pub(crate) yield_tx: Arc<watch::Sender<bool>>,
 }
 
+/// Tasks that are aborted when the group is dropped.
 struct GatewayTaskGroup {
     handles: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -84,9 +84,13 @@ impl GatewayTaskGroup {
         Self { handles }
     }
 
-    async fn wait_all(mut self) {
-        while let Some(handle) = self.handles.pop() {
+    /// Wait until every task has finished. Cancel-safe: a task is removed
+    /// only once it has finished, so dropping this future part-way leaves the
+    /// rest to the group's `Drop`.
+    async fn wait_all(&mut self) {
+        while let Some(handle) = self.handles.last_mut() {
             let _ = handle.await;
+            self.handles.pop();
         }
     }
 }
@@ -109,11 +113,6 @@ async fn wait_for_gateway_yield(mut yield_rx: watch::Receiver<bool>) {
         }
     }
 }
-
-/// How long a gateway waits for its first host. `start-instance` starts the
-/// gateway before the host, and a host can take minutes to open a project; a
-/// gateway that leaves first makes that host serve as the gateway itself.
-const FIRST_BACKEND_GRACE: Duration = Duration::from_secs(600);
 
 /// Last time an open `meshy-dcc ui` page polled the gateway (Unix seconds).
 /// The page polls every 5 s while it is visible; an open page keeps an idle
@@ -142,7 +141,7 @@ fn idle_grace(grace: Duration, seen_backend: bool) -> Duration {
     if seen_backend {
         grace
     } else {
-        grace.max(FIRST_BACKEND_GRACE)
+        grace.max(idle_timeout::FIRST_BACKEND_GRACE)
     }
 }
 
@@ -153,7 +152,7 @@ fn spawn_gateway_idle_shutdown_task(
     grace: Duration,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let poll = Duration::from_secs(5);
+        let poll = idle_timeout::IDLE_POLL;
         let mut idle_since: Option<std::time::Instant> = None;
         let mut seen_backend = false;
 
@@ -1305,11 +1304,13 @@ pub(crate) async fn start_gateway_tasks(
     #[cfg(feature = "prometheus")]
     let metrics_handle = metrics::spawn_metrics_updater(registry.clone(), stale_timeout);
 
-    // Combine all tasks under one abort handle. The task group owns every
-    // spawned gateway child; when the supervisor is aborted or a cooperative
-    // yield is requested, dropping the group aborts the children instead of
-    // detaching them as leaked background work.
+    // Combine all tasks under one abort handle. The task groups own every
+    // spawned gateway child; when the supervisor ends or is aborted, dropping
+    // the groups aborts the children instead of detaching them as leaked
+    // background work. The listeners have a group of their own so that a
+    // yield can wait for them to finish the requests they already accepted.
     let supervisor_yield_rx = yield_rx.clone();
+    let listener_handles = vec![gw_handle, remote_handle];
     let mut task_handles = vec![
         cleanup_handle,
         watcher_handle,
@@ -1318,8 +1319,6 @@ pub(crate) async fn start_gateway_tasks(
         backend_sub_handle,
         route_gc_handle,
         health_check_handle,
-        gw_handle,
-        remote_handle,
     ];
     #[cfg(feature = "mdns")]
     if discover_mdns {
@@ -1346,11 +1345,25 @@ pub(crate) async fn start_gateway_tasks(
     }
 
     let combined = tokio::spawn(async move {
-        let task_group = GatewayTaskGroup::new(task_handles);
+        let mut task_group = GatewayTaskGroup::new(task_handles);
+        let mut listeners = GatewayTaskGroup::new(listener_handles);
         tokio::select! {
-            _ = wait_for_gateway_yield(supervisor_yield_rx) => {}
+            _ = wait_for_gateway_yield(supervisor_yield_rx) => {
+                // The listeners stopped accepting when the yield fired. Let
+                // them finish the requests they already accepted, within a
+                // bound: an open event stream never finishes on its own.
+                let grace = idle_timeout::DRAIN_GRACE;
+                if tokio::time::timeout(grace, listeners.wait_all()).await.is_err() {
+                    tracing::warn!(
+                        grace_secs = grace.as_secs(),
+                        "gateway drain window elapsed — closing the remaining connections"
+                    );
+                }
+            }
+            _ = listeners.wait_all() => {}
             _ = task_group.wait_all() => {}
         }
+        // Dropping the groups aborts whatever is still running.
     });
 
     // ── Post-spawn self-probe (issue #303) ────────────────────────────────
@@ -1371,12 +1384,15 @@ pub(crate) async fn start_gateway_tasks(
             error = %e,
             "Gateway self-probe failed — aborting gateway role and releasing port"
         );
-        // Trigger graceful shutdown of the listener task.
+        // Trigger graceful shutdown of the listener task, and abort the
+        // supervisor: a role that never started has nothing to drain, and
+        // its background tasks must not outlive the fallback.
         let _ = yield_tx.send(true);
+        combined.abort();
         // Give the shutdown a brief moment to run so the port is released
         // before the caller decides what to do next. We do NOT await the
         // task's JoinHandle here because the runtime may be starved — we
-        // rely on `combined.abort_handle()` / `yield_tx` for cleanup.
+        // rely on the abort and `yield_tx` for cleanup.
         tokio::time::sleep(Duration::from_millis(50)).await;
         return Err(format!("gateway listener self-probe failed at {actual}: {e}").into());
     }
@@ -1428,7 +1444,7 @@ mod tests {
     #[test]
     fn idle_gateway_waits_longer_for_its_first_host() {
         let grace = Duration::from_secs(30);
-        assert_eq!(idle_grace(grace, false), FIRST_BACKEND_GRACE);
+        assert_eq!(idle_grace(grace, false), idle_timeout::FIRST_BACKEND_GRACE);
         assert_eq!(idle_grace(grace, true), grace);
         let long = Duration::from_secs(3600);
         assert_eq!(idle_grace(long, false), long);

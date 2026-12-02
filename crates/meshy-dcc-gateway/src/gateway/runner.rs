@@ -543,6 +543,7 @@ impl GatewayRunner {
                             // Issue #718: winners must also deregister the
                             // `__gateway__` sentinel on clean shutdown.
                             sentinel_key: Some(sentinel_key),
+                            gateway_yield: Some(tasks.yield_tx),
                         })
                     }
                     // Issue #303: bind() succeeded but the accept-loop never
@@ -566,6 +567,7 @@ impl GatewayRunner {
                             gateway_supervisor: None,
                             gateway_thread: None,
                             sentinel_key: None,
+                            gateway_yield: None,
                         })
                     }
                 }
@@ -647,6 +649,7 @@ impl GatewayRunner {
                         gateway_supervisor: None,
                         gateway_thread: None,
                         sentinel_key: None,
+                        gateway_yield: None,
                     })
                 } else {
                     tracing::info!(
@@ -667,6 +670,7 @@ impl GatewayRunner {
                         gateway_supervisor: None,
                         gateway_thread: None,
                         sentinel_key: None,
+                        gateway_yield: None,
                     })
                 }
             }

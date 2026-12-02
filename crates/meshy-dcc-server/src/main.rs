@@ -336,10 +336,10 @@ fn should_start_gateway_daemon_guardian(args: &ServerArgs) -> bool {
 fn server_gateway_runtime_mode(args: &ServerArgs) -> &'static str {
     if args.gateway_port == 0 {
         "not_configured"
-    } else if args.no_ensure_gateway {
-        "failover_disabled_by_adapter"
     } else if args.legacy_gateway_election {
         "embedded-fallback"
+    } else if args.no_ensure_gateway {
+        "failover_disabled_by_adapter"
     } else {
         "daemon-backed"
     }

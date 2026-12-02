@@ -73,7 +73,7 @@ pub(crate) async fn start_gateway_runner(
         auth: meshy_dcc_gateway::GatewayAuth::disabled(),
         update_manifest_url: None,
         gateway_persist: false,
-        gateway_idle_timeout_secs: 30,
+        gateway_idle_timeout_secs: meshy_dcc_gateway::gateway::idle_timeout::SERVER_DEFAULT,
         semantic_search_enabled: false,
     };
 

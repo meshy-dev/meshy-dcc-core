@@ -22,7 +22,9 @@ use meshy_dcc_transport::discovery::types::{GATEWAY_SENTINEL_DCC_TYPE, ServiceEn
 use super::rest_support::*;
 use super::rest_trace::*;
 
-const GATEWAY_HANDOFF_GRACE: Duration = Duration::from_secs(5);
+/// The grace announced to clients is the window a stepping-down gateway
+/// gives the requests it already accepted.
+const GATEWAY_HANDOFF_GRACE: Duration = crate::gateway::idle_timeout::DRAIN_GRACE;
 
 #[derive(Debug, Deserialize)]
 pub struct DccInstanceDescribeQuery {

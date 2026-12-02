@@ -183,4 +183,27 @@ pub struct ElectionOutcome {
     /// back to the `GatewayHandle` so `Drop` can deregister it on clean
     /// shutdown (issue #718).
     pub sentinel_key: Option<ServiceKey>,
+    /// Yield signal of the gateway role, set on the winner path.
+    pub(crate) gateway_yield: Option<Arc<watch::Sender<bool>>>,
+}
+
+impl ElectionOutcome {
+    /// Stop the gateway role the way a yield does: the listeners stop
+    /// accepting at once, and requests already accepted get up to
+    /// [`DRAIN_GRACE`](super::idle_timeout::DRAIN_GRACE) to finish before
+    /// the role is aborted. The sentinel is left to the caller.
+    pub async fn stop_gateway(&mut self) {
+        if let Some(yield_tx) = self.gateway_yield.take() {
+            let _ = yield_tx.send(true);
+        }
+        if let Some(supervisor) = self.gateway_supervisor.take() {
+            // The supervisor bounds the drain itself; the extra second
+            // covers its teardown.
+            let bound = super::idle_timeout::DRAIN_GRACE + Duration::from_secs(1);
+            let _ = tokio::time::timeout(bound, supervisor).await;
+        }
+        if let Some(abort) = self.gateway_abort.take() {
+            abort.abort();
+        }
+    }
 }

@@ -298,7 +298,7 @@ impl Default for GatewayConfig {
                 .ok()
                 .or_else(official_update_manifest_url),
             gateway_persist: false,
-            gateway_idle_timeout_secs: 30,
+            gateway_idle_timeout_secs: super::idle_timeout::SERVER_DEFAULT,
             semantic_search_enabled: false,
         }
     }
@@ -311,6 +311,11 @@ mod tests {
     #[test]
     fn default_backend_timeout_allows_long_dcc_operations() {
         assert_eq!(GatewayConfig::default().backend_timeout_ms, 120_000);
+    }
+
+    #[test]
+    fn default_idle_timeout_is_the_direct_gateway_default() {
+        assert_eq!(GatewayConfig::default().gateway_idle_timeout_secs, 30);
     }
 
     #[test]

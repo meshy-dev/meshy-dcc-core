@@ -293,6 +293,36 @@ fn server_registration_metadata_reports_gateway_guardian_mode() {
             .map(String::as_str),
         Some(GATEWAY_RECOVERY_DRIVER_EMBEDDED_ELECTION)
     );
+
+    // The embedded election still runs when the daemon launch is also
+    // turned off, so the mode must report it.
+    let args = Args::try_parse_from([
+        "meshy-dcc-server",
+        "--app",
+        "maya",
+        "--no-ensure-gateway",
+        "--legacy-gateway-election",
+    ])
+    .expect("valid CLI args");
+    assert_eq!(
+        server_gateway_runtime_mode(&args.server),
+        "embedded-fallback"
+    );
+    stamp_server_gateway_runtime_metadata(&mut entry, &args.server);
+    assert_eq!(
+        entry
+            .metadata
+            .get(GATEWAY_RUNTIME_MODE_METADATA_KEY)
+            .map(String::as_str),
+        Some("embedded-fallback")
+    );
+    assert_eq!(
+        entry
+            .metadata
+            .get(GATEWAY_RECOVERY_DRIVER_METADATA_KEY)
+            .map(String::as_str),
+        Some(GATEWAY_RECOVERY_DRIVER_EMBEDDED_ELECTION)
+    );
 }
 
 // ── Cross-DCC regression: gateway runtime mode (PIP-488) ──────────────────
