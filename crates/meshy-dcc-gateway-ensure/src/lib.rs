@@ -428,14 +428,39 @@ pub fn spawn_detached_gateway_with_context(
     registry_dir: &Path,
     context: GatewayLaunchContext,
 ) -> anyhow::Result<GatewayLaunchArtifacts> {
+    spawn_detached_gateway_with_env(exe, args, registry_dir, context, &[])
+}
+
+/// Set by `meshy-dcc` on a gateway that a status command starts, telling it
+/// to leave its staged update in place (`meshy_dcc_updater::leave_staged`).
+pub const LEAVE_STAGED_UPDATE_ENV: &str = "MESHY_DCC_LEAVE_STAGED_UPDATE";
+
+/// The gateway's environment: the launcher's, without a staged-update request
+/// it inherited (the request is for the one gateway it is given to, never for
+/// one launched by a process that inherited it), plus `env`.
+fn set_gateway_env(cmd: &mut Command, registry_dir: &Path, env: &[(&str, &str)]) {
+    cmd.env_remove(LEAVE_STAGED_UPDATE_ENV)
+        .envs(env.iter().copied())
+        .env("MESHY_DCC_REGISTRY_DIR", registry_dir);
+}
+
+/// [`spawn_detached_gateway_with_context`] with extra environment variables
+/// for the gateway process only.
+pub fn spawn_detached_gateway_with_env(
+    exe: &Path,
+    args: &[OsString],
+    registry_dir: &Path,
+    context: GatewayLaunchContext,
+    env: &[(&str, &str)],
+) -> anyhow::Result<GatewayLaunchArtifacts> {
     let prefix = gateway_autolaunch_prefix(&context);
     let stdout_log = registry_dir.join(format!("{prefix}-stdout.log"));
     let stderr_log = registry_dir.join(format!("{prefix}-stderr.log"));
     let manifest_path = registry_dir.join(format!("{prefix}.json"));
     let mut cmd = Command::new(exe);
     remove_inherited_host_ui_target(&mut cmd);
+    set_gateway_env(&mut cmd, registry_dir, env);
     cmd.args(args)
-        .env("MESHY_DCC_REGISTRY_DIR", registry_dir)
         .stdin(Stdio::null())
         .stdout(log_stdio_or_null(&stdout_log, "stdout"))
         .stderr(log_stdio_or_null(&stderr_log, "stderr"));
@@ -1122,6 +1147,25 @@ mod tests {
                 .to_string_lossy()
                 .ends_with("-stdout.log")
         }));
+    }
+
+    #[test]
+    fn a_gateway_never_inherits_a_staged_update_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let request = |env: &[(&str, &str)]| {
+            let mut cmd = Command::new("gateway");
+            set_gateway_env(&mut cmd, dir.path(), env);
+            cmd.get_envs()
+                .find(|(name, _)| *name == LEAVE_STAGED_UPDATE_ENV)
+                .map(|(_, value)| value.map(std::ffi::OsStr::to_owned))
+        };
+        // Removed from what the launcher inherited ...
+        assert_eq!(request(&[]), Some(None));
+        // ... and set only when the launcher passes it on purpose.
+        assert_eq!(
+            request(&[(LEAVE_STAGED_UPDATE_ENV, "1")]),
+            Some(Some("1".into()))
+        );
     }
 
     #[test]

@@ -20,6 +20,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+pub mod leave_staged;
 pub mod meshy_release;
 pub mod package_manager;
 mod relaunch;

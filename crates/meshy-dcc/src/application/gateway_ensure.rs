@@ -81,7 +81,13 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
             }
 
             let exe = resolve_gateway_bin(args).await?;
-            apply_staged_server_update(&exe);
+            // A status command (`list`, `health`) starts the gateway as it is:
+            // the CLI and the server move to a staged release together, with
+            // the next command that acts.
+            let leave_env = meshy_dcc_updater::leave_staged::helper_env();
+            if leave_env.is_none() {
+                apply_staged_server_update(&exe);
+            }
             let cmd_args = ensure::gateway_command_args(
                 &args.host,
                 args.port,
@@ -97,11 +103,12 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
                 args.remote_port,
                 args.gateway_idle_timeout_secs,
             );
-            let launch = ensure::spawn_detached_gateway_with_context(
+            let launch = ensure::spawn_detached_gateway_with_env(
                 &exe,
                 &cmd_args,
                 &args.registry_dir,
                 context,
+                leave_env.as_slice(),
             )?;
 
             ensure::wait_gateway_ready_with_diagnostics(

@@ -252,13 +252,44 @@ mod tests {
         assert_eq!(counters.lock_timeouts, 1);
         assert_eq!(registry.lock_diagnostics(), counters);
         assert_eq!(entries(dir.path()), before, "no diagnostics file on disk");
-        // Another spelling of the same directory reads the same counters.
-        let dotted = dir.path().join(".");
-        assert_eq!(registry_lock_diagnostics(&dotted), counters);
+        assert_eq!(registry_lock_diagnostics(&dir.path().join(".")), counters);
         let unrelated = tempfile::tempdir().unwrap();
         assert_eq!(
             registry_lock_diagnostics(unrelated.path()),
             RegistryLockDiagnostics::default()
         );
+    }
+
+    /// Handles that reach one directory through different paths share one
+    /// limiter: the key is the resolved directory, not the spelling.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_spelling_shares_the_counters_and_the_limiter() {
+        let dir = tempfile::tempdir().unwrap();
+        let aliases = tempfile::tempdir().unwrap();
+        let alias = aliases.path().join("registry");
+        std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+        let direct = FileRegistry::new(dir.path()).unwrap();
+        let through_alias = FileRegistry::new(&alias).unwrap();
+        let now = Instant::now();
+
+        assert!(matches!(
+            direct
+                .lock_contention
+                .record_wait(SLOW, LockWaitLevel::Slow, now),
+            SlowWaitLog::Warn { .. }
+        ));
+        assert_eq!(
+            through_alias
+                .lock_contention
+                .record_wait(SLOW, LockWaitLevel::Slow, now),
+            SlowWaitLog::Merged
+        );
+
+        let counters = registry_lock_diagnostics(&alias);
+        assert_eq!(counters.slow_lock_waits, 2);
+        assert_eq!(counters.merged_lock_warnings, 1);
+        assert_eq!(counters, registry_lock_diagnostics(dir.path()));
+        assert_eq!(counters, direct.lock_diagnostics());
     }
 }

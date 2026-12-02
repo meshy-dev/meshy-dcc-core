@@ -99,6 +99,10 @@ pub fn spawn_cli_update_refresh(base_url: &str) -> bool {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    // Started by a status or diagnostic command: only refresh the cache.
+    if let Some((name, value)) = meshy_dcc_updater::leave_staged::helper_env() {
+        command.env(name, value);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;

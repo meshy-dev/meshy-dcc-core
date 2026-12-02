@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
 use clap::Parser;
+use meshy_dcc_updater::leave_staged;
 use serde_json::Value;
 
 use super::output::{
@@ -61,7 +62,6 @@ use cli_args::{
 use gateway_cmd::{ensure_gateway_for_command, run_gateway_cmd};
 
 use super::marketplace_cmd::{self, MarketplaceAction};
-#[cfg(test)]
 use super::update_cmd::UpdateAction;
 
 const DEFAULT_BASE_URL: &str = "http://127.0.0.1:19765";
@@ -142,10 +142,15 @@ pub struct Args {
 pub async fn run() -> anyhow::Result<()> {
     // Keep legacy staged-update quarantine before clap's --version/--help exit,
     // while valid status and diagnostic commands leave any staged update,
-    // legacy ones included, for the next command that acts.
+    // legacy ones included, for the next command that acts, and ask the
+    // helpers they start to do the same.
     let parsed = Args::try_parse();
     let read_only = matches!(&parsed, Ok(args) if leaves_staged_update_alone(&args.command));
-    if !read_only && apply_staged_update() {
+    if read_only {
+        leave_staged::leave_in_place();
+    }
+    let helper = leave_staged::requested_by_parent() && is_staged_update_helper(&parsed);
+    if !read_only && !helper && apply_staged_update() {
         let error =
             meshy_dcc_updater::relaunch_current_exe(&[("MESHY_DCC_UPDATE_JUST_APPLIED", "1")]);
         anyhow::bail!("could not start the updated meshy-dcc: {error}");
@@ -195,6 +200,24 @@ fn leaves_staged_update_alone(command: &Command) -> bool {
                     ..
                 }
         )
+}
+
+/// The invocations a status or diagnostic command starts as helpers: the
+/// `--version` probe, the background update check and a gateway. Only they
+/// honour its request to leave a staged update; a command that acts applies
+/// the update even when it inherited the request (from a gateway that runs
+/// it for its update button, say).
+fn is_staged_update_helper(parsed: &Result<Args, clap::Error>) -> bool {
+    match parsed {
+        Err(error) => error.kind() == clap::error::ErrorKind::DisplayVersion,
+        Ok(args) => match &args.command {
+            Command::Gateway { action: None, .. } => true,
+            Command::Update {
+                action: UpdateAction::Check { .. },
+            } => crate::application::update::is_background_refresh(),
+            _ => false,
+        },
+    }
 }
 
 fn output_format(command: &Command, output: Option<OutputFormat>) -> Result<OutputFormat, String> {

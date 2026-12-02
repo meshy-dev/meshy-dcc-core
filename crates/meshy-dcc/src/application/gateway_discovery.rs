@@ -115,7 +115,16 @@ fn binary_diagnostic(
 }
 
 fn probe_binary_version(path: &std::path::Path) -> (Option<String>, Option<String>) {
-    match std::process::Command::new(path).arg("--version").output() {
+    // Diagnosis only: when the probed binary is this CLI, `--version` must
+    // not apply its staged update on the way.
+    let probe = std::process::Command::new(path)
+        .arg("--version")
+        .env(
+            meshy_dcc_updater::leave_staged::LEAVE_STAGED_UPDATE_ENV,
+            "1",
+        )
+        .output();
+    match probe {
         Ok(output) if output.status.success() => {
             let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
             if !text.is_empty() {

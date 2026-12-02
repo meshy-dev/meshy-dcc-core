@@ -1,8 +1,33 @@
 use std::path::PathBuf;
 
-use crate::cli::UpdateAction;
+use crate::cli::{SubCmd, UpdateAction};
 
 const SERVER_BINARY_NAME: &str = env!("CARGO_BIN_NAME");
+
+/// Whether this launch applies a staged server update first. Every launch
+/// path does, the standalone gateway included, except `update` itself, which
+/// runs from the binary installed now, and a gateway that a status command
+/// (`meshy-dcc list`, `health`) started and asked to leave the update: the
+/// next command that acts updates the CLI and the server together. Only the
+/// `gateway` subcommand honours that request, so a sidecar in a DCC host the
+/// gateway launched still applies its own update.
+pub(crate) fn applies_staged_update_at_startup(
+    command: Option<&SubCmd>,
+    left_by_parent: bool,
+) -> bool {
+    let update = matches!(command, Some(SubCmd::Update { .. }));
+    !update && !(left_by_parent && runs_gateway(command))
+}
+
+#[cfg(feature = "gateway-daemon")]
+fn runs_gateway(command: Option<&SubCmd>) -> bool {
+    matches!(command, Some(SubCmd::Gateway(_)))
+}
+
+#[cfg(not(feature = "gateway-daemon"))]
+fn runs_gateway(_command: Option<&SubCmd>) -> bool {
+    false
+}
 
 pub(crate) async fn run_update_cmd(gateway_port: u16, action: UpdateAction) -> anyhow::Result<()> {
     let gateway_url = format!("http://127.0.0.1:{gateway_port}");
@@ -97,4 +122,43 @@ pub(crate) fn apply_staged_update() -> anyhow::Result<bool> {
 pub(crate) fn restart_after_update() -> anyhow::Result<()> {
     let error = meshy_dcc_updater::relaunch_current_exe(&[]);
     anyhow::bail!("could not start the updated server executable: {error}")
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::applies_staged_update_at_startup;
+    use crate::cli::Args;
+
+    fn command(argv: &[&str]) -> Args {
+        Args::try_parse_from(std::iter::once("meshy-dcc-server").chain(argv.iter().copied()))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_gateway_started_by_a_status_command_leaves_the_staged_update() {
+        let gateway = command(&["gateway", "--port", "29999"]);
+        assert!(applies_staged_update_at_startup(
+            gateway.command.as_ref(),
+            false
+        ));
+        assert!(!applies_staged_update_at_startup(
+            gateway.command.as_ref(),
+            true
+        ));
+
+        // A sidecar that inherited the request still applies its update.
+        let root = command(&["--app", "maya"]);
+        assert!(applies_staged_update_at_startup(
+            root.command.as_ref(),
+            true
+        ));
+
+        let update = command(&["update", "check"]);
+        assert!(!applies_staged_update_at_startup(
+            update.command.as_ref(),
+            false
+        ));
+    }
 }
