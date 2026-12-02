@@ -1882,6 +1882,33 @@ mod tests {
         assert!(staging_leftovers(&parent).is_empty());
     }
 
+    /// Something took `dest` while the payload was being staged: the move
+    /// fails, what is at `dest` stays as it was, and the staging goes away.
+    #[test]
+    fn a_failed_commit_reports_it_and_leaves_the_destination_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("adapters");
+        let dest = parent.join("adapter");
+        let (staging, staged) = stage_destination(&dest, "zip").unwrap();
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("adapter.txt"), "staged").unwrap();
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("other.txt"), "already here").unwrap();
+
+        let error = commit_staged(&staged, &dest, "zip").unwrap_err();
+        assert!(
+            matches!(&error, InstallError::StepFailed { step, .. } if step == "zip-commit"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("other.txt")).unwrap(),
+            "already here"
+        );
+        assert!(!dest.join("adapter.txt").exists());
+        drop(staging);
+        assert!(staging_leftovers(&parent).is_empty());
+    }
+
     #[test]
     fn path_copy_missing_source_fails() {
         let result = execute_path_copy(

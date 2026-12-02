@@ -371,7 +371,7 @@ fn missing_or_unreadable_requested_catalog_is_an_error() {
 }
 
 #[test]
-fn valid_local_catalogs_keep_platform_builds_and_every_collection_alias() {
+fn requested_local_catalogs_keep_platform_builds_and_every_collection_alias() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("local.catalog");
     let adapter = local_host_package_entry("meshy-dcc-godot", "godot");
@@ -386,10 +386,10 @@ fn valid_local_catalogs_keep_platform_builds_and_every_collection_alias() {
         document[collection] = serde_json::json!([adapter.clone(), discovery_only.clone()]);
         std::fs::write(&path, document.to_string()).unwrap();
         for service in [
-            InstallService::new(path.clone()),
+            InstallService::bundled(),
             service(CatalogSource::Remote, u64::MAX),
         ] {
-            let requested = (service.default_catalog_path.is_none()).then_some(path.as_path());
+            let requested = Some(path.as_path());
             let entries = service.load_entries(requested).unwrap();
             assert_eq!(entries.len(), 2, "{collection}");
             assert!(entries[1].install.is_none());
@@ -418,6 +418,53 @@ fn valid_local_catalogs_keep_platform_builds_and_every_collection_alias() {
             }
         }
     }
+}
+
+/// Only a catalog the operator names may serve packages from loopback HTTP;
+/// a default catalog path is held to the signed feed's rules.
+#[test]
+fn default_catalog_path_does_not_accept_loopback_package_urls() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("default.catalog");
+    let loopback = local_host_package_entry("meshy-dcc-godot", "godot");
+    std::fs::write(
+        &path,
+        serde_json::json!({"entries": [loopback.clone()]}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        InstallService::bundled()
+            .load_entries(Some(&path))
+            .unwrap()
+            .len(),
+        1
+    );
+    let mut default = InstallService::new(path.clone());
+    default.auto_install_policy.enabled = true;
+    assert_rejected_before_planning(&default, None, "loopback default catalog");
+
+    let mut https = loopback;
+    for build in https["install"]["platforms"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+    {
+        let file = build["url"]
+            .as_str()
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_string();
+        build["url"] = serde_json::json!(format!("https://example.invalid/{file}"));
+    }
+    std::fs::write(&path, serde_json::json!({"entries": [https]}).to_string()).unwrap();
+    let default = InstallService::new(path.clone());
+    assert_eq!(default.load_entries(None).unwrap().len(), 1);
+    assert_eq!(
+        default.catalog_provenance(None).source,
+        CatalogSource::Explicit
+    );
 }
 
 #[test]
