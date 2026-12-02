@@ -14,19 +14,37 @@
 //! * `unimportable` — distribution metadata present but the import failed.
 //! * `version_mismatch` — importable, but module and distribution disagree.
 //! * `unavailable` — the probe itself could not run (no interpreter configured,
-//!   interpreter not launchable, or probe output unreadable). This is never
-//!   treated as an adapter failure; it only says the check could not be made.
+//!   interpreter not launchable, probe timed out, or probe output unreadable).
+//!   This is never treated as an adapter failure; it only says the check could
+//!   not be made.
 //!
 //! Interpreter selection is explicit on purpose. Guessing an ambient `python`
 //! would probe an interpreter that never hosts the adapter and report a false
 //! `missing`, which is exactly the noise this check must not add.
+//!
+//! Each probe runs in its own process group (Unix) or Job Object (Windows)
+//! and writes its output to size-checked files in a private temporary
+//! directory. Its run time is bounded, including the time to stop every
+//! process left in that group or job.
 
 use std::collections::BTreeMap;
+use std::fs::{File, Metadata};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use std::mem::size_of;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt as _;
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt as _;
 
 use meshy_dcc_catalog::CatalogEntry;
 use serde::Serialize;
@@ -41,8 +59,22 @@ use crate::domain::install::normalized_dcc_key;
 /// `build_sidecar_command`. Duplicated here so the CLI stays import-free.
 pub const PYTHON_EXECUTABLE_ENV: &str = "MESHY_DCC_PYTHON_EXECUTABLE";
 
-/// Hard ceiling for one interpreter probe.
+/// Ceiling for the interpreter to import the adapter and exit.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long, once the interpreter has exited, helpers that inherited its
+/// output may keep it open, in case one of them is still writing.
+const PROBE_WRITER_GRACE: Duration = Duration::from_secs(5);
+/// How long stopping and reaping the probe's processes may take. A probe
+/// therefore ends within `PROBE_TIMEOUT` plus both graces.
+const PROBE_CLEANUP_GRACE: Duration = Duration::from_secs(5);
+/// Most bytes kept from each output stream. Spools are sampled every
+/// `PROBE_POLL_INTERVAL`, so a fast writer can briefly pass this before the
+/// probe stops it; it bounds what is read into memory, not the disk write.
+const PROBE_OUTPUT_LIMIT: u64 = 4 * 1024 * 1024;
+/// Poll interval for interpreter exit, spool sizes and cleanup.
+const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// Reason reported when the probe's processes could not be shown to be gone.
+const PROBE_CLEANUP_UNCONFIRMED: &str = "probe_cleanup_unconfirmed";
 
 /// Result of one adapter import probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -368,7 +400,13 @@ fn probe_target(target: &AdapterImportTarget) -> Value {
         return probe;
     };
 
-    match run_probe(python, &target.module, &target.distribution) {
+    match run_probe(
+        python,
+        &target.module,
+        &target.distribution,
+        PROBE_TIMEOUT,
+        &[],
+    ) {
         Ok(report) => {
             let status = grade(&report);
             obj.extend(report);
@@ -426,79 +464,124 @@ fn probe_status(probe: &Value) -> AdapterImportStatus {
 
 /// Spawn `<python> -c <script> <module> <distribution>` and parse its JSON report.
 ///
-/// Both pipes are drained on background threads from the moment the child is
-/// spawned. Waiting for exit before reading is a deadlock: once the child fills
-/// the OS pipe buffer it blocks in `write` and never exits, so a chatty host
-/// interpreter (banner, licensing text, warnings) would hang until the timeout
-/// and then be reported as `unavailable` — silently hiding a broken adapter.
+/// Output goes to files in a private temporary directory, not to pipes. A
+/// pipe read only finishes when every holder of its write end has exited, so
+/// a helper that inherited the interpreter's stdout or stderr (a host's
+/// background service, for example) kept `doctor` waiting forever. A file
+/// needs no reader, and its size is checked while the probe runs so a flood
+/// is stopped instead of read into memory.
+///
+/// `timeout` bounds the interpreter; `env` adds command-scoped variables for
+/// tests. Production passes `PROBE_TIMEOUT` and no variables.
 fn run_probe(
     python: &Path,
     module: &str,
     distribution: &str,
+    timeout: Duration,
+    env: &[(&str, &Path)],
 ) -> Result<Map<String, Value>, String> {
-    let mut child = Command::new(python)
+    run_probe_with_spool_check(python, module, distribution, timeout, env, |path| {
+        std::fs::metadata(path)
+    })
+}
+
+/// `run_probe` with the spool size query as a parameter, so a test can make
+/// it fail; production always passes `std::fs::metadata`.
+fn run_probe_with_spool_check(
+    python: &Path,
+    module: &str,
+    distribution: &str,
+    timeout: Duration,
+    env: &[(&str, &Path)],
+    spool_metadata: impl Fn(&Path) -> std::io::Result<Metadata>,
+) -> Result<Map<String, Value>, String> {
+    let started = Instant::now();
+    let interpreter_deadline = started + timeout;
+    let timed_out = |deadline: Instant| {
+        format!(
+            "probe_timed_out_after_{}s",
+            deadline.duration_since(started).as_secs()
+        )
+    };
+
+    // Declared before the tree so it is removed after the tree is gone.
+    let spool = tempfile::tempdir()
+        .map_err(|err| format!("probe_failed: output spool unavailable: {err}"))?;
+    let stdout_path = spool.path().join("stdout");
+    let stderr_path = spool.path().join("stderr");
+    let stdout = File::create(&stdout_path)
+        .map_err(|err| format!("probe_failed: stdout spool unavailable: {err}"))?;
+    let stderr = File::create(&stderr_path)
+        .map_err(|err| format!("probe_failed: stderr spool unavailable: {err}"))?;
+
+    let mut command = Command::new(python);
+    command
+        .envs(env.iter().copied())
         .arg("-c")
         .arg(PROBE_SCRIPT)
         .arg(module)
         .arg(distribution)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| format!("interpreter_not_launchable: {err}"))?;
+        .stdout(stdout)
+        .stderr(stderr);
+    let mut tree = ProbeChildTree::spawn(&mut command, spool.path())?;
 
-    // Drain both pipes from the moment the child starts. Reading them only
-    // after exit deadlocks as soon as the child fills the OS pipe buffer.
-    let stdout_thread = child
-        .stdout
-        .take()
-        .map(|pipe| thread::spawn(|| read_pipe(pipe)));
-    let stderr_thread = child
-        .stderr
-        .take()
-        .map(|pipe| thread::spawn(|| read_pipe(pipe)));
+    let check_spools = |tree: &mut ProbeChildTree| -> Result<(), String> {
+        for path in [stdout_path.as_path(), stderr_path.as_path()] {
+            let failure = match spool_metadata(path) {
+                Ok(metadata) if metadata.len() <= PROBE_OUTPUT_LIMIT => continue,
+                Ok(_) => "probe_output_limit_exceeded".to_string(),
+                Err(err) => format!("probe_failed: output spool query failed: {err}"),
+            };
+            return Err(tree.stop_with(failure));
+        }
+        Ok(())
+    };
 
-    // Bound the probe: importing an adapter inside a live host can block, and
-    // `doctor` must never hang on one unresponsive interpreter.
-    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let status = loop {
+        match tree.child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < interpreter_deadline => {}
+            Ok(None) => return Err(tree.stop_with(timed_out(interpreter_deadline))),
+            Err(err) => return Err(tree.stop_with(format!("probe_failed: {err}"))),
+        }
+        check_spools(&mut tree)?;
+        thread::sleep(PROBE_POLL_INTERVAL);
+    };
+
+    // A helper that inherited the interpreter's output may still be writing
+    // to it, so give the group or job a short grace to empty. One that keeps
+    // running, such as a service the adapter starts on import, is stopped,
+    // and the report the interpreter already wrote still counts.
+    let writer_deadline = Instant::now() + PROBE_WRITER_GRACE;
+    let mut writers_stopped = None;
     loop {
-        if child
-            .try_wait()
-            .map_err(|err| format!("probe_failed: {err}"))?
-            .is_some()
-        {
-            break;
+        check_spools(&mut tree)?;
+        match tree.has_members() {
+            Ok(false) => break,
+            Ok(true) if Instant::now() < writer_deadline => thread::sleep(PROBE_POLL_INTERVAL),
+            Ok(true) => {
+                let reason = timed_out(writer_deadline);
+                if !tree.stop() {
+                    return Err(format!("{PROBE_CLEANUP_UNCONFIRMED}: {reason}"));
+                }
+                writers_stopped = Some(reason);
+                break;
+            }
+            Err(err) => return Err(tree.stop_with(format!("probe_failed: {err}"))),
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            // Join before returning so the reader threads never outlive the
-            // scope that owns their pipes.
-            drop(stdout_thread.and_then(|handle| handle.join().ok()));
-            drop(stderr_thread.and_then(|handle| handle.join().ok()));
-            return Err(format!(
-                "probe_timed_out_after_{}s",
-                PROBE_TIMEOUT.as_secs()
-            ));
-        }
-        thread::sleep(Duration::from_millis(25));
     }
 
-    let status = child.wait().map_err(|err| format!("probe_failed: {err}"))?;
-    let stdout = stdout_thread
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_thread
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
-
-    let stdout_text = String::from_utf8_lossy(&stdout);
-    let stderr_text = String::from_utf8_lossy(&stderr);
+    let stdout_text = read_spool(&stdout_path)?;
+    let stderr_text = read_spool(&stderr_path)?;
     let Some(line) = stdout_text
         .lines()
         .rev()
         .find(|line| line.trim_start().starts_with('{'))
     else {
+        if let Some(reason) = writers_stopped {
+            return Err(reason);
+        }
         let detail = first_line(stderr_text.trim()).unwrap_or("no output");
         return Err(if status.success() {
             format!("probe_output_unreadable: {detail}")
@@ -514,11 +597,336 @@ fn run_probe(
         })
 }
 
-/// Read a child's stdout or stderr pipe to EOF on a background thread.
-fn read_pipe<R: Read>(mut pipe: R) -> Vec<u8> {
-    let mut buffer = Vec::new();
-    let _ = pipe.read_to_end(&mut buffer);
-    buffer
+/// Process group and spool directory of the probe that is running, so an
+/// interrupted `doctor` can stop it: the group is not the terminal's
+/// foreground group, so the terminal's Ctrl-C never reaches it.
+#[cfg(unix)]
+static RUNNING_PROBE: Mutex<Option<(i32, PathBuf)>> = Mutex::new(None);
+
+/// Kill the processes of the probe that is running, if any, and remove its
+/// output spool. Called when `meshy-dcc` is interrupted, since exiting skips
+/// the probe's own cleanup. On Windows the probe's Job Object stops its
+/// processes when `meshy-dcc` exits.
+pub fn stop_running_probe() {
+    #[cfg(unix)]
+    {
+        let running = RUNNING_PROBE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((group, spool)) = running {
+            // SAFETY: a negative PID signals only the probe's own group.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+            let _ = std::fs::remove_dir_all(spool);
+        }
+    }
+}
+
+/// A probe interpreter and every process it starts inside its own process
+/// group (Unix) or Job Object (Windows). A helper that deliberately leaves
+/// the group, for example with `setsid`, is outside what this can stop.
+struct ProbeChildTree {
+    child: Child,
+    #[cfg(unix)]
+    process_group: i32,
+    #[cfg(windows)]
+    job: OwnedHandle,
+}
+
+impl ProbeChildTree {
+    /// Spawn `command` as the leader of a new process group, registered
+    /// with its spool for `stop_running_probe`.
+    #[cfg(unix)]
+    fn spawn(command: &mut Command, spool: &Path) -> Result<Self, String> {
+        let child = command
+            .process_group(0)
+            .spawn()
+            .map_err(|err| format!("interpreter_not_launchable: {err}"))?;
+        let process_group = child.id() as i32;
+        *RUNNING_PROBE.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((process_group, spool.to_path_buf()));
+        Ok(Self {
+            child,
+            process_group,
+        })
+    }
+
+    /// Spawn `command` suspended, put it in a kill-on-close Job Object, then
+    /// let it run, so nothing it starts can be created outside the job.
+    #[cfg(windows)]
+    fn spawn(command: &mut Command, _spool: &Path) -> Result<Self, String> {
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        let mut child = command
+            .creation_flags(CREATE_SUSPENDED)
+            .spawn()
+            .map_err(|err| format!("interpreter_not_launchable: {err}"))?;
+        let job = match assign_probe_job(&child) {
+            Ok(job) => job,
+            Err(err) => {
+                // The child never ran, so it is the whole tree.
+                let _ = child.kill();
+                let deadline = Instant::now() + PROBE_CLEANUP_GRACE;
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => return Err(err),
+                        Ok(None) if Instant::now() < deadline => thread::sleep(PROBE_POLL_INTERVAL),
+                        Ok(None) | Err(_) => {
+                            return Err(format!("{PROBE_CLEANUP_UNCONFIRMED}: {err}"));
+                        }
+                    }
+                }
+            }
+        };
+        let mut tree = Self { child, job };
+        match resume_probe_process(&tree.child) {
+            Ok(()) => Ok(tree),
+            Err(err) => Err(tree.stop_with(err)),
+        }
+    }
+
+    /// Stop the tree and return `reason`, prefixed with
+    /// `probe_cleanup_unconfirmed` when the tree may still be running.
+    fn stop_with(&mut self, reason: String) -> String {
+        if self.stop() {
+            reason
+        } else {
+            format!("{PROBE_CLEANUP_UNCONFIRMED}: {reason}")
+        }
+    }
+
+    /// Kill every process in the group or job, then wait up to
+    /// `PROBE_CLEANUP_GRACE` for proof that the interpreter is reaped and
+    /// nothing is left.
+    fn stop(&mut self) -> bool {
+        // Windows refuses to terminate an empty job, so the result of this
+        // call is not evidence; the observations below are.
+        self.kill_members();
+        let _ = self.child.kill();
+        let deadline = Instant::now() + PROBE_CLEANUP_GRACE;
+        loop {
+            match (self.child.try_wait(), self.has_members()) {
+                (Ok(Some(_)), Ok(false)) => return true,
+                (Ok(_), Ok(_)) if Instant::now() < deadline => thread::sleep(PROBE_POLL_INTERVAL),
+                _ => return false,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn kill_members(&self) {
+        // SAFETY: a negative PID signals only the group created for this child.
+        unsafe { libc::kill(-self.process_group, libc::SIGKILL) };
+    }
+
+    #[cfg(windows)]
+    fn kill_members(&self) {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+
+        // SAFETY: `job` is an owned, live Job Object handle.
+        unsafe { TerminateJobObject(self.job.as_raw_handle() as HANDLE, 1) };
+    }
+
+    /// Whether any process, the interpreter included until it is reaped, is
+    /// still in the group or job.
+    #[cfg(unix)]
+    fn has_members(&self) -> std::io::Result<bool> {
+        // SAFETY: signal 0 only checks the group; nothing is sent.
+        if unsafe { libc::kill(-self.process_group, 0) } == 0 {
+            return Ok(true);
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ESRCH) => Ok(false),
+            // macOS answers EPERM for a group whose remaining members are all
+            // zombies waiting to be reaped, so they still count as present.
+            Some(libc::EPERM) => Ok(true),
+            _ => Err(error),
+        }
+    }
+
+    #[cfg(windows)]
+    fn has_members(&self) -> std::io::Result<bool> {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::JobObjects::{
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+            QueryInformationJobObject,
+        };
+
+        let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: the buffer and its size match the requested information class.
+        let queried = unsafe {
+            QueryInformationJobObject(
+                self.job.as_raw_handle() as HANDLE,
+                JobObjectBasicAccountingInformation,
+                &mut accounting as *mut _ as *mut _,
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if queried == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(accounting.ActiveProcesses > 0)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProbeChildTree {
+    fn drop(&mut self) {
+        let mut running = RUNNING_PROBE.lock().unwrap_or_else(PoisonError::into_inner);
+        // Unregister only this probe, never one that started later.
+        if running
+            .as_ref()
+            .is_some_and(|(group, _)| *group == self.process_group)
+        {
+            *running = None;
+        }
+    }
+}
+
+/// Create a kill-on-close Job Object and confirm that `child` is in it.
+#[cfg(windows)]
+fn assign_probe_job(child: &Child) -> Result<OwnedHandle, String> {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+
+    // SAFETY: null name and security attributes request an unnamed private job.
+    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if job.is_null() {
+        return Err(format!(
+            "interpreter_not_launchable: job creation failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: CreateJobObjectW returned a valid handle that nothing else owns;
+    // `OwnedHandle` closes it on every early return below.
+    let job = unsafe { OwnedHandle::from_raw_handle(job as _) };
+    let raw_job = job.as_raw_handle() as HANDLE;
+    let process = child.as_raw_handle() as HANDLE;
+
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: the pointer and size match the requested information class.
+    let configured = unsafe {
+        SetInformationJobObject(
+            raw_job,
+            JobObjectExtendedLimitInformation,
+            &limits as *const _ as *const _,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    if configured == 0 {
+        return Err(format!(
+            "interpreter_not_launchable: job configuration failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: both handles are live for the duration of the call.
+    if unsafe { AssignProcessToJobObject(raw_job, process) } == 0 {
+        return Err(format!(
+            "interpreter_not_launchable: job assignment failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut in_job = 0;
+    // SAFETY: both handles are live and `in_job` is a writable BOOL.
+    if unsafe { IsProcessInJob(process, raw_job, &mut in_job) } == 0 {
+        return Err(format!(
+            "interpreter_not_launchable: job assignment check failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if in_job == 0 {
+        return Err("interpreter_not_launchable: probe is not in its job".to_string());
+    }
+    Ok(job)
+}
+
+/// Resume the single thread of a child created suspended.
+///
+/// The standard library closes the primary thread handle after spawning, so
+/// the thread is found through a snapshot of the child's threads.
+#[cfg(windows)]
+fn resume_probe_process(child: &Child) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    // SAFETY: the snapshot handle is checked before it is wrapped and used.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(format!(
+            "interpreter_not_launchable: thread snapshot failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: ownership of the unique snapshot handle moves to `OwnedHandle`.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot as _) };
+    let mut entry = THREADENTRY32 {
+        dwSize: size_of::<THREADENTRY32>() as u32,
+        ..THREADENTRY32::default()
+    };
+    let mut thread_id = None;
+    // SAFETY: `entry` is writable and `dwSize` describes it.
+    let mut found = unsafe { Thread32First(snapshot.as_raw_handle() as _, &mut entry) } != 0;
+    while found {
+        if entry.th32OwnerProcessID == child.id() {
+            if thread_id.is_some() {
+                return Err(
+                    "interpreter_not_launchable: suspended probe has several threads".to_string(),
+                );
+            }
+            thread_id = Some(entry.th32ThreadID);
+        }
+        // SAFETY: `entry` stays valid for the next snapshot record.
+        found = unsafe { Thread32Next(snapshot.as_raw_handle() as _, &mut entry) } != 0;
+    }
+    let Some(thread_id) = thread_id else {
+        return Err("interpreter_not_launchable: probe thread not found".to_string());
+    };
+    // SAFETY: the thread ID came from a live snapshot of the suspended child.
+    let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, thread_id) };
+    if thread.is_null() {
+        return Err(format!(
+            "interpreter_not_launchable: probe thread could not be opened: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `thread` is a live handle opened with suspend/resume rights.
+    let previous_count = unsafe { ResumeThread(thread) };
+    let result = if previous_count == u32::MAX {
+        Err(format!(
+            "interpreter_not_launchable: probe thread could not be resumed: {}",
+            std::io::Error::last_os_error()
+        ))
+    } else if previous_count == 0 {
+        Err("interpreter_not_launchable: probe thread was not suspended".to_string())
+    } else {
+        Ok(())
+    };
+    // SAFETY: `thread` is not wrapped elsewhere and is closed exactly once.
+    unsafe { CloseHandle(thread) };
+    result
+}
+
+/// Read an output spool once its process tree is gone, keeping at most
+/// `PROBE_OUTPUT_LIMIT` bytes.
+fn read_spool(path: &Path) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(PROBE_OUTPUT_LIMIT + 1).read_to_end(&mut bytes))
+        .map_err(|err| format!("probe_output_unreadable: {err}"))?;
+    if bytes.len() as u64 > PROBE_OUTPUT_LIMIT {
+        return Err("probe_output_limit_exceeded".to_string());
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn first_line(text: &str) -> Option<&str> {
@@ -617,273 +1025,4 @@ print(json.dumps(report))
 "#;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
-
-    /// Write a stand-in interpreter path. Probe output drives the assertions,
-    /// so the file only has to exist and be spawnable as a script.
-    fn fake_python(dir: &Path, name: &str) -> PathBuf {
-        let path = dir.join(name);
-        let mut file = std::fs::File::create(&path).unwrap();
-        writeln!(file, "# stand-in interpreter for probe tests").unwrap();
-        path
-    }
-
-    #[test]
-    fn module_name_normalises_distribution_names() {
-        assert_eq!(module_name("meshy-dcc-maya"), "meshy_dcc_maya");
-        assert_eq!(module_name("meshy_dcc_3dsmax"), "meshy_dcc_3dsmax");
-        assert_eq!(module_name("meshy-dcc-PowerPoint"), "meshy_dcc_powerpoint");
-    }
-
-    #[test]
-    fn target_without_interpreter_is_unavailable_not_failure() {
-        let target = AdapterImportTarget {
-            dcc_type: "maya".to_string(),
-            module: "meshy_dcc_maya".to_string(),
-            distribution: "meshy-dcc-maya".to_string(),
-            python: None,
-            python_source: None,
-        };
-        let probe = probe_target(&target);
-        assert_eq!(probe["status"], "unavailable");
-        assert_eq!(probe["reason"], "no_interpreter");
-        assert!(!probe_status(&probe).is_failure());
-        assert!(
-            probe["hint"]
-                .as_str()
-                .unwrap()
-                .contains(PYTHON_EXECUTABLE_ENV)
-        );
-    }
-
-    #[test]
-    fn unlaunchable_interpreter_reports_unavailable() {
-        let target = AdapterImportTarget {
-            dcc_type: "maya".to_string(),
-            module: "meshy_dcc_maya".to_string(),
-            distribution: "meshy-dcc-maya".to_string(),
-            python: Some(PathBuf::from("/__definitely_missing__/python")),
-            python_source: Some("cli_override".to_string()),
-        };
-        let probe = probe_target(&target);
-        assert_eq!(probe["status"], "unavailable");
-        assert!(
-            probe["reason"]
-                .as_str()
-                .unwrap()
-                .starts_with("interpreter_not_launchable")
-        );
-        assert!(!probe_status(&probe).is_failure());
-    }
-
-    #[test]
-    fn observed_dcc_types_deduplicates_by_normalised_key() {
-        let inventory = json!({
-            "instances": [
-                {"dcc_type": "maya"},
-                {"dcc_type": "Maya"},
-                {"dcc_type": "3dsmax"},
-                {"dcc_type": ""},
-                {"instance_id": "no-dcc-type"},
-            ]
-        });
-        assert_eq!(observed_dcc_types(Some(&inventory)), vec!["maya", "3dsmax"]);
-    }
-
-    #[test]
-    fn probe_reports_missing_when_dist_and_module_are_absent() {
-        let python = std::env::var_os("PYTHON").unwrap_or_else(|| "python3".into());
-        let target = AdapterImportTarget {
-            dcc_type: "maya".to_string(),
-            module: "meshy_dcc_maya_definitely_absent".to_string(),
-            distribution: "meshy-dcc-maya-definitely-absent".to_string(),
-            python: Some(PathBuf::from(python)),
-            python_source: Some("cli_override".to_string()),
-        };
-        let probe = probe_target(&target);
-        if probe["status"] == "unavailable" {
-            // No interpreter on this machine; the contract under test is that a
-            // missing interpreter is never graded as an adapter failure.
-            assert!(!probe_status(&probe).is_failure());
-            return;
-        }
-        assert_eq!(probe["status"], "missing");
-        assert_eq!(probe["imported"], false);
-        assert_eq!(probe["error_type"], "ModuleNotFoundError");
-    }
-
-    #[test]
-    fn grade_classifies_dist_present_but_import_failed() {
-        let mut report = Map::new();
-        report.insert("imported".to_string(), json!(false));
-        report.insert("dist_version".to_string(), json!("0.9.2"));
-        assert_eq!(grade(&report), AdapterImportStatus::Unimportable);
-
-        let mut absent = Map::new();
-        absent.insert("imported".to_string(), json!(false));
-        assert_eq!(grade(&absent), AdapterImportStatus::Missing);
-
-        let mut mismatch = Map::new();
-        mismatch.insert("imported".to_string(), json!(true));
-        mismatch.insert("dist_version".to_string(), json!("0.9.2"));
-        mismatch.insert("module_version".to_string(), json!("0.9.1"));
-        assert_eq!(grade(&mismatch), AdapterImportStatus::VersionMismatch);
-
-        let mut ok = Map::new();
-        ok.insert("imported".to_string(), json!(true));
-        ok.insert("dist_version".to_string(), json!("0.9.2"));
-        ok.insert("module_version".to_string(), json!("0.9.2"));
-        assert_eq!(grade(&ok), AdapterImportStatus::Ok);
-    }
-
-    /// Locate a real interpreter for tests that need one.
-    fn real_python() -> Option<PathBuf> {
-        for var in ["PYTHON", "PYTHON3"] {
-            if let Some(path) = std::env::var_os(var).filter(|value| !value.is_empty()) {
-                return Some(PathBuf::from(path));
-            }
-        }
-        for candidate in ["python3", "python"] {
-            let Ok(out) = Command::new(candidate)
-                .arg("-c")
-                .arg("import sys; sys.stdout.write(sys.executable)")
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .output()
-            else {
-                continue;
-            };
-            if !out.status.success() {
-                continue;
-            }
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !path.is_empty() {
-                return Some(PathBuf::from(path));
-            }
-        }
-        None
-    }
-
-    #[test]
-    fn probe_script_runs_on_a_real_interpreter() {
-        // Guards the py37-compatible probe script itself against the standard
-        // library `json` module, which every supported interpreter can import.
-        let Some(python) = real_python() else {
-            eprintln!("skipping: no python interpreter available");
-            return;
-        };
-        let report = run_probe(&python, "json", "json")
-            .expect("a real interpreter must produce a readable probe report");
-        assert_eq!(report["imported"], true);
-        assert!(report["python_version"].as_str().unwrap().starts_with("3."));
-    }
-
-    /// Regression guard for the pipe deadlock: a child that writes more than
-    /// the OS pipe buffer holds must still be read to completion. Before the
-    /// fix this hung until the timeout and returned `probe_timed_out`.
-    #[test]
-    fn probe_reads_a_child_that_floods_stderr() {
-        let Some(python) = real_python() else {
-            eprintln!("skipping: no python interpreter available");
-            return;
-        };
-        // 256 KiB of stderr is far past any pipe buffer; a stdout JSON line
-        // must still come back.
-        let script = concat!(
-            "import sys\n",
-            "sys.stderr.write('x' * (256 * 1024))\n",
-            "sys.stderr.flush()\n",
-            "sys.stdout.write('{\"imported\": true}')\n",
-        );
-
-        let mut child = Command::new(&python)
-            .arg("-c")
-            .arg(script)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("interpreter should launch");
-        let stdout_thread = child
-            .stdout
-            .take()
-            .map(|pipe| thread::spawn(move || read_pipe(pipe)));
-        let stderr_thread = child
-            .stderr
-            .take()
-            .map(|pipe| thread::spawn(move || read_pipe(pipe)));
-
-        // No timeout dance here: draining concurrently means this returns as
-        // soon as the child exits. A deadlock would hang the test suite.
-        let status = child.wait().expect("child should be reaped");
-        let stdout = stdout_thread
-            .and_then(|handle| handle.join().ok())
-            .unwrap_or_default();
-        let stderr = stderr_thread
-            .and_then(|handle| handle.join().ok())
-            .unwrap_or_default();
-
-        assert!(status.success(), "child exited with {status}");
-        assert_eq!(stderr.len(), 256 * 1024, "stderr should be fully drained");
-        let text = String::from_utf8_lossy(&stdout);
-        assert!(text.contains("\"imported\": true"), "stdout was: {text}");
-    }
-
-    #[test]
-    fn overrides_opt_in_dcc_types_without_live_instances() {
-        let mut overrides = BTreeMap::new();
-        overrides.insert("maya".to_string(), PathBuf::from("/opt/maya/bin/mayapy"));
-        let request = AdapterImportRequest {
-            inventory: None,
-            python_overrides: overrides,
-            catalog: Some(PathBuf::from(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../tests/fixtures/pip-adapter-catalog.yml"
-            ))),
-        };
-        let (targets, catalog_error) = resolve_targets(&request);
-        assert_eq!(catalog_error, None);
-        assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].dcc_type, "maya");
-        assert_eq!(targets[0].module, "meshy_dcc_maya");
-        assert_eq!(targets[0].python_source.as_deref(), Some("cli_override"));
-    }
-
-    /// An explicit catalog that cannot be loaded must be reported, not silently
-    /// downgraded to the `meshy-dcc-<dcc_type>` naming convention.
-    #[test]
-    fn explicit_catalog_load_failure_is_reported() {
-        let mut overrides = BTreeMap::new();
-        overrides.insert("maya".to_string(), PathBuf::from("/opt/maya/bin/mayapy"));
-        let request = AdapterImportRequest {
-            inventory: None,
-            python_overrides: overrides,
-            catalog: Some(PathBuf::from("/__definitely_missing__/catalog.yml")),
-        };
-        let (targets, catalog_error) = resolve_targets(&request);
-        assert!(catalog_error.is_some(), "load failure should be surfaced");
-        assert_eq!(targets.len(), 1);
-        // Falls back to the naming convention so the probe still runs.
-        assert_eq!(targets[0].module, "meshy_dcc_maya");
-    }
-
-    #[test]
-    fn summary_counts_failures() {
-        let mut overrides = BTreeMap::new();
-        let dir = tempfile::tempdir().unwrap();
-        let python = fake_python(dir.path(), "fake-python");
-        overrides.insert("maya".to_string(), python);
-        let request = AdapterImportRequest {
-            inventory: None,
-            python_overrides: overrides,
-            catalog: None,
-        };
-        let summary = probe_adapters(&request);
-        assert_eq!(summary["total"], 1);
-        assert_eq!(summary["unavailable"], 1);
-        assert_eq!(summary["failures"], 0);
-        assert!(!has_failures(&summary));
-    }
-}
+mod tests;

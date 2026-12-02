@@ -181,6 +181,247 @@ fn doctor_adapter_imports_report_unlaunchable_interpreters() {
     assert_eq!(doctor["status"], "ok");
 }
 
+/// Healthy, version-skewed and absent adapters are graded on a real
+/// interpreter, the `adapter_imports` summary keeps its fields, and the
+/// probes' private output spools are gone once doctor exits.
+#[test]
+fn doctor_grades_healthy_skewed_and_absent_adapters_on_a_real_interpreter() {
+    let Some(python) = real_python() else {
+        eprintln!("skipping: no python interpreter available");
+        return;
+    };
+
+    let site = TempDir::new().unwrap();
+    for (dcc, module_version, dist_version) in [
+        ("okprobe", "1.2.3", "1.2.3"),
+        ("skewprobe", "2.0.0", "2.0.1"),
+    ] {
+        let package = site.path().join(format!("meshy_dcc_{dcc}"));
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("__init__.py"),
+            format!("__version__ = '{module_version}'\n"),
+        )
+        .unwrap();
+        let dist_info = site
+            .path()
+            .join(format!("meshy_dcc_{dcc}-{dist_version}.dist-info"));
+        std::fs::create_dir_all(&dist_info).unwrap();
+        std::fs::write(
+            dist_info.join("METADATA"),
+            format!("Metadata-Version: 2.1\nName: meshy-dcc-{dcc}\nVersion: {dist_version}\n"),
+        )
+        .unwrap();
+    }
+    // Probe spools live under the system temp directory; point it at an empty
+    // directory this test owns so anything left behind is visible.
+    let temp_root = TempDir::new().unwrap();
+
+    let port = unused_loopback_port();
+    let port_s = port.to_string();
+    let registry = TempDir::new().unwrap();
+    let registry_s = registry.path().to_string_lossy().to_string();
+    let profiles = NamedTempFile::new().unwrap();
+    let profiles_s = profiles.path().to_string_lossy().to_string();
+
+    let output = cli_command()
+        .args([
+            "--output",
+            "json",
+            "doctor",
+            "--registry-dir",
+            &registry_s,
+            "--gateway-port",
+            &port_s,
+            "--adapter-python",
+            &format!("okprobe={python}"),
+            "--adapter-python",
+            &format!("skewprobe={python}"),
+            "--adapter-python",
+            &format!("goneprobe={python}"),
+        ])
+        .env("MESHY_DCC_REGISTRY_DIR", &registry_s)
+        .env("MESHY_DCC_GATEWAY_PROFILES_FILE", &profiles_s)
+        .env("PYTHONPATH", site.path())
+        .env("TMPDIR", temp_root.path())
+        .env("TMP", temp_root.path())
+        .env("TEMP", temp_root.path())
+        .env_remove("MESHY_DCC_PYTHON_EXECUTABLE")
+        .output()
+        .unwrap();
+
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|err| panic!("doctor did not emit JSON: {err}"));
+    let summary = &value["adapter_imports"];
+    let mut fields: Vec<&str> = summary
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            "failures",
+            "probes",
+            "python_executable_env",
+            "total",
+            "unavailable"
+        ]
+    );
+    let status_of = |dcc: &str| {
+        summary["probes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|probe| probe["dcc_type"] == dcc)
+            .unwrap_or_else(|| panic!("no probe for {dcc}: {summary}"))["status"]
+            .clone()
+    };
+    assert_eq!(status_of("okprobe"), "ok", "{summary}");
+    assert_eq!(status_of("skewprobe"), "version_mismatch", "{summary}");
+    assert_eq!(status_of("goneprobe"), "missing", "{summary}");
+    assert_eq!(summary["total"], 3);
+    assert_eq!(summary["failures"], 2);
+    assert_eq!(summary["unavailable"], 0);
+    assert_eq!(value["status"], "degraded");
+    assert!(!output.status.success());
+
+    let leftovers: Vec<_> = std::fs::read_dir(temp_root.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "doctor left files in the temp directory: {leftovers:?}"
+    );
+}
+
+/// `ps` start time of `pid`, or an empty string once it is gone. It tells a
+/// recorded process apart from a later one that reused its PID.
+#[cfg(unix)]
+fn process_start(pid: &str) -> String {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "lstart=", "-p", pid])
+        .output()
+        .expect("ps must run");
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// Interrupting doctor stops the adapter probe it is running and the helper
+/// that probe started. The probe runs outside the terminal's process group,
+/// so the terminal's Ctrl-C alone would never reach it.
+#[cfg(unix)]
+#[test]
+fn interrupting_doctor_stops_the_running_adapter_probe() {
+    use std::time::{Duration, Instant};
+
+    let Some(python) = real_python() else {
+        eprintln!("skipping: no python interpreter available");
+        return;
+    };
+
+    // The probe's import records the interpreter and a helper, then hangs.
+    let site = TempDir::new().unwrap();
+    let package = site.path().join("meshy_dcc_sigprobe");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("__init__.py"),
+        r#"import os, subprocess, sys, time
+helper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], stdin=subprocess.DEVNULL)
+records = os.environ["MESHY_DCC_TEST_PROBE_RECORDS"]
+with open(records + ".tmp", "w") as handle:
+    for pid in (os.getpid(), helper.pid):
+        start = subprocess.check_output(["ps", "-o", "lstart=", "-p", str(pid)], universal_newlines=True)
+        handle.write("%d %s\n" % (pid, start.strip()))
+os.rename(records + ".tmp", records)
+time.sleep(60)
+"#,
+    )
+    .unwrap();
+    let records = site.path().join("records");
+
+    let port = unused_loopback_port();
+    let port_s = port.to_string();
+    let registry = TempDir::new().unwrap();
+    let registry_s = registry.path().to_string_lossy().to_string();
+    let profiles = NamedTempFile::new().unwrap();
+    let profiles_s = profiles.path().to_string_lossy().to_string();
+
+    let mut doctor = cli_command()
+        .args([
+            "--output",
+            "json",
+            "doctor",
+            "--registry-dir",
+            &registry_s,
+            "--gateway-port",
+            &port_s,
+            "--adapter-python",
+            &format!("sigprobe={python}"),
+        ])
+        .env("MESHY_DCC_REGISTRY_DIR", &registry_s)
+        .env("MESHY_DCC_GATEWAY_PROFILES_FILE", &profiles_s)
+        .env("PYTHONPATH", site.path())
+        .env("MESHY_DCC_TEST_PROBE_RECORDS", &records)
+        .env_remove("MESHY_DCC_PYTHON_EXECUTABLE")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !records.exists() {
+        if Instant::now() >= deadline || doctor.try_wait().unwrap().is_some() {
+            let _ = doctor.kill();
+            panic!("the probe never started its helper");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let probe: Vec<(String, String)> = std::fs::read_to_string(&records)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let (pid, start) = line.split_once(' ').unwrap();
+            (pid.to_string(), start.to_string())
+        })
+        .collect();
+    assert_eq!(probe.len(), 2, "interpreter and helper are recorded");
+
+    let interrupted = std::process::Command::new("kill")
+        .args(["-INT", &doctor.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(interrupted.success());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = doctor.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = doctor.kill();
+            panic!("doctor did not exit after SIGINT");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(5), "SIGINT exits with Cancelled");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    for (pid, start) in &probe {
+        while process_start(pid) == *start {
+            if Instant::now() >= deadline {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", pid])
+                    .status();
+                panic!("probe process {pid} outlived the interrupted doctor");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 /// Every file under `dir` (relative path -> bytes), to prove doctor changed nothing.
 /// A sentinel `.lock` is compared by length only: its owner holds an exclusive
 /// lock, which on Windows refuses every read, even from this process.
@@ -201,7 +442,11 @@ fn dir_snapshot(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec
                     .to_string_lossy()
                     .into_owned();
                 let bytes = if path.extension().is_some_and(|ext| ext == "lock") {
-                    std::fs::metadata(&path).unwrap().len().to_le_bytes().to_vec()
+                    std::fs::metadata(&path)
+                        .unwrap()
+                        .len()
+                        .to_le_bytes()
+                        .to_vec()
                 } else {
                     std::fs::read(&path).unwrap()
                 };

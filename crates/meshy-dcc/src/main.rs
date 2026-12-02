@@ -16,6 +16,8 @@ async fn main() {
     tokio::spawn(async move {
         tokio::signal::ctrl_c().await.ok();
         cancelled_clone.store(true, Ordering::SeqCst);
+        // A `doctor` adapter probe runs outside the terminal's process group.
+        meshy_dcc::application::adapter_import::stop_running_probe();
         // Write cancellation error to stderr and exit immediately.
         let writer = OutputWriter::new(meshy_dcc::presentation::output::OutputFormat::Human);
         let envelope = ErrorEnvelope::new(
@@ -38,8 +40,7 @@ async fn main() {
         Ok(()) => std::process::exit(ExitCode::Success.as_i32()),
         Err(e) => {
             // Error already handled in run_with_args; fallback for uncaught errors.
-            let writer =
-                OutputWriter::new(meshy_dcc::presentation::output::OutputFormat::Human);
+            let writer = OutputWriter::new(meshy_dcc::presentation::output::OutputFormat::Human);
             let envelope =
                 ErrorEnvelope::new("INTERNAL_ERROR", format!("{e:#}"), ExitCode::GeneralError);
             let _ = writer.write_error(&envelope);
