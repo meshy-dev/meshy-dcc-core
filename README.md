@@ -38,6 +38,9 @@ macOS:
 curl -fsSL https://cdn.meshy.ai/meshy-dcc-core/install.sh | bash
 ```
 
+To leave your shell profile unchanged, pipe to `MESHY_DCC_NO_MODIFY_PATH=1 bash`;
+the installer then prints the PATH line to add.
+
 Windows (PowerShell):
 
 ```powershell

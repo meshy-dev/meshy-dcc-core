@@ -10,6 +10,10 @@ CDN_CN="https://cdn.meshy.cn/meshy-dcc-core"
 GITHUB="https://github.com/meshy-dev/meshy-dcc-core/releases"
 VERSION="${MESHY_DCC_VERSION:-latest}"
 INSTALL_DIR="${MESHY_DCC_INSTALL_DIR:-$HOME/.local/bin}"
+case "${MESHY_DCC_NO_MODIFY_PATH:-0}" in
+    0) NO_MODIFY_PATH="" ;;
+    *) NO_MODIFY_PATH=1 ;;
+esac
 
 usage() {
     cat <<'EOF'
@@ -17,28 +21,32 @@ Install meshy-dcc and its gateway from the Meshy CDN, or from the GitHub
 Release when the CDN cannot be reached.
 
 Usage:
-  install-cli.sh [--version 0.2.0] [--install-dir ~/.local/bin]
+  install-cli.sh [--version 0.2.0] [--install-dir ~/.local/bin] [--no-modify-path]
 
 Download this script first, inspect it, then run the local file.
 The installer checks the release manifest's URLs and SHA-256 digests before
 replacing an existing meshy-dcc, then installs the meshy-dcc Skill for the
 agents it finds (Claude Code, Codex).
 
+When the install directory is not on PATH, the installer adds it in ~/.zshrc
+or ~/.bash_profile, by SHELL; --no-modify-path prints the line to add instead.
+
 Environment:
-  MESHY_DCC_VERSION      Release version, default latest
-  MESHY_DCC_INSTALL_DIR  Install directory, default ~/.local/bin
+  MESHY_DCC_VERSION         Release version, default latest
+  MESHY_DCC_INSTALL_DIR     Install directory, default ~/.local/bin
+  MESHY_DCC_NO_MODIFY_PATH  1 leaves shell profiles unchanged, as --no-modify-path
 EOF
 }
 
 fail() {
-    echo "Error: $*" >&2
+    printf 'Error: %s\n' "$*" >&2
     exit 1
 }
 
 download_to() {
     url="$1"
     output="$2"
-    echo "Downloading $url"
+    printf 'Downloading %s\n' "$url"
     if command -v curl >/dev/null 2>&1; then
         curl -fsSL --connect-timeout 15 "$url" -o "$output"
     elif command -v wget >/dev/null 2>&1; then
@@ -60,12 +68,16 @@ while [ "$#" -gt 0 ]; do
             INSTALL_DIR="$2"
             shift 2
             ;;
+        --no-modify-path)
+            NO_MODIFY_PATH=1
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
             ;;
         *)
-            echo "Unknown argument: $1" >&2
+            printf 'Unknown argument: %s\n' "$1" >&2
             usage >&2
             exit 2
             ;;
@@ -117,20 +129,35 @@ GITHUB_DIR="$GITHUB/download/v$REQUESTED_VERSION"
 # as the manifest names it. Both CDN hosts use the cdn.meshy.ai URLs.
 release_url() {
     case "$1" in
-        cdn | cdn-cn) echo "$CDN_DIR/$2-$PLATFORM" ;;
-        github) echo "$GITHUB_DIR/$2-$PLATFORM" ;;
+        cdn | cdn-cn) printf '%s\n' "$CDN_DIR/$2-$PLATFORM" ;;
+        github) printf '%s\n' "$GITHUB_DIR/$2-$PLATFORM" ;;
     esac
 }
 
 # fetch_url <source> <url>: the same object on the host that source uses.
 fetch_url() {
     case "$1" in
-        cdn-cn) echo "$CDN_CN${2#"$CDN"}" ;;
-        *) echo "$2" ;;
+        cdn-cn) printf '%s\n' "$CDN_CN${2#"$CDN"}" ;;
+        *) printf '%s\n' "$2" ;;
     esac
 }
 
+# The PATH line must work from any folder: a leading ~ (as when ~/.local/bin is
+# passed in quotes) is the home folder, and a relative folder is made absolute.
+# A folder with ':' (the PATH separator) or a line break can't go on PATH.
+case "$INSTALL_DIR" in
+    \~ | \~/*) INSTALL_DIR="$HOME${INSTALL_DIR#?}" ;;
+esac
+check_install_dir() {
+    case "$INSTALL_DIR" in
+        *:* | *"
+"*) fail "the install directory can't contain ':' or a line break: $INSTALL_DIR" ;;
+    esac
+}
+check_install_dir
 mkdir -p "$INSTALL_DIR"
+INSTALL_DIR="$(CDPATH='' cd -- "$INSTALL_DIR" && pwd)"
+check_install_dir
 MANIFEST_TMP="$(mktemp "$INSTALL_DIR/.meshy-dcc-manifest.XXXXXX")"
 CLI_TMP="$(mktemp "$INSTALL_DIR/.meshy-dcc.XXXXXX")"
 SERVER_TMP="$(mktemp "$INSTALL_DIR/.meshy-dcc-server.XXXXXX")"
@@ -161,11 +188,11 @@ manifest_field() {
 calculate_sha256() {
     path="$1"
     if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$path" | awk '{print $1}'
+        sha256sum < "$path" | awk '{print $1}'
     elif command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 "$path" | awk '{print $1}'
+        shasum -a 256 < "$path" | awk '{print $1}'
     elif command -v openssl >/dev/null 2>&1; then
-        openssl dgst -sha256 "$path" | awk '{print $NF}'
+        openssl dgst -sha256 < "$path" | awk '{print $NF}'
     else
         fail "sha256sum, shasum, or openssl is required to verify meshy-dcc"
     fi
@@ -211,42 +238,66 @@ for SOURCE in cdn cdn-cn github; do
         FETCHED="$SOURCE"
         break
     fi
-    echo "Could not download from $SOURCE; trying the next source." >&2
+    printf 'Could not download from %s; trying the next source.\n' "$SOURCE" >&2
 done
 [ -n "$FETCHED" ] || fail "meshy-dcc could not be downloaded from the Meshy CDN (cdn.meshy.ai, cdn.meshy.cn) or GitHub"
 mv -f "$SERVER_TMP" "$INSTALL_DIR/meshy-dcc-server"
 TARGET="$INSTALL_DIR/meshy-dcc"
 mv -f "$CLI_TMP" "$TARGET"
-echo "Installed verified meshy-dcc $REQUESTED_VERSION to $INSTALL_DIR"
+printf 'Installed verified meshy-dcc %s to %s\n' "$REQUESTED_VERSION" "$INSTALL_DIR"
 
 echo "Installing the meshy-dcc Skill for the agents on this computer:"
 "$TARGET" --output human agent-skill --execute \
     || echo "The meshy-dcc Skill was not installed for every agent; run: meshy-dcc agent-skill" >&2
 
 RUN="meshy-dcc"
+# Like the Windows installer, which adds it to the user PATH.
+case "${SHELL:-}" in
+    */zsh) PROFILE="${ZDOTDIR:-$HOME}/.zshrc" ;;
+    */bash) PROFILE="$HOME/.bash_profile" ;;
+    *) PROFILE="" ;;
+esac
+
+# Earlier installers wrote the folder as given. A relative entry is looked up
+# from whatever folder the shell is in, so point it out; the user removes it.
+if [ -n "$PROFILE" ] && [ -f "$PROFILE" ]; then
+    RELATIVE_LINES="$(awk '
+        { line = $0; sub(/^[[:space:]]+/, "", line); sub(/[[:space:]]+$/, "", line) }
+        previous == "# meshy-dcc" && line ~ /^export PATH="[^\/$"][^"]*:\$PATH"$/ { print "  " line }
+        { previous = line }
+    ' "$PROFILE" 2>/dev/null || true)"
+    if [ -n "$RELATIVE_LINES" ]; then
+        printf 'Warning: %s puts a relative folder on PATH, from an earlier install:\n%s\n' \
+            "$PROFILE" "$RELATIVE_LINES" >&2
+        printf 'Remove that line: a relative PATH entry is looked up from whatever folder you are in.\n' >&2
+    fi
+fi
+
 case ":$PATH:" in
     *":$INSTALL_DIR:"*) ;;
     *)
-        # Like the Windows installer, which adds it to the user PATH.
-        case "${SHELL:-}" in
-            */zsh) PROFILE="$HOME/.zshrc" ;;
-            */bash) PROFILE="$HOME/.bash_profile" ;;
-            *) PROFILE="" ;;
-        esac
-        LINE="export PATH=\"$INSTALL_DIR:\$PATH\""
+        # Inside double quotes in the profile only \ " $ and ` are special.
+        ESCAPED_DIR="$(printf '%s\n' "$INSTALL_DIR" | sed 's/[\\"$`]/\\&/g')"
+        LINE="export PATH=\"$ESCAPED_DIR:\$PATH\""
         RUN="$TARGET"
         echo
-        if [ -n "$PROFILE" ]; then
-            if ! grep -qsF "$LINE" "$PROFILE"; then
-                printf '\n# meshy-dcc\n%s\n' "$LINE" >> "$PROFILE"
-                echo "Added $INSTALL_DIR to PATH in $PROFILE."
-            fi
+        if [ -n "$NO_MODIFY_PATH" ] || [ -z "$PROFILE" ]; then
+            printf 'Add %s to PATH to run meshy-dcc from any terminal:\n  %s\n' "$INSTALL_DIR" "$LINE"
+        elif [ -f "$PROFILE" ] && LINE="$LINE" awk '
+            { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
+            $0 == ENVIRON["LINE"] { found = 1; exit }
+            END { exit !found }
+        ' "$PROFILE" 2>/dev/null; then
+            printf '%s is already added to PATH in %s.\n' "$INSTALL_DIR" "$PROFILE"
+        elif { printf '\n# meshy-dcc\n%s\n' "$LINE" >> "$PROFILE"; } 2>/dev/null; then
+            printf 'Added %s to PATH in %s.\n' "$INSTALL_DIR" "$PROFILE"
             echo "Open a new terminal to run meshy-dcc by name."
         else
-            echo "Add $INSTALL_DIR to PATH to run meshy-dcc from any terminal:"
-            echo "  $LINE"
+            # A read-only or missing profile folder: meshy-dcc is installed all the same.
+            printf 'Could not write to %s. Add this line to it to run meshy-dcc from any terminal:\n  %s\n' \
+                "$PROFILE" "$LINE"
         fi
         ;;
 esac
 echo
-echo "Next: run '$RUN ui' to pick the apps to connect."
+printf "Next: run '%s ui' to pick the apps to connect.\n" "$RUN"

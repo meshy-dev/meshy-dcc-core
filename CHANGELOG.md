@@ -3,6 +3,31 @@
 Meshy DCC Core release notes. Crates, the Python wheel and the product share
 one version line.
 
+## Unreleased
+
+### Fixed
+
+- The macOS installer makes a relative `--install-dir` or
+  `MESHY_DCC_INSTALL_DIR`, and a leading `~`, absolute before adding it to
+  PATH, so the line works from any folder; a trailing `/` no longer adds a
+  second line. A relative line left by an earlier install is pointed out, not
+  changed.
+- The PATH line quotes the install folder for the shell: `$`, quotes,
+  backticks and backslashes in it no longer run or break at every shell start,
+  and a folder with `:` or a line break is refused. Messages print the folder
+  as is, and a backslash in it no longer fails the SHA-256 check.
+- A commented-out PATH line no longer counts as already added. When the line
+  is already there, the installer names the file instead of asking for a new
+  terminal.
+- A shell profile that can't be written no longer fails the install; the
+  installer prints the line to add.
+- With `ZDOTDIR` set, the zsh line goes to `$ZDOTDIR/.zshrc`, which zsh reads.
+
+### Added
+
+- `MESHY_DCC_NO_MODIFY_PATH=1`, or `--no-modify-path`, leaves shell profiles
+  unchanged; the installer prints the PATH line instead.
+
 ## 0.2.4 (2026-11-09)
 
 ### Changed
