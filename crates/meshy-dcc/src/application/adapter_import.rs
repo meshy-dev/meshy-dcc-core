@@ -571,8 +571,9 @@ fn run_probe_with_spool_check(
             Err(err) => return Err(tree.stop_with(format!("probe_failed: {err}"))),
         }
     }
-    // Nothing is left to stop, so unregister the probe before reading.
-    drop(tree);
+    // The group is empty, so its ID may be reused and is no longer
+    // signalled; the spool stays registered for cleanup until it is read.
+    tree.group_emptied();
 
     let stdout_text = read_spool(&stdout_path)?;
     let stderr_text = read_spool(&stderr_path)?;
@@ -626,11 +627,20 @@ fn create_spool_file(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
-/// Process group and spool directory of the probe that is running, so a
-/// signal that ends `meshy-dcc` can stop it: the group is not the
-/// terminal's foreground group, so signals from the terminal never reach it.
+/// The probe that is running, so a signal that ends `meshy-dcc` can stop
+/// it: its process group is not the terminal's foreground group, so signals
+/// from the terminal never reach it.
 #[cfg(unix)]
-static RUNNING_PROBE: Mutex<Option<(i32, PathBuf)>> = Mutex::new(None);
+struct RunningProbe {
+    process_group: i32,
+    /// False once the group has been seen empty: its ID may then be reused,
+    /// so it is not signalled again.
+    group_live: bool,
+    spool: PathBuf,
+}
+
+#[cfg(unix)]
+static RUNNING_PROBE: Mutex<Option<RunningProbe>> = Mutex::new(None);
 
 /// Kill the processes of the probe that is running, if any, and remove its
 /// output spool. Called when a signal ends `meshy-dcc`, since exiting skips
@@ -639,14 +649,15 @@ static RUNNING_PROBE: Mutex<Option<(i32, PathBuf)>> = Mutex::new(None);
 pub fn stop_running_probe() {
     #[cfg(unix)]
     {
-        let running = RUNNING_PROBE
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some((group, spool)) = running {
-            // SAFETY: a negative PID signals only the probe's own group.
-            unsafe { libc::kill(-group, libc::SIGKILL) };
-            let _ = std::fs::remove_dir_all(spool);
+        // Hold the lock until the cleanup is done, so a second signal's task
+        // waits here instead of ending the process halfway through it.
+        let mut running = RUNNING_PROBE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(probe) = running.take() {
+            if probe.group_live {
+                // SAFETY: a negative PID signals only the probe's own group.
+                unsafe { libc::kill(-probe.process_group, libc::SIGKILL) };
+            }
+            let _ = std::fs::remove_dir_all(probe.spool);
         }
     }
 }
@@ -658,10 +669,12 @@ pub fn stop_running_probe() {
 ///
 /// Registered once, when the first probe starts, so commands that never run
 /// a probe keep their own handling of these signals (the in-process gateway
-/// drains on SIGTERM). Once the probe is stopped, the signal's default action
-/// is restored and the signal raised again, so `meshy-dcc` ends exactly as it
-/// would have without a probe. Needs a Tokio runtime; without one, nothing is
-/// registered.
+/// drains on SIGTERM). A signal `meshy-dcc` was started with set to be
+/// ignored, as `nohup` and the background jobs of non-interactive shells
+/// leave SIGHUP and SIGQUIT, is not registered and stays ignored. Once the
+/// probe is stopped, the signal's default action is restored and the signal
+/// raised again, so `meshy-dcc` ends exactly as it would have without a
+/// probe. Needs a Tokio runtime; without one, nothing is registered.
 #[cfg(unix)]
 fn stop_running_probe_on_termination_signals() {
     use tokio::signal::unix::{SignalKind, signal};
@@ -677,6 +690,9 @@ fn stop_running_probe_on_termination_signals() {
             SignalKind::quit(),
             SignalKind::terminate(),
         ] {
+            if signal_is_ignored(kind.as_raw_value()) {
+                continue;
+            }
             let Ok(mut received) = signal(kind) else {
                 continue;
             };
@@ -694,6 +710,17 @@ fn stop_running_probe_on_termination_signals() {
             });
         }
     });
+}
+
+/// Whether `signal` is currently set to be ignored. A failed query counts as
+/// not ignored.
+#[cfg(unix)]
+fn signal_is_ignored(signal: i32) -> bool {
+    let mut current = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
+    // SAFETY: a null new action only reads the current one into `current`.
+    let queried = unsafe { libc::sigaction(signal, std::ptr::null(), current.as_mut_ptr()) } == 0;
+    // SAFETY: zero-initialised, and filled in by a successful query.
+    queried && unsafe { current.assume_init() }.sa_sigaction == libc::SIG_IGN
 }
 
 /// A probe interpreter and every process it starts inside its own process
@@ -718,8 +745,11 @@ impl ProbeChildTree {
             .spawn()
             .map_err(|err| format!("interpreter_not_launchable: {err}"))?;
         let process_group = child.id() as i32;
-        *RUNNING_PROBE.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some((process_group, spool.to_path_buf()));
+        *RUNNING_PROBE.lock().unwrap_or_else(PoisonError::into_inner) = Some(RunningProbe {
+            process_group,
+            group_live: true,
+            spool: spool.to_path_buf(),
+        });
         Ok(Self {
             child,
             process_group,
@@ -758,6 +788,23 @@ impl ProbeChildTree {
             Err(err) => Err(tree.stop_with(err)),
         }
     }
+
+    /// Record that the group has been seen empty, so `stop_running_probe`
+    /// no longer signals its ID but still removes the spool.
+    #[cfg(unix)]
+    fn group_emptied(&self) {
+        let mut running = RUNNING_PROBE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(probe) = running
+            .as_mut()
+            .filter(|probe| probe.process_group == self.process_group)
+        {
+            probe.group_live = false;
+        }
+    }
+
+    /// The Job Object needs no bookkeeping once it is empty.
+    #[cfg(windows)]
+    fn group_emptied(&self) {}
 
     /// Stop the tree and return `reason`, prefixed with
     /// `probe_cleanup_unconfirmed` when the tree may still be running.
@@ -853,7 +900,7 @@ impl Drop for ProbeChildTree {
         // Unregister only this probe, never one that started later.
         if running
             .as_ref()
-            .is_some_and(|(group, _)| *group == self.process_group)
+            .is_some_and(|probe| probe.process_group == self.process_group)
         {
             *running = None;
         }

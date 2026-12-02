@@ -310,26 +310,10 @@ fn process_start(pid: &str) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
-/// Start doctor on a probe whose import records the interpreter and a helper
-/// and then hangs, send doctor `signal` (a `kill` signal name), and return how
-/// doctor exited once the probe's processes and its output spool are gone.
-/// The probe runs outside the terminal's process group, so a signal the
-/// terminal sends (Ctrl-C, a closed window) would never reach it on its own.
+/// Probe import that records the interpreter and a helper holding its
+/// output, then hangs.
 #[cfg(unix)]
-fn signal_doctor_during_probe(signal: &str) -> Option<std::process::ExitStatus> {
-    use std::time::{Duration, Instant};
-
-    let Some(python) = real_python() else {
-        eprintln!("skipping: no python interpreter available");
-        return None;
-    };
-
-    let site = TempDir::new().unwrap();
-    let package = site.path().join("meshy_dcc_sigprobe");
-    std::fs::create_dir_all(&package).unwrap();
-    std::fs::write(
-        package.join("__init__.py"),
-        r#"import os, subprocess, sys, time
+const HANGING_PROBE: &str = r#"import os, subprocess, sys, time
 helper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], stdin=subprocess.DEVNULL)
 records = os.environ["MESHY_DCC_TEST_PROBE_RECORDS"]
 with open(records + ".tmp", "w") as handle:
@@ -338,100 +322,189 @@ with open(records + ".tmp", "w") as handle:
         handle.write("%d %s\n" % (pid, start.strip()))
 os.rename(records + ".tmp", records)
 time.sleep(60)
-"#,
-    )
-    .unwrap();
-    let records = site.path().join("records");
-    // The probe's spool goes under the temporary directory; an empty one
-    // this test owns shows whether it is removed.
-    let temp_root = TempDir::new().unwrap();
+"#;
 
-    let port = unused_loopback_port();
-    let port_s = port.to_string();
-    let registry = TempDir::new().unwrap();
-    let registry_s = registry.path().to_string_lossy().to_string();
-    let profiles = NamedTempFile::new().unwrap();
-    let profiles_s = profiles.path().to_string_lossy().to_string();
+/// Probe import that records the interpreter and finishes two seconds later,
+/// long enough for a signal to arrive while it runs.
+#[cfg(unix)]
+const FINISHING_PROBE: &str = r#"import os, subprocess, time
+records = os.environ["MESHY_DCC_TEST_PROBE_RECORDS"]
+start = subprocess.check_output(["ps", "-o", "lstart=", "-p", str(os.getpid())], universal_newlines=True)
+with open(records + ".tmp", "w") as handle:
+    handle.write("%d %s\n" % (os.getpid(), start.strip()))
+os.rename(records + ".tmp", records)
+time.sleep(2)
+"#;
 
-    let mut doctor = cli_command()
-        .args([
-            "--output",
-            "json",
-            "doctor",
-            "--registry-dir",
-            &registry_s,
-            "--gateway-port",
-            &port_s,
-            "--adapter-python",
-            &format!("sigprobe={python}"),
-        ])
-        .env("MESHY_DCC_REGISTRY_DIR", &registry_s)
-        .env("MESHY_DCC_GATEWAY_PROFILES_FILE", &profiles_s)
-        .env("PYTHONPATH", site.path())
-        .env("MESHY_DCC_TEST_PROBE_RECORDS", &records)
-        .env("TMPDIR", temp_root.path())
-        .env_remove("MESHY_DCC_PYTHON_EXECUTABLE")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+/// Doctor running one adapter probe. The probe runs outside the terminal's
+/// process group, so a signal the terminal sends (Ctrl-C, a closed window)
+/// would never reach it on its own.
+#[cfg(unix)]
+struct ProbingDoctor {
+    doctor: std::process::Child,
+    /// PID and `ps` start time of each process the probe recorded.
+    probe: Vec<(String, String)>,
+    /// The temporary directory doctor's probe spool goes under.
+    temp_root: TempDir,
+    _site: TempDir,
+    _registry: TempDir,
+    _profiles: NamedTempFile,
+}
 
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !records.exists() {
-        if Instant::now() >= deadline || doctor.try_wait().unwrap().is_some() {
-            let _ = doctor.kill();
-            panic!("the probe never started its helper");
+#[cfg(unix)]
+impl ProbingDoctor {
+    /// Start doctor on a probe running `probe_body`, with each listed signal
+    /// set to its disposition (`SIG_DFL` or `SIG_IGN`) and core dumps off,
+    /// and return once the probe has recorded its processes.
+    fn start(probe_body: &str, dispositions: &[(i32, libc::sighandler_t)]) -> Option<Self> {
+        use std::os::unix::process::CommandExt;
+        use std::time::{Duration, Instant};
+
+        let Some(python) = real_python() else {
+            eprintln!("skipping: no python interpreter available");
+            return None;
+        };
+        let site = TempDir::new().unwrap();
+        let package = site.path().join("meshy_dcc_sigprobe");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("__init__.py"), probe_body).unwrap();
+        let records = site.path().join("records");
+        let temp_root = TempDir::new().unwrap();
+        let port_s = unused_loopback_port().to_string();
+        let registry = TempDir::new().unwrap();
+        let registry_s = registry.path().to_string_lossy().to_string();
+        let profiles = NamedTempFile::new().unwrap();
+        let profiles_s = profiles.path().to_string_lossy().to_string();
+
+        let mut command = cli_command();
+        command
+            .args([
+                "--output",
+                "json",
+                "doctor",
+                "--registry-dir",
+                &registry_s,
+                "--gateway-port",
+                &port_s,
+                "--adapter-python",
+                &format!("sigprobe={python}"),
+            ])
+            .env("MESHY_DCC_REGISTRY_DIR", &registry_s)
+            .env("MESHY_DCC_GATEWAY_PROFILES_FILE", &profiles_s)
+            .env("PYTHONPATH", site.path())
+            .env("MESHY_DCC_TEST_PROBE_RECORDS", &records)
+            .env("TMPDIR", temp_root.path())
+            .env_remove("MESHY_DCC_PYTHON_EXECUTABLE")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let dispositions = dispositions.to_vec();
+        // SAFETY: only async-signal-safe calls run between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                for &(signal, disposition) in &dispositions {
+                    libc::signal(signal, disposition);
+                }
+                let no_core = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                libc::setrlimit(libc::RLIMIT_CORE, &no_core);
+                Ok(())
+            });
         }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let probe: Vec<(String, String)> = std::fs::read_to_string(&records)
-        .unwrap()
-        .lines()
-        .map(|line| {
-            let (pid, start) = line.split_once(' ').unwrap();
-            (pid.to_string(), start.to_string())
+        let mut doctor = command.spawn().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !records.exists() {
+            if Instant::now() >= deadline || doctor.try_wait().unwrap().is_some() {
+                let _ = doctor.kill();
+                panic!("the probe never recorded its processes");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let probe = std::fs::read_to_string(&records)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let (pid, start) = line.split_once(' ').unwrap();
+                (pid.to_string(), start.to_string())
+            })
+            .collect();
+        Some(Self {
+            doctor,
+            probe,
+            temp_root,
+            _site: site,
+            _registry: registry,
+            _profiles: profiles,
         })
-        .collect();
-    assert_eq!(probe.len(), 2, "interpreter and helper are recorded");
+    }
 
-    let sent = std::process::Command::new("kill")
-        .args([&format!("-{signal}"), &doctor.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(sent.success());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        if let Some(status) = doctor.try_wait().unwrap() {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = doctor.kill();
-            panic!("doctor did not exit after SIG{signal}");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    fn send(&self, signal: i32) {
+        // SAFETY: `kill` only signals the doctor process this test started.
+        let sent = unsafe { libc::kill(self.doctor.id() as i32, signal) };
+        assert_eq!(sent, 0, "signal {signal} could not be sent");
+    }
 
-    let deadline = Instant::now() + Duration::from_secs(2);
-    for (pid, start) in &probe {
-        while process_start(pid) == *start {
+    /// Wait for doctor to exit and return its status and stdout.
+    fn wait(&mut self) -> (std::process::ExitStatus, String) {
+        use std::io::Read;
+        use std::time::{Duration, Instant};
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = self.doctor.try_wait().unwrap() {
+                break status;
+            }
             if Instant::now() >= deadline {
-                let _ = std::process::Command::new("kill")
-                    .args(["-KILL", pid])
-                    .status();
-                panic!("probe process {pid} outlived doctor after SIG{signal}");
+                let _ = self.doctor.kill();
+                panic!("doctor did not exit");
             }
             std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut stdout = String::new();
+        if let Some(mut pipe) = self.doctor.stdout.take() {
+            let _ = pipe.read_to_string(&mut stdout);
         }
+        (status, stdout)
     }
-    let leftovers: Vec<_> = std::fs::read_dir(temp_root.path())
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .collect();
-    assert!(
-        leftovers.is_empty(),
-        "the probe's spool outlived doctor after SIG{signal}: {leftovers:?}"
-    );
+
+    /// Assert that the probe's processes and its output spool are gone.
+    fn assert_probe_gone(&self, context: &str) {
+        use std::time::{Duration, Instant};
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for (pid, start) in &self.probe {
+            while process_start(pid) == *start {
+                if Instant::now() >= deadline {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-KILL", pid])
+                        .status();
+                    panic!("probe process {pid} outlived doctor after {context}");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(self.temp_root.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "the probe's spool outlived doctor after {context}: {leftovers:?}"
+        );
+    }
+}
+
+/// Send doctor `signal` while its probe hangs, and return how doctor exited
+/// once the probe's processes and spool are gone.
+#[cfg(unix)]
+fn signal_doctor_during_probe(signal: i32) -> Option<std::process::ExitStatus> {
+    let mut doctor = ProbingDoctor::start(HANGING_PROBE, &[(signal, libc::SIG_DFL)])?;
+    doctor.send(signal);
+    let (status, _) = doctor.wait();
+    doctor.assert_probe_gone(&format!("signal {signal}"));
     Some(status)
 }
 
@@ -439,7 +512,7 @@ time.sleep(60)
 #[cfg(unix)]
 #[test]
 fn interrupting_doctor_stops_the_running_adapter_probe() {
-    let Some(status) = signal_doctor_during_probe("INT") else {
+    let Some(status) = signal_doctor_during_probe(libc::SIGINT) else {
         return;
     };
     assert_eq!(status.code(), Some(5), "SIGINT exits with Cancelled");
@@ -452,10 +525,22 @@ fn interrupting_doctor_stops_the_running_adapter_probe() {
 fn hanging_up_on_doctor_stops_the_running_adapter_probe() {
     use std::os::unix::process::ExitStatusExt;
 
-    let Some(status) = signal_doctor_during_probe("HUP") else {
+    let Some(status) = signal_doctor_during_probe(libc::SIGHUP) else {
         return;
     };
     assert_eq!(status.signal(), Some(libc::SIGHUP), "{status:?}");
+}
+
+/// Ctrl-\ stops the running probe, and doctor still ends by the signal.
+#[cfg(unix)]
+#[test]
+fn quitting_doctor_stops_the_running_adapter_probe() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let Some(status) = signal_doctor_during_probe(libc::SIGQUIT) else {
+        return;
+    };
+    assert_eq!(status.signal(), Some(libc::SIGQUIT), "{status:?}");
 }
 
 /// SIGTERM stops the running probe, and doctor still ends by the signal.
@@ -464,10 +549,61 @@ fn hanging_up_on_doctor_stops_the_running_adapter_probe() {
 fn terminating_doctor_stops_the_running_adapter_probe() {
     use std::os::unix::process::ExitStatusExt;
 
-    let Some(status) = signal_doctor_during_probe("TERM") else {
+    let Some(status) = signal_doctor_during_probe(libc::SIGTERM) else {
         return;
     };
     assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
+}
+
+/// Two signals arriving together still leave nothing behind: the second
+/// waits for the first one's cleanup instead of ending doctor halfway.
+#[cfg(unix)]
+#[test]
+fn two_signals_at_once_still_stop_the_probe_and_remove_its_spool() {
+    use std::os::unix::process::ExitStatusExt;
+
+    for round in 0..3 {
+        let Some(mut doctor) = ProbingDoctor::start(
+            HANGING_PROBE,
+            &[
+                (libc::SIGHUP, libc::SIG_DFL),
+                (libc::SIGTERM, libc::SIG_DFL),
+            ],
+        ) else {
+            return;
+        };
+        doctor.send(libc::SIGHUP);
+        doctor.send(libc::SIGTERM);
+        let (status, _) = doctor.wait();
+        assert!(
+            matches!(status.signal(), Some(libc::SIGHUP | libc::SIGTERM)),
+            "round {round}: {status:?}"
+        );
+        doctor.assert_probe_gone(&format!("SIGHUP and SIGTERM, round {round}"));
+    }
+}
+
+/// A signal doctor was started with set to be ignored, as under `nohup`,
+/// stays ignored while a probe runs: doctor finishes the probe and exits 0.
+#[cfg(unix)]
+#[test]
+fn doctor_keeps_ignoring_signals_it_was_started_to_ignore() {
+    for signal in [libc::SIGHUP, libc::SIGQUIT, libc::SIGTERM] {
+        let Some(mut doctor) = ProbingDoctor::start(FINISHING_PROBE, &[(signal, libc::SIG_IGN)])
+        else {
+            return;
+        };
+        doctor.send(signal);
+        let (status, stdout) = doctor.wait();
+        assert_eq!(status.code(), Some(0), "signal {signal}: {status:?}");
+        let value: serde_json::Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|err| panic!("signal {signal}: doctor did not emit JSON: {err}"));
+        assert_eq!(
+            value["adapter_imports"]["probes"][0]["status"], "ok",
+            "signal {signal}: {value}"
+        );
+        doctor.assert_probe_gone(&format!("an ignored signal {signal}"));
+    }
 }
 
 /// Every file under `dir` (relative path -> bytes), to prove doctor changed nothing.
