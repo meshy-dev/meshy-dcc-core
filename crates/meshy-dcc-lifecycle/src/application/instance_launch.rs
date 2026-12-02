@@ -12,7 +12,8 @@
 //! * process creation is never reported as readiness;
 //! * one operation ID spans launch, registration, bootstrap, and readiness;
 //! * an instance bound to another project is reported, never reused;
-//! * a second identical request converges instead of launching a second host;
+//! * a second identical request converges instead of launching a second host,
+//!   also while the first host is still starting and has not registered;
 //! * an instance that accepted a stop is waited out, never reused.
 
 use anyhow::Context;
@@ -20,6 +21,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use meshy_dcc_transport::discovery::service_identity::{
+    running_process_started_at, system_time_to_unix_secs,
+};
 use meshy_dcc_transport::discovery::types::ServiceEntry;
 use serde_json::{Value, json};
 
@@ -244,7 +248,9 @@ async fn run_start_instance(
 
     // ── Stage: reuse / convergence ──────────────────────────────────────────
     // An instance that accepted a stop still looks live until its host exits;
-    // wait that out, then launch a fresh host instead of adopting it.
+    // wait that out, then launch a fresh host instead of adopting it. A host
+    // an earlier launch started but that has not registered yet is waited for
+    // too, instead of spawning a second one.
     let reuse = loop {
         let reuse = find_reusable(
             &request.registry_dir,
@@ -253,12 +259,14 @@ async fn run_start_instance(
             &store,
             request.instance_id.as_deref(),
         )?;
-        if !matches!(reuse, Reuse::Stopping(_)) || started.elapsed() >= request.timeout {
+        if !matches!(reuse, Reuse::Stopping(_) | Reuse::PendingOwner(_))
+            || started.elapsed() >= request.timeout
+        {
             break reuse;
         }
         tokio::time::sleep(request.interval.max(Duration::from_millis(50))).await;
     };
-    let (entry, reused, attempts, converged) = match reuse {
+    let (entry, reused, attempts, converged, bind_owner) = match reuse {
         Reuse::Stopping(stopping) => {
             return Ok(report.failure(
                 LaunchStage::Reuse,
@@ -283,16 +291,42 @@ async fn run_start_instance(
                 json!({ "candidates": candidates, "launch_plan": plan.summary() }),
             ));
         }
+        Reuse::PendingOwner(pending) => {
+            let mut value = report.failure(
+                LaunchStage::Reuse,
+                BlockingState::AdapterBootstrap,
+                format!(
+                    "{dcc_type} launched by operation {} (pid {}) is still running but has not \
+                     registered within {:?}; refusing to spawn a second host. Wait for it to \
+                     finish starting, or ask the user to close it",
+                    pending.operation_id,
+                    pending.pid.unwrap_or_default(),
+                    request.timeout
+                ),
+                json!({
+                    "pending_operation": operation_summary(&pending),
+                    "launch_plan": plan.summary(),
+                }),
+            );
+            value["converged_on_operation_id"] = Value::String(pending.operation_id);
+            return Ok(value);
+        }
         Reuse::Instance {
             entry,
             owning_operation,
+            launched_by_owner,
         } => {
-            let converged = owning_operation
+            // A row can match on its project binding alone, so only an owner
+            // that launched the selected row is converged on, claimed, or lends
+            // its ownership. An observation never replaces a recorded owner.
+            let bind_owner = owning_operation.is_none();
+            let owner = owning_operation.filter(|_| launched_by_owner);
+            let converged = owner
                 .as_ref()
                 .map(|owner| owner.operation_id.clone())
                 .filter(|id| id != &operation_id);
             operation.launched = false;
-            operation.owned = owning_operation.as_ref().is_some_and(|owner| {
+            operation.owned = owner.as_ref().is_some_and(|owner| {
                 owner.owned
                     && match (&operation.management, &owner.management) {
                         (Some(caller), Some(original)) => caller.owner == original.owner,
@@ -301,7 +335,10 @@ async fn run_start_instance(
                     }
             });
             operation.pid = entry.pid.or(entry.host_pid);
-            (entry, true, 1, Some(converged))
+            if let Some(owner) = owner.filter(|owner| owner.operation_id != operation_id) {
+                claim_late_registration(&store, &owner.operation_id, &entry)?;
+            }
+            (entry, true, 1, Some(converged), bind_owner)
         }
         Reuse::None => {
             // ── Stage: launch ───────────────────────────────────────────────
@@ -370,13 +407,20 @@ async fn run_start_instance(
                 value["owned"] = Value::Bool(true);
                 return Ok(value);
             };
-            (entry, false, registration.attempts, None)
+            (entry, false, registration.attempts, None, true)
+        }
+    };
+    let persist = |operation: &LifecycleOperation| {
+        if bind_owner {
+            store.save(operation)
+        } else {
+            store.save_unbound(operation)
         }
     };
 
     operation.instance_id = Some(entry.instance_id.to_string());
     operation.touch();
-    store.save(&operation)?;
+    persist(&operation)?;
 
     // ── Stage: readiness ────────────────────────────────────────────────────
     let mut readiness = None;
@@ -424,7 +468,7 @@ async fn run_start_instance(
 
     operation.blocking_state = Some(blocking.as_str().to_string());
     operation.touch();
-    store.save(&operation)?;
+    persist(&operation)?;
 
     let mut value = report.terminal(
         &entry,
@@ -545,9 +589,13 @@ pub fn owned_operation_for(
 #[allow(clippy::large_enum_variant)]
 enum Reuse {
     None,
+    /// An owned launch whose host is still running but has not registered.
+    PendingOwner(LifecycleOperation),
     Instance {
         entry: ServiceEntry,
         owning_operation: Option<LifecycleOperation>,
+        /// `owning_operation` launched the process behind `entry`.
+        launched_by_owner: bool,
     },
     Ambiguous(Vec<String>),
     /// Project instances that accepted a stop and have not exited yet.
@@ -565,29 +613,37 @@ fn find_reusable(
     instance_hint: Option<&str>,
 ) -> anyhow::Result<Reuse> {
     let entries = local_instance::select_entries(registry_dir, Some(dcc_type), instance_hint)?;
-    if entries.is_empty() {
-        return Ok(Reuse::None);
-    }
     let owning_operation = store.find_owned(dcc_type, project)?;
-    let owned_id = owning_operation
-        .as_ref()
-        .map(|operation| operation.operation_id.as_str());
-    let owned_pid = owning_operation
-        .as_ref()
-        .and_then(|operation| operation.pid);
+    let launch_pid = owning_operation.as_ref().and_then(running_launch_pid);
+    let launched_by_owner = |entry: &ServiceEntry| {
+        owning_operation
+            .as_ref()
+            .is_some_and(|owner| launched_by(entry, owner, launch_pid))
+    };
 
     let matched: Vec<ServiceEntry> = entries
         .into_iter()
         .filter(|entry| {
             !has_contradictory_project(entry, project)
-                && (entry_metadata(entry, OPERATION_METADATA_KEYS)
-                    .is_some_and(|id| Some(id) == owned_id)
-                    || owned_pid
-                        .is_some_and(|pid| entry.pid == Some(pid) || entry.host_pid == Some(pid))
+                && (launched_by_owner(entry)
                     || entry_project(entry).is_some_and(|bound| same_path(&bound, project)))
         })
         .collect();
     if matched.is_empty() {
+        // An owned launch is still starting while its process runs and has
+        // not registered. Checked only after matching rows, so a late
+        // registration is claimed rather than waited for; a host that
+        // registered under another project is not starting any more.
+        let pending = owning_operation
+            .as_ref()
+            .filter(|owner| owner.owned && owner.instance_id.is_none() && launch_pid.is_some());
+        if let Some(pending) = pending
+            && !local_instance::select_entries(registry_dir, Some(dcc_type), None)?
+                .iter()
+                .any(launched_by_owner)
+        {
+            return Ok(Reuse::PendingOwner(pending.clone()));
+        }
         return Ok(Reuse::None);
     }
     let stopping: Vec<String> = matched
@@ -628,10 +684,66 @@ fn find_reusable(
         ));
     }
     let entry = pool.remove(0);
+    let launched_by_owner = launched_by_owner(&entry);
     Ok(Reuse::Instance {
         entry,
         owning_operation,
+        launched_by_owner,
     })
+}
+
+/// Seconds a process start time may trail the record of its pid. Covers
+/// clock rounding; a process that started later only reuses the pid.
+const PID_RECORD_SLACK_SECS: u64 = 2;
+
+/// The pid `operation` recorded, while that process still runs. A running
+/// process that started after the operation was last recorded only reuses
+/// the pid of a process that is gone.
+fn running_launch_pid(operation: &LifecycleOperation) -> Option<u32> {
+    let pid = operation.pid?;
+    let started = system_time_to_unix_secs(running_process_started_at(pid)?)?;
+    (started
+        <= operation
+            .updated_at_unix
+            .saturating_add(PID_RECORD_SLACK_SECS))
+    .then_some(pid)
+}
+
+/// Whether `entry` is the host `operation` launched: its row names the
+/// operation, or its process is the one the operation recorded
+/// (`launch_pid`, from [`running_launch_pid`]).
+fn launched_by(
+    entry: &ServiceEntry,
+    operation: &LifecycleOperation,
+    launch_pid: Option<u32>,
+) -> bool {
+    entry_metadata(entry, OPERATION_METADATA_KEYS) == Some(operation.operation_id.as_str())
+        || launch_pid.is_some_and(|pid| entry.pid == Some(pid) || entry.host_pid == Some(pid))
+}
+
+/// Record a late registration on the owned launch that started it, so the
+/// guarded stop path can reach the instance. Reloads first: the launch's own
+/// caller may have updated the record since this request read it.
+fn claim_late_registration(
+    store: &LifecycleStore,
+    operation_id: &str,
+    entry: &ServiceEntry,
+) -> anyhow::Result<()> {
+    let Some(mut owner) = store.load(operation_id)? else {
+        return Ok(());
+    };
+    if !owner.owned || owner.instance_id.is_some() {
+        return Ok(());
+    }
+    owner.instance_id = Some(entry.instance_id.to_string());
+    owner.pid = owner.pid.or(entry.pid).or(entry.host_pid);
+    owner.blocking_state = Some(
+        classify_blocking_state(&entry.metadata)
+            .as_str()
+            .to_string(),
+    );
+    owner.touch();
+    store.save(&owner)
 }
 
 // ── Registration wait ──────────────────────────────────────────────────────

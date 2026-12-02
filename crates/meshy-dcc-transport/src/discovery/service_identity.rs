@@ -1,0 +1,137 @@
+//! Process identity and lineage envelope for registry rows.
+//!
+//! A [`ServiceEntry`](super::types::ServiceEntry) identifies a service by
+//! `(dcc_type, instance_id)` and carries the owner `pid`, but nothing explains
+//! where a row came from: whether two rows belong to the same launch, whether a
+//! row is the real DCC host or a wrapper around it, and when the process
+//! started as opposed to when it registered.
+//!
+//! The types here are the additive envelope that answers those questions. Every
+//! part is optional and skipped when unset, so rows written by adapters that
+//! predate the envelope keep their exact current wire shape, and readers built
+//! before the envelope keep working unchanged.
+
+use std::fmt;
+use std::str::FromStr;
+use std::time::{Duration, SystemTime};
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sysinfo::{Pid, ProcessStatus, ProcessesToUpdate, System};
+
+/// Role of the process that owns a registry row.
+///
+/// Serialised as a plain string (`"host"` / `"launcher"` / `"sidecar"`). The
+/// three known roles match case-insensitively; any other value deserialises
+/// into [`ServiceRole::Custom`] and round-trips verbatim — only surrounding
+/// whitespace is trimmed. A newer producer publishing `"Gateway-Sidecar"`
+/// therefore never makes an older reader fail or silently rewrite the row.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ServiceRole {
+    /// The DCC application process itself (embedded adapter / plugin).
+    Host,
+    /// A wrapper that starts other processes and may exit before them.
+    Launcher,
+    /// A helper process that watches a DCC host on its behalf.
+    Sidecar,
+    /// Any other role; preserved verbatim for forward compatibility.
+    Custom(String),
+}
+
+impl ServiceRole {
+    /// Wire value of this role.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Host => "host",
+            Self::Launcher => "launcher",
+            Self::Sidecar => "sidecar",
+            Self::Custom(value) => value.as_str(),
+        }
+    }
+}
+
+/// Map a raw role string onto a variant.
+///
+/// Known roles are matched on the trimmed, lowercased value so producers can
+/// spell them however they like. Everything else keeps its original spelling,
+/// which is what makes a producer-defined role survive a registry round-trip
+/// unchanged.
+fn from_raw(raw: &str) -> ServiceRole {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "host" => ServiceRole::Host,
+        "launcher" => ServiceRole::Launcher,
+        "sidecar" => ServiceRole::Sidecar,
+        _ => ServiceRole::Custom(trimmed.to_string()),
+    }
+}
+
+impl From<&str> for ServiceRole {
+    fn from(raw: &str) -> Self {
+        from_raw(raw)
+    }
+}
+
+impl From<String> for ServiceRole {
+    fn from(raw: String) -> Self {
+        from_raw(&raw)
+    }
+}
+
+impl FromStr for ServiceRole {
+    type Err = std::convert::Infallible;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Ok(Self::from(raw))
+    }
+}
+
+impl fmt::Display for ServiceRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for ServiceRole {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ServiceRole {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::from(raw))
+    }
+}
+
+/// Seconds since the Unix epoch, for JSON projections that must stay
+/// platform-neutral (the std `SystemTime` serde shape is Rust-specific).
+#[must_use]
+pub fn system_time_to_unix_secs(time: SystemTime) -> Option<u64> {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_secs())
+}
+
+/// When the running process `pid` started, at one-second resolution.
+///
+/// `None` when no such process is running, including a zombie that has exited
+/// but was not reaped yet. Comparing the result with the time a pid was
+/// recorded tells the recorded process apart from a later one that reuses its
+/// id.
+#[must_use]
+pub fn running_process_started_at(pid: u32) -> Option<SystemTime> {
+    let pid = Pid::from_u32(pid);
+    let mut system = System::new();
+    system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+    let process = system.process(pid)?;
+    if process.status() == ProcessStatus::Zombie {
+        return None;
+    }
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(process.start_time()))
+}
+
+#[cfg(test)]
+#[path = "service_identity_tests.rs"]
+mod tests;

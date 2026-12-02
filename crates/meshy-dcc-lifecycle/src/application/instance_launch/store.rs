@@ -45,16 +45,7 @@ impl LifecycleStore {
 
     /// Persist `operation` and bind it to its `dcc_type|project` key.
     pub fn save(&self, operation: &LifecycleOperation) -> anyhow::Result<()> {
-        std::fs::create_dir_all(&self.dir)
-            .with_context(|| format!("creating lifecycle dir {}", self.dir.display()))?;
-        let path = self.operation_path(&operation.operation_id);
-        let encoded =
-            serde_json::to_string_pretty(operation).context("encoding lifecycle operation")?;
-        let mut staging = tempfile::NamedTempFile::new_in(&self.dir)?;
-        std::io::Write::write_all(&mut staging, encoded.as_bytes())?;
-        staging
-            .persist(&path)
-            .with_context(|| format!("writing lifecycle operation {}", path.display()))?;
+        self.save_unbound(operation)?;
 
         // Configuration and stop receipts must not replace the original launch owner.
         if operation
@@ -78,6 +69,24 @@ impl LifecycleStore {
             operation.operation_id.clone(),
         );
         self.write_index(&index)?;
+        Ok(())
+    }
+
+    /// Persist `operation` without touching the owning-operation index.
+    ///
+    /// A request that converges on an existing instance only observes it; it
+    /// must not replace the operation that owns the launched process.
+    pub fn save_unbound(&self, operation: &LifecycleOperation) -> anyhow::Result<()> {
+        std::fs::create_dir_all(&self.dir)
+            .with_context(|| format!("creating lifecycle dir {}", self.dir.display()))?;
+        let path = self.operation_path(&operation.operation_id);
+        let encoded =
+            serde_json::to_string_pretty(operation).context("encoding lifecycle operation")?;
+        let mut staging = tempfile::NamedTempFile::new_in(&self.dir)?;
+        std::io::Write::write_all(&mut staging, encoded.as_bytes())?;
+        staging
+            .persist(&path)
+            .with_context(|| format!("writing lifecycle operation {}", path.display()))?;
         Ok(())
     }
 
@@ -175,7 +184,11 @@ impl LifecycleStore {
         std::fs::create_dir_all(&self.dir)
             .with_context(|| format!("creating lifecycle dir {}", self.dir.display()))?;
         let encoded = serde_json::to_string_pretty(index).context("encoding lifecycle index")?;
-        std::fs::write(self.index_path(), encoded)
+        // Readers do not take the index lock, so never expose a partial file.
+        let mut staging = tempfile::NamedTempFile::new_in(&self.dir)?;
+        std::io::Write::write_all(&mut staging, encoded.as_bytes())?;
+        staging
+            .persist(self.index_path())
             .with_context(|| format!("writing lifecycle index {}", self.index_path().display()))?;
         Ok(())
     }
