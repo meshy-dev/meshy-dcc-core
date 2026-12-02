@@ -27,7 +27,7 @@ use uuid::Uuid;
 mod error;
 pub use error::{CatalogError, CatalogValidationError};
 mod validation;
-pub use validation::{validate_catalog_entries, validate_entry};
+pub use validation::{validate_catalog_entries, validate_entry, validate_local_catalog_entries};
 
 // ── types ─────────────────────────────────────────────────────────────────────
 
@@ -411,6 +411,63 @@ pub fn load_from_file(path: impl AsRef<Path>) -> Result<Vec<CatalogEntry>, Catal
     let text = std::fs::read_to_string(path)
         .map_err(|e| CatalogError::Io(path.display().to_string(), e))?;
     load_from_str(&text)
+}
+
+/// Load a catalog file that must exist and hold exactly one entry list.
+///
+/// [`load_from_file`] reads a missing file, or a document whose list key is
+/// misspelled, as an empty catalog. A catalog the operator names must not
+/// shrink to nothing that way, so here a missing or unreadable file, a
+/// document that is not a mapping, and one without exactly one `entries`,
+/// `items` or `skills` list are errors.
+pub fn load_strict_from_file(path: impl AsRef<Path>) -> Result<Vec<CatalogEntry>, CatalogError> {
+    let path = path.as_ref();
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| CatalogError::Io(path.display().to_string(), e))?;
+    load_strict_from_str(&text)
+}
+
+/// [`load_strict_from_file`] for text that is already read.
+pub fn load_strict_from_str(text: &str) -> Result<Vec<CatalogEntry>, CatalogError> {
+    const LIST_KEYS: [&str; 3] = ["entries", "items", "skills"];
+    let lists: Option<Vec<bool>> = match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(document) => document.as_object().map(|object| {
+            object
+                .iter()
+                .filter(|(key, _)| LIST_KEYS.contains(&key.as_str()))
+                .map(|(_, value)| value.is_array())
+                .collect()
+        }),
+        Err(_) => {
+            let document: serde_yaml_ng::Value =
+                serde_yaml_ng::from_str(text).map_err(|e| CatalogError::Parse(e.to_string()))?;
+            untag_yaml(&document).as_mapping().map(|mapping| {
+                mapping
+                    .iter()
+                    .filter(|(key, _)| {
+                        untag_yaml(key)
+                            .as_str()
+                            .is_some_and(|key| LIST_KEYS.contains(&key))
+                    })
+                    .map(|(_, value)| untag_yaml(value).is_sequence())
+                    .collect()
+            })
+        }
+    };
+    if !matches!(lists.as_deref(), Some([true])) {
+        return Err(CatalogError::Invalid(
+            "a catalog needs exactly one entries, items or skills list".into(),
+        ));
+    }
+    load_from_str(text)
+}
+
+/// The value under any YAML tags (`!tag value`), which the typed parser ignores.
+fn untag_yaml(mut value: &serde_yaml_ng::Value) -> &serde_yaml_ng::Value {
+    while let serde_yaml_ng::Value::Tagged(tagged) = value {
+        value = &tagged.value;
+    }
+    value
 }
 
 /// Parse catalog entries from a JSON or YAML string.
@@ -1491,6 +1548,59 @@ entries:
             assert!(
                 entry.install.is_none(),
                 "{name} must not advertise automatic installation before an artifact is published"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_loading_refuses_what_lenient_loading_reads_as_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.yml");
+        assert!(load_from_file(&missing).unwrap().is_empty());
+        assert!(matches!(
+            load_strict_from_file(&missing),
+            Err(CatalogError::Io(_, _))
+        ));
+        for text in [
+            "{}",
+            r#"{"version": "1"}"#,
+            r#"{"version": "1", "entires": [{"name": "a", "description": "b"}]}"#,
+            r#"{"entries": null}"#,
+            r#"{"entries": {"name": "a", "description": "b"}}"#,
+            r#"["1", [{"name": "a", "description": "b"}]]"#,
+            "version: \"1\"\n",
+            "version: \"1\"\nentires:\n  - name: a\n    description: b\n",
+            "entries:\n",
+            "- name: a\n  description: b\n",
+        ] {
+            assert!(
+                matches!(load_strict_from_str(text), Err(CatalogError::Invalid(_))),
+                "{text}"
+            );
+        }
+        for text in [
+            r#"{"entries": [{"name": "a", "description": "b"}], "items": []}"#,
+            "entries: []\nskills:\n  - name: a\n    description: b\n",
+            "items: []\nentries: []\n",
+        ] {
+            assert!(load_strict_from_str(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn strict_loading_reads_what_lenient_loading_reads() {
+        for text in [
+            SAMPLE_YAML,
+            r#"{"entries": []}"#,
+            r#"{"name": "x", "$schema": "s", "items": [{"name": "a", "description": "b"}]}"#,
+            "skills:\n  - name: a\n    description: b\nmetadata:\n  42: kept\n",
+            "!catalog\nentries: !list\n  - name: a\n    description: b\n",
+            include_str!("../../../meshy-dcc-catalog.yml"),
+        ] {
+            assert_eq!(
+                load_strict_from_str(text).unwrap(),
+                load_from_str(text).unwrap(),
+                "{text}"
             );
         }
     }

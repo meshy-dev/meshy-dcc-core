@@ -579,27 +579,30 @@ fn execute_git_clone(
         });
     }
 
-    // Ensure parent directory exists
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
+    let (_staging, staged) = stage_destination(dest, "git")?;
+    // A relative source names a path from the destination, as it did when
+    // git ran there; the checkout is built elsewhere, so resolve it here.
+    let source = resolve_git_source(url, dest);
     run_git(
-        dest,
+        &staged,
         "init",
-        &["init", "--quiet", dest.to_string_lossy().as_ref()],
+        &["init", "--quiet", staged.to_string_lossy().as_ref()],
     )?;
-    run_git(dest, "remote-add", &["remote", "add", "origin", url])?;
-    run_git(dest, "fetch", &["fetch", "--depth", "1", "origin", &commit])?;
+    run_git(&staged, "remote-add", &["remote", "add", "origin", &source])?;
     run_git(
-        dest,
+        &staged,
+        "fetch",
+        &["fetch", "--depth", "1", "origin", &commit],
+    )?;
+    run_git(
+        &staged,
         "checkout",
         &["checkout", "--detach", "--quiet", "FETCH_HEAD"],
     )?;
 
     let output = Command::new("git")
         .args(["rev-parse", "HEAD"])
-        .current_dir(dest)
+        .current_dir(&staged)
         .output()
         .map_err(|error| InstallError::StepFailed {
             step: "git-verify".into(),
@@ -621,6 +624,68 @@ fn execute_git_clone(
         });
     }
 
+    commit_staged(&staged, dest, "git")
+}
+
+/// `url` as git would read it with `dest` as its working directory: URLs,
+/// `host:path` remotes and absolute paths as they are, a relative path
+/// resolved from `dest`. `dest` does not exist yet, so `..` steps are taken
+/// on its absolute path rather than through the filesystem.
+fn resolve_git_source(url: &str, dest: &Path) -> String {
+    // Git reads `host:path` as a remote unless a slash comes before the colon.
+    let remote = url.contains("://")
+        || url
+            .split_once(':')
+            .is_some_and(|(host, _)| !host.contains('/'));
+    if remote || Path::new(url).is_absolute() {
+        return url.to_owned();
+    }
+    let mut resolved = std::path::absolute(dest).unwrap_or_else(|_| dest.to_path_buf());
+    for component in Path::new(url).components() {
+        match component {
+            std::path::Component::ParentDir => {
+                resolved.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => resolved.push(other),
+        }
+    }
+    resolved.to_string_lossy().into_owned()
+}
+
+/// A fresh directory next to `dest` and the path inside it to build the
+/// payload at. The directory is removed when the guard drops, so a failed
+/// acquisition leaves neither `dest` nor a partial copy behind.
+fn stage_destination(
+    dest: &Path,
+    kind: &str,
+) -> Result<(tempfile::TempDir, PathBuf), InstallError> {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let staging = tempfile::Builder::new()
+        .prefix(&format!(".meshy-dcc-install-{kind}-"))
+        .tempdir_in(parent)
+        .map_err(|error| InstallError::StepFailed {
+            step: format!("{kind}-stage"),
+            message: format!("failed to create a staging directory: {error}"),
+        })?;
+    let staged = staging.path().join("payload");
+    Ok((staging, staged))
+}
+
+/// Move a completed payload into place; only then does `dest` exist.
+fn commit_staged(
+    staged: &Path,
+    dest: &Path,
+    kind: &str,
+) -> Result<Option<StepRollback>, InstallError> {
+    fs::rename(staged, dest).map_err(|error| InstallError::StepFailed {
+        step: format!("{kind}-commit"),
+        message: format!(
+            "failed to move the staged payload to {}: {error}",
+            dest.display()
+        ),
+    })?;
     Ok(Some(StepRollback::RemovePath(dest.to_path_buf())))
 }
 
@@ -669,11 +734,6 @@ fn execute_zip_extract(
 
     let bytes = download_verified(url, &expected)?;
 
-    // Ensure parent directory exists
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
     // Extract the archive
     let reader = std::io::Cursor::new(&bytes);
     let mut archive = zip::ZipArchive::new(reader).map_err(|e| InstallError::StepFailed {
@@ -685,14 +745,15 @@ fn execute_zip_extract(
         message,
     })?;
 
+    let (_staging, staged) = stage_destination(dest, "zip")?;
     archive
-        .extract_with_options(dest, verified_extract_options())
+        .extract_with_options(&staged, verified_extract_options())
         .map_err(|e| InstallError::StepFailed {
             step: "zip-extract".into(),
             message: format!("failed to extract to {}: {e}", dest.display()),
         })?;
 
-    Ok(Some(StepRollback::RemovePath(dest.to_path_buf())))
+    commit_staged(&staged, dest, "zip")
 }
 
 /// Extraction rules for downloaded archives: entries outside the destination
@@ -1025,18 +1086,14 @@ fn execute_path_copy(source: &Path, dest: &Path) -> Result<Option<StepRollback>,
         });
     }
 
-    // Ensure parent directory exists
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
+    let (_staging, staged) = stage_destination(dest, "path")?;
     if source.is_dir() {
-        copy_dir_recursive(source, dest)?;
+        copy_dir_recursive(source, &staged)?;
     } else {
-        std::fs::copy(source, dest)?;
+        std::fs::copy(source, &staged)?;
     }
 
-    Ok(Some(StepRollback::RemovePath(dest.to_path_buf())))
+    commit_staged(&staged, dest, "path")
 }
 
 fn execute_register_dcc(
@@ -1636,6 +1693,193 @@ mod tests {
             assert!(!dest.exists());
             assert_nothing_escaped(root.path(), &outside, &dest);
         }
+    }
+
+    /// Staging directories an acquisition left next to its destination.
+    fn staging_leftovers(parent: &Path) -> Vec<String> {
+        fs::read_dir(parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".meshy-dcc-install-"))
+            .collect()
+    }
+
+    /// `root/source`: a repository with one commit, returned with that commit.
+    fn local_git_repo(root: &Path) -> (PathBuf, String) {
+        let repo = root.join("source");
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                ])
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        git(&["init", "--quiet"]);
+        fs::write(repo.join("adapter.txt"), "adapter").unwrap();
+        git(&["add", "adapter.txt"]);
+        git(&["commit", "--quiet", "-m", "fixture"]);
+        let commit = git(&["rev-parse", "HEAD"]).trim().to_string();
+        (repo, commit)
+    }
+
+    #[test]
+    fn git_fetch_failure_leaves_no_destination_and_a_retry_succeeds() {
+        let root = tempfile::tempdir().unwrap();
+        let (repo, commit) = local_git_repo(root.path());
+        let parent = root.path().join("adapters");
+        let dest = parent.join("adapter");
+        let source = repo.to_str().unwrap();
+
+        let error = execute_git_clone(source, Some(&"1".repeat(40)), &dest).unwrap_err();
+        assert!(
+            matches!(&error, InstallError::StepFailed { step, .. } if step == "git-fetch"),
+            "{error}"
+        );
+        assert!(!dest.exists());
+        assert!(staging_leftovers(&parent).is_empty());
+
+        let rollback = execute_git_clone(source, Some(&commit), &dest).unwrap();
+        assert!(matches!(rollback, Some(StepRollback::RemovePath(path)) if path == dest));
+        assert_eq!(
+            fs::read_to_string(dest.join("adapter.txt")).unwrap(),
+            "adapter"
+        );
+        assert!(staging_leftovers(&parent).is_empty());
+    }
+
+    #[test]
+    fn relative_git_source_resolves_from_the_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, commit) = local_git_repo(root.path());
+        let dest = root.path().join("adapters").join("adapter");
+        execute_git_clone("../../source", Some(&commit), &dest).unwrap();
+        assert!(dest.join("adapter.txt").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_relative_local_git_sources_are_rewritten() {
+        let dest = Path::new("/data/adapters/adapter");
+        for remote in [
+            "https://example.invalid/repo.git",
+            "file:///srv/repo.git",
+            "git@example.invalid:org/repo.git",
+            "example.invalid:repo.git",
+            "/srv/repo.git",
+        ] {
+            assert_eq!(resolve_git_source(remote, dest), remote);
+        }
+        assert_eq!(
+            resolve_git_source("../mirror.git", dest),
+            "/data/adapters/mirror.git"
+        );
+        assert_eq!(
+            resolve_git_source("./dir:with-colon/../../../repo", dest),
+            "/data/repo"
+        );
+        assert_eq!(
+            resolve_git_source("../mirror.git", Path::new("adapters/adapter")),
+            std::env::current_dir()
+                .unwrap()
+                .join("adapters/mirror.git")
+                .to_string_lossy()
+        );
+    }
+
+    fn zip_of(write: impl FnOnce(&mut zip::ZipWriter<std::io::Cursor<Vec<u8>>>)) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        write(&mut zip);
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn zip_extract_failure_leaves_no_destination_and_a_retry_succeeds() {
+        use std::io::Write as _;
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let parent = root.path().join("adapters");
+        let dest = parent.join("adapter");
+        let options = zip::write::SimpleFileOptions::default();
+        // A regular file comes first, so extraction has started when the
+        // escaping symlink is refused.
+        let refused = zip_of(|zip| {
+            zip.start_file("kept.txt", options).unwrap();
+            zip.write_all(b"kept").unwrap();
+            zip.add_symlink("escape", outside.to_str().unwrap(), options)
+                .unwrap();
+            zip.start_file("escape/escaped.txt", options).unwrap();
+            zip.write_all(b"escaped").unwrap();
+        });
+        let error = execute_zip_extract(
+            &serve_once(refused.clone()),
+            Some(&sha256_of(&refused)),
+            &dest,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, InstallError::StepFailed { step, .. } if step == "zip-extract"),
+            "{error}"
+        );
+        assert!(!dest.exists());
+        assert!(staging_leftovers(&parent).is_empty());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+
+        let good = zip_of(|zip| {
+            zip.start_file("adapter.txt", options).unwrap();
+            zip.write_all(b"adapter").unwrap();
+        });
+        execute_zip_extract(&serve_once(good.clone()), Some(&sha256_of(&good)), &dest).unwrap();
+        assert_eq!(
+            fs::read_to_string(dest.join("adapter.txt")).unwrap(),
+            "adapter"
+        );
+        assert!(staging_leftovers(&parent).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_copy_failure_leaves_no_destination_and_a_retry_succeeds() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("a.txt"), "a").unwrap();
+        let unreadable = source.join("b.txt");
+        fs::write(&unreadable, "b").unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&unreadable).is_ok() {
+            return; // Permissions do not apply to this user (root).
+        }
+        let parent = root.path().join("adapters");
+        let dest = parent.join("adapter");
+        assert!(execute_path_copy(&source, &dest).is_err());
+        assert!(!dest.exists());
+        assert!(staging_leftovers(&parent).is_empty());
+
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644)).unwrap();
+        execute_path_copy(&source, &dest).unwrap();
+        assert_eq!(fs::read_to_string(dest.join("b.txt")).unwrap(), "b");
+        assert!(staging_leftovers(&parent).is_empty());
     }
 
     #[test]

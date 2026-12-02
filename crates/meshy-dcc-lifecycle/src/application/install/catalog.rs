@@ -130,7 +130,7 @@ impl super::InstallService {
     ) -> Result<ResolvedCatalog, super::InstallError> {
         if let Some(path) = requested_path {
             return Ok(ResolvedCatalog {
-                entries: meshy_dcc_catalog::load_from_file(path)?,
+                entries: load_local(path)?,
                 provenance: CatalogProvenance::local(CatalogSource::Explicit),
             });
         }
@@ -140,8 +140,14 @@ impl super::InstallService {
         if let Some(snapshot) = &self.catalog_snapshot {
             return Ok(snapshot.clone());
         }
-        if let Some(path) = &self.default_catalog_path {
-            let entries = meshy_dcc_catalog::load_from_file(path)?;
+        // An absent default catalog, or one with no entries, means "use the
+        // bundled one"; anything else is held to the same rules.
+        if let Some(path) = self
+            .default_catalog_path
+            .as_deref()
+            .filter(|path| !matches!(path.try_exists(), Ok(false)))
+        {
+            let entries = load_local(path)?;
             if !entries.is_empty() {
                 return Ok(ResolvedCatalog {
                     entries,
@@ -151,6 +157,31 @@ impl super::InstallService {
         }
         ResolvedCatalog::bundled().map_err(Into::into)
     }
+}
+
+/// A catalog file on this machine, held to the signed catalog's entry rules.
+/// Only a loopback HTTP package URL is allowed beyond them, for local builds.
+fn load_local(path: &Path) -> Result<Vec<CatalogEntry>, meshy_dcc_catalog::CatalogError> {
+    let entries = meshy_dcc_catalog::load_strict_from_file(path)?;
+    check_entries(&entries, true).map_err(meshy_dcc_catalog::CatalogError::Invalid)?;
+    Ok(entries)
+}
+
+/// Package names are unique ignoring case, and every entry passes the schema.
+fn check_entries(entries: &[CatalogEntry], local: bool) -> Result<(), String> {
+    let mut names = HashSet::new();
+    if entries
+        .iter()
+        .any(|entry| !names.insert(entry.name.to_lowercase()))
+    {
+        return Err("duplicate package names".into());
+    }
+    if local {
+        meshy_dcc_catalog::validate_local_catalog_entries(entries)
+    } else {
+        meshy_dcc_catalog::validate_catalog_entries(entries)
+    }
+    .map_err(|error| error.to_string())
 }
 
 /// Use `platform`'s build of an entry; an entry without one for this
@@ -362,16 +393,7 @@ fn validate_payload(
     {
         return Err(invalid("catalog is expired or has an invalid lifetime"));
     }
-    let mut names = HashSet::new();
-    if payload
-        .entries
-        .iter()
-        .any(|entry| !names.insert(entry.name.to_lowercase()))
-    {
-        return Err(invalid("duplicate package names"));
-    }
-    meshy_dcc_catalog::validate_catalog_entries(&payload.entries).map_err(invalid)?;
-    Ok(())
+    check_entries(&payload.entries, false).map_err(invalid)
 }
 
 fn reject_rollback(

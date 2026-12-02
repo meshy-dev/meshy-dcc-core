@@ -13,7 +13,7 @@ fn software_and_preparation_plan_are_project_free_and_do_not_create_runtime_stat
     std::fs::write(&catalog, json!({"entries":[{
         "name":"meshy-dcc-godot","description":"fixture","dcc":["godot"],"tags":["adapter"],"version":"1.0.0",
         "policy":{"installation":"available"},"install":{"type":"host-package","url":"https://example.invalid/fixture.zip","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "host":{"extract":true,"dcc_paths":[executable],"software_homepage":"https://godotengine.org/","project_steps":[["python3","{package_dir}/install.py","--project","{project}"]]}}
+        "host":{"extract":true,"dcc_paths":[executable],"software_homepage":"https://godotengine.org/","project_steps":[["{package_dir}/install.py","--project","{project}"]]}}
     }]}).to_string()).unwrap();
     let registry = root.path().join("registry");
     let data = root.path().join("data");

@@ -124,6 +124,7 @@ const MARKETPLACE_V2_SCHEMA_JSON: &str = r##"{
             "url":         { "type": "string" },
             "ref":         { "type": "string" },
             "sha256":      { "type": "string" },
+            "mirrors":     { "type": "array", "items": { "type": "string", "pattern": "^https://[^?#]+$" } },
             "skillRoots":  { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
             "pip_package": { "type": "string", "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$" },
             "pip_extras":  { "type": "array", "items": { "type": "string", "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$" }, "uniqueItems": true },
@@ -193,7 +194,8 @@ const MARKETPLACE_V2_SCHEMA_JSON: &str = r##"{
                   "prefixItems": [{ "const": "{executable}" }],
                   "items": { "type": "string" }
                 },
-                "project_markers": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+                "project_markers": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+                "dcc_paths": { "type": "array", "items": { "type": "string", "minLength": 1 } }
               },
               "additionalProperties": false
             }
@@ -250,6 +252,13 @@ const MARKETPLACE_V2_SCHEMA_JSON: &str = r##"{
 /// [`CatalogValidationError::ValidationFailed`] with a human-readable message
 /// describing what failed.
 pub fn validate_entry(entry: &CatalogEntry) -> Result<(), CatalogValidationError> {
+    validate_entry_with(entry, &entry_schema(false)?)
+}
+
+fn validate_entry_with(
+    entry: &CatalogEntry,
+    schema: &jsonschema::Validator,
+) -> Result<(), CatalogValidationError> {
     let value = serde_json::to_value(entry).map_err(|e| {
         CatalogValidationError::SchemaError(format!(
             "failed to serialize entry '{}' for validation: {e}",
@@ -257,7 +266,6 @@ pub fn validate_entry(entry: &CatalogEntry) -> Result<(), CatalogValidationError
         ))
     })?;
 
-    let schema = entry_schema()?;
     let validation = schema.validate(&value);
     if let Err(err) = validation {
         return Err(CatalogValidationError::ValidationFailed {
@@ -314,9 +322,25 @@ fn validate_pip_artifact_binding(
 /// Returns `Ok(())` if all entries pass, or
 /// [`CatalogValidationError::MultipleFailures`] aggregating each failed entry.
 pub fn validate_catalog_entries(entries: &[CatalogEntry]) -> Result<(), CatalogValidationError> {
+    validate_entries_with(entries, &entry_schema(false)?)
+}
+
+/// [`validate_catalog_entries`] for a catalog file on this machine: its
+/// packages may also be served over plain HTTP from loopback (`127.0.0.1`,
+/// `localhost`, `[::1]`), as the installer allows for testing local builds.
+pub fn validate_local_catalog_entries(
+    entries: &[CatalogEntry],
+) -> Result<(), CatalogValidationError> {
+    validate_entries_with(entries, &entry_schema(true)?)
+}
+
+fn validate_entries_with(
+    entries: &[CatalogEntry],
+    schema: &jsonschema::Validator,
+) -> Result<(), CatalogValidationError> {
     let mut failures = Vec::new();
     for entry in entries {
-        if let Err(err) = validate_entry(entry) {
+        if let Err(err) = validate_entry_with(entry, schema) {
             failures.push(err);
         }
     }
@@ -328,12 +352,24 @@ pub fn validate_catalog_entries(entries: &[CatalogEntry]) -> Result<(), CatalogV
     }
 }
 
-/// Compile the entry sub-schema once from `$defs/entry`.
-fn entry_schema() -> Result<jsonschema::Validator, CatalogValidationError> {
-    let schema_value: serde_json::Value = serde_json::from_str(MARKETPLACE_V2_SCHEMA_JSON)
-        .map_err(|e| {
-            CatalogValidationError::SchemaError(format!("invalid embedded schema: {e}"))
-        })?;
+/// The schema's rule for a package download URL (`host-package` url, platform
+/// builds and their mirrors).
+const PACKAGE_URL: &str = r#""^https://[^?#]+$""#;
+/// [`PACKAGE_URL`] for a local catalog, which may also name a loopback HTTP server.
+const LOCAL_PACKAGE_URL: &str =
+    r#""^(https://[^?#]+|http://(127\\.0\\.0\\.1|localhost|\\[::1\\])(:[0-9]+)?/[^?#]*)$""#;
+
+/// Compile the entry sub-schema from `$defs/entry`; `local` admits loopback
+/// HTTP package URLs.
+fn entry_schema(local: bool) -> Result<jsonschema::Validator, CatalogValidationError> {
+    let schema_text = if local {
+        MARKETPLACE_V2_SCHEMA_JSON.replace(PACKAGE_URL, LOCAL_PACKAGE_URL)
+    } else {
+        MARKETPLACE_V2_SCHEMA_JSON.to_string()
+    };
+    let schema_value: serde_json::Value = serde_json::from_str(&schema_text).map_err(|e| {
+        CatalogValidationError::SchemaError(format!("invalid embedded schema: {e}"))
+    })?;
     let entry_schema_value = schema_value
         .pointer("/$defs/entry")
         .cloned()
@@ -346,7 +382,7 @@ fn entry_schema() -> Result<jsonschema::Validator, CatalogValidationError> {
 
 #[cfg(test)]
 mod host_package_schema_tests {
-    use super::validate_catalog_entries;
+    use super::{validate_catalog_entries, validate_local_catalog_entries};
 
     fn entries(host: &str) -> Vec<crate::CatalogEntry> {
         crate::load_from_str(&format!(
@@ -420,5 +456,69 @@ mod host_package_schema_tests {
         install.select_platform("windows-x86_64").unwrap();
         let host = install.host.unwrap();
         assert_eq!(host.project_steps[0][0], "{package_dir}/bin/setup.cmd");
+    }
+
+    #[test]
+    fn the_local_profile_replaces_every_package_url_rule() {
+        assert_eq!(
+            super::MARKETPLACE_V2_SCHEMA_JSON
+                .matches(super::PACKAGE_URL)
+                .count(),
+            4,
+            "host-package url and mirrors, platform url and mirrors"
+        );
+    }
+
+    #[test]
+    fn local_catalogs_may_serve_packages_from_loopback_http() {
+        let sha = "a".repeat(64);
+        let build = |url: &str| {
+            per_platform(&format!(
+                "      platforms:\n        macos-arm64:\n          url: \"{url}\"\n          sha256: \"{sha}\"\n          mirrors: [\"{url}\"]\n"
+            ))
+        };
+        for url in [
+            "http://127.0.0.1:8765/meshy-dcc-blender-macos-arm64.zip",
+            "http://localhost/meshy-dcc-blender-macos-arm64.zip",
+            "http://[::1]:9/meshy-dcc-blender-macos-arm64.zip",
+        ] {
+            validate_local_catalog_entries(&build(url)).unwrap();
+            assert!(validate_catalog_entries(&build(url)).is_err(), "{url}");
+        }
+        for url in [
+            "http://example.com/meshy-dcc-blender-macos-arm64.zip",
+            "http://127.0.0.1.example.com/meshy-dcc-blender-macos-arm64.zip",
+            "http://127.0.0.1:8765/meshy-dcc-blender-macos-arm64.zip?token=1",
+            "ftp://127.0.0.1/meshy-dcc-blender-macos-arm64.zip",
+        ] {
+            assert!(
+                validate_local_catalog_entries(&build(url)).is_err(),
+                "{url}"
+            );
+        }
+        let https = build("https://cdn.example/meshy-dcc-blender-macos-arm64.zip");
+        validate_catalog_entries(&https).unwrap();
+        validate_local_catalog_entries(&https).unwrap();
+    }
+
+    #[test]
+    fn an_entry_without_platform_builds_takes_the_fields_a_selected_build_sets() {
+        // `select_platform` fills `mirrors` and `host.dcc_paths`; an entry
+        // with a single build may state them itself.
+        let entry = |mirror: &str, dcc_path: &str| {
+            crate::load_from_str(&format!(
+                "entries:\n  - name: meshy-dcc-blender\n    description: Blender adapter\n    install:\n      type: host-package\n      url: https://cdn.example/blender.zip\n      sha256: \"{}\"\n      mirrors: [\"{mirror}\"]\n      host:\n        dcc_paths: [\"{dcc_path}\"]\n        steps: [[\"{{dcc_path}}\", \"-e\", \"{{package}}\"]]\n",
+                "a".repeat(64)
+            ))
+            .unwrap()
+        };
+        let blender = "/Applications/Blender.app/Contents/MacOS/Blender";
+        validate_catalog_entries(&entry("https://mirror.example/blender.zip", blender)).unwrap();
+        assert!(
+            validate_catalog_entries(&entry("http://mirror.example/blender.zip", blender)).is_err()
+        );
+        assert!(
+            validate_catalog_entries(&entry("https://mirror.example/blender.zip", "")).is_err()
+        );
     }
 }

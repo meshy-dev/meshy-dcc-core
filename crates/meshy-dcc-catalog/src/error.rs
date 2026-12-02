@@ -9,6 +9,10 @@ pub enum CatalogError {
 
     #[error("catalog YAML parse error: {0}")]
     Parse(String),
+
+    /// The document parsed but is not a catalog that may be used.
+    #[error("catalog rejected: {0}")]
+    Invalid(String),
 }
 
 /// Errors returned when catalog entries fail JSON Schema validation.
