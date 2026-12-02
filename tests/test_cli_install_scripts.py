@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -33,6 +34,23 @@ def _shell_path(path: Path) -> str:
     if os.name == "nt" and len(value) > 2 and value[1] == ":":
         return f"/{value[0].lower()}{value[2:]}"
     return value
+
+
+def _isolated_env(tmp_path: Path) -> dict[str, str]:
+    # The installers write per-user files (install-cli.sh adds its PATH line to
+    # ~/.zshrc or ~/.bash_profile, chosen by SHELL), so each run gets its own
+    # home, without the XDG_* or ZDOTDIR overrides that lead back to the real
+    # one, and a SHELL whose profile it leaves alone.
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    env = {name: value for name, value in os.environ.items() if name != "ZDOTDIR" and not name.startswith("XDG_")}
+    env.update({"HOME": str(home), "USERPROFILE": str(home), "SHELL": "/bin/sh"})
+    if os.name == "nt":
+        # Windows PowerShell 5.1 takes $HOME from these.
+        env.update({"HOMEDRIVE": home.drive, "HOMEPATH": str(home)[len(home.drive) :]})
+    if sys.platform == "darwin":
+        env["CFFIXED_USER_HOME"] = str(home)
+    return env
 
 
 def _write_fake_unix_tools(bin_dir: Path, os_name: str = "Darwin", arch: str = "arm64") -> None:
@@ -92,6 +110,7 @@ def _run_sh_installer(
     os_name: str = "Darwin",
     arch: str = "arm64",
     unreachable: str = "",
+    shell: str = "/bin/sh",
 ) -> subprocess.CompletedProcess[str]:
     fake_bin = tmp_path / "bin"
     _write_fake_unix_tools(fake_bin, os_name, arch)
@@ -101,7 +120,7 @@ def _run_sh_installer(
     install_dir = tmp_path / "install"
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     binary_path.write_bytes(binary)
-    env = os.environ.copy()
+    env = _isolated_env(tmp_path)
     env.update(
         {
             "MESHY_DCC_VERSION": "latest",
@@ -112,6 +131,7 @@ def _run_sh_installer(
             "ARG_LOG": _shell_path(tmp_path / "args.log"),
             "UNREACHABLE": unreachable,
             "LATEST_REDIRECT": f"{GITHUB_RELEASES}/tag/v0.2.0",
+            "SHELL": shell,
         }
     )
     return subprocess.run(
@@ -175,7 +195,7 @@ try {
 """,
         encoding="utf-8",
     )
-    env = os.environ.copy()
+    env = _isolated_env(tmp_path)
     env.update(
         {
             "INSTALL_SCRIPT": str(PS_INSTALLER),
@@ -277,6 +297,28 @@ def test_sh_latest_uses_manifest_pinned_urls_and_installs_verified_binaries(tmp_
     assert (tmp_path / "args.log").read_text(encoding="utf-8").splitlines() == [
         "--output human agent-skill --execute",
     ]
+
+
+@pytest.mark.parametrize(
+    ("shell", "profile"),
+    [("/bin/bash", ".bash_profile"), ("/bin/zsh", ".zshrc"), ("/bin/sh", None)],
+)
+def test_sh_adds_the_install_dir_to_path_in_the_profile_of_the_users_shell(
+    tmp_path: Path, shell: str, profile: str | None
+) -> None:
+    binary = b'#!/bin/sh\necho "$*" >> "$ARG_LOG"\n'
+    result = _run_sh_installer(tmp_path, _manifest(platform="macos-arm64", binary=binary), binary, shell=shell)
+
+    assert result.returncode == 0, result.stderr
+    line = f'export PATH="{_shell_path(tmp_path / "install")}:$PATH"'
+    home = tmp_path / "home"
+    written = {path.name: path.read_text(encoding="utf-8") for path in home.iterdir()}
+    if profile is None:
+        # No profile it knows how to edit: it prints the line instead.
+        assert written == {}
+        assert f"  {line}" in result.stdout.splitlines()
+    else:
+        assert written == {profile: f"\n# meshy-dcc\n{line}\n"}
 
 
 @pytest.mark.parametrize(("os_name", "arch"), [("Darwin", "x86_64"), ("Linux", "x86_64")])
