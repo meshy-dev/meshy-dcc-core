@@ -99,6 +99,46 @@ async fn request_json(
 }
 
 #[tokio::test]
+async fn instances_listing_passes_the_identity_envelope_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = test_gateway_state();
+    state.registry = Arc::new(FileRegistry::new(dir.path()).unwrap());
+    let started_at = std::time::UNIX_EPOCH + Duration::from_secs(1_712_345_600);
+    let stamped = ServiceEntry::new("maya", "127.0.0.1", 18813)
+        .with_launch_id("launch-7f3c")
+        .with_parent_pid(4241)
+        .with_role("host")
+        .with_started_at(started_at);
+    // A released connector does not stamp the envelope.
+    let legacy = ServiceEntry::new("blender", "127.0.0.1", 18814);
+    state.registry.register(stamped.clone()).unwrap();
+    state.registry.register(legacy.clone()).unwrap();
+    let app = crate::gateway::build_gateway_router(state);
+
+    let (status, body) = request_json(app, "GET", "/v1/instances", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = body["instances"].as_array().unwrap();
+    let row = |entry: &ServiceEntry| {
+        rows.iter()
+            .find(|row| row["instance_id"] == entry.instance_id.to_string())
+            .unwrap_or_else(|| panic!("{} row missing: {body}", entry.dcc_type))
+    };
+    let stamped = row(&stamped);
+    assert_eq!(stamped["launch_id"], "launch-7f3c");
+    assert_eq!(stamped["parent_pid"], 4241);
+    assert_eq!(stamped["role"], "host");
+    assert_eq!(stamped["started_at"], 1_712_345_600);
+    let legacy = row(&legacy);
+    for key in ["launch_id", "parent_pid", "role", "started_at"] {
+        assert_eq!(
+            legacy.as_object().unwrap().get(key),
+            Some(&serde_json::Value::Null),
+            "{key} must be present and null"
+        );
+    }
+}
+
+#[tokio::test]
 async fn register_heartbeat_and_deregister_remote_instance() {
     let state = test_gateway_state();
     let app = crate::gateway::build_gateway_router(state);

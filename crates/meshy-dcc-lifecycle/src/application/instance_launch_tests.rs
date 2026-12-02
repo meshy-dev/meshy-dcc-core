@@ -192,6 +192,55 @@ fn register(dir: &Path, dcc_type: &str, port: u16, metadata: &[(&str, &str)]) ->
     entry
 }
 
+fn register_with_process(
+    dir: &Path,
+    dcc_type: &str,
+    port: u16,
+    metadata: &[(&str, &str)],
+    pid: Option<u32>,
+) -> ServiceEntry {
+    let registry = registry_handle(dir);
+    let mut entry = ServiceEntry::new(dcc_type, "127.0.0.1", port);
+    entry.pid = pid;
+    entry.metadata.insert(
+        "dispatch_status".to_string(),
+        DispatchStatus::Ready.to_string(),
+    );
+    for (key, value) in metadata {
+        entry
+            .metadata
+            .insert((*key).to_string(), (*value).to_string());
+    }
+    registry.register(entry.clone()).unwrap();
+    entry
+}
+
+/// An owned launch whose host (this test process) is running but has not
+/// registered: the state a timed-out `start-instance` leaves behind.
+fn pending_launch(store: &LifecycleStore, project: &Path, executable: &Path) -> LifecycleOperation {
+    let mut pending = LifecycleOperation::new("pending-op", "unity", project, executable, None);
+    pending.launched = true;
+    pending.owned = true;
+    pending.pid = Some(std::process::id());
+    pending.blocking_state = Some(BlockingState::Timeout.as_str().to_string());
+    store.save(&pending).unwrap();
+    pending
+}
+
+fn managed(owner: &str) -> crate::domain::start_instance::ManagedOperation {
+    crate::domain::start_instance::ManagedOperation {
+        request_id: format!("request-{owner}"),
+        action: "start".into(),
+        owner: owner.into(),
+        payload_digest: "fixture".into(),
+        state: "running".into(),
+        controller_pid: std::process::id(),
+        agent_context: Value::Null,
+        result: None,
+        error: None,
+    }
+}
+
 fn argv_for(executable: &Path, flag: &str) -> Vec<String> {
     vec![
         PLACEHOLDER_EXECUTABLE.to_string(),
@@ -532,6 +581,510 @@ async fn second_identical_request_converges_on_the_same_instance() {
     assert_eq!(second["reused"], true);
     assert_eq!(second["launched"], false);
     assert_eq!(second["converged_on_operation_id"], first["operation_id"]);
+}
+
+#[tokio::test]
+async fn retry_while_owned_launch_is_pending_does_not_spawn_a_second_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "ProjectA", &argv_for(&executable, flag));
+    let registry = dir.path().join("registry");
+    let store = LifecycleStore::new(&registry);
+    let mut pending = pending_launch(&store, &project, &executable);
+
+    let value = start_instance(request(&project, &registry, 300))
+        .await
+        .unwrap();
+
+    assert_eq!(value["ok"], false, "{value}");
+    assert_eq!(value["launched"], false);
+    assert_eq!(value["blocking_state"], "adapter_bootstrap");
+    assert_eq!(value["converged_on_operation_id"], "pending-op");
+    assert_eq!(
+        store
+            .find_owned("unity", &project)
+            .unwrap()
+            .unwrap()
+            .operation_id,
+        "pending-op"
+    );
+
+    // A host that registered under another project is no longer starting.
+    let elsewhere = dir.path().join("ProjectB");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let moved = register(
+        &registry,
+        "unity",
+        18081,
+        &[
+            ("meshy_dcc_operation_id", "pending-op"),
+            ("meshy_dcc_project", &elsewhere.display().to_string()),
+        ],
+    );
+    let value = start_instance(request(&project, &registry, 300))
+        .await
+        .unwrap();
+    assert_eq!(value["launched"], true, "{value}");
+    registry_handle(&registry).deregister(&moved.key()).unwrap();
+
+    // The same pid now names a process that started after the record was
+    // written: the recorded host is gone and its id was reused, so the retry
+    // launches instead of waiting on an unrelated process forever.
+    pending.created_at_unix = 1;
+    pending.updated_at_unix = 1;
+    store.save(&pending).unwrap();
+    let value = start_instance(request(&project, &registry, 300))
+        .await
+        .unwrap();
+    assert_eq!(value["launched"], true, "{value}");
+    assert_eq!(value["converged_on_operation_id"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn retry_waits_for_a_pending_launch_to_register_and_reuses_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "ProjectA", &argv_for(&executable, flag));
+    let registry = dir.path().join("registry");
+    let store = LifecycleStore::new(&registry);
+    pending_launch(&store, &project, &executable);
+
+    let late_registry = registry.clone();
+    let late_project = project.display().to_string();
+    let late = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        register(
+            &late_registry,
+            "unity",
+            18080,
+            &[
+                ("meshy_dcc_operation_id", "pending-op"),
+                ("meshy_dcc_project", &late_project),
+            ],
+        )
+    });
+
+    let value = start_instance(request(&project, &registry, 3_000))
+        .await
+        .unwrap();
+    let entry = late.await.unwrap();
+
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["launched"], false);
+    assert_eq!(value["reused"], true);
+    assert_eq!(value["instance_id"], entry.instance_id.to_string());
+    assert_eq!(value["converged_on_operation_id"], "pending-op");
+}
+
+#[tokio::test]
+async fn late_registration_claims_the_original_operation_for_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "ProjectA", &argv_for(&executable, flag));
+    let registry = dir.path().join("registry");
+    let store = LifecycleStore::new(&registry);
+    pending_launch(&store, &project, &executable);
+
+    let entry = register(
+        &registry,
+        "unity",
+        18080,
+        &[
+            ("meshy_dcc_operation_id", "pending-op"),
+            ("meshy_dcc_project", &project.display().to_string()),
+        ],
+    );
+
+    let value = start_instance(request(&project, &registry, 300))
+        .await
+        .unwrap();
+    let entry_id = entry.instance_id.to_string();
+
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["reused"], true);
+    assert_eq!(value["launched"], false);
+    assert_eq!(value["instance_id"], entry_id);
+    assert_eq!(value["converged_on_operation_id"], "pending-op");
+
+    let claimed = store.load("pending-op").unwrap().unwrap();
+    assert_eq!(claimed.instance_id.as_deref(), Some(entry_id.as_str()));
+    assert!(claimed.launched && claimed.owned);
+    let entry_id_prefix = entry_id[..8].to_string();
+    assert_eq!(
+        resolve_owned_operation(
+            &registry,
+            Some("unity"),
+            Some(&entry_id_prefix),
+            Some("pending-op"),
+        )
+        .unwrap()
+        .unwrap()
+        .instance_id
+        .as_deref(),
+        Some(entry_id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn unrelated_project_binding_does_not_claim_pending_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "ProjectA", &argv_for(&executable, flag));
+    let registry = dir.path().join("registry");
+    let store = LifecycleStore::new(&registry);
+    pending_launch(&store, &project, &executable);
+
+    let entry = register_with_process(
+        &registry,
+        "unity",
+        18080,
+        &[("meshy_dcc_project", &project.display().to_string())],
+        Some(std::process::id().saturating_add(1)),
+    );
+    let value = start_instance(request(&project, &registry, 300))
+        .await
+        .unwrap();
+
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["reused"], true);
+    assert_eq!(value["instance_id"], entry.instance_id.to_string());
+    assert_eq!(
+        value["owned"], false,
+        "a row the pending launch did not start must not lend its ownership"
+    );
+    assert_eq!(
+        value["converged_on_operation_id"],
+        serde_json::Value::Null,
+        "an unrelated project-bound row must not report an owner it does not belong to"
+    );
+    assert_eq!(
+        store.load("pending-op").unwrap().unwrap().instance_id,
+        None,
+        "an unrelated project-bound row must not become stop-owned"
+    );
+    assert!(resolve_owned_operation(&registry, Some("unity"), None, Some("pending-op")).is_err());
+    let reuse = value["operation_id"].as_str().unwrap();
+    assert!(resolve_owned_operation(&registry, Some("unity"), None, Some(reuse)).is_err());
+}
+
+#[tokio::test]
+async fn matching_project_binding_still_converges_on_pending_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "ProjectA", &argv_for(&executable, flag));
+    let registry = dir.path().join("registry");
+    let store = LifecycleStore::new(&registry);
+    pending_launch(&store, &project, &executable);
+
+    // A project-only binding that matches the pending owner by PID must still
+    // converge on that owner; this is the counterpart to the unrelated-row case.
+    let entry = register_with_process(
+        &registry,
+        "unity",
+        18080,
+        &[("meshy_dcc_project", &project.display().to_string())],
+        Some(std::process::id()),
+    );
+    let value = start_instance(request(&project, &registry, 300))
+        .await
+        .unwrap();
+    let entry_id = entry.instance_id.to_string();
+
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["reused"], true);
+    assert_eq!(value["instance_id"], entry_id);
+    assert_eq!(value["converged_on_operation_id"], "pending-op");
+    assert_eq!(
+        store
+            .load("pending-op")
+            .unwrap()
+            .unwrap()
+            .instance_id
+            .as_deref(),
+        Some(entry_id.as_str()),
+        "a matching row must still be claimed for the guarded stop path"
+    );
+}
+
+#[tokio::test]
+async fn unbound_reuse_preserves_pending_owner_after_registry_row_disappears() {
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "ProjectA", &argv_for(&executable, flag));
+    let registry = dir.path().join("registry");
+    let store = LifecycleStore::new(&registry);
+    pending_launch(&store, &project, &executable);
+
+    let entry = register_with_process(
+        &registry,
+        "unity",
+        18080,
+        &[("meshy_dcc_project", &project.display().to_string())],
+        Some(std::process::id().saturating_add(1)),
+    );
+    let first = start_instance(request(&project, &registry, 300))
+        .await
+        .unwrap();
+    assert_eq!(first["reused"], true, "{first}");
+    registry_handle(&registry).deregister(&entry.key()).unwrap();
+
+    let second = start_instance(request(&project, &registry, 300))
+        .await
+        .unwrap();
+    assert_eq!(second["ok"], false, "{second}");
+    assert_eq!(second["launched"], false);
+    assert_eq!(second["blocking_state"], "adapter_bootstrap");
+    assert_eq!(second["converged_on_operation_id"], "pending-op");
+    assert_eq!(
+        store
+            .find_owned("unity", &project)
+            .unwrap()
+            .unwrap()
+            .operation_id,
+        "pending-op",
+        "an unowned reuse record must not replace the owner index"
+    );
+}
+
+#[tokio::test]
+async fn a_reused_pid_does_not_tie_an_unrelated_instance_to_a_stale_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "ProjectA", &argv_for(&executable, flag));
+    let registry = dir.path().join("registry");
+    let store = LifecycleStore::new(&registry);
+    // The launch was recorded long before the process now holding its pid
+    // started: that process is not the host the launch spawned.
+    let mut stale = pending_launch(&store, &project, &executable);
+    stale.created_at_unix = 1;
+    stale.updated_at_unix = 1;
+    store.save(&stale).unwrap();
+    // A host the user opened, with no project binding, behind the same pid.
+    let unrelated = register_with_process(&registry, "unity", 18080, &[], Some(std::process::id()));
+
+    let value = start_instance(request(&project, &registry, 300))
+        .await
+        .unwrap();
+
+    assert_eq!(value["launched"], true, "{value}");
+    assert_ne!(value["instance_id"], unrelated.instance_id.to_string());
+    assert_eq!(
+        store.load("pending-op").unwrap().unwrap().instance_id,
+        None,
+        "an unrelated instance must not become stop-owned by a stale launch"
+    );
+}
+
+/// macOS reports no start time for a process another user owns, such as
+/// launchd (pid 1). A launch whose pid now names such a process cannot be told
+/// apart from a reused pid, so it must not block new launches.
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn a_launch_pid_now_held_by_another_users_process_does_not_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "ProjectA", &argv_for(&executable, flag));
+    let registry = dir.path().join("registry");
+    let store = LifecycleStore::new(&registry);
+    let mut pending = pending_launch(&store, &project, &executable);
+    pending.pid = Some(1);
+    store.save(&pending).unwrap();
+
+    let value = start_instance(request(&project, &registry, 300))
+        .await
+        .unwrap();
+
+    assert_eq!(value["launched"], true, "{value}");
+    assert_eq!(value["converged_on_operation_id"], serde_json::Value::Null);
+}
+
+/// The pid comparison uses the time the pid was recorded. Later writes to
+/// the record (a registration timeout, an agent recording the outcome) do not
+/// move it, so a process that took the pid in between is not the host.
+#[tokio::test]
+async fn a_pid_reused_before_the_last_record_write_does_not_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "ProjectA", &argv_for(&executable, flag));
+    let registry = dir.path().join("registry");
+    let store = LifecycleStore::new(&registry);
+    let mut pending = pending_launch(&store, &project, &executable);
+    // Recorded before this test process (now holding the pid) started, and
+    // written again just now.
+    pending.pid_recorded_at_unix = Some(1);
+    pending.touch();
+    store.save(&pending).unwrap();
+
+    let value = start_instance(request(&project, &registry, 300))
+        .await
+        .unwrap();
+
+    assert_eq!(value["launched"], true, "{value}");
+    assert_eq!(value["converged_on_operation_id"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn an_unreadable_owner_record_does_not_block_a_launch_when_nothing_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "ProjectA", &argv_for(&executable, flag));
+    let registry = dir.path().join("registry");
+    let store = LifecycleStore::new(&registry);
+    pending_launch(&store, &project, &executable);
+    std::fs::write(store.dir().join("pending-op.json"), b"{ not json").unwrap();
+
+    let value = start_instance(request(&project, &registry, 300))
+        .await
+        .unwrap();
+
+    assert_eq!(value["launched"], true, "{value}");
+}
+
+#[test]
+fn a_process_counts_as_recorded_only_if_it_started_by_the_record() {
+    let recorded = 1_712_345_600;
+    assert!(started_by_record(recorded - 600, recorded));
+    assert!(started_by_record(recorded, recorded));
+    // Clock rounding between the process table and the record.
+    assert!(started_by_record(
+        recorded + PID_RECORD_SLACK_SECS,
+        recorded
+    ));
+    // Any later start is a different process reusing the pid.
+    assert!(!started_by_record(recorded + 3, recorded));
+    assert!(!started_by_record(recorded + 600, recorded));
+    assert_eq!(PID_RECORD_SLACK_SECS, 2);
+}
+
+#[test]
+fn a_late_registration_is_claimed_only_by_an_owned_unregistered_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = dir.path().join("registry");
+    let store = LifecycleStore::new(&registry);
+    let project = dir.path().join("ProjectA");
+    let entry = ServiceEntry::new("unity", "127.0.0.1", 18080);
+    let record = |id: &str, owned: bool, instance: Option<&str>| {
+        let mut operation =
+            LifecycleOperation::new(id, "unity", &project, Path::new("/bin/sh"), None);
+        operation.launched = owned;
+        operation.owned = owned;
+        operation.pid = entry.pid;
+        operation.instance_id = instance.map(str::to_string);
+        store.save_unbound(&operation).unwrap();
+    };
+    record("owned-op", true, None);
+    record("observer-op", false, None);
+    record("registered-op", true, Some("earlier-instance"));
+    let mut unpidded =
+        LifecycleOperation::new("unpidded-op", "unity", &project, Path::new("/bin/sh"), None);
+    unpidded.launched = true;
+    unpidded.owned = true;
+    store.save_unbound(&unpidded).unwrap();
+
+    for id in ["owned-op", "observer-op", "registered-op"] {
+        claim_late_registration(&store, id, &entry).unwrap();
+    }
+    claim_late_registration(&store, "missing-op", &entry).unwrap();
+    // A sidecar row: the ownership checks compare the host's pid.
+    let mut sidecar = ServiceEntry::new("unity", "127.0.0.1", 18081);
+    sidecar.host_pid = Some(4242);
+    claim_late_registration(&store, "unpidded-op", &sidecar).unwrap();
+    let claimed = store.load("unpidded-op").unwrap().unwrap();
+    assert_eq!(claimed.pid, Some(4242));
+    assert!(claimed.pid_recorded_at_unix.is_some());
+
+    let instance = |id: &str| store.load(id).unwrap().unwrap().instance_id;
+    assert_eq!(instance("owned-op"), Some(entry.instance_id.to_string()));
+    assert_eq!(
+        instance("observer-op"),
+        None,
+        "a launch that does not own its process is never claimed"
+    );
+    assert_eq!(
+        instance("registered-op").as_deref(),
+        Some("earlier-instance")
+    );
+    assert!(store.load("missing-op").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn project_lock_is_shared_by_every_spelling_of_a_dcc_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = dir.path().join("registry");
+    let project = dir.path().join("ProjectA");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let held = project_lock(&registry, "unity", &project).await.unwrap();
+    for spelling in ["Unity", " UNITY "] {
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(200),
+                project_lock(&registry, spelling, &project)
+            )
+            .await
+            .is_err(),
+            "'{spelling}' must wait for the lock 'unity' holds"
+        );
+    }
+    drop(held);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        project_lock(&registry, "Unity", &project),
+    )
+    .await
+    .expect("the lock is free again")
+    .unwrap();
+}
+
+#[tokio::test]
+async fn reuse_keeps_the_launch_owner_and_caller_scoped_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "ProjectA", &argv_for(&executable, flag));
+    let registry = dir.path().join("registry");
+    let store = LifecycleStore::new(&registry);
+    let entry = register(
+        &registry,
+        "unity",
+        18080,
+        &[
+            ("meshy_dcc_operation_id", "launch-op"),
+            ("meshy_dcc_project", &project.display().to_string()),
+        ],
+    );
+    let mut launch = LifecycleOperation::new("launch-op", "unity", &project, &executable, None);
+    launch.launched = true;
+    launch.owned = true;
+    launch.pid = entry.pid;
+    launch.instance_id = Some(entry.instance_id.to_string());
+    launch.management = Some(managed("agent-a"));
+    store.save(&launch).unwrap();
+    let owner = || store.find_owned("unity", &project).unwrap().unwrap();
+
+    // A CLI caller converges on the launch it reuses, without becoming the
+    // owner every later request converges on.
+    let cli = start_instance(request(&project, &registry, 300))
+        .await
+        .unwrap();
+    assert_eq!(cli["reused"], true, "{cli}");
+    assert_eq!(cli["converged_on_operation_id"], "launch-op");
+    assert_eq!(owner().operation_id, "launch-op");
+
+    // A different agent may reuse the instance but never gains ownership;
+    // the agent that launched it keeps ownership across its own reuse.
+    for (agent, owned) in [("agent-b", false), ("agent-a", true)] {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut operation = LifecycleOperation::new(&id, "unity", &project, Path::new(""), None);
+        operation.management = Some(managed(agent));
+        store.save(&operation).unwrap();
+        let value = start_instance_with_id(request(&project, &registry, 300), id)
+            .await
+            .unwrap();
+        assert_eq!(value["reused"], true, "{value}");
+        assert_eq!(value["owned"], owned, "{agent}: {value}");
+        assert_eq!(value["converged_on_operation_id"], "launch-op");
+        assert_eq!(owner().operation_id, "launch-op");
+    }
 }
 
 #[tokio::test]

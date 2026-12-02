@@ -52,6 +52,9 @@ pub use dcc_link::{
     GracefulIpcChannelAdapter, IpcChannelAdapter, SocketServerAdapter,
 };
 pub use discovery::ServiceRegistry;
+pub use discovery::service_identity::{
+    ServiceRole, running_process_started_at, system_time_to_unix_secs,
+};
 pub use discovery::types::{
     DispatchStatus, InstanceStatus, SERVICE_ENTRY_LEGACY_SCHEMA_VERSION,
     SERVICE_ENTRY_SCHEMA_VERSION, ServiceEntry, ServiceKey, ServiceSnapshot, ServiceStatus,

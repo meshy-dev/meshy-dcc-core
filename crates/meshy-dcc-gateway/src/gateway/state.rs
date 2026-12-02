@@ -63,6 +63,7 @@ use super::relay_registration::RelayInstanceRegistry;
 use super::resilience::GatewayResilienceState;
 
 use meshy_dcc_transport::discovery::file_registry::FileRegistry;
+use meshy_dcc_transport::discovery::service_identity::system_time_to_unix_secs;
 use meshy_dcc_transport::discovery::types::{
     ServiceEntry, ServiceStatus, instance_status_from_entry,
 };
@@ -919,6 +920,15 @@ pub fn entry_to_json(
         "pid":             e.pid,
         "host_pid":        e.host_pid,
         "display_name":    e.display_name,
+        // ── identity / lineage envelope ────────────────────────────────────
+        // Null when the producer predates the envelope; consumers must treat
+        // null as *unknown*, never as "same launch" (see
+        // `ServiceEntry::same_launch`). `started_at` is Unix seconds so the
+        // projection stays platform-neutral like the other timestamps here.
+        "launch_id":       e.launch_id,
+        "parent_pid":      e.parent_pid,
+        "role":            e.role,
+        "started_at":      e.started_at.and_then(system_time_to_unix_secs),
         // ── misc ───────────────────────────────────────────────────────────
         "version":         e.version,
         "adapter_version": e.adapter_version,

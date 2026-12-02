@@ -18,6 +18,8 @@ use crate::domain::start_instance::{
 
 /// Holds one file per instance that accepted a stop, named by its id.
 const STOPPING_DIR_NAME: &str = "stopping";
+/// Serializes read-change-write cycles on operation records.
+const RECORDS_LOCK_FILE: &str = ".records.lock";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct OperationIndex {
@@ -45,16 +47,7 @@ impl LifecycleStore {
 
     /// Persist `operation` and bind it to its `dcc_type|project` key.
     pub fn save(&self, operation: &LifecycleOperation) -> anyhow::Result<()> {
-        std::fs::create_dir_all(&self.dir)
-            .with_context(|| format!("creating lifecycle dir {}", self.dir.display()))?;
-        let path = self.operation_path(&operation.operation_id);
-        let encoded =
-            serde_json::to_string_pretty(operation).context("encoding lifecycle operation")?;
-        let mut staging = tempfile::NamedTempFile::new_in(&self.dir)?;
-        std::io::Write::write_all(&mut staging, encoded.as_bytes())?;
-        staging
-            .persist(&path)
-            .with_context(|| format!("writing lifecycle operation {}", path.display()))?;
+        self.save_unbound(operation)?;
 
         // Configuration and stop receipts must not replace the original launch owner.
         if operation
@@ -79,6 +72,57 @@ impl LifecycleStore {
         );
         self.write_index(&index)?;
         Ok(())
+    }
+
+    /// Persist `operation` without touching the owning-operation index.
+    ///
+    /// A request that converges on an existing instance only observes it; it
+    /// must not replace the operation that owns the launched process.
+    pub fn save_unbound(&self, operation: &LifecycleOperation) -> anyhow::Result<()> {
+        std::fs::create_dir_all(&self.dir)
+            .with_context(|| format!("creating lifecycle dir {}", self.dir.display()))?;
+        let path = self.operation_path(&operation.operation_id);
+        let encoded =
+            serde_json::to_string_pretty(operation).context("encoding lifecycle operation")?;
+        let mut staging = tempfile::NamedTempFile::new_in(&self.dir)?;
+        std::io::Write::write_all(&mut staging, encoded.as_bytes())?;
+        staging
+            .persist(&path)
+            .with_context(|| format!("writing lifecycle operation {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Change the stored record of `operation_id` in place.
+    ///
+    /// Two writers that each load, change and save the same record would drop
+    /// one change, so `change` runs on the current record under a
+    /// cross-process lock and the record is saved when it returns `true`,
+    /// without changing the owner index. Returns whether it was saved; a
+    /// missing record is left alone.
+    pub fn modify(
+        &self,
+        operation_id: &str,
+        change: impl FnOnce(&mut LifecycleOperation) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<bool> {
+        std::fs::create_dir_all(&self.dir)
+            .with_context(|| format!("creating lifecycle dir {}", self.dir.display()))?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(self.dir.join(RECORDS_LOCK_FILE))?;
+        lock.lock()?;
+        let Some(mut operation) = self.load(operation_id)? else {
+            return Ok(false);
+        };
+        if !change(&mut operation)? {
+            return Ok(false);
+        }
+        // A change to an existing record never takes the owner binding: a
+        // newer launch may own the project by now.
+        self.save_unbound(&operation)?;
+        Ok(true)
     }
 
     pub fn load(&self, operation_id: &str) -> anyhow::Result<Option<LifecycleOperation>> {
@@ -175,7 +219,11 @@ impl LifecycleStore {
         std::fs::create_dir_all(&self.dir)
             .with_context(|| format!("creating lifecycle dir {}", self.dir.display()))?;
         let encoded = serde_json::to_string_pretty(index).context("encoding lifecycle index")?;
-        std::fs::write(self.index_path(), encoded)
+        // Readers do not take the index lock, so never expose a partial file.
+        let mut staging = tempfile::NamedTempFile::new_in(&self.dir)?;
+        std::io::Write::write_all(&mut staging, encoded.as_bytes())?;
+        staging
+            .persist(self.index_path())
             .with_context(|| format!("writing lifecycle index {}", self.index_path().display()))?;
         Ok(())
     }
