@@ -145,6 +145,9 @@ def _run_sh_installer(
         }
     )
     run_env.pop("MESHY_DCC_NO_MODIFY_PATH", None)
+    if cwd is not None and os.name != "nt":
+        # The working folder as the shell sees it, symlinks included.
+        run_env["PWD"] = str(cwd)
     for name, value in (env or {}).items():
         if value is None:
             run_env.pop(name, None)
@@ -418,8 +421,13 @@ def test_sh_rerun_keeps_the_line_an_earlier_install_wrote(tmp_path: Path, shell:
     assert "Open a new terminal" not in result.stdout
 
 
-@pytest.mark.parametrize(("given", "value"), [("argument", "rel/bin"), ("environment", "./rel/../rel/bin/")])
-def test_sh_resolves_a_relative_install_dir_from_the_working_folder(tmp_path: Path, given: str, value: str) -> None:
+@pytest.mark.parametrize(
+    ("given", "value", "folder"),
+    [("argument", "rel/bin", "rel/bin"), ("environment", "./rel/../rel/bin/", "rel/bin"), ("argument", "-", "-")],
+)
+def test_sh_resolves_a_relative_install_dir_from_the_working_folder(
+    tmp_path: Path, given: str, value: str, folder: str
+) -> None:
     work = tmp_path / "work"
     work.mkdir()
     if given == "argument":
@@ -430,10 +438,52 @@ def test_sh_resolves_a_relative_install_dir_from_the_working_folder(tmp_path: Pa
         result = _install_sh(tmp_path, shell="/bin/zsh", env={"MESHY_DCC_INSTALL_DIR": value}, cwd=work)
 
     assert result.returncode == 0, result.stderr
-    installed = _shell_path(work / "rel" / "bin")
-    assert (work / "rel" / "bin" / "meshy-dcc").read_bytes() == SH_BINARY
+    installed = _shell_path(work / folder)
+    assert (work / folder / "meshy-dcc").read_bytes() == SH_BINARY
     assert _home_files(tmp_path) == {".zshrc": _path_block(installed)}
     assert result.stdout.splitlines()[-1] == f"Next: run '{installed}/meshy-dcc ui' to pick the apps to connect."
+
+
+@NOT_ON_WINDOWS
+@pytest.mark.parametrize("logical_folder_exists", [False, True])
+def test_sh_a_relative_install_dir_through_a_symlink_is_the_folder_it_creates(
+    tmp_path: Path, logical_folder_exists: bool
+) -> None:
+    # From user/proj -> real/deep/proj, mkdir puts ../bin in real/deep; the
+    # shell's spelling user/bin is another folder, or none.
+    real = tmp_path / "real" / "deep" / "proj"
+    real.mkdir(parents=True)
+    (tmp_path / "user").mkdir()
+    link = tmp_path / "user" / "proj"
+    link.symlink_to(real, target_is_directory=True)
+    if logical_folder_exists:
+        (tmp_path / "user" / "bin").mkdir()
+
+    result = _install_sh(tmp_path, shell="/bin/zsh", env={"MESHY_DCC_INSTALL_DIR": "../bin"}, cwd=link)
+
+    assert result.returncode == 0, result.stderr
+    installed = tmp_path / "real" / "deep" / "bin"
+    assert (installed / "meshy-dcc").read_bytes() == SH_BINARY
+    assert not (tmp_path / "user" / "bin" / "meshy-dcc").exists()
+    assert _home_files(tmp_path) == {".zshrc": _path_block(str(installed))}
+
+
+@NOT_ON_WINDOWS
+def test_sh_default_install_keeps_the_spelling_of_a_symlinked_home(tmp_path: Path) -> None:
+    real_home = tmp_path / "real-home"
+    real_home.mkdir()
+    home = tmp_path / "linked-home"
+    home.symlink_to(real_home, target_is_directory=True)
+
+    result = _install_sh(
+        tmp_path,
+        shell="/bin/zsh",
+        env={"MESHY_DCC_INSTALL_DIR": None, "HOME": str(home), "CFFIXED_USER_HOME": str(home)},
+    )
+
+    assert result.returncode == 0, result.stderr
+    expected = f'\n# meshy-dcc\nexport PATH="{home}/.local/bin:$PATH"\n'
+    assert (real_home / ".zshrc").read_text(encoding="utf-8") == expected
 
 
 @pytest.mark.parametrize("given", ["argument", "environment"])
@@ -541,6 +591,19 @@ def test_sh_refuses_an_install_dir_that_cannot_go_on_path(tmp_path: Path, name: 
     assert not (tmp_path / name).exists()
 
 
+@NOT_ON_WINDOWS
+def test_sh_refuses_a_relative_install_dir_under_a_folder_with_a_colon(tmp_path: Path) -> None:
+    work = tmp_path / "a:b"
+    work.mkdir()
+
+    result = _install_sh(tmp_path, shell="/bin/zsh", env={"MESHY_DCC_INSTALL_DIR": "rel/bin"}, cwd=work)
+
+    assert result.returncode != 0
+    assert "Error:" in result.stderr
+    assert _home_files(tmp_path) == {}
+    assert list(work.iterdir()) == []
+
+
 @pytest.mark.parametrize(("shell", "profile"), SH_SHELLS)
 def test_sh_writes_the_zsh_line_in_zdotdir(tmp_path: Path, shell: str, profile: str) -> None:
     zdotdir = _home(tmp_path) / ".config" / "zsh"
@@ -606,13 +669,13 @@ def test_sh_an_unwritable_profile_does_not_fail_the_install(tmp_path: Path) -> N
 
 
 @pytest.mark.parametrize(("shell", "profile"), SH_SHELLS)
-@pytest.mark.parametrize("given", ["argument", "environment"])
+@pytest.mark.parametrize("given", ["--no-modify-path", "1", "true", "YES"])
 def test_sh_no_modify_path_leaves_profiles_unchanged(tmp_path: Path, shell: str, profile: str, given: str) -> None:
     (_home(tmp_path) / profile).write_text("# mine\n", encoding="utf-8")
-    if given == "argument":
-        result = _install_sh(tmp_path, shell=shell, args=("--no-modify-path",))
+    if given == "--no-modify-path":
+        result = _install_sh(tmp_path, shell=shell, args=(given,))
     else:
-        result = _install_sh(tmp_path, shell=shell, env={"MESHY_DCC_NO_MODIFY_PATH": "1"})
+        result = _install_sh(tmp_path, shell=shell, env={"MESHY_DCC_NO_MODIFY_PATH": given})
 
     assert result.returncode == 0, result.stderr
     assert _home_files(tmp_path) == {profile: "# mine\n"}
@@ -623,8 +686,9 @@ def test_sh_no_modify_path_leaves_profiles_unchanged(tmp_path: Path, shell: str,
     assert "Open a new terminal" not in result.stdout
 
 
-def test_sh_no_modify_path_set_to_zero_still_adds_the_line(tmp_path: Path) -> None:
-    result = _install_sh(tmp_path, shell="/bin/zsh", env={"MESHY_DCC_NO_MODIFY_PATH": "0"})
+@pytest.mark.parametrize("value", ["", "0", "false", "No", "OFF"])
+def test_sh_no_modify_path_set_to_off_still_adds_the_line(tmp_path: Path, value: str) -> None:
+    result = _install_sh(tmp_path, shell="/bin/zsh", env={"MESHY_DCC_NO_MODIFY_PATH": value})
 
     assert result.returncode == 0, result.stderr
     assert _home_files(tmp_path) == {".zshrc": _path_block(_shell_path(tmp_path / "install"))}

@@ -9,9 +9,9 @@ one version line.
 
 - The macOS installer makes a relative `--install-dir` or
   `MESHY_DCC_INSTALL_DIR`, and a leading `~`, absolute before adding it to
-  PATH, so the line works from any folder; a trailing `/` no longer adds a
-  second line. A relative line left by an earlier install is pointed out, not
-  changed.
+  PATH, so the line works from any folder; a trailing `/` no longer hides that
+  the folder is already on PATH. A relative line left by an earlier install is
+  pointed out, not changed.
 - The PATH line quotes the install folder for the shell: `$`, quotes,
   backticks and backslashes in it no longer run or break at every shell start,
   and a folder with `:` or a line break is refused. Messages print the folder
@@ -25,8 +25,9 @@ one version line.
 
 ### Added
 
-- `MESHY_DCC_NO_MODIFY_PATH=1`, or `--no-modify-path`, leaves shell profiles
-  unchanged; the installer prints the PATH line instead.
+- The macOS installer takes `MESHY_DCC_NO_MODIFY_PATH=1`, or
+  `--no-modify-path`, to leave shell profiles unchanged; it prints the PATH
+  line instead.
 
 ## 0.2.4 (2026-11-09)
 

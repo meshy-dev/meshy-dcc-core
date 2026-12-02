@@ -10,8 +10,8 @@ CDN_CN="https://cdn.meshy.cn/meshy-dcc-core"
 GITHUB="https://github.com/meshy-dev/meshy-dcc-core/releases"
 VERSION="${MESHY_DCC_VERSION:-latest}"
 INSTALL_DIR="${MESHY_DCC_INSTALL_DIR:-$HOME/.local/bin}"
-case "${MESHY_DCC_NO_MODIFY_PATH:-0}" in
-    0) NO_MODIFY_PATH="" ;;
+case "${MESHY_DCC_NO_MODIFY_PATH:-}" in
+    "" | 0 | [Ff][Aa][Ll][Ss][Ee] | [Nn][Oo] | [Oo][Ff][Ff]) NO_MODIFY_PATH="" ;;
     *) NO_MODIFY_PATH=1 ;;
 esac
 
@@ -29,7 +29,8 @@ replacing an existing meshy-dcc, then installs the meshy-dcc Skill for the
 agents it finds (Claude Code, Codex).
 
 When the install directory is not on PATH, the installer adds it in ~/.zshrc
-or ~/.bash_profile, by SHELL; --no-modify-path prints the line to add instead.
+($ZDOTDIR/.zshrc when set) or ~/.bash_profile, by SHELL; --no-modify-path
+prints the line to add instead.
 
 Environment:
   MESHY_DCC_VERSION         Release version, default latest
@@ -146,7 +147,9 @@ fetch_url() {
 # passed in quotes) is the home folder, and a relative folder is made absolute.
 # A folder with ':' (the PATH separator) or a line break can't go on PATH.
 case "$INSTALL_DIR" in
+    /*) ;;
     \~ | \~/*) INSTALL_DIR="$HOME${INSTALL_DIR#?}" ;;
+    *) INSTALL_DIR="${PWD%/}/$INSTALL_DIR" ;;
 esac
 check_install_dir() {
     case "$INSTALL_DIR" in
@@ -156,7 +159,17 @@ check_install_dir() {
 }
 check_install_dir
 mkdir -p "$INSTALL_DIR"
-INSTALL_DIR="$(CDPATH='' cd -- "$INSTALL_DIR" && pwd)"
+# The folder mkdir made, without . or .. or a trailing /. It keeps the spelling
+# given (a symlinked home stays as is) unless a .. through a symlink leads
+# that spelling to another folder.
+INSTALL_DIR="$(
+    real="$(cd -P -- "$INSTALL_DIR" && pwd -P)" || exit 1
+    if cd -- "$INSTALL_DIR" 2>/dev/null && [ "$(pwd -P)" = "$real" ]; then
+        pwd
+    else
+        printf '%s\n' "$real"
+    fi
+)"
 check_install_dir
 MANIFEST_TMP="$(mktemp "$INSTALL_DIR/.meshy-dcc-manifest.XXXXXX")"
 CLI_TMP="$(mktemp "$INSTALL_DIR/.meshy-dcc.XXXXXX")"
