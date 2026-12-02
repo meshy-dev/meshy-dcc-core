@@ -146,9 +146,10 @@ fetch_url() {
 # The PATH line must work from any folder: a leading ~ (as when ~/.local/bin is
 # passed in quotes) is the home folder, and a relative folder is made absolute.
 # A folder with ':' (the PATH separator) or a line break can't go on PATH.
+GIVEN_DIR=""
 case "$INSTALL_DIR" in
     "") fail "the install directory can't be empty" ;;
-    /*) ;;
+    /*) GIVEN_DIR="$INSTALL_DIR" ;;
     \~ | \~/*) INSTALL_DIR="$HOME${INSTALL_DIR#?}" ;;
     *) INSTALL_DIR="${PWD%/}/$INSTALL_DIR" ;;
 esac
@@ -172,6 +173,9 @@ INSTALL_DIR="$(
     fi
 )"
 check_install_dir
+# Earlier installers wrote an absolute folder to PATH as given, any // or /./
+# included (a HOME ending in / gave //.local/bin); that spelling still counts.
+GIVEN_DIR="${GIVEN_DIR:-$INSTALL_DIR}"
 MANIFEST_TMP="$(mktemp "$INSTALL_DIR/.meshy-dcc-manifest.XXXXXX")"
 CLI_TMP="$(mktemp "$INSTALL_DIR/.meshy-dcc.XXXXXX")"
 SERVER_TMP="$(mktemp "$INSTALL_DIR/.meshy-dcc-server.XXXXXX")"
@@ -287,20 +291,27 @@ if [ -n "$PROFILE" ] && [ -f "$PROFILE" ]; then
     fi
 fi
 
-# Earlier installers kept a trailing / as given; that spelling counts too.
+# path_line <folder>: the profile line that adds it to PATH. Inside double
+# quotes only \ " $ and ` are special.
+path_line() {
+    escaped="$(printf '%s\n' "$1" | sed 's/[\\"$`]/\\&/g')"
+    printf '%s\n' "export PATH=\"$escaped:\$PATH\""
+}
+
+# Earlier installers wrote the folder as given, so a trailing / or the given
+# spelling counts as already added too.
 case ":$PATH:" in
-    *":$INSTALL_DIR:"* | *":$INSTALL_DIR/:"*) ;;
+    *":$INSTALL_DIR:"* | *":$INSTALL_DIR/:"* | *":$GIVEN_DIR:"*) ;;
     *)
-        # Inside double quotes in the profile only \ " $ and ` are special.
-        ESCAPED_DIR="$(printf '%s\n' "$INSTALL_DIR" | sed 's/[\\"$`]/\\&/g')"
-        LINE="export PATH=\"$ESCAPED_DIR:\$PATH\""
+        LINE="$(path_line "$INSTALL_DIR")"
         RUN="$TARGET"
         echo
         if [ -n "$NO_MODIFY_PATH" ] || [ -z "$PROFILE" ]; then
             printf 'Add %s to PATH to run meshy-dcc from any terminal:\n  %s\n' "$INSTALL_DIR" "$LINE"
-        elif [ -f "$PROFILE" ] && LINE="$LINE" SLASH_LINE="export PATH=\"$ESCAPED_DIR/:\$PATH\"" awk '
+        elif [ -f "$PROFILE" ] && LINE="$LINE" SLASH_LINE="$(path_line "$INSTALL_DIR/")" \
+            GIVEN_LINE="$(path_line "$GIVEN_DIR")" awk '
             { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
-            $0 == ENVIRON["LINE"] || $0 == ENVIRON["SLASH_LINE"] { found = 1; exit }
+            $0 == ENVIRON["LINE"] || $0 == ENVIRON["SLASH_LINE"] || $0 == ENVIRON["GIVEN_LINE"] { found = 1; exit }
             END { exit !found }
         ' "$PROFILE" 2>/dev/null; then
             printf '%s is already added to PATH in %s.\n' "$INSTALL_DIR" "$PROFILE"

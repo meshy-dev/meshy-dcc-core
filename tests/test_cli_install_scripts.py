@@ -554,6 +554,42 @@ def test_sh_a_path_entry_with_a_trailing_slash_counts_as_on_path(tmp_path: Path)
     assert result.stdout.splitlines()[-1] == "Next: run 'meshy-dcc ui' to pick the apps to connect."
 
 
+EARLIER_SPELLINGS = ["//", "/./"]
+if os.name != "nt":
+    # A HOME ending in /. Git Bash rewrites a Windows HOME when it starts.
+    EARLIER_SPELLINGS.append("home ending in /")
+
+
+@pytest.mark.parametrize("on_path", [False, True])
+@pytest.mark.parametrize("spelling", EARLIER_SPELLINGS)
+def test_sh_rerun_finds_the_folder_as_an_earlier_install_spelled_it(
+    tmp_path: Path, spelling: str, on_path: bool
+) -> None:
+    # Earlier installers wrote an absolute folder as given, // and /./ included.
+    home = _shell_path(_home(tmp_path))
+    if spelling == "home ending in /":
+        installed, earlier = f"{home}/.local/bin", f"{home}//.local/bin"
+        env = {"MESHY_DCC_INSTALL_DIR": None, "HOME": f"{home}/", "CFFIXED_USER_HOME": f"{home}/"}
+        shown_profile = f"{home}//.zshrc"
+    else:
+        installed, earlier = _shell_path(tmp_path / "install"), f"{_shell_path(tmp_path)}{spelling}install"
+        env = {"MESHY_DCC_INSTALL_DIR": earlier}
+        shown_profile = f"{home}/.zshrc"
+    profile = _home(tmp_path) / ".zshrc"
+    profile.write_text(_path_block(earlier), encoding="utf-8")
+
+    result = _install_sh(tmp_path, shell="/bin/zsh", env=env, path_prefix=earlier if on_path else "")
+
+    assert result.returncode == 0, result.stderr
+    assert profile.read_text(encoding="utf-8") == _path_block(earlier)
+    assert "Open a new terminal" not in result.stdout
+    lines = result.stdout.splitlines()
+    if on_path:
+        assert lines[-1] == "Next: run 'meshy-dcc ui' to pick the apps to connect."
+    else:
+        assert f"{installed} is already added to PATH in {shown_profile}." in lines
+
+
 def test_sh_refuses_an_empty_install_dir_argument(tmp_path: Path) -> None:
     work = tmp_path / "work"
     work.mkdir()
