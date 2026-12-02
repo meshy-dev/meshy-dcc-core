@@ -43,10 +43,10 @@ name: release
 # The Windows installer (meshy-dcc-installer-windows-x86_64.exe, windows-x64 on
 # the CDN; not code signed yet) goes to the GitHub Release and the CDN with the
 # binaries; the website links to releases/latest/download/<name>. The macOS
-# installer ships only Developer ID signed and notarized, and this workflow
-# holds no Apple credentials: it is signed in the release pipeline that already
-# keeps them (docs/desktop-installer-plan.md). The build job's ad hoc signed
-# disk image is a run artifact for checks only.
+# installer is published only Developer ID signed and notarized, which this
+# workflow does not do yet, so it is not published
+# (docs/desktop-installer-plan.md). The build job's ad hoc signed disk image is
+# a run artifact for checks only.
 
 on:
   workflow_dispatch:
