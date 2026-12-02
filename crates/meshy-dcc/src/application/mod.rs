@@ -5,6 +5,7 @@ pub mod client;
 pub mod cloud_import;
 pub mod components;
 pub mod control_plane;
+pub mod current_exe;
 pub mod doctor;
 pub mod feedback;
 pub mod feedback_bundle;

@@ -53,9 +53,10 @@ use ui_control_output::compact_ui_control_result;
 
 pub(crate) use cli_args::{Command, UiControlAction, UiControlArgs};
 use cli_args::{
-    build_load_skill_request, command_has_configured_timeout_env, command_has_distinct_per_timeout,
-    endpoint_for_mcp, parse_json_object, parse_marketplace_target, parse_output_format,
-    read_batch_request, read_call_arguments, resolve_query,
+    GatewayAction, GatewayDaemonAction, build_load_skill_request,
+    command_has_configured_timeout_env, command_has_distinct_per_timeout, endpoint_for_mcp,
+    parse_json_object, parse_marketplace_target, parse_output_format, read_batch_request,
+    read_call_arguments, resolve_query,
 };
 use gateway_cmd::{ensure_gateway_for_command, run_gateway_cmd};
 
@@ -140,10 +141,11 @@ pub struct Args {
 
 pub async fn run() -> anyhow::Result<()> {
     // Keep legacy staged-update quarantine before clap's --version/--help exit,
-    // while valid read-only inspections bypass all update writes.
+    // while valid status and diagnostic commands leave any staged update,
+    // legacy ones included, for the next command that acts.
     let parsed = Args::try_parse();
-    let inspection = matches!(&parsed, Ok(args) if is_read_only_inspection(&args.command));
-    if !inspection && apply_staged_update() {
+    let read_only = matches!(&parsed, Ok(args) if leaves_staged_update_alone(&args.command));
+    if !read_only && apply_staged_update() {
         let error =
             meshy_dcc_updater::relaunch_current_exe(&[("MESHY_DCC_UPDATE_JUST_APPLIED", "1")]);
         anyhow::bail!("could not start the updated meshy-dcc: {error}");
@@ -166,6 +168,33 @@ fn is_read_only_inspection(command: &Command) -> bool {
             | Command::ActiveWork { .. }
             | Command::PrepareAdapter { execute: false, .. }
     )
+}
+
+/// Status and diagnostic commands that leave a staged update alone. Applying
+/// one replaces the binary and restarts it, which checking on the install must
+/// never trigger: the next command that acts (`call`, `start-instance`,
+/// `install`, `gateway start`, ...) applies it. This governs update
+/// application only. Unlike [`is_read_only_inspection`] these still run the
+/// normal command path, which may write (a local `list` evicts dead registry
+/// rows; `list` and `health` auto-start the gateway).
+fn leaves_staged_update_alone(command: &Command) -> bool {
+    is_read_only_inspection(command)
+        || matches!(
+            command,
+            Command::Doctor { .. }
+                | Command::List
+                | Command::DccTypes { .. }
+                | Command::Health
+                | Command::Gateway {
+                    action: Some(
+                        GatewayAction::Status(_)
+                            | GatewayAction::Daemon {
+                                action: GatewayDaemonAction::Status(_),
+                            }
+                    ),
+                    ..
+                }
+        )
 }
 
 fn output_format(command: &Command, output: Option<OutputFormat>) -> Result<OutputFormat, String> {
@@ -1498,3 +1527,7 @@ mod tests;
 #[cfg(test)]
 #[path = "cli/confirmation_timeout_tests.rs"]
 mod confirmation_timeout_tests;
+
+#[cfg(test)]
+#[path = "cli/read_only_tests.rs"]
+mod read_only_tests;

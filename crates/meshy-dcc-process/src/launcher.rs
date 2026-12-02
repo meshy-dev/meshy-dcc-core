@@ -121,6 +121,16 @@ impl DccLauncher {
         }
         // Detach stdin so the DCC doesn't block on terminal input.
         cmd.stdin(std::process::Stdio::null());
+        // Windows does not pass a hidden console on to children. A console
+        // DCC (Blender `--background`, Maya batch) started from a GUI host,
+        // a service or another console-less process would otherwise open a
+        // visible console window, again on every crash-recovery restart.
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        }
 
         let child = time::timeout(
             Duration::from_millis(config.launch_timeout_ms),

@@ -6,9 +6,10 @@ use tracing::{
     span::{Attributes, Id, Record},
 };
 
+/// Records every event's fields, plus its level under `level`.
 #[derive(Clone, Default)]
-struct EventRecorder {
-    events: Arc<Mutex<Vec<HashMap<String, String>>>>,
+pub(super) struct EventRecorder {
+    pub(super) events: Arc<Mutex<Vec<HashMap<String, String>>>>,
 }
 
 #[derive(Default)]
@@ -44,6 +45,9 @@ impl Subscriber for EventRecorder {
     fn event(&self, event: &Event<'_>) {
         let mut fields = FieldRecorder::default();
         event.record(&mut fields);
+        fields
+            .0
+            .insert("level".to_owned(), event.metadata().level().to_string());
         self.events.lock().unwrap().push(fields.0);
     }
 
