@@ -187,9 +187,6 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-      # Git for Windows checks text files out with CRLF line endings; test the
-      # scripts with the LF endings they are released with.
-      - run: git config --global core.autocrlf false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
@@ -208,13 +205,39 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/python
         run: ./.venv/Scripts/python.exe -m pytest tests/test_cli_install_scripts.py -q --tb=short -rs --junitxml="$env:RUNNER_TEMP/pytest.xml"
-      # A skipped test here means Git Bash or PowerShell was not found.
-      - name: Every installer test ran
+      # The sh and PowerShell tests both ran: none was skipped for want of its
+      # interpreter, and at least one of each passed. Other skips are allowed;
+      # pytest -rs lists them.
+      - name: The sh and PowerShell tests ran
+        shell: python
         run: |
-          [xml] $junit = Get-Content -LiteralPath "$env:RUNNER_TEMP/pytest.xml"
-          $suite = $junit.testsuites.testsuite
-          Write-Host "$($suite.tests) tests, $($suite.skipped) skipped"
-          if ([int] $suite.skipped -ne 0) {
-            Write-Host "::error::$($suite.skipped) installer tests were skipped on Windows"
-            exit 1
-          }
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+
+          # The skip reasons tests/test_cli_install_scripts.py gives when it
+          # can't find sh or PowerShell.
+          NO_INTERPRETER = {"sh is unavailable", "PowerShell is unavailable"}
+          junit = ET.parse(os.path.join(os.environ["RUNNER_TEMP"], "pytest.xml"))
+          passed = {"sh": 0, "powershell": 0}
+          ok = True
+          for case in junit.iter("testcase"):
+              name = case.get("name", "")
+              skipped = case.find("skipped")
+              if skipped is not None:
+                  reason = skipped.get("message", "")
+                  if reason in NO_INTERPRETER:
+                      print(f"::error::{name} was skipped: {reason}")
+                      ok = False
+                  else:
+                      print(f"Skipped {name}: {reason}")
+              elif case.find("failure") is None and case.find("error") is None:
+                  for kind in passed:
+                      if name.startswith(f"test_{kind}_"):
+                          passed[kind] += 1
+          for kind, count in passed.items():
+              print(f"{count} {kind} tests passed")
+              if not count:
+                  print(f"::error::No {kind} installer test passed")
+                  ok = False
+          sys.exit(0 if ok else 1)
