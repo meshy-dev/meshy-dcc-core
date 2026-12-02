@@ -35,7 +35,7 @@ dependencies = [
     # meshy-dcc-server provides the sidecar gateway daemon binary. It ships
     # from the same release as meshy-dcc-core, so the two must share
     # major.minor; the gateway bootstrap warns when they differ.
-    "meshy-dcc-server>=0.2.0,<0.3.0",
+    "meshy-dcc-server>=0.3.0,<0.4.0",
 ]
 
 [project.scripts]

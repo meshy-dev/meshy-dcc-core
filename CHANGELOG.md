@@ -46,6 +46,8 @@ one version line.
   disconnects, so links and Send To from the website work at any time.
   `service install` also restarts a standalone gateway of another version (one
   an earlier install started) onto the version just installed.
+- The `meshy_dcc_core` wheel requires `meshy-dcc-server` 0.3.x, the server of
+  the same release.
 
 ### Fixed
 
