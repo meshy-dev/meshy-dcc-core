@@ -145,10 +145,9 @@ pub struct GatewayArgs {
 
     /// Seconds to wait after the last backend exits before shutting down
     /// the gateway daemon. `0` disables idle timeout (same as `--gateway-persist`).
-    /// Default: 30.
-    ///
-    /// `None` when neither the flag nor the variable is set, so a restart
-    /// forwards an explicit value even when it equals the default.
+    /// Default: 30 seconds.
+    // No clap default: `None` means neither the flag nor the variable is set,
+    // so a restart forwards an explicit value even when it equals the default.
     #[arg(long, env = "MESHY_DCC_GATEWAY_IDLE_TIMEOUT_SECS")]
     pub gateway_idle_timeout_secs: Option<u64>,
 
