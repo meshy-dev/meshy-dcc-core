@@ -62,6 +62,15 @@ Each recipe carries `examplePrompts`, `recovery`, and an `undo` contract
 Before dispatching a step, replace every `${x}` placeholder with the matching
 input, or with that input's schema default when the caller left it out.
 
+The sheet renders every variant with the exposure and white balance that
+`recommend_hdr_preset` returns for the asset type. To try other values, call
+that tool directly with its overrides.
+
+Steps routed to `null` in `tool_routing` (stage setup, rendering, building the
+sheet) have no typed tool yet, so the pack names the host's scripting tool as
+their declared fallback. Use a typed connector tool instead when `search` finds
+one. This skill's own tools never run host code.
+
 ## Stage contract
 
 - `SubjectRoot`: centered on the turntable pivot; rotates only during the first

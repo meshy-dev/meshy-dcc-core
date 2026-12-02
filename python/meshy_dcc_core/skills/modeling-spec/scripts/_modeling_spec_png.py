@@ -229,17 +229,20 @@ def encode_png(image: Image) -> bytes:
 
 
 def write_png_atomic(path: Path, image: Image) -> None:
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    if temporary.exists():
-        raise ValueError(f"temporary output already exists: {temporary.name}")
+    data = encode_png(image)
+    # A random suffix keeps concurrent writers apart; only a file this call
+    # created is ever removed.
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.{os.urandom(8).hex()}.tmp")
+    created = False
     try:
         with temporary.open("xb") as stream:
-            stream.write(encode_png(image))
+            created = True
+            stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
         temporary.replace(path)
     finally:
-        if temporary.exists():
+        if created and temporary.exists():
             temporary.unlink()
 
 

@@ -75,6 +75,18 @@ file's `metadata.meshy-dcc.recipes_undo`.
 Before dispatching a step, replace every `${x}` placeholder with the matching
 input, or with that input's schema default when the caller left it out.
 
+Dispatch the plan one step at a time. `spec` and `scene` depend on earlier
+steps: fill `spec` from the template before step 2, and measure `scene` after
+`normalize_scene`, right before step 4. Never reuse measurements taken before
+the import.
+
+Steps routed to `null` in `tool_routing` (`normalize_scene`,
+`write_ingest_report`) have no typed tool yet, so the pack names the host's
+scripting tool as their declared fallback. Use a typed connector tool instead
+when `search` finds one. The facts the gates check still come from read-only
+host measurement tools, never from scripts or screenshots, and this skill's own
+tools never run host code.
+
 ## Modeling Spec v2 contract
 
 - `asset`: stable name, linear unit, purpose, and reference identifiers.

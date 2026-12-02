@@ -145,16 +145,6 @@ recipes:
           minLength: 1
           maxLength: 4096
           description: Output path of the tiled EXR comparison sheet.
-        exposure_ev:
-          type: number
-          minimum: -10
-          maximum: 10
-          default: 0.0
-        white_balance_kelvin:
-          type: integer
-          minimum: 2000
-          maximum: 12000
-          default: 6500
         overwrite:
           type: boolean
           default: false
@@ -164,8 +154,6 @@ recipes:
       - tool: lookdev_turntable__recommend_hdr_preset
         arguments:
           asset_type: "${asset_type}"
-          exposure_ev: "${exposure_ev}"
-          white_balance_kelvin: "${white_balance_kelvin}"
       - tool: lookdev_sheet__stage_setup
         arguments:
           asset_type: "${asset_type}"
@@ -174,7 +162,6 @@ recipes:
         arguments:
           lighting_variants: "${lighting_variants}"
           variants_dir: "${variants_dir}"
-          exposure_ev: "${exposure_ev}"
       - tool: lookdev_sheet__build_sheet
         arguments:
           lighting_variants: "${lighting_variants}"

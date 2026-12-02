@@ -20,6 +20,7 @@ the mutated copies in ``NEGATIVE_CASES``, so every rule is shown to fail.
 from __future__ import annotations
 
 import copy
+import json
 from pathlib import Path
 import re
 from typing import Any
@@ -31,6 +32,7 @@ import pytest
 
 import meshy_dcc_core
 from meshy_dcc_core import yaml_loads
+from meshy_dcc_core._server.inprocess_executor import run_skill_script
 from meshy_dcc_core.recipes import _recipes_handle_apply
 from meshy_dcc_core.recipes import _recipes_handle_validate
 from meshy_dcc_core.recipes import find_recipe_entry
@@ -65,7 +67,10 @@ _INGEST_SPEC: dict[str, Any] = {
     "quality_priority": [],
     "uncertainties": [],
     "acceptance": {
-        "stages": [{"id": "ingest", "checks": ["uv_coverage", "material_bindings"]}],
+        "stages": [
+            {"id": "blockout", "checks": ["all_required_parts"]},
+            {"id": "final", "checks": ["uv_coverage", "material_bindings"]},
+        ],
         "max_corrections_per_stage": 3,
         "max_total_corrections": 8,
     },
@@ -447,6 +452,47 @@ def test_ingest_contract_accepts_a_failed_gate() -> None:
     contract = _recipe("modeling-spec")["output_contract"]
 
     Draft202012Validator(contract).validate({**_INGEST_RECEIPT, "spec_passed": False, "scene_passed": False})
+
+
+# ── Defaults the caller fills in reach the tools intact ───────────────────
+
+
+def _materialized_arguments(skill: str, tool: str) -> dict[str, Any]:
+    """Fill one step as SKILL.md says: the caller's input, else the schema default."""
+    recipe = _recipe(skill)
+    properties = recipe["inputs_schema"]["properties"]
+    inputs = PACKS[skill]["valid_inputs"]
+    step = next(step for step in recipe["steps"] if step["tool"] == tool)
+    filled = {}
+    for key, value in step["arguments"].items():
+        match = PLACEHOLDER_PATTERN.fullmatch(value)
+        assert match is not None, (tool, key, value)
+        name = match.group(1)
+        filled[key] = inputs[name] if name in inputs else properties[name]["default"]
+    return filled
+
+
+def test_sheet_keeps_the_lighting_recommended_for_the_asset_type() -> None:
+    skill_dir = _skill_dir("lookdev-turntable")
+    arguments = _materialized_arguments("lookdev-turntable", "lookdev_turntable__recommend_hdr_preset")
+    kit = json.loads((skill_dir / "assets" / "reference-kit.json").read_text(encoding="utf-8"))
+    preset = next(item for item in kit["asset_type_presets"] if item["asset_type"] == arguments["asset_type"])
+
+    result = run_skill_script(str(skill_dir / "scripts" / "recommend_hdr_preset.py"), arguments)
+
+    assert result["success"] is True, result
+    assert result["context"]["profile"]["exposure_ev"] == preset["exposure_ev"]
+    assert result["context"]["profile"]["white_balance_kelvin"] == preset["white_balance_kelvin"]
+
+
+def test_ingest_checks_a_stage_the_template_declares() -> None:
+    skill_dir = _skill_dir("modeling-spec")
+    arguments = _materialized_arguments("modeling-spec", "modeling_spec__validate_scene_vs_spec")
+    template = run_skill_script(str(skill_dir / "scripts" / "get_spec_template.py"), {"asset_name": "Scout Rotorcraft"})
+
+    declared = [stage["id"] for stage in template["context"]["spec"]["acceptance"]["stages"]]
+
+    assert arguments["stage"] in declared
 
 
 # ── Routing, placeholders, undo, prompts, recovery ────────────────────────

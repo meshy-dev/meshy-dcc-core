@@ -227,6 +227,33 @@ def test_contradictory_hierarchy_and_material_contracts_are_rejected() -> None:
     } <= codes
 
 
+def test_hierarchy_parent_chains_must_reach_the_root() -> None:
+    validate = load_script("validate_spec").main
+    looped = _valid_spec()
+    looped["parts"][0]["parent"] = "rotor"
+    looped["hierarchy"]["nodes"][0]["parent"] = "rotor"
+    self_parented = _valid_spec()
+    self_parented["parts"][1]["parent"] = "rotor"
+    self_parented["hierarchy"]["nodes"][1]["parent"] = "rotor"
+
+    looped_result = validate(spec=looped, strict_quality=True)
+    self_result = validate(spec=self_parented, strict_quality=True)
+
+    assert looped_result["context"]["passed"] is False
+    assert [item for item in looped_result["context"]["failures"] if item["code"] == "hierarchy_cycle"] == [
+        {
+            "code": "hierarchy_cycle",
+            "path": "hierarchy.nodes",
+            "message": "parent chains never reach the root: body, rotor",
+            "remediation": "Give every part a parent chain that ends at the declared root.",
+            "parts": ["body", "rotor"],
+        }
+    ]
+    assert self_result["context"]["passed"] is False
+    assert "hierarchy_cycle" in _codes(self_result)
+    assert "hierarchy_cycle" not in _codes(validate(spec=_valid_spec(), strict_quality=True))
+
+
 def test_non_object_spec_is_a_failed_gate() -> None:
     result = load_script("validate_spec").main(spec="not a spec")
 

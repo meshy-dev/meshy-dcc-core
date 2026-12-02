@@ -286,6 +286,32 @@ def _validate_hierarchy(
                 parts=missing,
             )
         )
+    parents: dict[str, str] = {}
+    for node in nodes:
+        if isinstance(node, Mapping) and is_nonempty_string(node.get("id")) and is_nonempty_string(node.get("parent")):
+            parents.setdefault(node["id"], node["parent"])
+    looped = sorted(node_id for node_id in parents if _parent_chain_loops(node_id, parents))
+    if looped:
+        failures.append(
+            failure(
+                "hierarchy_cycle",
+                "hierarchy.nodes",
+                f"parent chains never reach the root: {', '.join(looped)}",
+                "Give every part a parent chain that ends at the declared root.",
+                parts=looped,
+            )
+        )
+
+
+def _parent_chain_loops(node_id: str, parents: Mapping[str, str]) -> bool:
+    seen: set[str] = set()
+    current = node_id
+    while current in parents:
+        if current in seen:
+            return True
+        seen.add(current)
+        current = parents[current]
+    return False
 
 
 def _validate_materials(items: list[Any], part_ids: set[str], failures: list[dict[str, Any]]) -> None:

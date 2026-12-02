@@ -114,7 +114,9 @@ tools:
             strict_quality:
               type: boolean
     call_examples:
-      - note: Run the blocking quality gate after filling every template section.
+      - note: >-
+          Call shape for the blocking quality gate. This unfilled template fails
+          strict validation; fill every section before calling.
         arguments:
           strict_quality: true
           spec:
@@ -291,6 +293,9 @@ tools:
           minimum: 64
           maximum: 2048
           default: 640
+          description: >-
+            Width of each tile. The sheet is tile_width times the tile count
+            (reference plus captures) wide and may not exceed 8192 pixels.
         tile_height:
           type: integer
           minimum: 32

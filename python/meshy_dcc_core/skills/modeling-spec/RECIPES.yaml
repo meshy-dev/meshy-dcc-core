@@ -152,7 +152,10 @@ recipes:
           type: string
           minLength: 1
           maxLength: 64
-          default: ingest
+          default: final
+          description: >-
+            Acceptance stage the scene gate checks; it must be one the spec
+            declares. The template declares `blockout` and `final`.
         overwrite:
           type: boolean
           default: false
