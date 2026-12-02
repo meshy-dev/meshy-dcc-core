@@ -2,7 +2,8 @@ name: ci
 
 # Tests every pull request (ours and Dependabot's) and every push to main.
 # Rust runs on macOS, the platform the release builds and validates on; the
-# admin UI and Python checks run on Linux.
+# admin UI and Python checks run on Linux. The Python test suite runs on macOS,
+# and the install scripts are also tested on Windows.
 
 on:
   pull_request:
@@ -80,3 +81,163 @@ jobs:
           python-version: "3.12"
       - run: python3 -m unittest scripts/reports/test_reports.py
       - run: python3 scripts/ci/check_lock_versions.py
+
+  pytest:
+    # The Python test suite, against the extension built from this checkout.
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      QT_QPA_PLATFORM: offscreen
+      # Marked before the tests run and compared after.
+      MARKED_PROFILES: .bash_profile .bash_login .profile .bashrc .zshenv .zprofile .zshrc
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      # The gateway's admin feature builds admin-ui in its build script.
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: admin-ui/package-lock.json
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: false
+      # The Rust toolchain comes from rust-toolchain.toml.
+      - run: rustup show active-toolchain
+      # A key of its own: the extension's features differ from the rust job's.
+      # Only pushes to main save it, so pull requests don't push it out.
+      - name: Restore the cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-pytest-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-pytest-${{ runner.os }}-
+      - name: Test dependencies from uv.lock
+        run: |
+          uv export --locked --extra test --no-emit-project --no-hashes --python 3.12 -o "$RUNNER_TEMP/test-requirements.txt"
+          uv venv .venv --python 3.12
+          uv pip install --python .venv/bin/python -r "$RUNNER_TEMP/test-requirements.txt"
+      # In place, as python/meshy_dcc_core/_core*.so, without installing the
+      # wheel's dependencies: meshy-dcc-server is not on PyPI. The features are
+      # the justfile's DEV_FEATURES.
+      - name: Build the extension
+        env:
+          VIRTUAL_ENV: ${{ github.workspace }}/.venv
+        run: >-
+          uvx --from 'maturin>=1.0,<2.0' maturin develop --skip-install
+          --features python-bindings,ext-module,workflow,scheduler,prometheus,job-persist-sqlite,admin,mcp-2026-07-28
+      - name: Save the cargo cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+      # The tests get a home of their own, with a marked copy of each shell
+      # profile. A test that writes to the profiles of whoever runs pytest
+      # turns this job red. SHELL is zsh, the macOS default: install-cli.sh
+      # edits a profile only for zsh and bash, so a test that runs it with the
+      # caller's environment writes to the marked .zshrc and gets caught.
+      - name: A test home with marked shell profiles
+        id: test-home
+        run: |
+          mkdir -p "$RUNNER_TEMP/home" "$RUNNER_TEMP/profiles-before"
+          for f in $MARKED_PROFILES; do
+            printf '# %s, marked before the tests\n' "$f" > "$RUNNER_TEMP/profiles-before/$f"
+            cp "$RUNNER_TEMP/profiles-before/$f" "$RUNNER_TEMP/home/$f"
+          done
+      - name: pytest
+        timeout-minutes: 20
+        run: |
+          export HOME="$RUNNER_TEMP/home" CFFIXED_USER_HOME="$RUNNER_TEMP/home" SHELL=/bin/zsh
+          unset ZDOTDIR
+          PYTHONPATH="$PWD/python" .venv/bin/pytest tests/ -q --tb=short -n 3 --dist loadfile -rfEs \
+            --junitxml="$RUNNER_TEMP/pytest.xml"
+      - name: The tests left the shell profiles alone
+        if: always() && steps.test-home.outcome == 'success'
+        run: |
+          changed=""
+          for f in $MARKED_PROFILES; do
+            if ! cmp -s "$RUNNER_TEMP/profiles-before/$f" "$RUNNER_TEMP/home/$f"; then
+              changed="$changed $f"
+              echo "::error::The tests changed ~/$f"
+              diff -u "$RUNNER_TEMP/profiles-before/$f" "$RUNNER_TEMP/home/$f" || true
+            fi
+          done
+          [ -z "$changed" ] || exit 1
+          echo "Unchanged: $MARKED_PROFILES"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: pytest-junit
+          path: ${{ runner.temp }}/pytest.xml
+
+  installer-windows:
+    # install-cli.sh under Git Bash and install-cli.ps1 under PowerShell. These
+    # tests don't load the extension, so nothing is built.
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: false
+      - name: Test dependencies from uv.lock
+        shell: bash
+        run: |
+          uv export --locked --extra test --no-emit-project --no-hashes --python 3.12 -o "$RUNNER_TEMP/test-requirements.txt"
+          uv venv .venv --python 3.12
+          uv pip install --python .venv/Scripts/python.exe -r "$RUNNER_TEMP/test-requirements.txt"
+      # Run from pwsh, which also runs the PowerShell tests (Windows PowerShell
+      # 5.1 is not covered here); the sh tests find Git's sh.exe themselves.
+      - name: pytest
+        env:
+          PYTHONPATH: ${{ github.workspace }}/python
+        run: ./.venv/Scripts/python.exe -m pytest tests/test_cli_install_scripts.py -q --tb=short -rs --junitxml="$env:RUNNER_TEMP/pytest.xml"
+      # The sh and PowerShell tests both ran: none was skipped for want of its
+      # interpreter, and at least one of each passed. Other skips are allowed;
+      # pytest -rs lists them.
+      - name: The sh and PowerShell tests ran
+        shell: python
+        run: |
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+
+          # The skip reasons tests/test_cli_install_scripts.py gives when it
+          # can't find sh or PowerShell.
+          NO_INTERPRETER = {"sh is unavailable", "PowerShell is unavailable"}
+          junit = ET.parse(os.path.join(os.environ["RUNNER_TEMP"], "pytest.xml"))
+          passed = {"sh": 0, "powershell": 0}
+          ok = True
+          for case in junit.iter("testcase"):
+              name = case.get("name", "")
+              skipped = case.find("skipped")
+              if skipped is not None:
+                  reason = skipped.get("message", "")
+                  if reason in NO_INTERPRETER:
+                      print(f"::error::{name} was skipped: {reason}")
+                      ok = False
+                  else:
+                      print(f"Skipped {name}: {reason}")
+              elif case.find("failure") is None and case.find("error") is None:
+                  for kind in passed:
+                      if name.startswith(f"test_{kind}_"):
+                          passed[kind] += 1
+          for kind, count in passed.items():
+              print(f"{count} {kind} tests passed")
+              if not count:
+                  print(f"::error::No {kind} installer test passed")
+                  ok = False
+          sys.exit(0 if ok else 1)
