@@ -147,6 +147,7 @@ fetch_url() {
 # passed in quotes) is the home folder, and a relative folder is made absolute.
 # A folder with ':' (the PATH separator) or a line break can't go on PATH.
 case "$INSTALL_DIR" in
+    "") fail "the install directory can't be empty" ;;
     /*) ;;
     \~ | \~/*) INSTALL_DIR="$HOME${INSTALL_DIR#?}" ;;
     *) INSTALL_DIR="${PWD%/}/$INSTALL_DIR" ;;
@@ -282,12 +283,13 @@ if [ -n "$PROFILE" ] && [ -f "$PROFILE" ]; then
     if [ -n "$RELATIVE_LINES" ]; then
         printf 'Warning: %s puts a relative folder on PATH, from an earlier install:\n%s\n' \
             "$PROFILE" "$RELATIVE_LINES" >&2
-        printf 'Remove that line: a relative PATH entry is looked up from whatever folder you are in.\n' >&2
+        printf 'Remove that line: programs look up a PATH entry that does not start with / from whatever folder they run in.\n' >&2
     fi
 fi
 
+# Earlier installers kept a trailing / as given; that spelling counts too.
 case ":$PATH:" in
-    *":$INSTALL_DIR:"*) ;;
+    *":$INSTALL_DIR:"* | *":$INSTALL_DIR/:"*) ;;
     *)
         # Inside double quotes in the profile only \ " $ and ` are special.
         ESCAPED_DIR="$(printf '%s\n' "$INSTALL_DIR" | sed 's/[\\"$`]/\\&/g')"
@@ -296,9 +298,9 @@ case ":$PATH:" in
         echo
         if [ -n "$NO_MODIFY_PATH" ] || [ -z "$PROFILE" ]; then
             printf 'Add %s to PATH to run meshy-dcc from any terminal:\n  %s\n' "$INSTALL_DIR" "$LINE"
-        elif [ -f "$PROFILE" ] && LINE="$LINE" awk '
+        elif [ -f "$PROFILE" ] && LINE="$LINE" SLASH_LINE="export PATH=\"$ESCAPED_DIR/:\$PATH\"" awk '
             { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
-            $0 == ENVIRON["LINE"] { found = 1; exit }
+            $0 == ENVIRON["LINE"] || $0 == ENVIRON["SLASH_LINE"] { found = 1; exit }
             END { exit !found }
         ' "$PROFILE" 2>/dev/null; then
             printf '%s is already added to PATH in %s.\n' "$INSTALL_DIR" "$PROFILE"

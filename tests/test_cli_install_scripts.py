@@ -54,7 +54,7 @@ def _isolated_env(tmp_path: Path) -> dict[str, str]:
 
 
 def _write_fake_unix_tools(bin_dir: Path, os_name: str = "Darwin", arch: str = "arm64") -> None:
-    bin_dir.mkdir()
+    bin_dir.mkdir(exist_ok=True)
     curl = bin_dir / "curl"
     with curl.open("w", encoding="utf-8", newline="\n") as stream:
         stream.write(
@@ -122,8 +122,7 @@ def _run_sh_installer(
     # to tmp_path/install. piped_to_bash runs it the way the README does,
     # `curl ... | bash`, instead of as a file through its sh shebang.
     fake_bin = tmp_path / "bin"
-    if not fake_bin.exists():
-        _write_fake_unix_tools(fake_bin, os_name, arch)
+    _write_fake_unix_tools(fake_bin, os_name, arch)
     manifest_path = tmp_path / "manifest.json"
     binary_path = tmp_path / "cli.bin"
     request_log = tmp_path / "requests.log"
@@ -528,15 +527,42 @@ def test_sh_install_dir_with_a_trailing_slash_matches_the_folder_on_path(tmp_pat
     assert result.stdout.splitlines()[-1] == "Next: run 'meshy-dcc ui' to pick the apps to connect."
 
 
-def test_sh_install_dir_with_a_trailing_slash_does_not_add_the_line_again(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("given", "earlier"), [("{dir}/", "{dir}"), ("{dir}/", "{dir}/"), ("{dir}", "{dir}/")])
+def test_sh_install_dir_with_a_trailing_slash_does_not_add_the_line_again(
+    tmp_path: Path, given: str, earlier: str
+) -> None:
+    # Earlier installers wrote the folder as given, trailing / included.
     installed = _shell_path(tmp_path / "install")
     profile = _home(tmp_path) / ".zshrc"
-    profile.write_text(_path_block(installed), encoding="utf-8")
+    profile.write_text(_path_block(earlier.format(dir=installed)), encoding="utf-8")
 
-    result = _install_sh(tmp_path, shell="/bin/zsh", env={"MESHY_DCC_INSTALL_DIR": f"{installed}/"})
+    result = _install_sh(tmp_path, shell="/bin/zsh", env={"MESHY_DCC_INSTALL_DIR": given.format(dir=installed)})
 
     assert result.returncode == 0, result.stderr
-    assert profile.read_text(encoding="utf-8") == _path_block(installed)
+    assert profile.read_text(encoding="utf-8") == _path_block(earlier.format(dir=installed))
+    assert f"{installed} is already added to PATH in {_shell_path(profile)}." in result.stdout.splitlines()
+
+
+def test_sh_a_path_entry_with_a_trailing_slash_counts_as_on_path(tmp_path: Path) -> None:
+    installed = _shell_path(tmp_path / "install")
+    result = _install_sh(tmp_path, shell="/bin/zsh", path_prefix=f"{installed}/")
+
+    assert result.returncode == 0, result.stderr
+    assert _home_files(tmp_path) == {}
+    assert result.stdout.splitlines()[-1] == "Next: run 'meshy-dcc ui' to pick the apps to connect."
+
+
+def test_sh_refuses_an_empty_install_dir_argument(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    result = _install_sh(
+        tmp_path, shell="/bin/zsh", args=("--install-dir", ""), env={"MESHY_DCC_INSTALL_DIR": None}, cwd=work
+    )
+
+    assert result.returncode != 0
+    assert "Error:" in result.stderr
+    assert list(work.iterdir()) == []
+    assert _home_files(tmp_path) == {}
 
 
 @pytest.mark.parametrize("legacy", ["bin", "~/.local/bin"])
@@ -571,7 +597,7 @@ def test_sh_quotes_the_install_dir_in_the_path_line(tmp_path: Path, name: str) -
 
 @pytest.mark.parametrize("piped_to_bash", [False, True])
 def test_sh_prints_the_path_line_as_is(tmp_path: Path, piped_to_bash: bool) -> None:
-    # The last name has the backslashes echo would read as escapes in sh.
+    # Outside Windows, the last name has backslashes echo would read as escapes.
     installed = _shell_path(tmp_path / SPECIAL_DIR_NAMES[-1])
     result = _install_sh(tmp_path, env={"MESHY_DCC_INSTALL_DIR": installed}, piped_to_bash=piped_to_bash)
 
