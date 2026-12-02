@@ -272,7 +272,6 @@ echo "Installing the meshy-dcc Skill for the agents on this computer:"
 "$TARGET" --output human agent-skill --execute \
     || echo "The meshy-dcc Skill was not installed for every agent; run: meshy-dcc agent-skill" >&2
 
-RUN="meshy-dcc"
 # Like the Windows installer, which adds it to the user PATH.
 case "${SHELL:-}" in
     */zsh) PROFILE="${ZDOTDIR:-$HOME}/.zshrc" ;;
@@ -308,7 +307,6 @@ case ":$PATH:" in
     *":$INSTALL_DIR:"* | *":$INSTALL_DIR/:"* | *":$GIVEN_DIR:"*) ;;
     *)
         LINE="$(path_line "$INSTALL_DIR")"
-        RUN="$TARGET"
         echo
         if [ -n "$NO_MODIFY_PATH" ] || [ -z "$PROFILE" ]; then
             printf 'Add %s to PATH to run meshy-dcc from any terminal:\n  %s\n' "$INSTALL_DIR" "$LINE"
@@ -328,6 +326,13 @@ case ":$PATH:" in
                 "$PROFILE" "$LINE"
         fi
         ;;
+esac
+# The name alone only when it runs the file just installed. An earlier
+# meshy-dcc ahead on PATH, or a folder not on PATH yet, gets the full path.
+RUN="$TARGET"
+FOUND="$(command -v meshy-dcc 2>/dev/null || true)"
+case "$FOUND" in
+    /*) if [ "$FOUND" -ef "$TARGET" ]; then RUN="meshy-dcc"; fi ;;
 esac
 echo
 printf "Next: run '%s ui' to pick the apps to connect.\n" "$RUN"

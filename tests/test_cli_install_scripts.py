@@ -580,6 +580,67 @@ def test_sh_a_path_entry_with_a_trailing_slash_counts_as_on_path(tmp_path: Path)
     assert result.stdout.splitlines()[-1] == "Next: run 'meshy-dcc ui' to pick the apps to connect."
 
 
+@pytest.mark.parametrize(
+    ("entries", "by_name"),
+    [
+        (["{old}", "{dir}/"], False),
+        (["{old}", "{dir}"], False),
+        (["{dir}/", "{old}"], True),
+        (["{dir}"], True),
+        (["{old}"], False),
+        ([], False),
+    ],
+    ids=[
+        "earlier-copy-first-dir-slash",
+        "earlier-copy-first",
+        "dir-slash-first",
+        "only-dir",
+        "only-earlier-copy",
+        "none",
+    ],
+)
+def test_sh_next_step_names_meshy_dcc_alone_only_when_that_runs_the_new_install(
+    tmp_path: Path, entries: list[str], by_name: bool
+) -> None:
+    # {old} holds an earlier meshy-dcc; the shell runs whichever comes first.
+    old = tmp_path / "old"
+    old.mkdir()
+    with (old / "meshy-dcc").open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write("#!/bin/sh\necho old\n")
+    (old / "meshy-dcc").chmod(0o755)
+    installed = _shell_path(tmp_path / "install")
+    prefix = ":".join(entry.format(dir=installed, old=_shell_path(old)) for entry in entries)
+
+    result = _install_sh(tmp_path, shell="/bin/zsh", path_prefix=prefix)
+
+    assert result.returncode == 0, result.stderr
+    shown = "meshy-dcc" if by_name else f"{installed}/meshy-dcc"
+    assert result.stdout.splitlines()[-2:] == ["", f"Next: run '{shown} ui' to pick the apps to connect."]
+    # Only the message changes: the profile line is added when the folder isn't on PATH.
+    on_path = any("{dir}" in entry for entry in entries)
+    assert _home_files(tmp_path) == ({} if on_path else {".zshrc": _path_block(installed)})
+
+
+@NEEDS_SYMLINKS
+@pytest.mark.parametrize("linked", ["folder", "file"])
+def test_sh_next_step_names_meshy_dcc_alone_when_a_symlink_on_path_leads_to_the_new_install(
+    tmp_path: Path, linked: str
+) -> None:
+    install = tmp_path / "install"
+    install.mkdir()
+    on_path = tmp_path / "linked"
+    if linked == "folder":
+        on_path.symlink_to(install, target_is_directory=True)
+    else:
+        on_path.mkdir()
+        (on_path / "meshy-dcc").symlink_to(install / "meshy-dcc")
+
+    result = _install_sh(tmp_path, shell="/bin/zsh", path_prefix=f"{on_path}/")
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == "Next: run 'meshy-dcc ui' to pick the apps to connect."
+
+
 EARLIER_SPELLINGS = ["//", "/./"]
 if os.name != "nt":
     # A HOME ending in /. Git Bash rewrites a Windows HOME when it starts.
