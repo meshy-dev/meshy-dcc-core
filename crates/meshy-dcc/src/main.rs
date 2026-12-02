@@ -17,6 +17,7 @@ async fn main() {
         tokio::signal::ctrl_c().await.ok();
         cancelled_clone.store(true, Ordering::SeqCst);
         // A `doctor` adapter probe runs outside the terminal's process group.
+        // SIGHUP, SIGQUIT and SIGTERM are hooked where the first probe starts.
         meshy_dcc::application::adapter_import::stop_running_probe();
         // Write cancellation error to stderr and exit immediately.
         let writer = OutputWriter::new(meshy_dcc::presentation::output::OutputFormat::Human);

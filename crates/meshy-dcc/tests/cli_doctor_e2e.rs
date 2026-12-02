@@ -310,20 +310,20 @@ fn process_start(pid: &str) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
-/// Interrupting doctor stops the adapter probe it is running and the helper
-/// that probe started. The probe runs outside the terminal's process group,
-/// so the terminal's Ctrl-C alone would never reach it.
+/// Start doctor on a probe whose import records the interpreter and a helper
+/// and then hangs, send doctor `signal` (a `kill` signal name), and return how
+/// doctor exited once the probe's processes and its output spool are gone.
+/// The probe runs outside the terminal's process group, so a signal the
+/// terminal sends (Ctrl-C, a closed window) would never reach it on its own.
 #[cfg(unix)]
-#[test]
-fn interrupting_doctor_stops_the_running_adapter_probe() {
+fn signal_doctor_during_probe(signal: &str) -> Option<std::process::ExitStatus> {
     use std::time::{Duration, Instant};
 
     let Some(python) = real_python() else {
         eprintln!("skipping: no python interpreter available");
-        return;
+        return None;
     };
 
-    // The probe's import records the interpreter and a helper, then hangs.
     let site = TempDir::new().unwrap();
     let package = site.path().join("meshy_dcc_sigprobe");
     std::fs::create_dir_all(&package).unwrap();
@@ -342,6 +342,9 @@ time.sleep(60)
     )
     .unwrap();
     let records = site.path().join("records");
+    // The probe's spool goes under the temporary directory; an empty one
+    // this test owns shows whether it is removed.
+    let temp_root = TempDir::new().unwrap();
 
     let port = unused_loopback_port();
     let port_s = port.to_string();
@@ -366,6 +369,7 @@ time.sleep(60)
         .env("MESHY_DCC_GATEWAY_PROFILES_FILE", &profiles_s)
         .env("PYTHONPATH", site.path())
         .env("MESHY_DCC_TEST_PROBE_RECORDS", &records)
+        .env("TMPDIR", temp_root.path())
         .env_remove("MESHY_DCC_PYTHON_EXECUTABLE")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -390,11 +394,11 @@ time.sleep(60)
         .collect();
     assert_eq!(probe.len(), 2, "interpreter and helper are recorded");
 
-    let interrupted = std::process::Command::new("kill")
-        .args(["-INT", &doctor.id().to_string()])
+    let sent = std::process::Command::new("kill")
+        .args([&format!("-{signal}"), &doctor.id().to_string()])
         .status()
         .unwrap();
-    assert!(interrupted.success());
+    assert!(sent.success());
     let deadline = Instant::now() + Duration::from_secs(10);
     let status = loop {
         if let Some(status) = doctor.try_wait().unwrap() {
@@ -402,11 +406,10 @@ time.sleep(60)
         }
         if Instant::now() >= deadline {
             let _ = doctor.kill();
-            panic!("doctor did not exit after SIGINT");
+            panic!("doctor did not exit after SIG{signal}");
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    assert_eq!(status.code(), Some(5), "SIGINT exits with Cancelled");
 
     let deadline = Instant::now() + Duration::from_secs(2);
     for (pid, start) in &probe {
@@ -415,11 +418,56 @@ time.sleep(60)
                 let _ = std::process::Command::new("kill")
                     .args(["-KILL", pid])
                     .status();
-                panic!("probe process {pid} outlived the interrupted doctor");
+                panic!("probe process {pid} outlived doctor after SIG{signal}");
             }
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+    let leftovers: Vec<_> = std::fs::read_dir(temp_root.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "the probe's spool outlived doctor after SIG{signal}: {leftovers:?}"
+    );
+    Some(status)
+}
+
+/// Ctrl-C stops the running probe, and doctor exits as cancelled.
+#[cfg(unix)]
+#[test]
+fn interrupting_doctor_stops_the_running_adapter_probe() {
+    let Some(status) = signal_doctor_during_probe("INT") else {
+        return;
+    };
+    assert_eq!(status.code(), Some(5), "SIGINT exits with Cancelled");
+}
+
+/// Closing the terminal stops the running probe, and doctor still ends by
+/// the hangup.
+#[cfg(unix)]
+#[test]
+fn hanging_up_on_doctor_stops_the_running_adapter_probe() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let Some(status) = signal_doctor_during_probe("HUP") else {
+        return;
+    };
+    assert_eq!(status.signal(), Some(libc::SIGHUP), "{status:?}");
+}
+
+/// SIGTERM stops the running probe, and doctor still ends by the signal.
+#[cfg(unix)]
+#[test]
+fn terminating_doctor_stops_the_running_adapter_probe() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let Some(status) = signal_doctor_during_probe("TERM") else {
+        return;
+    };
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
 }
 
 /// Every file under `dir` (relative path -> bytes), to prove doctor changed nothing.

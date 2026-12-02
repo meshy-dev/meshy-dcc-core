@@ -505,13 +505,13 @@ fn run_probe_with_spool_check(
     };
 
     // Declared before the tree so it is removed after the tree is gone.
-    let spool = tempfile::tempdir()
+    let spool = private_spool_dir()
         .map_err(|err| format!("probe_failed: output spool unavailable: {err}"))?;
     let stdout_path = spool.path().join("stdout");
     let stderr_path = spool.path().join("stderr");
-    let stdout = File::create(&stdout_path)
+    let stdout = create_spool_file(&stdout_path)
         .map_err(|err| format!("probe_failed: stdout spool unavailable: {err}"))?;
-    let stderr = File::create(&stderr_path)
+    let stderr = create_spool_file(&stderr_path)
         .map_err(|err| format!("probe_failed: stderr spool unavailable: {err}"))?;
 
     let mut command = Command::new(python);
@@ -571,6 +571,8 @@ fn run_probe_with_spool_check(
             Err(err) => return Err(tree.stop_with(format!("probe_failed: {err}"))),
         }
     }
+    // Nothing is left to stop, so unregister the probe before reading.
+    drop(tree);
 
     let stdout_text = read_spool(&stdout_path)?;
     let stderr_text = read_spool(&stderr_path)?;
@@ -597,14 +599,41 @@ fn run_probe_with_spool_check(
         })
 }
 
-/// Process group and spool directory of the probe that is running, so an
-/// interrupted `doctor` can stop it: the group is not the terminal's
-/// foreground group, so the terminal's Ctrl-C never reaches it.
+/// A temporary directory only this user can open.
+#[cfg(unix)]
+fn private_spool_dir() -> std::io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+}
+
+/// A temporary directory under the user's own temporary folder.
+#[cfg(windows)]
+fn private_spool_dir() -> std::io::Result<tempfile::TempDir> {
+    tempfile::tempdir()
+}
+
+/// Create a new spool file only this user can read (0600 on Unix).
+fn create_spool_file(path: &Path) -> std::io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// Process group and spool directory of the probe that is running, so a
+/// signal that ends `meshy-dcc` can stop it: the group is not the
+/// terminal's foreground group, so signals from the terminal never reach it.
 #[cfg(unix)]
 static RUNNING_PROBE: Mutex<Option<(i32, PathBuf)>> = Mutex::new(None);
 
 /// Kill the processes of the probe that is running, if any, and remove its
-/// output spool. Called when `meshy-dcc` is interrupted, since exiting skips
+/// output spool. Called when a signal ends `meshy-dcc`, since exiting skips
 /// the probe's own cleanup. On Windows the probe's Job Object stops its
 /// processes when `meshy-dcc` exits.
 pub fn stop_running_probe() {
@@ -620,6 +649,51 @@ pub fn stop_running_probe() {
             let _ = std::fs::remove_dir_all(spool);
         }
     }
+}
+
+/// Stop a running probe before `meshy-dcc` ends on SIGHUP (terminal
+/// closed), SIGQUIT (`Ctrl-\`) or SIGTERM. The terminal sends the first two to
+/// its foreground process group, which the probe has left, and SIGTERM goes
+/// to `meshy-dcc` alone. Ctrl-C is handled in `main` for every command.
+///
+/// Registered once, when the first probe starts, so commands that never run
+/// a probe keep their own handling of these signals (the in-process gateway
+/// drains on SIGTERM). Once the probe is stopped, the signal's default action
+/// is restored and the signal raised again, so `meshy-dcc` ends exactly as it
+/// would have without a probe. Needs a Tokio runtime; without one, nothing is
+/// registered.
+#[cfg(unix)]
+fn stop_running_probe_on_termination_signals() {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    REGISTERED.call_once(|| {
+        let _context = runtime.enter();
+        for kind in [
+            SignalKind::hangup(),
+            SignalKind::quit(),
+            SignalKind::terminate(),
+        ] {
+            let Ok(mut received) = signal(kind) else {
+                continue;
+            };
+            runtime.spawn(async move {
+                if received.recv().await.is_some() {
+                    stop_running_probe();
+                    let signal = kind.as_raw_value();
+                    // SAFETY: restoring the default action and raising the
+                    // signal again only ends this process as the signal would.
+                    unsafe {
+                        libc::signal(signal, libc::SIG_DFL);
+                        libc::raise(signal);
+                    }
+                }
+            });
+        }
+    });
 }
 
 /// A probe interpreter and every process it starts inside its own process
@@ -638,6 +712,7 @@ impl ProbeChildTree {
     /// with its spool for `stop_running_probe`.
     #[cfg(unix)]
     fn spawn(command: &mut Command, spool: &Path) -> Result<Self, String> {
+        stop_running_probe_on_termination_signals();
         let child = command
             .process_group(0)
             .spawn()

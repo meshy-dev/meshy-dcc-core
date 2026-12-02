@@ -660,3 +660,118 @@ fn probe_spool_query_failure_stops_the_tree_before_reporting() {
         "a spool failure must not wait out the probe budget: {elapsed:?}"
     );
 }
+
+/// The spool directory and its files can be read by this user only, even
+/// when the temporary directory itself is shared.
+#[cfg(unix)]
+#[test]
+fn probe_spool_is_private_to_the_user() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(python) = real_python() else {
+        eprintln!("skipping: no python interpreter available");
+        return;
+    };
+    let seen = std::sync::Mutex::new(Vec::new());
+    run_probe_with_spool_check(&python, "json", "json", PROBE_TIMEOUT, &[], |path| {
+        let mode = |path: &Path| {
+            std::fs::metadata(path).map(|metadata| metadata.permissions().mode() & 0o777)
+        };
+        let directory = mode(path.parent().expect("a spool file has a directory"))?;
+        seen.lock()
+            .unwrap()
+            .push(format!("{directory:o}/{:o}", mode(path)?));
+        std::fs::metadata(path)
+    })
+    .expect("a real interpreter must produce a readable probe report");
+
+    let seen = seen.into_inner().unwrap();
+    assert!(!seen.is_empty(), "the spools were never checked");
+    assert!(
+        seen.iter().all(|modes| modes == "700/600"),
+        "spool directory/file modes: {seen:?}"
+    );
+}
+
+/// A process the probe cannot show to be stopped is reported as
+/// `probe_cleanup_unconfirmed`, together with the reason it was being
+/// stopped. Here a helper leaves the probe's process group and starts a
+/// child that rejoins it; the helper never reaps that child once it is
+/// killed, so the group never empties.
+#[cfg(unix)]
+#[test]
+fn probe_reports_cleanup_it_cannot_confirm() {
+    let Some(python) = real_python() else {
+        eprintln!("skipping: no python interpreter available");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let package = dir.path().join("meshy_dcc_unreaped_fixture");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("outside.py"),
+        r#"import os, subprocess, sys, time
+os.setpgid(0, 0)
+child = "import os, sys, time\nos.setpgid(0, int(sys.argv[1]))\nopen(sys.argv[2], 'w').close()\ntime.sleep(30)\n"
+subprocess.Popen([sys.executable, "-c", child, sys.argv[1], sys.argv[2]], stdin=subprocess.DEVNULL)
+time.sleep(30)
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        package.join("__init__.py"),
+        format!(
+            r#"import os, subprocess, sys, time
+outside = os.path.join(os.path.dirname(os.path.abspath(__file__)), "outside.py")
+rejoined = os.environ["{READY}"]
+helper = subprocess.Popen([sys.executable, outside, str(os.getpgid(0)), rejoined], stdin=subprocess.DEVNULL)
+identity = subprocess.check_output(["ps", "-o", "lstart=", "-p", str(helper.pid)], universal_newlines=True).strip()
+for name, value in (("{IDENTITY}", identity), ("{PID}", str(helper.pid))):
+    with open(os.environ[name], "w") as handle:
+        handle.write(value)
+deadline = time.time() + 5
+while not os.path.exists(rejoined) and time.time() < deadline:
+    time.sleep(0.05)
+sys.exit(0)
+"#,
+            IDENTITY = WRITER_IDENTITY_ENV,
+            PID = WRITER_PID_ENV,
+            READY = WRITER_READY_ENV,
+        ),
+    )
+    .unwrap();
+    let pid_path = dir.path().join("outside.pid");
+    let identity_path = dir.path().join("outside.identity");
+    let rejoined_path = dir.path().join("rejoined");
+    // Stops the helper outside the group, which lets the zombie be reaped.
+    let _guard = WriterGuard {
+        pid_path: pid_path.clone(),
+        identity_path: identity_path.clone(),
+    };
+
+    let started = Instant::now();
+    let error = run_probe(
+        &python,
+        "meshy_dcc_unreaped_fixture",
+        "meshy-dcc-unreaped-fixture",
+        WRITER_TEST_TIMEOUT,
+        &[
+            (SEARCH_PATH_ENV, dir.path()),
+            (WRITER_PID_ENV, &pid_path),
+            (WRITER_IDENTITY_ENV, &identity_path),
+            (WRITER_READY_ENV, &rejoined_path),
+        ],
+    )
+    .unwrap_err();
+    let elapsed = started.elapsed();
+
+    assert!(
+        rejoined_path.exists(),
+        "the child never rejoined the probe's group"
+    );
+    assert!(
+        error.starts_with("probe_cleanup_unconfirmed: probe_timed_out_after_"),
+        "unexpected result: {error}"
+    );
+    assert!(elapsed < WRITER_TEST_BUDGET, "elapsed: {elapsed:?}");
+}
