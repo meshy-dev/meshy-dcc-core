@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import logging
 import sys
@@ -278,3 +279,53 @@ def test_reverse_bridge_session_close_fails_pending_calls() -> None:
 def test_retry_policy_validates_config() -> None:
     with pytest.raises(ValueError, match="attempts"):
         BridgeRetryPolicy(attempts=0)
+
+
+class _Py310FuturesTimeoutError(Exception):
+    """``concurrent.futures.TimeoutError`` as Python 3.7-3.10 define it.
+
+    Before 3.11 it is not the builtin ``TimeoutError``, so ``except
+    TimeoutError`` does not catch it.
+    """
+
+
+def _time_out_like_python_310(monkeypatch) -> None:
+    from meshy_dcc_core import bridge as bridge_module
+
+    class _TimingOutFuture(concurrent.futures.Future):
+        def result(self, timeout=None):
+            raise _Py310FuturesTimeoutError()
+
+    monkeypatch.setattr(concurrent.futures, "TimeoutError", _Py310FuturesTimeoutError)
+    monkeypatch.setattr(bridge_module, "Future", _TimingOutFuture)
+
+
+def test_reverse_bridge_session_wraps_python_310_futures_timeout(monkeypatch) -> None:
+    _time_out_like_python_310(monkeypatch)
+    session = ReverseBridgeSession(timeout=0.01)
+
+    with pytest.raises(meshy_dcc_core.BridgeTimeoutError) as info:
+        session.call("scene.delete", name="cube")
+
+    assert info.value.outcome == "unknown"
+    assert session._pending == {}
+    # The plugin never receives a request whose caller has stopped waiting.
+    assert session.next_request(timeout=0.01) is None
+
+
+def test_dcc_bridge_wraps_python_310_futures_timeout(monkeypatch) -> None:
+    _time_out_like_python_310(monkeypatch)
+    bridge = DccBridge(timeout=0.01)
+
+    async def scenario() -> None:
+        bridge._loop = asyncio.get_running_loop()
+        bridge._ws = _MemoryWebSocket()
+        bridge._connected = True
+        await bridge._loop.run_in_executor(None, lambda: bridge.call("scene.delete", name="cube"))
+
+    with pytest.raises(meshy_dcc_core.BridgeTimeoutError) as info:
+        asyncio.run(scenario())
+
+    assert info.value.outcome == "unknown"
+    assert bridge._pending == {}
+    assert bridge._send_started == set()

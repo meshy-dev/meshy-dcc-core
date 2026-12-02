@@ -575,6 +575,84 @@ def test_ui_control_admin_audit_links_state_delta_to_action(tmp_path: Path, monk
     assert "state_changes=1" in row["detail"]
 
 
+# A made-up PEM block is assembled at run time so no key armor is checked in.
+_MADE_UP_PEM_LABEL = " ".join(("PRIVATE", "KEY"))
+
+
+def _last_ui_control_log_row(log_dir: Path) -> tuple[str, dict[str, Any]]:
+    log_text = next(log_dir.glob("meshy-dcc-ui-control.*.log")).read_text(encoding="utf-8")
+    return log_text, json.loads(log_text.splitlines()[-1].split(": ", 1)[1])
+
+
+@pytest.mark.parametrize(
+    ("raw_error", "fragments"),
+    [
+        (
+            f"-----BEGIN {_MADE_UP_PEM_LABEL}-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END {_MADE_UP_PEM_LABEL}-----",
+            ("KEY-----", "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC"),
+        ),
+        ("/Users/artist/projects/hero-show/shot010.blend", ("artist", "hero-show")),
+        ("C:\\Users\\artist\\hero-show\\shot010.ma", ("artist", "hero-show")),
+        ('{"response": {"message": "typed-password"}}', ("response", "typed-password")),
+        ({"password": "typed-password"}, ("password", "typed-password")),
+        ("Failed to type typed-password into the login field", ("typed-password", "login field")),
+        ("input_failed_" + "x" * 64, ("x" * 32,)),
+    ],
+)
+def test_ui_control_log_drops_free_text_errors(
+    tmp_path: Path,
+    monkeypatch: Any,
+    raw_error: Any,
+    fragments: tuple[str, ...],
+) -> None:
+    entrypoint = _load_entrypoint_module()
+    monkeypatch.setenv("MESHY_DCC_LOG_DIR", str(tmp_path))
+    monkeypatch.delenv("MESHY_DCC_DISABLE_FILE_LOGGING", raising=False)
+
+    entrypoint._record_operation(
+        "act_tool",
+        {"session_id": "leak", "action": "set_text"},
+        {"success": False, "error": raw_error, "context": {"session_id": "leak"}},
+    )
+
+    log_text, row = _last_ui_control_log_row(tmp_path)
+    assert row["success"] is False
+    assert row["error"] is None
+    assert "error=" not in row["detail"]
+    for fragment in fragments:
+        assert fragment not in log_text
+
+
+def test_ui_control_log_keeps_error_codes_and_falls_back_to_a_structured_code(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    entrypoint = _load_entrypoint_module()
+    monkeypatch.setenv("MESHY_DCC_LOG_DIR", str(tmp_path))
+    monkeypatch.delenv("MESHY_DCC_DISABLE_FILE_LOGGING", raising=False)
+
+    # Free text in the top-level error gives way to the backend's own code.
+    entrypoint._record_operation(
+        "act_tool",
+        {"session_id": "codes", "action": "type"},
+        {
+            "success": False,
+            "error": "Timed out typing typed-password into the login field",
+            "context": {"session_id": "codes", "result": {"error_code": "timeout"}},
+        },
+    )
+    log_text, row = _last_ui_control_log_row(tmp_path)
+    assert row["error"] == "timeout"
+    assert "error=timeout" in row["detail"]
+    assert "typed-password" not in log_text
+
+    for code in ("policy_disabled", "approval_required", "RuntimeError", "UiErrorCode.TIMEOUT"):
+        entrypoint._record_operation("act_tool", {"session_id": "codes"}, {"success": False, "error": code})
+        _, row = _last_ui_control_log_row(tmp_path)
+        assert row["error"] == code
+        assert f"error={code}" in row["detail"]
+
+
 def test_ui_control_mock_observe_act_wait_verify_loop(tmp_path: Path) -> None:
     session_id = "loop"
     snapshot = _run_tool("snapshot", {"session_id": session_id}, tmp_path)

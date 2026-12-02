@@ -34,13 +34,13 @@ from meshy_dcc_core.constants import ENV_DISABLE_TELEMETRY
 from meshy_dcc_core.constants import ENV_PACKAGE_PROVENANCE
 from meshy_dcc_core.constants import ENV_PRODUCTION_DOMAIN
 from meshy_dcc_core.constants import ENV_PROJECT
-from meshy_dcc_core.constants import ENV_START_OPERATION_ID
-from meshy_dcc_core.constants import ENV_START_PROJECT
 from meshy_dcc_core.constants import ENV_PROMPT_PATHS
 from meshy_dcc_core.constants import ENV_RESOURCE_PATHS
 from meshy_dcc_core.constants import ENV_SEQUENCE
 from meshy_dcc_core.constants import ENV_SHOT
 from meshy_dcc_core.constants import ENV_SKILL_PATHS
+from meshy_dcc_core.constants import ENV_START_OPERATION_ID
+from meshy_dcc_core.constants import ENV_START_PROJECT
 from meshy_dcc_core.constants import ENV_TASK
 from meshy_dcc_core.constants import ENV_TOOLSET_PROFILE
 from meshy_dcc_core.env import env_flag
@@ -239,6 +239,9 @@ def build_mcp_http_config(
         config.scene = gateway.scene
 
     config.dcc_type = options.dcc_name
+    # Only the adapter's own declaration names its version; the registry never
+    # infers it from serverInfo or core's version. An empty one is unknown.
+    config.adapter_version = options.sidecar.adapter_version or None
     if options.observability.job_retention_hours is not None:
         config.job_retention_hours = options.observability.job_retention_hours
     # Only an explicitly supplied DCC PID creates a second lifetime. When the

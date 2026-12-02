@@ -21,6 +21,13 @@ from meshy_dcc_core.skill import skill_error
 
 _AUDIT_LOCK = threading.Lock()
 _CAPTURE_TTL_SECS = 24 * 60 * 60
+# The operation log is kept on disk. A backend or native error field can hold
+# free text such as typed input, key material, local paths or nested JSON, and
+# no blocklist can prove that clean. The log keeps an error only when the whole
+# value is one short code-like token (letters and digits joined by single ".",
+# "_" or "-"), and drops anything else instead of redacting it.
+_LOG_ERROR_CODE_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:[._-][A-Za-z0-9]+)*")
+_LOG_ERROR_CODE_MAX_LEN = 64
 
 
 def emit(result: Dict[str, Any]) -> None:
@@ -72,17 +79,28 @@ def _load_backend() -> Any:
     return None
 
 
+def _log_error_code(value: Any) -> Optional[str]:
+    """Return ``value`` when it is an error code safe to log, else ``None``."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if len(text) > _LOG_ERROR_CODE_MAX_LEN or not _LOG_ERROR_CODE_RE.fullmatch(text):
+        return None
+    return text
+
+
 def _operation_error(result: Dict[str, Any]) -> Optional[str]:
-    error = result.get("error")
+    """Return the first error code in ``result`` that is safe to log."""
+    error = _log_error_code(result.get("error"))
     context = result.get("context")
     if not error and isinstance(context, dict):
         audit = context.get("audit")
         nested_result = context.get("result")
         if isinstance(audit, dict):
-            error = audit.get("error_code")
+            error = _log_error_code(audit.get("error_code"))
         if not error and isinstance(nested_result, dict):
-            error = nested_result.get("error_code")
-    return str(error) if error else None
+            error = _log_error_code(nested_result.get("error_code"))
+    return error
 
 
 def _result_context(result: Dict[str, Any]) -> Dict[str, Any]:
