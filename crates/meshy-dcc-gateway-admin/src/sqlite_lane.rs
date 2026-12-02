@@ -338,6 +338,12 @@ impl AdminSqliteLane {
         }
     }
 
+    /// Wait until writes queued before this call are visible to readers.
+    #[must_use]
+    pub fn flush(&self) -> bool {
+        self.inner.flush()
+    }
+
     pub fn try_persist_audit(&self, r: &AdminAuditRecord) {
         let row = audit_to_persisted(r);
         if let Ok(json) = serde_json::to_string(&row) {
@@ -669,6 +675,11 @@ impl AdminSqliteLane {
 
     pub fn try_persist_trace(&self, _: &DispatchTrace) {}
 
+    #[must_use]
+    pub fn flush(&self) -> bool {
+        true
+    }
+
     pub fn try_persist_audit(&self, _: &AdminAuditRecord) {}
 
     pub fn try_persist_deregistered_instance(
@@ -721,13 +732,9 @@ mod tests {
     use std::time::SystemTime;
     use tempfile::tempdir;
 
-    #[test]
-    fn roundtrip_trace() {
-        let dir = tempdir().unwrap();
-        let db = dir.path().join("t.sqlite");
-        let lane = AdminSqliteLane::spawn(db.clone(), 30).expect("spawn");
-        let t = DispatchTrace {
-            request_id: "r1".into(),
+    fn trace(request_id: &str) -> DispatchTrace {
+        DispatchTrace {
+            request_id: request_id.into(),
             trace_id: "trace-sqlite".into(),
             span_id: None,
             parent_span_id: None,
@@ -750,12 +757,34 @@ mod tests {
             script_execution: None,
             token_accounting: None,
             llm_usage: None,
-        };
-        lane.try_persist_trace(&t);
+        }
+    }
+
+    #[test]
+    fn roundtrip_trace() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("t.sqlite");
+        let lane = AdminSqliteLane::spawn(db.clone(), 30).expect("spawn");
+        lane.try_persist_trace(&trace("r1"));
         drop(lane);
         let r = AdminSqliteReader::new(db);
         let list = r.list_traces_since(None, 10);
         assert!(list.iter().any(|x| x.request_id == "r1"));
+    }
+
+    #[test]
+    fn flush_makes_a_queued_trace_readable_without_dropping_the_lane() {
+        let dir = tempdir().unwrap();
+        let lane = AdminSqliteLane::spawn(dir.path().join("flush.sqlite"), 30).expect("spawn");
+        let total = 300;
+        for i in 0..total {
+            lane.try_persist_trace(&trace(&format!("flush-{i}")));
+        }
+
+        assert!(lane.flush());
+        let reader = lane.reader();
+        assert_eq!(reader.list_traces_since(None, total * 2).len(), total);
+        assert!(reader.get_trace(&format!("flush-{}", total - 1)).is_some());
     }
 
     #[test]

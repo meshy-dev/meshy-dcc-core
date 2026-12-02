@@ -61,8 +61,9 @@ impl InstanceDiagnosticsStore {
     }
 
     /// Record a probe outcome: a report, a failure reason, or neither (a
-    /// legacy health endpoint answered). A failure drops the cached report so
-    /// a stale green snapshot never sits beside it.
+    /// legacy health endpoint answered). Without a report the cached one is
+    /// dropped, so an older green snapshot never sits beside a fresh
+    /// `probed_at_unix_secs` the newest probe could not confirm.
     pub fn record_probe(
         &self,
         instance_id: Uuid,
@@ -74,9 +75,7 @@ impl InstanceDiagnosticsStore {
         }
         let mut map = self.inner.write();
         let entry = map.entry(instance_id).or_default();
-        if failure.is_some() {
-            entry.readiness = None;
-        }
+        entry.readiness = None;
         entry.probe_failure = failure;
         entry.probed_at_unix_secs = Some(unix_now_secs());
     }
@@ -303,6 +302,39 @@ mod tests {
         store.record_probe(id, Some(report), None);
         let diag = store.get(&id).unwrap();
         assert!(diag.readiness.is_some() && diag.probe_failure.is_none());
+    }
+
+    #[test]
+    fn probe_without_report_or_failure_drops_stale_readiness() {
+        let store = InstanceDiagnosticsStore::new();
+        let id = Uuid::new_v4();
+        store.record_readiness(
+            id,
+            ReadinessReport {
+                process: true,
+                dcc: true,
+                skill_catalog: true,
+                dispatcher: true,
+                host_execution_bridge: true,
+                main_thread_executor: true,
+            },
+        );
+        let before = store.get(&id).unwrap();
+        assert_eq!(
+            HostExecutionStatus::from_diagnostics(Some(&before), false),
+            HostExecutionStatus::Ready
+        );
+
+        // Only a legacy /health answered: no report, no failure.
+        store.record_probe(id, None, None);
+        let diag = store.get(&id).unwrap();
+        assert!(diag.readiness.is_none(), "{diag:?}");
+        assert!(diag.probe_failure.is_none());
+        assert!(diag.probed_at_unix_secs.is_some());
+        assert_eq!(
+            HostExecutionStatus::from_diagnostics(Some(&diag), false),
+            HostExecutionStatus::Unknown
+        );
     }
 
     #[test]

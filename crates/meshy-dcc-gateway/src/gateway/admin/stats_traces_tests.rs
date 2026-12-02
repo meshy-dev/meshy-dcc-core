@@ -423,6 +423,64 @@ mod endpoint_contracts {
         );
     }
 
+    /// Rows still queued on the SQLite writer when a request arrives are in
+    /// the answer: the list and detail handlers flush the lane before reading.
+    #[cfg(feature = "admin-persist-sqlite")]
+    #[tokio::test]
+    async fn test_admin_traces_include_rows_still_queued_on_the_sqlite_lane() {
+        use crate::gateway::admin::sqlite_lane::AdminSqliteLane;
+
+        fn queued(i: usize) -> DispatchTrace {
+            DispatchTrace {
+                request_id: format!("queued-{i}"),
+                trace_id: format!("queued-trace-{i}"),
+                span_id: None,
+                parent_span_id: None,
+                parent_request_id: None,
+                trace_flags: None,
+                trace_state: None,
+                method: "tools/call".into(),
+                tool_slug: Some("blender.create_primitive".into()),
+                instance_id: None,
+                session_id: None,
+                dcc_type: Some("blender".into()),
+                transport: None,
+                agent_context: None,
+                started_at: SystemTime::now(),
+                total_ms: 1,
+                ok: true,
+                spans: vec![],
+                input: None,
+                output: None,
+                script_execution: None,
+                token_accounting: None,
+                llm_usage: None,
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let lane = AdminSqliteLane::spawn(dir.path().join("admin.sqlite"), 30).expect("lane");
+        // No in-memory trace log: SQLite is the only source.
+        let router =
+            build_admin_router(make_admin_state().with_admin_sqlite_lane(Some(lane.clone())));
+
+        let batch = 400;
+        for i in 0..batch {
+            lane.try_persist_trace(&queued(i));
+        }
+        let (status, body) = body_json(router.clone(), "/api/traces?limit=500").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["traces"].as_array().unwrap().len(), batch);
+
+        for i in batch..2 * batch {
+            lane.try_persist_trace(&queued(i));
+        }
+        let last = format!("/api/traces/queued-{}", 2 * batch - 1);
+        let (status, body) = body_json(router, &last).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["request_id"], format!("queued-{}", 2 * batch - 1));
+    }
+
     #[tokio::test]
     async fn test_admin_trace_detail_returns_token_totals() {
         let log = Arc::new(TraceLog::new(10));

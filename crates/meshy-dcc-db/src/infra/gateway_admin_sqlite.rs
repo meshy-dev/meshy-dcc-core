@@ -4,10 +4,10 @@
 //! into its own trace/audit types.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, ToSql, params, params_from_iter};
 use serde::Deserialize;
@@ -375,6 +375,9 @@ impl GatewayAdminSqliteReader {
     }
 }
 
+/// Longest [`GatewayAdminSqliteLane::flush`] waits, queueing included.
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
 enum PersistMsg {
     TraceJson(String),
     AuditJson(String),
@@ -398,6 +401,8 @@ enum PersistMsg {
     FeedbackReportJson(String),
     /// #2297-A3: Repeat-counter bump (JSON-serialized ScriptPromotionBumpJson).
     ScriptPromotionBumpJson(String),
+    /// Read-after-write barrier: acknowledged once every earlier message is applied.
+    Flush(Sender<()>),
 }
 
 struct LaneShared {
@@ -461,6 +466,36 @@ impl GatewayAdminSqliteLane {
         {
             let _ = tx.try_send(PersistMsg::TraceJson(trace_json.to_owned()));
         }
+    }
+
+    /// Block until every write queued before this call is visible to readers.
+    ///
+    /// The `try_persist_*` helpers are fire-and-forget, so a read that must
+    /// see a row the caller just queued calls this first. Returns `false`
+    /// when the writer thread is gone, or when five seconds pass before the
+    /// barrier is queued and applied (for example while the queue is full);
+    /// the caller then reads whatever is already on disk.
+    #[must_use]
+    pub fn flush(&self) -> bool {
+        let Some(tx) = self.inner.tx.lock().ok().and_then(|g| g.as_ref().cloned()) else {
+            return false;
+        };
+        let deadline = Instant::now() + FLUSH_TIMEOUT;
+        let (ack_tx, ack_rx) = channel();
+        let mut msg = PersistMsg::Flush(ack_tx);
+        loop {
+            match tx.try_send(msg) {
+                Ok(()) => break,
+                Err(TrySendError::Full(back)) if Instant::now() < deadline => {
+                    msg = back;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return false,
+            }
+        }
+        ack_rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .is_ok()
     }
 
     pub fn try_persist_audit_json(&self, audit_json: &str) {
@@ -793,6 +828,10 @@ fn writer_main(path: PathBuf, retention_days: u32, rx: Receiver<PersistMsg>) {
                     tracing::debug!(error = %e, "admin sqlite: script promotion bump failed");
                 }
             }
+            PersistMsg::Flush(ack) => {
+                let _ = ack.send(());
+                continue;
+            }
         }
         n += 1;
         if n.is_multiple_of(128) {
@@ -923,6 +962,33 @@ mod tests {
         let r = GatewayAdminSqliteReader::new(db);
         let list = r.list_traces_since_json(None, 10);
         assert!(list.iter().any(|s| s.contains("r1")));
+    }
+
+    #[test]
+    fn flush_makes_every_queued_trace_visible() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("flush.sqlite");
+        let lane = GatewayAdminSqliteLane::spawn(db, 30).expect("spawn");
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let total = 500;
+        for i in 0..total {
+            lane.try_persist_trace_json(&format!(
+                r#"{{"request_id":"flush-{i}","method":"tools/call","started_at":{},"total_ms":1,"ok":true,"spans":[]}}"#,
+                now_ms + i as u64
+            ));
+        }
+
+        assert!(lane.flush());
+        let reader = lane.reader();
+        assert_eq!(reader.list_traces_since_json(None, total * 2).len(), total);
+        assert!(
+            reader
+                .get_trace_json(&format!("flush-{}", total - 1))
+                .is_some()
+        );
     }
 
     #[test]

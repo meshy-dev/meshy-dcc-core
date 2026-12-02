@@ -91,6 +91,7 @@ pub async fn collect_audits(state: &AdminState, limit: usize) -> Vec<AdminAuditR
 }
 
 pub async fn collect_traces(state: &AdminState, limit: usize) -> Vec<DispatchTrace> {
+    flush_admin_sqlite(state).await;
     let mut by_id: HashMap<String, DispatchTrace> = HashMap::new();
     if let Some(lane) = &state.admin_sqlite_lane {
         for trace in lane
@@ -111,14 +112,23 @@ pub async fn collect_traces(state: &AdminState, limit: usize) -> Vec<DispatchTra
     rows
 }
 
-async fn find_trace(state: &AdminState, request_id: &str) -> Option<DispatchTrace> {
+pub(crate) async fn find_trace(state: &AdminState, request_id: &str) -> Option<DispatchTrace> {
     if let Some(trace) = state.trace_log.as_ref().and_then(|log| log.get(request_id)) {
         return Some(trace);
     }
+    flush_admin_sqlite(state).await;
     state
         .admin_sqlite_lane
         .as_ref()
         .and_then(|lane| lane.reader().get_trace(request_id))
+}
+
+/// Let the SQLite writer apply every queued row before a read, so a trace
+/// persisted just before the request is not missing from its answer.
+async fn flush_admin_sqlite(state: &AdminState) {
+    if let Some(lane) = state.admin_sqlite_lane.clone() {
+        let _ = tokio::task::spawn_blocking(move || lane.flush()).await;
+    }
 }
 
 fn gateway_activity_input(event: &ContendEvent) -> GatewayActivityInput {
