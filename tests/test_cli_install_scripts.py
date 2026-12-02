@@ -478,6 +478,32 @@ def test_sh_a_relative_install_dir_through_a_symlink_is_the_folder_it_creates(
 
 
 @NEEDS_SYMLINKS
+def test_sh_refuses_a_folder_ending_in_a_line_break_reached_through_a_symlink(tmp_path: Path) -> None:
+    # layout/link -> real/"tools\n"/bin, so layout/link/.. is real/"tools\n".
+    # The given path has no line break; the folder it resolves to ends in one,
+    # and a real/tools next to it must not be taken for it.
+    target = tmp_path / "real" / "tools\n" / "bin"
+    target.mkdir(parents=True)
+    sibling = tmp_path / "real" / "tools"
+    sibling.mkdir()
+    (tmp_path / "layout").mkdir()
+    (tmp_path / "layout" / "link").symlink_to(target, target_is_directory=True)
+
+    result = _install_sh(
+        tmp_path, shell="/bin/zsh", env={"MESHY_DCC_INSTALL_DIR": f"{_shell_path(tmp_path)}/layout/link/.."}
+    )
+
+    assert result.returncode != 0
+    assert "Error:" in result.stderr
+    assert _home_files(tmp_path) == {}
+    assert list(sibling.iterdir()) == []
+    left = {path.name for path in tmp_path.iterdir()} - {"bin", "home", "manifest.json", "cli.bin", "requests.log"}
+    assert left == {"real", "layout"}
+    assert sorted(path.name for path in (tmp_path / "real").iterdir()) == ["tools", "tools\n"]
+    assert list((tmp_path / "real" / "tools\n").iterdir()) == [target]
+
+
+@NEEDS_SYMLINKS
 def test_sh_default_install_keeps_the_spelling_of_a_symlinked_home(tmp_path: Path) -> None:
     real_home = tmp_path / "real-home"
     real_home.mkdir()

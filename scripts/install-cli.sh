@@ -163,15 +163,19 @@ check_install_dir
 mkdir -p "$INSTALL_DIR"
 # The folder mkdir made, without . or .. or a trailing /. It keeps the spelling
 # given (a symlinked home stays as is) unless a .. through a symlink leads
-# that spelling to another folder.
+# that spelling to another folder. Each pwd is captured with a . after it:
+# command substitution drops trailing line breaks, and a folder name can end
+# in one that the check below has to see.
 INSTALL_DIR="$(
-    real="$(cd -P -- "$INSTALL_DIR" && pwd -P)" || exit 1
-    if cd -- "$INSTALL_DIR" 2>/dev/null && [ "$(pwd -P)" = "$real" ]; then
+    real="$(cd -P -- "$INSTALL_DIR" && pwd -P && printf .)" || exit 1
+    if cd -- "$INSTALL_DIR" 2>/dev/null && [ "$(pwd -P && printf .)" = "$real" ]; then
         pwd
     else
-        printf '%s\n' "$real"
+        printf '%s' "${real%.}"
     fi
+    printf .
 )"
+INSTALL_DIR="${INSTALL_DIR%?.}"
 check_install_dir
 # Earlier installers wrote an absolute folder to PATH as given, any // or /./
 # included (a HOME ending in / gave //.local/bin); that spelling still counts.
