@@ -32,10 +32,10 @@ one version line.
   `meshy-dcc update` keeps them current. On Windows, `meshy-dcc-launcher.exe`
   runs link and startup commands without opening a console window. The
   Windows installer is attached to each GitHub Release and copied to the Meshy
-  CDN; `install.ps1` installs the launcher too.
-- The macOS installer takes `MESHY_DCC_NO_MODIFY_PATH=1`, or
-  `--no-modify-path`, to leave shell profiles unchanged; it prints the PATH
-  line instead.
+  CDN; `install.ps1` installs the launcher too. The macOS app is not published
+  yet: it ships once it is signed and notarized.
+- `install.sh` takes `MESHY_DCC_NO_MODIFY_PATH=1`, or `--no-modify-path`, to
+  leave shell profiles unchanged; it prints the PATH line instead.
 
 ### Changed
 
@@ -51,20 +51,20 @@ one version line.
 
 ### Fixed
 
-- The macOS installer makes a relative `--install-dir` or
-  `MESHY_DCC_INSTALL_DIR`, and a leading `~`, absolute before adding it to
-  PATH, so the line works from any folder; a trailing `/` no longer hides that
-  the folder is already on PATH. A relative line left by an earlier install is
-  pointed out, not changed.
+- `install.sh` makes a relative `--install-dir` or `MESHY_DCC_INSTALL_DIR`,
+  and a leading `~`, absolute before adding it to PATH, so the line works from
+  any folder; a trailing `/` no longer hides that the folder is already on
+  PATH. A relative line left by an earlier install is pointed out, not
+  changed.
 - The PATH line quotes the install folder for the shell: `$`, quotes,
   backticks and backslashes in it no longer run or break at every shell start,
   and a folder with `:` or a line break is refused. Messages print the folder
   as is, and a backslash in it no longer fails the SHA-256 check.
 - A commented-out PATH line no longer counts as already added. When the line
-  is already there, the installer names the file instead of asking for a new
+  is already there, `install.sh` names the file instead of asking for a new
   terminal.
-- A shell profile that can't be written no longer fails the install; the
-  installer prints the line to add.
+- A shell profile that can't be written no longer fails the install;
+  `install.sh` prints the line to add.
 - With `ZDOTDIR` set, the zsh line goes to `$ZDOTDIR/.zshrc`, which zsh reads.
 
 ## 0.2.4 (2026-11-09)
