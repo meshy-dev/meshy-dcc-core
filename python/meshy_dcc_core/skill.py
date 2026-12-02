@@ -98,7 +98,9 @@ _BUNDLED_SKILLS_DIR: Path = Path(__file__).parent / "skills"
 # Those unowned directories must not become executable skills after restart.
 _BUNDLED_SKILL_NAMES: tuple[str, ...] = (
     "dcc-diagnostics",
+    "lookdev-turntable",
     "media",
+    "modeling-spec",
     "qt-ui-inspector",
     "ui-control",
     "workflow",

@@ -15,7 +15,25 @@ SKILL_ROOTS = [
     REPO_ROOT / "python" / "meshy_dcc_core" / "skills" / "dcc-diagnostics",
     REPO_ROOT / "python" / "meshy_dcc_core" / "skills" / "media",
     REPO_ROOT / "python" / "meshy_dcc_core" / "skills" / "workflow",
+    REPO_ROOT / "python" / "meshy_dcc_core" / "skills" / "lookdev-turntable",
+    REPO_ROOT / "python" / "meshy_dcc_core" / "skills" / "modeling-spec",
 ]
+
+#: Bundled cross-DCC skills and the tools each one must register.
+CROSS_DCC_SKILL_TOOLS = {
+    "lookdev-turntable": {
+        "lookdev_turntable__get_preset",
+        "lookdev_turntable__recommend_hdr_preset",
+        "lookdev_turntable__validate_stage",
+    },
+    "modeling-spec": {
+        "modeling_spec__get_spec_template",
+        "modeling_spec__validate_spec",
+        "modeling_spec__validate_scene_vs_spec",
+        "modeling_spec__make_comparison_sheet",
+        "modeling_spec__image_stats",
+    },
+}
 
 
 def test_removed_app_ui_skill_is_not_bundled() -> None:
@@ -72,3 +90,28 @@ def test_bundled_tool_declarations_include_execution_and_affinity() -> None:
         for tool in meta.tools:
             assert tool.execution in ("sync", "async"), (skill_dir, tool.name)
             assert tool.enforce_thread_affinity is True, (skill_dir, tool.name)
+
+
+def test_cross_dcc_skills_are_discovered_from_the_wheel(monkeypatch) -> None:
+    monkeypatch.setattr(skill_discovery, "_default_skill_paths_disabled", lambda: True)
+    monkeypatch.setattr(skill_discovery, "get_app_skill_paths_from_env", lambda _dcc_name: [])
+    monkeypatch.setattr(skill_discovery, "get_skill_paths_from_env", lambda: [])
+    owner = SimpleNamespace(_builtin_skills_dir=REPO_ROOT / "missing", _dcc_name="blender")
+
+    discovery_paths = skill_discovery.SkillDiscoveryController(owner).collect_skill_search_paths(
+        filter_existing=True,
+        include_admin_custom=False,
+    )
+
+    assert set(CROSS_DCC_SKILL_TOOLS) <= {Path(path).name for path in discovery_paths}
+
+
+def test_cross_dcc_skills_register_every_tool_from_bundled_paths() -> None:
+    registry = meshy_dcc_core.ToolRegistry()
+    catalog = meshy_dcc_core.SkillCatalog(registry)
+    catalog.discover(extra_paths=skill_module._get_bundled_skill_discovery_paths())
+
+    for skill_name, expected in CROSS_DCC_SKILL_TOOLS.items():
+        catalog.load_skill(skill_name)
+        registered = {action["name"] for action in registry.list_actions()}
+        assert expected <= registered, (skill_name, sorted(expected - registered))

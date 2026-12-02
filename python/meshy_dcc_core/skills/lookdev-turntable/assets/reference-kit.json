@@ -1,0 +1,233 @@
+{
+  "schema_version": "1.1",
+  "id": "meshy-lookdev-reference-kit",
+  "license": "MIT-0 for original templates; external assets retain their declared licenses",
+  "reference_group": {
+    "camera_space": true,
+    "anchor": "lower-left",
+    "order": ["gray_18", "diffuse_white_80", "chrome_mirror", "chart"],
+    "animated": false
+  },
+  "spheres": [
+    {
+      "id": "gray_18",
+      "label": "18% Gray",
+      "material": {
+        "base_color_linear": [0.18, 0.18, 0.18],
+        "metallic": 0.0,
+        "roughness": 0.65,
+        "emissive": false
+      }
+    },
+    {
+      "id": "diffuse_white_80",
+      "label": "80% Diffuse White",
+      "material": {
+        "base_color_linear": [0.8, 0.8, 0.8],
+        "metallic": 0.0,
+        "roughness": 0.65,
+        "emissive": false
+      }
+    },
+    {
+      "id": "chrome_mirror",
+      "label": "Chrome",
+      "material": {
+        "base_color_linear": [0.55, 0.56, 0.55],
+        "metallic": 1.0,
+        "roughness": 0.03,
+        "emissive": false
+      }
+    }
+  ],
+  "charts": [
+    {
+      "id": "dcc_digital_reference_24",
+      "kind": "digital_display_reference",
+      "license": "MIT-0",
+      "usage": "unlit technical color-pipeline validation only",
+      "color_space": "sRGB / Rec.709 primaries",
+      "encoding": "sRGB transfer, 8-bit full range",
+      "layout": {"rows": 4, "columns": 6},
+      "swatches_srgb8": [
+        [172, 72, 72], [184, 118, 66], [176, 166, 70], [88, 150, 80], [72, 126, 172], [132, 84, 172],
+        [230, 52, 52], [230, 126, 40], [228, 218, 46], [52, 192, 72], [42, 140, 228], [142, 52, 228],
+        [96, 30, 30], [96, 60, 30], [94, 92, 30], [30, 92, 44], [30, 58, 96], [58, 30, 96],
+        [16, 16, 16], [48, 48, 48], [82, 82, 82], [118, 118, 118], [180, 180, 180], [235, 235, 235]
+      ]
+    },
+    {
+      "id": "physical_colorchecker_24",
+      "kind": "physical_measured_reference",
+      "bundled_values": false,
+      "usage": "lit material and exposure evaluation",
+      "dataset": "ColorChecker 2005",
+      "source_url": "https://github.com/colour-science/colour",
+      "source_ref": "7082a604a6d988d314576c0343c7f5008b4b5171",
+      "license_note": "Colour is BSD-3-Clause; its BabelColor measurements are used by permission. Supply or generate the measured chart under its applicable terms."
+    }
+  ],
+  "hdri_presets": [
+    {
+      "id": "studio_small_09",
+      "label": "Neutral soft studio",
+      "provider": "Poly Haven",
+      "license": "CC0",
+      "source_url": "https://polyhaven.com/a/studio_small_09",
+      "download_url": "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k/studio_small_09_2k.hdr",
+      "bytes": 6312947,
+      "hash": {"algorithm": "md5", "value": "b056fea247bc84b81d2e0987d44c87d8"},
+      "color_intent": "scene-linear HDR"
+    },
+    {
+      "id": "photo_studio_01",
+      "label": "Cool fluorescent studio",
+      "provider": "Poly Haven",
+      "license": "CC0",
+      "source_url": "https://polyhaven.com/a/photo_studio_01",
+      "download_url": "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k/photo_studio_01_2k.hdr",
+      "bytes": 6375901,
+      "hash": {"algorithm": "md5", "value": "f00538a101775f76b3f2e96304e8311e"},
+      "color_intent": "scene-linear HDR"
+    },
+    {
+      "id": "aristea_wreck_puresky",
+      "label": "Partly cloudy daylight",
+      "provider": "Poly Haven",
+      "license": "CC0",
+      "source_url": "https://polyhaven.com/a/aristea_wreck_puresky",
+      "download_url": "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k/aristea_wreck_puresky_2k.hdr",
+      "bytes": 5345625,
+      "hash": {"algorithm": "md5", "value": "e764c66f871ab0987f3fac422edc841d"},
+      "color_intent": "scene-linear HDR"
+    },
+    {
+      "id": "cloudy_vondelpark",
+      "label": "Soft overcast park daylight",
+      "provider": "Poly Haven",
+      "license": "CC0",
+      "source_url": "https://polyhaven.com/a/cloudy_vondelpark",
+      "download_url": "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k/cloudy_vondelpark_2k.hdr",
+      "bytes": 7209334,
+      "hash": {"algorithm": "md5", "value": "c9e413656da44aae9da6b10fa894bd4f"},
+      "color_intent": "scene-linear HDR",
+      "contains_sun": false
+    },
+    {
+      "id": "studio_garden",
+      "label": "Clear garden daylight",
+      "provider": "Poly Haven",
+      "license": "CC0",
+      "source_url": "https://polyhaven.com/a/studio_garden",
+      "download_url": "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k/studio_garden_2k.hdr",
+      "bytes": 7260196,
+      "hash": {"algorithm": "md5", "value": "c383232b00efffea4e3642cdd7348bee"},
+      "color_intent": "scene-linear HDR",
+      "contains_sun": true
+    },
+    {
+      "id": "soliltude",
+      "label": "Soft overcast field daylight",
+      "provider": "Poly Haven",
+      "license": "CC0",
+      "source_url": "https://polyhaven.com/a/soliltude",
+      "download_url": "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k/soliltude_2k.hdr",
+      "bytes": 6683879,
+      "hash": {"algorithm": "md5", "value": "091b9f31ec7e158e720c89b9c2d03d68"},
+      "color_intent": "scene-linear HDR",
+      "contains_sun": false
+    },
+    {
+      "id": "kloofendal_overcast",
+      "label": "Neutral overcast grassland",
+      "provider": "Poly Haven",
+      "license": "CC0",
+      "source_url": "https://polyhaven.com/a/kloofendal_overcast",
+      "download_url": "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k/kloofendal_overcast_2k.hdr",
+      "bytes": 6286056,
+      "hash": {"algorithm": "md5", "value": "69d4466c74c4d62704db12a6a20dd434"},
+      "color_intent": "scene-linear HDR",
+      "contains_sun": false
+    },
+    {
+      "id": "kloppenheim_01_puresky",
+      "label": "Low-contrast overcast pure sky",
+      "provider": "Poly Haven",
+      "license": "CC0",
+      "source_url": "https://polyhaven.com/a/kloppenheim_01_puresky",
+      "download_url": "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k/kloppenheim_01_puresky_2k.hdr",
+      "bytes": 3187954,
+      "hash": {"algorithm": "md5", "value": "6b67f5415b20db8649d68e238a376a8c"},
+      "color_intent": "scene-linear HDR",
+      "contains_sun": false
+    },
+    {
+      "id": "cloud_layers",
+      "label": "High-contrast partly cloudy daylight",
+      "provider": "Poly Haven",
+      "license": "CC0",
+      "source_url": "https://polyhaven.com/a/cloud_layers",
+      "download_url": "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k/cloud_layers_2k.hdr",
+      "bytes": 6985914,
+      "hash": {"algorithm": "md5", "value": "4f0d6e3d46dd31e8bff222ba3b9c9eed"},
+      "color_intent": "scene-linear HDR",
+      "contains_sun": true
+    }
+  ],
+  "asset_type_presets": [
+    {
+      "asset_type": "insect_macro",
+      "label": "Insect / macro",
+      "hdri_id": "cloudy_vondelpark",
+      "rotation_degrees": 215.0,
+      "exposure_ev": -0.35,
+      "white_balance_kelvin": 5500,
+      "ground_shadow": {"enabled": true, "contact_shadow": true, "albedo_linear": [0.18, 0.18, 0.18], "roughness": 0.82}
+    },
+    {
+      "asset_type": "character_creature",
+      "label": "Character / creature",
+      "hdri_id": "soliltude",
+      "rotation_degrees": 120.0,
+      "exposure_ev": 0.0,
+      "white_balance_kelvin": 5600,
+      "ground_shadow": {"enabled": true, "contact_shadow": true, "albedo_linear": [0.18, 0.18, 0.18], "roughness": 0.78}
+    },
+    {
+      "asset_type": "hard_surface_product",
+      "label": "Hard surface / product",
+      "hdri_id": "studio_garden",
+      "rotation_degrees": 35.0,
+      "exposure_ev": -0.8,
+      "white_balance_kelvin": 5150,
+      "ground_shadow": {"enabled": true, "contact_shadow": true, "albedo_linear": [0.18, 0.18, 0.18], "roughness": 0.7}
+    },
+    {
+      "asset_type": "glass_translucent",
+      "label": "Glass / translucent",
+      "hdri_id": "kloppenheim_01_puresky",
+      "rotation_degrees": 310.0,
+      "exposure_ev": -0.25,
+      "white_balance_kelvin": 6000,
+      "ground_shadow": {"enabled": true, "contact_shadow": true, "albedo_linear": [0.12, 0.12, 0.12], "roughness": 0.72}
+    },
+    {
+      "asset_type": "vegetation",
+      "label": "Vegetation",
+      "hdri_id": "kloofendal_overcast",
+      "rotation_degrees": 145.0,
+      "exposure_ev": 0.25,
+      "white_balance_kelvin": 5300,
+      "ground_shadow": {"enabled": true, "contact_shadow": true, "albedo_linear": [0.16, 0.16, 0.16], "roughness": 0.88}
+    },
+    {
+      "asset_type": "environment",
+      "label": "Environment asset",
+      "hdri_id": "cloud_layers",
+      "rotation_degrees": 20.0,
+      "exposure_ev": -1.25,
+      "white_balance_kelvin": 5600,
+      "ground_shadow": {"enabled": false, "contact_shadow": false, "albedo_linear": [0.18, 0.18, 0.18], "roughness": 0.8}
+    }
+  ]
+}
