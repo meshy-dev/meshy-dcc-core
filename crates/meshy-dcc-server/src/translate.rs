@@ -179,8 +179,10 @@ fn build_translate_gateway_daemon_options(
 pub struct TranslateArgs {
     /// Command to launch the stdio MCP server (e.g. "uvx mcp-server-git").
     ///
-    /// Runs the program directly, without a shell. Quote paths and arguments
-    /// that contain spaces; Windows paths keep their backslashes.
+    /// Runs the program directly, without a shell. Single and double quotes
+    /// group text as they do in a shell, so quote paths and arguments that
+    /// contain spaces or a literal quote character. Windows paths keep their
+    /// backslashes.
     #[arg(long, value_name = "CMD")]
     pub stdio: String,
 
@@ -638,7 +640,11 @@ async fn run_bridge_actor(
                                 // that call reuses the id, the abandoned call's
                                 // late response reaches the wrong caller. Drop
                                 // the request instead and do not forward it, so
-                                // the child never answers an abandoned call.
+                                // the child never answers this abandoned call.
+                                //
+                                // This covers callers that gave up before their
+                                // request was filed. One that gives up after is
+                                // withdrawn by its own `release()`.
                                 //
                                 // Checked under the `pending` lock: a timed-out
                                 // caller drops its receiver before `release()`

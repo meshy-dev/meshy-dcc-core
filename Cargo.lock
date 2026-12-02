@@ -3277,6 +3277,7 @@ version = "0.2.4"
 dependencies = [
  "async-trait",
  "futures-util",
+ "meshy-dcc-jsonrpc",
  "serde",
  "serde_json",
  "thiserror",

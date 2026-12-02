@@ -120,8 +120,13 @@ const MAX_STALE_RESPONSES: usize = 64;
 /// (including every skipped stale line and any half-line that never
 /// completes); on expiry the connection is invalidated. It is
 /// deliberately generous so legitimate long-running actions are never
-/// cut short.
+/// cut short, and a call whose `_meta` budget is longer waits for that
+/// budget instead.
 const DEFAULT_READ_DEADLINE: Duration = Duration::from_secs(600);
+
+/// Stand-in for a budget too large to add to an `Instant`, the same
+/// far-future bound `tokio::time::sleep` uses for `Duration::MAX`.
+const FAR_FUTURE: Duration = Duration::from_secs(86_400 * 365 * 30);
 
 /// A response is stale when it carries a string id other than the one
 /// the current call is waiting for. Envelopes without an id (for
@@ -278,6 +283,12 @@ impl HostRpcClient for QtServerClient {
         if let Some(trace_context) = trace_context {
             params["trace_context"] = trace_context;
         }
+        // The default read deadline is a last resort, not the caller's
+        // budget: a call allowed to run longer must not be cut short by it.
+        let read_deadline = meshy_dcc_jsonrpc::timeout_ms_from_meta(meta.as_ref())
+            .map_or(self.read_deadline, |budget_ms| {
+                self.read_deadline.max(Duration::from_millis(budget_ms))
+            });
         if let Some(meta) = meta {
             params["_meta"] = meta;
         }
@@ -303,7 +314,18 @@ impl HostRpcClient for QtServerClient {
                     "QtServerClient::call before connect",
                 ));
             };
-            *guard = Some(open_connection(&target.endpoint, target.connect_timeout).await?);
+            let conn = open_connection(&target.endpoint, target.connect_timeout)
+                .await
+                .map_err(|error| match error {
+                    // Nothing has been sent yet. A `Timeout` would report the
+                    // call as dispatched with an unknown outcome.
+                    HostRpcError::Timeout {} => HostRpcError::transport(format!(
+                        "qtserver reconnect {}: connect timed out",
+                        target.endpoint
+                    )),
+                    other => other,
+                })?;
+            *guard = Some(conn);
         }
         let conn = guard
             .as_mut()
@@ -342,7 +364,10 @@ impl HostRpcClient for QtServerClient {
         // and then goes silent, must not reset the clock on each read.
         // Without this bound a silent peer would hold `guard` forever and
         // wedge `close()` and every later call.
-        let deadline = tokio::time::Instant::now() + self.read_deadline;
+        let now = tokio::time::Instant::now();
+        let deadline = now
+            .checked_add(read_deadline)
+            .unwrap_or_else(|| now + FAR_FUTURE);
         let mut skipped = 0usize;
         loop {
             let mut buf = String::new();
@@ -1187,6 +1212,103 @@ mod tests {
         .expect("second call must finish, not hang")
         .expect("second call must succeed after the reconnect");
         assert_eq!(result, json!({"action": "maya_scene__info"}));
+    }
+
+    #[tokio::test]
+    async fn read_deadline_extends_to_a_longer_caller_budget() {
+        // The default read deadline is a last resort. A call whose `_meta`
+        // budget is longer must wait for that budget instead of being cut
+        // short, and an effectively unbounded budget must not overflow the
+        // deadline arithmetic. A shorter budget never shortens the bound.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (read_half, mut write_half) = stream.split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+                let request: Value = serde_json::from_str(line.trim_end()).expect("request json");
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let mut reply = serde_json::to_vec(&json!({
+                    "id": request.get("id").cloned().unwrap_or(Value::Null),
+                    "result": {"ok": true},
+                }))
+                .expect("encode");
+                reply.push(b'\n');
+                if write_half.write_all(&reply).await.is_err() {
+                    return;
+                }
+            }
+        });
+
+        let mut client = QtServerClient::new();
+        client.read_deadline = Duration::from_millis(150);
+        client
+            .connect(
+                &format!("qtserver://127.0.0.1:{port}"),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("connect");
+
+        for budget_ms in [5_000, u64::MAX] {
+            let result = client
+                .call_with_metadata(
+                    "houdini_render__bake",
+                    json!({}),
+                    &format!("req-budget-{budget_ms}"),
+                    None,
+                    Some(json!({"meshy-dcc/timeout_ms": budget_ms})),
+                )
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("a {budget_ms} ms budget must outlast the default deadline: {e:?}")
+                });
+            assert_eq!(result, json!({"ok": true}));
+        }
+
+        let short = client
+            .call_with_metadata(
+                "houdini_render__bake",
+                json!({}),
+                "req-budget-short",
+                None,
+                Some(json!({"meshy-dcc/timeout_ms": 10})),
+            )
+            .await;
+        assert!(
+            matches!(short, Err(HostRpcError::Timeout { .. })),
+            "a shorter budget keeps the default deadline, got {short:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconnect_timeout_is_reported_as_not_sent() {
+        // When the re-dial itself times out, nothing reached the host, so the
+        // error must not be the read-phase `Timeout` that callers report as a
+        // dispatched call with an unknown outcome. 192.0.2.0/24 is reserved
+        // for documentation and never answers.
+        let client = QtServerClient::new();
+        *client.reconnect_target.lock().await = Some(ReconnectTarget {
+            endpoint: "qtserver://192.0.2.1:9".to_string(),
+            connect_timeout: Duration::from_millis(50),
+        });
+        let err = client
+            .call("maya_scene__info", json!({}), "req-redial")
+            .await
+            .expect_err("re-dialing an unreachable endpoint must fail");
+        assert!(
+            matches!(err, HostRpcError::TransportError { .. }),
+            "a failed re-dial sent nothing and must be a transport error, got {err:?}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
