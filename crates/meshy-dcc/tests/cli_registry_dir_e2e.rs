@@ -145,7 +145,11 @@ fn list_merges_the_user_registry_with_the_legacy_temp_registry() {
         display_names(&list),
         BTreeSet::from(["User-Registry".to_string(), "Legacy-Registry".to_string()])
     );
-    assert_eq!(tree(&legacy_dir), legacy_before, "legacy registry is read-only");
+    assert_eq!(
+        tree(&legacy_dir),
+        legacy_before,
+        "legacy registry is read-only"
+    );
 
     // A process with another temp directory resolves the same registry.
     let mut command = sandbox.cli(&agent_temp);
@@ -183,9 +187,13 @@ fn explicit_registry_dir_wins_and_skips_the_legacy_registry() {
 
     // Without the override, the data root decides.
     let mut command = sandbox.cli(&temp);
-    command
-        .env("MESHY_DCC_DATA_DIR", &data)
-        .args(["--output", "json", "--gateway", "local", "list"]);
+    command.env("MESHY_DCC_DATA_DIR", &data).args([
+        "--output",
+        "json",
+        "--gateway",
+        "local",
+        "list",
+    ]);
     let list = run_json(command);
     assert_eq!(
         list["registry_dir"],

@@ -34,6 +34,10 @@ pub const APP_AUTHOR: &str = "meshy-dcc";
 pub const ENV_DATA_DIR: &str = "MESHY_DCC_DATA_DIR";
 /// Overrides the log directory.
 pub const ENV_LOG_DIR: &str = "MESHY_DCC_LOG_DIR";
+/// Overrides the instance registry directory; it wins over every default.
+pub const ENV_REGISTRY_DIR: &str = "MESHY_DCC_REGISTRY_DIR";
+/// Name of the temp-dir registry used before the user registry existed.
+pub const LEGACY_REGISTRY_DIR_NAME: &str = "meshy-dcc-registry";
 
 fn env_dir(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)
@@ -57,6 +61,9 @@ pub enum FilesystemError {
     PlatformDirNotFound(String),
     /// An I/O error occurred (e.g. directory creation failed).
     Io(std::io::Error),
+    /// The instance registry cannot be placed: no absolute user home or data
+    /// root was found.
+    RegistryDirUnresolved(String),
 }
 
 impl std::fmt::Display for FilesystemError {
@@ -65,6 +72,10 @@ impl std::fmt::Display for FilesystemError {
             Self::UnknownDirType(t) => write!(f, "Unknown directory type: {t}"),
             Self::PlatformDirNotFound(t) => write!(f, "Cannot determine {t} directory"),
             Self::Io(e) => write!(f, "Filesystem I/O error: {e}"),
+            Self::RegistryDirUnresolved(reason) => write!(
+                f,
+                "Cannot place the instance registry: {reason}; set {ENV_REGISTRY_DIR} to an absolute directory"
+            ),
         }
     }
 }
@@ -97,7 +108,9 @@ impl From<FilesystemError> for pyo3::PyErr {
             FilesystemError::UnknownDirType(_) => {
                 pyo3::exceptions::PyValueError::new_err(err.to_string())
             }
-            FilesystemError::PlatformDirNotFound(_) | FilesystemError::Io(_) => {
+            FilesystemError::PlatformDirNotFound(_)
+            | FilesystemError::Io(_)
+            | FilesystemError::RegistryDirUnresolved(_) => {
                 pyo3::exceptions::PyOSError::new_err(err.to_string())
             }
         }
@@ -204,6 +217,98 @@ pub fn get_tools_dir(dcc_name: &str) -> Result<String, FilesystemError> {
     Ok(path_to_string(&dir))
 }
 
+// ── Instance registry ──
+
+/// Default instance registry directory, shared by the CLI, the gateway, the
+/// server, the sidecar and the adapters.
+///
+/// `MESHY_DCC_REGISTRY_DIR` wins as given; otherwise [`user_registry_dir`].
+/// The directory is not created.
+///
+/// # Errors
+/// [`FilesystemError::RegistryDirUnresolved`] when no absolute user home or
+/// data root exists.
+pub fn default_registry_dir() -> Result<PathBuf, FilesystemError> {
+    match env_dir(ENV_REGISTRY_DIR) {
+        Some(dir) => Ok(dir),
+        None => user_registry_dir(),
+    }
+}
+
+/// The registry every process of this user shares, ignoring
+/// `MESHY_DCC_REGISTRY_DIR`: `$MESHY_DCC_DATA_DIR/registry` when the data root
+/// is set, else `~/.meshy-dcc/registry`. Unlike the temp directory, the home
+/// is the same for an agent's sandboxed shell and a desktop-launched app.
+///
+/// # Errors
+/// [`FilesystemError::RegistryDirUnresolved`] when the data root or home is
+/// relative or the home cannot be found.
+pub fn user_registry_dir() -> Result<PathBuf, FilesystemError> {
+    registry_dir_under(data_dir_override(), user_home())
+}
+
+/// The temp-dir registry used before [`user_registry_dir`]. Connectors built
+/// on older releases still register there when started outside
+/// `meshy-dcc start-instance`.
+#[must_use]
+pub fn legacy_registry_dir() -> PathBuf {
+    std::env::temp_dir().join(LEGACY_REGISTRY_DIR_NAME)
+}
+
+/// The registry read alongside `primary` while connectors move from the
+/// temp-dir registry to the user registry: the legacy registry for the user
+/// registry, and the user registry for the legacy one. `None` for any other
+/// directory, so an explicitly chosen registry is never merged with another.
+///
+/// Callers only read the returned directory; nothing is written to it.
+#[must_use]
+pub fn transition_registry_dir(primary: &Path) -> Option<PathBuf> {
+    transition_peer(primary, user_registry_dir().ok(), legacy_registry_dir())
+}
+
+fn user_home() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    env_dir(name).or_else(dirs::home_dir)
+}
+
+fn registry_dir_under(
+    data_root: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Result<PathBuf, FilesystemError> {
+    if let Some(root) = data_root {
+        if !root.is_absolute() {
+            return Err(FilesystemError::RegistryDirUnresolved(format!(
+                "{ENV_DATA_DIR} is not absolute ({})",
+                root.display()
+            )));
+        }
+        return Ok(root.join("registry"));
+    }
+    let home = home.ok_or_else(|| {
+        FilesystemError::RegistryDirUnresolved("the user home is unknown".to_string())
+    })?;
+    if !home.is_absolute() {
+        return Err(FilesystemError::RegistryDirUnresolved(format!(
+            "the user home is not absolute ({})",
+            home.display()
+        )));
+    }
+    Ok(home.join(".meshy-dcc").join("registry"))
+}
+
+fn transition_peer(primary: &Path, user: Option<PathBuf>, legacy: PathBuf) -> Option<PathBuf> {
+    let user = user?;
+    if user == legacy {
+        None
+    } else if primary == user {
+        Some(legacy)
+    } else if primary == legacy {
+        Some(user)
+    } else {
+        None
+    }
+}
+
 // ── Python bindings ──
 
 #[cfg(feature = "python-bindings")]
@@ -272,6 +377,53 @@ mod tests {
         );
         assert!(platform_dir_under("invalid_type", Some(root.clone())).is_err());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn registry_dir_prefers_the_data_root_then_the_home() {
+        let home = PathBuf::from("/home/someone");
+        let data = PathBuf::from("/srv/meshy-dcc");
+        assert_eq!(
+            registry_dir_under(Some(data.clone()), Some(home.clone())).unwrap(),
+            data.join("registry")
+        );
+        assert_eq!(
+            registry_dir_under(None, Some(home.clone())).unwrap(),
+            home.join(".meshy-dcc").join("registry")
+        );
+    }
+
+    #[test]
+    fn registry_dir_refuses_relative_or_missing_roots() {
+        for (data, home) in [
+            (
+                Some(PathBuf::from("relative-data")),
+                Some(PathBuf::from("/home/a")),
+            ),
+            (None, Some(PathBuf::from("relative-home"))),
+            (None, None),
+        ] {
+            let error = registry_dir_under(data, home).unwrap_err();
+            assert!(matches!(error, FilesystemError::RegistryDirUnresolved(_)));
+            assert!(error.to_string().contains(ENV_REGISTRY_DIR), "{error}");
+        }
+    }
+
+    #[test]
+    fn transition_pairs_only_the_user_and_legacy_registries() {
+        let user = PathBuf::from("/home/a/.meshy-dcc/registry");
+        let legacy = PathBuf::from("/tmp/x/meshy-dcc-registry");
+        let peer =
+            |primary: &str| transition_peer(Path::new(primary), Some(user.clone()), legacy.clone());
+        assert_eq!(peer("/home/a/.meshy-dcc/registry"), Some(legacy.clone()));
+        assert_eq!(peer("/home/a/.meshy-dcc/registry/"), Some(legacy.clone()));
+        assert_eq!(peer("/tmp/x/meshy-dcc-registry"), Some(user.clone()));
+        assert_eq!(peer("/pinned/registry"), None);
+        assert_eq!(transition_peer(&user, None, legacy.clone()), None);
+        assert_eq!(
+            transition_peer(&legacy, Some(legacy.clone()), legacy.clone()),
+            None
+        );
     }
 
     #[test]

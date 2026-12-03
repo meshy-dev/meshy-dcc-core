@@ -351,7 +351,13 @@ async fn run_start_instance(
                 started.elapsed() < request.timeout,
                 "launch deadline elapsed before host dispatch"
             );
-            let child = match spawn_host(&plan, &dcc_type, &project, &operation_id) {
+            let child = match spawn_host(
+                &plan,
+                &dcc_type,
+                &project,
+                &operation_id,
+                &request.registry_dir,
+            ) {
                 Ok(child) => child,
                 Err(error) => {
                     return Ok(report.failure(
@@ -894,6 +900,7 @@ fn spawn_host(
     dcc_type: &str,
     project: &Path,
     operation_id: &str,
+    registry_dir: &Path,
 ) -> std::io::Result<std::process::Child> {
     let mut command = Command::new(&plan.argv[0]);
     meshy_dcc_gateway_ensure::remove_inherited_host_ui_target(&mut command);
@@ -909,6 +916,10 @@ fn spawn_host(
     command.env(OPERATION_ID_ENV, operation_id);
     command.env(PROJECT_ENV, project.display().to_string());
     command.env(DCC_TYPE_ENV, dcc_type);
+    // Register in the registry this launch waits on. Connectors built before
+    // the user registry fall back to the temp-dir registry, which another
+    // process's temp directory would hide.
+    command.env(meshy_dcc_paths::ENV_REGISTRY_DIR, registry_dir);
     // Detached GUI host: inheriting the CLI's pipes would make the command
     // appear to hang for the lifetime of the DCC.
     command

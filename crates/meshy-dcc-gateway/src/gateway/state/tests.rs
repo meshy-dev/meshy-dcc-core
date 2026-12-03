@@ -1577,16 +1577,19 @@ async fn discovery_reads_the_transition_registry_without_writing_it() {
             ids.sort();
             ids
         };
-        let mut expected = vec![
-            (current.instance_id, None),
-            (older.instance_id, None),
-        ];
+        let mut expected = vec![(current.instance_id, None), (older.instance_id, None)];
         expected.sort();
         assert_eq!(ids(gs.live_instances(user.as_ref())), expected);
         assert_eq!(ids(gs.live_instances_async().await), expected);
         assert_eq!(ids(gs.all_instances(user.as_ref())), expected);
-        assert_eq!(ids(gs.read_alive_instances(user.as_ref()).unwrap().0), expected);
-        assert_eq!(ids(gs.read_alive_instances_async().await.unwrap().0), expected);
+        assert_eq!(
+            ids(gs.read_alive_instances(user.as_ref()).unwrap().0),
+            expected
+        );
+        assert_eq!(
+            ids(gs.read_alive_instances_async().await.unwrap().0),
+            expected
+        );
         let routed = gs
             .resolve_instance(user.as_ref(), Some(&older.instance_id.to_string()), None)
             .unwrap();
@@ -1597,7 +1600,10 @@ async fn discovery_reads_the_transition_registry_without_writing_it() {
         // user registry the same way.
         let gs = test_gateway_state(legacy.clone());
         let live = gs.live_instances(legacy.as_ref());
-        assert!(live.iter().any(|row| row.instance_id == current.instance_id));
+        assert!(
+            live.iter()
+                .any(|row| row.instance_id == current.instance_id)
+        );
         assert!(live.iter().any(|row| row.instance_id == older.instance_id));
         return;
     }

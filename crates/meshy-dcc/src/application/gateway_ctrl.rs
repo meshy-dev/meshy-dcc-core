@@ -2,7 +2,7 @@
 //!
 //! Wraps `gateway_ensure` for `start` and adds PID-based stop/status.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -216,21 +216,38 @@ fn resolve_gateway_pid_with(
     healthy: bool,
     is_alive: impl Fn(u32) -> bool + Copy,
 ) -> Option<u32> {
+    let transition = meshy_dcc_paths::transition_registry_dir(&args.registry_dir);
+    resolve_gateway_pid_in(args, transition.as_deref(), healthy, is_alive)
+}
+
+/// Pidfile, else the unique live sentinel of `args.registry_dir`, else the
+/// unique live sentinel of the `transition` registry: a gateway an older CLI
+/// started keeps its pidfile and sentinel there. The transition registry is
+/// only read.
+fn resolve_gateway_pid_in(
+    args: &GatewayCtrlArgs,
+    transition: Option<&Path>,
+    healthy: bool,
+    is_alive: impl Fn(u32) -> bool + Copy,
+) -> Option<u32> {
     let pidfile_pid = gateway_ensure::read_pid_from_pidfile(Some(&args.pidfile));
     if pidfile_pid.is_some_and(is_alive) || !healthy {
         return pidfile_pid;
     }
 
-    live_gateway_sentinel_pid(args, is_alive).or(pidfile_pid)
+    live_gateway_sentinel_pid(&args.registry_dir, args, is_alive)
+        .or_else(|| transition.and_then(|dir| live_gateway_sentinel_pid(dir, args, is_alive)))
+        .or(pidfile_pid)
 }
 
 fn live_gateway_sentinel_pid(
+    registry_dir: &Path,
     args: &GatewayCtrlArgs,
     is_alive: impl Fn(u32) -> bool,
 ) -> Option<u32> {
     // Read-only: `gateway status` and `doctor` report on the registry, they do
     // not prune it.
-    let snapshot = FileRegistry::read_snapshot(&args.registry_dir).ok()?;
+    let snapshot = FileRegistry::read_snapshot(registry_dir).ok()?;
     let mut pids = snapshot
         .live
         .into_iter()
@@ -247,14 +264,14 @@ fn live_gateway_sentinel_pid(
 pub async fn run_gateway_daemon(request: GatewayDaemonRequest) -> anyhow::Result<Value> {
     match request {
         GatewayDaemonRequest::Start(start) => {
-            let args = start.into_ctrl_args();
+            let args = start.into_ctrl_args()?;
             Ok(serde_json::to_value(gateway_start(&args).await?)?)
         }
         GatewayDaemonRequest::Restart {
             start,
             stop_timeout_secs,
         } => {
-            let args = start.into_ctrl_args();
+            let args = start.into_ctrl_args()?;
             let stopped = gateway_stop(&args, stop_timeout_secs).await?;
             let started = gateway_start(&args).await?;
             Ok(serde_json::json!({
@@ -264,13 +281,13 @@ pub async fn run_gateway_daemon(request: GatewayDaemonRequest) -> anyhow::Result
             }))
         }
         GatewayDaemonRequest::Stop(stop) => {
-            let args = gateway_ctrl_args(stop.host, stop.port, stop.registry_dir, None);
+            let args = gateway_ctrl_args(stop.host, stop.port, stop.registry_dir, None)?;
             Ok(serde_json::to_value(
                 gateway_stop(&args, stop.wait_timeout_secs).await?,
             )?)
         }
         GatewayDaemonRequest::Status(status) => {
-            let args = gateway_ctrl_args(status.host, status.port, status.registry_dir, None);
+            let args = gateway_ctrl_args(status.host, status.port, status.registry_dir, None)?;
             Ok(serde_json::to_value(gateway_status(&args).await)?)
         }
     }
@@ -285,7 +302,7 @@ pub async fn ensure_local_gateway_for_endpoint(
         return Ok(None);
     };
 
-    let registry_dir = gateway_ensure::default_registry_dir();
+    let registry_dir = gateway_ensure::default_registry_dir()?;
     let pidfile = default_pidfile(&registry_dir);
     let args = gateway_ensure::EnsureGatewayArgs {
         host,
@@ -334,19 +351,44 @@ pub fn gateway_ctrl_args(
     port: u16,
     registry_dir: Option<PathBuf>,
     start_opts: Option<GatewayStartOpts>,
-) -> GatewayCtrlArgs {
-    let registry_dir = registry_dir.unwrap_or_else(gateway_ensure::default_registry_dir);
+) -> anyhow::Result<GatewayCtrlArgs> {
+    let registry_dir = match registry_dir {
+        Some(dir) => dir,
+        None => gateway_ensure::default_registry_dir()?,
+    };
     let pidfile = default_pidfile(&registry_dir);
-    GatewayCtrlArgs {
+    Ok(GatewayCtrlArgs {
         host,
         port,
         registry_dir,
         pidfile,
         start_opts,
-    }
+    })
 }
 
 fn verify_gateway_pid_ownership(args: &GatewayCtrlArgs, pid: u32) -> anyhow::Result<()> {
+    let transition = meshy_dcc_paths::transition_registry_dir(&args.registry_dir);
+    verify_gateway_pid_ownership_in(args, transition.as_deref(), pid)
+}
+
+/// Like the registry of `args`, a live sentinel in the `transition` registry
+/// (read only) proves `pid` owns the endpoint.
+fn verify_gateway_pid_ownership_in(
+    args: &GatewayCtrlArgs,
+    transition: Option<&Path>,
+    pid: u32,
+) -> anyhow::Result<()> {
+    let proves = |entry: &ServiceEntry| {
+        entry.dcc_type == GATEWAY_SENTINEL_DCC_TYPE
+            && gateway_sentinel_targets(entry, &args.host, args.port)
+            && gateway_sentinel_pid(entry) == Some(pid)
+    };
+    if transition
+        .and_then(|dir| FileRegistry::read_snapshot(dir).ok())
+        .is_some_and(|snapshot| snapshot.live.iter().any(proves))
+    {
+        return Ok(());
+    }
     let registry = FileRegistry::new(args.registry_dir.clone()).with_context(|| {
         format!(
             "opening gateway FileRegistry at {}",
@@ -445,7 +487,7 @@ fn gateway_sentinel_summary(entry: &ServiceEntry) -> String {
 }
 
 impl GatewayDaemonStartRequest {
-    fn into_ctrl_args(self) -> GatewayCtrlArgs {
+    fn into_ctrl_args(self) -> anyhow::Result<GatewayCtrlArgs> {
         let start_opts = GatewayStartOpts {
             name: self.name,
             remote_host: self.remote_host,
@@ -510,7 +552,8 @@ mod tests {
             19765,
             Some(dir.path().to_path_buf()),
             None,
-        );
+        )
+        .unwrap();
         let pid = 42_424;
         let mut sentinel = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", 19765);
         sentinel.metadata.insert(
@@ -534,7 +577,8 @@ mod tests {
             19765,
             Some(dir.path().to_path_buf()),
             None,
-        );
+        )
+        .unwrap();
         let mut sentinel = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", 19765);
         sentinel.pid = Some(u32::MAX);
         sentinel
@@ -561,7 +605,8 @@ mod tests {
             19765,
             Some(dir.path().to_path_buf()),
             None,
-        );
+        )
+        .unwrap();
         let mut sentinel = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", 19765);
         sentinel.metadata.insert(
             "gateway_health_url".to_string(),
@@ -588,7 +633,8 @@ mod tests {
             19765,
             Some(dir.path().to_path_buf()),
             None,
-        );
+        )
+        .unwrap();
         let pid = 42;
         let mut sentinel = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", 19766);
         sentinel.metadata.insert(
@@ -613,7 +659,8 @@ mod tests {
             19765,
             Some(dir.path().to_path_buf()),
             None,
-        );
+        )
+        .unwrap();
         let stale_pid = 42;
         std::fs::write(&args.pidfile, stale_pid.to_string()).unwrap();
         let pid = std::process::id();
@@ -642,7 +689,8 @@ mod tests {
             19765,
             Some(dir.path().to_path_buf()),
             None,
-        );
+        )
+        .unwrap();
         let stale_pid = 42;
         std::fs::write(&args.pidfile, stale_pid.to_string()).unwrap();
         let mut sentinel = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", 19766);
@@ -673,7 +721,8 @@ mod tests {
             19765,
             Some(dir.path().to_path_buf()),
             None,
-        );
+        )
+        .unwrap();
         std::fs::write(&args.pidfile, "42").unwrap();
         let pid = std::process::id();
         let mut sentinel = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", 19765);
@@ -702,5 +751,41 @@ mod tests {
             std::fs::read(dir.path().join("services.lock")).unwrap(),
             lock_before
         );
+    }
+
+    /// A gateway an older CLI started records its pidfile and sentinel in the
+    /// transition registry; status and stop find it there without writing it.
+    #[test]
+    fn gateway_pid_and_ownership_fall_back_to_the_transition_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("registry");
+        let legacy = dir.path().join("legacy");
+        let args =
+            gateway_ctrl_args("127.0.0.1".to_string(), 19765, Some(primary.clone()), None).unwrap();
+        let pid = std::process::id();
+        let mut sentinel = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", 19765);
+        sentinel.metadata.insert(
+            "gateway_health_url".to_string(),
+            "http://127.0.0.1:19765/health".to_string(),
+        );
+        sentinel
+            .metadata
+            .insert("gateway_process_pid".to_string(), pid.to_string());
+        let registry = FileRegistry::new(&legacy).unwrap();
+        registry.register(sentinel).unwrap();
+        std::fs::write(default_pidfile(&legacy), pid.to_string()).unwrap();
+        let services = legacy.join("services.json");
+        let before = std::fs::read(&services).unwrap();
+        let alive = |candidate| candidate == pid;
+
+        assert_eq!(resolve_gateway_pid_in(&args, None, true, alive), None);
+        assert_eq!(
+            resolve_gateway_pid_in(&args, Some(&legacy), true, alive),
+            Some(pid)
+        );
+        assert!(verify_gateway_pid_ownership_in(&args, None, pid).is_err());
+        verify_gateway_pid_ownership_in(&args, Some(&legacy), pid).unwrap();
+        assert!(verify_gateway_pid_ownership_in(&args, Some(&legacy), pid + 1).is_err());
+        assert_eq!(std::fs::read(&services).unwrap(), before);
     }
 }

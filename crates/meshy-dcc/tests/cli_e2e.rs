@@ -445,49 +445,6 @@ fn local_list_reads_file_registry_after_gateway_ensure() {
 }
 
 #[test]
-fn local_list_uses_core_default_registry_without_env_override() {
-    let fixture = spawn_local_mcp_fixture();
-    let temp = TempDir::new().unwrap();
-    let default_registry = temp.path().join("meshy-dcc-registry");
-    let file_registry = FileRegistry::new(&default_registry).unwrap();
-    let port = local_mcp_port(&fixture);
-    let mut entry = ServiceEntry::new("photoshop", "127.0.0.1", port);
-    entry.display_name = Some("Photoshop-Default-Registry".to_string());
-    file_registry.register(entry).unwrap();
-
-    let temp_s = temp.path().to_string_lossy().to_string();
-    let default_registry_s = default_registry.to_string_lossy().to_string();
-    let profiles = temp.path().join("gateway-profiles.json");
-    let profiles_s = profiles.to_string_lossy().to_string();
-    let envs = [
-        ("TMP", temp_s.as_str()),
-        ("TEMP", temp_s.as_str()),
-        ("TMPDIR", temp_s.as_str()),
-        ("MESHY_DCC_GATEWAY_PROFILES_FILE", profiles_s.as_str()),
-        ("MESHY_DCC_GATEWAY_IDLE_TIMEOUT_SECS", "1"),
-        ("MESHY_DCC_CLI_NO_AUTO_GATEWAY", "true"),
-    ];
-    let list = run_json_with_env_removed(
-        &["--gateway", "local", "list"],
-        &envs,
-        &[
-            "MESHY_DCC_REGISTRY_DIR",
-            "MESHY_DCC_GATEWAY_PROFILE",
-            "MESHY_DCC_BASE_URL",
-        ],
-    );
-
-    assert_eq!(list["source"], "local_registry");
-    assert_eq!(list["registry_dir"], default_registry_s);
-    assert_eq!(list["total"], 1);
-    assert_eq!(list["instances"][0]["dcc_type"], "photoshop");
-    assert_eq!(
-        list["instances"][0]["display_name"],
-        "Photoshop-Default-Registry"
-    );
-}
-
-#[test]
 fn local_profile_controls_registered_instance_through_direct_mcp() {
     let fixture = spawn_local_mcp_fixture();
     let registry = TempDir::new().unwrap();

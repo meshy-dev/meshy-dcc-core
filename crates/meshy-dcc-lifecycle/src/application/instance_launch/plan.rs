@@ -52,21 +52,35 @@ pub fn resolve(request: &StartInstanceRequest, project: &Path) -> PlanResolution
         );
     }
 
-    let state_plan = request
-        .registry_dir
-        .join(LAUNCH_PLAN_DIR_NAME)
-        .join(format!("{}.json", normalized_dcc_key(&request.dcc_type)));
-    if state_plan.is_file() {
-        return resolve_document_at(
+    let transition = meshy_dcc_paths::transition_registry_dir(&request.registry_dir);
+    match state_plan_path(
+        &request.registry_dir,
+        transition.as_deref(),
+        &request.dcc_type,
+    ) {
+        Some(state_plan) => resolve_document_at(
             &state_plan,
             project,
             &request.dcc_type,
             request.version.as_deref(),
             LaunchPlanSource::StateRegistry,
-        );
+        ),
+        None => PlanResolution::Missing,
     }
+}
 
-    PlanResolution::Missing
+/// The registry's recorded plan for `dcc_type`, else the one an older install
+/// recorded in the transition registry (read only).
+fn state_plan_path(
+    registry_dir: &Path,
+    transition: Option<&Path>,
+    dcc_type: &str,
+) -> Option<PathBuf> {
+    let file = format!("{}.json", normalized_dcc_key(dcc_type));
+    std::iter::once(registry_dir)
+        .chain(transition)
+        .map(|dir| dir.join(LAUNCH_PLAN_DIR_NAME).join(&file))
+        .find(|path| path.is_file())
 }
 
 /// True when a validated launch plan exists for `dcc_type` + `project`.
@@ -254,6 +268,34 @@ mod tests {
         };
 
         assert_eq!(plan.source, LaunchPlanSource::StateRegistry);
+    }
+
+    #[test]
+    fn transition_registry_plan_is_read_when_the_registry_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = dir.path().join("registry");
+        let legacy = dir.path().join("legacy");
+        let write = |root: &Path, name: &str| {
+            let executable = dir.path().join(name);
+            std::fs::write(&executable, b"x").unwrap();
+            std::fs::create_dir_all(root.join(LAUNCH_PLAN_DIR_NAME)).unwrap();
+            let plan = root.join(LAUNCH_PLAN_DIR_NAME).join("unity.json");
+            std::fs::write(&plan, write_plan(dir.path(), "unity", &executable)).unwrap();
+            plan
+        };
+
+        assert_eq!(state_plan_path(&registry, Some(&legacy), "Unity"), None);
+        let legacy_plan = write(&legacy, "LegacyUnity");
+        assert_eq!(
+            state_plan_path(&registry, Some(&legacy), "Unity"),
+            Some(legacy_plan.clone())
+        );
+        assert_eq!(state_plan_path(&registry, None, "Unity"), None);
+        let current_plan = write(&registry, "CurrentUnity");
+        assert_eq!(
+            state_plan_path(&registry, Some(&legacy), "Unity"),
+            Some(current_plan)
+        );
     }
 
     #[test]

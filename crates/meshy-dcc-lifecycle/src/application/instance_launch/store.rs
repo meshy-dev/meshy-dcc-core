@@ -32,12 +32,18 @@ struct OperationIndex {
 #[derive(Debug, Clone)]
 pub struct LifecycleStore {
     dir: PathBuf,
+    /// Records of the transition registry
+    /// ([`meshy_dcc_paths::transition_registry_dir`]), read when this store has
+    /// no answer and never written: a record found there is saved here.
+    fallback_dir: Option<PathBuf>,
 }
 
 impl LifecycleStore {
     pub fn new(registry_dir: &Path) -> Self {
         Self {
             dir: registry_dir.join(LIFECYCLE_DIR_NAME),
+            fallback_dir: meshy_dcc_paths::transition_registry_dir(registry_dir)
+                .map(|dir| dir.join(LIFECYCLE_DIR_NAME)),
         }
     }
 
@@ -127,9 +133,23 @@ impl LifecycleStore {
 
     pub fn load(&self, operation_id: &str) -> anyhow::Result<Option<LifecycleOperation>> {
         let path = self.operation_path(operation_id);
-        if !path.is_file() {
-            return Ok(None);
+        if path.is_file() {
+            return Self::read_operation(&path, operation_id).map(Some);
         }
+        match &self.fallback_dir {
+            Some(dir) => {
+                let path = dir.join(format!("{operation_id}.json"));
+                if path.is_file() {
+                    Self::read_operation(&path, operation_id).map(Some)
+                } else {
+                    Ok(None)
+                }
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn read_operation(path: &Path, operation_id: &str) -> anyhow::Result<LifecycleOperation> {
         let raw = std::fs::read_to_string(&path)
             .with_context(|| format!("reading lifecycle operation {}", path.display()))?;
         let operation: LifecycleOperation = serde_json::from_str(&raw)
@@ -142,17 +162,39 @@ impl LifecycleStore {
                 LIFECYCLE_OPERATION_SCHEMA_VERSION
             );
         }
-        Ok(Some(operation))
+        Ok(operation)
     }
 
     /// Owning operation recorded for `dcc_type` + `project`, when it still
-    /// points at a stored record.
+    /// points at a stored record. The transition registry's index is consulted
+    /// only when this store binds no operation to the project.
     pub fn find_owned(
         &self,
         dcc_type: &str,
         project: &Path,
     ) -> anyhow::Result<Option<LifecycleOperation>> {
-        let index = self.read_index()?;
+        if let Some(operation) = self.find_owned_in(&self.read_index()?, dcc_type, project)? {
+            return Ok(Some(operation));
+        }
+        match &self.fallback_dir {
+            Some(dir) => {
+                let fallback = Self {
+                    dir: dir.clone(),
+                    fallback_dir: None,
+                };
+                let index = fallback.read_index()?;
+                fallback.find_owned_in(&index, dcc_type, project)
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn find_owned_in(
+        &self,
+        index: &OperationIndex,
+        dcc_type: &str,
+        project: &Path,
+    ) -> anyhow::Result<Option<LifecycleOperation>> {
         if let Some(operation_id) = index.operations.get(&binding_key(dcc_type, project)) {
             return self.load(operation_id);
         }
@@ -308,5 +350,77 @@ mod tests {
         let store = LifecycleStore::new(dir.path());
 
         assert!(store.load("missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn transition_records_are_read_when_missing_and_never_written() {
+        let primary = tempfile::tempdir().unwrap();
+        let legacy = tempfile::tempdir().unwrap();
+        let legacy_records = legacy.path().join(LIFECYCLE_DIR_NAME);
+        let older = LifecycleStore {
+            dir: legacy_records.clone(),
+            fallback_dir: None,
+        };
+        let project = primary.path().join("Scene");
+        older
+            .save(&operation("old-op", "blender", &project))
+            .unwrap();
+        let snapshot = |dir: &Path| {
+            let mut files = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| {
+                    let path = entry.unwrap().path();
+                    let bytes = std::fs::read(&path).unwrap();
+                    (path, bytes)
+                })
+                .collect::<Vec<_>>();
+            files.sort();
+            files
+        };
+        let legacy_before = snapshot(&legacy_records);
+
+        let store = LifecycleStore {
+            dir: primary.path().join(LIFECYCLE_DIR_NAME),
+            fallback_dir: Some(legacy_records.clone()),
+        };
+        assert_eq!(
+            store.load("old-op").unwrap().unwrap().operation_id,
+            "old-op"
+        );
+        assert_eq!(
+            store
+                .find_owned("blender", &project)
+                .unwrap()
+                .unwrap()
+                .operation_id,
+            "old-op"
+        );
+
+        // A change to a transition record is saved in this store.
+        assert!(
+            store
+                .modify("old-op", |operation| {
+                    operation.pid = Some(4242);
+                    Ok(true)
+                })
+                .unwrap()
+        );
+        assert_eq!(store.load("old-op").unwrap().unwrap().pid, Some(4242));
+        assert!(store.dir().join("old-op.json").is_file());
+        assert_eq!(snapshot(&legacy_records), legacy_before);
+
+        // This store's own binding wins over the transition registry.
+        store
+            .save(&operation("new-op", "blender", &project))
+            .unwrap();
+        assert_eq!(
+            store
+                .find_owned("blender", &project)
+                .unwrap()
+                .unwrap()
+                .operation_id,
+            "new-op"
+        );
+        assert_eq!(snapshot(&legacy_records), legacy_before);
     }
 }

@@ -158,18 +158,13 @@ pub(crate) enum ResidentGatewayHealth {
 
 impl GatewayRunner {
     /// Create a new runner, initializing (or loading) the `FileRegistry` from
-    /// `config.registry_dir`, the `MESHY_DCC_REGISTRY_DIR` environment variable,
-    /// or a system temp dir (in that order of precedence).
+    /// `config.registry_dir`, else the shared default registry
+    /// ([`meshy_dcc_gateway_ensure::default_registry_dir`]).
     pub fn new(config: GatewayConfig) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let dir = config
-            .registry_dir
-            .clone()
-            .or_else(|| {
-                std::env::var("MESHY_DCC_REGISTRY_DIR")
-                    .ok()
-                    .map(std::path::PathBuf::from)
-            })
-            .unwrap_or_else(|| std::env::temp_dir().join("meshy-dcc-registry"));
+        let dir = match config.registry_dir.clone() {
+            Some(dir) => dir,
+            None => meshy_dcc_gateway_ensure::default_registry_dir()?,
+        };
         let registry = FileRegistry::new(&dir)?;
         Ok(Self {
             config,

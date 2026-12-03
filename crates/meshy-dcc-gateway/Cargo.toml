@@ -10,6 +10,7 @@ description = "Multi-Meshy DCC gateway: aggregation, routing, capability index, 
 
 [dependencies]
 meshy-dcc-lifecycle.workspace = true
+meshy-dcc-paths.workspace = true
 # Internal
 meshy-dcc-attestation = { workspace = true }
 # Keep path overrides where this crate intentionally disables dependency defaults;

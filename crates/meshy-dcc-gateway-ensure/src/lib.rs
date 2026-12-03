@@ -758,11 +758,11 @@ pub fn stop_process(pid: u32) -> anyhow::Result<()> {
 
 // ── Default registry dir ───────────────────────────────────────────────────
 
-/// Default registry directory used by the gateway and sidecar.
-pub fn default_registry_dir() -> PathBuf {
-    std::env::var("MESHY_DCC_REGISTRY_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir().join("meshy-dcc-registry"))
+/// Default registry directory used by the CLI, the gateway and the sidecar:
+/// `MESHY_DCC_REGISTRY_DIR`, else the user registry (see
+/// [`meshy_dcc_paths::default_registry_dir`]).
+pub fn default_registry_dir() -> anyhow::Result<PathBuf> {
+    Ok(meshy_dcc_paths::default_registry_dir()?)
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
@@ -1208,16 +1208,21 @@ mod tests {
     // ── Default registry dir tests ─────────────────────────────────────
 
     #[test]
-    fn test_default_registry_dir_matches_gateway_runner_and_sidecar_fallback() {
-        let _guard = EnvVarGuard::set("MESHY_DCC_REGISTRY_DIR", None);
+    fn test_default_registry_dir_is_the_user_registry_not_the_temp_dir() {
+        let data = std::path::Path::new("/meshy-dcc-data-root");
+        let _guard = meshy_dcc_test_utils::EnvVarsGuard::set(&[
+            ("MESHY_DCC_REGISTRY_DIR", None),
+            ("MESHY_DCC_DATA_DIR", data.to_str()),
+        ]);
 
-        let dir = default_registry_dir();
+        let dir = default_registry_dir().unwrap();
 
         assert_eq!(
             dir,
-            std::env::temp_dir().join("meshy-dcc-registry"),
+            data.join("registry"),
             "CLI gateway ensure, sidecar startup, and GatewayRunner must share the same default FileRegistry"
         );
+        assert_ne!(dir, meshy_dcc_paths::legacy_registry_dir());
     }
 
     #[test]
@@ -1225,7 +1230,7 @@ mod tests {
         let custom = std::env::temp_dir().join("meshy-dcc-registry-test");
         let _guard = EnvVarGuard::set("MESHY_DCC_REGISTRY_DIR", custom.to_str());
 
-        let dir = default_registry_dir();
+        let dir = default_registry_dir().unwrap();
 
         assert_eq!(dir, custom);
     }

@@ -18,7 +18,7 @@ Resolution order (matches `crates/meshy-dcc-db/src/application/gateway_admin.rs`
 
   1. ``explicit`` argument
   2. ``MESHY_DCC_GATEWAY_ADMIN_DB`` env var
-  3. ``<registry_dir or MESHY_DCC_REGISTRY_DIR or temp>/gateway_admin.sqlite``
+  3. ``<registry_dir or the default registry directory>/gateway_admin.sqlite``
 """
 
 from __future__ import annotations
@@ -27,9 +27,9 @@ import logging
 import os
 from pathlib import Path
 import sqlite3
-import tempfile
 from typing import Sequence
 
+from meshy_dcc_core._install_lifecycle_runtime import default_registry_dir
 from meshy_dcc_core.constants import ENV_GATEWAY_ADMIN_DB
 from meshy_dcc_core.constants import ENV_REGISTRY_DIR
 
@@ -55,12 +55,7 @@ def resolve_admin_db_path(
     env_db = os.environ.get(ENV_GATEWAY_ADMIN_DB)
     if env_db:
         return Path(env_db)
-    base: Path
-    if registry_dir is not None:
-        base = Path(registry_dir)
-    else:
-        env_reg = os.environ.get(ENV_REGISTRY_DIR)
-        base = Path(env_reg) if env_reg else Path(tempfile.gettempdir()) / "meshy-dcc-registry"
+    base = Path(registry_dir) if registry_dir is not None else Path(default_registry_dir())
     return base / GATEWAY_ADMIN_SQLITE_FILENAME
 
 

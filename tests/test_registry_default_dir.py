@@ -33,9 +33,7 @@ def test_default_is_under_the_user_home_not_the_temp_dir(clean_env: Path) -> Non
     assert runtime_lifecycle.default_registry_dir() == str(clean_env / ".meshy-dcc" / "registry")
 
 
-def test_default_ignores_the_process_temp_dir(
-    clean_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_default_ignores_the_process_temp_dir(clean_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     first = runtime_lifecycle.default_registry_dir()
     other = tmp_path / "other-tmp"
     other.mkdir()

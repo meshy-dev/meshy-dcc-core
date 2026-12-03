@@ -180,7 +180,9 @@ async fn environment(doctor: &DoctorContext) -> anyhow::Result<Value> {
         direct.remove("not_ready_instances");
     }
     snapshot["connectors"] = installed_connectors();
-    snapshot["instances"] = live_instances(gateway_ensure::default_registry_dir());
+    snapshot["instances"] = gateway_ensure::default_registry_dir()
+        .map(live_instances)
+        .unwrap_or(Value::Null);
     Ok(project_public_doctor(&snapshot))
 }
 

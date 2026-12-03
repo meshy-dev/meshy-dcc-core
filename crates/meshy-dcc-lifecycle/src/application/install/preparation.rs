@@ -271,7 +271,7 @@ pub fn configure_prepared_project(
         project,
         dcc_path,
         None,
-        &super::super::gateway_ensure::default_registry_dir(),
+        &super::super::gateway_ensure::default_registry_dir()?,
     )
 }
 

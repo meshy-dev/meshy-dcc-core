@@ -10,6 +10,7 @@ repository.workspace = true
 meshy-dcc-catalog.workspace = true
 meshy-dcc-attestation.workspace = true
 meshy-dcc-gateway-ensure.workspace = true
+meshy-dcc-paths.workspace = true
 meshy-dcc-jsonrpc.workspace = true
 meshy-dcc-models.workspace = true
 meshy-dcc-transport.workspace = true

@@ -36,6 +36,9 @@
 - **不 push、不开 PR、不发布、不上传**，除非用户明确要求。代码修复在本地分支 `windows/<主题>` 上提交；core 和 adapters 的提交分开。
 - 只碰测试自己建的工程和进程；**不打开、不修改用户已有的工程和软件偏好**。给进程发信号前核对 PID 和命令行。
 - 隔离：测试时设 `MESHY_DCC_REGISTRY_DIR`、`MESHY_DCC_DATA_DIR`、`MESHY_DCC_GATEWAY_ADMIN_DB` 到测试目录；
+  不设 `MESHY_DCC_REGISTRY_DIR` 时，实例注册表在 `$MESHY_DCC_DATA_DIR\registry`，没设数据目录就在 `%USERPROFILE%\.meshy-dcc\registry`。
+  过渡期 CLI 和 gateway 还会只读地看一眼旧位置 `%TEMP%\meshy-dcc-registry`（老版本连接器还写那里），不往里写；
+  显式设了 `MESHY_DCC_REGISTRY_DIR` 就只用它，不读旧位置。`start-instance` 拉起宿主时会把所用的注册表目录传给它。
   要用非默认端口时，`MESHY_DCC_GATEWAY_PORT`（gateway 监听）和 `MESHY_DCC_BASE_URL=http://127.0.0.1:<端口>`（CLI 连哪个 gateway）**两个都要设**。
   先确认 19765 上没有用户自己的 gateway（`Get-NetTCPConnection -LocalPort 19765 -State Listen`）。
 - 宿主会把偏好写进用户目录的（Documents、`%APPDATA%`、`%LOCALAPPDATA%`），测前测后列清单对比，测试产生的东西列出来给用户确认后再删。

@@ -299,7 +299,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 let default_endpoint =
                     default_base_url(std::env::var("MESHY_DCC_GATEWAY_PORT").ok().as_deref());
                 meshy_dcc_lifecycle::application::lifecycle::inspect_active_work(
-                    &gateway_ensure::default_registry_dir(),
+                    &gateway_ensure::default_registry_dir()?,
                     base_url.as_deref().unwrap_or(&default_endpoint),
                     &meshy_dcc_models::CallerFilter {
                         agent_name: agent_name.clone(),
@@ -378,7 +378,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
     let control = DccControlPlane::new(
         gateway_target.clone(),
         endpoint.clone(),
-        gateway_ensure::default_registry_dir(),
+        gateway_ensure::default_registry_dir()?,
         require_gateway,
     )
     .with_auto_gateway_enabled(!no_auto_gateway)
@@ -765,7 +765,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             // supplying both --dcc-type and --instance-id can no longer
             // short-circuit the ownership check.
             let owned_operation = crate::application::instance_launch::resolve_owned_operation(
-                &gateway_ensure::default_registry_dir(),
+                &gateway_ensure::default_registry_dir()?,
                 dcc_type.as_deref(),
                 instance_id.as_deref(),
                 operation_id.as_deref(),
@@ -855,7 +855,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 required: require,
                 authorized: yes,
                 dry_run,
-                registry_dir: gateway_ensure::default_registry_dir(),
+                registry_dir: gateway_ensure::default_registry_dir()?,
                 instance_id,
                 invocation: Invocation { start: start_flags },
             };
