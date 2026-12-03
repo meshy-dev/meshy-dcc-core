@@ -371,8 +371,8 @@ pub fn clear_staged_binary_update_for(
             return Ok(());
         }
         rollback(&journal)?;
-        std::fs::remove_file(&journal_path)?;
         cleanup_rolled_back(&root, &journal)?;
+        std::fs::remove_file(&journal_path)?;
     }
     std::fs::remove_dir_all(pending)?;
     Ok(())
@@ -474,10 +474,10 @@ fn apply_staged_update_set_for_build_with_policy(
             return applied_generation_requires_reexec(&root, &current_exe, current_build_version);
         }
         rollback(&journal)?;
-        std::fs::remove_file(&journal_path)?;
         if cleanup_rolled_back(&root, &journal)? {
             retain_paths(&journal, &mut retained_paths);
         }
+        std::fs::remove_file(&journal_path)?;
     }
 
     let actual_source_sha = sha256_file(&current_exe)?;
@@ -575,8 +575,8 @@ fn apply_staged_update_set_for_build_with_policy(
                 "update failed ({error}); rollback also failed ({rollback_error})"
             )));
         }
-        std::fs::remove_file(&journal_path)?;
         cleanup_rolled_back(&root, &journal)?;
+        std::fs::remove_file(&journal_path)?;
         return Err(error);
     }
     journal.state = JournalState::Committed;
@@ -1026,7 +1026,8 @@ fn retain_paths(journal: &UpdateJournal, retained_paths: &mut HashSet<String>) {
 /// Remove what a rolled-back transaction left beside its targets. A backup
 /// that is still in use stays: it is recorded in a detached set, as after a
 /// commit, so a later apply removes it and new transactions avoid its paths.
-/// Returns whether such a set was kept.
+/// Returns whether such a set was kept. Callers remove the rolled-back
+/// journal only afterwards, so the backup is always recorded somewhere.
 fn cleanup_rolled_back(root: &Path, journal: &UpdateJournal) -> Result<bool, UpdateError> {
     if cleanup_committed_entries(journal)? {
         return Ok(false);
@@ -1038,11 +1039,13 @@ fn cleanup_rolled_back(root: &Path, journal: &UpdateJournal) -> Result<bool, Upd
         state: JournalState::Committed,
         entries: journal.entries.clone(),
     };
-    write_json_atomic(&temp_dir.join(JOURNAL_FILE), &kept)?;
-    std::fs::rename(
-        &temp_dir,
-        root.join(format!("{COMMITTED_SET_PREFIX}{nonce}")),
-    )?;
+    let detached = root.join(format!("{COMMITTED_SET_PREFIX}{nonce}"));
+    let result = write_json_atomic(&temp_dir.join(JOURNAL_FILE), &kept)
+        .and_then(|()| Ok(std::fs::rename(&temp_dir, detached)?));
+    if let Err(error) = result {
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        return Err(error);
+    }
     Ok(true)
 }
 
