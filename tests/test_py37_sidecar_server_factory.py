@@ -110,6 +110,7 @@ class TestServerFactoryRouting:
             assert config is not None
             return fake_server
 
+        fake_core.McpHttpConfig = PureMcpHttpConfig
         fake_core.create_skill_server = _fake_create_skill_server
         monkeypatch.setitem(sys.modules, "meshy_dcc_core._core", fake_core)
         monkeypatch.setattr(
@@ -422,7 +423,6 @@ def test_public_lite_factory_preserves_discovery_contract(monkeypatch: pytest.Mo
     monkeypatch.delenv(ENV_SKILL_PATHS, raising=False)
     monkeypatch.delenv("MESHY_DCC_MAYA_SKILL_PATHS", raising=False)
     monkeypatch.setenv(ENV_DISABLE_DEFAULT_SKILL_PATHS, "1")
-    monkeypatch.setattr(server_base, "_core", None)
     monkeypatch.setattr(server_base, "is_core_extension_available", lambda: False)
     monkeypatch.setattr(
         "meshy_dcc_core._runtime.server_factory.is_core_extension_available",
@@ -456,7 +456,6 @@ def test_public_factory_preserves_app_env_paths_with_dcc_override(
     _write_skill(app_root, "app-owned-maya-skill", dcc="maya")
     monkeypatch.setenv("MESHY_DCC_APP_SERVER_SKILL_PATHS", str(app_root))
     monkeypatch.setenv(ENV_DISABLE_DEFAULT_SKILL_PATHS, "1")
-    monkeypatch.setattr(server_base, "_core", None)
     monkeypatch.setattr(server_base, "is_core_extension_available", lambda: False)
     monkeypatch.setattr(
         "meshy_dcc_core._runtime.server_factory.is_core_extension_available",

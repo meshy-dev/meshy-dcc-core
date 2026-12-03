@@ -21,17 +21,15 @@ import meshy_dcc_core._server.gateway_guardian as gg
 
 
 @pytest.fixture(autouse=True)
-def _reset_server_bin_warning_ledgers():
-    """Give every test a process-fresh warning ledger.
-
-    Both ledgers are module-level, so a test that trips a once-per-process
-    warning would otherwise silence that warning for every test after it.
-    """
+def _reset_server_bin_state():
+    """Isolate once-per-process diagnostics between tests."""
     saved_drift = gsb._SERVER_VERSION_DRIFT_WARNED
     saved_resolution = gsb._SERVER_BIN_WARNED
     gsb._SERVER_VERSION_DRIFT_WARNED = set()
     gsb._SERVER_BIN_WARNED = set()
+    gsb._probe_server_version.cache_clear()
     yield
+    gsb._probe_server_version.cache_clear()
     gsb._SERVER_VERSION_DRIFT_WARNED = saved_drift
     gsb._SERVER_BIN_WARNED = saved_resolution
 
@@ -377,12 +375,8 @@ def test_resolve_server_bin_reports_an_unavailable_binary_once_per_process(monke
     assert len([message for message in messages if "binary_path unavailable" in message]) == 1
 
 
-def test_resolve_server_bin_skips_drift_check_when_path_supplies_binary(monkeypatch, tmp_path, caplog):
-    """A PATH hit says nothing about the importable module's version.
-
-    Comparing them would report drift for a copy that never runs, so the check
-    only applies when the package itself supplies the binary.
-    """
+def test_resolve_server_bin_ignores_package_version_when_path_supplies_binary(monkeypatch, tmp_path, caplog):
+    """A matching PATH binary takes precedence over a stale module."""
     on_path = tmp_path / "resolved" / "meshy-dcc-server"
     module = types.ModuleType("meshy_dcc_server")
     module.binary_path = lambda: tmp_path / "unused" / "meshy-dcc-server"
@@ -390,6 +384,9 @@ def test_resolve_server_bin_skips_drift_check_when_path_supplies_binary(monkeypa
 
     monkeypatch.delenv("MESHY_DCC_SERVER_BIN", raising=False)
     monkeypatch.setattr(gsb.shutil, "which", lambda _name: str(on_path))
+    monkeypatch.setattr(
+        subprocess, "run", lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 0, stdout="meshy-dcc-server 0.20.28")
+    )
     monkeypatch.setitem(sys.modules, "meshy_dcc_server", module)
     monkeypatch.setenv(gsb.ENV_CORE_VERSION, "0.20.28")
 
@@ -398,6 +395,59 @@ def test_resolve_server_bin_skips_drift_check_when_path_supplies_binary(monkeypa
 
     assert resolved == str(on_path)
     assert not [record for record in caplog.records if "does not match" in record.getMessage()]
+
+
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_resolve_server_bin_probes_path_version_once(monkeypatch, tmp_path, caplog, timed_out):
+    binary = str(tmp_path / "meshy-dcc-server")
+    probes = []
+
+    def probe(cmd, **kwargs):
+        assert kwargs["creationflags"] == subprocess.CREATE_NO_WINDOW
+        probes.append((cmd, kwargs["timeout"]))
+        if timed_out:
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        return subprocess.CompletedProcess(cmd, 0, stdout="meshy-dcc-server 0.19.8\n")
+
+    monkeypatch.delenv(gsb.ENV_SERVER_BIN, raising=False)
+    monkeypatch.setenv(gsb.ENV_CORE_VERSION, "0.20.28")
+    monkeypatch.setattr(gsb.shutil, "which", lambda _name: binary)
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setattr(subprocess, "run", probe)
+    assert gg._resolve_server_bin() == binary
+    assert gg._resolve_server_bin() == binary
+
+    assert probes == [([binary, "--version"], 1)]
+    drift_messages = [record.getMessage() for record in caplog.records if "does not match" in record.getMessage()]
+    expected = 0 if timed_out else 1
+    assert len(drift_messages) == expected
+    if drift_messages:
+        assert "0.19.8" in drift_messages[0] and "0.20.28" in drift_messages[0]
+
+
+def test_resolve_server_bin_skips_drift_without_core_metadata(monkeypatch, tmp_path, caplog):
+    binary = tmp_path / "meshy-dcc-server"
+    module = types.ModuleType("meshy_dcc_server")
+    module.binary_path = lambda: binary
+    module.__version__ = "0.20.28"
+    monkeypatch.delenv(gsb.ENV_SERVER_BIN, raising=False)
+    monkeypatch.delenv(gsb.ENV_CORE_VERSION, raising=False)
+    monkeypatch.setattr(gsb.shutil, "which", lambda _name: None)
+    monkeypatch.setitem(sys.modules, "meshy_dcc_server", module)
+    try:
+        from importlib import metadata
+    except ImportError:
+        pass  # Python 3.7 already has no stdlib metadata.
+    else:
+
+        def missing_metadata(name):
+            raise metadata.PackageNotFoundError(name)
+
+        monkeypatch.setattr(metadata, "version", missing_metadata)
+
+    assert gg._resolve_server_bin() == str(binary)
+    assert not any("does not match" in record.getMessage() for record in caplog.records)
+    assert gg._get_core_version() == ""
 
 
 def test_ensure_gateway_daemon_spawns_and_becomes_healthy(tmp_path, monkeypatch):
@@ -1575,8 +1625,6 @@ def test_ensure_gateway_daemon_skips_takeover_when_gateway_newer(monkeypatch, tm
 
 def test_try_version_takeover_returns_none_when_dev_version(monkeypatch, tmp_path):
     """P0-3: _try_version_takeover returns None when version is 0.0.0-dev."""
-    # 0.0.0-dev is the default when package metadata is unavailable.
-    # _get_core_version should return this in test environment.
     monkeypatch.setattr(gg, "_get_core_version", lambda: "0.0.0-dev")
     monkeypatch.setattr(gg, "_read_gateway_version_from_registry", lambda *a, **k: "0.18.0")
     monkeypatch.setattr(gg, "_is_application_ready", lambda *a, **k: True)

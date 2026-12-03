@@ -5,9 +5,11 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from meshy_dcc_core._runtime.config_bridge import to_native_mcp_http_config
 from meshy_dcc_core._runtime.core_availability import is_core_extension_available
 from meshy_dcc_core._runtime.sidecar_skill_server import SidecarBackedSkillServer
 from meshy_dcc_core.constants import ENV_HOST_RPC
+from meshy_dcc_core.deployment.native_core import preflight_native_core
 
 
 def create_adapter_server(
@@ -16,10 +18,11 @@ def create_adapter_server(
     options: Any | None = None,
 ) -> Any:
     """Create the inner server object used by :class:`DccServerBase`."""
+    preflight_native_core()
     if is_core_extension_available():
         from meshy_dcc_core._core import create_skill_server
 
-        return create_skill_server(dcc_name, config)
+        return create_skill_server(dcc_name, to_native_mcp_http_config(config))
 
     sidecar = getattr(options, "sidecar", None) if options is not None else None
     host_rpc = _resolve_host_rpc(sidecar)

@@ -23,6 +23,7 @@ from typing import Callable
 
 from meshy_dcc_core._install_lifecycle_runtime import default_registry_dir
 from meshy_dcc_core._lifecycle_events import LifecycleEventDispatcher
+from meshy_dcc_core._runtime.config_bridge import to_native_mcp_http_config
 from meshy_dcc_core._runtime.core_availability import is_core_extension_available
 from meshy_dcc_core._runtime.server_factory import create_adapter_server
 from meshy_dcc_core._runtime.skill_paths import get_app_skill_paths_from_env
@@ -46,16 +47,12 @@ from meshy_dcc_core._version_util import package_version
 from meshy_dcc_core.checkpoint import CheckpointStore
 from meshy_dcc_core.checkpoint import register_checkpoint_tools
 from meshy_dcc_core.checkpoint import resolve_checkpoint_path
+from meshy_dcc_core.deployment.native_core import preflight_native_core
 from meshy_dcc_core.feedback import FeedbackStore
 from meshy_dcc_core.feedback import feedback_store_path
 from meshy_dcc_core.script_execution import ScriptExecutionContext
 
-try:
-    from meshy_dcc_core import _core
-except ImportError:
-    _core = None
-
-_PKG_VERSION: str = getattr(_core, "__version__", "0.0.0-dev") if _core is not None else "0.0.0-dev"
+_PKG_VERSION: str = getattr(sys.modules.get("meshy_dcc_core._core"), "__version__", "0.0.0-dev")
 
 logger = logging.getLogger(__name__)
 
@@ -68,10 +65,13 @@ def create_skill_server(
     accumulated: bool = True,
 ) -> Any:
     """Public one-call Skills-First server factory."""
-    if _core is not None and is_core_extension_available():
-        return _core.create_skill_server(
+    preflight_native_core()
+    if is_core_extension_available():
+        from meshy_dcc_core._core import create_skill_server as create_native_server
+
+        return create_native_server(
             app_name,
-            config=config,
+            config=to_native_mcp_http_config(config),
             extra_paths=extra_paths,
             dcc_name=dcc_name,
             accumulated=accumulated,
@@ -112,6 +112,7 @@ class DccServerBase:
 
         This is the single real constructor path; ``__init__`` delegates here.
         """
+        preflight_native_core()
         self._options = options
         self._dcc_name = options.dcc_name
         self._builtin_skills_dir = options.builtin_skills_dir
@@ -170,11 +171,12 @@ class DccServerBase:
 
         # --- File logging --------------------------------------------------------
         self._log_dir: str = self._init_file_logging(options.dcc_name)
+        core_version = getattr(sys.modules.get("meshy_dcc_core._core"), "__version__", _PKG_VERSION)
 
         logger.info(
             "[%s] meshy-dcc-core %s (pid=%d, python=%s, platform=%s)",
             options.dcc_name,
-            _PKG_VERSION,
+            core_version,
             self._dcc_pid,
             "{}.{}.{}".format(*sys.version_info[:3]),
             sys.platform,
@@ -182,7 +184,7 @@ class DccServerBase:
 
         self._config = build_mcp_http_config(
             options,
-            package_version=_PKG_VERSION,
+            package_version=core_version,
             version_provider=self._version_string,
         )
 
