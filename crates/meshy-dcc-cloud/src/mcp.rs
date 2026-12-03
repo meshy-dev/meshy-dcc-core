@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::CloudError;
-use crate::oauth::AuthManager;
+use crate::oauth::{AuthManager, redirect_refused};
 use crate::token_store::CredentialSource;
 
 /// Result of Hosted MCP `download_model`.
@@ -151,6 +151,9 @@ impl HostedMcpClient {
                 .await?;
 
             let status = resp.status();
+            if status.is_redirection() {
+                return Err(redirect_refused(&self.mcp_url, status));
+            }
             let www_auth = resp
                 .headers()
                 .get(http::header::WWW_AUTHENTICATE)
@@ -452,5 +455,91 @@ mod tests {
         assert_eq!(captured["no_zip"], true);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn hosted_mcp_redirect_is_refused_with_the_oauth_wording() {
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let hits = target_hits.clone();
+        let target = Router::new().fallback(move || {
+            let hits = hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                StatusCode::OK
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let target_server = tokio::spawn(async move {
+            let _ = axum::serve(listener, target).await;
+        });
+
+        let app = Router::new().route(
+            "/mcp",
+            post(move || {
+                let location = target_url.clone();
+                async move {
+                    (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [(http::header::LOCATION, location)],
+                    )
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(temp.path());
+        let profile = CloudProfile {
+            region: Region::Global,
+            mcp_resource: format!("{base}/mcp"),
+            oauth_issuer: base.clone(),
+            web_origin: "https://www.meshy.ai".to_string(),
+        };
+        let now = now_unix_secs();
+        store
+            .save(&StoredCredentials {
+                region: Region::Global,
+                issuer: base,
+                mcp_resource: profile.mcp_resource.clone(),
+                client_id: OAUTH_CLIENT_ID.to_string(),
+                access_token: "access_v1".to_string(),
+                refresh_token: Some("refresh_v1".to_string()),
+                token_type: "Bearer".to_string(),
+                scope: Some("mcp".to_string()),
+                expires_at: now + 3600,
+                generation: 1,
+                updated_at: now,
+            })
+            .unwrap();
+        let metadata = OAuthMetadata::fallback(&profile);
+        let auth = Arc::new(
+            AuthManager::new(store, profile)
+                .unwrap()
+                .with_metadata_override(metadata)
+                .without_env_api_key(),
+        );
+
+        let err = HostedMcpClient::new(auth)
+            .call_tool("list_tasks", json!({}))
+            .await
+            .unwrap_err();
+        match err {
+            CloudError::HttpStatus {
+                status, message, ..
+            } => {
+                assert_eq!(status, 307);
+                assert!(message.starts_with("redirect refused"), "{message}");
+            }
+            other => panic!("expected a refused redirect, got {other:?}"),
+        }
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+
+        server.abort();
+        target_server.abort();
     }
 }

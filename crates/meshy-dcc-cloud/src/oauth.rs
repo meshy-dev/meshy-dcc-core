@@ -995,7 +995,7 @@ async fn handle_oauth_callback(
 }
 
 /// The error for a 3xx answer, which the client never follows.
-fn redirect_refused(endpoint: &str, status: reqwest::StatusCode) -> CloudError {
+pub(crate) fn redirect_refused(endpoint: &str, status: reqwest::StatusCode) -> CloudError {
     CloudError::HttpStatus {
         endpoint: endpoint.to_string(),
         status: status.as_u16(),
