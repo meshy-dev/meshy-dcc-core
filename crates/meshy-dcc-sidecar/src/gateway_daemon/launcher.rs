@@ -336,9 +336,17 @@ async fn request_gateway_yield(host: &str, port: u16, crate_version: &str) -> Yi
 /// only proof that nothing serves there: a busy resident times out instead.
 async fn wait_for_port_closed(host: &str, port: u16, timeout: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + timeout;
+    // One address string, as the gateway binds and the HTTP probes connect:
+    // an IPv6 host comes in brackets, which a separate host does not resolve.
+    let addr = format!("{host}:{port}");
     loop {
-        let connect = tokio::net::TcpStream::connect((host, port));
-        if let Ok(Err(err)) = tokio::time::timeout(Duration::from_millis(500), connect).await
+        // Windows retries a refused loopback connect and reports the refusal
+        // after about 2 s, so a shorter attempt would never see it.
+        let attempt = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(Duration::from_secs(3));
+        let connect = tokio::net::TcpStream::connect(addr.as_str());
+        if let Ok(Err(err)) = tokio::time::timeout(attempt, connect).await
             && err.kind() == std::io::ErrorKind::ConnectionRefused
         {
             return true;
@@ -564,6 +572,8 @@ mod tests {
     /// How a resident gateway of an older version answers a yield.
     #[derive(Clone, Copy)]
     enum ResidentAnswer {
+        /// Stops accepting and answers 200 at once.
+        Accept,
         /// Answers 409 at once and keeps serving.
         Refuse,
         /// Stops accepting at once, but answers only after the challenger
@@ -573,14 +583,16 @@ mod tests {
         AnswerLate,
     }
 
-    /// Start a resident gateway that reports version 0.0.1 and has no
-    /// sentinel in the challenger's registry; returns its port.
-    async fn spawn_resident(answer: ResidentAnswer) -> u16 {
+    /// Start a resident gateway on `host` that reports version 0.0.1 and has
+    /// no sentinel in the challenger's registry; returns its port.
+    async fn spawn_resident(host: &str, answer: ResidentAnswer) -> u16 {
         use axum::Json;
         use axum::http::StatusCode;
         use axum::routing::{get, post};
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = tokio::net::TcpListener::bind(format!("{host}:0"))
+            .await
+            .unwrap();
         let port = listener.local_addr().unwrap().port();
         let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
         let stop_tx = std::sync::Arc::new(stop_tx);
@@ -598,14 +610,20 @@ mod tests {
                 post(move || {
                     let stop_tx = stop_tx.clone();
                     async move {
-                        if matches!(answer, ResidentAnswer::StopThenAnswerLate) {
+                        if matches!(
+                            answer,
+                            ResidentAnswer::Accept | ResidentAnswer::StopThenAnswerLate
+                        ) {
                             let _ = stop_tx.send(true);
                         }
-                        if !matches!(answer, ResidentAnswer::Refuse) {
+                        if matches!(
+                            answer,
+                            ResidentAnswer::StopThenAnswerLate | ResidentAnswer::AnswerLate
+                        ) {
                             tokio::time::sleep(Duration::from_secs(3)).await;
                         }
                         match answer {
-                            ResidentAnswer::StopThenAnswerLate => (
+                            ResidentAnswer::Accept | ResidentAnswer::StopThenAnswerLate => (
                                 StatusCode::OK,
                                 Json(serde_json::json!({"ok": true, "handoff": true})),
                             ),
@@ -626,11 +644,14 @@ mod tests {
         port
     }
 
-    /// Run a direct takeover of the gateway on `port`; returns whether it
-    /// started a replacement.
-    async fn direct_takeover(port: u16) -> bool {
+    /// Run a direct takeover of the gateway on `host:port`; returns whether
+    /// it started a replacement.
+    async fn direct_takeover(host: &str, port: u16) -> bool {
         let dir = tempfile::tempdir().unwrap();
-        let opts = takeover_options(port, dir.path());
+        let opts = EnsureGatewayOptions {
+            host: host.to_string(),
+            ..takeover_options(port, dir.path())
+        };
         let mut spawned = false;
         direct_gateway_takeover(&opts, "999.0.0", |_| async {
             spawned = true;
@@ -717,22 +738,40 @@ mod tests {
         outcome.stop_gateway().await;
     }
 
+    /// The challenger waits for the resident's port to close on the host it
+    /// was given, written as the gateway host is (an IPv6 literal in
+    /// brackets), and then starts the replacement.
+    #[tokio::test]
+    async fn direct_takeover_replaces_a_resident_that_yields() {
+        for host in ["127.0.0.1", "[::1]"] {
+            if host == "[::1]" && std::net::TcpListener::bind("[::1]:0").is_err() {
+                eprintln!("skipping {host}: no IPv6 loopback on this machine");
+                continue;
+            }
+            let port = spawn_resident(host, ResidentAnswer::Accept).await;
+            assert!(
+                direct_takeover(host, port).await,
+                "a resident on {host} that yielded must get a replacement"
+            );
+        }
+    }
+
     /// The answer to a yield can be lost (a timeout, a dropped connection)
     /// after the resident has started stepping down. The challenger then
     /// finds the resident down and starts the replacement.
     #[tokio::test]
     async fn direct_takeover_replaces_a_resident_whose_yield_answer_is_lost() {
-        let port = spawn_resident(ResidentAnswer::StopThenAnswerLate).await;
+        let port = spawn_resident("127.0.0.1", ResidentAnswer::StopThenAnswerLate).await;
         assert!(
-            direct_takeover(port).await,
+            direct_takeover("127.0.0.1", port).await,
             "a resident that stopped must get a replacement"
         );
     }
 
     #[tokio::test]
     async fn direct_takeover_keeps_a_resident_that_refuses() {
-        let port = spawn_resident(ResidentAnswer::Refuse).await;
-        assert!(!direct_takeover(port).await);
+        let port = spawn_resident("127.0.0.1", ResidentAnswer::Refuse).await;
+        assert!(!direct_takeover("127.0.0.1", port).await);
         assert!(ensure::gateway_health_ok("127.0.0.1", port).await);
     }
 
@@ -740,8 +779,8 @@ mod tests {
     /// a second gateway would fight it for the port.
     #[tokio::test]
     async fn direct_takeover_keeps_a_resident_still_serving_after_a_lost_answer() {
-        let port = spawn_resident(ResidentAnswer::AnswerLate).await;
-        assert!(!direct_takeover(port).await);
+        let port = spawn_resident("127.0.0.1", ResidentAnswer::AnswerLate).await;
+        assert!(!direct_takeover("127.0.0.1", port).await);
         assert!(ensure::gateway_health_ok("127.0.0.1", port).await);
     }
 

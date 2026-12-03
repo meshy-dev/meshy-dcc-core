@@ -1234,7 +1234,7 @@ pub(crate) async fn start_gateway_tasks(
 
     // Both listeners accept through `connections`, so the supervisor can
     // close what they accepted once the drain window ends.
-    let mut connections = connections::Connections::new();
+    let connections = connections::Connections::new();
     let local_listener = connections.listener(listener);
     let local_yield_rx = yield_rx.clone();
     let local_router = gw_router.clone();
@@ -1377,9 +1377,10 @@ pub(crate) async fn start_gateway_tasks(
         // for the sockets, so a gateway that stays in its process neither
         // keeps streaming nor holds the port from a successor. An aborted
         // supervisor drops `connections`, which closes them as well.
-        connections.close();
-        drop(listeners);
-        if !connections.released(idle_timeout::CONNECTION_RELEASE).await {
+        if !connections
+            .close_all(listeners, idle_timeout::CONNECTION_RELEASE)
+            .await
+        {
             tracing::warn!("gateway connections still open after closing them");
         }
         // Dropping the task group aborts whatever is still running.

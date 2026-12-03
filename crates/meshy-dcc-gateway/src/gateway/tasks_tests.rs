@@ -313,8 +313,8 @@ async fn a_gateway_that_yields_in_process_frees_its_port() {
     }
 }
 
-/// Dropping the handle is a hard stop: the listeners go at once, even with a
-/// connection open that a drain would wait for.
+/// Dropping the handle is a hard stop: the listeners go at once, and so do
+/// the connections a drain would wait for.
 #[tokio::test]
 async fn dropping_the_gateway_handle_stops_the_listeners() {
     let dir = tempfile::tempdir().unwrap();
@@ -323,14 +323,18 @@ async fn dropping_the_gateway_handle_stops_the_listeners() {
     let entry = ServiceEntry::new("blender", "127.0.0.1", free_port());
     let handle = runner.start(entry, None).await.unwrap();
     assert!(handle.is_gateway, "a free port must win the election");
-    let stream = open_event_stream(port).await;
+    let mut stream = open_event_stream(port).await;
 
     drop(handle);
     wait_until_closed(port, Duration::from_secs(1)).await;
-    drop(stream);
+    assert!(
+        stream_ends(&mut stream, Duration::from_secs(1)).await,
+        "the event stream must be closed with the handle"
+    );
 }
 
-/// The remote listener goes with the handle too, not only the local one.
+/// The remote listener and its connections go with the handle too, not
+/// only the local ones.
 #[tokio::test]
 async fn dropping_the_gateway_handle_stops_the_remote_listener() {
     let dir = tempfile::tempdir().unwrap();
@@ -345,11 +349,15 @@ async fn dropping_the_gateway_handle_stops_the_remote_listener() {
     let entry = ServiceEntry::new("blender", "127.0.0.1", free_port());
     let handle = runner.start(entry, None).await.unwrap();
     assert!(handle.is_gateway, "a free port must win the election");
-    assert!(accepts_connections(remote_port).await);
+    let mut stream = open_event_stream(remote_port).await;
 
     drop(handle);
     wait_until_closed(port, Duration::from_secs(1)).await;
     wait_until_closed(remote_port, Duration::from_secs(1)).await;
+    assert!(
+        stream_ends(&mut stream, Duration::from_secs(1)).await,
+        "the remote event stream must be closed with the handle"
+    );
 }
 
 /// A host that took the gateway port over as a challenger stops serving it

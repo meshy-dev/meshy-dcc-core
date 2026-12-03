@@ -21,6 +21,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
+use super::GatewayTaskGroup;
+
 /// The supervisor's side. Dropping it closes the connections too, so an
 /// aborted supervisor does not leave them running.
 pub(crate) struct Connections {
@@ -60,14 +62,13 @@ impl Connections {
         .tap_io(no_tap as fn(&mut ClosableStream))
     }
 
-    /// Close every accepted connection.
-    pub(crate) fn close(&self) {
+    /// Close every accepted connection, stop the `listeners`, and wait at
+    /// most `bound` until the listeners and every connection they accepted
+    /// have released their sockets.
+    pub(super) async fn close_all(mut self, listeners: GatewayTaskGroup, bound: Duration) -> bool {
         self.close.cancel();
-    }
-
-    /// Wait, at most `bound`, until the listeners and every connection they
-    /// accepted have released their sockets.
-    pub(crate) async fn released(&mut self, bound: Duration) -> bool {
+        // A listener still accepting holds its socket until it is stopped.
+        drop(listeners);
         self.open = None;
         tokio::time::timeout(bound, self.released.recv())
             .await
@@ -99,7 +100,8 @@ impl Listener for ClosableListener {
         let stream = ClosableStream {
             io,
             close: self.close.clone(),
-            closed: Box::pin(self.close.clone().cancelled_owned()),
+            read_closed: Box::pin(self.close.clone().cancelled_owned()),
+            write_closed: Box::pin(self.close.clone().cancelled_owned()),
             reset: false,
             _open: self.open.clone(),
         };
@@ -115,9 +117,18 @@ pub(crate) struct ClosableStream {
     // Dropped before `_open`, so the socket is closed once the channel sees it go.
     io: TcpStream,
     close: CancellationToken,
-    closed: Pin<Box<WaitForCancellationFutureOwned>>,
+    // One wait per direction: a split stream reads and writes on two tasks,
+    // and a wait wakes only the task that polled it last.
+    read_closed: Pin<Box<WaitForCancellationFutureOwned>>,
+    write_closed: Pin<Box<WaitForCancellationFutureOwned>>,
     reset: bool,
     _open: mpsc::Sender<()>,
+}
+
+#[derive(Clone, Copy)]
+enum Side {
+    Read,
+    Write,
 }
 
 impl ClosableStream {
@@ -126,6 +137,7 @@ impl ClosableStream {
     /// its client wakes when that happens.
     fn guard<T>(
         &mut self,
+        side: Side,
         cx: &mut Context<'_>,
         op: impl FnOnce(Pin<&mut TcpStream>, &mut Context<'_>) -> Poll<io::Result<T>>,
     ) -> Poll<io::Result<T>> {
@@ -133,7 +145,11 @@ impl ClosableStream {
             return Poll::Ready(Err(self.abort()));
         }
         let poll = op(Pin::new(&mut self.io), cx);
-        if poll.is_pending() && self.closed.as_mut().poll(cx).is_ready() {
+        let closed = match side {
+            Side::Read => &mut self.read_closed,
+            Side::Write => &mut self.write_closed,
+        };
+        if poll.is_pending() && closed.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Err(self.abort()));
         }
         poll
@@ -159,7 +175,8 @@ impl AsyncRead for ClosableStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        self.get_mut().guard(cx, |io, cx| io.poll_read(cx, buf))
+        self.get_mut()
+            .guard(Side::Read, cx, |io, cx| io.poll_read(cx, buf))
     }
 }
 
@@ -171,7 +188,8 @@ impl AsyncWrite for ClosableStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.get_mut().guard(cx, |io, cx| io.poll_write(cx, buf))
+        self.get_mut()
+            .guard(Side::Write, cx, |io, cx| io.poll_write(cx, buf))
     }
 
     fn poll_write_vectored(
@@ -180,7 +198,7 @@ impl AsyncWrite for ClosableStream {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         self.get_mut()
-            .guard(cx, |io, cx| io.poll_write_vectored(cx, bufs))
+            .guard(Side::Write, cx, |io, cx| io.poll_write_vectored(cx, bufs))
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -195,3 +213,7 @@ impl AsyncWrite for ClosableStream {
         Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
     }
 }
+
+#[cfg(test)]
+#[path = "connections_tests.rs"]
+mod tests;
