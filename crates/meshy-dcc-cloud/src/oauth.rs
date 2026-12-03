@@ -599,31 +599,7 @@ impl AuthManager {
             )
             .await?;
 
-        let now = now_unix_secs();
-        let next_gen = self
-            .store
-            .load()
-            .ok()
-            .flatten()
-            .map_or(1, |prev| prev.generation.saturating_add(1));
-
-        let creds = StoredCredentials {
-            region: self.profile.region,
-            issuer: metadata.issuer,
-            mcp_resource: metadata.resource,
-            client_id: self.client_id.clone(),
-            access_token: token_resp.access_token,
-            refresh_token: token_resp.refresh_token,
-            token_type: token_resp
-                .token_type
-                .unwrap_or_else(|| "Bearer".to_string()),
-            scope: token_resp.scope,
-            expires_at: now.saturating_add(token_resp.expires_in),
-            generation: next_gen,
-            updated_at: now,
-        };
-        self.store.save(&creds)?;
-        Ok(creds)
+        self.save_sign_in(metadata, token_resp).await
     }
 
     /// Run OAuth 2.0 Device Authorization Grant (`--device`) for headless/SSH flows.
@@ -718,31 +694,7 @@ impl AuthManager {
                             message: err.to_string(),
                         }
                     })?;
-                let now = now_unix_secs();
-                let next_gen = self
-                    .store
-                    .load()
-                    .ok()
-                    .flatten()
-                    .map_or(1, |prev| prev.generation.saturating_add(1));
-
-                let creds = StoredCredentials {
-                    region: self.profile.region,
-                    issuer: metadata.issuer,
-                    mcp_resource: metadata.resource,
-                    client_id: self.client_id.clone(),
-                    access_token: token_resp.access_token,
-                    refresh_token: token_resp.refresh_token,
-                    token_type: token_resp
-                        .token_type
-                        .unwrap_or_else(|| "Bearer".to_string()),
-                    scope: token_resp.scope,
-                    expires_at: now.saturating_add(token_resp.expires_in),
-                    generation: next_gen,
-                    updated_at: now,
-                };
-                self.store.save(&creds)?;
-                return Ok(creds);
+                return self.save_sign_in(metadata, token_resp).await;
             }
 
             if let Ok(err_body) = serde_json::from_str::<OAuthErrorBody>(&poll_body) {
@@ -880,7 +832,15 @@ impl AuthManager {
             // status view would otherwise keep showing it as signed in.
             // Other failures (network, 5xx, redirects) keep the credentials.
             Err(CloudError::OAuthProtocol { error, description }) if error == "invalid_grant" => {
-                self.store.clear_locked(&lock)?;
+                // Delete only the credentials the server refused, in case a
+                // writer that does not take the lock replaced them meanwhile.
+                let unchanged = self.store.load()?.is_some_and(|stored| {
+                    stored.generation == current.generation
+                        && stored.refresh_token.as_deref() == Some(refresh_token.as_str())
+                });
+                if unchanged {
+                    self.store.clear_locked(&lock)?;
+                }
                 return Err(CloudError::OAuthProtocol { error, description });
             }
             Err(err) => return Err(err),
@@ -902,6 +862,44 @@ impl AuthManager {
         };
         self.store.save(&updated)?;
         Ok(updated)
+    }
+
+    /// Store the tokens of a sign-in that just completed.
+    ///
+    /// Takes the refresh lock for the write only (not while the user signs
+    /// in), so a refresh in flight finishes first and cannot overwrite or
+    /// delete the new credentials afterwards.
+    async fn save_sign_in(
+        &self,
+        metadata: OAuthMetadata,
+        token_resp: TokenEndpointResponse,
+    ) -> Result<StoredCredentials, CloudError> {
+        let _lock = self.store.acquire_refresh_lock().await?;
+        let now = now_unix_secs();
+        let next_gen = self
+            .store
+            .load()
+            .ok()
+            .flatten()
+            .map_or(1, |prev| prev.generation.saturating_add(1));
+
+        let creds = StoredCredentials {
+            region: self.profile.region,
+            issuer: metadata.issuer,
+            mcp_resource: metadata.resource,
+            client_id: self.client_id.clone(),
+            access_token: token_resp.access_token,
+            refresh_token: token_resp.refresh_token,
+            token_type: token_resp
+                .token_type
+                .unwrap_or_else(|| "Bearer".to_string()),
+            scope: token_resp.scope,
+            expires_at: now.saturating_add(token_resp.expires_in),
+            generation: next_gen,
+            updated_at: now,
+        };
+        self.store.save(&creds)?;
+        Ok(creds)
     }
 
     async fn resolve_metadata_for_creds(&self, creds: &StoredCredentials) -> OAuthMetadata {
@@ -1696,5 +1694,135 @@ mod tests {
         assert!(matches!(err, CloudError::Http(_)), "got {err:?}");
         assert_eq!(store.load().unwrap().unwrap().generation, 1);
         assert!(store.status(false).unwrap().signed_in);
+    }
+
+    /// What the token endpoint answers a refresh with, once the test lets it.
+    #[derive(Clone, Copy)]
+    enum RefreshAnswer {
+        Refused,
+        Renewed,
+    }
+
+    /// An issuer whose refresh waits for `release`, while device sign-in
+    /// completes at once. Notifies `refresh_reached` and `login_polled`.
+    struct SlowRefreshIssuer {
+        url: String,
+        server: tokio::task::JoinHandle<()>,
+        refresh_reached: Arc<tokio::sync::Notify>,
+        login_polled: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    async fn slow_refresh_issuer(answer: RefreshAnswer) -> SlowRefreshIssuer {
+        let refresh_reached = Arc::new(tokio::sync::Notify::new());
+        let login_polled = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (reached, polled, released) = (
+            refresh_reached.clone(),
+            login_polled.clone(),
+            release.clone(),
+        );
+        let app = Router::new()
+            .route(
+                "/openapi/oauth/device_authorization",
+                post(|| async {
+                    Json(json!({
+                        "device_code": "device-1",
+                        "user_code": "ABCD-EFGH",
+                        "verification_uri": "https://www.meshy.ai/device",
+                        "expires_in": 60,
+                        "interval": 1
+                    }))
+                }),
+            )
+            .route(
+                "/openapi/oauth/token",
+                post(move |body: String| {
+                    let (reached, polled, released) =
+                        (reached.clone(), polled.clone(), released.clone());
+                    async move {
+                        if !body.contains("grant_type=refresh_token") {
+                            polled.notify_one();
+                            return (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "access_token": "access_new_login",
+                                    "refresh_token": "refresh_new_login",
+                                    "token_type": "Bearer",
+                                    "expires_in": 3600
+                                })),
+                            );
+                        }
+                        reached.notify_one();
+                        released.notified().await;
+                        match answer {
+                            RefreshAnswer::Refused => (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({ "error": "invalid_grant" })),
+                            ),
+                            RefreshAnswer::Renewed => (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "access_token": "access_renewed_old",
+                                    "refresh_token": "refresh_renewed_old",
+                                    "token_type": "Bearer",
+                                    "expires_in": 3600
+                                })),
+                            ),
+                        }
+                    }
+                }),
+            );
+        let (url, server) = serve(app).await;
+        SlowRefreshIssuer {
+            url,
+            server,
+            refresh_reached,
+            login_polled,
+            release,
+        }
+    }
+
+    /// A refresh of the old session is waiting on the token endpoint while a
+    /// new sign-in completes. Whatever the refresh gets back, the new
+    /// sign-in is what stays stored.
+    async fn sign_in_during_a_refresh(answer: RefreshAnswer) -> StoredCredentials {
+        let issuer = slow_refresh_issuer(answer).await;
+        let temp = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(temp.path());
+        store.save(&expiring_credentials(&issuer.url)).unwrap();
+
+        let refreshing = manager_for(&store, &issuer.url);
+        let refresh = tokio::spawn(async move { refreshing.refresh_single_flight(1, None).await });
+        issuer.refresh_reached.notified().await;
+
+        let signing_in = manager_for(&store, &issuer.url);
+        let login = tokio::spawn(async move { signing_in.login_device_flow(|_| {}).await });
+        issuer.login_polled.notified().await;
+        // Give the sign-in time to reach the point where it stores its tokens.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        issuer.release.notify_one();
+        let _ = refresh.await.unwrap();
+        let signed_in = login.await.unwrap().expect("the sign-in completes");
+        assert_eq!(signed_in.access_token, "access_new_login");
+
+        let stored = store.load().unwrap().expect("the new sign-in stays stored");
+        issuer.server.abort();
+        stored
+    }
+
+    #[tokio::test]
+    async fn a_refused_refresh_keeps_a_sign_in_that_completed_meanwhile() {
+        let stored = sign_in_during_a_refresh(RefreshAnswer::Refused).await;
+        assert_eq!(stored.access_token, "access_new_login");
+        assert_eq!(stored.refresh_token.as_deref(), Some("refresh_new_login"));
+    }
+
+    #[tokio::test]
+    async fn a_renewal_does_not_overwrite_a_sign_in_that_completed_meanwhile() {
+        let stored = sign_in_during_a_refresh(RefreshAnswer::Renewed).await;
+        assert_eq!(stored.access_token, "access_new_login");
+        assert_eq!(stored.refresh_token.as_deref(), Some("refresh_new_login"));
     }
 }
