@@ -861,9 +861,21 @@ mod tests {
         // offers sign-in instead of a generic error.
         renew.store(false, Ordering::SeqCst);
         store.save(&expired(3)).unwrap();
-        let (status, body) = send_json(router, local_peer(), Method::GET, library, None).await;
+        let (status, body) =
+            send_json(router.clone(), local_peer(), Method::GET, library, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(body["error"], "not_signed_in");
+        // The refused credentials are gone, so every view agrees.
+        assert!(!store.auth_path().exists());
+        let (_, auth) = send_json(
+            router,
+            local_peer(),
+            Method::GET,
+            "/api/cloud/auth/status",
+            None,
+        )
+        .await;
+        assert_eq!(auth["signed_in"], false);
 
         server.abort();
     }

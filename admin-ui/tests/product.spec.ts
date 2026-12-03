@@ -371,6 +371,29 @@ test.describe('meshy-dcc ui', () => {
     await expect(page.getByText(/Could not load Meshy Library/)).toHaveCount(0);
   });
 
+  test('after a refused renewal settings offer sign-in too', async ({ page }) => {
+    // The gateway signs out when the server refuses the renewal, so the
+    // status it reports afterwards is signed out.
+    let refused = false;
+    await page.route('**/admin/api/cloud/auth/status', (route) =>
+      route.fulfill({
+        json: refused
+          ? { ok: true, signed_in: false, source: 'none', expired: false, has_refresh_token: false }
+          : { ok: true, signed_in: true, source: 'o_auth_store', region: 'global', expired: true, has_refresh_token: true, generation: 4 },
+      }));
+    await page.route('**/admin/api/cloud/library?**', (route) => {
+      refused = true;
+      return route.fulfill({ status: 401, json: { ok: false, error: 'not_signed_in', message: 'not signed in' } });
+    });
+    await open(page, 'library');
+    await expect(page.getByRole('button', { name: 'Sign in with Meshy' })).toBeVisible();
+    await page.locator('.pd-sidebar').getByRole('button', { name: 'Settings', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Settings', level: 1 })).toBeVisible();
+    await expect(page.getByText('Not signed in', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Sign in with Meshy' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Sign out' })).toHaveCount(0);
+  });
+
   test('settings count a renewable sign-in as signed in', async ({ page }) => {
     await page.route('**/admin/api/cloud/auth/status', (route) =>
       route.fulfill({ json: { ok: true, signed_in: true, source: 'o_auth_store', region: 'global', expired: true, has_refresh_token: true, generation: 4 } }));

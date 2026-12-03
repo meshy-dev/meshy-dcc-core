@@ -492,6 +492,7 @@ export function useCloudLibraryQuery(
   params: { kind: 'models' | 'images'; filter: string; page: number; pageSize?: number; generation?: number | null },
   enabled: boolean,
 ) {
+  const client = useQueryClient();
   return useQuery({
     // The sign-in generation is part of the key, so a new sign-in after a
     // refused renewal starts a fresh query instead of keeping its error.
@@ -502,7 +503,16 @@ export function useCloudLibraryQuery(
       qs.set('page', String(params.page));
       qs.set('page_size', String(params.pageSize ?? 20));
       if (params.filter.trim()) qs.set('filter', params.filter.trim());
-      return apiJson<{ ok: boolean; data: unknown }>(`/cloud/library?${qs.toString()}`);
+      try {
+        return await apiJson<{ ok: boolean; data: unknown }>(`/cloud/library?${qs.toString()}`);
+      } catch (err) {
+        // A refused renewal signs the gateway out; refresh the shared sign-in
+        // status so Settings shows sign-in too.
+        if (errorCode(err) === 'not_signed_in') {
+          void client.invalidateQueries({ queryKey: keys.cloudAuth });
+        }
+        throw err;
+      }
     },
     enabled,
     staleTime: 30_000,

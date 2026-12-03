@@ -831,7 +831,7 @@ impl AuthManager {
         observed_generation: u64,
         failed_access_token: Option<&str>,
     ) -> Result<StoredCredentials, CloudError> {
-        let _lock = self.store.acquire_refresh_lock().await?;
+        let lock = self.store.acquire_refresh_lock().await?;
 
         let current = self.store.load()?.ok_or(CloudError::NotSignedIn)?;
         let now = now_unix_secs();
@@ -872,7 +872,19 @@ impl AuthManager {
                     ("resource", current.mcp_resource.as_str()),
                 ],
             )
-            .await?;
+            .await;
+        let token_resp = match token_resp {
+            Ok(resp) => resp,
+            // The server refused the refresh token (expired or revoked), so
+            // the stored session can never be renewed: sign out, as every
+            // status view would otherwise keep showing it as signed in.
+            // Other failures (network, 5xx, redirects) keep the credentials.
+            Err(CloudError::OAuthProtocol { error, description }) if error == "invalid_grant" => {
+                self.store.clear_locked(&lock)?;
+                return Err(CloudError::OAuthProtocol { error, description });
+            }
+            Err(err) => return Err(err),
+        };
 
         let refreshed_at = now_unix_secs();
         let updated = StoredCredentials {
@@ -1592,5 +1604,97 @@ mod tests {
         assert!(!store.status(false).unwrap().signed_in);
 
         server.abort();
+    }
+
+    /// Serves a token endpoint that always answers with `status` and `body`.
+    async fn token_endpoint_answering(
+        status: StatusCode,
+        body: serde_json::Value,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let app = Router::new().route(
+            "/openapi/oauth/token",
+            post(move || {
+                let body = body.clone();
+                async move { (status, Json(body)) }
+            }),
+        );
+        serve(app).await
+    }
+
+    fn manager_for(store: &TokenStore, issuer: &str) -> AuthManager {
+        let profile = profile_at(issuer);
+        AuthManager::new(store.clone(), profile.clone())
+            .unwrap()
+            .with_metadata_override(OAuthMetadata::fallback(&profile))
+            .without_env_api_key()
+    }
+
+    #[tokio::test]
+    async fn a_refused_refresh_token_signs_out() {
+        let (issuer, server) = token_endpoint_answering(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": "invalid_grant",
+                "error_description": "refresh token expired or revoked"
+            }),
+        )
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(temp.path());
+        store.save(&expiring_credentials(&issuer)).unwrap();
+        let auth = manager_for(&store, &issuer);
+
+        let err = auth.refresh_single_flight(1, None).await.unwrap_err();
+        assert!(
+            matches!(&err, CloudError::OAuthProtocol { error, .. } if error == "invalid_grant"),
+            "got {err:?}"
+        );
+        assert!(
+            store.load().unwrap().is_none(),
+            "credentials the server refused must not stay on disk"
+        );
+        // `meshy-dcc auth status` reads this view.
+        assert!(!store.status(false).unwrap().signed_in);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_that_is_not_a_refusal_keeps_the_credentials() {
+        // A server error.
+        let (issuer, server) = token_endpoint_answering(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "message": "try again later" }),
+        )
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(temp.path());
+        store.save(&expiring_credentials(&issuer)).unwrap();
+        let err = manager_for(&store, &issuer)
+            .refresh_single_flight(1, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CloudError::HttpStatus { status: 503, .. }),
+            "got {err:?}"
+        );
+        assert_eq!(store.load().unwrap().unwrap().generation, 1);
+        assert!(store.status(false).unwrap().signed_in);
+        server.abort();
+
+        // A network error: nothing listens on the issuer any more.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let temp = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(temp.path());
+        store.save(&expiring_credentials(&closed)).unwrap();
+        let err = manager_for(&store, &closed)
+            .refresh_single_flight(1, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CloudError::Http(_)), "got {err:?}");
+        assert_eq!(store.load().unwrap().unwrap().generation, 1);
+        assert!(store.status(false).unwrap().signed_in);
     }
 }

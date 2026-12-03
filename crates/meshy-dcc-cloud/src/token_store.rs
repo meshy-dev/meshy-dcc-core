@@ -263,7 +263,13 @@ impl TokenStore {
     /// in flight (in this process or another) and that refresh cannot write
     /// the credentials back afterwards.
     pub async fn clear(&self) -> Result<bool, CloudError> {
-        let _lock = self.acquire_refresh_lock().await?;
+        let lock = self.acquire_refresh_lock().await?;
+        self.clear_locked(&lock)
+    }
+
+    /// Remove stored credentials while the caller already holds the refresh
+    /// lock (for example, when the server refused the refresh token).
+    pub(crate) fn clear_locked(&self, _lock: &RefreshLockGuard) -> Result<bool, CloudError> {
         let path = self.auth_path();
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(true),
