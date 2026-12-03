@@ -170,6 +170,13 @@ pub(crate) fn surface_cached_cli_update(
     base_url: &str,
     enabled_for_command: bool,
 ) -> anyhow::Result<()> {
+    // A staged server update waits for a busy gateway; the notice line went
+    // to stderr when the command found the gateway.
+    if let Some(notice) = crate::application::gateway_ensure::pending_server_update_notice()
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert("server_update".into(), notice.clone());
+    }
     if !enabled_for_command || is_background_refresh() {
         return Ok(());
     }

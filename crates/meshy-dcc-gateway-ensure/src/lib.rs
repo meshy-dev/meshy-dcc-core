@@ -81,6 +81,11 @@ pub struct GatewayLaunchContext {
     pub adapter_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crate_version: Option<String>,
+    /// A status command (`meshy-dcc list`, `health`) started this gateway and
+    /// asked it to leave its staged update in place. The next command that
+    /// acts restarts it once idle, so the update applies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leaves_staged_update: Option<bool>,
 }
 
 impl GatewayLaunchContext {
@@ -435,13 +440,25 @@ pub fn spawn_detached_gateway_with_context(
 /// to leave its staged update in place (`meshy_dcc_updater::leave_staged`).
 pub const LEAVE_STAGED_UPDATE_ENV: &str = "MESHY_DCC_LEAVE_STAGED_UPDATE";
 
+/// The request to leave a staged update is for the one helper it was given
+/// to. A process launched by anything that inherited it (a gateway, a DCC
+/// host it started) must not see it.
+pub fn remove_inherited_staged_update_request(command: &mut Command) {
+    command.env_remove(LEAVE_STAGED_UPDATE_ENV);
+}
+
 /// The gateway's environment: the launcher's, without a staged-update request
-/// it inherited (the request is for the one gateway it is given to, never for
-/// one launched by a process that inherited it), plus `env`.
+/// it inherited, plus `env`.
 fn set_gateway_env(cmd: &mut Command, registry_dir: &Path, env: &[(&str, &str)]) {
-    cmd.env_remove(LEAVE_STAGED_UPDATE_ENV)
-        .envs(env.iter().copied())
+    remove_inherited_staged_update_request(cmd);
+    cmd.envs(env.iter().copied())
         .env("MESHY_DCC_REGISTRY_DIR", registry_dir);
+}
+
+/// Where the autolaunch manifest of the gateway on `port` is written.
+#[must_use]
+pub fn launch_manifest_path(registry_dir: &Path, port: u16) -> PathBuf {
+    registry_dir.join(format!("{}.json", autolaunch_prefix_for_port(Some(port))))
 }
 
 /// [`spawn_detached_gateway_with_context`] with extra environment variables
@@ -523,9 +540,11 @@ pub fn gateway_command_args(
 }
 
 fn gateway_autolaunch_prefix(context: &GatewayLaunchContext) -> String {
-    context
-        .port
-        .map(|port| format!("gateway-autolaunch-{port}"))
+    autolaunch_prefix_for_port(context.port)
+}
+
+fn autolaunch_prefix_for_port(port: Option<u16>) -> String {
+    port.map(|port| format!("gateway-autolaunch-{port}"))
         .unwrap_or_else(|| "gateway-autolaunch".to_string())
 }
 
@@ -1165,6 +1184,22 @@ mod tests {
         assert_eq!(
             request(&[(LEAVE_STAGED_UPDATE_ENV, "1")]),
             Some(Some("1".into()))
+        );
+    }
+
+    #[test]
+    fn the_manifest_records_a_gateway_that_leaves_its_update() {
+        let mut context = GatewayLaunchContext::gateway("127.0.0.1", 19765, "127.0.0.1", 0, 30);
+        assert!(serde_json::to_value(&context).unwrap()["leaves_staged_update"].is_null());
+        context.leaves_staged_update = Some(true);
+        assert_eq!(
+            serde_json::to_value(&context).unwrap()["leaves_staged_update"],
+            true
+        );
+        let dir = Path::new("/registry");
+        assert_eq!(
+            launch_manifest_path(dir, 19765),
+            dir.join(format!("{}.json", gateway_autolaunch_prefix(&context)))
         );
     }
 

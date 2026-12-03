@@ -16,7 +16,7 @@ pub(crate) fn applies_staged_update_at_startup(
     left_by_parent: bool,
 ) -> bool {
     let update = matches!(command, Some(SubCmd::Update { .. }));
-    !update && !(left_by_parent && runs_gateway(command))
+    !update && (!left_by_parent || !runs_gateway(command))
 }
 
 #[cfg(feature = "gateway-daemon")]

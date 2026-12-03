@@ -17,6 +17,9 @@ use serde::Serialize;
 
 use super::gateway_discovery;
 
+mod server_update;
+pub use server_update::pending_server_update_notice;
+
 /// Outcome of an `ensure_gateway_running` call.
 #[derive(Debug, Clone, Serialize)]
 pub struct EnsureResult {
@@ -55,7 +58,11 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
         anyhow::bail!("gateway port must be non-zero");
     }
 
-    if ensure::gateway_health_ok(&args.host, args.port).await {
+    // A gateway a status command left on its old release is restarted under
+    // the launch lock below when idle; the launch then brings the update.
+    if ensure::gateway_health_ok(&args.host, args.port).await
+        && server_update::left_behind_gateway(args).await.is_none()
+    {
         return Ok(ensure_result(
             args,
             true,
@@ -71,7 +78,9 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
     match ensure::acquire_launch_lock(&lock_path) {
         Ok(_lock) => {
             // Double-check after acquiring the lock (race protection).
-            if ensure::gateway_health_ok(&args.host, args.port).await {
+            if ensure::gateway_health_ok(&args.host, args.port).await
+                && !server_update::restart_left_behind_gateway(args).await?
+            {
                 return Ok(ensure_result(
                     args,
                     true,
@@ -96,13 +105,16 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
                 args.remote_port,
                 args.gateway_idle_timeout_secs,
             );
-            let context = ensure::GatewayLaunchContext::gateway(
+            let mut context = ensure::GatewayLaunchContext::gateway(
                 &args.host,
                 args.port,
                 &args.remote_host,
                 args.remote_port,
                 args.gateway_idle_timeout_secs,
             );
+            if leave_env.is_some() {
+                context.leaves_staged_update = Some(true);
+            }
             let launch = ensure::spawn_detached_gateway_with_env(
                 &exe,
                 &cmd_args,

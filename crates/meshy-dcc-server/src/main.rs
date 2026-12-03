@@ -671,6 +671,9 @@ fn parse_otlp_headers(raw: &str) -> HashMap<String, String> {
 // ── main ──────────────────────────────────────────────────────────────────────
 
 fn main() -> anyhow::Result<()> {
+    // SAFETY: this is the first thing the process does, before the runtime
+    // below or any other thread exists to read or write the environment.
+    unsafe { meshy_dcc_updater::leave_staged::take_from_environment() };
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?

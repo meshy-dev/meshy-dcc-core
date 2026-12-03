@@ -107,6 +107,15 @@ impl Fixture {
             .exists()
     }
 
+    fn registry(&self) -> PathBuf {
+        self.root.path().join("registry")
+    }
+
+    /// The gateway the registry's pidfile names.
+    fn gateway_pid(&self) -> Option<u32> {
+        pid_in(&self.registry().join("gateway.pid"))
+    }
+
     fn update_cache(&self) -> PathBuf {
         self.root
             .path()
@@ -162,6 +171,68 @@ impl Fixture {
 
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn pid_in(pidfile: &Path) -> Option<u32> {
+    std::fs::read_to_string(pidfile).ok()?.trim().parse().ok()
+}
+
+const LEAVE_REQUEST: (&str, &str) = ("MESHY_DCC_LEAVE_STAGED_UPDATE", "1");
+const AUTO_START: [&str; 2] = ["MESHY_DCC_CLI_NO_AUTO_GATEWAY", "MESHY_DCC_GATEWAY_BIN"];
+
+fn kill(pid: u32) {
+    #[cfg(unix)]
+    let _ = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status();
+    #[cfg(windows)]
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/F"])
+        .status();
+}
+
+/// Whether `name` was in `pid`'s environment when it started; `None` where
+/// this platform cannot tell.
+fn started_with(pid: u32, name: &str) -> Option<bool> {
+    let prefix = format!("{name}=");
+    if Path::new("/proc").join(pid.to_string()).exists() {
+        let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+        return Some(
+            environ
+                .split(|byte| *byte == 0)
+                .any(|entry| entry.starts_with(prefix.as_bytes())),
+        );
+    }
+    if cfg!(target_os = "macos") {
+        let output = Command::new("ps")
+            .args(["eww", "-o", "command=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        return Some(
+            text.split_whitespace()
+                .any(|word| word.starts_with(&prefix)),
+        );
+    }
+    None
+}
+
+/// Wait until `pidfile` names a live process other than `previous` and the
+/// fixture's port answers.
+fn wait_for_daemon(fixture: &Fixture, pidfile: &Path, previous: Option<u32>) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(pid) = pid_in(pidfile).filter(|pid| Some(*pid) != previous)
+            && std::net::TcpStream::connect(("127.0.0.1", fixture.port)).is_ok()
+        {
+            return pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the gateway daemon did not come up"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[test]
@@ -338,4 +409,295 @@ fn a_gateway_started_by_a_read_only_command_leaves_both_stages() {
 #[test]
 fn the_cli_as_gateway_started_by_a_read_only_command_leaves_the_stage() {
     assert_auto_started_gateway_leaves_the_stage(false);
+}
+
+/// Stops a `gateway --daemon` process even when an assertion fails.
+struct DaemonStop(PathBuf);
+
+impl Drop for DaemonStop {
+    fn drop(&mut self) {
+        if let Some(pid) = pid_in(&self.0) {
+            kill(pid);
+        }
+    }
+}
+
+/// `gateway --daemon` and `--restart` hand over to a new process. Started with
+/// a status command's request, they honour it themselves, but the process they
+/// hand over to never inherits it and applies the CLI's update.
+#[test]
+fn the_successor_of_a_requested_cli_gateway_applies_the_update() {
+    let fixture = Fixture::new(false);
+    let pidfile = fixture.root.path().join("daemon.pid");
+    let _stop = DaemonStop(pidfile.clone());
+    let port = fixture.port.to_string();
+    let registry = fixture.registry();
+    let daemon = [
+        "gateway",
+        "--port",
+        &port,
+        "--registry-dir",
+        registry.to_str().unwrap(),
+        "--pidfile",
+        pidfile.to_str().unwrap(),
+        "--daemon",
+    ];
+
+    let output = fixture.run_with(&daemon, &[LEAVE_REQUEST], &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let first = wait_for_daemon(&fixture, &pidfile, None);
+    assert!(
+        !fixture.staged(CLI_STAGE),
+        "the daemon inherited the request and left the CLI's update"
+    );
+    assert_ne!(started_with(first, LEAVE_REQUEST.0), Some(true));
+
+    fixture.stage(CLI_STAGE);
+    let restart = [&daemon[..], &["--restart"]].concat();
+    let output = fixture.run_with(&restart, &[LEAVE_REQUEST], &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let second = wait_for_daemon(&fixture, &pidfile, Some(first));
+    assert!(
+        !fixture.staged(CLI_STAGE),
+        "the restarted gateway inherited the request and left the CLI's update"
+    );
+    assert_ne!(started_with(second, LEAVE_REQUEST.0), Some(true));
+}
+
+/// A DCC host that a gateway started by `list` launches never sees the
+/// request, so a gateway that host rebuilds applies its update.
+#[cfg(unix)]
+#[test]
+fn a_host_launched_by_a_requested_gateway_does_not_inherit_the_request() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new(false);
+    let _stop = GatewayStop(&fixture);
+    let root = fixture.root.path();
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let recorded = root.join("host-environment.txt");
+    let host = root.join("fake-host.sh");
+    std::fs::write(&host, "#!/bin/sh\nenv > \"$1\"\n").unwrap();
+    std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let plans = fixture.registry().join("launch-plans");
+    std::fs::create_dir_all(&plans).unwrap();
+    std::fs::write(
+        plans.join("fakehost.json"),
+        json!({
+            "schema_version": 1, "dcc_type": "fakehost", "executable": host,
+            "argv": [host, recorded], "cwd": project, "env": {}, "source": "explicit",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // `list` starts the gateway (the CLI itself here) with the request.
+    let output = fixture.run_with(&["--output", "json", "list"], &[], &AUTO_START);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let url = format!("http://127.0.0.1:{}/mcp", fixture.port);
+    let client = reqwest::blocking::Client::new();
+    let post = |session: Option<&str>, body: serde_json::Value| {
+        let mut request = client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .body(body.to_string());
+        if let Some(session) = session {
+            request = request.header("Mcp-Session-Id", session);
+        }
+        request.send().unwrap()
+    };
+    let initialized = post(
+        None,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2025-06-18","capabilities":{},
+            "clientInfo":{"name":"staged-update-test","version":"0"}}}),
+    );
+    let session = initialized.headers()["mcp-session-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    post(
+        Some(&session),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}),
+    );
+    let started = post(
+        Some(&session),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+            "name":"lifecycle","arguments":{"action":"start","dcc_type":"fakehost",
+            "project":project,"request_id":"staged-update-host","timeout_ms":5000}}}),
+    )
+    .text()
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !recorded.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let environment = std::fs::read_to_string(&recorded)
+        .unwrap_or_else(|_| panic!("the host never ran; lifecycle start answered {started}"));
+    assert!(
+        environment.contains("MESHY_DCC_REGISTRY_DIR="),
+        "{environment}"
+    );
+    assert!(
+        !environment
+            .lines()
+            .any(|line| line.starts_with("MESHY_DCC_LEAVE_STAGED_UPDATE=")),
+        "the host inherited the request: {environment}"
+    );
+}
+
+/// `list` leaves the gateway on its old release; the next command that acts
+/// finds it idle and restarts it, so the server's update applies with the
+/// CLI's.
+#[test]
+fn the_next_command_that_acts_restarts_an_idle_gateway_left_on_its_old_release() {
+    let fixture = Fixture::new(true);
+    fixture.stage(SERVER_STAGE);
+    let _stop = GatewayStop(&fixture);
+    let output = fixture.run_with(&["--output", "json", "list"], &[], &AUTO_START);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let first = fixture.gateway_pid().unwrap();
+    assert!(fixture.staged(CLI_STAGE) && !fixture.server_update_attempted());
+
+    let search = ["--output", "json", "search", "--query", "sphere"];
+    let output = fixture.run_with(&search, &[], &AUTO_START);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("restarting the idle gateway"),
+        "{}",
+        stderr(&output)
+    );
+    let second = fixture.gateway_pid().unwrap();
+    assert_ne!(first, second, "the gateway was not restarted");
+    assert!(!fixture.staged(CLI_STAGE));
+    assert!(
+        fixture.server_update_attempted(),
+        "the server's update was not applied before the restart"
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report.get("server_update").is_none(), "{report}");
+
+    // The new gateway was started by a command that acts: nothing more to do.
+    let output = fixture.run_with(&search, &[], &AUTO_START);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fixture.gateway_pid(), Some(second));
+}
+
+/// With a DCC backend connected the gateway is not idle: the command does not
+/// interrupt it and only says that a server update is waiting.
+#[test]
+fn a_busy_gateway_left_on_its_old_release_is_not_interrupted() {
+    let fixture = Fixture::new(true);
+    fixture.stage(SERVER_STAGE);
+    let _stop = GatewayStop(&fixture);
+    let output = fixture.run_with(&["--output", "json", "list"], &[], &AUTO_START);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let first = fixture.gateway_pid().unwrap();
+    let registry =
+        meshy_dcc_transport::discovery::file_registry::FileRegistry::new(fixture.registry())
+            .unwrap();
+    let mut backend = meshy_dcc_transport::discovery::types::ServiceEntry::new(
+        "maya",
+        "127.0.0.1",
+        fixture.port.wrapping_add(1),
+    );
+    backend.pid = Some(std::process::id());
+    registry.register(backend).unwrap();
+
+    let output = fixture.run_with(&["--output", "json", "gateway", "start"], &[], &AUTO_START);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        fixture.gateway_pid(),
+        Some(first),
+        "a busy gateway was restarted"
+    );
+    assert!(!fixture.server_update_attempted());
+    assert!(
+        stderr(&output).contains("meshy-dcc gateway restart"),
+        "{}",
+        stderr(&output)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["server_update"]["status"], "pending_restart",
+        "{report}"
+    );
+    assert_eq!(report["server_update"]["reason"], "gateway_busy");
+    assert_eq!(
+        report["server_update"]["restart_command"],
+        "meshy-dcc gateway restart"
+    );
+    drop(registry);
+}
+
+/// The launch record and the pidfile name a PID that may since belong to
+/// another program. Only the process that holds the gateway's registry
+/// sentinel is ever stopped.
+#[cfg(unix)]
+#[test]
+fn a_process_that_is_not_the_gateway_is_never_stopped() {
+    let fixture = Fixture::new(true);
+    fixture.stage(SERVER_STAGE);
+    let _stop = GatewayStop(&fixture);
+    let output = fixture.run_with(&["--output", "json", "list"], &[], &AUTO_START);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let first = fixture.gateway_pid().unwrap();
+
+    let mut bystander = Command::new("sleep").arg("60").spawn().unwrap();
+    let manifest_path = fixture
+        .registry()
+        .join(format!("gateway-autolaunch-{}.json", fixture.port));
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["pid"] = json!(bystander.id());
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let pidfile = fixture.registry().join("gateway.pid");
+    std::fs::write(&pidfile, bystander.id().to_string()).unwrap();
+
+    let output = fixture.run_with(
+        &["--output", "json", "search", "--query", "sphere"],
+        &[],
+        &AUTO_START,
+    );
+    // Give a stop signal time to land before looking.
+    std::thread::sleep(Duration::from_millis(500));
+    let bystander_alive = bystander.try_wait().unwrap().is_none();
+    std::fs::write(&pidfile, first.to_string()).unwrap();
+    let _ = bystander.kill();
+    let _ = bystander.wait();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(bystander_alive, "another process was stopped");
+    assert!(
+        !stderr(&output).contains("restarting"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(fixture.gateway_pid(), Some(first));
+}
+
+/// A gateway a command that acts started is left alone, as before.
+#[test]
+fn a_gateway_started_by_a_command_that_acts_is_left_alone() {
+    let fixture = Fixture::new(true);
+    let _stop = GatewayStop(&fixture);
+    let output = fixture.run_with(&["--output", "json", "gateway", "start"], &[], &AUTO_START);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let first = fixture.gateway_pid().unwrap();
+    fixture.stage(SERVER_STAGE);
+
+    let output = fixture.run_with(
+        &["--output", "json", "search", "--query", "sphere"],
+        &[],
+        &AUTO_START,
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fixture.gateway_pid(), Some(first));
+    assert!(!stderr(&output).contains("meshy-dcc-server update"));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report.get("server_update").is_none(), "{report}");
 }

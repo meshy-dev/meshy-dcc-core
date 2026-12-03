@@ -386,7 +386,7 @@ fn verify_gateway_pid_ownership(args: &GatewayCtrlArgs, pid: u32) -> anyhow::Res
     )
 }
 
-fn gateway_sentinel_targets(entry: &ServiceEntry, host: &str, port: u16) -> bool {
+pub(crate) fn gateway_sentinel_targets(entry: &ServiceEntry, host: &str, port: u16) -> bool {
     if entry.port == port && gateway_hosts_match(&entry.host, host) {
         return true;
     }
@@ -420,7 +420,7 @@ fn is_local_gateway_host(host: &str) -> bool {
     )
 }
 
-fn gateway_sentinel_pid(entry: &ServiceEntry) -> Option<u32> {
+pub(crate) fn gateway_sentinel_pid(entry: &ServiceEntry) -> Option<u32> {
     entry
         .metadata
         .get("gateway_process_pid")

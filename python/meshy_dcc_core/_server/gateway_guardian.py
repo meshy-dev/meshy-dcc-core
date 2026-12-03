@@ -296,6 +296,12 @@ def _resolve_gateway_idle_timeout_secs(gateway_idle_timeout_secs: int | None) ->
         return _AUTO_ENSURE_GATEWAY_IDLE_TIMEOUT_DEFAULT
 
 
+# Set by ``meshy-dcc`` on a gateway that a status command starts, telling it to
+# leave its staged update in place. The request is for that one gateway: one
+# a host rebuilds or takes over applies its update as usual.
+_LEAVE_STAGED_UPDATE_ENV = "MESHY_DCC_LEAVE_STAGED_UPDATE"
+
+
 def build_gateway_daemon_command(
     *,
     gateway_host: str,
@@ -326,6 +332,7 @@ def build_gateway_daemon_command(
     env = os.environ.copy()
     for key in HOST_UI_TARGET_ENV:
         env.pop(key, None)
+    env.pop(_LEAVE_STAGED_UPDATE_ENV, None)
     if not env.get(ENV_GATEWAY_PORT):
         env[ENV_GATEWAY_PORT] = str(gateway_port)
     registry_path = _resolve_registry_dir(registry_dir)
