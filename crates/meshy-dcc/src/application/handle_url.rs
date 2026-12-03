@@ -288,18 +288,36 @@ struct GatewayRuntimeFile {
     base_url: Option<String>,
     #[serde(default)]
     url: Option<String>,
+    #[serde(default)]
+    pid: Option<u32>,
 }
 
 /// Discover the active local gateway loopback base URL from `<data_dir>/gateway.json`,
-/// returning `None` if absent, invalid, or non-loopback.
+/// returning `None` if absent, invalid, non-loopback, or written by a process
+/// that is no longer running (a gateway that crashed leaves its file behind).
 #[must_use]
 pub fn read_runtime_gateway_url(data_dir: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(data_dir.join("gateway.json")).ok()?;
     let meta: GatewayRuntimeFile = serde_json::from_str(&raw).ok()?;
+    let pid = meta.pid.filter(|pid| *pid != 0)?;
+    if !meshy_dcc_gateway_ensure::is_process_alive(pid) {
+        return None;
+    }
 
     if let Some(port) = meta.port.filter(|p| *p != 0) {
-        let host = meta.host.as_deref().unwrap_or("127.0.0.1").trim();
+        let host = meta
+            .host
+            .as_deref()
+            .unwrap_or("127.0.0.1")
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
         if is_loopback_host(host) {
+            let host = if host.contains(':') {
+                format!("[{host}]")
+            } else {
+                host.to_string()
+            };
             return Some(format!("http://{host}:{port}"));
         }
     }
@@ -321,6 +339,37 @@ pub fn read_runtime_gateway_url(data_dir: &Path) -> Option<String> {
 
 fn is_loopback_host(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+}
+
+/// [`read_runtime_gateway_url`], kept only when a Meshy DCC gateway answers
+/// `/health` there. Another program may hold the port of a gateway that
+/// stopped; it must not receive the link.
+pub async fn discover_runtime_gateway_url(data_dir: &Path) -> Option<String> {
+    let url = read_runtime_gateway_url(data_dir)?;
+    gateway_answers_health(&url).await.then_some(url)
+}
+
+async fn gateway_answers_health(base_url: &str) -> bool {
+    let Ok(http) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return false;
+    };
+    let Ok(resp) = http
+        .get(format!("{}/health", base_url.trim_end_matches('/')))
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .is_ok_and(|body| body["service"] == "meshy-dcc-gateway")
 }
 
 /// Build the local Admin UI URL for `meshy-dcc://open?tab=...&dcc=...`.
@@ -478,11 +527,105 @@ mod tests {
     }
 
     #[test]
-    fn reads_loopback_gateway_json_and_rejects_remote_hosts() {
+    fn reads_bracketed_ipv6_gateway_json() {
         let dir = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
         std::fs::write(
             dir.path().join("gateway.json"),
-            r#"{"host":"127.0.0.1","port":29765,"pid":1234}"#,
+            format!(r#"{{"host":"::1","port":29765,"pid":{pid}}}"#),
+        )
+        .unwrap();
+        assert_eq!(
+            read_runtime_gateway_url(dir.path()).as_deref(),
+            Some("http://[::1]:29765")
+        );
+    }
+
+    #[test]
+    fn ignores_gateway_json_left_by_a_stopped_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "true" })
+            .args(if cfg!(windows) {
+                &["/C", "exit"][..]
+            } else {
+                &[][..]
+            })
+            .spawn()
+            .unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+        std::fs::write(
+            dir.path().join("gateway.json"),
+            format!(r#"{{"host":"127.0.0.1","port":29765,"pid":{dead_pid}}}"#),
+        )
+        .unwrap();
+        assert_eq!(read_runtime_gateway_url(dir.path()), None);
+
+        // No pid at all: not written by a gateway of this version.
+        std::fs::write(
+            dir.path().join("gateway.json"),
+            r#"{"host":"127.0.0.1","port":29765}"#,
+        )
+        .unwrap();
+        assert_eq!(read_runtime_gateway_url(dir.path()), None);
+    }
+
+    #[tokio::test]
+    async fn uses_gateway_json_only_when_a_gateway_answers_there() {
+        use axum::routing::get;
+        use axum::{Json, Router};
+
+        async fn serve(app: Router) -> (u16, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (port, server)
+        }
+        let write = |dir: &Path, port: u16| {
+            let pid = std::process::id();
+            std::fs::write(
+                dir.join("gateway.json"),
+                format!(r#"{{"host":"127.0.0.1","port":{port},"pid":{pid}}}"#),
+            )
+            .unwrap();
+        };
+        let dir = tempfile::tempdir().unwrap();
+
+        let (port, gateway) = serve(Router::new().route(
+            "/health",
+            get(|| async { Json(serde_json::json!({"ok": true, "service": "meshy-dcc-gateway"})) }),
+        ))
+        .await;
+        write(dir.path(), port);
+        assert_eq!(
+            discover_runtime_gateway_url(dir.path()).await,
+            Some(format!("http://127.0.0.1:{port}"))
+        );
+        gateway.abort();
+
+        // Another program on the old port.
+        let (port, other) = serve(Router::new().route("/health", get(|| async { "ok" }))).await;
+        write(dir.path(), port);
+        assert_eq!(discover_runtime_gateway_url(dir.path()).await, None);
+        other.abort();
+
+        // Nothing listening any more.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        write(dir.path(), port);
+        assert_eq!(discover_runtime_gateway_url(dir.path()).await, None);
+    }
+
+    #[test]
+    fn reads_loopback_gateway_json_and_rejects_remote_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        std::fs::write(
+            dir.path().join("gateway.json"),
+            format!(r#"{{"host":"127.0.0.1","port":29765,"pid":{pid}}}"#),
         )
         .unwrap();
         assert_eq!(
@@ -492,7 +635,7 @@ mod tests {
 
         std::fs::write(
             dir.path().join("gateway.json"),
-            r#"{"host":"evil.example","port":19765}"#,
+            format!(r#"{{"host":"evil.example","port":19765,"pid":{pid}}}"#),
         )
         .unwrap();
         assert_eq!(read_runtime_gateway_url(dir.path()), None);

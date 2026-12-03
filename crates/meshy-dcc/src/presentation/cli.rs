@@ -1271,8 +1271,8 @@ async fn run_handle_url(
     };
     use crate::application::gateway_ctrl;
     use crate::application::handle_url::{
-        HandledUrl, build_open_admin_url, build_pending_import_admin_url, enqueue_pending_import,
-        parse_meshy_dcc_url, read_runtime_gateway_url,
+        HandledUrl, build_open_admin_url, build_pending_import_admin_url,
+        discover_runtime_gateway_url, enqueue_pending_import, parse_meshy_dcc_url,
     };
     use crate::domain::refusal::{Refusal, RefusalKind};
 
@@ -1280,7 +1280,8 @@ async fn run_handle_url(
     let parsed = parse_meshy_dcc_url(uri)?;
 
     let resolved_base_url =
-        read_runtime_gateway_url(&meshy_dcc_cloud::token_store::default_store_dir())
+        discover_runtime_gateway_url(&meshy_dcc_cloud::token_store::default_store_dir())
+            .await
             .unwrap_or_else(|| fallback_base_url.to_string());
 
     if !no_auto_gateway {
