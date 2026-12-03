@@ -1547,4 +1547,50 @@ mod tests {
         issuer_server.abort();
         other_server.abort();
     }
+
+    #[tokio::test]
+    async fn sign_out_during_a_refresh_leaves_no_credentials() {
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let reached_for_route = reached.clone();
+        let app = Router::new().route(
+            "/openapi/oauth/token",
+            post(move || {
+                let reached = reached_for_route.clone();
+                async move {
+                    reached.notify_one();
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    Json(json!({
+                        "access_token": "access_v2",
+                        "refresh_token": "refresh_v2",
+                        "token_type": "Bearer",
+                        "expires_in": 3600
+                    }))
+                }
+            }),
+        );
+        let (issuer, server) = serve(app).await;
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(temp.path());
+        store.save(&expiring_credentials(&issuer)).unwrap();
+        let profile = profile_at(&issuer);
+        let auth = AuthManager::new(store.clone(), profile.clone())
+            .unwrap()
+            .with_metadata_override(OAuthMetadata::fallback(&profile))
+            .without_env_api_key();
+
+        let refresh = tokio::spawn(async move { auth.resolve_bearer_token().await });
+        // Sign out while the token endpoint is still answering.
+        reached.notified().await;
+        assert!(store.clear().await.unwrap());
+        let _ = refresh.await.unwrap();
+
+        assert!(
+            store.load().unwrap().is_none(),
+            "a refresh that was in flight must not write the credentials back"
+        );
+        assert!(!store.status(false).unwrap().signed_in);
+
+        server.abort();
+    }
 }

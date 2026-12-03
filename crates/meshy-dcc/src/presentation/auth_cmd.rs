@@ -101,7 +101,7 @@ pub(crate) async fn run_auth(action: AuthAction) -> anyhow::Result<Value> {
             Ok(serde_json::to_value(status)?)
         }
         AuthAction::Logout => {
-            let removed = store.clear()?;
+            let removed = store.clear().await?;
             Ok(json!({
                 "signed_in": false,
                 "cleared": removed,

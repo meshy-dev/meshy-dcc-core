@@ -258,7 +258,12 @@ impl TokenStore {
     }
 
     /// Remove stored credentials cleanly. Returns `true` if a credential file existed.
-    pub fn clear(&self) -> Result<bool, CloudError> {
+    ///
+    /// Takes the refresh lock first, so sign-out waits for a refresh already
+    /// in flight (in this process or another) and that refresh cannot write
+    /// the credentials back afterwards.
+    pub async fn clear(&self) -> Result<bool, CloudError> {
+        let _lock = self.acquire_refresh_lock().await?;
         let path = self.auth_path();
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(true),
@@ -443,8 +448,8 @@ mod tests {
         assert!(debug_resolved.contains("[REDACTED]"));
     }
 
-    #[test]
-    fn save_sets_unix_0600_permissions_and_round_trips() {
+    #[tokio::test]
+    async fn save_sets_unix_0600_permissions_and_round_trips() {
         let dir = tempfile::tempdir().unwrap();
         let store = TokenStore::new(dir.path());
         let creds = sample_credentials();
@@ -473,8 +478,8 @@ mod tests {
         assert!(!status_json.contains("msy_secret_access_token_value_12345"));
         assert!(!status_json.contains("msy_secret_refresh_token_value_67890"));
 
-        assert!(store.clear().unwrap());
-        assert!(!store.clear().unwrap());
+        assert!(store.clear().await.unwrap());
+        assert!(!store.clear().await.unwrap());
         assert!(store.load().unwrap().is_none());
     }
 }

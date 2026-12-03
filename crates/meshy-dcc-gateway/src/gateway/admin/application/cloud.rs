@@ -677,7 +677,7 @@ pub async fn handle_cloud_auth_login(
 pub async fn handle_cloud_auth_logout(State(state): State<AdminState>) -> Response {
     state.cloud_login.clear();
     let store = token_store_for(&state);
-    match store.clear() {
+    match store.clear().await {
         Ok(cleared) => Json(json!({
             "ok": true,
             "signed_in": false,
