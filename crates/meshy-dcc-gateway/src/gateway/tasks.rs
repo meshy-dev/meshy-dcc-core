@@ -1267,7 +1267,7 @@ pub(crate) async fn start_gateway_tasks(
         .map(|remote_listener| {
             let remote_listener = connections.listener(remote_listener);
             let mut remote_yield_rx = yield_rx.clone();
-            let remote_router = gw_router.clone();
+            let remote_router = super::router::without_webapp_routes(gw_router.clone());
             tokio::spawn(async move {
                 use std::net::SocketAddr;
 

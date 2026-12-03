@@ -193,6 +193,50 @@ async fn origin_isolation_blocks_meshy_origin_on_core_routes_and_allows_webapp_r
             headers
                 .get("access-control-allow-private-network")
                 .and_then(|v| v.to_str().ok()),
+#[tokio::test]
+async fn webapp_routes_answer_only_on_the_loopback_listener() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = build_gateway_router(make_gateway_state(dir.path()));
+    let remote = crate::gateway::router::without_webapp_routes(local.clone());
+    let request = |method: Method, uri: &str| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, "192.168.1.50:29765")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(if uri.ends_with("/import") { "{}" } else { "" }))
+            .unwrap()
+    };
+
+    let resp = local
+        .clone()
+        .oneshot(request(Method::GET, "/webapp/v1/status"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    for (method, uri) in [
+        (Method::GET, "/webapp/v1/status"),
+        (Method::GET, "/webapp/v1/targets"),
+        (Method::POST, "/webapp/v1/import"),
+        (Method::GET, "/webapp/v1/jobs/job-1"),
+        (Method::POST, "/webapp/v1/jobs/job-1/resolve"),
+        (Method::OPTIONS, "/webapp/v1/import"),
+    ] {
+        let resp = remote
+            .clone()
+            .oneshot(request(method.clone(), uri))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+    }
+    let resp = remote
+        .oneshot(request(Method::GET, "/health"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
             Some("true")
         );
         assert_eq!(body["protocol_version"], 1);

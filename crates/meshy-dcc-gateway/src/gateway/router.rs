@@ -182,6 +182,30 @@ pub fn build_gateway_router_with_admin(
         .layer(TraceLayer::new_for_http())
 }
 
+/// The router for the remote (LAN) listener: everything but `/webapp/v1`.
+///
+/// The website Send To surface is for the Meshy website in the browser on this
+/// computer. It answers only on the loopback listener, so a LAN listener never
+/// lets another device download into or launch apps on this one.
+pub fn without_webapp_routes(router: Router) -> Router {
+    router.layer(middleware::from_fn(hide_webapp_routes))
+}
+
+async fn hide_webapp_routes(
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let is_webapp = |path: &str| path == "/webapp/v1" || path.starts_with("/webapp/v1/");
+    let matched = req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .is_some_and(|matched| is_webapp(matched.as_str()));
+    if matched || is_webapp(req.uri().path()) {
+        return axum::response::IntoResponse::into_response(axum::http::StatusCode::NOT_FOUND);
+    }
+    next.run(req).await
+}
+
 fn build_base_router(state: GatewayState) -> Router {
     Router::new()
         .route(
