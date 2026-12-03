@@ -163,39 +163,18 @@ impl MarketplaceService {
         limit: Option<usize>,
         skip_validation: bool,
     ) -> Result<MarketplaceSearchResult, MarketplaceError> {
-        let sources = self.sources_for_query(explicit_sources)?;
-        let mut hits = Vec::new();
-        let mut seen = HashSet::new();
-        for source in sources {
-            let entries = self
-                .load_source_entries_validated(&source, !skip_validation)
-                .await?;
-            for entry in entries {
-                if let Some(dcc) = dcc.as_deref()
-                    && !entry_targets_dcc(&entry, dcc)
-                {
-                    continue;
-                }
-                if seen.insert(entry.name.clone()) {
-                    hits.push(MarketplaceHit {
-                        source: source.clone(),
-                        entry,
-                    });
-                }
-            }
-        }
-
-        if let Some(query) = query.as_deref().filter(|query| !query.trim().is_empty()) {
-            let entries = hits.iter().map(|hit| hit.entry.clone()).collect::<Vec<_>>();
-            let ranked = meshy_dcc_catalog::search_hits(&entries, query);
-            hits = ranked
-                .into_iter()
-                .map(|ranked_hit| hits[ranked_hit.index].clone())
-                .collect();
-        }
-        if let Some(limit) = limit {
-            hits.truncate(limit);
-        }
+        let hits = self
+            .matching_hits(
+                query.as_deref(),
+                |entry| {
+                    dcc.as_deref()
+                        .is_none_or(|dcc| entry_targets_dcc(entry, dcc))
+                },
+                explicit_sources,
+                limit,
+                skip_validation,
+            )
+            .await?;
         Ok(MarketplaceSearchResult {
             query,
             target: dcc.as_ref().map(|id| CatalogTarget {
@@ -216,21 +195,76 @@ impl MarketplaceService {
         limit: Option<usize>,
         skip_validation: bool,
     ) -> Result<MarketplaceSearchResult, MarketplaceError> {
-        let mut result = self
-            .search(query, None, explicit_sources, None, skip_validation)
-            .await?;
         // A DCC target uses the same check as `search --dcc` and `install`, so
         // the listing never hides an entry the install path accepts.
-        result.hits.retain(|hit| match target.kind {
-            CatalogTargetKind::Dcc => entry_targets_dcc(&hit.entry, &target.id),
-            _ => entry_targets(&hit.entry).contains(&target),
-        });
-        if let Some(limit) = limit {
-            result.hits.truncate(limit);
+        let hits = self
+            .matching_hits(
+                query.as_deref(),
+                |entry| match target.kind {
+                    CatalogTargetKind::Dcc => entry_targets_dcc(entry, &target.id),
+                    _ => entry_targets(entry).contains(&target),
+                },
+                explicit_sources,
+                limit,
+                skip_validation,
+            )
+            .await?;
+        Ok(MarketplaceSearchResult {
+            query,
+            target: Some(target),
+            dcc: None,
+            count: hits.len(),
+            hits,
+        })
+    }
+
+    /// Catalog entries that pass `matches`, one per name, ranked by `query`.
+    ///
+    /// As install does, each source contributes only its first entry with a
+    /// given name, and the filter runs before entries from different sources
+    /// are deduplicated: an entry that matches in a later source is not hidden
+    /// by a same-name entry that does not match in an earlier one.
+    async fn matching_hits(
+        &self,
+        query: Option<&str>,
+        matches: impl Fn(&CatalogEntry) -> bool,
+        explicit_sources: Vec<String>,
+        limit: Option<usize>,
+        skip_validation: bool,
+    ) -> Result<Vec<MarketplaceHit>, MarketplaceError> {
+        let sources = self.sources_for_query(explicit_sources)?;
+        let mut hits = Vec::new();
+        let mut seen = HashSet::new();
+        for source in sources {
+            let entries = self
+                .load_source_entries_validated(&source, !skip_validation)
+                .await?;
+            let mut seen_in_source = HashSet::new();
+            for entry in entries {
+                if !seen_in_source.insert(entry.name.clone()) {
+                    continue;
+                }
+                if matches(&entry) && seen.insert(entry.name.clone()) {
+                    hits.push(MarketplaceHit {
+                        source: source.clone(),
+                        entry,
+                    });
+                }
+            }
         }
-        result.count = result.hits.len();
-        result.target = Some(target);
-        Ok(result)
+
+        if let Some(query) = query.filter(|query| !query.trim().is_empty()) {
+            let entries = hits.iter().map(|hit| hit.entry.clone()).collect::<Vec<_>>();
+            let ranked = meshy_dcc_catalog::search_hits(&entries, query);
+            hits = ranked
+                .into_iter()
+                .map(|ranked_hit| hits[ranked_hit.index].clone())
+                .collect();
+        }
+        if let Some(limit) = limit {
+            hits.truncate(limit);
+        }
+        Ok(hits)
     }
 
     /// Inspect a specific entry by name.

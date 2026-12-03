@@ -88,12 +88,13 @@ def _parse_simple_yaml(text: str, first_line: int = 1) -> dict[str, Any]:
     # A `key:` with nothing after it; its next line decides mapping or list.
     pending: tuple[int, list[str | int]] | None = None
     # The open block scalar: its key's indent and path, its header's style
-    # (literal, clip), then its lines as (line number, indent, line), with
-    # None for a blank line.
+    # (literal, clip), then its lines as (line number, indent, line). A
+    # whitespace-only line has indent None: whether its spaces are text is
+    # known only once the text's indentation is.
     block_indent = 0
     block_path: list[str | int] | None = None
     block_style = (False, False)
-    block_lines: list[tuple[int, int, str] | None] = []
+    block_lines: list[tuple[int, int | None, str]] = []
 
     for lineno, line in enumerate(text.splitlines(), start=first_line):
         stripped = line.strip()
@@ -101,10 +102,17 @@ def _parse_simple_yaml(text: str, first_line: int = 1) -> dict[str, Any]:
         where = f"line {lineno}"
 
         if block_path is not None:
-            if not stripped:
-                block_lines.append(None)
+            # Only spaces and tabs are YAML white space: a line holding any other
+            # character, such as an ideographic space, is text.
+            if not line.strip(" \t"):
+                block_lines.append((lineno, None, line))
                 continue
-            text_indent = next((entry[1] for entry in block_lines if entry is not None), None)
+            text_indent = next((entry[1] for entry in block_lines if entry[1] is not None), None)
+            if text_indent is None:
+                # Before any text, YAML takes the deepest blank line as the indentation.
+                text_indent = (
+                    max((len(entry[2]) for entry in block_lines if not entry[2].strip(" ")), default=0) or None
+                )
             # A comment indented less than the text ends the block scalar; any
             # other line indented more than its key belongs to it.
             ends_with_comment = text_indent is not None and indent < text_indent and stripped.startswith("#")
@@ -249,18 +257,19 @@ def _measure_indent(line: str) -> int:
     return indent
 
 
-def _join_block_scalar(lines: list[tuple[int, int, str] | None], literal: bool, clip: bool) -> str:
+def _join_block_scalar(lines: list[tuple[int, int | None, str]], literal: bool, clip: bool) -> str:
     """Join the lines of a block scalar the way YAML does.
 
     Every line must start with the whitespace of the first text line; the rest
-    of the line is kept as written, tabs included. Literal (``|``) text keeps
+    of the line is kept as written, tabs included. A whitespace-only line is
+    blank up to that indentation and text past it. Literal (``|``) text keeps
     every line break. Folded (``>``) text joins adjacent lines with a space,
     and each blank line between them becomes a newline instead; a line that
     starts with more whitespace keeps the line breaks around it. Trailing
     blank lines are dropped, and with clip chomping (no ``-``) the text then
     ends with one newline.
     """
-    first = next((entry for entry in lines if entry is not None), None)
+    first = next((entry for entry in lines if entry[1] is not None), None)
     lead = first[2][: len(first[2]) - len(first[2].lstrip(" \t"))] if first else ""
     # YAML indents with spaces only, so a tab after the first line's spaces is
     # text, not indentation. Guessing either way changes the text silently.
@@ -272,19 +281,41 @@ def _join_block_scalar(lines: list[tuple[int, int, str] | None], literal: bool, 
     text = ""
     breaks = 0
     previous_spaced: bool | None = None
-    for entry in lines:
-        if entry is None:
-            breaks += 1
-            continue
-        lineno, indent, line = entry
-        if not line.startswith(lead):
+    for lineno, indent, line in lines:
+        if indent is None:
+            if previous_spaced is None and " \t" in line:
+                # Before the text, YAML reads this tab as text, not indentation.
+                raise ValueError(
+                    f"line {lineno}: this block scalar line is indented with spaces followed by a tab; "
+                    "indent with spaces only"
+                )
+            if first is None or lead.startswith(line):
+                breaks += 1
+                continue
+            if not line.startswith(lead):
+                raise ValueError(
+                    f"line {lineno}: this block scalar line mixes tabs and spaces differently from its first line"
+                )
+            extra = line[len(lead) :]
+            if previous_spaced is None:
+                if not extra.strip(" "):
+                    # YAML would take this line's depth as the indentation, and
+                    # the text below it is indented less.
+                    raise ValueError(
+                        f"line {lineno}: this whitespace-only line is indented more than the text below it"
+                    )
+                breaks += 1
+                continue
+            content, spaced = extra, True
+        elif not line.startswith(lead):
             if indent < first[1]:
                 problem = "is less indented than its first line"
             else:
                 problem = "mixes tabs and spaces differently from its first line"
             raise ValueError(f"line {lineno}: this block scalar line {problem}: {line.strip()!r}")
-        content = line[len(lead) :]
-        spaced = content[:1] in (" ", "\t")
+        else:
+            content = line[len(lead) :]
+            spaced = content[:1] in (" ", "\t")
         if previous_spaced is None:
             text = "\n" * breaks + content
         elif literal or spaced or previous_spaced:

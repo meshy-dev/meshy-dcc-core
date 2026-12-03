@@ -937,6 +937,121 @@ async fn listing_and_install_agree_on_a_host_declared_under_dcc_only() {
 }
 
 #[tokio::test]
+async fn target_search_finds_a_same_name_entry_in_a_later_source() {
+    // Entries are filtered before same-name entries are deduplicated, so a
+    // host match in the second source is not hidden by a mismatch in the first.
+    let temp = tempfile::tempdir().unwrap();
+    let (first_dir, second_dir) = (temp.path().join("first"), temp.path().join("second"));
+    fs::create_dir_all(&first_dir).unwrap();
+    fs::create_dir_all(&second_dir).unwrap();
+    let first = write_catalog(
+        &first_dir,
+        &[
+            catalog_entry("export-tools", &["blender"]),
+            catalog_entry_with_targets(
+                "profile-x",
+                &[],
+                &[(CatalogTargetKind::Game, "the-bazaar")],
+            ),
+        ],
+    );
+    let second = write_catalog(
+        &second_dir,
+        &[
+            catalog_entry_with_targets(
+                "export-tools",
+                &["maya"],
+                &[(CatalogTargetKind::Application, "photoshop")],
+            ),
+            catalog_entry_with_targets(
+                "profile-x",
+                &[],
+                &[(CatalogTargetKind::Application, "photoshop")],
+            ),
+        ],
+    );
+    let sources = vec![first, second];
+    let service = MarketplaceService::new(temp.path().join("root"));
+    let maya = CatalogTarget {
+        kind: CatalogTargetKind::Dcc,
+        id: "maya".into(),
+    };
+
+    let by_dcc = service
+        .search(None, Some("maya".into()), sources.clone(), None, true)
+        .await
+        .unwrap();
+    let by_target = service
+        .search_for_target(None, maya.clone(), sources.clone(), None, true)
+        .await
+        .unwrap();
+    for result in [&by_dcc, &by_target] {
+        assert_eq!(result.count, 1, "{:?}", result.hits);
+        assert_eq!(result.hits[0].entry.name, "export-tools");
+        assert_eq!(result.hits[0].entry.dcc, vec!["maya".to_string()]);
+    }
+    // The target search keeps its own response fields.
+    assert_eq!(by_target.target, Some(maya));
+    assert_eq!(by_target.dcc, None);
+
+    let by_application = service
+        .search_for_target(
+            None,
+            CatalogTarget {
+                kind: CatalogTargetKind::Application,
+                id: "photoshop".into(),
+            },
+            sources,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    let names = by_application
+        .hits
+        .iter()
+        .map(|hit| hit.entry.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["export-tools", "profile-x"]);
+}
+
+#[tokio::test]
+async fn search_uses_the_first_same_name_entry_of_a_source_like_install() {
+    // Install reads the first entry with a name in each source, so listing
+    // must not offer a later same-name entry of that source.
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = write_catalog(
+        temp.path(),
+        &[
+            catalog_entry("foo", &["blender"]),
+            catalog_entry("foo", &["maya"]),
+        ],
+    );
+    let service = MarketplaceService::new(temp.path().join("root"));
+    let maya = CatalogTarget {
+        kind: CatalogTargetKind::Dcc,
+        id: "maya".into(),
+    };
+
+    let by_dcc = service
+        .search(None, Some("maya".into()), vec![catalog.clone()], None, true)
+        .await
+        .unwrap();
+    let by_target = service
+        .search_for_target(None, maya, vec![catalog.clone()], None, true)
+        .await
+        .unwrap();
+    assert_eq!(by_dcc.count, 0, "{:?}", by_dcc.hits);
+    assert_eq!(by_target.count, 0, "{:?}", by_target.hits);
+
+    let err = service
+        .resolve_install_hit("foo", Some("maya"), vec![catalog], true)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MarketplaceError::DccMismatch { .. }), "{err}");
+}
+
+#[tokio::test]
 async fn install_without_dcc_reports_an_entry_that_declares_no_host() {
     let temp = tempfile::tempdir().unwrap();
     let catalog = write_catalog(temp.path(), &[catalog_entry("unscoped", &[])]);

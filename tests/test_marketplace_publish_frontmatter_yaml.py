@@ -303,6 +303,66 @@ def test_literal_and_clipped_block_scalars(text: str, expected: dict) -> None:
     assert _parse_simple_yaml(text) == expected
 
 
+# 3c. Whitespace-only lines inside a block scalar: spaces past the text's
+# indentation are text, so the line is more-indented, not empty.
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        pytest.param(
+            "d: >-\n  First paragraph.\n    \n  Second paragraph.\n",
+            {"d": "First paragraph.\n  \nSecond paragraph."},
+            id="folded-strip",
+        ),
+        pytest.param(
+            "d: >\n  First paragraph.\n    \n  Second paragraph.\n",
+            {"d": "First paragraph.\n  \nSecond paragraph.\n"},
+            id="folded-clip",
+        ),
+        pytest.param(
+            "d: |\n  First paragraph.\n    \n  Second paragraph.\n",
+            {"d": "First paragraph.\n  \nSecond paragraph.\n"},
+            id="literal-clip",
+        ),
+        pytest.param(
+            "d: |-\n  First paragraph.\n    \n  Second paragraph.\n",
+            {"d": "First paragraph.\n  \nSecond paragraph."},
+            id="literal-strip",
+        ),
+        pytest.param("d: |-\n  a\n      \n", {"d": "a\n    "}, id="trailing-line-is-text-not-chomped"),
+        pytest.param("d: >\n  a\n    \n\n", {"d": "a\n  \n"}, id="trailing-line-then-empty-line"),
+        pytest.param("d: >-\n  a\n\n    \n  b\n", {"d": "a\n\n  \nb"}, id="empty-then-whitespace-line"),
+        pytest.param("d: >-\n  a\n    \n    \n  b\n", {"d": "a\n  \n  \nb"}, id="two-whitespace-lines"),
+        pytest.param("d: |\n  a\n  \t\n  b\n", {"d": "a\n\t\nb\n"}, id="tab-past-the-indentation"),
+        pytest.param("d: >-\n  a\n \n  b\n", {"d": "a\nb"}, id="shorter-line-stays-empty"),
+        pytest.param("d: |\n  \n  a\n", {"d": "\na\n"}, id="leading-line-as-deep-as-the-text-is-empty"),
+        # Only spaces and tabs are YAML white space: other whitespace is text.
+        pytest.param("d: >-\n  a\n  \u3000\n  b\n", {"d": "a \u3000 b"}, id="ideographic-space-is-text"),
+        pytest.param("d: |\n  \u3000\n  a\n", {"d": "\u3000\na\n"}, id="ideographic-space-first-line"),
+        pytest.param("d: |-\n  a\n  \u00a0\n  b\n", {"d": "a\n\u00a0\nb"}, id="no-break-space-is-text"),
+        # In a tab-indented block, a tab-only line no deeper than the text is blank.
+        pytest.param(
+            "metadata:\n\tnotes: |-\n\t\ta\n\t\t\n\t\n\t\tb\n",
+            {"metadata": {"notes": "a\n\n\nb"}},
+            id="tab-only-lines-in-a-tab-indented-block",
+        ),
+        pytest.param(
+            "d: >\n     \n        \n      # hash\nn: x\n",
+            {"d": "", "n": "x"},
+            id="deeper-leading-blank-line-makes-a-shallower-hash-line-a-comment",
+        ),
+        pytest.param(
+            "items:\n  - name: x\n    d: >-\n      a\n        \n      b\n",
+            {"items": [{"name": "x", "d": "a\n  \nb"}]},
+            id="inside-a-mapping-item",
+        ),
+    ],
+)
+def test_block_scalar_whitespace_only_lines(text: str, expected: dict) -> None:
+    assert _parse_simple_yaml(text) == expected
+
+
 # 4. Flow sequences
 
 
@@ -535,6 +595,12 @@ def test_nested_blocks(text: str, expected: dict) -> None:
         pytest.param("description: |2\n  text\n", "block scalar header '|2'", id="literal-indent-indicator"),
         pytest.param("description: >2-\n  text\n", "block scalar header '>2-'", id="folded-indent-indicator"),
         pytest.param("description: |\n  a\n\tb\n", "mixes tabs and spaces differently", id="literal-mixed-lead"),
+        pytest.param("d: |\n    \n  a\n", "indented more than the text", id="leading-whitespace-line-too-deep-literal"),
+        pytest.param("d: |\n \t\n  # h\nn: x\n", "spaces followed by a tab", id="space-tab-blank-line-before-the-text"),
+        pytest.param("d: |-\n  \t\n", "spaces followed by a tab", id="space-tab-only-line"),
+        pytest.param("d: |\n  a\n\t\n  b\n", "mixes tabs and spaces", id="tab-blank-line-in-a-space-indent"),
+        pytest.param("d: |\n  a\n \t\n  b\n", "mixes tabs and spaces", id="space-tab-blank-line-after-the-text"),
+        pytest.param("d: >-\n    \n  a\n", "indented more than the text", id="leading-whitespace-line-too-deep-folded"),
         # YAML indents with spaces only: a tab after the first line's spaces is
         # text, not indentation, so it is rejected rather than dropped.
         pytest.param("d: |\n  \tfoo\n  \tbar\n", "spaces followed by a tab", id="literal-clip-first-line-space-tab"),
