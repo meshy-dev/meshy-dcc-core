@@ -30,6 +30,7 @@ import importlib
 import inspect
 import logging
 import re
+import sys
 import traceback
 from typing import Any
 
@@ -330,8 +331,72 @@ class _ReadOnlyExpressionValidator(ast.NodeVisitor):
 # ── Core introspection helpers ────────────────────────────────────────────
 
 
+# Namespaces whose members exist only behind attribute hooks. Blender builds
+# ``bpy.ops`` operator groups and operators, and ``bpy.types`` RNA classes, on
+# demand in ``__getattr__`` and lists them in ``__dir__``. Every other namespace
+# is read without running hooks: a hook can do arbitrary work, for example
+# ``ctypes.cdll.<name>`` loads a shared library into the DCC process.
+_DYNAMIC_NAMESPACES = ("bpy.ops", "bpy.types")
+
+
+def _is_dynamic_namespace(path: str) -> bool:
+    return any(path == root or path.startswith(root + ".") for root in _DYNAMIC_NAMESPACES)
+
+
+def _is_library_loader(obj: Any) -> bool:
+    """Whether *obj* is a ``ctypes`` loader such as ``cdll`` or ``windll``."""
+    loader_type = getattr(sys.modules.get("ctypes"), "LibraryLoader", None)
+    return isinstance(loader_type, type) and issubclass(type(obj), loader_type)
+
+
+def _read_attribute(namespace: Any, path: str, name: str) -> Any:
+    """Read *name* from the namespace at *path*, running hooks only in dynamic namespaces."""
+    if _is_dynamic_namespace(path):
+        return getattr(namespace, name)
+    value = inspect.getattr_static(namespace, name)
+    if isinstance(value, (staticmethod, classmethod)):
+        return value.__func__
+    return value
+
+
+def _read_optional(namespace: Any, path: str, name: str) -> Any:
+    try:
+        return _read_attribute(namespace, path, name)
+    except AttributeError:
+        return None
+
+
+def _static_dir(namespace: Any) -> list[str]:
+    """Return what ``dir()`` lists by default, without calling a custom ``__dir__``."""
+    names: set[str] = set()
+    with contextlib.suppress(AttributeError, TypeError):
+        names.update(object.__getattribute__(namespace, "__dict__"))
+    owner = namespace if isinstance(namespace, type) else type(namespace)
+    for klass in type.__dict__["__mro__"].__get__(owner):
+        names.update(klass.__dict__)
+    return sorted(names)
+
+
+def _export_names(namespace: Any, path: str) -> list[str]:
+    """Return the public names of a module or object namespace without running hooks."""
+    if inspect.ismodule(namespace):
+        try:
+            exported = inspect.getattr_static(namespace, "__all__")
+        except AttributeError:
+            exported = None
+        if isinstance(exported, (list, tuple)) and all(isinstance(item, str) for item in exported):
+            return list(exported)
+    names = dir(namespace) if _is_dynamic_namespace(path) else _static_dir(namespace)
+    return [item for item in names if not item.startswith("_")]
+
+
 def _resolve_namespace(name: str) -> tuple[Any, str | None]:
-    """Resolve a module or an attribute namespace rooted in a module."""
+    """Resolve a module or an attribute namespace rooted in a module.
+
+    Outside :data:`_DYNAMIC_NAMESPACES`, attributes are read with
+    :func:`inspect.getattr_static`, so ``__getattr__``, properties and other
+    attribute hooks never run. ``ctypes`` library loaders are refused.
+    """
     parts = name.split(".")
     if not all(part.isidentifier() for part in parts):
         return None, _invalid_name(name)
@@ -347,12 +412,24 @@ def _resolve_namespace(name: str) -> tuple[Any, str | None]:
         except Exception as exc:
             return None, f"Error importing module '{prefix}': {exc}"
 
-        try:
-            for part in parts[end:]:
-                namespace = getattr(namespace, part)
-        except Exception as exc:
-            return None, f"Cannot resolve namespace '{name}': {exc}"
-        return namespace, None
+        for depth in range(end, len(parts) + 1):
+            path = ".".join(parts[:depth])
+            if _is_library_loader(namespace):
+                return None, f"Refusing to inspect ctypes library loader '{path}'"
+            if depth == len(parts):
+                return namespace, None
+            parent = namespace
+            try:
+                namespace = _read_attribute(parent, path, parts[depth])
+            except Exception as exc:
+                return None, f"Cannot resolve namespace '{name}': {exc}"
+            if (
+                not _is_dynamic_namespace(path)
+                and not isinstance(parent, type)
+                and not inspect.ismodule(parent)
+                and inspect.isdatadescriptor(namespace)
+            ):
+                return None, f"Cannot resolve namespace '{name}': '{parts[depth]}' is computed on access"
 
     return None, f"Cannot import module '{name}'"
 
@@ -381,9 +458,7 @@ def introspect_list_module(module_name: str, *, limit: int = _MAX_NAMES) -> dict
     if err:
         return ToolResultEnvelope(success=False, message=err).to_dict()
 
-    names = list(mod.__all__) if hasattr(mod, "__all__") else [n for n in dir(mod) if not n.startswith("_")]
-
-    names.sort()
+    names = sorted(_export_names(mod, module_name))
     truncated = len(names) > limit
     return ToolResultEnvelope.ok(
         f"{len(names)} names in {module_name}" + (" (truncated)" if truncated else ""),
@@ -421,9 +496,13 @@ def introspect_signature(qualname: str) -> dict[str, Any]:
     if err:
         return ToolResultEnvelope(success=False, message=err).to_dict()
 
-    obj = getattr(mod, attr, None)
+    obj = _read_optional(mod, module_name, attr)
     if obj is None:
         return ToolResultEnvelope(success=False, message=f"'{attr}' not found in '{module_name}'").to_dict()
+    if _is_library_loader(obj):
+        return ToolResultEnvelope(
+            success=False, message=f"Refusing to inspect ctypes library loader '{qualname}'"
+        ).to_dict()
 
     # Signature
     sig_str = ""
@@ -485,13 +564,12 @@ def introspect_search(
     if err:
         return ToolResultEnvelope(success=False, message=err).to_dict()
 
-    all_names: list[str] = list(getattr(mod, "__all__", None) or [n for n in dir(mod) if not n.startswith("_")])
     hits: list[dict[str, str]] = []
 
-    for name in all_names:
+    for name in _export_names(mod, module_name):
         if not regex.search(name):
             continue
-        obj = getattr(mod, name, None)
+        obj = _read_optional(mod, module_name, name)
         summary = ""
         if obj is not None:
             raw_doc = inspect.getdoc(obj) or ""
