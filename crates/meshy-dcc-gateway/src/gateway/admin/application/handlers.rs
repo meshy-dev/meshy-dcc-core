@@ -557,6 +557,17 @@ fn admin_skill_detail_instances(text: &str, instance_filter: Option<&str>) -> Ve
     vec![parsed]
 }
 
+/// A fan-out reaches every live instance, including ones without this skill;
+/// their "not found" replies carry no skill name and must not become the
+/// primary detail.
+fn admin_skill_detail_has_data(detail: &Value) -> bool {
+    detail.get("error").is_none()
+        && detail
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| !name.is_empty())
+}
+
 /// `GET /admin/api/skill-detail` — raw rendered-review details for one skill.
 pub async fn handle_admin_skill_detail(
     State(s): State<AdminState>,
@@ -589,7 +600,12 @@ pub async fn handle_admin_skill_detail(
     let (text, is_error) =
         crate::gateway::aggregator::skill_mgmt_dispatch(&s.gateway, "get_skill_info", &args).await;
     let instances = admin_skill_detail_instances(&text, params.instance_id.as_deref());
-    let skill = instances.first().cloned().unwrap_or(Value::Null);
+    let skill = instances
+        .iter()
+        .find(|detail| admin_skill_detail_has_data(detail))
+        .or_else(|| instances.first())
+        .cloned()
+        .unwrap_or(Value::Null);
     let status = if is_error && instances.is_empty() {
         StatusCode::BAD_GATEWAY
     } else {

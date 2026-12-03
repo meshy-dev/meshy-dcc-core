@@ -21,6 +21,8 @@ it('shows partial load state and counts distinct instances with the same display
 
   const row = screen.getByRole('listitem');
   expect(within(row).getByText('Partially loaded')).toBeVisible();
+  expect(within(row).getByText('Partially loaded')).not.toHaveAttribute('data-variant', 'secondary');
+  expect(row).not.toHaveClass('is-unloaded');
   expect(row.querySelector('.skill-inventory-instances-cell strong')).toHaveTextContent(/^2$/);
   expect(row).toHaveTextContent('blender');
   expect(row).toHaveTextContent('maya');

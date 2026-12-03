@@ -1037,6 +1037,7 @@ export type SkillInstanceRef = {
   id: string;
   prefix: string;
   dcc_type?: string;
+  loaded?: boolean;
 };
 
 export type SkillPayload = {
@@ -1109,6 +1110,7 @@ export function normalizeSkillInstanceRef(raw: unknown, fallbackPrefix = '', fal
     id,
     prefix,
     dcc_type: String(o?.dcc_type ?? fallbackDcc),
+    loaded: typeof o?.loaded === 'boolean' ? o.loaded : undefined,
   };
 }
 

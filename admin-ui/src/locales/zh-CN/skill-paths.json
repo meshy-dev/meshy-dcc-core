@@ -47,6 +47,7 @@
   "state.catalogAvailable": "目录中可用",
   "dcc.instances": "{loaded} 个已加载，{unloaded} 个未加载",
   "state.used": "已使用",
+  "state.searched": "已搜索",
   "state.notUsed": "未使用",
   "state.lowAdoption": "低采用",
   "state.present": "存在",
@@ -65,5 +66,6 @@
   "empty.paths": "未报告路径。",
   "empty.pathsSearch": "没有匹配搜索的行。",
   "detail.noMarkdown": "后端未返回 SKILL.md Markdown。",
-  "detail.noBody": "没有 Markdown 正文。"
+  "detail.noBody": "没有 Markdown 正文。",
+  "detail.instancePicker": "查看实例"
 }

@@ -47,6 +47,7 @@
   "state.catalogAvailable": "カタログで利用可能",
   "dcc.instances": "読み込み済み {loaded} 件、未読み込み {unloaded} 件",
   "state.used": "使用済み",
+  "state.searched": "検索済み",
   "state.notUsed": "未使用",
   "state.lowAdoption": "低採用",
   "state.present": "存在",
@@ -65,5 +66,6 @@
   "empty.paths": "パスは報告されていません。",
   "empty.pathsSearch": "検索に一致する行はありません。",
   "detail.noMarkdown": "バックエンドから SKILL.md Markdown は返されませんでした。",
-  "detail.noBody": "Markdown 本文がありません。"
+  "detail.noBody": "Markdown 本文がありません。",
+  "detail.instancePicker": "表示するインスタンス"
 }

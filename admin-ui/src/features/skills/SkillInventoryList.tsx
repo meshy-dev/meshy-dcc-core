@@ -5,7 +5,7 @@ import { type SkillRow } from '../../admin-types';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
 import { deriveAccentColor, deriveBrandingInitial } from './branding';
-import { skillStateLabels } from './skill-load-state';
+import { skillStateBadges, skillStateLabels } from './skill-load-state';
 import './SkillInventoryList.css';
 
 type Translator = (key: MessageKey, values?: InterpolationValues) => string;
@@ -147,7 +147,7 @@ function SkillStateCell({ skill, t }: { skill: SkillRow; t: Translator }) {
         ].filter(Boolean).join(' · ');
         return <Badge key={dcc} variant="outline" className="source-pill" data-dcc={dcc} title={title}>{dcc}</Badge>;
       })}
-      <Badge variant={skill.loaded ? 'default' : 'secondary'}>
+      <Badge variant={skillStateBadges[skill.load_state].variant}>
         {t(skillStateLabels[skill.load_state])}
       </Badge>
       <Badge

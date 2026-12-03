@@ -47,6 +47,7 @@
   "state.catalogAvailable": "카탈로그에서 사용 가능",
   "dcc.instances": "로드됨 {loaded}개, 로드 안 됨 {unloaded}개",
   "state.used": "사용됨",
+  "state.searched": "검색됨",
   "state.notUsed": "사용 안 됨",
   "state.lowAdoption": "낮은 채택",
   "state.present": "존재",
@@ -65,5 +66,6 @@
   "empty.paths": "보고된 경로가 없습니다.",
   "empty.pathsSearch": "검색과 일치하는 행이 없습니다.",
   "detail.noMarkdown": "백엔드가 SKILL.md Markdown을 반환하지 않았습니다.",
-  "detail.noBody": "Markdown 본문이 없습니다."
+  "detail.noBody": "Markdown 본문이 없습니다.",
+  "detail.instancePicker": "확인할 인스턴스"
 }

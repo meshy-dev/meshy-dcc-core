@@ -3,7 +3,7 @@ import { resolveDccIcon } from '../../admin-ui-core';
 import { type SkillRow } from '../../admin-types';
 import { Badge } from '../../components/ui/badge';
 import { deriveAccentColor, deriveBrandingInitial } from './branding';
-import { skillStateLabels } from './skill-load-state';
+import { skillStateBadges, skillStateLabels } from './skill-load-state';
 
 type Translator = (key: MessageKey, values?: InterpolationValues) => string;
 
@@ -52,7 +52,10 @@ export function SkillBrandingHeader({ skill, t }: { skill: SkillRow; t: Translat
           <Badge variant="outline" className="source-pill" data-dcc={skill.dcc_type || 'unknown'}>
             {skill.dcc_types.join(', ') || t('common.status.unknown')}
           </Badge>
-          <Badge variant={skill.loaded ? 'default' : 'secondary'} className={skill.loaded ? 'badge-ok' : 'badge-muted'}>
+          <Badge
+            variant={skillStateBadges[skill.load_state].variant}
+            className={skillStateBadges[skill.load_state].className}
+          >
             {t(skillStateLabels[skill.load_state])}
           </Badge>
           {skill.version ? <span className="skill-card-version">v{skill.version}</span> : null}
