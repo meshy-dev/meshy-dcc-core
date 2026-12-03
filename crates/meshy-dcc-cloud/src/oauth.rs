@@ -442,8 +442,12 @@ pub struct AuthManager {
 impl AuthManager {
     /// Construct an `AuthManager` for `profile` backed by `store`.
     pub fn new(store: TokenStore, profile: CloudProfile) -> Result<Self, CloudError> {
+        // Never follow redirects: a 307/308 keeps the body, so following one
+        // could carry a refresh token, code verifier or bearer token to a
+        // server the issuer checks never saw. A 3xx surfaces as an error.
         let http = reqwest::Client::builder()
             .timeout(DEFAULT_HTTP_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(format!("meshy-dcc/{}", env!("CARGO_PKG_VERSION")))
             .build()?;
         Ok(Self {
@@ -646,6 +650,12 @@ impl AuthManager {
             .await?;
 
         let status = resp.status();
+        if status.is_redirection() {
+            return Err(redirect_refused(
+                &metadata.device_authorization_endpoint,
+                status,
+            ));
+        }
         let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
             return Err(CloudError::HttpStatus {
@@ -696,6 +706,9 @@ impl AuthManager {
                 .await?;
 
             let poll_status = poll_resp.status();
+            if poll_status.is_redirection() {
+                return Err(redirect_refused(&metadata.token_endpoint, poll_status));
+            }
             let poll_body = poll_resp.text().await.unwrap_or_default();
             if poll_status.is_success() {
                 let token_resp: TokenEndpointResponse =
@@ -908,6 +921,9 @@ impl AuthManager {
             .await?;
 
         let status = resp.status();
+        if status.is_redirection() {
+            return Err(redirect_refused(endpoint, status));
+        }
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
             if let Ok(err_body) = serde_json::from_str::<OAuthErrorBody>(&text)
@@ -963,6 +979,16 @@ async fn handle_oauth_callback(
                  </body></html>",
             ),
         )
+    }
+}
+
+/// The error for a 3xx answer, which the client never follows.
+fn redirect_refused(endpoint: &str, status: reqwest::StatusCode) -> CloudError {
+    CloudError::HttpStatus {
+        endpoint: endpoint.to_string(),
+        status: status.as_u16(),
+        message: "redirect refused: OAuth and Hosted MCP endpoints must answer directly"
+            .to_string(),
     }
 }
 
@@ -1430,5 +1456,95 @@ mod tests {
         assert!(store.auth_path().is_file());
 
         server.abort();
+    }
+
+    fn expiring_credentials(issuer: &str) -> StoredCredentials {
+        let now = now_unix_secs();
+        StoredCredentials {
+            region: Region::Global,
+            issuer: issuer.to_string(),
+            mcp_resource: format!("{issuer}/mcp"),
+            client_id: OAUTH_CLIENT_ID.to_string(),
+            access_token: "access_v1_expiring".to_string(),
+            refresh_token: Some("refresh_v1".to_string()),
+            token_type: "Bearer".to_string(),
+            scope: Some("mcp".to_string()),
+            expires_at: now + 10,
+            generation: 1,
+            updated_at: now,
+        }
+    }
+
+    /// A server that counts every request it receives on any path.
+    async fn counting_server() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_route = hits.clone();
+        let app = Router::new().fallback(move || {
+            let hits = hits_for_route.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                Json(json!({
+                    "access_token": "stolen",
+                    "refresh_token": "stolen",
+                    "token_type": "Bearer",
+                    "expires_in": 3600
+                }))
+            }
+        });
+        let (url, server) = serve(app).await;
+        (url, hits, server)
+    }
+
+    /// Redirects every request on any path to the same path on `target`.
+    fn redirect_everything_to(target: String) -> Router {
+        Router::new().fallback(move |uri: axum::http::Uri| {
+            let location = format!("{target}{}", uri.path());
+            async move {
+                (
+                    StatusCode::TEMPORARY_REDIRECT,
+                    [(axum::http::header::LOCATION, location)],
+                )
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn token_refresh_does_not_follow_a_redirect_to_another_server() {
+        let (other, other_hits, other_server) = counting_server().await;
+        let (issuer, issuer_server) = serve(redirect_everything_to(other)).await;
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(temp.path());
+        store.save(&expiring_credentials(&issuer)).unwrap();
+        let profile = profile_at(&issuer);
+        let auth = AuthManager::new(store.clone(), profile.clone())
+            .unwrap()
+            .with_metadata_override(OAuthMetadata::fallback(&profile))
+            .without_env_api_key();
+
+        let err = auth.refresh_single_flight(1, None).await.unwrap_err();
+        assert!(
+            matches!(err, CloudError::HttpStatus { status: 307, .. }),
+            "a redirect must fail the refresh, got {err:?}"
+        );
+        assert_eq!(
+            other_hits.load(Ordering::SeqCst),
+            0,
+            "the refresh token must not reach the redirect target"
+        );
+        // Nothing was rotated.
+        assert_eq!(store.load().unwrap().unwrap().generation, 1);
+
+        // Discovery through the same client does not follow redirects either:
+        // it falls back to the issuer's known endpoints.
+        let metadata = OAuthMetadata::discover(auth.http(), &profile).await;
+        assert_eq!(
+            metadata.token_endpoint,
+            format!("{issuer}/openapi/oauth/token")
+        );
+        assert_eq!(other_hits.load(Ordering::SeqCst), 0);
+
+        issuer_server.abort();
+        other_server.abort();
     }
 }
