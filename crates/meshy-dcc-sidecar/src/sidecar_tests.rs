@@ -301,6 +301,18 @@ fn sidecar_service_entry_reports_gateway_guardian_metadata() {
         false,
         GATEWAY_RECOVERY_DRIVER_EMBEDDED_ELECTION,
     );
+
+    // The embedded election still runs with both flags, so the mode must
+    // say so rather than report failover as disabled.
+    let mut legacy_without_ensure = guardian_test_args();
+    legacy_without_ensure.legacy_gateway_election = true;
+    legacy_without_ensure.no_ensure_gateway = true;
+    assert_mode(
+        legacy_without_ensure,
+        "embedded-fallback",
+        false,
+        GATEWAY_RECOVERY_DRIVER_EMBEDDED_ELECTION,
+    );
 }
 
 #[cfg(feature = "gateway-daemon")]

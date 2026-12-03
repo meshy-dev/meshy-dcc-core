@@ -8,7 +8,8 @@ pub(crate) const SIDECAR_GATEWAY_IDLE_TIMEOUT_SECS: u64 =
     crate::gateway_daemon::AUTO_ENSURE_GATEWAY_IDLE_TIMEOUT_SECS;
 
 #[cfg(feature = "gateway-daemon")]
-const MIN_AUTOLAUNCH_GATEWAY_IDLE_TIMEOUT_SECS: u64 = 30;
+const MIN_AUTOLAUNCH_GATEWAY_IDLE_TIMEOUT_SECS: u64 =
+    meshy_dcc_gateway::gateway::idle_timeout::MIN_AUTOLAUNCH;
 
 #[cfg(feature = "gateway-daemon")]
 pub(crate) fn build_gateway_daemon_options(
@@ -63,10 +64,10 @@ pub(crate) fn should_use_gateway_daemon(args: &SidecarArgs) -> bool {
 pub(crate) fn sidecar_gateway_runtime_mode(args: &SidecarArgs) -> &'static str {
     if args.gateway_port == 0 {
         "not_configured"
-    } else if args.no_ensure_gateway {
-        "failover_disabled_by_adapter"
     } else if args.legacy_gateway_election {
         "embedded-fallback"
+    } else if args.no_ensure_gateway {
+        "failover_disabled_by_adapter"
     } else {
         "daemon-backed"
     }
@@ -76,10 +77,10 @@ pub(crate) fn sidecar_gateway_runtime_mode(args: &SidecarArgs) -> &'static str {
 pub(crate) fn sidecar_gateway_runtime_mode(args: &SidecarArgs) -> &'static str {
     if args.gateway_port == 0 {
         "not_configured"
-    } else if args.no_ensure_gateway {
-        "failover_disabled_by_adapter"
     } else if args.legacy_gateway_election {
         "embedded-fallback"
+    } else if args.no_ensure_gateway {
+        "failover_disabled_by_adapter"
     } else {
         "daemon-unavailable"
     }

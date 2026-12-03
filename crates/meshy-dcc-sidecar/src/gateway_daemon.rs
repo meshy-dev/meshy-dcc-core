@@ -9,6 +9,7 @@ use clap::Args;
 use meshy_dcc_gateway::{
     AdminPersistConfig, GatewayConfig, GatewayRunner, RelaySourceConfig, STANDALONE_GATEWAY_DCC,
 };
+use meshy_dcc_transport::discovery::types::ServiceStatus;
 
 const DAEMONIZED_ENV: &str = "MESHY_DCC__DAEMONIZED";
 
@@ -144,13 +145,11 @@ pub struct GatewayArgs {
 
     /// Seconds to wait after the last backend exits before shutting down
     /// the gateway daemon. `0` disables idle timeout (same as `--gateway-persist`).
-    /// Default: 30.
-    #[arg(
-        long,
-        env = "MESHY_DCC_GATEWAY_IDLE_TIMEOUT_SECS",
-        default_value = "30"
-    )]
-    pub gateway_idle_timeout_secs: u64,
+    /// Default: 30 seconds.
+    // No clap default: `None` means neither the flag nor the variable is set,
+    // so a restart forwards an explicit value even when it equals the default.
+    #[arg(long, env = "MESHY_DCC_GATEWAY_IDLE_TIMEOUT_SECS")]
+    pub gateway_idle_timeout_secs: Option<u64>,
 
     /// Enable semantic search (requires `meshy-dcc-core[semantic]` ONNX
     /// runtime). When enabled, `mode=hybrid` combines fuzzy matching with
@@ -189,6 +188,14 @@ pub struct GatewayArgs {
     /// Prints the new PID, crate version, and log directory on success.
     #[arg(long, default_value = "false")]
     pub restart: bool,
+}
+
+impl GatewayArgs {
+    /// The idle timeout the gateway runs with.
+    pub fn gateway_idle_timeout_secs(&self) -> u64 {
+        self.gateway_idle_timeout_secs
+            .unwrap_or(meshy_dcc_gateway::gateway::idle_timeout::SERVER_DEFAULT)
+    }
 }
 
 /// Restart the gateway daemon by gracefully stopping the old process
@@ -290,11 +297,11 @@ async fn restart_spawn_new(args: &GatewayArgs) -> anyhow::Result<()> {
     if args.gateway_persist {
         child_args.push(std::ffi::OsString::from("--gateway-persist"));
     }
-    if args.gateway_idle_timeout_secs != 30 {
+    if let Some(idle_timeout) = args.gateway_idle_timeout_secs {
         push_arg(
             &mut child_args,
             "--gateway-idle-timeout-secs",
-            &args.gateway_idle_timeout_secs.to_string(),
+            &idle_timeout.to_string(),
         );
     }
     child_args.push(std::ffi::OsString::from("--daemon"));
@@ -398,7 +405,7 @@ pub fn build_gateway_config(args: &GatewayArgs, gateway_name: &str) -> GatewayCo
                 .ok()
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
-        gateway_idle_timeout_secs: args.gateway_idle_timeout_secs,
+        gateway_idle_timeout_secs: args.gateway_idle_timeout_secs(),
         semantic_search_enabled: args.semantic_search_enabled
             || std::env::var("MESHY_DCC_SEMANTIC_SEARCH_ENABLED")
                 .ok()
@@ -466,7 +473,7 @@ pub async fn run(args: GatewayArgs) -> anyhow::Result<()> {
             .ok()
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-    let gateway_idle_timeout_secs = args.gateway_idle_timeout_secs;
+    let gateway_idle_timeout_secs = args.gateway_idle_timeout_secs();
 
     tracing::info!(
         gateway_name = %gateway_name,
@@ -478,36 +485,65 @@ pub async fn run(args: GatewayArgs) -> anyhow::Result<()> {
     );
 
     // ── Wait for shutdown trigger ──────────────────────────────────────────
-    let supervisor_exit = {
-        let supervisor = outcome.gateway_supervisor.take();
-        async move {
-            if let Some(supervisor) = supervisor {
-                let _ = supervisor.await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        }
-    };
     let shutdown_reason = tokio::select! {
         sig = crate::select_shutdown_signal() => {
             sig.unwrap_or("signal")
         }
-        _ = supervisor_exit => {
+        _ = wait_for_supervisor(&mut outcome) => {
             "gateway_supervisor_exit"
         }
     };
     tracing::info!(shutdown_reason, "standalone gateway shutting down");
 
-    if let Some(abort) = outcome.gateway_abort.take() {
-        abort.abort();
-    }
-    if let Some(key) = outcome.sentinel_key.take() {
-        let _ = runner.registry.deregister_async(key).await;
+    // A second signal cuts the drain short.
+    tokio::select! {
+        () = stop_gateway(&runner, &mut outcome) => {}
+        _ = crate::select_shutdown_signal() => {
+            tracing::warn!("second shutdown signal: not waiting for calls in flight");
+            if let Some(abort) = outcome.gateway_abort.take() {
+                abort.abort();
+            }
+            if let Some(key) = outcome.sentinel_key.take() {
+                let _ = runner.registry.deregister_async(key).await;
+            }
+        }
     }
 
     // Drop the pidfile guard so the file is cleaned up.
     drop(_pidfile);
     Ok(())
+}
+
+/// Resolve when the gateway supervisor ends on its own (idle timeout, a
+/// yield to a newer gateway), leaving `gateway_supervisor` empty.
+async fn wait_for_supervisor(outcome: &mut meshy_dcc_gateway::ElectionOutcome) {
+    let Some(supervisor) = outcome.gateway_supervisor.as_mut() else {
+        return std::future::pending().await;
+    };
+    let _ = supervisor.await;
+    outcome.gateway_supervisor = None;
+}
+
+/// Stop the gateway role, letting calls in flight finish, and remove its
+/// sentinel. While the calls finish, the sentinel says the gateway is
+/// shutting down.
+async fn stop_gateway(runner: &GatewayRunner, outcome: &mut meshy_dcc_gateway::ElectionOutcome) {
+    // Stop accepting before any registry write, which can wait on the
+    // registry lock; mark the sentinel while the calls finish.
+    outcome.signal_stop();
+    let sentinel_key = outcome.sentinel_key.clone();
+    let mark_shutting_down = async {
+        if let Some(key) = sentinel_key {
+            let _ = runner
+                .registry
+                .update_status_async(key, ServiceStatus::ShuttingDown)
+                .await;
+        }
+    };
+    tokio::join!(mark_shutting_down, outcome.wait_stopped());
+    if let Some(key) = outcome.sentinel_key.take() {
+        let _ = runner.registry.deregister_async(key).await;
+    }
 }
 
 /// Daemonize the gateway process and return a pidfile guard for the child.
@@ -632,7 +668,10 @@ fn default_gateway_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use meshy_dcc_transport::discovery::types::{ServiceEntry, ServiceStatus};
+    use meshy_dcc_transport::discovery::file_registry::FileRegistry;
+    use meshy_dcc_transport::discovery::types::{
+        GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry, ServiceStatus,
+    };
     use serde_json::json;
 
     #[test]
@@ -648,6 +687,33 @@ mod tests {
         assert!(cli.args.gateway_persist);
         assert!(!cli.args.daemon);
         assert!(cli.args.no_admin);
+    }
+
+    /// An explicit idle timeout equal to the default stays explicit, so a
+    /// restart passes it on instead of letting the variable decide.
+    #[test]
+    fn idle_timeout_records_whether_it_was_given() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: GatewayArgs,
+        }
+        use clap::Parser;
+        if std::env::var_os("MESHY_DCC_GATEWAY_IDLE_TIMEOUT_SECS").is_some() {
+            return;
+        }
+        let implicit = Cli::try_parse_from(["gw"]).unwrap().args;
+        assert_eq!(implicit.gateway_idle_timeout_secs, None);
+        assert_eq!(implicit.gateway_idle_timeout_secs(), 30);
+        assert_eq!(
+            build_gateway_config(&implicit, "idle").gateway_idle_timeout_secs,
+            30
+        );
+
+        let explicit = Cli::try_parse_from(["gw", "--gateway-idle-timeout-secs", "30"])
+            .unwrap()
+            .args;
+        assert_eq!(explicit.gateway_idle_timeout_secs, Some(30));
     }
 
     #[test]
@@ -678,7 +744,7 @@ mod tests {
             discover_mdns: false,
             relay_sources: vec![source],
             gateway_persist: false,
-            gateway_idle_timeout_secs: 30,
+            gateway_idle_timeout_secs: Some(30),
             semantic_search_enabled: false,
             daemon: false,
             pidfile: None,
@@ -822,7 +888,7 @@ mod tests {
             discover_mdns: false,
             relay_sources: Vec::new(),
             gateway_persist: false,
-            gateway_idle_timeout_secs: 30,
+            gateway_idle_timeout_secs: Some(30),
             semantic_search_enabled: false,
             daemon: false,
             pidfile: None,
@@ -882,7 +948,7 @@ mod tests {
             discover_mdns: false,
             relay_sources: Vec::new(),
             gateway_persist: false,
-            gateway_idle_timeout_secs: 1,
+            gateway_idle_timeout_secs: Some(1),
             semantic_search_enabled: false,
             daemon: false,
             pidfile: None,
@@ -962,7 +1028,7 @@ mod tests {
             discover_mdns: false,
             relay_sources: Vec::new(),
             gateway_persist: false,
-            gateway_idle_timeout_secs: 30,
+            gateway_idle_timeout_secs: Some(30),
             semantic_search_enabled: false,
             daemon: false,
             pidfile: None,
@@ -987,7 +1053,7 @@ mod tests {
             discover_mdns: false,
             relay_sources: Vec::new(),
             gateway_persist: false,
-            gateway_idle_timeout_secs: 30,
+            gateway_idle_timeout_secs: Some(30),
             semantic_search_enabled: false,
             daemon: false,
             pidfile: Some(std::path::PathBuf::from("/tmp/gw.pid")),
@@ -1014,7 +1080,7 @@ mod tests {
             discover_mdns: false,
             relay_sources: Vec::new(),
             gateway_persist: false,
-            gateway_idle_timeout_secs: 30,
+            gateway_idle_timeout_secs: Some(30),
             semantic_search_enabled: false,
             daemon: true,
             pidfile: None, // no pidfile → restart must fail
@@ -1027,5 +1093,207 @@ mod tests {
             err.to_string().contains("--restart requires --pidfile"),
             "error must mention --pidfile: {err}"
         );
+    }
+
+    /// A host whose MCP endpoint answers the test's `ping` `delay` after it
+    /// arrives. The returned `Notify` fires once the host has the ping. Other
+    /// requests, such as the gateway's own `tools/list`, are answered at once.
+    async fn spawn_slow_host(
+        delay: std::time::Duration,
+    ) -> (u16, std::sync::Arc<tokio::sync::Notify>) {
+        let received = std::sync::Arc::new(tokio::sync::Notify::new());
+        let notify = received.clone();
+        let host = axum::Router::new()
+            .route(
+                "/v1/readyz",
+                axum::routing::get(|| async {
+                    axum::Json(json!({"process": true, "dispatcher": true, "dcc": true}))
+                }),
+            )
+            .route(
+                "/mcp",
+                axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+                    let notify = notify.clone();
+                    async move {
+                        if request["method"] != "ping" {
+                            return axum::Json(
+                                json!({"jsonrpc": "2.0", "id": request["id"], "result": {"tools": []}}),
+                            );
+                        }
+                        notify.notify_one();
+                        tokio::time::sleep(delay).await;
+                        axum::Json(json!({"jsonrpc": "2.0", "id": 1, "result": {"done": true}}))
+                    }
+                }),
+            );
+        let host_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host_port = host_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(host_listener, host).await;
+        });
+        (host_port, received)
+    }
+
+    /// Start the daemon's gateway on a runtime of its own that is dropped
+    /// once `stop_gateway` returns, as the process exits after `run`. Send on
+    /// the returned channel to stop it.
+    async fn spawn_daemon(
+        registry_dir: &std::path::Path,
+        gw_port: u16,
+    ) -> (
+        std::sync::Arc<FileRegistry>,
+        tokio::sync::oneshot::Sender<()>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let args = GatewayArgs {
+            host: "127.0.0.1".to_string(),
+            port: gw_port,
+            name: Some("standalone-daemon-drain".to_string()),
+            remote_host: "127.0.0.1".to_string(),
+            remote_port: 0,
+            registry_dir: Some(registry_dir.to_path_buf()),
+            no_admin: true,
+            admin_path: "/admin".to_string(),
+            stale_timeout_secs: 30,
+            #[cfg(feature = "mdns")]
+            discover_mdns: false,
+            relay_sources: Vec::new(),
+            gateway_persist: false,
+            gateway_idle_timeout_secs: Some(30),
+            semantic_search_enabled: false,
+            daemon: false,
+            pidfile: None,
+            restart: false,
+        };
+        let (registry_tx, registry_rx) = tokio::sync::oneshot::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let daemon = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let runner = GatewayRunner::new(build_gateway_config(&args, "drain")).unwrap();
+                let mut outcome = runner.run_election().await.unwrap();
+                assert!(outcome.is_gateway);
+                let _ = registry_tx.send(runner.registry.clone());
+                let _ = stop_rx.await;
+                stop_gateway(&runner, &mut outcome).await;
+            });
+        });
+        let registry = registry_rx.await.expect("the daemon must start");
+        (registry, stop_tx, daemon)
+    }
+
+    /// Register a host and start a call to it through the daemon.
+    async fn start_call(
+        registry: &std::sync::Arc<FileRegistry>,
+        gw_port: u16,
+        host_port: u16,
+    ) -> tokio::task::JoinHandle<reqwest::Result<String>> {
+        let entry = ServiceEntry::new("blender", "127.0.0.1", host_port);
+        let instance_id = entry.instance_id;
+        registry.register_async(entry).await.unwrap();
+        tokio::spawn(async move {
+            reqwest::Client::new()
+                .post(format!("http://127.0.0.1:{gw_port}/mcp/{instance_id}"))
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .body(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+                .send()
+                .await?
+                .text()
+                .await
+        })
+    }
+
+    /// On Unix, `gateway stop` and `gateway restart` send the daemon a
+    /// termination signal. A call already in flight must still be answered
+    /// before the process exits, and meanwhile the sentinel says the gateway
+    /// is shutting down.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopping_the_daemon_answers_an_in_flight_call_before_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let gw_port = ephemeral_port();
+        // Longer than the registry lock timeout (2 s), which bounds the
+        // status write, so the status shows while the call is in flight.
+        let (host_port, received) = spawn_slow_host(std::time::Duration::from_secs(3)).await;
+        let (registry, stop_tx, daemon) = spawn_daemon(dir.path(), gw_port).await;
+        let call = start_call(&registry, gw_port, host_port).await;
+        received.notified().await;
+
+        let _ = stop_tx.send(());
+        let sentinel_status = |registry: &std::sync::Arc<FileRegistry>| {
+            registry
+                .list_all()
+                .into_iter()
+                .find(|entry| entry.dcc_type == GATEWAY_SENTINEL_DCC_TYPE)
+                .map(|entry| entry.status)
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+        while sentinel_status(&registry) != Some(ServiceStatus::ShuttingDown) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the sentinel must say the gateway is shutting down while it drains"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(!call.is_finished(), "the call must still be in flight");
+        let body = call
+            .await
+            .unwrap()
+            .expect("the in-flight call must be answered before the daemon exits");
+        assert!(body.contains(r#""done":true"#), "unexpected body: {body}");
+        tokio::task::spawn_blocking(move || daemon.join())
+            .await
+            .unwrap()
+            .expect("the daemon thread must exit cleanly");
+        assert_eq!(sentinel_status(&registry), None, "the sentinel must go");
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", gw_port)).is_err(),
+            "the stopped daemon must release its port"
+        );
+    }
+
+    /// A stopping daemon refuses new calls at once, before its registry write,
+    /// which can wait on the registry lock while a backend heartbeat holds it.
+    /// A call already in flight still finishes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopping_the_daemon_refuses_new_calls_while_the_registry_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let gw_port = ephemeral_port();
+        let (host_port, received) = spawn_slow_host(std::time::Duration::from_millis(1500)).await;
+        let (registry, stop_tx, daemon) = spawn_daemon(dir.path(), gw_port).await;
+        let call = start_call(&registry, gw_port, host_port).await;
+        received.notified().await;
+
+        // Hold the registry lock the way a writing process does.
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.path().join("services.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        let _ = stop_tx.send(());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::net::TcpStream::connect(("127.0.0.1", gw_port)).is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a stopping daemon must refuse new calls while the registry is locked"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        lock.unlock().unwrap();
+
+        let body = call
+            .await
+            .unwrap()
+            .expect("the in-flight call must be answered before the daemon exits");
+        assert!(body.contains(r#""done":true"#), "unexpected body: {body}");
+        tokio::task::spawn_blocking(move || daemon.join())
+            .await
+            .unwrap()
+            .expect("the daemon thread must exit cleanly");
     }
 }

@@ -1219,6 +1219,7 @@ async fn gateway_yield_missing_challenger_is_structured_optional_capability() {
     let (status, body) = response_json(
         handle_gateway_yield(
             State(test_gateway_state("1.2.3")),
+            None,
             axum::body::Bytes::from_static(b"{}"),
         )
         .await,
@@ -1237,6 +1238,7 @@ async fn gateway_yield_same_version_is_structured_optional_capability() {
     let (status, body) = response_json(
         handle_gateway_yield(
             State(test_gateway_state("1.2.3")),
+            None,
             axum::body::Bytes::from_static(br#"{"challenger_version":"1.2.3"}"#),
         )
         .await,
@@ -1254,6 +1256,7 @@ async fn gateway_yield_newer_challenger_still_accepts() {
     let (status, body) = response_json(
         handle_gateway_yield(
             State(test_gateway_state("1.2.3")),
+            None,
             axum::body::Bytes::from_static(br#"{"challenger_version":"1.2.4"}"#),
         )
         .await,
@@ -1283,6 +1286,7 @@ async fn gateway_yield_broadcasts_handoff_and_marks_sentinel_shutting_down() {
     let (status, body) = response_json(
         handle_gateway_yield(
             State(gs.clone()),
+            Some(Extension(sentinel_key.clone())),
             axum::body::Bytes::from_static(
                 br#"{"challenger_version":"1.2.4","suggested_successor":"peer-123"}"#,
             ),
@@ -1307,10 +1311,16 @@ async fn gateway_yield_broadcasts_handoff_and_marks_sentinel_shutting_down() {
     assert_eq!(event["params"]["endpoint_after_handoff_will_be_same"], true);
     assert!(event["params"]["deadline_unix_secs"].as_f64().unwrap() > 0.0);
 
+    // The sentinel is marked after the answer, while the gateway drains.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while gs.registry.get(&sentinel_key).map(|entry| entry.status)
+        != Some(ServiceStatus::ShuttingDown)
     {
-        let registry = &gs.registry;
-        let updated = registry.get(&sentinel_key).unwrap();
-        assert_eq!(updated.status, ServiceStatus::ShuttingDown);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the sentinel must be marked shutting down"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
     let events = gs.event_log.recent_events(1);
@@ -1326,6 +1336,52 @@ async fn gateway_yield_broadcasts_handoff_and_marks_sentinel_shutting_down() {
             .unwrap_or_default()
             .contains("challenger_version=1.2.4")
     );
+}
+
+/// A yield stops the listeners and is answered at once; the announcement's
+/// registry write, which can wait on the registry lock while another process
+/// holds it, finishes afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_yield_answers_before_the_registry_write() {
+    let gs = test_gateway_state("1.2.3");
+    let mut sentinel = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", 19765);
+    sentinel.version = Some("1.2.3".to_string());
+    let sentinel_key = sentinel.key();
+    gs.registry.register(sentinel).unwrap();
+    let yielded = gs.yield_tx.subscribe();
+
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(gs.registry.registry_dir().join("services.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let response = tokio::time::timeout(
+        Duration::from_millis(500),
+        handle_gateway_yield(
+            State(gs.clone()),
+            Some(Extension(sentinel_key.clone())),
+            axum::body::Bytes::from_static(br#"{"challenger_version":"1.2.4"}"#),
+        ),
+    )
+    .await
+    .expect("the yield must be answered without waiting for the registry lock");
+    assert!(*yielded.borrow(), "the listeners must already be stopping");
+    let (status, _) = response_json(response).await;
+    assert_eq!(status, StatusCode::OK);
+    lock.unlock().unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while gs.registry.get(&sentinel_key).map(|entry| entry.status)
+        != Some(ServiceStatus::ShuttingDown)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the sentinel must be marked once the registry is free"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]

@@ -6,6 +6,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -1740,3 +1741,12 @@ def test_ensure_gateway_daemon_handles_version_takeover_health(monkeypatch, tmp_
     )
     assert result["ok"] is True
     assert result["reason"] == "already_healthy"
+
+
+def test_auto_ensure_idle_timeout_matches_the_rust_default():
+    """The guardian starts the gateway with the same idle timeout as the Rust hosts."""
+    source = Path(__file__).resolve().parents[1] / "crates/meshy-dcc-gateway/src/gateway/idle_timeout.rs"
+    match = re.search(r"pub const AUTO_ENSURE_DEFAULT: u64 = (\d+);", source.read_text(encoding="utf-8"))
+    assert match is not None
+    assert int(match.group(1)) == 300
+    assert gg._AUTO_ENSURE_GATEWAY_IDLE_TIMEOUT_DEFAULT == 300

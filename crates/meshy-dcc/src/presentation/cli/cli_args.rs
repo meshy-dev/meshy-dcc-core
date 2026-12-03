@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, anyhow};
 use clap::Subcommand;
+use meshy_dcc_gateway::gateway::idle_timeout;
 use serde_json::{Map, Value};
 
 use crate::domain::rest::LoadSkillRequest;
@@ -482,7 +483,8 @@ pub(crate) struct GatewayStartArgs {
     /// Remote/LAN gateway port; 0 (the default) disables it.
     #[arg(long, default_value = "0")]
     pub(crate) remote_port: u16,
-    #[arg(long, default_value = "0")]
+    /// A gateway started this way stays up without hosts (default `0`).
+    #[arg(long, default_value_t = idle_timeout::CLI_DAEMON_START_DEFAULT)]
     pub(crate) gateway_idle_timeout_secs: u64,
     #[arg(long)]
     pub(crate) gateway_bin: Option<PathBuf>,

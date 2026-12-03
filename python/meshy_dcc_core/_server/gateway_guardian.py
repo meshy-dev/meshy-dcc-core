@@ -43,6 +43,8 @@ logger = logging.getLogger(__name__)
 
 _LAUNCH_LOCK = "gateway-launch.lock"
 _LAUNCH_LOCK_STALE_SECS_DEFAULT = 30.0
+# Idle timeout of a gateway a host process starts; the same value as
+# AUTO_ENSURE_DEFAULT in crates/meshy-dcc-gateway/src/gateway/idle_timeout.rs.
 _AUTO_ENSURE_GATEWAY_IDLE_TIMEOUT_DEFAULT = 300
 
 

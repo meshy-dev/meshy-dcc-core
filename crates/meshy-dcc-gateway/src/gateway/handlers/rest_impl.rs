@@ -3,6 +3,8 @@ use super::*;
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::Extension;
+
 use crate::gateway::admin::trace::{AgentContext, TraceContext};
 use crate::gateway::agent_telemetry::{
     AgentWorkflowEvent, error_kind_from_text, policy_reason_from_value,
@@ -17,12 +19,14 @@ use crate::gateway::capability_service::{
 };
 use crate::gateway::response_codec::{compact_call_batch_payload, compact_describe_payload};
 use crate::gateway::search_telemetry::{SearchTelemetryInput, search_id_from_payload};
-use meshy_dcc_transport::discovery::types::{GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry};
+use meshy_dcc_transport::discovery::types::{GATEWAY_SENTINEL_DCC_TYPE, ServiceKey};
 
 use super::rest_support::*;
 use super::rest_trace::*;
 
-const GATEWAY_HANDOFF_GRACE: Duration = Duration::from_secs(5);
+/// The grace announced to clients is the window a stepping-down gateway
+/// gives the requests it already accepted.
+const GATEWAY_HANDOFF_GRACE: Duration = crate::gateway::idle_timeout::DRAIN_GRACE;
 
 #[derive(Debug, Deserialize)]
 pub struct DccInstanceDescribeQuery {
@@ -39,6 +43,7 @@ pub async fn handle_health() -> impl IntoResponse {
 /// `POST /gateway/yield` — ask this gateway to voluntarily release its port.
 pub async fn handle_gateway_yield(
     State(gs): State<GatewayState>,
+    sentinel: Option<Extension<ServiceKey>>,
     body: axum::body::Bytes,
 ) -> Response {
     #[derive(Deserialize)]
@@ -80,14 +85,33 @@ pub async fn handle_gateway_yield(
             reason = %reason,
             "Gateway yield requested — initiating graceful handoff"
         );
+        // Close admission immediately and notify subscribers during the drain.
+        // The response does not wait for the registry's write lock.
+        let _ = gs.yield_tx.send(true);
         announce_gateway_handoff(
             &gs,
+            sentinel.as_ref().map(|Extension(key)| key),
             &challenger_version,
             reason,
             request.suggested_successor.as_deref(),
         )
         .await;
-        let _ = gs.yield_tx.send(true);
+        if let Some(Extension(key)) = sentinel {
+            let registry = gs.registry.clone();
+            tokio::spawn(async move {
+                let instance_id = key.instance_id;
+                if let Err(err) = registry
+                    .update_status_async(key, ServiceStatus::ShuttingDown)
+                    .await
+                {
+                    tracing::warn!(
+                        error = %err,
+                        instance_id = %instance_id,
+                        "Failed to mark gateway sentinel as shutting down"
+                    );
+                }
+            });
+        }
         Json(json!({
             "ok": true,
             "handoff": true,
@@ -111,16 +135,15 @@ pub async fn handle_gateway_yield(
 
 async fn announce_gateway_handoff(
     gs: &GatewayState,
+    sentinel: Option<&ServiceKey>,
     challenger_version: &str,
     reason: &str,
     suggested_successor: Option<&str>,
 ) {
     let issued = SystemTime::now();
     let deadline = issued + GATEWAY_HANDOFF_GRACE;
-    let sentinel = mark_active_gateway_sentinel_shutting_down(gs).await;
     let from_instance_id = sentinel
-        .as_ref()
-        .map(|entry| entry.instance_id.to_string())
+        .map(|key| key.instance_id.to_string())
         .unwrap_or_else(|| "unknown".to_string());
     let in_flight_calls = gs.pending_calls.read().await.len();
     let subscribed_clients = gs.events_tx.receiver_count();
@@ -157,62 +180,6 @@ async fn announce_gateway_handoff(
     if gs.events_tx.receiver_count() > 0 {
         let _ = gs.events_tx.send(notification.to_string());
     }
-}
-
-async fn mark_active_gateway_sentinel_shutting_down(gs: &GatewayState) -> Option<ServiceEntry> {
-    let sentinel = {
-        select_active_gateway_sentinel(
-            gs.registry
-                .list_instances_async(GATEWAY_SENTINEL_DCC_TYPE.to_string())
-                .await
-                .unwrap_or_default(),
-            &gs.own_host,
-            gs.own_port,
-        )
-    }?;
-    let key = sentinel.key();
-    {
-        if let Err(err) = gs
-            .registry
-            .update_status_async(key, ServiceStatus::ShuttingDown)
-            .await
-        {
-            tracing::warn!(
-                error = %err,
-                instance_id = %sentinel.instance_id,
-                "Failed to mark gateway sentinel as shutting down"
-            );
-            return Some(sentinel);
-        }
-    }
-    let mut updated = sentinel;
-    updated.status = ServiceStatus::ShuttingDown;
-    Some(updated)
-}
-
-fn select_active_gateway_sentinel(
-    sentinels: Vec<ServiceEntry>,
-    own_host: &str,
-    own_port: u16,
-) -> Option<ServiceEntry> {
-    sentinels
-        .iter()
-        .find(|entry| {
-            entry.host == own_host
-                && entry.port == own_port
-                && entry
-                    .metadata
-                    .get("gateway_role")
-                    .is_some_and(|role| role == "active")
-        })
-        .cloned()
-        .or_else(|| {
-            sentinels
-                .iter()
-                .find(|entry| entry.host == own_host && entry.port == own_port)
-                .cloned()
-        })
-        .or_else(|| sentinels.into_iter().next())
 }
 
 fn unix_secs(time: SystemTime) -> f64 {
