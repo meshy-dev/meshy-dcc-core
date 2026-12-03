@@ -4,10 +4,8 @@
 //! into its own trace/audit types.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{
-    Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel,
-};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -377,7 +375,7 @@ impl GatewayAdminSqliteReader {
     }
 }
 
-/// Longest [`GatewayAdminSqliteLane::flush`] waits, queueing included.
+/// Longest [`GatewayAdminSqliteLane::flush`] waits for the writer to catch up.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A lane logs a flush timeout at most once per this interval.
@@ -409,21 +407,108 @@ enum PersistMsg {
     FeedbackReportJson(String),
     /// #2297-A3: Repeat-counter bump (JSON-serialized ScriptPromotionBumpJson).
     ScriptPromotionBumpJson(String),
-    /// Read-after-write barrier: acknowledged once every earlier message is applied.
-    Flush(Sender<()>),
+}
+
+/// The sending side of the write queue. `accepted` counts the messages the
+/// queue took; it changes only under this mutex, together with the send, so
+/// message `n` in queue order is accepted write number `n`.
+struct WriteQueue {
+    tx: Option<SyncSender<PersistMsg>>,
+    accepted: u64,
+}
+
+#[derive(Default)]
+struct WriteProgressState {
+    /// Messages the writer thread has handled (written, or dropped after an
+    /// error), in queue order.
+    applied: u64,
+    /// The writer thread has exited; `applied` will not move again.
+    stopped: bool,
+    /// Messages the writer thread has taken off the queue.
+    #[cfg(test)]
+    taken: u64,
+}
+
+/// How far the writer thread has got, for [`GatewayAdminSqliteLane::flush`]
+/// to wait on without putting anything in the write queue.
+#[derive(Default)]
+struct WriteProgress {
+    state: Mutex<WriteProgressState>,
+    changed: Condvar,
+}
+
+enum CatchUp {
+    Reached,
+    TimedOut { pending: u64 },
+    Stopped,
+}
+
+impl WriteProgress {
+    fn advance(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.applied += 1;
+        }
+        self.changed.notify_all();
+    }
+
+    #[cfg(test)]
+    fn take(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.taken += 1;
+        }
+        self.changed.notify_all();
+    }
+
+    fn stop(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.stopped = true;
+        }
+        self.changed.notify_all();
+    }
+
+    /// Wait until the writer has handled `target` messages.
+    fn wait_for(&self, target: u64, timeout: Duration) -> CatchUp {
+        let Ok(state) = self.state.lock() else {
+            return CatchUp::Stopped;
+        };
+        let Ok((state, _)) = self.changed.wait_timeout_while(state, timeout, |state| {
+            state.applied < target && !state.stopped
+        }) else {
+            return CatchUp::Stopped;
+        };
+        if state.stopped {
+            CatchUp::Stopped
+        } else if state.applied >= target {
+            CatchUp::Reached
+        } else {
+            CatchUp::TimedOut {
+                pending: target - state.applied,
+            }
+        }
+    }
+}
+
+/// Marks the writer stopped however its thread ends, panics included.
+struct StopOnExit(Arc<WriteProgress>);
+
+impl Drop for StopOnExit {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
 }
 
 struct LaneShared {
     reader: GatewayAdminSqliteReader,
-    tx: Mutex<Option<SyncSender<PersistMsg>>>,
+    queue: Mutex<WriteQueue>,
+    progress: Arc<WriteProgress>,
     join: Mutex<Option<JoinHandle<()>>>,
     last_flush_warning: Mutex<Option<Instant>>,
 }
 
 impl Drop for LaneShared {
     fn drop(&mut self) {
-        if let Ok(mut g) = self.tx.lock() {
-            g.take();
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.tx.take();
         }
         if let Ok(mut jg) = self.join.lock()
             && let Some(j) = jg.take()
@@ -449,16 +534,25 @@ impl GatewayAdminSqliteLane {
         }
 
         let (tx, rx) = sync_channel::<PersistMsg>(QUEUE_CAPACITY);
+        let progress = Arc::new(WriteProgress::default());
         let path_thread = path.clone();
+        let progress_thread = StopOnExit(progress.clone());
         let join = std::thread::Builder::new()
             .name("meshy-dcc-admin-sqlite".into())
-            .spawn(move || writer_main(path_thread, retention_days, rx))
+            .spawn(move || {
+                writer_main(path_thread, retention_days, rx, &progress_thread.0);
+                drop(progress_thread);
+            })
             .map_err(|e| e.to_string())?;
 
         Ok(Self {
             inner: Arc::new(LaneShared {
                 reader: GatewayAdminSqliteReader::new(path),
-                tx: Mutex::new(Some(tx)),
+                queue: Mutex::new(WriteQueue {
+                    tx: Some(tx),
+                    accepted: 0,
+                }),
+                progress,
                 join: Mutex::new(Some(join)),
                 last_flush_warning: Mutex::new(None),
             }),
@@ -471,54 +565,49 @@ impl GatewayAdminSqliteLane {
     }
 
     pub fn try_persist_trace_json(&self, trace_json: &str) {
-        if let Ok(g) = self.inner.tx.lock()
-            && let Some(tx) = g.as_ref()
-        {
-            let _ = tx.try_send(PersistMsg::TraceJson(trace_json.to_owned()));
-        }
+        let _ = self.enqueue(PersistMsg::TraceJson(trace_json.to_owned()));
     }
 
-    /// Block until every write queued before this call is visible to readers.
-    ///
-    /// The `try_persist_*` helpers are fire-and-forget, so a read that must
-    /// see a row the caller just queued calls this first. Returns `false`
-    /// when the writer thread is gone, or when five seconds pass before the
-    /// barrier is queued and applied (for example while the queue is full or
-    /// the database is locked); the caller then reads whatever is already on
-    /// disk. A timeout is logged as a warning, at most once a minute.
-    #[must_use]
-    pub fn flush(&self) -> bool {
-        let Some(tx) = self.inner.tx.lock().ok().and_then(|g| g.as_ref().cloned()) else {
+    /// Queue `msg` for the writer thread without blocking; `false` when the
+    /// queue is full or the writer is gone and the write was dropped.
+    fn enqueue(&self, msg: PersistMsg) -> bool {
+        let Ok(mut queue) = self.inner.queue.lock() else {
             return false;
         };
-        let deadline = Instant::now() + FLUSH_TIMEOUT;
-        let (ack_tx, ack_rx) = channel();
-        let mut msg = PersistMsg::Flush(ack_tx);
-        loop {
-            match tx.try_send(msg) {
-                Ok(()) => break,
-                Err(TrySendError::Full(back)) => {
-                    if Instant::now() >= deadline {
-                        self.warn_flush_timeout("the write queue stayed full");
-                        return false;
-                    }
-                    msg = back;
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(TrySendError::Disconnected(_)) => return false,
-            }
+        let accepted = queue.tx.as_ref().is_some_and(|tx| tx.try_send(msg).is_ok());
+        if accepted {
+            queue.accepted += 1;
         }
-        match ack_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(()) => true,
-            Err(RecvTimeoutError::Timeout) => {
-                self.warn_flush_timeout("the writer did not reach the barrier");
+        accepted
+    }
+
+    /// Block until the writer thread has handled every write queued before
+    /// this call: written it, or dropped it after a database error.
+    ///
+    /// The `try_persist_*` helpers are fire-and-forget, so a read that must
+    /// see a row the caller just queued calls this first. It puts nothing in
+    /// the write queue, so a waiting read never takes room from a write.
+    /// Returns `false` when the writer thread is gone, or when it has not
+    /// caught up within five seconds (for example while the database is
+    /// locked); the caller then reads whatever is already on disk. A timeout
+    /// is logged as a warning, at most once a minute.
+    #[must_use]
+    pub fn flush(&self) -> bool {
+        let target = match self.inner.queue.lock() {
+            Ok(queue) if queue.tx.is_some() => queue.accepted,
+            _ => return false,
+        };
+        match self.inner.progress.wait_for(target, FLUSH_TIMEOUT) {
+            CatchUp::Reached => true,
+            CatchUp::TimedOut { pending } => {
+                self.warn_flush_timeout(pending);
                 false
             }
-            Err(RecvTimeoutError::Disconnected) => false,
+            CatchUp::Stopped => false,
         }
     }
 
-    fn warn_flush_timeout(&self, cause: &'static str) {
+    fn warn_flush_timeout(&self, pending: u64) {
         let now = Instant::now();
         if let Ok(mut last) = self.inner.last_flush_warning.lock() {
             if last.is_some_and(|at| now.duration_since(at) < FLUSH_WARN_INTERVAL) {
@@ -528,49 +617,25 @@ impl GatewayAdminSqliteLane {
         }
         tracing::warn!(
             timeout_secs = FLUSH_TIMEOUT.as_secs(),
-            cause,
+            pending,
             "admin sqlite: flush timed out; reading the rows already on disk, recent writes may be missing"
         );
     }
 
     pub fn try_persist_audit_json(&self, audit_json: &str) {
-        if let Ok(g) = self.inner.tx.lock()
-            && let Some(tx) = g.as_ref()
-        {
-            let _ = tx.try_send(PersistMsg::AuditJson(audit_json.to_owned()));
-        }
+        let _ = self.enqueue(PersistMsg::AuditJson(audit_json.to_owned()));
     }
 
     pub fn try_persist_deregistered_instance_json(&self, json: &str) {
-        if let Ok(g) = self.inner.tx.lock()
-            && let Some(tx) = g.as_ref()
-        {
-            let _ = tx.try_send(PersistMsg::DeregisteredInstanceJson(json.to_owned()));
-        }
+        let _ = self.enqueue(PersistMsg::DeregisteredInstanceJson(json.to_owned()));
     }
 
     pub fn try_add_skill_path(&self, path: String) -> bool {
-        self.inner
-            .tx
-            .lock()
-            .ok()
-            .and_then(|g| {
-                g.as_ref()
-                    .map(|tx| tx.try_send(PersistMsg::AddSkillPath(path)).is_ok())
-            })
-            .unwrap_or(false)
+        self.enqueue(PersistMsg::AddSkillPath(path))
     }
 
     pub fn try_delete_skill_path(&self, id: i64) -> bool {
-        self.inner
-            .tx
-            .lock()
-            .ok()
-            .and_then(|g| {
-                g.as_ref()
-                    .map(|tx| tx.try_send(PersistMsg::DeleteSkillPath(id)).is_ok())
-            })
-            .unwrap_or(false)
+        self.enqueue(PersistMsg::DeleteSkillPath(id))
     }
 
     pub fn try_delete_agent_memory(
@@ -581,59 +646,33 @@ impl GatewayAdminSqliteLane {
         session_id: Option<String>,
         key_prefix: Option<String>,
     ) -> bool {
-        self.inner
-            .tx
-            .lock()
-            .ok()
-            .and_then(|g| {
-                g.as_ref().map(|tx| {
-                    tx.try_send(PersistMsg::DeleteAgentMemory {
-                        id,
-                        layer,
-                        dcc_name,
-                        session_id,
-                        key_prefix,
-                    })
-                    .is_ok()
-                })
-            })
-            .unwrap_or(false)
+        self.enqueue(PersistMsg::DeleteAgentMemory {
+            id,
+            layer,
+            dcc_name,
+            session_id,
+            key_prefix,
+        })
     }
 
     /// PIP-2751: Persist a structured tool-call event.
     pub fn try_persist_tool_call_event_json(&self, json: &str) {
-        if let Ok(g) = self.inner.tx.lock()
-            && let Some(tx) = g.as_ref()
-        {
-            let _ = tx.try_send(PersistMsg::ToolCallEventJson(json.to_owned()));
-        }
+        let _ = self.enqueue(PersistMsg::ToolCallEventJson(json.to_owned()));
     }
 
     /// PIP-2751: Upsert a session record.
     pub fn try_upsert_session_json(&self, json: &str) {
-        if let Ok(g) = self.inner.tx.lock()
-            && let Some(tx) = g.as_ref()
-        {
-            let _ = tx.try_send(PersistMsg::SessionUpsertJson(json.to_owned()));
-        }
+        let _ = self.enqueue(PersistMsg::SessionUpsertJson(json.to_owned()));
     }
 
     /// PIP-2751: Persist a session lifecycle event.
     pub fn try_persist_session_event_json(&self, json: &str) {
-        if let Ok(g) = self.inner.tx.lock()
-            && let Some(tx) = g.as_ref()
-        {
-            let _ = tx.try_send(PersistMsg::SessionEventJson(json.to_owned()));
-        }
+        let _ = self.enqueue(PersistMsg::SessionEventJson(json.to_owned()));
     }
 
     /// #2253-E1: Persist an agent feedback report.
     pub fn try_persist_feedback_report_json(&self, json: &str) {
-        if let Ok(g) = self.inner.tx.lock()
-            && let Some(tx) = g.as_ref()
-        {
-            let _ = tx.try_send(PersistMsg::FeedbackReportJson(json.to_owned()));
-        }
+        let _ = self.enqueue(PersistMsg::FeedbackReportJson(json.to_owned()));
     }
 
     /// #2297-A3: Record one repeat observation of a materialised script.
@@ -641,11 +680,7 @@ impl GatewayAdminSqliteLane {
     /// Fire-and-forget: the bump is applied by the writer thread, so the
     /// caller must not block on the resulting count.
     pub fn try_bump_script_promotion_counter_json(&self, json: &str) {
-        if let Ok(g) = self.inner.tx.lock()
-            && let Some(tx) = g.as_ref()
-        {
-            let _ = tx.try_send(PersistMsg::ScriptPromotionBumpJson(json.to_owned()));
-        }
+        let _ = self.enqueue(PersistMsg::ScriptPromotionBumpJson(json.to_owned()));
     }
 
     /// Insert or collapse one feedback report and return the resulting row.
@@ -690,7 +725,12 @@ impl GatewayAdminSqliteLane {
     }
 }
 
-fn writer_main(path: PathBuf, retention_days: u32, rx: Receiver<PersistMsg>) {
+fn writer_main(
+    path: PathBuf,
+    retention_days: u32,
+    rx: Receiver<PersistMsg>,
+    progress: &WriteProgress,
+) {
     let Ok(mut conn) = Connection::open(&path) else {
         tracing::error!(path = %path.display(), "admin sqlite writer: failed to open DB");
         return;
@@ -698,6 +738,8 @@ fn writer_main(path: PathBuf, retention_days: u32, rx: Receiver<PersistMsg>) {
     let _ = conn.execute_batch(SCHEMA);
     let mut n: u64 = 0;
     while let Ok(msg) = rx.recv() {
+        #[cfg(test)]
+        progress.take();
         match msg {
             PersistMsg::TraceJson(json) => {
                 if let Ok(meta) = serde_json::from_str::<TraceInsertMeta>(&json) {
@@ -863,11 +905,8 @@ fn writer_main(path: PathBuf, retention_days: u32, rx: Receiver<PersistMsg>) {
                     tracing::debug!(error = %e, "admin sqlite: script promotion bump failed");
                 }
             }
-            PersistMsg::Flush(ack) => {
-                let _ = ack.send(());
-                continue;
-            }
         }
+        progress.advance();
         n += 1;
         if n.is_multiple_of(128) {
             prune_old_rows(&mut conn, retention_days);
@@ -984,6 +1023,7 @@ fn sqlite_like_prefix(value: &str) -> String {
 #[cfg(all(test, feature = "gateway-admin-sqlite"))]
 mod tests {
     use super::*;
+    use std::sync::mpsc::channel;
     use tempfile::tempdir;
 
     #[test]
@@ -1083,6 +1123,97 @@ mod tests {
         }
         assert_gave_up_at_the_deadline(timed_flush(&lane));
         drop(lock);
+    }
+
+    /// Lock the database, queue `blocked` rows the writer stalls on (about
+    /// 5 s each), and fill the queue until only `free` slots are left.
+    fn stall_writer(
+        lane: &GatewayAdminSqliteLane,
+        db: &Path,
+        blocked: usize,
+        free: usize,
+    ) -> Connection {
+        let lock = lock_database(db);
+        for i in 0..blocked {
+            lane.try_persist_trace_json(&trace_json(&format!("blocked-{i}")));
+        }
+        // Wait until the writer holds the first row and waits on the lock, so
+        // the rest of the queue is exactly what this helper fills.
+        let progress = &lane.inner.progress;
+        let state = progress.state.lock().unwrap();
+        let (_state, waited) = progress
+            .changed
+            .wait_timeout_while(state, Duration::from_secs(10), |state| state.taken < 1)
+            .unwrap();
+        assert!(!waited.timed_out(), "the writer never took the first row");
+        for _ in 0..QUEUE_CAPACITY - (blocked - 1) - free {
+            lane.try_persist_trace_json("{}");
+        }
+        lock
+    }
+
+    #[test]
+    fn a_waiting_flush_leaves_the_last_queue_slot_to_writes() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("last-slot.sqlite");
+        let lane = GatewayAdminSqliteLane::spawn(db.clone(), 30).expect("spawn");
+        assert!(lane.flush(), "the writer is running");
+        let lock = stall_writer(&lane, &db, 1, 1);
+
+        let waiting = {
+            let lane = lane.clone();
+            std::thread::spawn(move || lane.flush())
+        };
+        // Give the flush time to start waiting before the write arrives.
+        std::thread::sleep(Duration::from_millis(300));
+        lane.try_persist_trace_json(&trace_json("last-slot"));
+        drop(lock);
+
+        assert!(
+            waiting.join().unwrap(),
+            "the writer catches up once unlocked"
+        );
+        assert!(lane.flush());
+        assert!(
+            lane.reader().get_trace_json("last-slot").is_some(),
+            "the write that took the last free slot was dropped"
+        );
+    }
+
+    #[test]
+    fn flushes_that_time_out_on_a_stuck_writer_leave_the_queue_to_writes() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("polls.sqlite");
+        let lane = GatewayAdminSqliteLane::spawn(db.clone(), 30).expect("spawn");
+        assert!(lane.flush(), "the writer is running");
+        // Three stalled rows keep the writer busy past every flush deadline.
+        let free = 3;
+        let lock = stall_writer(&lane, &db, 3, free);
+
+        // Admin pages polling while the writer is stuck: every flush gives up.
+        let polls: Vec<_> = (0..free)
+            .map(|_| {
+                let lane = lane.clone();
+                std::thread::spawn(move || lane.flush())
+            })
+            .collect();
+        for poll in polls {
+            assert!(!poll.join().unwrap());
+        }
+
+        // The free slots are still there for real writes.
+        for i in 0..free {
+            lane.try_persist_trace_json(&trace_json(&format!("after-{i}")));
+        }
+        drop(lock);
+        assert!(lane.flush());
+        let reader = lane.reader();
+        for i in 0..free {
+            assert!(
+                reader.get_trace_json(&format!("after-{i}")).is_some(),
+                "write after-{i} was dropped"
+            );
+        }
     }
 
     #[test]
