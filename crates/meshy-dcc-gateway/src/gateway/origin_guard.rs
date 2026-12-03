@@ -57,6 +57,7 @@ fn listed(env: &str, value: &str) -> bool {
 }
 
 /// Whether `authority` (`host[:port]`) names this computer.
+#[cfg(feature = "admin")]
 pub(crate) fn is_loopback_authority(authority: &str) -> bool {
     is_loopback_name(&host_name(authority))
 }
