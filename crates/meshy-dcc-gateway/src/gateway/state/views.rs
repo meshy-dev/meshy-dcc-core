@@ -24,6 +24,7 @@ use meshy_dcc_transport::discovery::file_registry::FileRegistry;
 use meshy_dcc_transport::discovery::types::{
     GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry, ServiceStatus,
 };
+use uuid::Uuid;
 
 const ROLE_METADATA_KEY: &str = "meshy_dcc_role";
 const ROLE_PER_DCC_SIDECAR: &str = "per-dcc-sidecar";
@@ -135,7 +136,7 @@ impl<'a> DiscoveryState<'a> {
     pub fn live_instances(&self, registry: &FileRegistry) -> Vec<ServiceEntry> {
         self.live_instances_from(with_transition_rows(
             registry.list_all(),
-            transition_live_rows(registry.registry_dir()),
+            transition_rows(registry.registry_dir()),
         ))
     }
 
@@ -171,7 +172,7 @@ impl<'a> DiscoveryState<'a> {
     pub fn all_instances(&self, registry: &FileRegistry) -> Vec<ServiceEntry> {
         self.all_instances_from(with_transition_rows(
             registry.list_all(),
-            transition_live_rows(registry.registry_dir()),
+            transition_rows(registry.registry_dir()),
         ))
     }
 
@@ -199,7 +200,7 @@ impl<'a> DiscoveryState<'a> {
         registry: &FileRegistry,
     ) -> meshy_dcc_transport::TransportResult<(Vec<ServiceEntry>, usize)> {
         let (raw, evicted) = registry.read_alive()?;
-        let transition = transition_live_rows(registry.registry_dir());
+        let transition = transition_rows(registry.registry_dir());
         let raw = with_transition_rows(raw, transition.clone());
         let filtered = raw
             .into_iter()
@@ -294,13 +295,47 @@ impl<'a> DiscoveryState<'a> {
     }
 }
 
-/// [`transition_live_rows`] off the async runtime's worker threads.
-async fn transition_live_rows_async(registry_dir: &std::path::Path) -> Vec<ServiceEntry> {
+/// Health verdicts for rows read from the transition registry. The gateway
+/// only reads that registry, so the status the health task would write to a
+/// row of its own registry is kept here, keyed by instance.
+static TRANSITION_STATUS: std::sync::LazyLock<parking_lot::Mutex<HashMap<Uuid, ServiceStatus>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Record the health task's latest verdict for a transition-registry row.
+pub(crate) fn set_transition_status(instance_id: Uuid, status: ServiceStatus) {
+    TRANSITION_STATUS.lock().insert(instance_id, status);
+}
+
+/// Forget verdicts for instances no longer in the transition registry.
+pub(crate) fn retain_transition_statuses(live: &HashSet<Uuid>) {
+    TRANSITION_STATUS.lock().retain(|id, _| live.contains(id));
+}
+
+fn with_transition_status(mut rows: Vec<ServiceEntry>) -> Vec<ServiceEntry> {
+    let statuses = TRANSITION_STATUS.lock();
+    for row in &mut rows {
+        if let Some(status) = statuses.get(&row.instance_id) {
+            row.status = *status;
+        }
+    }
+    rows
+}
+
+/// Live rows of the transition registry of `registry_dir`, with the health
+/// task's verdicts applied.
+fn transition_rows(registry_dir: &std::path::Path) -> Vec<ServiceEntry> {
+    with_transition_status(transition_live_rows(registry_dir))
+}
+
+/// [`transition_rows`] off the async runtime's worker threads.
+pub(crate) async fn transition_live_rows_async(
+    registry_dir: &std::path::Path,
+) -> Vec<ServiceEntry> {
     if meshy_dcc_paths::transition_registry_dir(registry_dir).is_none() {
         return Vec::new();
     }
     let registry_dir = registry_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || transition_live_rows(&registry_dir))
+    tokio::task::spawn_blocking(move || transition_rows(&registry_dir))
         .await
         .unwrap_or_default()
 }

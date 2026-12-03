@@ -67,6 +67,6 @@ def test_relative_data_dir_is_rejected(clean_env: Path, monkeypatch: pytest.Monk
         runtime_lifecycle.default_registry_dir()
 
 
-def test_admin_db_fallback_uses_the_same_default(clean_env: Path) -> None:
+def test_admin_db_registry_fallback_follows_the_default_registry(clean_env: Path) -> None:
     resolved = admin_sqlite_lane.resolve_admin_db_path()
     assert resolved == clean_env / ".meshy-dcc" / "registry" / admin_sqlite_lane.GATEWAY_ADMIN_SQLITE_FILENAME

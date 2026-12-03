@@ -1596,6 +1596,20 @@ async fn discovery_reads_the_transition_registry_without_writing_it() {
         assert_eq!(routed.instance_id, older.instance_id);
         assert_eq!(std::fs::read(&legacy_file).unwrap(), legacy_before);
 
+        // The health task's verdict for a transition row is kept in memory.
+        crate::gateway::state::set_transition_status(older.instance_id, ServiceStatus::Unreachable);
+        assert!(
+            !gs.live_instances(user.as_ref())
+                .iter()
+                .any(|row| row.instance_id == older.instance_id)
+        );
+        assert!(gs.all_instances(user.as_ref()).iter().any(|row| {
+            row.instance_id == older.instance_id && row.status == ServiceStatus::Unreachable
+        }));
+        crate::gateway::state::set_transition_status(older.instance_id, ServiceStatus::Available);
+        assert_eq!(ids(gs.live_instances(user.as_ref())), expected);
+        assert_eq!(std::fs::read(&legacy_file).unwrap(), legacy_before);
+
         // A gateway an older CLI started on the temp-dir registry sees the
         // user registry the same way.
         let gs = test_gateway_state(legacy.clone());

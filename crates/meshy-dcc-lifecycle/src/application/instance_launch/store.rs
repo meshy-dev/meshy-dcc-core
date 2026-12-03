@@ -228,8 +228,14 @@ impl LifecycleStore {
             .with_context(|| format!("writing stop marker {}", path.display()))
     }
 
+    /// Also true for a stop an older CLI accepted in the transition registry.
     pub fn is_stopping(&self, instance_id: &uuid::Uuid) -> bool {
         self.stopping_path(instance_id).is_file()
+            || self.fallback_dir.as_ref().is_some_and(|dir| {
+                dir.join(STOPPING_DIR_NAME)
+                    .join(instance_id.to_string())
+                    .is_file()
+            })
     }
 
     fn stopping_path(&self, instance_id: &uuid::Uuid) -> PathBuf {
@@ -408,6 +414,13 @@ mod tests {
         assert_eq!(store.load("old-op").unwrap().unwrap().pid, Some(4242));
         assert!(store.dir().join("old-op.json").is_file());
         assert_eq!(snapshot(&legacy_records), legacy_before);
+
+        // A stop an older CLI accepted there still counts.
+        let stopped = uuid::Uuid::new_v4();
+        assert!(!store.is_stopping(&stopped));
+        older.mark_stopping(&stopped).unwrap();
+        assert!(store.is_stopping(&stopped));
+        let legacy_before = snapshot(&legacy_records);
 
         // This store's own binding wins over the transition registry.
         store

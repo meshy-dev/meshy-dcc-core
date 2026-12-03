@@ -258,8 +258,11 @@ pub fn legacy_registry_dir() -> PathBuf {
 /// The registry read alongside `primary` while connectors move from the
 /// temp-dir registry to the user registry: the legacy registry for the user
 /// registry, and the user registry for the legacy one. `None` for any other
-/// directory, so an explicitly chosen registry is never merged with another.
+/// directory, so a registry chosen elsewhere is never merged with another.
 ///
+/// The comparison is by path, not by how the path was chosen: the CLI hands
+/// its default to the gateway it starts, and `start-instance` to the host, as
+/// `MESHY_DCC_REGISTRY_DIR`, and both must still read the other registry.
 /// Callers only read the returned directory; nothing is written to it.
 #[must_use]
 pub fn transition_registry_dir(primary: &Path) -> Option<PathBuf> {
@@ -381,8 +384,10 @@ mod tests {
 
     #[test]
     fn registry_dir_prefers_the_data_root_then_the_home() {
-        let home = PathBuf::from("/home/someone");
-        let data = PathBuf::from("/srv/meshy-dcc");
+        // Absolute on every platform, never created.
+        let root = std::env::temp_dir().join("meshy-dcc-paths-registry-test");
+        let home = root.join("home");
+        let data = root.join("data");
         assert_eq!(
             registry_dir_under(Some(data.clone()), Some(home.clone())).unwrap(),
             data.join("registry")
@@ -395,11 +400,9 @@ mod tests {
 
     #[test]
     fn registry_dir_refuses_relative_or_missing_roots() {
+        let home = std::env::temp_dir().join("meshy-dcc-paths-registry-test");
         for (data, home) in [
-            (
-                Some(PathBuf::from("relative-data")),
-                Some(PathBuf::from("/home/a")),
-            ),
+            (Some(PathBuf::from("relative-data")), Some(home)),
             (None, Some(PathBuf::from("relative-home"))),
             (None, None),
         ] {

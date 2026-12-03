@@ -1209,7 +1209,7 @@ mod tests {
 
     #[test]
     fn test_default_registry_dir_is_the_user_registry_not_the_temp_dir() {
-        let data = std::path::Path::new("/meshy-dcc-data-root");
+        let data = std::env::temp_dir().join("meshy-dcc-gateway-ensure-data-root");
         let _guard = meshy_dcc_test_utils::EnvVarsGuard::set(&[
             ("MESHY_DCC_REGISTRY_DIR", None),
             ("MESHY_DCC_DATA_DIR", data.to_str()),

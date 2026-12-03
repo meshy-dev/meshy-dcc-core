@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -52,17 +53,43 @@ pub(crate) fn spawn_health_check_task(
             std::collections::HashSet::new();
         loop {
             interval.tick().await;
+            // Rows of the transition registry are probed too. That registry
+            // is only read, so their verdicts are kept in memory instead.
+            let primary = registry.list_all_async().await.unwrap_or_default();
+            let primary_ids: HashSet<_> = primary.iter().map(|e| e.instance_id).collect();
+            let transition =
+                crate::gateway::state::transition_live_rows_async(registry.registry_dir()).await;
+            let transition_ids: HashSet<_> = transition
+                .iter()
+                .map(|e| e.instance_id)
+                .filter(|id| !primary_ids.contains(id))
+                .collect();
+            crate::gateway::state::retain_transition_statuses(&transition_ids);
             let entries = {
-                registry
-                    .list_all_async()
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|e| {
-                        e.dcc_type != GATEWAY_SENTINEL_DCC_TYPE
-                            && !crate::gateway::is_own_instance(e, &cfg.own_host, cfg.own_port)
-                    })
-                    .collect::<Vec<_>>()
+                meshy_dcc_lifecycle::application::local_instance::with_transition_rows(
+                    primary, transition,
+                )
+                .into_iter()
+                .filter(|e| {
+                    e.dcc_type != GATEWAY_SENTINEL_DCC_TYPE
+                        && !crate::gateway::is_own_instance(e, &cfg.own_host, cfg.own_port)
+                })
+                .collect::<Vec<_>>()
+            };
+            let set_status = |entry: &ServiceEntry, status: ServiceStatus| {
+                let registry = registry.clone();
+                let entry = entry.clone();
+                let in_transition = transition_ids.contains(&entry.instance_id);
+                async move {
+                    if in_transition {
+                        crate::gateway::state::set_transition_status(entry.instance_id, status);
+                        return true;
+                    }
+                    registry
+                        .update_status_if_unchanged_async(entry, status)
+                        .await
+                        .unwrap_or(false)
+                }
             };
 
             let probe_results: std::collections::HashMap<String, _> = {
@@ -94,9 +121,13 @@ pub(crate) fn spawn_health_check_task(
                     let first_seen = port_zero_seen.insert(key.clone());
                     failure_counts.remove(&key);
                     if !matches!(entry.status, ServiceStatus::Booting) {
-                        let _ = registry
-                            .update_status_async(entry.key(), ServiceStatus::Booting)
-                            .await;
+                        if transition_ids.contains(&entry.instance_id) {
+                            set_status(entry, ServiceStatus::Booting).await;
+                        } else {
+                            let _ = registry
+                                .update_status_async(entry.key(), ServiceStatus::Booting)
+                                .await;
+                        }
                     }
                     if first_seen || !matches!(entry.status, ServiceStatus::Booting) {
                         let reason = port_zero_boot_reason(entry);
@@ -132,13 +163,7 @@ pub(crate) fn spawn_health_check_task(
                     let recovered_from_failure = failure_counts.remove(&key).is_some();
                     let was_not_available = !matches!(entry.status, ServiceStatus::Available);
                     if (recovered_from_failure || was_not_available)
-                        && registry
-                            .update_status_if_unchanged_async(
-                                entry.clone(),
-                                ServiceStatus::Available,
-                            )
-                            .await
-                            .unwrap_or(false)
+                        && set_status(entry, ServiceStatus::Available).await
                     {
                         tracing::info!(
                             dcc_type = %entry.dcc_type,
@@ -154,10 +179,7 @@ pub(crate) fn spawn_health_check_task(
 
                 if outcome.is_alive() {
                     if !matches!(entry.status, ServiceStatus::Booting)
-                        && registry
-                            .update_status_if_unchanged_async(entry.clone(), ServiceStatus::Booting)
-                            .await
-                            .unwrap_or(false)
+                        && set_status(entry, ServiceStatus::Booting).await
                     {
                         tracing::info!(
                             dcc_type = %entry.dcc_type,
@@ -192,9 +214,7 @@ pub(crate) fn spawn_health_check_task(
                 );
 
                 if count >= effective_failures {
-                    let _ = registry
-                        .update_status_if_unchanged_async(entry.clone(), ServiceStatus::Unreachable)
-                        .await;
+                    let _ = set_status(entry, ServiceStatus::Unreachable).await;
                     crate::gateway::event_log::record_event(
                         &event_log,
                         #[cfg(feature = "prometheus")]
@@ -390,5 +410,93 @@ mod tests {
             "transport failures must not erase a live-owned row"
         );
         assert_eq!(row.unwrap().status, ServiceStatus::Unreachable);
+    }
+
+    /// A transition-registry row whose backend does not answer is marked
+    /// Unreachable in memory; its file is never written. Runs in a child
+    /// process whose home and temp directory point into a sandbox.
+    #[tokio::test]
+    async fn transition_rows_get_in_memory_health_verdicts() {
+        const CHILD: &str = "MESHY_DCC_TEST_TRANSITION_HEALTH_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+            let user =
+                Arc::new(FileRegistry::new(home.join(".meshy-dcc").join("registry")).unwrap());
+            let legacy_dir = std::env::temp_dir().join("meshy-dcc-registry");
+            let legacy = FileRegistry::new(&legacy_dir).unwrap();
+            let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let row = ServiceEntry::new("blender", "127.0.0.1", closed_port);
+            legacy.register(row.clone()).unwrap();
+            let legacy_file = legacy_dir.join("services.json");
+            let before = std::fs::read(&legacy_file).unwrap();
+
+            let handle = spawn_health_check_task(
+                user.clone(),
+                reqwest::Client::new(),
+                Arc::new(crate::gateway::event_log::EventLog::new()),
+                Arc::new(InstanceDiagnosticsStore::new()),
+                HealthCheckConfig {
+                    own_host: "127.0.0.1".into(),
+                    own_port: 19765,
+                    health_check_interval_secs: 60,
+                    health_check_failures: 1,
+                    #[cfg(feature = "prometheus")]
+                    metrics: Arc::new(crate::gateway::event_log::GatewayMetrics::new()),
+                },
+            );
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let rows =
+                    crate::gateway::state::transition_live_rows_async(user.registry_dir()).await;
+                if rows.iter().any(|entry| {
+                    entry.instance_id == row.instance_id
+                        && entry.status == ServiceStatus::Unreachable
+                }) {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "transition row was not marked Unreachable"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            handle.abort();
+            assert_eq!(std::fs::read(&legacy_file).unwrap(), before);
+            return;
+        }
+
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        let temp = root.path().join("tmp");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&temp).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "gateway::tasks::health::tests::transition_rows_get_in_memory_health_verdicts",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("TMPDIR", &temp)
+            .env("TMP", &temp)
+            .env("TEMP", &temp)
+            .env_remove("MESHY_DCC_REGISTRY_DIR")
+            .env_remove("MESHY_DCC_DATA_DIR")
+            .env_remove("MESHY_DCC_GATEWAY_HEALTH_INTERVAL_SECS")
+            .env_remove("MESHY_DCC_GATEWAY_HEALTH_FAILURES")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "child failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

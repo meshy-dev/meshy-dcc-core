@@ -46,7 +46,7 @@ fn guardian_test_args() -> SidecarArgs {
 
 #[test]
 fn default_registry_dir_matches_gateway_runner_fallback() {
-    let data = PathBuf::from("/meshy-dcc-sidecar-data-root");
+    let data = std::env::temp_dir().join("meshy-dcc-sidecar-data-root");
     let _guard = meshy_dcc_test_utils::EnvVarsGuard::set(&[
         ("MESHY_DCC_REGISTRY_DIR", None),
         ("MESHY_DCC_DATA_DIR", data.to_str()),
