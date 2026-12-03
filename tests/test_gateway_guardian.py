@@ -20,17 +20,15 @@ import meshy_dcc_core._server.gateway_guardian as gg
 
 
 @pytest.fixture(autouse=True)
-def _reset_server_bin_warning_ledgers():
-    """Give every test a process-fresh warning ledger.
-
-    Both ledgers are module-level, so a test that trips a once-per-process
-    warning would otherwise silence that warning for every test after it.
-    """
+def _reset_server_bin_state():
+    """Isolate once-per-process diagnostics between tests."""
     saved_drift = gsb._SERVER_VERSION_DRIFT_WARNED
     saved_resolution = gsb._SERVER_BIN_WARNED
     gsb._SERVER_VERSION_DRIFT_WARNED = set()
     gsb._SERVER_BIN_WARNED = set()
+    gsb._probe_server_version.cache_clear()
     yield
+    gsb._probe_server_version.cache_clear()
     gsb._SERVER_VERSION_DRIFT_WARNED = saved_drift
     gsb._SERVER_BIN_WARNED = saved_resolution
 
@@ -440,6 +438,7 @@ def test_resolve_server_bin_skips_drift_without_core_metadata(monkeypatch, tmp_p
     except ImportError:
         pass  # Python 3.7 already has no stdlib metadata.
     else:
+
         def missing_metadata(name):
             raise metadata.PackageNotFoundError(name)
 

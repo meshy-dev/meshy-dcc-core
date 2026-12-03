@@ -52,12 +52,7 @@ from meshy_dcc_core.feedback import FeedbackStore
 from meshy_dcc_core.feedback import feedback_store_path
 from meshy_dcc_core.script_execution import ScriptExecutionContext
 
-try:
-    from meshy_dcc_core import _core
-except ImportError:
-    _core = None
-
-_PKG_VERSION: str = getattr(_core, "__version__", "0.0.0-dev") if _core is not None else "0.0.0-dev"
+_PKG_VERSION: str = getattr(sys.modules.get("meshy_dcc_core._core"), "__version__", "0.0.0-dev")
 
 logger = logging.getLogger(__name__)
 
@@ -71,8 +66,10 @@ def create_skill_server(
 ) -> Any:
     """Public one-call Skills-First server factory."""
     preflight_native_core()
-    if _core is not None and is_core_extension_available():
-        return _core.create_skill_server(
+    if is_core_extension_available():
+        from meshy_dcc_core._core import create_skill_server as create_native_server
+
+        return create_native_server(
             app_name,
             config=to_native_mcp_http_config(config),
             extra_paths=extra_paths,
@@ -174,11 +171,12 @@ class DccServerBase:
 
         # --- File logging --------------------------------------------------------
         self._log_dir: str = self._init_file_logging(options.dcc_name)
+        core_version = getattr(sys.modules.get("meshy_dcc_core._core"), "__version__", _PKG_VERSION)
 
         logger.info(
             "[%s] meshy-dcc-core %s (pid=%d, python=%s, platform=%s)",
             options.dcc_name,
-            _PKG_VERSION,
+            core_version,
             self._dcc_pid,
             "{}.{}.{}".format(*sys.version_info[:3]),
             sys.platform,
@@ -186,7 +184,7 @@ class DccServerBase:
 
         self._config = build_mcp_http_config(
             options,
-            package_version=_PKG_VERSION,
+            package_version=core_version,
             version_provider=self._version_string,
         )
 

@@ -9,7 +9,10 @@ from unittest.mock import Mock
 
 import pytest
 
+from meshy_dcc_core._runtime.server_factory import create_adapter_server
 from meshy_dcc_core.factory import create_dcc_server
+from meshy_dcc_core.server_base import DccServerBase
+from meshy_dcc_core.server_base import create_skill_server
 
 
 @pytest.mark.parametrize("broken", [ImportError("DLL load failed"), ModuleType("meshy_dcc_core._core")])
@@ -40,3 +43,22 @@ def test_broken_extension_fails_before_creating_dispatcher(monkeypatch, broken):
     dispatcher.assert_not_called()
     server.assert_not_called()
     assert holder == [None]
+
+
+@pytest.mark.parametrize("entrypoint", [DccServerBase, create_skill_server, create_adapter_server])
+def test_other_server_entrypoints_preflight_before_setup(monkeypatch, entrypoint):
+    original_import = importlib.import_module
+    cause = ImportError("DLL load failed")
+
+    def import_module(name, package=None):
+        if name == "meshy_dcc_core._core":
+            raise cause
+        return original_import(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", import_module)
+    monkeypatch.setattr(DccServerBase, "_init_file_logging", Mock(side_effect=AssertionError("startup continued")))
+    args = (None,) if entrypoint is DccServerBase else ("sample", None)
+
+    with pytest.raises(RuntimeError, match=r"meshy_dcc_core\._core.*reinstall") as failure:
+        entrypoint(*args)
+    assert failure.value.__cause__ is cause

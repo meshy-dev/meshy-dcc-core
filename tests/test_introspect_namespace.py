@@ -45,3 +45,18 @@ def test_rejects_expression_names_before_importing(monkeypatch, name):
         assert not result["success"]
         assert "dotted Python name" in result["message"]
     import_module.assert_not_called()
+
+
+def test_namespace_does_not_fall_back_when_submodule_dependency_is_missing(monkeypatch, tmp_path):
+    package = tmp_path / "example_sdk"
+    package.mkdir()
+    (package / "__init__.py").write_text("class ops:\n    fallback = True\n", encoding="utf-8")
+    (package / "ops.py").write_text("import missing_sdk_dependency\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "example_sdk", raising=False)
+    try:
+        result = introspect_list_module("example_sdk.ops")
+        assert not result["success"]
+        assert "missing_sdk_dependency" in result["message"]
+    finally:
+        sys.modules.pop("example_sdk", None)

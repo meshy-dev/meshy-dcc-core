@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from dataclasses import field
 from typing import Any
 
+_UNSET = object()
+
 
 def _default_server_version() -> str:
     try:
@@ -37,9 +39,9 @@ class McpHttpConfig:
     enable_prometheus: bool = False
     gateway_port: int = 19765
     registry_dir: str | None = None
-    dcc_version: str = ""
-    scene: str = ""
-    dcc_type: str = ""
+    dcc_version: str | None = ""
+    scene: str | None = ""
+    dcc_type: str | None = ""
     host_pid: int | None = None
     instance_metadata: dict[str, str] = field(default_factory=dict)
     standalone_main_thread_execution: bool = False
@@ -51,12 +53,20 @@ class McpHttpConfig:
 
     def __init__(
         self,
-        port: int = 0,
+        port: Any = _UNSET,
         server_name: str | None = None,
         server_version: str | None = None,
         **kwargs: Any,
     ) -> None:
-        self.port = int(port)
+        # Lite defaults stay readable on this object while native defaults stay in PyO3.
+        explicit = set(kwargs)
+        if port is not _UNSET:
+            explicit.add("port")
+        if server_name is not None:
+            explicit.add("server_name")
+        if server_version is not None:
+            explicit.add("server_version")
+        self.port = 0 if port is _UNSET else int(port)
         self.server_name = server_name if server_name is not None else "meshy-dcc"
         self.server_version = server_version if server_version is not None else _default_server_version()
         self.host = str(kwargs.pop("host", "127.0.0.1"))
@@ -68,9 +78,9 @@ class McpHttpConfig:
         self.enable_prometheus = bool(kwargs.pop("enable_prometheus", False))
         self.gateway_port = int(kwargs.pop("gateway_port", 19765))
         self.registry_dir = kwargs.pop("registry_dir", None)
-        self.dcc_version = str(kwargs.pop("dcc_version", ""))
-        self.scene = str(kwargs.pop("scene", ""))
-        self.dcc_type = str(kwargs.pop("dcc_type", ""))
+        for name in ("dcc_version", "scene", "dcc_type"):
+            value = kwargs.pop(name, "")
+            setattr(self, name, str(value) if value is not None else None)
         raw_host_pid = kwargs.pop("host_pid", None)
         self.host_pid = int(raw_host_pid) if raw_host_pid is not None else None
         metadata = kwargs.pop("instance_metadata", None)
@@ -84,6 +94,19 @@ class McpHttpConfig:
         self.sandbox_policy = kwargs.pop("sandbox_policy", None)
         for key, value in kwargs.items():
             setattr(self, key, value)
+        self.__explicit_fields = explicit
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        explicit = self.__dict__.get("_McpHttpConfig__explicit_fields")
+        if explicit is not None and name != "_McpHttpConfig__explicit_fields":
+            explicit.add(name)
+
+    def _native_overrides(self) -> dict[str, Any]:
+        overrides = {name: value for name, value in vars(self).items() if name in self.__explicit_fields}
+        if self.instance_metadata:
+            overrides["instance_metadata"] = self.instance_metadata
+        return overrides
 
     def __repr__(self) -> str:
         return (

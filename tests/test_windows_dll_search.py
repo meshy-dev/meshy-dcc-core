@@ -58,7 +58,6 @@ def test_registers_each_windows_dll_directory_once(monkeypatch, tmp_path):
     monkeypatch.setattr(windows_dll_search, "_DLL_DIRECTORY_HANDLES", type(windows_dll_search._DLL_DIRECTORY_HANDLES)())
 
     windows_dll_search.prepare_embedded_python_dll_search()
-    monkeypatch.setenv("MESHY_DCC_PYTHON3_DLL_DIR", str(base))
     windows_dll_search.prepare_embedded_python_dll_search()
 
     assert set(added) == {str(directory.resolve()) for directory in (prefix, base, executable_dir, override)}

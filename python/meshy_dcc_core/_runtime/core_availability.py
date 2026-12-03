@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import sys
 
 _CORE_AVAILABLE: bool | None = None
 
@@ -10,6 +11,8 @@ _CORE_AVAILABLE: bool | None = None
 def is_core_extension_available() -> bool:
     """Return ``True`` when the PyO3 ``_core`` extension can be imported."""
     global _CORE_AVAILABLE
+    if sys.modules.get("meshy_dcc_core._core") is not None:
+        _CORE_AVAILABLE = True
     if _CORE_AVAILABLE is not None:
         return _CORE_AVAILABLE
 
