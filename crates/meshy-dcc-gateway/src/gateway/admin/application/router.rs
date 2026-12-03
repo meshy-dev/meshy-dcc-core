@@ -1,5 +1,7 @@
 //! Admin UI axum router — registered only when the `admin` feature is enabled.
 
+use axum::handler::Handler;
+use axum::middleware::from_fn;
 use axum::{Router, routing};
 
 use super::super::infra::integrations::{
@@ -16,6 +18,7 @@ use super::cloud::{
     handle_cloud_auth_login, handle_cloud_auth_logout, handle_cloud_auth_status,
     handle_cloud_library, handle_cloud_resolve_download, handle_pending_imports_confirm,
     handle_pending_imports_dismiss, handle_pending_imports_enqueue, handle_pending_imports_list,
+    own_page_only,
 };
 use super::events::handle_admin_events;
 use super::experiments::{
@@ -147,20 +150,24 @@ pub fn build_admin_router(state: AdminState) -> Router {
         )
         .route(
             "/api/cloud/auth/logout",
-            routing::post(handle_cloud_auth_logout),
+            routing::post(handle_cloud_auth_logout.layer(from_fn(own_page_only))),
         )
-        .route("/api/cloud/library", routing::get(handle_cloud_library))
+        .route(
+            "/api/cloud/library",
+            routing::get(handle_cloud_library.layer(from_fn(own_page_only))),
+        )
         .route(
             "/api/cloud/library/resolve-download",
-            routing::post(handle_cloud_resolve_download),
+            routing::post(handle_cloud_resolve_download.layer(from_fn(own_page_only))),
         )
         .route(
             "/api/pending-imports",
-            routing::get(handle_pending_imports_list).post(handle_pending_imports_enqueue),
+            routing::get(handle_pending_imports_list)
+                .post(handle_pending_imports_enqueue.layer(from_fn(own_page_only))),
         )
         .route(
             "/api/pending-imports/{id}/confirm",
-            routing::post(handle_pending_imports_confirm),
+            routing::post(handle_pending_imports_confirm.layer(from_fn(own_page_only))),
         )
         .route(
             "/api/pending-imports/{id}/dismiss",

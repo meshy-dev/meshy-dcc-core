@@ -235,6 +235,178 @@ mod tests {
         assert_eq!(after_body["signed_in"], false);
     }
 
+    async fn send_from(
+        router: Router,
+        method: Method,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let req_body = match body {
+            Some(val) => {
+                builder = builder.header("content-type", "application/json");
+                axum::body::Body::from(serde_json::to_vec(&val).unwrap())
+            }
+            None => axum::body::Body::empty(),
+        };
+        let mut req = builder.body(req_body).unwrap();
+        req.extensions_mut().insert(ConnectInfo(local_peer()));
+        let resp = router.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    fn enabled_admin_state(dir: &std::path::Path) -> AdminState {
+        let mut state = make_admin_state(CloudAdminOverrides {
+            token_store_dir: Some(dir.to_path_buf()),
+            disable_env_api_key: true,
+            ..Default::default()
+        });
+        state.pending_imports = Arc::new(PendingImportStore::with_import_enabled(true));
+        state
+    }
+
+    /// The routes only the gateway's own pages may call from a browser.
+    fn own_page_routes() -> Vec<(Method, &'static str, Option<Value>)> {
+        vec![
+            (Method::GET, "/api/cloud/library", None),
+            (
+                Method::POST,
+                "/api/cloud/library/resolve-download",
+                Some(json!({"task_id": "task-1", "format": "glb", "dcc_type": "blender"})),
+            ),
+            (Method::POST, "/api/cloud/auth/logout", None),
+            (
+                Method::POST,
+                "/api/pending-imports",
+                Some(json!({
+                    "dcc_type": "blender",
+                    "format": "glb",
+                    "url": "https://assets.meshy.ai/models/task-7/hero.glb?sig=ok"
+                })),
+            ),
+            (Method::POST, "/api/pending-imports/pending-1/confirm", None),
+        ]
+    }
+
+    #[tokio::test]
+    async fn account_and_link_import_routes_refuse_other_local_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let router = build_admin_router(enabled_admin_state(dir.path()));
+        let host = ("host", "127.0.0.1:19765");
+        let refused: Vec<Vec<(&str, &str)>> = vec![
+            // Another page on this computer.
+            vec![host, ("origin", "http://localhost:3000")],
+            vec![host, ("origin", "http://127.0.0.1:5173")],
+            vec![host, ("origin", "http://127.0.0.1:19766")],
+            vec![host, ("origin", "null")],
+            // No Origin, but the browser says it is not this page.
+            vec![host, ("sec-fetch-site", "same-site")],
+            vec![host, ("sec-fetch-site", "cross-site")],
+            vec![host, ("sec-fetch-site", "none")],
+            // A name that resolves here only by DNS rebinding.
+            vec![
+                ("host", "rebind.example:19765"),
+                ("origin", "http://rebind.example:19765"),
+            ],
+            // Two origins.
+            vec![
+                host,
+                ("origin", "http://127.0.0.1:19765"),
+                ("origin", "http://localhost:3000"),
+            ],
+        ];
+        for headers in &refused {
+            for (method, uri, body) in own_page_routes() {
+                let (status, body) =
+                    send_from(router.clone(), method.clone(), uri, headers, body).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri} {headers:?}");
+                assert_eq!(body["error"], "origin_not_allowed", "{method} {uri}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn account_and_link_import_routes_accept_the_gateways_own_page_and_programs() {
+        let dir = tempfile::tempdir().unwrap();
+        let router = build_admin_router(enabled_admin_state(dir.path()));
+        let accepted: Vec<Vec<(&str, &str)>> = vec![
+            vec![
+                ("host", "127.0.0.1:19765"),
+                ("origin", "http://127.0.0.1:19765"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+            vec![
+                ("host", "localhost:19765"),
+                ("origin", "http://localhost:19765"),
+            ],
+            vec![("host", "[::1]:19765"), ("origin", "http://[::1]:19765")],
+            // A same-origin GET carries no Origin.
+            vec![
+                ("host", "127.0.0.1:19765"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+            // The CLI.
+            vec![("host", "127.0.0.1:19765")],
+        ];
+        for headers in &accepted {
+            for (method, uri, body) in own_page_routes() {
+                let has_origin = headers.iter().any(|(name, _)| *name == "origin");
+                let from_browser = headers.iter().any(|(name, _)| *name == "sec-fetch-site");
+                if from_browser && !has_origin && method != Method::GET {
+                    // A same-origin POST always carries Origin.
+                    continue;
+                }
+                let (status, body) =
+                    send_from(router.clone(), method.clone(), uri, headers, body).await;
+                assert_ne!(
+                    body["error"], "origin_not_allowed",
+                    "{method} {uri} {headers:?}: {status}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn other_local_pages_pass_the_gateway_guard_but_not_the_account_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = enabled_admin_state(dir.path());
+        let app = crate::gateway::router::build_gateway_router_with_admin(
+            make_gateway_state(),
+            Some(admin),
+            "/admin",
+        );
+        let headers = [
+            ("host", "127.0.0.1:19765"),
+            ("origin", "http://localhost:3000"),
+        ];
+        // The gateway-wide guard lets a loopback page through...
+        let (status, _) = send_from(
+            app.clone(),
+            Method::GET,
+            "/admin/api/cloud/auth/status",
+            &headers,
+            None,
+        )
+        .await;
+        assert_ne!(status, StatusCode::FORBIDDEN);
+        // ...the account and link-import routes do not.
+        for (method, uri, body) in own_page_routes() {
+            let uri = format!("/admin{uri}");
+            let (status, body) = send_from(app.clone(), method, &uri, &headers, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+            assert_eq!(body["error"], "origin_not_allowed", "{uri}");
+        }
+    }
+
     #[tokio::test]
     async fn link_imports_are_refused_while_website_imports_are_off() {
         let dir = tempfile::tempdir().unwrap();
@@ -266,13 +438,7 @@ mod tests {
     #[tokio::test]
     async fn pending_imports_enqueue_validates_cdn_and_supports_confirm_and_dismiss() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = make_admin_state(CloudAdminOverrides {
-            token_store_dir: Some(dir.path().to_path_buf()),
-            disable_env_api_key: true,
-            ..Default::default()
-        });
-        state.pending_imports = Arc::new(PendingImportStore::with_import_enabled(true));
-        let router = build_admin_router(state);
+        let router = build_admin_router(enabled_admin_state(dir.path()));
 
         // Evil non-CDN URL must be rejected.
         let (status, err_body) = send_json(

@@ -3,6 +3,10 @@
 //!
 //! Security guarantees:
 //! - Mounted strictly behind `local_only` (loopback peers only).
+//! - The Meshy account routes (library, download links, sign-out) and queueing
+//!   or confirming a link import accept a browser request only from the
+//!   gateway's own pages ([`own_page_only`]), whatever
+//!   `MESHY_DCC_GATEWAY_ALLOWED_ORIGINS` or `MESHY_DCC_GATEWAY_ALLOWED_HOSTS` allow.
 //! - Never returns OAuth access tokens, refresh tokens, API keys, or PKCE verifiers.
 //! - Re-validates every `meshy-dcc://import` URL and Hosted MCP `download_model` URL
 //!   against `meshy_dcc_cloud::validate_meshy_cdn_url`.
@@ -14,8 +18,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
-use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use meshy_dcc_cloud::{
     AuthManager, CloudError, CloudProfile, HostedMcpClient, Region, TokenStore,
@@ -28,6 +34,7 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::gateway::admin::state::AdminState;
+use crate::gateway::origin_guard::is_loopback_authority;
 use crate::gateway::webapp::{IMPORT_NOT_ENABLED, IMPORT_NOT_ENABLED_MESSAGE};
 
 /// Maximum number of pending `meshy-dcc://import` items retained in memory.
@@ -59,6 +66,54 @@ fn error_response(status: StatusCode, code: &str, message: impl Into<String>) ->
         })),
     )
         .into_response()
+}
+
+/// Route layer: a browser may call this only from the gateway's own pages.
+///
+/// Other pages on this computer (a dev server on `localhost:3000`, say) pass
+/// the gateway-wide origin guard, but must not read the user's Meshy library,
+/// get download links, sign the user out, or queue and confirm imports. The
+/// allowlist environment variables of the origin guard do not apply here.
+pub async fn own_page_only(req: Request<Body>, next: Next) -> Response {
+    if !from_own_page(req.headers()) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "origin_not_allowed",
+            "only the Meshy DCC window of this gateway can make this request",
+        );
+    }
+    next.run(req).await
+}
+
+/// Whether a request comes from a page this gateway served, or from a program
+/// that is not a browser (no `Origin` and no `Sec-Fetch-Site`).
+pub(crate) fn from_own_page(headers: &HeaderMap) -> bool {
+    let origins: Vec<_> = headers.get_all(header::ORIGIN).iter().collect();
+    let fetch_site = headers
+        .get("sec-fetch-site")
+        .map(|value| value.to_str().unwrap_or_default());
+    if origins.is_empty() && fetch_site.is_none() {
+        return true;
+    }
+    // A loopback address the browser cannot have reached by DNS rebinding.
+    let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|host| is_loopback_authority(host))
+    else {
+        return false;
+    };
+    match origins.as_slice() {
+        // Same-origin GET requests carry no `Origin`.
+        [] => fetch_site == Some("same-origin"),
+        [origin] => origin
+            .to_str()
+            .ok()
+            .and_then(|origin| origin.strip_prefix("http://"))
+            .is_some_and(|authority| authority.eq_ignore_ascii_case(host)),
+        _ => false,
+    }
 }
 
 fn valid_slug(value: &str, max_len: usize) -> bool {

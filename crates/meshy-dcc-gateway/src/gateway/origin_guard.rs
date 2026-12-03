@@ -56,6 +56,11 @@ fn listed(env: &str, value: &str) -> bool {
     })
 }
 
+/// Whether `authority` (`host[:port]`) names this computer.
+pub(crate) fn is_loopback_authority(authority: &str) -> bool {
+    is_loopback_name(&host_name(authority))
+}
+
 pub(crate) fn host_allowed(authority: &str) -> bool {
     let host = host_name(authority);
     host.parse::<IpAddr>().is_ok() || is_loopback_name(&host) || listed(ALLOWED_HOSTS_ENV, &host)
