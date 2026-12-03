@@ -506,6 +506,19 @@ def _text_field(value: Any, field: str, single_line: bool = False) -> str | None
     raise ValueError(f"SKILL.md field '{field}' must be a single value, not {type(value).__name__}")
 
 
+def _identifier_field(value: str | None, field: str) -> str | None:
+    """Reject an identifier (name, version, DCC name) with whitespace at either end.
+
+    The frontmatter keeps the whitespace YAML keeps, such as a trailing
+    no-break or ideographic space, or any space inside quotes. The catalog
+    matches these values exactly, so ``export-tools`` followed by a no-break
+    space would be added beside ``export-tools`` instead of updating it.
+    """
+    if value and value != value.strip():
+        raise ValueError(f"SKILL.md field '{field}' has whitespace at the start or end: {value!r}")
+    return value
+
+
 def _text_list_field(value: Any, field: str, allow_spaces: bool = True) -> list[str]:
     """Return a frontmatter field written as a list or a comma-separated string.
 
@@ -513,7 +526,8 @@ def _text_list_field(value: Any, field: str, allow_spaces: bool = True) -> list[
     unique items, and an empty DCC name would fail every install of the entry.
     An item that spans several lines (a block scalar under the field) is
     rejected, and so is one with spaces unless ``allow_spaces``: a DCC name
-    has none, while a tag such as ``low poly`` may.
+    has none, while a tag such as ``low poly`` may. DCC names are trimmed of
+    spaces and tabs only, so other whitespace at either end is reported.
     """
     if isinstance(value, str):
         items = value.split(",")
@@ -521,12 +535,15 @@ def _text_list_field(value: Any, field: str, allow_spaces: bool = True) -> list[
         items = value
     else:
         raise ValueError(f"SKILL.md field '{field}' must be a list of strings or a comma-separated string")
-    cleaned = list(dict.fromkeys(item.strip() for item in items if item.strip()))
+    trim = None if allow_spaces else " \t"
+    cleaned = list(dict.fromkeys(item.strip(trim) for item in items if item.strip(trim)))
     for item in cleaned:
         if "\n" in item:
             raise ValueError(f"SKILL.md field '{field}' has an entry that spans several lines: {item!r}")
-        if not allow_spaces and any(ch.isspace() for ch in item):
-            raise ValueError(f"SKILL.md field '{field}' has an entry that contains spaces: {item!r}")
+        if not allow_spaces:
+            _identifier_field(item, field)
+            if any(ch.isspace() for ch in item):
+                raise ValueError(f"SKILL.md field '{field}' has an entry that contains spaces: {item!r}")
     return cleaned
 
 
@@ -564,7 +581,7 @@ def _build_catalog_entry(
     meshy_dcc_meta = _mapping_field(metadata.get("meshy-dcc"), "metadata.meshy-dcc")
 
     # Name from SKILL.md frontmatter
-    name = _text_field(skill_md.get("name"), "name", single_line=True)
+    name = _identifier_field(_text_field(skill_md.get("name"), "name", single_line=True), "name")
     if not name:
         raise ValueError("SKILL.md frontmatter is missing required 'name' field")
 
@@ -578,8 +595,9 @@ def _build_catalog_entry(
     )
 
     # Version: CLI override > metadata > None
-    entry_version = version or _text_field(
-        meshy_dcc_meta.get("version"), "metadata.meshy-dcc.version", single_line=True
+    version_field = "metadata.meshy-dcc.version"
+    entry_version = version or _identifier_field(
+        _text_field(meshy_dcc_meta.get("version"), version_field, single_line=True), version_field
     )
 
     # Tags: merge metadata tags + CLI tags

@@ -250,6 +250,71 @@ def test_main_fails_on_a_git_install_without_a_full_object_id(tmp_path: Path, mo
     assert "40-character commit" in result["message"]
 
 
+def _publish_over_an_existing_entry(tmp_path: Path, name_line: str) -> tuple[Path, list[str]]:
+    """Write a catalog that already lists ``export-tools`` and a SKILL.md for its next version."""
+    ext_dir = tmp_path / "extensions" / "export-tools"
+    ext_dir.mkdir(parents=True)
+    (ext_dir / "SKILL.md").write_text(
+        f"---\n{name_line}\ndescription: Export tools.\nmetadata:\n  meshy-dcc:\n    dcc: maya\n---\n",
+        encoding="utf-8",
+    )
+    catalog_path = tmp_path / "marketplace.json"
+    existing = {
+        "name": "export-tools",
+        "description": "Export tools.",
+        "dcc": ["maya"],
+        "version": "1.0.0",
+        "install": {"type": "git", "url": "https://github.com/meshy-dev/export-tools.git", "ref": "b" * 40},
+    }
+    catalog_path.write_text(json.dumps({"version": "1", "entries": [existing]}, indent=2) + "\n", encoding="utf-8")
+    argv = [
+        "--extension_dir",
+        str(ext_dir),
+        "--marketplace_source",
+        str(catalog_path),
+        "--install_url",
+        "https://github.com/meshy-dev/export-tools.git",
+        "--install_ref",
+        _GIT_REF,
+        "--version",
+        "1.1.0",
+    ]
+    return catalog_path, argv
+
+
+@pytest.mark.parametrize(
+    "name_line",
+    [
+        pytest.param("name: export-tools\u00a0", id="trailing-no-break-space"),
+        pytest.param("name: \u00a0export-tools", id="leading-no-break-space"),
+        pytest.param("name: export-tools\u3000", id="trailing-ideographic-space"),
+        pytest.param("name: \u3000export-tools", id="leading-ideographic-space"),
+        pytest.param('name: "export-tools\u00a0"', id="quoted-trailing-no-break-space"),
+        pytest.param('name: " export-tools"', id="quoted-leading-space"),
+    ],
+)
+def test_main_rejects_a_name_with_whitespace_at_either_end(tmp_path: Path, monkeypatch, capsys, name_line: str) -> None:
+    """YAML keeps these spaces; publishing would add a second entry beside the one it should update."""
+    catalog_path, argv = _publish_over_an_existing_entry(tmp_path, name_line)
+    before = catalog_path.read_bytes()
+
+    result = _run_main_expecting_failure(monkeypatch, capsys, *argv)
+
+    assert result["success"] is False
+    assert "SKILL.md field 'name' has whitespace at the start or end" in result["message"]
+    assert catalog_path.read_bytes() == before
+
+
+def test_main_updates_the_entry_when_the_name_has_ordinary_trailing_spaces(tmp_path: Path, monkeypatch, capsys) -> None:
+    catalog_path, argv = _publish_over_an_existing_entry(tmp_path, "name: export-tools   ")
+
+    result = _run_main(monkeypatch, capsys, *argv)
+
+    assert result["context"]["action"] == "updated"
+    entries = json.loads(catalog_path.read_text(encoding="utf-8"))["entries"]
+    assert [(entry["name"], entry["version"]) for entry in entries] == [("export-tools", "1.1.0")]
+
+
 def test_main_fails_when_the_marketplace_source_is_a_github_slug(tmp_path: Path, monkeypatch, capsys) -> None:
     ext_dir = _make_extension(tmp_path)
 

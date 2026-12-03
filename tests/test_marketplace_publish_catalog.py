@@ -396,6 +396,45 @@ def test_build_catalog_entry_rejects_list_entries_that_are_not_one_name(meta: di
         _build_entry({"name": "skill", "description": "d", "metadata": {"meshy-dcc": meta}})
 
 
+@pytest.mark.parametrize(
+    ("skill_md", "field"),
+    [
+        pytest.param({"name": "skill\u00a0", "description": "d"}, "name", id="name-trailing-no-break-space"),
+        pytest.param({"name": "\u3000skill", "description": "d"}, "name", id="name-leading-ideographic-space"),
+        pytest.param({"name": "\u00a0", "description": "d"}, "name", id="name-only-a-no-break-space"),
+        pytest.param(
+            {"name": "skill", "description": "d", "metadata": {"meshy-dcc": {"version": "1.0.0\u00a0"}}},
+            "metadata.meshy-dcc.version",
+            id="version-trailing-no-break-space",
+        ),
+        pytest.param(
+            {"name": "skill", "description": "d", "metadata": {"meshy-dcc": {"version": " 1.0.0"}}},
+            "metadata.meshy-dcc.version",
+            id="version-quoted-leading-space",
+        ),
+        pytest.param(
+            {"name": "skill", "description": "d", "metadata": {"meshy-dcc": {"dcc": ["maya\u3000"]}}},
+            "metadata.meshy-dcc.dcc",
+            id="dcc-item-trailing-ideographic-space",
+        ),
+        pytest.param(
+            {"name": "skill", "description": "d", "metadata": {"meshy-dcc": {"dcc": "blender, \u00a0maya"}}},
+            "metadata.meshy-dcc.dcc",
+            id="dcc-comma-item-leading-no-break-space",
+        ),
+        pytest.param(
+            {"name": "skill", "description": "d", "metadata": {"meshy-dcc": {"dcc": ["\u00a0"]}}},
+            "metadata.meshy-dcc.dcc",
+            id="dcc-item-only-a-no-break-space",
+        ),
+    ],
+)
+def test_build_catalog_entry_rejects_identifiers_with_whitespace_at_either_end(skill_md: dict, field: str) -> None:
+    """The catalog matches these values exactly, so whitespace YAML keeps would make a different entry."""
+    with pytest.raises(ValueError, match=f"SKILL.md field '{field}' has whitespace at the start or end"):
+        _build_entry(skill_md)
+
+
 def test_build_catalog_entry_keeps_tags_with_spaces() -> None:
     entry = _build_entry(
         {"name": "skill", "description": "d", "metadata": {"meshy-dcc": {"tags": ["low poly", "rigging"]}}}
