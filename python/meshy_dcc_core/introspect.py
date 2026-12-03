@@ -330,23 +330,44 @@ class _ReadOnlyExpressionValidator(ast.NodeVisitor):
 # ── Core introspection helpers ────────────────────────────────────────────
 
 
-def _import_module(module_name: str) -> tuple[Any, str | None]:
-    """Return (module, error_str) — error_str is None on success."""
-    try:
-        return importlib.import_module(module_name), None
-    except ImportError as exc:
-        return None, f"Cannot import module '{module_name}': {exc}"
-    except Exception as exc:
-        return None, f"Error importing module '{module_name}': {exc}"
+def _resolve_namespace(name: str) -> tuple[Any, str | None]:
+    """Resolve a module or an attribute namespace rooted in a module."""
+    parts = name.split(".")
+    if not all(part.isidentifier() for part in parts):
+        return None, _invalid_name(name)
+
+    for end in range(len(parts), 0, -1):
+        prefix = ".".join(parts[:end])
+        try:
+            namespace = importlib.import_module(prefix)
+        except ModuleNotFoundError as exc:
+            if end > 1 and exc.name and (exc.name == prefix or prefix.startswith(exc.name + ".")):
+                continue
+            return None, f"Cannot import module '{prefix}': {exc}"
+        except Exception as exc:
+            return None, f"Error importing module '{prefix}': {exc}"
+
+        try:
+            for part in parts[end:]:
+                namespace = getattr(namespace, part)
+        except Exception as exc:
+            return None, f"Cannot resolve namespace '{name}': {exc}"
+        return namespace, None
+
+    return None, f"Cannot import module '{name}'"
+
+
+def _invalid_name(name: str) -> str:
+    return f"Expected a dotted Python name, got {name!r}"
 
 
 def introspect_list_module(module_name: str, *, limit: int = _MAX_NAMES) -> dict[str, Any]:
-    """Return exported names from *module_name*.
+    """Return exported names from a module or namespace.
 
     Parameters
     ----------
     module_name:
-        Dotted module path (e.g. ``"maya.cmds"`` or ``"bpy.ops.object"``).
+        Dotted Python name (e.g. ``"maya.cmds"`` or ``"bpy.ops.object"``).
     limit:
         Maximum number of names to return (default :data:`_MAX_NAMES`).
 
@@ -356,7 +377,7 @@ def introspect_list_module(module_name: str, *, limit: int = _MAX_NAMES) -> dict
         ``{"names": [...], "count": N, "truncated": bool}``
 
     """
-    mod, err = _import_module(module_name)
+    mod, err = _resolve_namespace(module_name)
     if err:
         return ToolResultEnvelope(success=False, message=err).to_dict()
 
@@ -394,7 +415,9 @@ def introspect_signature(qualname: str) -> dict[str, Any]:
     else:
         module_name, attr = parts
 
-    mod, err = _import_module(module_name)
+    if not attr.isidentifier():
+        return ToolResultEnvelope(success=False, message=_invalid_name(qualname)).to_dict()
+    mod, err = _resolve_namespace(module_name)
     if err:
         return ToolResultEnvelope(success=False, message=err).to_dict()
 
@@ -436,14 +459,14 @@ def introspect_search(
     *,
     limit: int = _MAX_HITS,
 ) -> dict[str, Any]:
-    """Regex-search exported names in *module_name*.
+    """Regex-search exported names in a module or namespace.
 
     Parameters
     ----------
     pattern:
         Regular expression (case-insensitive).
     module_name:
-        Dotted module path to search.
+        Dotted Python name to search.
     limit:
         Maximum hits to return (default :data:`_MAX_HITS`).
 
@@ -458,7 +481,7 @@ def introspect_search(
     except re.error as exc:
         return ToolResultEnvelope(success=False, message=f"Invalid regex '{pattern}': {exc}").to_dict()
 
-    mod, err = _import_module(module_name)
+    mod, err = _resolve_namespace(module_name)
     if err:
         return ToolResultEnvelope(success=False, message=err).to_dict()
 

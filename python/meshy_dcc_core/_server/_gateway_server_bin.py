@@ -8,10 +8,12 @@ a separate concern and lives here.
 
 from __future__ import annotations
 
+from functools import lru_cache
 import importlib
 import logging
 import os
 import shutil
+import subprocess
 import sys
 from typing import Any
 
@@ -87,23 +89,34 @@ def _server_module_version() -> str:
     return str(getattr(module, "__version__", "") or "")
 
 
-def _warn_on_server_version_drift() -> None:
-    """Warn once per process when ``meshy_dcc_server`` drifts from core.
+@lru_cache(maxsize=32)
+def _probe_server_version(binary: str) -> str:
+    """Probe a PATH binary once so failed lookups do not slow guardian patrols."""
+    try:
+        result = subprocess.run(
+            [binary, "--version"],
+            check=True,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=1,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    parts = result.stdout.split()
+    if len(parts) == 2 and parts[0] == "meshy-dcc-server":
+        return parts[1]
+    return ""
 
-    A managed deployment resolves ``meshy-dcc-core`` and ``meshy-dcc-server`` from
-    the same batch. A major.minor mismatch means at least one of the two came
-    from outside the resolve (typically a user-level site-packages copy), which
-    used to fail silently.
 
-    Only meaningful when the binary came from the importable
-    ``meshy_dcc_server`` package: that is the one case where the package version
-    describes the binary that will actually run. A binary resolved from PATH or
-    from ``MESHY_DCC_SERVER_BIN`` carries no importable version at all.
-    """
-    server_version = _server_module_version()
+def _warn_on_server_version_drift(server_version: str, source: str) -> None:
+    """Warn once per version pair when the selected binary drifts from core."""
     if not server_version:
         return
     core_version = _get_core_version()
+    if not core_version or core_version == "0.0.0-dev":
+        return
     server_semver = _parse_semver(server_version)
     core_semver = _parse_semver(core_version)
     if server_semver is None or core_semver is None:
@@ -115,12 +128,10 @@ def _warn_on_server_version_drift() -> None:
         return
     _SERVER_VERSION_DRIFT_WARNED.add(key)
     logger.warning(
-        "meshy_dcc_server %s does not match meshy-dcc-core %s: the same major.minor "
-        "is required because both ship from one release. This server binary was "
-        "imported from the meshy_dcc_server package rather than taken from PATH, "
-        "so it most likely comes from an unmanaged location (for example "
-        "user-level site-packages) instead of the resolved environment.",
+        "meshy-dcc-server %s (%s) does not match meshy-dcc-core %s. "
+        "Install both components from the same major.minor release.",
         server_version,
+        source,
         core_version,
     )
 
@@ -146,10 +157,7 @@ def _resolve_server_bin() -> str:
         return explicit
     found = shutil.which("meshy-dcc-server")
     if found:
-        # PATH is the resolved environment, so this binary *is* the managed
-        # one. The importable meshy_dcc_server package may be an unrelated copy
-        # that nothing executes, so comparing its version here would report
-        # drift that does not exist and misdirect troubleshooting.
+        _warn_on_server_version_drift(_probe_server_version(found), "PATH")
         return found
     _warn_once(
         _WARN_NOT_ON_PATH,
@@ -159,7 +167,7 @@ def _resolve_server_bin() -> str:
     from_module = _server_bin_from_module()
     if from_module:
         # The package supplies the binary here, so its version is evidence.
-        _warn_on_server_version_drift()
+        _warn_on_server_version_drift(_server_module_version(), "Python package")
         return from_module
     _warn_once(
         _WARN_UNAVAILABLE,
@@ -170,7 +178,7 @@ def _resolve_server_bin() -> str:
 
 
 def _get_core_version() -> str:
-    """Return the meshy-dcc-core version string.
+    """Return the meshy-dcc-core version string, or an empty string if unknown.
 
     Checks ``MESHY_DCC_CORE_VERSION`` env var first, then tries to read from the
     installed ``meshy_dcc_core`` package metadata.
@@ -183,4 +191,4 @@ def _get_core_version() -> str:
 
         return _pkg_version("meshy-dcc-core")
     except Exception:
-        return "0.0.0-dev"
+        return ""

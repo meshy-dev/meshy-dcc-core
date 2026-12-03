@@ -110,6 +110,7 @@ class TestServerFactoryRouting:
             assert config is not None
             return fake_server
 
+        fake_core.McpHttpConfig = PureMcpHttpConfig
         fake_core.create_skill_server = _fake_create_skill_server
         monkeypatch.setitem(sys.modules, "meshy_dcc_core._core", fake_core)
         monkeypatch.setattr(

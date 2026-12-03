@@ -57,6 +57,8 @@ import threading
 from typing import Any
 from typing import Callable
 
+from meshy_dcc_core.deployment.native_core import preflight_native_core
+
 logger = logging.getLogger(__name__)
 
 
@@ -128,6 +130,7 @@ def create_dcc_server(
     with lock:
         instance: Any | None = instance_holder[0]
         if instance is None or not instance.is_running:
+            preflight_native_core()
             effective_dispatcher = dispatcher
             if effective_dispatcher is None and dispatcher_factory is not None:
                 effective_dispatcher = dispatcher_factory()
