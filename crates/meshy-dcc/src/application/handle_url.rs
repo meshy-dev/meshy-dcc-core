@@ -118,10 +118,10 @@ fn parse_import_params(params: &BTreeMap<String, String>) -> anyhow::Result<Impo
 
     let dcc = params
         .get("dcc")
-        .map(|s| s.trim())
+        .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| invalid_uri("missing_dcc", "meshy-dcc://import requires 'dcc' parameter"))?;
-    validate_slug("dcc", dcc)?;
+    validate_identifier("dcc", &dcc)?;
 
     let url = match params
         .get("url")
@@ -141,6 +141,9 @@ fn parse_import_params(params: &BTreeMap<String, String>) -> anyhow::Result<Impo
         .get("task_id")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    if let Some(ref task_id) = task_id {
+        validate_printable("task_id", task_id)?;
+    }
 
     if url.is_none() && task_id.is_none() {
         return Err(invalid_uri(
@@ -153,8 +156,13 @@ fn parse_import_params(params: &BTreeMap<String, String>) -> anyhow::Result<Impo
         .get("format")
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
-    if let Some(ref fmt) = format {
-        validate_slug("format", fmt)?;
+    if let Some(ref fmt) = format
+        && (fmt.len() > 16 || !fmt.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        return Err(invalid_uri(
+            "invalid_parameter",
+            "parameter 'format' must be an alphanumeric extension",
+        ));
     }
 
     let conflict_policy = params
@@ -184,10 +192,10 @@ fn parse_import_params(params: &BTreeMap<String, String>) -> anyhow::Result<Impo
             let parsed = raw.parse::<f64>().map_err(|_| {
                 invalid_uri("invalid_frame_rate", format!("invalid frame_rate '{raw}'"))
             })?;
-            if !parsed.is_finite() || parsed <= 0.0 {
+            if !parsed.is_finite() || parsed <= 0.0 || parsed > 240.0 {
                 return Err(invalid_uri(
                     "invalid_frame_rate",
-                    "frame_rate must be a positive finite number",
+                    "frame_rate must be a finite number in (0, 240]",
                 ));
             }
             Some(parsed)
@@ -198,13 +206,28 @@ fn parse_import_params(params: &BTreeMap<String, String>) -> anyhow::Result<Impo
     let request_id = params
         .get("request_id")
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        .filter(|s| !s.is_empty());
+    if let Some(ref request_id) = request_id {
+        validate_printable("request_id", request_id)?;
+    }
+    let request_id = request_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
     let name = params
         .get("name")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    if let Some(ref name) = name
+        && (name.len() > 128
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains("..")
+            || name.contains('\0'))
+    {
+        return Err(invalid_uri(
+            "invalid_name",
+            "parameter 'name' must not contain path separators or traversal sequences",
+        ));
+    }
     let instance_id = params
         .get("instance_id")
         .map(|s| s.trim().to_string())
@@ -255,6 +278,33 @@ fn validate_slug(field: &str, value: &str) -> anyhow::Result<()> {
         return Err(invalid_uri(
             "invalid_parameter",
             format!("parameter '{field}' contains unsupported characters"),
+        ));
+    }
+    Ok(())
+}
+
+/// The gateway's identifier rule: a letter or digit, then letters, digits,
+/// `_` or `-`, at most 64 characters.
+fn validate_identifier(field: &str, value: &str) -> anyhow::Result<()> {
+    if !value
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphanumeric())
+    {
+        return Err(invalid_uri(
+            "invalid_parameter",
+            format!("parameter '{field}' must start with a letter or digit"),
+        ));
+    }
+    validate_slug(field, value)
+}
+
+/// At most 128 characters, none of them control characters.
+fn validate_printable(field: &str, value: &str) -> anyhow::Result<()> {
+    if value.len() > 128 || value.chars().any(char::is_control) {
+        return Err(invalid_uri(
+            "invalid_parameter",
+            format!("parameter '{field}' must be 1 to 128 printable characters"),
         ));
     }
     Ok(())
@@ -447,6 +497,28 @@ pub async fn enqueue_pending_import(
             .get("message")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("gateway rejected pending import");
+        // A gateway without the queue (404/405) leaves the caller another way
+        // to confirm. Any other 4xx is the gateway refusing this link.
+        if status.is_client_error()
+            && status != reqwest::StatusCode::NOT_FOUND
+            && status != reqwest::StatusCode::METHOD_NOT_ALLOWED
+        {
+            let code = json
+                .get("code")
+                .or_else(|| json.get("error"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("rejected");
+            let (kind, reason) = match code {
+                "import_not_enabled" => (RefusalKind::Conflict, "import_not_enabled"),
+                _ => (RefusalKind::InvalidInput, "pending_import_rejected"),
+            };
+            return Err(Refusal::new(kind, reason, message.to_string())
+                .with_details(serde_json::json!({
+                    "http_status": status.as_u16(),
+                    "code": code,
+                }))
+                .into());
+        }
         anyhow::bail!(
             "gateway /admin/api/pending-imports returned HTTP {}: {message}",
             status.as_u16()
@@ -524,6 +596,43 @@ mod tests {
                 "expected URI to be rejected: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn link_parameters_follow_the_gateway_rules() {
+        let base = "meshy-dcc://import?v=1&format=glb&url=https%3A%2F%2Fassets.meshy.ai%2Fm.glb";
+        for (extra, reason) in [
+            ("&dcc=blender&name=..%2Fevil", "invalid_name"),
+            ("&dcc=blender&name=a%5Cb", "invalid_name"),
+            ("&dcc=_blender", "invalid_parameter"),
+            ("&dcc=blender&frame_rate=300", "invalid_frame_rate"),
+            ("&dcc=blender&request_id=a%01b", "invalid_parameter"),
+        ] {
+            let err = parse_meshy_dcc_url(&format!("{base}{extra}"))
+                .expect_err(&format!("expected {extra} to be rejected"));
+            let refusal = err.downcast_ref::<Refusal>().expect("a refusal");
+            assert_eq!(refusal.reason, reason, "{extra}");
+        }
+        let long_task = "x".repeat(129);
+        assert!(
+            parse_meshy_dcc_url(&format!(
+                "meshy-dcc://import?v=1&dcc=blender&format=glb&task_id={long_task}"
+            ))
+            .is_err()
+        );
+        assert!(
+            parse_meshy_dcc_url(
+                "meshy-dcc://import?v=1&dcc=blender&format=gl-b&url=https%3A%2F%2Fassets.meshy.ai%2Fm.glb"
+            )
+            .is_err()
+        );
+        // The gateway lowercases the app; so does the link.
+        let HandledUrl::Import(payload) =
+            parse_meshy_dcc_url(&format!("{base}&dcc=Blender")).expect("valid link")
+        else {
+            panic!("expected import payload");
+        };
+        assert_eq!(payload.dcc, "blender");
     }
 
     #[test]
@@ -617,6 +726,45 @@ mod tests {
         drop(closed);
         write(dir.path(), port);
         assert_eq!(discover_runtime_gateway_url(dir.path()).await, None);
+    }
+
+    #[tokio::test]
+    async fn enqueue_reports_the_gateway_refusing_a_link() {
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        let app = Router::new().route(
+            "/admin/api/pending-imports",
+            post(|| async {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": "invalid_name",
+                        "message": "name must not contain path separators or traversal sequences",
+                    })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let HandledUrl::Import(payload) = parse_meshy_dcc_url(
+            "meshy-dcc://import?v=1&dcc=blender&format=glb&url=https%3A%2F%2Fassets.meshy.ai%2Fm.glb",
+        )
+        .unwrap() else {
+            panic!("expected import payload");
+        };
+        let err = enqueue_pending_import(&format!("http://{addr}"), &payload)
+            .await
+            .expect_err("a 400 is a refusal");
+        let refusal = err.downcast_ref::<Refusal>().expect("a refusal");
+        assert_eq!(refusal.reason, "pending_import_rejected");
+        assert_eq!(refusal.details.as_ref().unwrap()["code"], "invalid_name");
+        server.abort();
     }
 
     #[test]

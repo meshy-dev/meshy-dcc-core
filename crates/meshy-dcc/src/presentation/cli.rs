@@ -1329,24 +1329,31 @@ async fn run_handle_url(
                 // OS protocol launches (which have no terminal stdin) and desktop
                 // users can inspect the target DCC, pick an instance, or choose
                 // Painter conflict handling before importing.
-                if let Ok(pending_id) = enqueue_pending_import(&resolved_base_url, &payload).await {
-                    let ui_url = build_pending_import_admin_url(&resolved_base_url, &pending_id);
-                    let opened = open_in_browser(&ui_url);
-                    if !opened {
-                        let _ = writer
-                            .diagnostic(&format!("Confirm import in Meshy DCC Core: {ui_url}"));
+                match enqueue_pending_import(&resolved_base_url, &payload).await {
+                    Ok(pending_id) => {
+                        let ui_url =
+                            build_pending_import_admin_url(&resolved_base_url, &pending_id);
+                        let opened = open_in_browser(&ui_url);
+                        if !opened {
+                            let _ = writer
+                                .diagnostic(&format!("Confirm import in Meshy DCC Core: {ui_url}"));
+                        }
+                        return Ok(serde_json::json!({
+                            "action": "import",
+                            "status": "pending_confirmation",
+                            "pending_id": pending_id,
+                            "request_id": payload.request_id,
+                            "dcc": payload.dcc,
+                            "format": payload.format,
+                            "name": payload.name,
+                            "ui_url": ui_url,
+                            "opened": opened,
+                        }));
                     }
-                    return Ok(serde_json::json!({
-                        "action": "import",
-                        "status": "pending_confirmation",
-                        "pending_id": pending_id,
-                        "request_id": payload.request_id,
-                        "dcc": payload.dcc,
-                        "format": payload.format,
-                        "name": payload.name,
-                        "ui_url": ui_url,
-                        "opened": opened,
-                    }));
+                    // The gateway refused this link (an invalid parameter, or
+                    // imports turned off): say so rather than ask anyway.
+                    Err(err) if err.downcast_ref::<Refusal>().is_some() => return Err(err),
+                    Err(_) => {}
                 }
 
                 // Fallback for gateways without `/admin/api/pending-imports`:
