@@ -1871,6 +1871,7 @@ fn default_gateway_daemon_args() -> meshy_dcc_sidecar::gateway_daemon::GatewayAr
         stale_timeout_secs: 30,
         relay_sources: Vec::new(),
         gateway_persist: false,
+        standby: false,
         gateway_idle_timeout_secs: Some(30),
         semantic_search_enabled: false,
         daemon: false,

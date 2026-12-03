@@ -19,6 +19,9 @@ const DAEMONIZED_ENV: &str = "MESHY_DCC__DAEMONIZED";
 /// stops.
 const CONTEST_PORT_SECS: u64 = 75;
 
+/// How often a standby gateway checks whether the port owner has gone.
+const STANDBY_POLL_SECS: u64 = 5;
+
 #[cfg(feature = "gateway-auto")]
 mod guardian;
 #[cfg(feature = "gateway-auto")]
@@ -142,6 +145,13 @@ pub struct GatewayArgs {
         value_parser = clap::builder::BoolishValueParser::new()
     )]
     pub gateway_persist: bool,
+
+    /// Wait instead of exiting when another gateway already serves the port,
+    /// and take the port over once it is free. The macOS login service runs
+    /// with this, so the background gateway takes over when a DCC app that
+    /// hosted the gateway closes.
+    #[arg(long, default_value = "false")]
+    pub standby: bool,
 
     /// Seconds to wait after the last backend exits before shutting down
     /// the gateway daemon. `0` disables idle timeout (same as `--gateway-persist`).
@@ -297,6 +307,9 @@ async fn restart_spawn_new(args: &GatewayArgs) -> anyhow::Result<()> {
     if args.gateway_persist {
         child_args.push(std::ffi::OsString::from("--gateway-persist"));
     }
+    if args.standby {
+        child_args.push(std::ffi::OsString::from("--standby"));
+    }
     if let Some(idle_timeout) = args.gateway_idle_timeout_secs {
         push_arg(
             &mut child_args,
@@ -433,6 +446,40 @@ pub async fn run(args: GatewayArgs) -> anyhow::Result<()> {
         .run_election()
         .await
         .map_err(|err| anyhow::anyhow!("running gateway election: {err}"))?;
+
+    // Standby: another gateway (for example one a DCC app hosts) serves the
+    // port. Exiting cleanly here would leave launchd's KeepAlive with nothing
+    // to restart, so no gateway would run once that app closes. Check again
+    // every few seconds and take the port when it is free; the OS lets only
+    // one process bind it.
+    if args.standby && !outcome.is_gateway && outcome.challenger_abort.is_none() {
+        tracing::info!(
+            host = %args.host,
+            port = args.port,
+            "another gateway serves the port; standing by until it stops"
+        );
+        let shutdown = crate::select_shutdown_signal();
+        tokio::pin!(shutdown);
+        while !outcome.is_gateway && outcome.challenger_abort.is_none() {
+            let election = async {
+                tokio::time::sleep(Duration::from_secs(STANDBY_POLL_SECS)).await;
+                runner.run_election().await
+            };
+            tokio::select! {
+                sig = &mut shutdown => {
+                    tracing::info!(
+                        shutdown_reason = sig.unwrap_or("signal"),
+                        "standby gateway stopping"
+                    );
+                    return Ok(());
+                }
+                result = election => {
+                    outcome = result
+                        .map_err(|err| anyhow::anyhow!("running gateway election: {err}"))?;
+                }
+            }
+        }
+    }
 
     // A challenger means the port could not be bound although no healthy
     // gateway answers on it, e.g. right after the previous gateway stopped.
@@ -744,6 +791,7 @@ mod tests {
             discover_mdns: false,
             relay_sources: vec![source],
             gateway_persist: false,
+            standby: false,
             gateway_idle_timeout_secs: Some(30),
             semantic_search_enabled: false,
             daemon: false,
@@ -866,6 +914,89 @@ mod tests {
         }
     }
 
+    fn standby_args(
+        port: u16,
+        registry: &std::path::Path,
+        name: &str,
+        standby: bool,
+    ) -> GatewayArgs {
+        GatewayArgs {
+            host: "127.0.0.1".to_string(),
+            port,
+            name: Some(name.to_string()),
+            remote_host: "127.0.0.1".to_string(),
+            remote_port: 0,
+            registry_dir: Some(registry.to_path_buf()),
+            no_admin: true,
+            admin_path: "/admin".to_string(),
+            stale_timeout_secs: 30,
+            #[cfg(feature = "mdns")]
+            discover_mdns: false,
+            relay_sources: Vec::new(),
+            gateway_persist: true,
+            standby,
+            gateway_idle_timeout_secs: Some(0),
+            semantic_search_enabled: false,
+            daemon: false,
+            pidfile: None,
+            restart: false,
+        }
+    }
+
+    /// The login service starts while another gateway (e.g. one a DCC app
+    /// hosts) serves the port. With `--standby` it waits instead of exiting
+    /// and takes the port over after that gateway stops.
+    #[tokio::test]
+    async fn standby_gateway_takes_over_after_the_owner_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = ephemeral_port();
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+
+        let owner_args = standby_args(port, dir.path(), "app-hosted-owner", false);
+        let owner = GatewayRunner::new(build_gateway_config(&owner_args, "app-hosted-owner"))
+            .expect("creating owner runner");
+        let mut owner_outcome = owner.run_election().await.expect("owner election");
+        assert!(owner_outcome.is_gateway);
+        wait_gateway_health_up(&client, port, std::time::Duration::from_secs(5)).await;
+
+        // Without --standby the service process leaves at once.
+        let plain = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run(standby_args(port, dir.path(), "service-plain", false)),
+        )
+        .await
+        .expect("a gateway without --standby exits when the port has an owner");
+        assert!(plain.is_ok());
+
+        // With --standby it stays and does not disturb the owner.
+        let service = tokio::spawn(run(standby_args(port, dir.path(), "service-standby", true)));
+        tokio::time::sleep(std::time::Duration::from_secs(STANDBY_POLL_SECS + 2)).await;
+        assert!(
+            !service.is_finished(),
+            "the standby gateway must keep waiting"
+        );
+        assert_gateway_health(&client, port, "while the owner still runs").await;
+
+        // The owner stops (the DCC app closes); the standby takes the port.
+        cleanup_gateway_outcome(&owner, &mut owner_outcome).await;
+        wait_gateway_health_down(&client, port, std::time::Duration::from_secs(5)).await;
+        wait_gateway_health_up(
+            &client,
+            port,
+            std::time::Duration::from_secs(STANDBY_POLL_SECS * 3 + 5),
+        )
+        .await;
+        assert!(
+            !service.is_finished(),
+            "the standby gateway now serves the port"
+        );
+
+        service.abort();
+    }
+
     /// Issue #1358 — the standalone gateway daemon must serve gateway-
     /// native endpoints **without any DCC backend being registered**. The
     /// daemon's `adapter_dcc = Some("gateway")` marker is what distinguishes
@@ -888,6 +1019,7 @@ mod tests {
             discover_mdns: false,
             relay_sources: Vec::new(),
             gateway_persist: false,
+            standby: false,
             gateway_idle_timeout_secs: Some(30),
             semantic_search_enabled: false,
             daemon: false,
@@ -948,6 +1080,7 @@ mod tests {
             discover_mdns: false,
             relay_sources: Vec::new(),
             gateway_persist: false,
+            standby: false,
             gateway_idle_timeout_secs: Some(1),
             semantic_search_enabled: false,
             daemon: false,
@@ -1028,6 +1161,7 @@ mod tests {
             discover_mdns: false,
             relay_sources: Vec::new(),
             gateway_persist: false,
+            standby: false,
             gateway_idle_timeout_secs: Some(30),
             semantic_search_enabled: false,
             daemon: false,
@@ -1053,6 +1187,7 @@ mod tests {
             discover_mdns: false,
             relay_sources: Vec::new(),
             gateway_persist: false,
+            standby: false,
             gateway_idle_timeout_secs: Some(30),
             semantic_search_enabled: false,
             daemon: false,
@@ -1080,6 +1215,7 @@ mod tests {
             discover_mdns: false,
             relay_sources: Vec::new(),
             gateway_persist: false,
+            standby: false,
             gateway_idle_timeout_secs: Some(30),
             semantic_search_enabled: false,
             daemon: true,
@@ -1159,6 +1295,7 @@ mod tests {
             discover_mdns: false,
             relay_sources: Vec::new(),
             gateway_persist: false,
+            standby: false,
             gateway_idle_timeout_secs: Some(30),
             semantic_search_enabled: false,
             daemon: false,

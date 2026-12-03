@@ -15,7 +15,10 @@ use serde::Serialize;
 /// last DCC app disconnects would leave the Meshy website with nothing to reach
 /// until a `meshy-dcc://` link starts it again. On macOS launchd runs that
 /// gateway itself (no `--daemon`), so it restarts it after a crash, stops it on
-/// `service uninstall` and writes its output to the log files.
+/// `service uninstall` and writes its output to the log files. It also runs
+/// with `--standby`: when a DCC app already hosts the gateway, the service
+/// waits and takes the port over once that app closes, instead of exiting
+/// cleanly, which launchd's `KeepAlive` would not restart.
 pub const MACOS_LAUNCH_AGENT_LABEL: &str = "ai.meshy.dcc.gateway";
 /// macOS LaunchAgent plist filename.
 pub const MACOS_LAUNCH_AGENT_PLIST: &str = "ai.meshy.dcc.gateway.plist";
@@ -399,6 +402,7 @@ fn render_launch_agent_plist(cli_bin: &str, stdout_log: &Path, stderr_log: &Path
         <string>{bin}</string>
         <string>gateway</string>
         <string>--gateway-persist</string>
+        <string>--standby</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -1256,6 +1260,9 @@ mod tests {
             plan.plist_xml
                 .contains("<string>--gateway-persist</string>")
         );
+        // A clean exit is not restarted, so the service waits for the port
+        // instead of exiting when a DCC app hosts the gateway.
+        assert!(plan.plist_xml.contains("<string>--standby</string>"));
         assert!(plan.plist_xml.contains("<key>RunAtLoad</key>"));
 
         let app = home.join("Applications").join("Meshy DCC.app");

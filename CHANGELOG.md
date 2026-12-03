@@ -33,6 +33,9 @@ one version line.
   `MESHY_DCC_NO_SERVICE=1`, or `-NoService` on Windows). On macOS launchd runs
   the gateway itself: it restarts the gateway after a crash, stops it on
   `service uninstall`, and keeps its output in `~/Library/Logs/meshy-dcc`.
+  When a DCC app already hosts the gateway at sign-in, the service's gateway
+  (`gateway --standby`) waits and takes the port over a few seconds after
+  that app closes.
 - Sign in with Meshy (`meshy-dcc auth login`, browser or device code;
   `auth status`, `auth logout`). Tokens are stored for the user only and never
   printed, logged or sent in bug reports or telemetry. Discovered OAuth
