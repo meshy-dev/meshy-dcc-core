@@ -1,8 +1,15 @@
 //! Admin UI axum router — registered only when the `admin` feature is enabled.
 
+use std::sync::Arc;
+
+use axum::extract::{Request, State};
 use axum::handler::Handler;
-use axum::middleware::from_fn;
+use axum::http::Method;
+use axum::middleware::{self, Next, from_fn};
+use axum::response::Response;
 use axum::{Router, routing};
+
+use crate::gateway::http_limits::GatewayIngressState;
 
 use super::super::infra::integrations::{
     handle_admin_integration_test, handle_admin_integration_update, handle_admin_integrations,
@@ -58,6 +65,19 @@ use super::skill_library::{handle_skill_library, handle_skill_library_reload};
 use super::skill_paths::{
     handle_admin_skill_path_add, handle_admin_skill_path_delete, handle_admin_skill_paths,
 };
+
+async fn track_admin_write(
+    State(ingress): State<Arc<GatewayIngressState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let _write = matches!(
+        *request.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    )
+    .then(|| ingress.begin_admin_write());
+    next.run(request).await
+}
 
 /// Build the admin sub-router.
 ///
@@ -274,6 +294,10 @@ pub fn build_admin_router(state: AdminState) -> Router {
             "/api/marketplace/outdated",
             routing::get(handle_marketplace_outdated),
         )
+        .route_layer(middleware::from_fn_with_state(
+            state.gateway.ingress.clone(),
+            track_admin_write,
+        ))
         .with_state(state)
 }
 
@@ -390,5 +414,9 @@ pub fn build_v1_debug_router(state: AdminState) -> Router {
         )
         .route("/v1/debug/events", routing::get(handle_admin_events))
         .route("/v1/debug/artifacts", routing::get(handle_admin_artifacts))
+        .route_layer(middleware::from_fn_with_state(
+            state.gateway.ingress.clone(),
+            track_admin_write,
+        ))
         .with_state(state)
 }

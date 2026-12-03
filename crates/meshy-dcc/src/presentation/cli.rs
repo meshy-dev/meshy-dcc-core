@@ -1303,6 +1303,15 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
         !explicit_update_command,
     )?;
 
+    if !explicit_update_command
+        && !failed
+        && explicit_exit_code.unwrap_or_default() == 0
+        && let Some(notice) = gateway_ensure::pending_server_update_notice()
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert("gateway_restart_pending".into(), notice.clone());
+    }
+
     repeat_global_flags(&mut value, &global_flags);
     writer.write_data(&value)?;
     if let Some(code) = explicit_exit_code

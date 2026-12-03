@@ -326,6 +326,12 @@ async fn handle_message(state: &MarketplaceWsState, text: &str) -> Option<String
     // Notifications: no id, no response expected.
     let is_notification = request.id.is_none();
 
+    let _write = matches!(
+        request.method.as_str(),
+        methods::INSTALL | methods::UNINSTALL | methods::SOURCES_ADD | methods::SOURCES_REMOVE
+    )
+    .then(|| state.admin.gateway.ingress.begin_admin_write());
+
     match request.method.as_str() {
         methods::HELLO => Some(handle_hello(request.id).await),
         methods::CATALOG_LIST => Some(handle_catalog_list(state, request.id).await),

@@ -189,6 +189,13 @@ async fn scoped_activity(gs: &GatewayState, scope: &meshy_dcc_models::CallerFilt
     )
     .await;
     result["unattributed_calls"] = json!(unattributed_urls.len());
+    if !scope.is_scoped() {
+        let pending_admin_writes = gs.ingress.pending_admin_writes();
+        result["pending_admin_writes"] = json!(pending_admin_writes);
+        if pending_admin_writes > 0 {
+            result["state"] = json!("busy");
+        }
+    }
     result
 }
 

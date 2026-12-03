@@ -110,24 +110,30 @@ fn row_owner_or_host_dead(entry: &ServiceEntry, sentinel_dead: impl FnOnce(&Path
 /// holds an exclusive lock on, means the owner is gone. The file is opened
 /// read-only and only ever share-locked, so this works on read-only registries.
 fn sentinel_is_dead_read_only(path: &Path) -> bool {
-    let file = match OpenOptions::new().read(true).open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == ErrorKind::NotFound => return true,
+    match probe_sentinel_lock(path) {
+        Ok(held) => !held,
         Err(err) => {
-            tracing::warn!(sentinel = %path.display(), error = %err, "failed to open sentinel; assuming alive");
-            return false;
-        }
-    };
-    match FileExt::try_lock_shared(&file) {
-        Ok(()) => {
-            let _ = file.unlock();
-            true
-        }
-        Err(TryLockError::WouldBlock) => false,
-        Err(TryLockError::Error(err)) => {
             tracing::warn!(sentinel = %path.display(), error = %err, "failed to probe sentinel; assuming alive");
             false
         }
+    }
+}
+
+/// Test whether an exclusive lock is held on a sentinel. A missing file is
+/// unlocked. Other I/O errors leave ownership unconfirmed.
+pub fn probe_sentinel_lock(path: &Path) -> std::io::Result<bool> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    match FileExt::try_lock_shared(&file) {
+        Ok(()) => {
+            let _ = FileExt::unlock(&file);
+            Ok(false)
+        }
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(err)) => Err(err),
     }
 }
 

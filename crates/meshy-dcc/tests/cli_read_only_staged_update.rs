@@ -580,7 +580,7 @@ fn the_next_command_that_acts_restarts_an_idle_gateway_left_on_its_old_release()
         "the server's update was not applied before the restart"
     );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(report.get("server_update").is_none(), "{report}");
+    assert!(report.get("gateway_restart_pending").is_none(), "{report}");
 
     // The new gateway was started by a command that acts: nothing more to do.
     let output = fixture.run_with(&search, &[], &AUTO_START);
@@ -624,12 +624,12 @@ fn a_busy_gateway_left_on_its_old_release_is_not_interrupted() {
     );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
-        report["server_update"]["status"], "pending_restart",
+        report["gateway_restart_pending"]["status"], "pending_restart",
         "{report}"
     );
-    assert_eq!(report["server_update"]["reason"], "gateway_busy");
+    assert_eq!(report["gateway_restart_pending"]["reason"], "gateway_busy");
     assert_eq!(
-        report["server_update"]["restart_command"],
+        report["gateway_restart_pending"]["restart_command"],
         "meshy-dcc gateway restart"
     );
     drop(registry);
@@ -641,6 +641,19 @@ fn a_busy_gateway_left_on_its_old_release_is_not_interrupted() {
 #[cfg(unix)]
 #[test]
 fn a_process_that_is_not_the_gateway_is_never_stopped() {
+    assert_bystander_is_not_stopped(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_gateway_row_without_a_lock_cannot_authorize_stopping_a_process() {
+    assert_bystander_is_not_stopped(true);
+}
+
+#[cfg(unix)]
+fn assert_bystander_is_not_stopped(add_unlocked_row: bool) {
+    use meshy_dcc_transport::discovery::types::{GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry};
+
     let fixture = Fixture::new(true);
     fixture.stage(SERVER_STAGE);
     let _stop = GatewayStop(&fixture);
@@ -658,6 +671,18 @@ fn a_process_that_is_not_the_gateway_is_never_stopped() {
     std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     let pidfile = fixture.registry().join("gateway.pid");
     std::fs::write(&pidfile, bystander.id().to_string()).unwrap();
+    if add_unlocked_row {
+        let path = fixture.registry().join("services.json");
+        let mut rows: Vec<ServiceEntry> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut unlocked = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", fixture.port);
+        unlocked.pid = Some(bystander.id());
+        unlocked
+            .metadata
+            .insert("gateway_process_pid".into(), bystander.id().to_string());
+        rows.push(unlocked);
+        std::fs::write(&path, serde_json::to_vec(&rows).unwrap()).unwrap();
+    }
 
     let output = fixture.run_with(
         &["--output", "json", "search", "--query", "sphere"],
@@ -680,6 +705,205 @@ fn a_process_that_is_not_the_gateway_is_never_stopped() {
     assert_eq!(fixture.gateway_pid(), Some(first));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_connector_install_keeps_the_gateway_busy_until_it_finishes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new(true);
+    fixture.stage(SERVER_STAGE);
+    let _stop = GatewayStop(&fixture);
+    let root = fixture.root.path();
+    let installer = root.join("installer");
+    std::fs::write(
+        &installer,
+        "#!/bin/sh\ncd -- \"$(dirname -- \"$0\")\" || exit 1\ntouch started\nfor i in $(seq 1 200); do\n  if [ -f release ]; then echo '{\"ok\":true}'; exit 0; fi\n  sleep 0.1\ndone\nexit 1\n",
+    ).unwrap();
+    std::fs::set_permissions(&installer, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = fixture.run_with(
+        &["--output", "json", "list"],
+        &[("MESHY_DCC_CLI_BIN", installer.to_str().unwrap())],
+        &AUTO_START,
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let first = fixture.gateway_pid().unwrap();
+    let base = format!("http://127.0.0.1:{}", fixture.port);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(25))
+        .build()
+        .unwrap();
+    let activity = || -> serde_json::Value {
+        client
+            .get(format!("{base}/v1/activity"))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    client
+        .get(format!("{base}/admin/api/health"))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(activity()["state"], "idle");
+    let install = {
+        let client = client.clone();
+        let url = format!("{base}/admin/api/connectors/install");
+        std::thread::spawn(move || client.post(url).json(&json!({"dcc_type":"fixture"})).send())
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !root.join("started").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(root.join("started").exists(), "the installer did not start");
+    let during = activity();
+    let output = fixture.run_with(&["--output", "json", "gateway", "start"], &[], &AUTO_START);
+    let after = fixture.gateway_pid();
+    std::fs::write(root.join("release"), "").unwrap();
+    let installed = install.join().unwrap();
+
+    assert_eq!(after, Some(first), "the gateway interrupted the install");
+    let installed: serde_json::Value = installed
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(installed["ok"], true);
+    assert_eq!(during["state"], "busy", "{during}");
+    assert_eq!(during["pending_admin_writes"], 1, "{during}");
+    assert_eq!(activity()["state"], "idle");
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stderr(&output).contains("meshy-dcc gateway restart"));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["gateway_restart_pending"]["reason"], "gateway_busy");
+    assert!(fixture.staged(SERVER_STAGE));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn explicit_updates_and_failed_commands_keep_their_json_contracts() {
+    use axum::{Json, Router, http::StatusCode, routing::get};
+    use meshy_dcc_transport::discovery::{
+        file_registry::FileRegistry,
+        types::{GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry},
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut fixture = Fixture::new(true);
+    fixture.stage(SERVER_STAGE);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    fixture.port = listener.local_addr().unwrap().port();
+    let process = tokio::process::Command::new("sleep")
+        .arg("60")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = process.id().unwrap();
+    let registry = FileRegistry::new(fixture.registry()).unwrap();
+    let mut sentinel = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", fixture.port);
+    sentinel.pid = Some(pid);
+    registry.register(sentinel).unwrap();
+    let server = fixture.cli.with_file_name("meshy-dcc-server");
+    std::fs::write(
+        &server,
+        "#!/bin/sh\nprintf '%s' '{\"status\":\"staged\",\"latest_version\":\"9.0.0\"}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        fixture
+            .registry()
+            .join(format!("gateway-autolaunch-{}.json", fixture.port)),
+        json!({"pid":pid, "leaves_staged_update":true, "executable":server}).to_string(),
+    )
+    .unwrap();
+    let router = Router::new()
+        .route("/health", get(|| async { StatusCode::OK }))
+        .route(
+            "/v1/instances",
+            get(|| async { Json(json!({"total":0,"instances":[]})) }),
+        )
+        .route(
+            "/v1/activity",
+            get(|| async { Json(json!({"state":"busy"})) }),
+        )
+        .route(
+            "/v1/update/check",
+            get(|| async {
+                Json(json!({"update_available":false,"latest_version":env!("CARGO_PKG_VERSION")}))
+            }),
+        );
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let checked = tokio::task::spawn_blocking(move || {
+        let check = fixture.run_with(&["--output", "json", "update", "check"], &[], &AUTO_START);
+        let apply = fixture.run_with(
+            &[
+                "--output",
+                "json",
+                "update",
+                "apply",
+                "--yes",
+                "--no-restart",
+            ],
+            &[],
+            &AUTO_START,
+        );
+        let failed = fixture.run_with(
+            &["--output", "json", "smoke", "--timeout-secs", "2"],
+            &[],
+            &AUTO_START,
+        );
+        (fixture, check, apply, failed)
+    })
+    .await
+    .unwrap();
+    task.abort();
+    let (_fixture, check, apply, failed) = checked;
+    for output in [&check, &apply, &failed] {
+        assert!(
+            stderr(output).contains("gateway restart"),
+            "{}",
+            stderr(output)
+        );
+    }
+    assert!(check.status.success(), "{}", stderr(&check));
+    assert!(apply.status.success(), "{}", stderr(&apply));
+    assert!(!failed.status.success());
+    let check: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    let apply: serde_json::Value = serde_json::from_slice(&apply.stdout).unwrap();
+    let failed: serde_json::Value = serde_json::from_slice(&failed.stdout)
+        .unwrap_or_else(|error| panic!("{error}; stderr: {}", stderr(&failed)));
+    assert_eq!(
+        apply["server_update"],
+        json!({"status":"staged", "latest_version":"9.0.0"})
+    );
+    assert_eq!(failed["ok"], false, "{failed}");
+    assert!(check.get("server_update").is_none(), "{check}");
+    assert!(failed.get("server_update").is_none(), "{failed}");
+    for report in [&check, &apply, &failed] {
+        assert!(report.get("gateway_restart_pending").is_none(), "{report}");
+    }
+}
+
+#[test]
+fn a_gateway_with_no_staged_server_update_is_left_running() {
+    let fixture = Fixture::new(true);
+    let _stop = GatewayStop(&fixture);
+    let output = fixture.run_with(&["--output", "json", "list"], &[], &AUTO_START);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let first = fixture.gateway_pid().unwrap();
+    let output = fixture.run_with(
+        &["--output", "json", "search", "--query", "sphere"],
+        &[],
+        &AUTO_START,
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fixture.gateway_pid(), Some(first));
+    assert!(!stderr(&output).contains("restarting the idle gateway"));
+}
+
 /// A gateway a command that acts started is left alone, as before.
 #[test]
 fn a_gateway_started_by_a_command_that_acts_is_left_alone() {
@@ -699,5 +923,5 @@ fn a_gateway_started_by_a_command_that_acts_is_left_alone() {
     assert_eq!(fixture.gateway_pid(), Some(first));
     assert!(!stderr(&output).contains("meshy-dcc-server update"));
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(report.get("server_update").is_none(), "{report}");
+    assert!(report.get("gateway_restart_pending").is_none(), "{report}");
 }

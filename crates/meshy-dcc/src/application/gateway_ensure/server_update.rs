@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use meshy_dcc_transport::discovery::file_registry::FileRegistry;
+use meshy_dcc_transport::discovery::file_registry::{FileRegistry, probe_sentinel_lock};
 use meshy_dcc_transport::discovery::types::GATEWAY_SENTINEL_DCC_TYPE;
 use serde_json::{Value, json};
 
@@ -25,14 +25,14 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 
 static NOTICE: OnceLock<Value> = OnceLock::new();
 
-/// The `server_update` entry for this command's output, set when an update
+/// The `gateway_restart_pending` entry for this command's output, set when an update
 /// waits for a busy gateway.
 pub fn pending_server_update_notice() -> Option<&'static Value> {
     NOTICE.get()
 }
 
 /// A running gateway that a status command started, and that a restart would
-/// move to a newer release.
+/// move to the release on disk.
 pub(super) struct LeftBehind {
     pid: u32,
     /// The binary whose update the restart brings.
@@ -129,6 +129,10 @@ fn holds_gateway_sentinel(args: &EnsureGatewayArgs, pid: u32) -> bool {
             entry.dcc_type == GATEWAY_SENTINEL_DCC_TYPE
                 && gateway_sentinel_targets(entry, &args.host, args.port)
                 && gateway_sentinel_pid(entry) == Some(pid)
+                && entry
+                    .sentinel_path
+                    .as_deref()
+                    .is_some_and(|path| probe_sentinel_lock(path).is_ok_and(|held| held))
         })
     })
 }
@@ -143,8 +147,8 @@ fn cli_gateway_outdated(executable: &Path, running_version: &str) -> bool {
 }
 
 /// Idle: no DCC host in the registry (one that is booting or not answering
-/// counts) or registered over HTTP, and no call or lifecycle operation
-/// running. Anything that cannot be read counts as busy.
+/// counts) or registered over HTTP, and no call, job, lifecycle operation,
+/// or admin write running. Anything that cannot be read counts as busy.
 ///
 /// An open `meshy-dcc ui` page does not count. The page reconnects after a
 /// restart, as it does after its own update button restarts the gateway, and
@@ -171,7 +175,10 @@ async fn gateway_idle(args: &EnsureGatewayArgs) -> bool {
         && instances["instances"]
             .as_array()
             .is_some_and(|rows| rows.is_empty());
-    no_backends && activity["state"] == "idle"
+    // An older gateway may report idle while it handles an admin write.
+    no_backends
+        && activity["state"] == "idle"
+        && activity["pending_admin_writes"].as_u64() == Some(0)
 }
 
 /// The version the gateway reports in its REST contract.
@@ -200,10 +207,102 @@ async fn get_json(host: &str, port: u16, path: &str) -> Option<Value> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn gateway_idleness_requires_an_empty_registry_and_both_readable_probes() {
+        use axum::{Json, Router, http::StatusCode, routing::get};
+        use meshy_dcc_transport::discovery::types::ServiceEntry;
+
+        let empty = json!({"total":0,"instances":[]});
+        let idle_activity = json!({"state":"idle","pending_admin_writes":0});
+        for (registry_backend, instances, activity, idle) in [
+            (
+                false,
+                Some(empty.clone()),
+                Some(idle_activity.clone()),
+                true,
+            ),
+            (
+                true,
+                Some(empty.clone()),
+                Some(idle_activity.clone()),
+                false,
+            ),
+            (
+                false,
+                Some(empty.clone()),
+                Some(json!({"state":"busy","pending_admin_writes":0})),
+                false,
+            ),
+            (
+                false,
+                Some(empty.clone()),
+                Some(json!({"state":"unknown","pending_admin_writes":0})),
+                false,
+            ),
+            (
+                false,
+                Some(empty.clone()),
+                Some(json!({"state":"idle"})),
+                false,
+            ),
+            (
+                false,
+                Some(empty.clone()),
+                Some(json!({"state":"idle","pending_admin_writes":1})),
+                false,
+            ),
+            (false, Some(empty), None, false),
+            (false, None, Some(idle_activity), false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let registry = FileRegistry::new(dir.path()).unwrap();
+            if registry_backend {
+                registry
+                    .register(ServiceEntry::new("fixture", "127.0.0.1", 1))
+                    .unwrap();
+            }
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let args = EnsureGatewayArgs {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+                name: None,
+                registry_dir: dir.path().into(),
+                remote_host: "127.0.0.1".into(),
+                remote_port: 0,
+                gateway_idle_timeout_secs: 0,
+                gateway_bin: None,
+                wait_timeout_secs: 0,
+                pidfile: None,
+            };
+            let activity_details = format!("{activity:?}");
+            let router = Router::new()
+                .route(
+                    "/v1/instances",
+                    get(move || async move {
+                        instances.map(Json).ok_or(StatusCode::SERVICE_UNAVAILABLE)
+                    }),
+                )
+                .route(
+                    "/v1/activity",
+                    get(move || async move {
+                        activity.map(Json).ok_or(StatusCode::SERVICE_UNAVAILABLE)
+                    }),
+                );
+            let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let observed = gateway_idle(&args).await;
+            task.abort();
+            assert_eq!(
+                observed, idle,
+                "registry_backend={registry_backend}, activity={activity_details}"
+            );
+        }
+    }
+
     #[test]
-    fn a_cli_gateway_is_outdated_only_when_a_restart_runs_a_newer_cli() {
+    fn a_cli_gateway_is_outdated_only_when_a_restart_runs_a_different_version() {
         let current = std::env::current_exe().unwrap();
         assert!(cli_gateway_outdated(&current, "0.0.0-older"));
+        assert!(cli_gateway_outdated(&current, "9999.0.0-newer"));
         assert!(!cli_gateway_outdated(&current, env!("CARGO_PKG_VERSION")));
 
         // A restart of a gateway that runs from another file would not run
