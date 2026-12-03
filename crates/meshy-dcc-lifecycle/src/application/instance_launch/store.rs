@@ -372,14 +372,19 @@ mod tests {
             .save(&operation("old-op", "blender", &project))
             .unwrap();
         let snapshot = |dir: &Path| {
-            let mut files = std::fs::read_dir(dir)
-                .unwrap()
-                .map(|entry| {
+            let mut files = Vec::new();
+            let mut pending = vec![dir.to_path_buf()];
+            while let Some(next) = pending.pop() {
+                for entry in std::fs::read_dir(next).unwrap() {
                     let path = entry.unwrap().path();
-                    let bytes = std::fs::read(&path).unwrap();
-                    (path, bytes)
-                })
-                .collect::<Vec<_>>();
+                    if path.is_dir() {
+                        pending.push(path);
+                    } else {
+                        let bytes = std::fs::read(&path).unwrap();
+                        files.push((path, bytes));
+                    }
+                }
+            }
             files.sort();
             files
         };
