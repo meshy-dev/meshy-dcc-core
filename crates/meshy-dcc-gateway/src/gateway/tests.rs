@@ -413,6 +413,15 @@ async fn test_gateway_winner_serves_optional_remote_listener() {
         .await
         .expect("remote gateway listener should accept connections");
     assert!(resp.status().is_success());
+    // The website routes are served on the local listener only.
+    let local = reqwest::get(format!("http://127.0.0.1:{gw_port}/webapp/v1/status"))
+        .await
+        .unwrap();
+    assert_ne!(local.status(), reqwest::StatusCode::NOT_FOUND);
+    let remote = reqwest::get(format!("http://127.0.0.1:{remote_port}/webapp/v1/status"))
+        .await
+        .unwrap();
+    assert_eq!(remote.status(), reqwest::StatusCode::NOT_FOUND);
 
     if let Some(abort) = outcome.gateway_abort {
         abort.abort();
