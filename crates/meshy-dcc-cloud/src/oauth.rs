@@ -136,6 +136,14 @@ impl OAuthMetadata {
 
     /// Discover OAuth metadata via RFC 9728 -> RFC 8414, falling back cleanly to
     /// known endpoints if well-known metadata is unavailable.
+    ///
+    /// Discovered metadata is used only when it stays with the configured
+    /// issuer: the authorization server must have the issuer's origin, its
+    /// metadata must name that server as `issuer` (RFC 8414 §3.3), and every
+    /// endpoint must be HTTPS (plain HTTP only on a loopback issuer) on the
+    /// issuer's origin. Anything else falls back to the known endpoints, so a
+    /// metadata document can never send the browser, the authorization code or
+    /// the PKCE verifier to another server.
     pub async fn discover(http: &reqwest::Client, profile: &CloudProfile) -> Self {
         let fallback = Self::fallback(profile);
         let mut resource = fallback.resource.clone();
@@ -148,14 +156,28 @@ impl OAuthMetadata {
             && let Ok(prm) = resp.json::<ProtectedResourceMetadata>().await
         {
             if let Some(discovered_resource) = prm.resource.filter(|v| !v.trim().is_empty()) {
-                resource = discovered_resource;
+                // RFC 9728 §3.3: the document must describe the resource asked about.
+                if discovered_resource.trim_end_matches('/')
+                    == profile.mcp_resource.trim_end_matches('/')
+                {
+                    resource = discovered_resource;
+                } else {
+                    tracing::warn!("ignoring protected resource metadata for another resource");
+                }
             }
             if let Some(first_as) = prm
                 .authorization_servers
                 .into_iter()
                 .find(|v| !v.trim().is_empty())
             {
-                auth_server = first_as.trim_end_matches('/').to_string();
+                let first_as = first_as.trim_end_matches('/').to_string();
+                if same_origin(&first_as, &fallback.issuer) {
+                    auth_server = first_as;
+                } else {
+                    tracing::warn!(
+                        "ignoring an authorization server outside the configured issuer"
+                    );
+                }
             }
         }
 
@@ -165,36 +187,89 @@ impl OAuthMetadata {
             && resp.status().is_success()
             && let Ok(asm) = resp.json::<AuthorizationServerMetadata>().await
         {
-            let issuer = asm
-                .issuer
-                .filter(|v| !v.trim().is_empty())
-                .map(|v| v.trim_end_matches('/').to_string())
-                .unwrap_or_else(|| auth_server.clone());
-            return Self {
-                authorization_endpoint: asm
-                    .authorization_endpoint
-                    .filter(|v| !v.trim().is_empty())
-                    .unwrap_or_else(|| format!("{issuer}/openapi/oauth/authorize")),
-                token_endpoint: asm
-                    .token_endpoint
-                    .filter(|v| !v.trim().is_empty())
-                    .unwrap_or_else(|| format!("{issuer}/openapi/oauth/token")),
-                device_authorization_endpoint: asm
-                    .device_authorization_endpoint
-                    .filter(|v| !v.trim().is_empty())
-                    .unwrap_or_else(|| format!("{issuer}/openapi/oauth/device_authorization")),
-                issuer,
-                resource,
-                require_iss: asm
-                    .authorization_response_iss_parameter_supported
-                    .unwrap_or(true),
-            };
+            match Self::from_server_metadata(&auth_server, asm, resource.clone()) {
+                Ok(metadata) => return metadata,
+                Err(reason) => {
+                    tracing::warn!(%reason, "ignoring authorization server metadata");
+                }
+            }
         }
 
         Self {
             resource,
             ..fallback
         }
+    }
+
+    /// Validated metadata from the authorization server `auth_server`.
+    fn from_server_metadata(
+        auth_server: &str,
+        asm: AuthorizationServerMetadata,
+        resource: String,
+    ) -> Result<Self, String> {
+        let issuer = asm
+            .issuer
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| v.trim_end_matches('/').to_string())
+            .ok_or("the metadata names no issuer")?;
+        if issuer != auth_server.trim_end_matches('/') {
+            return Err(format!(
+                "the metadata names issuer {issuer}, not {auth_server}"
+            ));
+        }
+        if !secure_or_loopback(&issuer) {
+            return Err(format!("issuer {issuer} is not HTTPS"));
+        }
+        let endpoint = |found: Option<String>, default_path: &str| -> Result<String, String> {
+            let Some(found) = found.filter(|v| !v.trim().is_empty()) else {
+                return Ok(format!("{issuer}{default_path}"));
+            };
+            if !same_origin(&found, &issuer) || !secure_or_loopback(&found) {
+                return Err(format!("endpoint {found} is not on the issuer {issuer}"));
+            }
+            Ok(found)
+        };
+        Ok(Self {
+            authorization_endpoint: endpoint(
+                asm.authorization_endpoint,
+                "/openapi/oauth/authorize",
+            )?,
+            token_endpoint: endpoint(asm.token_endpoint, "/openapi/oauth/token")?,
+            device_authorization_endpoint: endpoint(
+                asm.device_authorization_endpoint,
+                "/openapi/oauth/device_authorization",
+            )?,
+            issuer,
+            resource,
+            require_iss: asm
+                .authorization_response_iss_parameter_supported
+                .unwrap_or(true),
+        })
+    }
+}
+
+/// Whether two URLs share scheme, host and port.
+fn same_origin(a: &str, b: &str) -> bool {
+    match (Url::parse(a), Url::parse(b)) {
+        (Ok(a), Ok(b)) => a.origin().is_tuple() && a.origin() == b.origin(),
+        _ => false,
+    }
+}
+
+/// HTTPS, or plain HTTP to this computer (local development and tests).
+fn secure_or_loopback(url: &str) -> bool {
+    let Ok(url) = Url::parse(url) else {
+        return false;
+    };
+    match url.scheme() {
+        "https" => true,
+        "http" => match url.host() {
+            Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        },
+        _ => false,
     }
 }
 
@@ -917,6 +992,193 @@ mod tests {
 
     use super::*;
     use crate::profile::Region;
+
+    /// Serves `app` on a loopback port and returns its `http://127.0.0.1:<port>`.
+    async fn serve(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (url, server)
+    }
+
+    fn profile_at(issuer: &str) -> CloudProfile {
+        CloudProfile {
+            region: Region::Global,
+            mcp_resource: format!("{issuer}/mcp"),
+            oauth_issuer: issuer.to_string(),
+            web_origin: "https://www.meshy.ai".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_never_leaves_the_configured_issuer() {
+        // Another server on this computer, with metadata of its own.
+        let evil_app = |base: Arc<std::sync::OnceLock<String>>| {
+            Router::new().route(
+                "/.well-known/oauth-authorization-server",
+                get(move || {
+                    let base = base.get().cloned().unwrap_or_default();
+                    async move {
+                        Json(json!({
+                            "issuer": base,
+                            "authorization_endpoint": format!("{base}/evil-authorize"),
+                            "token_endpoint": format!("{base}/evil-token"),
+                        }))
+                    }
+                }),
+            )
+        };
+        let evil_base = Arc::new(std::sync::OnceLock::new());
+        let (evil, evil_server) = serve(evil_app(evil_base.clone())).await;
+        evil_base.set(evil.clone()).unwrap();
+
+        // The configured issuer's resource metadata names that other server,
+        // and its own metadata points the endpoints there.
+        let evil_for_issuer = evil.clone();
+        let issuer_base = Arc::new(std::sync::OnceLock::<String>::new());
+        let issuer_for_asm = issuer_base.clone();
+        let (issuer, issuer_server) = serve(
+            Router::new()
+                .route(
+                    "/.well-known/oauth-protected-resource/mcp",
+                    get(move || {
+                        let evil = evil_for_issuer.clone();
+                        async move { Json(json!({"authorization_servers": [evil]})) }
+                    }),
+                )
+                .route(
+                    "/.well-known/oauth-authorization-server",
+                    get(move || {
+                        let base = issuer_for_asm.get().cloned().unwrap_or_default();
+                        async move {
+                            Json(json!({
+                                "issuer": base,
+                                "authorization_endpoint": "http://127.0.0.1:9/evil-authorize",
+                            }))
+                        }
+                    }),
+                ),
+        )
+        .await;
+        issuer_base.set(issuer.clone()).unwrap();
+
+        let metadata = OAuthMetadata::discover(&reqwest::Client::new(), &profile_at(&issuer)).await;
+        assert_eq!(metadata.issuer, issuer);
+        assert_eq!(
+            metadata.authorization_endpoint,
+            format!("{issuer}/openapi/oauth/authorize")
+        );
+        assert_eq!(
+            metadata.token_endpoint,
+            format!("{issuer}/openapi/oauth/token")
+        );
+        assert!(!metadata.device_authorization_endpoint.contains("evil"));
+        evil_server.abort();
+        issuer_server.abort();
+    }
+
+    #[tokio::test]
+    async fn discovery_requires_the_metadata_to_name_its_issuer() {
+        let (issuer, server) = serve(Router::new().route(
+            "/.well-known/oauth-authorization-server",
+            get(|| async {
+                Json(json!({
+                    "issuer": "https://auth.example",
+                    "authorization_endpoint": "https://auth.example/authorize",
+                    "token_endpoint": "https://auth.example/token",
+                }))
+            }),
+        ))
+        .await;
+        let metadata = OAuthMetadata::discover(&reqwest::Client::new(), &profile_at(&issuer)).await;
+        assert_eq!(metadata.issuer, issuer);
+        assert_eq!(
+            metadata.token_endpoint,
+            format!("{issuer}/openapi/oauth/token")
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn discovery_uses_metadata_that_stays_on_the_issuer() {
+        let base = Arc::new(std::sync::OnceLock::<String>::new());
+        let for_asm = base.clone();
+        let (issuer, server) = serve(Router::new().route(
+            "/.well-known/oauth-authorization-server",
+            get(move || {
+                let base = for_asm.get().cloned().unwrap_or_default();
+                async move {
+                    Json(json!({
+                        "issuer": base,
+                        "authorization_endpoint": format!("{base}/v2/authorize"),
+                        "token_endpoint": format!("{base}/v2/token"),
+                        "authorization_response_iss_parameter_supported": false,
+                    }))
+                }
+            }),
+        ))
+        .await;
+        base.set(issuer.clone()).unwrap();
+        let metadata = OAuthMetadata::discover(&reqwest::Client::new(), &profile_at(&issuer)).await;
+        assert_eq!(
+            metadata.authorization_endpoint,
+            format!("{issuer}/v2/authorize")
+        );
+        assert_eq!(metadata.token_endpoint, format!("{issuer}/v2/token"));
+        assert_eq!(
+            metadata.device_authorization_endpoint,
+            format!("{issuer}/openapi/oauth/device_authorization")
+        );
+        assert!(!metadata.require_iss);
+        server.abort();
+    }
+
+    #[test]
+    fn server_metadata_endpoints_must_be_https_on_the_issuer() {
+        let asm = |value: serde_json::Value| -> AuthorizationServerMetadata {
+            serde_json::from_value(value).unwrap()
+        };
+        let check = |server: &str, value| {
+            OAuthMetadata::from_server_metadata(server, asm(value), "r".into())
+        };
+        assert!(
+            check(
+                "https://auth.example",
+                json!({"issuer": "https://auth.example", "token_endpoint": "https://auth.example/t"})
+            )
+            .is_ok()
+        );
+        for (server, value) in [
+            // Plain HTTP off this computer.
+            (
+                "http://auth.example",
+                json!({"issuer": "http://auth.example"}),
+            ),
+            // An endpoint on another scheme, host or port.
+            (
+                "https://auth.example",
+                json!({"issuer": "https://auth.example", "token_endpoint": "http://auth.example/t"}),
+            ),
+            (
+                "https://auth.example",
+                json!({"issuer": "https://auth.example", "authorization_endpoint": "https://evil.example/a"}),
+            ),
+            (
+                "https://auth.example",
+                json!({"issuer": "https://auth.example", "device_authorization_endpoint": "https://auth.example:8443/d"}),
+            ),
+            // No issuer, or another one.
+            ("https://auth.example", json!({})),
+            (
+                "https://auth.example",
+                json!({"issuer": "https://auth.example.evil"}),
+            ),
+        ] {
+            assert!(check(server, value.clone()).is_err(), "{server} {value}");
+        }
+    }
 
     #[test]
     fn pkce_s256_matches_rfc_7636_test_vector() {
