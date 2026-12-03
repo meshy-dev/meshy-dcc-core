@@ -60,6 +60,20 @@ automatic refresh remains available for direct CLI installations.
 
 In mainland China, use `cdn.meshy.cn` in place of `cdn.meshy.ai`.
 
+Both install scripts also run `meshy-dcc service install`, which registers two
+things for your user account:
+
+- the gateway as a sign-in item, so it starts when you sign in and keeps
+  running (a LaunchAgent, `ai.meshy.dcc.gateway`, on macOS; a `Run` entry,
+  `MeshyDccGateway`, on Windows);
+- the handler for `meshy-dcc://` links (a small `Meshy DCC.app` in
+  `~/Applications` on macOS; per-user registry entries on Windows).
+
+To skip both, pipe to `MESHY_DCC_NO_SERVICE=1 bash` (or `bash -s -- --no-service`)
+on macOS, or set `$env:MESHY_DCC_NO_SERVICE = "1"` before running the
+PowerShell command. To remove them later, run `meshy-dcc service uninstall`;
+`meshy-dcc service status` shows what is registered.
+
 Then add a connector for each app, from `meshy-dcc ui` or with
 `meshy-dcc install --dcc-type <app>`.
 
