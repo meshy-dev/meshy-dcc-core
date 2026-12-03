@@ -936,7 +936,11 @@ impl AuthManager {
         }
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            if let Ok(err_body) = serde_json::from_str::<OAuthErrorBody>(&text)
+            // OAuth errors are 4xx answers (RFC 6749 §5.2). A 5xx is a server
+            // fault whatever its body says, so it never reads as a refusal
+            // that would sign the user out.
+            if status.is_client_error()
+                && let Ok(err_body) = serde_json::from_str::<OAuthErrorBody>(&text)
                 && let Some(err_code) = err_body.error
             {
                 return Err(CloudError::OAuthProtocol {
@@ -1824,5 +1828,28 @@ mod tests {
         let stored = sign_in_during_a_refresh(RefreshAnswer::Renewed).await;
         assert_eq!(stored.access_token, "access_new_login");
         assert_eq!(stored.refresh_token.as_deref(), Some("refresh_new_login"));
+    }
+
+    #[tokio::test]
+    async fn a_server_error_that_names_invalid_grant_keeps_the_credentials() {
+        let (issuer, server) = token_endpoint_answering(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "error": "invalid_grant" }),
+        )
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(temp.path());
+        store.save(&expiring_credentials(&issuer)).unwrap();
+        let err = manager_for(&store, &issuer)
+            .refresh_single_flight(1, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CloudError::HttpStatus { status: 503, .. }),
+            "got {err:?}"
+        );
+        assert_eq!(store.load().unwrap().unwrap().generation, 1);
+        assert!(store.status(false).unwrap().signed_in);
+        server.abort();
     }
 }
