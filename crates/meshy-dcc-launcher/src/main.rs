@@ -22,11 +22,21 @@ const CLI: &str = if cfg!(windows) {
     "meshy-dcc"
 };
 
+/// What every `meshy-dcc://` link starts with.
+const URL_PREFIX: &str = "meshy-dcc:";
+
 /// Longest error text shown in the message box.
 const MAX_MESSAGE_CHARS: usize = 600;
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let args = match forwarded_args(args) {
+        Ok(args) => args,
+        Err(message) => {
+            show_error(&message);
+            return ExitCode::from(2);
+        }
+    };
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err((message, code)) => {
@@ -81,6 +91,35 @@ fn run(args: &[OsString]) -> Result<(), (String, u8)> {
     let message =
         error_message(&output).unwrap_or_else(|| format!("meshy-dcc stopped with {status}."));
     Err((message, code))
+}
+
+/// The arguments to pass to `meshy-dcc`.
+///
+/// A link reaches `handle-url` as one argument, after `--` so that it is never
+/// read as an option. Anything else on a `handle-url` command line came from
+/// somewhere other than the link handler (a link with an unencoded `"` can
+/// split into several arguments), so it is refused rather than forwarded:
+/// `--yes` there would skip the confirmation.
+fn forwarded_args(args: Vec<OsString>) -> Result<Vec<OsString>, String> {
+    if args.first().is_none_or(|first| first != "handle-url") {
+        return Ok(args);
+    }
+    let is_link = |arg: &OsString| {
+        arg.to_string_lossy()
+            .get(..URL_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(URL_PREFIX))
+    };
+    let link = match &args[1..] {
+        [link] if is_link(link) => link,
+        [separator, link] if separator == "--" && is_link(link) => link,
+        _ => {
+            return Err(
+                "This meshy-dcc:// link was not passed as a single argument, so it was not opened."
+                    .to_string(),
+            );
+        }
+    };
+    Ok(vec!["handle-url".into(), "--".into(), link.clone()])
 }
 
 fn error_file_path() -> PathBuf {
@@ -194,6 +233,47 @@ mod tests {
             error_message(&long).unwrap().chars().count(),
             MAX_MESSAGE_CHARS + 1
         );
+    }
+
+    #[test]
+    fn a_link_is_forwarded_alone_after_the_separator() {
+        let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+        let link = "meshy-dcc://import?v=1&dcc=blender&url=https%3A%2F%2Fassets.meshy.ai%2Fa.glb";
+        let expected = args(&["handle-url", "--", link]);
+        assert_eq!(
+            forwarded_args(args(&["handle-url", link])),
+            Ok(expected.clone())
+        );
+        assert_eq!(
+            forwarded_args(args(&["handle-url", "--", link])),
+            Ok(expected)
+        );
+        // Other commands pass through unchanged.
+        let gateway = args(&["gateway", "--daemon", "--gateway-persist"]);
+        assert_eq!(forwarded_args(gateway.clone()), Ok(gateway));
+        assert_eq!(forwarded_args(args(&["ui"])), Ok(args(&["ui"])));
+        assert_eq!(forwarded_args(Vec::new()), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn extra_arguments_on_a_link_are_refused() {
+        let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+        let link = "meshy-dcc://import?v=1&dcc=blender&url=https%3A%2F%2Fassets.meshy.ai%2Fa.glb";
+        for refused in [
+            // `"%1"` filled with `<link>" "--yes`: the link splits in two.
+            args(&["handle-url", link, "--yes"]),
+            args(&["handle-url", "--", link, "--yes"]),
+            args(&["handle-url", "--yes", link]),
+            args(&["handle-url", link, "--base-url", "http://127.0.0.1:1"]),
+            args(&["handle-url", "--yes"]),
+            args(&["handle-url", "--", "--"]),
+            args(&["handle-url", "--", "--yes"]),
+            args(&["handle-url", "https://evil.example"]),
+            args(&["handle-url"]),
+            args(&["handle-url", "--"]),
+        ] {
+            assert!(forwarded_args(refused.clone()).is_err(), "{refused:?}");
+        }
     }
 
     #[test]

@@ -147,6 +147,52 @@ fn auth_assets_import_service_and_handle_url_cli_surface_parses() {
 }
 
 #[test]
+fn a_link_after_the_separator_cannot_add_options() {
+    let link = "meshy-dcc://import?v=1&dcc=blender&url=https%3A%2F%2Fassets.meshy.ai%2Fa.glb";
+    // The link handler runs `handle-url -- "%1"`. A link that splits into
+    // several arguments must not reach `--yes` or a global option.
+    for injected in [
+        vec!["meshy-dcc", "handle-url", "--", link, "--yes"],
+        vec![
+            "meshy-dcc",
+            "handle-url",
+            "--",
+            link,
+            "--base-url",
+            "http://127.0.0.1:1",
+        ],
+        vec!["meshy-dcc", "handle-url", "--", link, "--", "--yes"],
+    ] {
+        assert!(Args::try_parse_from(&injected).is_err(), "{injected:?}");
+    }
+    let parsed = Args::try_parse_from(["meshy-dcc", "handle-url", "--", "--yes"]).unwrap();
+    assert!(matches!(
+        parsed.command,
+        Command::HandleUrl { ref uri, yes: false } if uri == "--yes"
+    ));
+    let parsed = Args::try_parse_from(["meshy-dcc", "handle-url", "--", link]).unwrap();
+    assert!(matches!(
+        parsed.command,
+        Command::HandleUrl { yes: false, .. }
+    ));
+}
+
+#[test]
+fn the_confirmation_flag_cannot_come_from_the_environment() {
+    use clap::CommandFactory;
+    let command = Args::command();
+    let handle_url = command
+        .find_subcommand("handle-url")
+        .expect("handle-url subcommand");
+    let yes = handle_url
+        .get_arguments()
+        .find(|arg| arg.get_id() == "yes")
+        .expect("--yes flag");
+    assert!(yes.get_env().is_none());
+    assert!(!yes.is_global_set());
+}
+
+#[test]
 fn require_gateway_is_a_global_fail_closed_control_flag() {
     let args = Args::try_parse_from([
         "meshy-dcc",

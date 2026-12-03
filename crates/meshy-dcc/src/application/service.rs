@@ -256,7 +256,9 @@ pub fn build_windows_plan(cli_bin: &Path, launcher: Option<&Path>) -> WindowsSer
         WindowsRegistryEntry {
             key: command_key,
             value_name: None,
-            value_data: format!("\"{exe}\" handle-url \"%1\""),
+            // `--` keeps a link from being read as an option: a link with an
+            // unencoded `"` can split into extra arguments such as `--yes`.
+            value_data: format!("\"{exe}\" handle-url -- \"%1\""),
         },
         WindowsRegistryEntry {
             key: run_key.clone(),
@@ -1299,8 +1301,7 @@ mod tests {
         );
         assert!(plan.entries.iter().any(|e| {
             e.key == r"HKCU\Software\Classes\meshy-dcc\shell\open\command"
-                && e.value_data.contains("handle-url")
-                && e.value_data.contains("\"%1\"")
+                && e.value_data.ends_with(r#" handle-url -- "%1""#)
         }));
         assert!(plan.entries.iter().any(|e| {
             e.key == r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
@@ -1351,7 +1352,8 @@ mod tests {
         let win_plan = build_windows_plan(&win_bin, None);
         assert!(win_plan.entries.iter().any(|e| {
             e.key == r"HKCU\Software\Classes\meshy-dcc\shell\open\command"
-                && e.value_data == r#""C:\Program Files\Meshy DCC\meshy-dcc.exe" handle-url "%1""#
+                && e.value_data
+                    == r#""C:\Program Files\Meshy DCC\meshy-dcc.exe" handle-url -- "%1""#
         }));
     }
 
@@ -1401,7 +1403,7 @@ mod tests {
         let plan = build_windows_plan(&bin, Some(&launcher));
         let data: Vec<&str> = plan.entries.iter().map(|e| e.value_data.as_str()).collect();
         assert!(data.contains(
-            &r#""C:\Users\artist\AppData\Local\Programs\Meshy DCC\meshy-dcc-launcher.exe" handle-url "%1""#
+            &r#""C:\Users\artist\AppData\Local\Programs\Meshy DCC\meshy-dcc-launcher.exe" handle-url -- "%1""#
         ));
         assert!(data.contains(
             &r#""C:\Users\artist\AppData\Local\Programs\Meshy DCC\meshy-dcc-launcher.exe" gateway --daemon --gateway-persist"#
