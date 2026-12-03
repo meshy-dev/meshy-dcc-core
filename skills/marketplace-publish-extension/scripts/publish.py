@@ -97,14 +97,14 @@ def _parse_simple_yaml(text: str, first_line: int = 1) -> dict[str, Any]:
     block_lines: list[tuple[int, int | None, str]] = []
 
     for lineno, line in enumerate(text.splitlines(), start=first_line):
-        stripped = line.strip()
+        # Only spaces and tabs are YAML whitespace: a no-break space or an
+        # ideographic space is text, in keys and values alike.
+        stripped = line.strip(" \t")
         indent = _measure_indent(line)
         where = f"line {lineno}"
 
         if block_path is not None:
-            # Only spaces and tabs are YAML white space: a line holding any other
-            # character, such as an ideographic space, is text.
-            if not line.strip(" \t"):
+            if not stripped:
                 block_lines.append((lineno, None, line))
                 continue
             text_indent = next((entry[1] for entry in block_lines if entry[1] is not None), None)
@@ -160,7 +160,7 @@ def _parse_simple_yaml(text: str, first_line: int = 1) -> dict[str, Any]:
                 raise ValueError(f"{where}: list item {stripped!r} does not belong to a key")
             items = _get_nested(result, top_path)
             rest = stripped[1:]
-            body = rest.strip()
+            body = rest.strip(" \t")
             if body[:1] == "[" or body == "-" or body.startswith(("- ", "-\t")):
                 raise ValueError(f"{where}: nested lists are not supported: {body!r}")
             # Split `key: value` first, as for any key, so a `#` inside the
@@ -241,7 +241,7 @@ def _match_key(text: str, where: str) -> tuple[str, str | None] | None:
     match = _KEY_VALUE.fullmatch(text)
     if match is None:
         return None
-    return match["key"].strip(), match["value"]
+    return match["key"].strip(" \t"), match["value"]
 
 
 def _measure_indent(line: str) -> int:
@@ -260,10 +260,12 @@ def _measure_indent(line: str) -> int:
 def _join_block_scalar(lines: list[tuple[int, int | None, str]], literal: bool, clip: bool) -> str:
     """Join the lines of a block scalar the way YAML does.
 
-    Every line must start with the whitespace of the first text line; the rest
-    of the line is kept as written, tabs included. A whitespace-only line is
-    blank up to that indentation and text past it. Literal (``|``) text keeps
-    every line break. Folded (``>``) text joins adjacent lines with a space,
+    Every text line must start with the whitespace of the first text line; the
+    rest of the line is kept as written, tabs included. A whitespace-only line
+    is blank when it is a prefix of that whitespace or spaces no deeper than
+    it. After the first text line, whitespace past the indent is text.
+    Literal (``|``) text keeps every line break. Folded (``>``) text joins
+    adjacent lines with a space,
     and each blank line between them becomes a newline instead; a line that
     starts with more whitespace keeps the line breaks around it. Trailing
     blank lines are dropped, and with clip chomping (no ``-``) the text then
@@ -289,7 +291,9 @@ def _join_block_scalar(lines: list[tuple[int, int | None, str]], literal: bool, 
                     f"line {lineno}: this block scalar line is indented with spaces followed by a tab; "
                     "indent with spaces only"
                 )
-            if first is None or lead.startswith(line):
+            # Blank: a prefix of the indentation, or spaces no deeper than it
+            # (a tab-indented block may hold a shorter all-space line).
+            if first is None or lead.startswith(line) or (not line.strip(" ") and len(line) <= first[1]):
                 breaks += 1
                 continue
             if not line.startswith(lead):
@@ -368,7 +372,7 @@ def _strip_comment(value: str) -> str:
             i = end
             token_start = False
         elif ch == "#" and (i == 0 or value[i - 1] in " \t"):
-            return value[:i].rstrip()
+            return value[:i].rstrip(" \t")
         elif ch not in " \t":
             token_start = flow and ch in "[,"
         i += 1
@@ -477,7 +481,7 @@ def _parse_flow_sequence(inner: str) -> list[str]:
             continue
         comma = inner.find(",", i)
         comma = len(inner) if comma < 0 else comma
-        item = inner[i:comma].strip()
+        item = inner[i:comma].strip(" \t")
         if any(ch in item for ch in "[]{}") or _KEY_VALUE.fullmatch(item):
             raise ValueError(f"nested collections in a flow sequence are not supported: [{inner}]")
         if item.startswith(("&", "*", "!")):

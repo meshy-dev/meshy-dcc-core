@@ -91,6 +91,15 @@ _set_nested = _PUBLISH._set_nested
             {"metadata": {"meshy-dcc": {"dcc": "maya"}}},
             id="quoted-key-opens-a-block",
         ),
+        # Only spaces and tabs are YAML whitespace: other whitespace stays.
+        pytest.param("name: x\u3000\n", {"name": "x\u3000"}, id="trailing-ideographic-space"),
+        pytest.param("name: x\u00a0\n", {"name": "x\u00a0"}, id="trailing-no-break-space"),
+        pytest.param("\u00a0name: x\n", {"\u00a0name": "x"}, id="key-after-a-no-break-space"),
+        pytest.param("name\u00a0: x\n", {"name\u00a0": "x"}, id="key-before-a-no-break-space"),
+        pytest.param("x: a\u00a0 # c\n", {"x": "a\u00a0"}, id="no-break-space-before-a-comment"),
+        pytest.param("tags: [a\u00a0, b]\n", {"tags": ["a\u00a0", "b"]}, id="no-break-space-in-a-flow-item"),
+        pytest.param("l:\n- a\u00a0\n- b\n", {"l": ["a\u00a0", "b"]}, id="no-break-space-in-a-list-item"),
+        pytest.param("l:\n- k: a\u00a0\n", {"l": [{"k": "a\u00a0"}]}, id="no-break-space-in-a-mapping-item"),
     ],
 )
 def test_plain_key_value_pairs(text: str, expected: dict) -> None:
@@ -347,6 +356,17 @@ def test_literal_and_clipped_block_scalars(text: str, expected: dict) -> None:
             {"metadata": {"notes": "a\n\n\nb"}},
             id="tab-only-lines-in-a-tab-indented-block",
         ),
+        # A space-only line no deeper than tab-indented text is blank too.
+        pytest.param(
+            "description: |-\n\ta\n \n\tb\n", {"description": "a\n\nb"}, id="space-line-in-a-tab-indented-literal"
+        ),
+        pytest.param(
+            "metadata:\n\tnotes: >-\n\t\ta\n \n  \n\t\tb\n",
+            {"metadata": {"notes": "a\n\nb"}},
+            id="space-lines-in-a-tab-indented-fold",
+        ),
+        pytest.param("d: |-\n  \n\ta\n", {"d": "\na"}, id="space-line-before-tab-indented-text"),
+        pytest.param("d: |\n\ta\n \n", {"d": "a\n"}, id="trailing-space-line-after-tab-indented-text"),
         pytest.param(
             "d: >\n     \n        \n      # hash\nn: x\n",
             {"d": "", "n": "x"},
@@ -600,6 +620,23 @@ def test_nested_blocks(text: str, expected: dict) -> None:
         pytest.param("d: |-\n  \t\n", "spaces followed by a tab", id="space-tab-only-line"),
         pytest.param("d: |\n  a\n\t\n  b\n", "mixes tabs and spaces", id="tab-blank-line-in-a-space-indent"),
         pytest.param("d: |\n  a\n \t\n  b\n", "mixes tabs and spaces", id="space-tab-blank-line-after-the-text"),
+        pytest.param(
+            "description: |-\n\ta\n   \n\tb\n",
+            "mixes tabs and spaces",
+            id="space-line-reaching-into-tab-indented-text",
+        ),
+        # A no-break space is text, so a `#` after it does not start a comment.
+        pytest.param("d: |-\n  \n \u00a0# Heading\n", "indented more than the text", id="no-break-space-before-a-hash"),
+        pytest.param(
+            "d: |-\n    a\n  \u00a0# x\n", "less indented than its first line", id="no-break-space-hash-after-text"
+        ),
+        pytest.param(
+            "m:\n  n: |-\n    a\n  \u00a0# x\n", "expected 'key: value'", id="no-break-space-hash-at-the-key-indent"
+        ),
+        pytest.param(
+            "m:\n  a: 1\n  \u00a0# c\n  b: 2\n", "expected 'key: value'", id="no-break-space-hash-in-a-mapping"
+        ),
+        pytest.param("\u00a0\nname: x\n", "expected 'key: value'", id="no-break-space-only-line"),
         pytest.param("d: >-\n    \n  a\n", "indented more than the text", id="leading-whitespace-line-too-deep-folded"),
         # YAML indents with spaces only: a tab after the first line's spaces is
         # text, not indentation, so it is rejected rather than dropped.
