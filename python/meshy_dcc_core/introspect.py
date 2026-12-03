@@ -26,12 +26,14 @@ from __future__ import annotations
 import ast
 import builtins
 import contextlib
+import functools
 import importlib
 import inspect
 import logging
 import re
 import sys
 import traceback
+import types
 from typing import Any
 
 from meshy_dcc_core import json_loads
@@ -335,8 +337,47 @@ class _ReadOnlyExpressionValidator(ast.NodeVisitor):
 # ``bpy.ops`` operator groups and operators, and ``bpy.types`` RNA classes, on
 # demand in ``__getattr__`` and lists them in ``__dir__``. Every other namespace
 # is read without running hooks: a hook can do arbitrary work, for example
-# ``ctypes.cdll.<name>`` loads a shared library into the DCC process.
+# ``ctypes.cdll.<name>`` loads a shared library into the DCC process. Maya's
+# ``pymel`` and 3ds Max's ``pymxs.runtime`` stay out on purpose: these tools run
+# on the server's request thread, not the host's main thread, and both hosts
+# ship main-thread introspection tools for those namespaces.
 _DYNAMIC_NAMESPACES = ("bpy.ops", "bpy.types")
+
+# This package's facades export names through fixed lazy maps (see
+# ``meshy_dcc_core._lazy``). Introspection imports a mapped source module
+# directly instead of running the facade's ``__getattr__``.
+_LAZY_EXPORT_MAPS = {
+    "meshy_dcc_core": "_LAZY",
+    "meshy_dcc_core.experimental": "_EXPERIMENTAL_LAZY",
+    "meshy_dcc_core.skills_helper": "_LAZY_EXPORTS",
+    "meshy_dcc_core._server": "_LAZY_EXPORTS",
+}
+
+# Members Python binds to a receiver when they are read from an instance.
+_INSTANCE_METHOD_TYPES = (types.FunctionType, types.MethodDescriptorType, types.WrapperDescriptorType)
+
+# Callables implemented by the interpreter: reading their metadata runs no Python code.
+_PLAIN_CALLABLE_TYPES = (
+    types.FunctionType,
+    types.BuiltinFunctionType,
+    types.MethodDescriptorType,
+    types.WrapperDescriptorType,
+    types.MethodWrapperType,
+    types.ClassMethodDescriptorType,
+)
+
+# Class members that read a dunder attribute without running Python code.
+_PLAIN_MEMBER_TYPES = (
+    *_PLAIN_CALLABLE_TYPES,
+    staticmethod,
+    classmethod,
+    types.GetSetDescriptorType,
+    types.MemberDescriptorType,
+)
+
+
+class _LazyExportError(AttributeError):
+    """A mapped lazy export whose source module cannot be imported."""
 
 
 def _is_dynamic_namespace(path: str) -> bool:
@@ -349,53 +390,246 @@ def _is_library_loader(obj: Any) -> bool:
     return isinstance(loader_type, type) and issubclass(type(obj), loader_type)
 
 
-def _read_attribute(namespace: Any, path: str, name: str) -> Any:
+def _is_class(obj: Any) -> bool:
+    return issubclass(type(obj), type)
+
+
+def _is_module(obj: Any) -> bool:
+    return issubclass(type(obj), types.ModuleType)
+
+
+def _static_mro(klass: type) -> tuple[type, ...]:
+    return type.__dict__["__mro__"].__get__(klass)
+
+
+def _class_dict(klass: type) -> Any:
+    return type.__dict__["__dict__"].__get__(klass)
+
+
+def _static_has(klass: type, name: str) -> bool:
+    return any(name in _class_dict(base) for base in _static_mro(klass))
+
+
+def _type_name(obj: Any) -> str:
+    return type.__dict__["__name__"].__get__(type(obj))
+
+
+def _own_dict(obj: Any) -> dict[str, Any]:
+    """Return *obj*'s instance dict without running a ``__dict__`` property.
+
+    Like :func:`inspect.getattr_static`, the dict is read only when the first
+    ``__dict__`` entry in the type's MRO is the interpreter's own descriptor.
+    """
+    for klass in _static_mro(type(obj)):
+        entry = _class_dict(klass).get("__dict__")
+        if entry is None:
+            continue
+        if not (
+            (type(entry) is types.GetSetDescriptorType or type(entry) is types.MemberDescriptorType)
+            and entry.__name__ == "__dict__"
+            and entry.__objclass__ is klass
+        ):
+            return {}
+        break
+    try:
+        found = object.__getattribute__(obj, "__dict__")
+    except AttributeError:
+        return {}
+    return found if type(found) is dict else {}
+
+
+def _type_hook_free(kind: type, *, instance_hooks: bool) -> bool:
+    """Whether reading dunder attributes through *kind* runs no Python-level hook.
+
+    *instance_hooks* also counts ``__getattr__`` and ``__getattribute__``,
+    which apply to instances of *kind* but not to *kind* itself.
+    """
+    for klass in _static_mro(kind):
+        for name, value in _class_dict(klass).items():
+            if not (name.startswith("__") and name.endswith("__")) and name != "_partialmethod":
+                continue
+            value_type = type(value)
+            if name in ("__getattr__", "__getattribute__"):
+                if instance_hooks and value_type is not types.WrapperDescriptorType:
+                    return False
+                continue
+            if any(value_type is plain for plain in _PLAIN_MEMBER_TYPES):
+                if value_type is classmethod and type(value.__func__) is not types.FunctionType:
+                    return False
+                continue
+            if _static_has(value_type, "__get__"):
+                return False
+    return True
+
+
+def _hook_free(obj: Any) -> bool:
+    """Check for hooks on attributes that :mod:`inspect` reads for a signature.
+
+    Signature inspection can still consult extension metadata and formatting can
+    call ``repr`` on defaults or annotations.
+    """
+    kind = type(obj)
+    if kind is types.MethodType:
+        return _hook_free(obj.__func__) and _hook_free(obj.__self__)
+    if kind is functools.partial:
+        return _hook_free(obj.func)
+    if any(kind is plain for plain in _PLAIN_CALLABLE_TYPES):
+        return True
+    if _is_class(obj):
+        return _type_hook_free(kind, instance_hooks=True) and _type_hook_free(obj, instance_hooks=False)
+    return _type_hook_free(kind, instance_hooks=True) and _type_hook_free(type(kind), instance_hooks=True)
+
+
+def _wrapped_chain_hook_free(obj: Any) -> bool:
+    """Whether every object :func:`inspect.unwrap` would visit is hook-free."""
+    seen = set()
+    while id(obj) not in seen:
+        seen.add(id(obj))
+        if type(obj) is types.MethodType:
+            obj = obj.__func__
+        try:
+            obj = inspect.getattr_static(obj, "__wrapped__")
+        except AttributeError:
+            return True
+        if not _hook_free(obj):
+            return False
+    return True
+
+
+def _lazy_export_source(namespace: Any, name: str) -> str | None:
+    """Return the source module this package's lazy map gives for *name*."""
+    if not _is_module(namespace):
+        return None
+    attrs = _own_dict(namespace)
+    module_name = attrs.get("__name__")
+    map_name = _LAZY_EXPORT_MAPS.get(module_name) if type(module_name) is str else None
+    exports = attrs.get(map_name) if map_name and sys.modules.get(module_name) is namespace else None
+    source = exports.get(name) if type(exports) is dict else None
+    return source if type(source) is str and source.startswith("meshy_dcc_core.") and source != module_name else None
+
+
+def _binds_receiver(namespace: Any, name: str, value: Any) -> bool:
+    """Whether ``getattr(namespace, name)`` would bind *value* to a receiver."""
+    if _is_module(namespace):
+        return False
+    is_class = _is_class(namespace)
+    if not is_class and name in _own_dict(namespace):
+        return False
+    kind = type(value)
+    if kind is classmethod or kind is types.ClassMethodDescriptorType:
+        return True
+    if not any(kind is method_type for method_type in _INSTANCE_METHOD_TYPES):
+        return False
+    if is_class:
+        # Found on the metaclass rather than the class: bound to the class.
+        return not any(name in _class_dict(klass) for klass in _static_mro(namespace))
+    return True
+
+
+def _static_member(namespace: Any, name: str, *, load_lazy: bool) -> tuple[Any, bool]:
+    """Read *name* without running hooks; also say whether Python would bind it."""
+    try:
+        value = inspect.getattr_static(namespace, name)
+    except AttributeError:
+        source = _lazy_export_source(namespace, name) if load_lazy else None
+        if source is None:
+            raise
+        try:
+            module = importlib.import_module(source)
+        except Exception as exc:
+            raise _LazyExportError(f"Cannot load lazy export '{name}' from '{source}': {exc}") from exc
+        return _static_member(module, name, load_lazy=False)
+    bound = _binds_receiver(namespace, name, value)
+    if type(value) is staticmethod or type(value) is classmethod:
+        value = value.__func__
+    return value, bound
+
+
+def _member(namespace: Any, path: str, name: str, *, load_lazy: bool = True) -> tuple[Any, bool]:
     """Read *name* from the namespace at *path*, running hooks only in dynamic namespaces."""
     if _is_dynamic_namespace(path):
-        return getattr(namespace, name)
-    value = inspect.getattr_static(namespace, name)
-    if isinstance(value, (staticmethod, classmethod)):
-        return value.__func__
-    return value
+        return getattr(namespace, name), False
+    return _static_member(namespace, name, load_lazy=load_lazy)
 
 
 def _read_optional(namespace: Any, path: str, name: str) -> Any:
     try:
-        return _read_attribute(namespace, path, name)
+        return _member(namespace, path, name, load_lazy=False)[0]
     except AttributeError:
         return None
 
 
+def _signature_text(name: str, obj: Any, bound: bool, *, dynamic: bool) -> str:
+    try:
+        signature = inspect.signature(obj, follow_wrapped=dynamic or _wrapped_chain_hook_free(obj))
+    except (ValueError, TypeError):
+        return f"{name}(...)"
+    parameters = list(signature.parameters.values())
+    if (
+        bound
+        and parameters
+        and parameters[0].kind in (parameters[0].POSITIONAL_ONLY, parameters[0].POSITIONAL_OR_KEYWORD)
+    ):
+        signature = signature.replace(parameters=parameters[1:])
+    return f"{name}{signature}"
+
+
+def _doc(obj: Any, *, dynamic: bool) -> str:
+    """Read a stored docstring without descriptor binding outside Blender's dynamic namespaces."""
+    if dynamic:
+        return inspect.getdoc(obj) or ""
+    if type(obj) is types.MethodType:
+        obj = obj.__func__
+    if any(type(obj) is plain for plain in _PLAIN_CALLABLE_TYPES):
+        doc = obj.__doc__
+    else:
+        doc = inspect.getattr_static(obj, "__doc__", None)
+        if doc is None and _is_class(obj):
+            for base in _static_mro(obj)[1:]:
+                doc = _class_dict(base).get("__doc__")
+                if type(doc) is str:
+                    break
+    return inspect.cleandoc(doc) if type(doc) is str else ""
+
+
 def _static_dir(namespace: Any) -> list[str]:
     """Return what ``dir()`` lists by default, without calling a custom ``__dir__``."""
-    names: set[str] = set()
-    with contextlib.suppress(AttributeError, TypeError):
-        names.update(object.__getattribute__(namespace, "__dict__"))
-    owner = namespace if isinstance(namespace, type) else type(namespace)
-    for klass in type.__dict__["__mro__"].__get__(owner):
-        names.update(klass.__dict__)
-    return sorted(names)
+    names = set() if _is_class(namespace) else set(_own_dict(namespace))
+    for klass in _static_mro(namespace if _is_class(namespace) else type(namespace)):
+        names.update(_class_dict(klass))
+    return sorted(name for name in names if type(name) is str)
+
+
+def _declared_exports(namespace: Any) -> list[str] | None:
+    """Return a module's ``__all__`` when it is a list or tuple of strings."""
+    if not _is_module(namespace):
+        return None
+    exported = _own_dict(namespace).get("__all__")
+    if (type(exported) is list or type(exported) is tuple) and all(type(item) is str for item in exported):
+        return list(exported)
+    return None
 
 
 def _export_names(namespace: Any, path: str) -> list[str]:
     """Return the public names of a module or object namespace without running hooks."""
-    if inspect.ismodule(namespace):
-        try:
-            exported = inspect.getattr_static(namespace, "__all__")
-        except AttributeError:
-            exported = None
-        if isinstance(exported, (list, tuple)) and all(isinstance(item, str) for item in exported):
-            return list(exported)
+    exported = _declared_exports(namespace)
+    if exported is not None:
+        return exported
     names = dir(namespace) if _is_dynamic_namespace(path) else _static_dir(namespace)
     return [item for item in names if not item.startswith("_")]
+
+
+def _is_data_descriptor(value: Any) -> bool:
+    kind = type(value)
+    return not _is_class(value) and (_static_has(kind, "__set__") or _static_has(kind, "__delete__"))
 
 
 def _resolve_namespace(name: str) -> tuple[Any, str | None]:
     """Resolve a module or an attribute namespace rooted in a module.
 
-    Outside :data:`_DYNAMIC_NAMESPACES`, attributes are read with
-    :func:`inspect.getattr_static`, so ``__getattr__``, properties and other
-    attribute hooks never run. ``ctypes`` library loaders are refused.
+    Outside :data:`_DYNAMIC_NAMESPACES`, namespace members are read statically.
+    Imports still run module initialization and can probe a package's
+    ``__path__``. ``ctypes`` library loaders are refused.
     """
     parts = name.split(".")
     if not all(part.isidentifier() for part in parts):
@@ -420,14 +654,14 @@ def _resolve_namespace(name: str) -> tuple[Any, str | None]:
                 return namespace, None
             parent = namespace
             try:
-                namespace = _read_attribute(parent, path, parts[depth])
+                namespace = _member(parent, path, parts[depth])[0]
             except Exception as exc:
                 return None, f"Cannot resolve namespace '{name}': {exc}"
             if (
                 not _is_dynamic_namespace(path)
-                and not isinstance(parent, type)
-                and not inspect.ismodule(parent)
-                and inspect.isdatadescriptor(namespace)
+                and not _is_class(parent)
+                and not _is_module(parent)
+                and _is_data_descriptor(namespace)
             ):
                 return None, f"Cannot resolve namespace '{name}': '{parts[depth]}' is computed on access"
 
@@ -496,7 +730,16 @@ def introspect_signature(qualname: str) -> dict[str, Any]:
     if err:
         return ToolResultEnvelope(success=False, message=err).to_dict()
 
-    obj = _read_optional(mod, module_name, attr)
+    try:
+        obj, bound = _member(mod, module_name, attr)
+    except _LazyExportError as exc:
+        return ToolResultEnvelope(success=False, message=str(exc)).to_dict()
+    except AttributeError:
+        if attr in (_declared_exports(mod) or ()):
+            message = f"'{attr}' is a lazy export of '{module_name}'; static introspection does not load it"
+        else:
+            message = f"'{attr}' not found in '{module_name}'"
+        return ToolResultEnvelope(success=False, message=message).to_dict()
     if obj is None:
         return ToolResultEnvelope(success=False, message=f"'{attr}' not found in '{module_name}'").to_dict()
     if _is_library_loader(obj):
@@ -504,23 +747,20 @@ def introspect_signature(qualname: str) -> dict[str, Any]:
             success=False, message=f"Refusing to inspect ctypes library loader '{qualname}'"
         ).to_dict()
 
-    # Signature
-    sig_str = ""
-    try:
-        sig = inspect.signature(obj)
-        sig_str = f"{attr}{sig}"
-    except (ValueError, TypeError):
-        sig_str = f"{attr}(...)"
+    # Outside dynamic namespaces, objects whose metadata sits behind hooks get
+    # a placeholder signature and only a docstring stored as text.
+    dynamic = _is_dynamic_namespace(module_name)
+    plain = dynamic or _hook_free(obj)
+    sig_str = _signature_text(attr, obj, bound, dynamic=dynamic) if plain else f"{attr}(...)"
 
-    # Docstring
-    doc = inspect.getdoc(obj) or ""
+    doc = _doc(obj, dynamic=dynamic)
     if len(doc) > _DOC_MAX_CHARS:
         doc = doc[:_DOC_MAX_CHARS] + "\n...(truncated)"
 
-    # Source file
     source_file: str | None = None
-    with contextlib.suppress(TypeError, OSError):
-        source_file = inspect.getfile(obj)
+    if plain:
+        with contextlib.suppress(TypeError, OSError):
+            source_file = inspect.getfile(obj)
 
     return ToolResultEnvelope.ok(
         f"Signature for {qualname}",
@@ -528,7 +768,7 @@ def introspect_signature(qualname: str) -> dict[str, Any]:
         signature=sig_str,
         doc=doc,
         source_file=source_file,
-        kind=type(obj).__name__,
+        kind=_type_name(obj),
     ).to_dict()
 
 
@@ -565,6 +805,7 @@ def introspect_search(
         return ToolResultEnvelope(success=False, message=err).to_dict()
 
     hits: list[dict[str, str]] = []
+    dynamic = _is_dynamic_namespace(module_name)
 
     for name in _export_names(mod, module_name):
         if not regex.search(name):
@@ -572,9 +813,9 @@ def introspect_search(
         obj = _read_optional(mod, module_name, name)
         summary = ""
         if obj is not None:
-            raw_doc = inspect.getdoc(obj) or ""
+            raw_doc = _doc(obj, dynamic=dynamic)
             first_line = raw_doc.split("\n", 1)[0].strip()
-            summary = first_line[:120] if first_line else type(obj).__name__
+            summary = first_line[:120] if first_line else _type_name(obj)
         hits.append({"qualname": f"{module_name}.{name}", "summary": summary})
         if len(hits) >= limit:
             break

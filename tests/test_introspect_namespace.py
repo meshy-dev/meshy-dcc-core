@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import ctypes
 import importlib
+import inspect
+from pathlib import Path
+import subprocess
 import sys
 from types import ModuleType
 from types import SimpleNamespace
@@ -205,3 +208,183 @@ def test_module_export_list_is_used_only_when_it_holds_names(monkeypatch, export
     assert introspect_list_module("export_sdk")["context"]["names"] == expected
     hits = introspect_search(".*", "export_sdk")["context"]["hits"]
     assert [hit["qualname"] for hit in hits] == [f"export_sdk.{name}" for name in expected]
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("Sample.class_method", "class_method(value=1)"),
+        ("instance.class_method", "class_method(value=1)"),
+        ("instance.method", "method(value=1)"),
+        ("Sample.method", "method(self, value=1)"),
+        ("Sample.static_method", "static_method(value=1)"),
+        ("instance.static_method", "static_method(value=1)"),
+    ],
+)
+def test_python_method_signatures_follow_binding(monkeypatch, path, expected):
+    class Sample:
+        @classmethod
+        def class_method(cls, value=1):
+            return value
+
+        def method(self, value=1):
+            return value
+
+        @staticmethod
+        def static_method(value=1):
+            return value
+
+    module = ModuleType("binding_sdk")
+    module.Sample = Sample
+    module.instance = Sample()
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    result = introspect_signature(f"binding_sdk.{path}")
+
+    assert result["success"]
+    assert result["context"]["signature"] == expected
+
+
+@pytest.mark.parametrize(
+    ("qualname", "method"),
+    [
+        ("pathlib.Path.cwd", Path.cwd),
+        ("sys.stdout.write", sys.stdout.write),
+        ("sys.stdout.__str__", sys.stdout.__str__),
+        ("builtins.dict.fromkeys", dict.fromkeys),
+    ],
+)
+def test_standard_library_method_signatures_follow_binding(qualname, method):
+    result = introspect_signature(qualname)
+
+    assert result["success"]
+    assert result["context"]["signature"] == f"{method.__name__}{inspect.signature(method)}"
+
+
+def test_core_lazy_export_signature_after_cold_search():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import meshy_dcc_core as core
+from meshy_dcc_core.introspect import introspect_search, introspect_signature
+
+assert 'introspect_eval' not in vars(core)
+hits = introspect_search('^introspect_eval$', 'meshy_dcc_core')['context']['hits']
+assert [hit['qualname'] for hit in hits] == ['meshy_dcc_core.introspect_eval']
+assert 'introspect_eval' not in vars(core)
+result = introspect_signature(hits[0]['qualname'])
+assert result['success'], result
+assert result['context']['signature'].startswith('introspect_eval(expression:'), result
+""",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_other_lazy_exports_are_reported_without_loading_them(monkeypatch):
+    def load(name):
+        pytest.fail(f"Module hook was called for {name}")
+
+    module = ModuleType("lazy_sdk")
+    module.__all__ = ["loadable"]
+    module.__getattr__ = load
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    hits = introspect_search("^loadable$", "lazy_sdk")["context"]["hits"]
+    assert [hit["qualname"] for hit in hits] == ["lazy_sdk.loadable"]
+    result = introspect_signature(hits[0]["qualname"])
+    assert not result["success"]
+    assert "lazy export" in result["message"]
+
+
+def test_static_listing_skips_custom_dir(monkeypatch):
+    class Namespace:
+        visible = True
+
+        def __dir__(self):
+            pytest.fail("Custom __dir__ was called")
+
+    module = ModuleType("custom_dir_sdk")
+    module.namespace = Namespace()
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    assert introspect_list_module("custom_dir_sdk.namespace")["context"]["names"] == ["visible"]
+    hits = introspect_search(".*", "custom_dir_sdk.namespace")["context"]["hits"]
+    assert [hit["qualname"] for hit in hits] == ["custom_dir_sdk.namespace.visible"]
+
+
+def test_instance_property_is_never_resolved_as_a_namespace(monkeypatch):
+    class Namespace:
+        @property
+        def computed(self):
+            pytest.fail("Property was called")
+
+    module = ModuleType("descriptor_sdk")
+    module.namespace = Namespace()
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    target = "descriptor_sdk.namespace.computed"
+
+    for result in (
+        introspect_list_module(target),
+        introspect_search(".*", target),
+        introspect_signature(f"{target}.child"),
+    ):
+        assert not result["success"]
+        assert "computed on access" in result["message"]
+
+
+def test_static_listing_skips_shadowed_instance_dictionary(monkeypatch):
+    class Namespace:
+        visible = True
+
+        @property
+        def __dict__(self):
+            pytest.fail("Custom __dict__ was called")
+
+    module = ModuleType("shadowed_dict_sdk")
+    module.namespace = Namespace()
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    assert introspect_list_module("shadowed_dict_sdk.namespace")["context"]["names"] == ["visible"]
+    hits = introspect_search(".*", "shadowed_dict_sdk.namespace")["context"]["hits"]
+    assert [hit["qualname"] for hit in hits] == ["shadowed_dict_sdk.namespace.visible"]
+
+
+@pytest.mark.parametrize("with_descriptors", [False, True])
+def test_callable_metadata_hooks_are_skipped(monkeypatch, with_descriptors):
+    class DynamicCallable:
+        def __call__(self):
+            pytest.fail("Callable instance was called")
+
+        def __getattr__(self, name):
+            pytest.fail(f"Dynamic callable attribute {name} was accessed")
+
+    class DescriptorCallable:
+        def __call__(self):
+            pytest.fail("Callable instance was called")
+
+        @property
+        def __doc__(self):
+            pytest.fail("Custom __doc__ was called")
+
+        @property
+        def __signature__(self):
+            pytest.fail("Custom __signature__ was called")
+
+        @property
+        def __wrapped__(self):
+            pytest.fail("Custom __wrapped__ was called")
+
+    module = ModuleType("metadata_sdk")
+    module.target = DescriptorCallable() if with_descriptors else DynamicCallable()
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    result = introspect_signature("metadata_sdk.target")
+    assert result["success"]
+    assert result["context"]["signature"] == "target(...)"
+    assert introspect_search("^target$", "metadata_sdk")["context"]["count"] == 1
