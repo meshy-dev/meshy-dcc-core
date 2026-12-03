@@ -229,6 +229,32 @@ class TestResolvedServerConfig:
         assert config.server_version == "0.1.0"
         assert config.instance_metadata["meshy_dcc_server_version"] == "0.2.0"
 
+    @pytest.mark.parametrize("implementation", ["native", "pure"])
+    def test_build_mcp_http_config_forwards_the_declared_adapter_version(self, tmp_path, monkeypatch, implementation):
+        from meshy_dcc_core._runtime.mcp_http_config import McpHttpConfig as PureMcpHttpConfig
+        from meshy_dcc_core._server import config as server_config
+
+        if implementation == "native":
+            config_class = pytest.importorskip("meshy_dcc_core._core").McpHttpConfig
+        else:
+            config_class = PureMcpHttpConfig
+        monkeypatch.setattr(server_config, "resolve_mcp_http_config_class", lambda: config_class)
+
+        for declared, expected in (("0.1.3", "0.1.3"), ("", None), (None, None)):
+            opts = DccServerOptions.from_env(
+                "blender",
+                tmp_path,
+                port=0,
+                server_version="0.9.0",
+                adapter_version=declared,
+            )
+
+            config = build_mcp_http_config(opts, package_version="0.2.4", version_provider=lambda: "5.0")
+
+            assert config.adapter_version == expected
+            assert config.server_version == "0.9.0"
+            assert config.instance_metadata["meshy_dcc_server_version"] == "0.2.4"
+
     def test_build_mcp_http_config_propagates_standalone_main_thread(self, tmp_path):
         opts = DccServerOptions.from_env(
             "maya",

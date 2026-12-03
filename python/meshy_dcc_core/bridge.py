@@ -28,6 +28,7 @@ Context manager::
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 from concurrent.futures import Future
 from dataclasses import dataclass
 from functools import partial
@@ -295,7 +296,8 @@ class ReverseBridgeSession:
         self._queue.put(request)
         try:
             return future.result(timeout=self._timeout)
-        except TimeoutError as exc:
+        # Before Python 3.11 a future's timeout is not the builtin TimeoutError.
+        except (TimeoutError, concurrent.futures.TimeoutError) as exc:
             with self._pending_lock:
                 self._pending.pop(request.id, None)
             raise BridgeTimeoutError(f"Method '{method}' (id={request.id}) timed out after {self._timeout}s.") from exc
@@ -518,7 +520,8 @@ class DccBridge:
                 raise BridgeConnectionError("Bridge request scheduling failed.", outcome="not_dispatched") from exc
             try:
                 return fut.result(timeout=self._timeout)
-            except TimeoutError as exc:
+            # Before Python 3.11 a future's timeout is not the builtin TimeoutError.
+            except (TimeoutError, concurrent.futures.TimeoutError) as exc:
                 raise BridgeTimeoutError(f"Method '{method}' (id={req_id}) timed out after {self._timeout}s.") from exc
         finally:
             with self._pending_lock:

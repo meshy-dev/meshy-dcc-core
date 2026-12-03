@@ -21,6 +21,18 @@ from meshy_dcc_core.skill import skill_error
 
 _AUDIT_LOCK = threading.Lock()
 _CAPTURE_TTL_SECS = 24 * 60 * 60
+# The operation log is kept on disk. A backend or native error field can hold
+# free text such as typed input, key material, local paths or nested JSON, and
+# no blocklist can prove that clean. The log keeps an error only when the whole
+# value is one short code-like token (letters and digits joined by single ".",
+# "_" or "-"), and drops anything else instead of redacting it.
+_LOG_ERROR_CODE_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:[._-][A-Za-z0-9]+)*")
+_LOG_ERROR_CODE_MAX_LEN = 64
+# The action, session, snapshot and condition names a caller passes get the
+# same treatment. Their grammar also admits ":" and a leading digit, which real
+# ids use ("<session>:<revision>" snapshots, generated session ids).
+_LOG_IDENTIFIER_RE = re.compile(r"[A-Za-z0-9._:-]+")
+_LOG_IDENTIFIER_MAX_LEN = 128
 
 
 def emit(result: Dict[str, Any]) -> None:
@@ -72,17 +84,37 @@ def _load_backend() -> Any:
     return None
 
 
+def _log_token(value: Any, pattern: re.Pattern[str], max_len: int) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if len(text) > max_len or not pattern.fullmatch(text):
+        return None
+    return text
+
+
+def _log_error_code(value: Any) -> Optional[str]:
+    """Return ``value`` when it is an error code safe to log, else ``None``."""
+    return _log_token(value, _LOG_ERROR_CODE_RE, _LOG_ERROR_CODE_MAX_LEN)
+
+
+def _log_identifier(value: Any) -> Optional[str]:
+    """Return ``value`` when it is an identifier safe to log, else ``None``."""
+    return _log_token(value, _LOG_IDENTIFIER_RE, _LOG_IDENTIFIER_MAX_LEN)
+
+
 def _operation_error(result: Dict[str, Any]) -> Optional[str]:
-    error = result.get("error")
+    """Return the first error code in ``result`` that is safe to log."""
+    error = _log_error_code(result.get("error"))
     context = result.get("context")
     if not error and isinstance(context, dict):
         audit = context.get("audit")
         nested_result = context.get("result")
         if isinstance(audit, dict):
-            error = audit.get("error_code")
+            error = _log_error_code(audit.get("error_code"))
         if not error and isinstance(nested_result, dict):
-            error = nested_result.get("error_code")
-    return str(error) if error else None
+            error = _log_error_code(nested_result.get("error_code"))
+    return error
 
 
 def _result_context(result: Dict[str, Any]) -> Dict[str, Any]:
@@ -280,22 +312,23 @@ def _record_operation(name: str, params: Dict[str, Any], result: Dict[str, Any])
         operation = name[:-5] if name.endswith("_tool") else name
         success = bool(result.get("success", False))
         error = _operation_error(result)
-        action = str(params.get("action") or operation)
+        requested_action = params.get("action")
+        action = _log_identifier(requested_action) if requested_action else operation
         context = _result_context(result)
-        session_id = str(context.get("session_id") or params.get("session_id") or "default")
-        snapshot_id = context.get("snapshot_id") or params.get("snapshot_id")
+        session_id = _log_identifier(context.get("session_id") or params.get("session_id") or "default")
+        snapshot_id = _log_identifier(context.get("snapshot_id") or params.get("snapshot_id"))
         action_id = context.get("action_id")
         state_delta = context.get("state_delta")
         if not action_id and isinstance(state_delta, dict):
             action_id = state_delta.get("cause_action_id")
         capture_provenance = context.get("capture_provenance")
         condition = params.get("condition")
-        condition_kind = condition.get("kind") if isinstance(condition, dict) else None
-        detail = [
-            f"backend={_canonical_backend(result)}",
-            f"action={action}",
-            f"session={session_id}",
-        ]
+        condition_kind = _log_identifier(condition.get("kind")) if isinstance(condition, dict) else None
+        detail = [f"backend={_canonical_backend(result)}"]
+        if action:
+            detail.append(f"action={action}")
+        if session_id:
+            detail.append(f"session={session_id}")
         if condition_kind:
             detail.append(f"condition={condition_kind}")
         if error:
