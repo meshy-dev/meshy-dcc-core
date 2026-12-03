@@ -1,11 +1,55 @@
 use super::*;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 thread_local! {
     /// Digests of the images a simulated process still runs on this test's
     /// thread. Windows can rename such an image but refuses to delete it.
     static RUNNING_IMAGES: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// How the next apply on this test's thread stops after it writes a
+    /// prepared copy.
+    static INTERRUPT_AFTER_PREPARE: Cell<Option<Interrupt>> = const { Cell::new(None) };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Interrupt {
+    /// The process is killed: nothing after this point runs.
+    Kill,
+    /// The step fails and the apply returns its error.
+    Fail,
+}
+
+/// Stop an apply right after it writes a prepared copy, once.
+pub(super) fn interrupt_after_prepare() -> Result<(), UpdateError> {
+    match INTERRUPT_AFTER_PREPARE.with(Cell::take) {
+        None => Ok(()),
+        Some(Interrupt::Fail) => Err(UpdateError::Stage(
+            "injected failure after a prepared copy".into(),
+        )),
+        Some(Interrupt::Kill) => {
+            std::panic::resume_unwind(Box::new("killed after a prepared copy"))
+        }
+    }
+}
+
+/// Run one apply that stops right after its first prepared copy.
+fn apply_server_interrupted(binary_name: &str, current: &Path, interrupt: Interrupt) {
+    INTERRUPT_AFTER_PREPARE.with(|next| next.set(Some(interrupt)));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        apply_server(binary_name, current)
+    }));
+    let reached = INTERRUPT_AFTER_PREPARE.with(Cell::take).is_none();
+    assert!(
+        reached,
+        "{interrupt:?}: the apply never wrote a prepared copy"
+    );
+    match interrupt {
+        Interrupt::Kill => assert!(result.is_err(), "the apply was not killed"),
+        Interrupt::Fail => {
+            let error = result.expect("a failure is not a kill").unwrap_err();
+            assert!(error.to_string().contains("injected failure"), "{error}");
+        }
+    }
 }
 
 /// Whether a simulated process still runs the image at `path`.
@@ -1385,4 +1429,99 @@ fn self_update_succeeds_while_the_old_image_still_runs() {
         })
         .collect();
     assert!(leftovers.is_empty(), "the detached set is gone");
+}
+
+/// An apply stopped after it wrote a prepared copy, by a kill or by a failed
+/// step, leaves no prepared copy behind once a later apply succeeds. This
+/// holds while an earlier backup is still in use and each attempt takes a
+/// fresh unique path, and that backup itself is never removed.
+#[test]
+fn interrupted_prepare_leaves_no_prepared_copy_after_retry() {
+    for interrupt in [Interrupt::Kill, Interrupt::Fail] {
+        for backup_held in [false, true] {
+            let label = format!("{interrupt:?}, backup held: {backup_held}");
+            let temp = tempfile::tempdir().unwrap();
+            let dir = std::fs::canonicalize(temp.path()).unwrap();
+            let current = write_fixture(&dir, "meshy-dcc-server.exe", b"server-0");
+            let first = write_fixture(&dir, "server-1.download", b"server-1");
+            let second = write_fixture(&dir, "server-2.download", b"server-2");
+            let binary_name = unique_name("interrupted-prepare");
+            let root = installation_root(&binary_name, &current);
+            let prepared = current.with_file_name("meshy-dcc-server.exe.meshy-dcc-new");
+            let backup = current.with_file_name("meshy-dcc-server.exe.meshy-dcc-backup");
+
+            let server_0 = run_image(&current);
+            if !backup_held {
+                exit_image(&server_0);
+            }
+            stage_server(&binary_name, &current, &first);
+            assert!(apply_server(&binary_name, &current).unwrap(), "{label}");
+            assert_eq!(backup.exists(), backup_held, "{label}");
+
+            stage_server(&binary_name, &current, &second);
+            for _ in 0..2 {
+                apply_server_interrupted(&binary_name, &current, interrupt);
+                assert_eq!(std::fs::read(&current).unwrap(), b"server-1", "{label}");
+                if interrupt == Interrupt::Fail {
+                    assert!(!prepared.exists(), "{label}");
+                    assert!(
+                        unique_siblings(&current, ".meshy-dcc-new").is_empty(),
+                        "{label}: a failed apply removes its prepared copy"
+                    );
+                }
+            }
+
+            assert!(apply_server(&binary_name, &current).unwrap(), "{label}");
+            assert_eq!(std::fs::read(&current).unwrap(), b"server-2", "{label}");
+            assert!(!prepared.exists(), "{label}");
+            assert!(
+                unique_siblings(&current, ".meshy-dcc-new").is_empty(),
+                "{label}: an interrupted attempt left its prepared copy"
+            );
+            assert!(
+                unique_siblings(&current, ".meshy-dcc-backup").is_empty(),
+                "{label}"
+            );
+            if backup_held {
+                assert_eq!(
+                    std::fs::read(&backup).unwrap(),
+                    b"server-0",
+                    "{label}: a backup in use stays"
+                );
+                exit_image(&server_0);
+                apply_server(&binary_name, &current).unwrap();
+            }
+            assert!(!backup.exists(), "{label}");
+            assert!(committed_sets(&root).is_empty(), "{label}");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+}
+
+/// A kill while the prepared copies are written leaves the targets untouched,
+/// so recovery only removes the copies: a target replaced before the retry
+/// neither blocks the next apply or clear nor gets removed.
+#[test]
+fn recovery_after_a_kill_while_preparing_keeps_a_replaced_target() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(temp.path()).unwrap();
+    let current = write_fixture(&dir, "meshy-dcc-server.exe", b"server-1");
+    let downloaded = write_fixture(&dir, "server-2.download", b"server-2");
+    let binary_name = unique_name("kill-while-preparing");
+    let root = installation_root(&binary_name, &current);
+    let prepared = current.with_file_name("meshy-dcc-server.exe.meshy-dcc-new");
+
+    stage_server(&binary_name, &current, &downloaded);
+    apply_server_interrupted(&binary_name, &current, Interrupt::Kill);
+    std::fs::write(&current, b"replaced").unwrap();
+
+    let error = apply_server(&binary_name, &current).unwrap_err();
+    assert!(error.to_string().contains("source changed"), "{error}");
+    assert!(!prepared.exists());
+    assert!(!root.join(PENDING_SET_DIR).join(JOURNAL_FILE).exists());
+    clear_staged_binary_update_for(&binary_name, &current).unwrap();
+    assert!(!root.join(PENDING_SET_DIR).exists());
+    assert_eq!(std::fs::read(&current).unwrap(), b"replaced");
+    assert!(unique_siblings(&current, ".meshy-dcc-backup").is_empty());
+    std::fs::remove_dir_all(&root).unwrap();
 }

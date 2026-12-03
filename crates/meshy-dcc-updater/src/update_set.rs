@@ -94,6 +94,8 @@ struct StagedComponent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum JournalState {
+    /// The prepared copies are being written; no target has moved yet.
+    Preparing,
     Applying,
     Committed,
 }
@@ -497,6 +499,7 @@ fn apply_staged_update_set_for_build_with_policy(
         .parent()
         .ok_or_else(|| UpdateError::Stage("current executable has no parent directory".into()))?;
     let mut entries = Vec::with_capacity(manifest.components.len());
+    let mut copies = Vec::with_capacity(manifest.components.len());
     let mut seen_targets = HashSet::new();
     for component in &manifest.components {
         let source = pending.join(&component.staged_file);
@@ -542,12 +545,8 @@ fn apply_staged_update_set_for_build_with_policy(
         let (prepared, backup) = transaction_paths(&target, file_name, &retained_paths)?;
         let had_original = ensure_reserved_file_path(&target, "update target")?;
         let original_sha256 = had_original.then(|| sha256_file(&target)).transpose()?;
-        prepare_verified_copy(
-            &source,
-            &prepared,
-            "prepared update path",
-            &component.sha256,
-        )?;
+        ensure_reserved_file_path(&prepared, "prepared update path")?;
+        copies.push((source, prepared.clone(), component.sha256.clone()));
         entries.push(JournalEntry {
             target,
             prepared,
@@ -563,12 +562,19 @@ fn apply_staged_update_set_for_build_with_policy(
     }
     entries.sort_by_key(|entry| paths_equal(&entry.target, &current_exe));
 
+    // The journal names every prepared copy before it is written, so a run
+    // that stops while preparing leaves nothing that recovery cannot find:
+    // with a unique path, a retry would not reuse the copy.
     let mut journal = UpdateJournal {
-        state: JournalState::Applying,
+        state: JournalState::Preparing,
         entries,
     };
     write_json_atomic(&journal_path, &journal)?;
-    let result = apply_entries(&journal);
+    let mut result = prepare_copies(&copies);
+    if result.is_ok() {
+        journal.state = JournalState::Applying;
+        result = write_json_atomic(&journal_path, &journal).and_then(|()| apply_entries(&journal));
+    }
     if let Err(error) = result {
         if let Err(rollback_error) = rollback(&journal) {
             return Err(UpdateError::Stage(format!(
@@ -677,6 +683,16 @@ fn install_verified_sibling_with_timeout(
     Ok(())
 }
 
+/// Write the prepared copy of each component: (source, prepared, digest).
+fn prepare_copies(copies: &[(PathBuf, PathBuf, String)]) -> Result<(), UpdateError> {
+    for (source, prepared, expected_sha256) in copies {
+        prepare_verified_copy(source, prepared, "prepared update path", expected_sha256)?;
+        #[cfg(test)]
+        tests::interrupt_after_prepare()?;
+    }
+    Ok(())
+}
+
 fn apply_entries(journal: &UpdateJournal) -> Result<(), UpdateError> {
     for index in 0..journal.entries.len() {
         let target = journal.entries[index].target.clone();
@@ -736,6 +752,14 @@ fn apply_entries(journal: &UpdateJournal) -> Result<(), UpdateError> {
 }
 
 fn rollback(journal: &UpdateJournal) -> Result<(), UpdateError> {
+    if journal.state == JournalState::Preparing {
+        // No target or backup has moved: only the copies are this
+        // transaction's, whatever has happened to the targets since.
+        for entry in &journal.entries {
+            remove_reserved_file(&entry.prepared, "interrupted prepared path")?;
+        }
+        return Ok(());
+    }
     let mut first_error = None;
     for entry in journal.entries.iter().rev() {
         if let Err(error) = rollback_entry(entry)
@@ -1029,7 +1053,8 @@ fn retain_paths(journal: &UpdateJournal, retained_paths: &mut HashSet<String>) {
 /// Returns whether such a set was kept. Callers remove the rolled-back
 /// journal only afterwards, so the backup is always recorded somewhere.
 fn cleanup_rolled_back(root: &Path, journal: &UpdateJournal) -> Result<bool, UpdateError> {
-    if cleanup_committed_entries(journal)? {
+    // A transaction stopped while preparing owns no backup yet.
+    if journal.state == JournalState::Preparing || cleanup_committed_entries(journal)? {
         return Ok(false);
     }
     let nonce = unique_nonce()?;
