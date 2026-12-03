@@ -142,11 +142,11 @@ pub fn build_admin_router(state: AdminState) -> Router {
         )
         .route(
             "/api/cloud/auth/status",
-            routing::get(handle_cloud_auth_status),
+            routing::get(handle_cloud_auth_status.layer(from_fn(own_page_only))),
         )
         .route(
             "/api/cloud/auth/login",
-            routing::post(handle_cloud_auth_login),
+            routing::post(handle_cloud_auth_login.layer(from_fn(own_page_only))),
         )
         .route(
             "/api/cloud/auth/logout",
@@ -162,7 +162,7 @@ pub fn build_admin_router(state: AdminState) -> Router {
         )
         .route(
             "/api/pending-imports",
-            routing::get(handle_pending_imports_list)
+            routing::get(handle_pending_imports_list.layer(from_fn(own_page_only)))
                 .post(handle_pending_imports_enqueue.layer(from_fn(own_page_only))),
         )
         .route(
@@ -171,7 +171,7 @@ pub fn build_admin_router(state: AdminState) -> Router {
         )
         .route(
             "/api/pending-imports/{id}/dismiss",
-            routing::post(handle_pending_imports_dismiss),
+            routing::post(handle_pending_imports_dismiss.layer(from_fn(own_page_only))),
         )
         .route_layer(axum::middleware::from_fn(local_only));
     Router::new()

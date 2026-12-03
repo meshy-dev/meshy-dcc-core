@@ -294,6 +294,15 @@ mod tests {
                 })),
             ),
             (Method::POST, "/api/pending-imports/pending-1/confirm", None),
+            (Method::GET, "/api/pending-imports", None),
+            (Method::POST, "/api/pending-imports/pending-1/dismiss", None),
+            (Method::GET, "/api/cloud/auth/status", None),
+            // An unknown region stops before any network call.
+            (
+                Method::POST,
+                "/api/cloud/auth/login",
+                Some(json!({"region": "nowhere"})),
+            ),
         ]
     }
 
@@ -392,7 +401,7 @@ mod tests {
         let (status, _) = send_from(
             app.clone(),
             Method::GET,
-            "/admin/api/cloud/auth/status",
+            "/admin/api/connectors",
             &headers,
             None,
         )
@@ -401,9 +410,76 @@ mod tests {
         // ...the account and link-import routes do not.
         for (method, uri, body) in own_page_routes() {
             let uri = format!("/admin{uri}");
+            // CORS answers the preflight for a loopback page...
+            let mut preflight = Request::builder()
+                .method(Method::OPTIONS)
+                .uri(&uri)
+                .header("host", "127.0.0.1:19765")
+                .header("origin", "http://localhost:3000")
+                .header("access-control-request-method", method.as_str())
+                .header("access-control-request-headers", "content-type")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            preflight.extensions_mut().insert(ConnectInfo(local_peer()));
+            let resp = app.clone().oneshot(preflight).await.unwrap();
+            assert_eq!(
+                resp.headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|v| v.to_str().ok()),
+                Some("http://localhost:3000"),
+                "preflight {uri}"
+            );
+            // ...but the request itself is refused.
             let (status, body) = send_from(app.clone(), method, &uri, &headers, body).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
             assert_eq!(body["error"], "origin_not_allowed", "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_gateway_allowlists_do_not_open_the_account_routes() {
+        use crate::gateway::origin_guard::{ALLOWED_HOSTS_ENV, ALLOWED_ORIGINS_ENV};
+        // Names no other test uses, so setting them cannot change another
+        // test's outcome.
+        let host = "dcc-allowlist.example.test:19765";
+        let origin = "http://dcc-allowlist.example.test:3000";
+        // SAFETY: only this test sets these variables, and the values affect
+        // only requests that name the host above.
+        unsafe {
+            std::env::set_var(ALLOWED_HOSTS_ENV, "dcc-allowlist.example.test");
+            std::env::set_var(ALLOWED_ORIGINS_ENV, origin);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::gateway::router::build_gateway_router_with_admin(
+            make_gateway_state(),
+            Some(enabled_admin_state(dir.path())),
+            "/admin",
+        );
+        let headers = [("host", host), ("origin", origin)];
+        let (guard_status, _) = send_from(
+            app.clone(),
+            Method::GET,
+            "/admin/api/connectors",
+            &headers,
+            None,
+        )
+        .await;
+        let mut refused = Vec::new();
+        for (method, uri, body) in own_page_routes() {
+            let uri = format!("/admin{uri}");
+            let (status, body) = send_from(app.clone(), method, &uri, &headers, body).await;
+            refused.push((uri, status, body["error"].clone()));
+        }
+        unsafe {
+            std::env::remove_var(ALLOWED_HOSTS_ENV);
+            std::env::remove_var(ALLOWED_ORIGINS_ENV);
+        }
+        // The allowlists let this page past the gateway-wide guard...
+        assert_ne!(guard_status, StatusCode::FORBIDDEN);
+        // ...but not into the account and link-import routes.
+        for (uri, status, error) in refused {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+            assert_eq!(error, "origin_not_allowed", "{uri}");
         }
     }
 

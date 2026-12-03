@@ -42,8 +42,9 @@ one version line.
 - `meshy-dcc assets list` and the window's Meshy Library list the models on
   your Meshy account; `meshy-dcc import` imports a Meshy task, a Meshy CDN URL
   or a local file into a live instance. In a browser, only the gateway's own
-  window can read the library, get download links, sign out, or queue and
-  confirm a link import; other pages on this computer are refused whatever
+  window can see the sign-in state, sign in or out, read the library, get
+  download links, or list, queue, confirm and dismiss link imports; other
+  pages on this computer are refused whatever
   `MESHY_DCC_GATEWAY_ALLOWED_ORIGINS` or `MESHY_DCC_GATEWAY_ALLOWED_HOSTS`
   allow.
 - Installers. A macOS app (`Meshy DCC.app`, in a disk image) and a Windows

@@ -3,10 +3,11 @@
 //!
 //! Security guarantees:
 //! - Mounted strictly behind `local_only` (loopback peers only).
-//! - The Meshy account routes (library, download links, sign-out) and queueing
-//!   or confirming a link import accept a browser request only from the
-//!   gateway's own pages ([`own_page_only`]), whatever
-//!   `MESHY_DCC_GATEWAY_ALLOWED_ORIGINS` or `MESHY_DCC_GATEWAY_ALLOWED_HOSTS` allow.
+//! - Every route here (Meshy account status, sign-in, sign-out, library and
+//!   download links; listing, queueing, confirming and dismissing link
+//!   imports) accepts a browser request only from the gateway's own pages
+//!   ([`own_page_only`]), whatever `MESHY_DCC_GATEWAY_ALLOWED_ORIGINS` or
+//!   `MESHY_DCC_GATEWAY_ALLOWED_HOSTS` allow.
 //! - Never returns OAuth access tokens, refresh tokens, API keys, or PKCE verifiers.
 //! - Re-validates every `meshy-dcc://import` URL and Hosted MCP `download_model` URL
 //!   against `meshy_dcc_cloud::validate_meshy_cdn_url`.
@@ -71,9 +72,10 @@ fn error_response(status: StatusCode, code: &str, message: impl Into<String>) ->
 /// Route layer: a browser may call this only from the gateway's own pages.
 ///
 /// Other pages on this computer (a dev server on `localhost:3000`, say) pass
-/// the gateway-wide origin guard, but must not read the user's Meshy library,
-/// get download links, sign the user out, or queue and confirm imports. The
-/// allowlist environment variables of the origin guard do not apply here.
+/// the gateway-wide origin guard, but must not read the user's account status
+/// or Meshy library, get download links, start a sign-in, sign the user out,
+/// or list, queue, confirm or dismiss imports. The allowlist environment
+/// variables of the origin guard do not apply here.
 pub async fn own_page_only(req: Request<Body>, next: Next) -> Response {
     if !from_own_page(req.headers()) {
         return error_response(
