@@ -1201,15 +1201,25 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
         }
         Command::Service { action } => super::service_cmd::run(action, &base_url).await?,
         Command::HandleUrl { uri, yes } => {
+            // Validate the URI and CDN allowlist strictly BEFORE starting any service.
+            let parsed = crate::application::handle_url::parse_meshy_dcc_url(&uri)?;
+            let gateway_url = crate::application::handle_url::discover_runtime_gateway_url(
+                &meshy_dcc_cloud::token_store::default_store_dir(),
+            )
+            .await
+            .unwrap_or_else(|| base_url.clone());
             run_handle_url(
-                &uri,
-                yes,
-                non_interactive,
-                &base_url,
-                no_auto_gateway,
-                auto_gateway_bin.clone(),
-                auto_gateway_timeout_secs,
+                parsed,
+                HandleUrlOptions {
+                    yes,
+                    non_interactive,
+                    gateway_url: &gateway_url,
+                    no_auto_gateway,
+                    auto_gateway_bin: auto_gateway_bin.clone(),
+                    auto_gateway_timeout_secs,
+                },
                 &writer,
+                &open_in_browser,
             )
             .await?
         }
@@ -1253,16 +1263,23 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_handle_url(
-    uri: &str,
+/// How `handle-url` runs, apart from the link itself.
+struct HandleUrlOptions<'a> {
+    /// `--yes`: the only way to import without a confirmation.
     yes: bool,
     non_interactive: bool,
-    fallback_base_url: &str,
+    /// The gateway to use: the running one from `gateway.json`, else `--base-url`.
+    gateway_url: &'a str,
     no_auto_gateway: bool,
     auto_gateway_bin: Option<PathBuf>,
     auto_gateway_timeout_secs: u64,
+}
+
+async fn run_handle_url(
+    parsed: crate::application::handle_url::HandledUrl,
+    options: HandleUrlOptions<'_>,
     writer: &OutputWriter,
+    open_url: &dyn Fn(&str) -> bool,
 ) -> anyhow::Result<Value> {
     use std::io::{IsTerminal, Write};
 
@@ -1271,22 +1288,22 @@ async fn run_handle_url(
     };
     use crate::application::gateway_ctrl;
     use crate::application::handle_url::{
-        HandledUrl, build_open_admin_url, build_pending_import_admin_url,
-        discover_runtime_gateway_url, enqueue_pending_import, parse_meshy_dcc_url,
+        HandledUrl, build_open_admin_url, build_pending_import_admin_url, enqueue_pending_import,
     };
     use crate::domain::refusal::{Refusal, RefusalKind};
 
-    // Validate the URI and CDN allowlist strictly BEFORE starting any service.
-    let parsed = parse_meshy_dcc_url(uri)?;
-
-    let resolved_base_url =
-        discover_runtime_gateway_url(&meshy_dcc_cloud::token_store::default_store_dir())
-            .await
-            .unwrap_or_else(|| fallback_base_url.to_string());
+    let HandleUrlOptions {
+        yes,
+        non_interactive,
+        gateway_url: resolved_base_url,
+        no_auto_gateway,
+        auto_gateway_bin,
+        auto_gateway_timeout_secs,
+    } = options;
 
     if !no_auto_gateway {
         let _ = gateway_ctrl::ensure_local_gateway_for_endpoint(
-            &Endpoint::new(&resolved_base_url),
+            &Endpoint::new(resolved_base_url),
             auto_gateway_bin,
             auto_gateway_timeout_secs,
         )
@@ -1295,8 +1312,8 @@ async fn run_handle_url(
 
     match parsed {
         HandledUrl::Open(open) => {
-            let url = build_open_admin_url(&resolved_base_url, &open);
-            let opened = !non_interactive && open_in_browser(&url);
+            let url = build_open_admin_url(resolved_base_url, &open);
+            let opened = !non_interactive && open_url(&url);
             if !opened {
                 let _ = writer.diagnostic(&format!("Meshy DCC Core: {url}"));
             }
@@ -1329,11 +1346,10 @@ async fn run_handle_url(
                 // OS protocol launches (which have no terminal stdin) and desktop
                 // users can inspect the target DCC, pick an instance, or choose
                 // Painter conflict handling before importing.
-                match enqueue_pending_import(&resolved_base_url, &payload).await {
+                match enqueue_pending_import(resolved_base_url, &payload).await {
                     Ok(pending_id) => {
-                        let ui_url =
-                            build_pending_import_admin_url(&resolved_base_url, &pending_id);
-                        let opened = open_in_browser(&ui_url);
+                        let ui_url = build_pending_import_admin_url(resolved_base_url, &pending_id);
+                        let opened = open_url(&ui_url);
                         if !opened {
                             let _ = writer
                                 .diagnostic(&format!("Confirm import in Meshy DCC Core: {ui_url}"));
@@ -1419,7 +1435,7 @@ async fn run_handle_url(
                 .unwrap_or_else(|| "glb".to_string());
 
             submit_and_poll_gateway_import(
-                &resolved_base_url,
+                resolved_base_url,
                 GatewayWebappImportRequest {
                     request_id: payload.request_id,
                     dcc_type: payload.dcc,

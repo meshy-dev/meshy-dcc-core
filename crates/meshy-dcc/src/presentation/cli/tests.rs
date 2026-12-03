@@ -192,6 +192,164 @@ fn the_confirmation_flag_cannot_come_from_the_environment() {
     assert!(!yes.is_global_set());
 }
 
+/// A stand-in gateway that records every request it receives.
+async fn recording_gateway(
+    enqueue: (u16, Value),
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use axum::Router;
+    use axum::http::{Method, StatusCode, Uri};
+
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let app = Router::new().fallback(move |method: Method, uri: Uri, body: String| {
+        let log = log.clone();
+        let enqueue = enqueue.clone();
+        async move {
+            let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            log.lock()
+                .unwrap()
+                .push((format!("{method} {}", uri.path()), body));
+            let (status, payload) = match uri.path() {
+                "/admin/api/pending-imports" => enqueue,
+                _ => (200, serde_json::json!({"status": "ok"})),
+            };
+            (StatusCode::from_u16(status).unwrap(), axum::Json(payload))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (url, seen, server)
+}
+
+async fn handle_link(
+    link: &str,
+    yes: bool,
+    non_interactive: bool,
+    gateway_url: &str,
+    opened: &std::sync::Mutex<Vec<String>>,
+) -> anyhow::Result<Value> {
+    let parsed = crate::application::handle_url::parse_meshy_dcc_url(link)?;
+    run_handle_url(
+        parsed,
+        HandleUrlOptions {
+            yes,
+            non_interactive,
+            gateway_url,
+            no_auto_gateway: true,
+            auto_gateway_bin: None,
+            auto_gateway_timeout_secs: 1,
+        },
+        &OutputWriter::new(OutputFormat::Json),
+        &|url: &str| {
+            opened.lock().unwrap().push(url.to_string());
+            true
+        },
+    )
+    .await
+}
+
+const IMPORT_LINK: &str = "meshy-dcc://import?v=1&dcc=blender&format=glb&url=https%3A%2F%2Fassets.meshy.ai%2Fmodels%2F1%2Fcrate.glb&name=Crate";
+
+fn imported(seen: &std::sync::Mutex<Vec<(String, Value)>>) -> bool {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .any(|(request, _)| request == "POST /webapp/v1/import")
+}
+
+#[tokio::test]
+async fn an_import_link_waits_for_confirmation_in_the_window() {
+    let created = serde_json::json!({"ok": true, "item": {"id": "pending-1"}});
+    let (url, seen, server) = recording_gateway((201, created)).await;
+    let opened = std::sync::Mutex::new(Vec::new());
+
+    // Whatever else the link carries, it only queues a confirmation.
+    let smuggled = format!("{IMPORT_LINK}&yes=1&confirm=true&auto_launch_confirmed=true&--yes=1");
+    for link in [IMPORT_LINK, smuggled.as_str()] {
+        let value = handle_link(link, false, false, &url, &opened)
+            .await
+            .expect("queued");
+        assert_eq!(value["status"], "pending_confirmation", "{link}");
+    }
+    assert!(!imported(&seen));
+    let requests = seen.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    for (request, body) in &requests {
+        assert_eq!(request, "POST /admin/api/pending-imports");
+        for key in ["yes", "confirm", "auto_launch_confirmed", "--yes"] {
+            assert!(body.get(key).is_none(), "{key} reached the queue: {body}");
+        }
+    }
+    let opened = opened.lock().unwrap().clone();
+    assert_eq!(opened.len(), 2);
+    assert!(
+        opened
+            .iter()
+            .all(|u| u.contains("pending_import=pending-1"))
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_import_link_without_a_way_to_confirm_is_refused() {
+    let created = serde_json::json!({"ok": true, "item": {"id": "pending-1"}});
+    let (url, seen, server) = recording_gateway((201, created)).await;
+    let opened = std::sync::Mutex::new(Vec::new());
+
+    let err = handle_link(IMPORT_LINK, false, true, &url, &opened)
+        .await
+        .expect_err("non-interactive without --yes");
+    let refusal = err
+        .downcast_ref::<crate::domain::refusal::Refusal>()
+        .expect("a refusal");
+    assert_eq!(refusal.reason, "confirmation_required");
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(opened.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_link_the_gateway_refuses_is_not_confirmed_another_way() {
+    let refused = serde_json::json!({
+        "ok": false,
+        "error": "import_not_enabled",
+        "message": "Importing from the Meshy website is turned off.",
+    });
+    let (url, seen, server) = recording_gateway((403, refused)).await;
+    let opened = std::sync::Mutex::new(Vec::new());
+
+    let err = handle_link(IMPORT_LINK, false, false, &url, &opened)
+        .await
+        .expect_err("refused by the gateway");
+    let refusal = err
+        .downcast_ref::<crate::domain::refusal::Refusal>()
+        .expect("a refusal");
+    assert_eq!(refusal.reason, "import_not_enabled");
+    assert!(!imported(&seen));
+    assert!(opened.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn only_the_yes_flag_imports_without_a_confirmation() {
+    let created = serde_json::json!({"ok": true, "item": {"id": "pending-1"}});
+    let (url, seen, server) = recording_gateway((201, created)).await;
+    let opened = std::sync::Mutex::new(Vec::new());
+
+    handle_link(IMPORT_LINK, true, true, &url, &opened)
+        .await
+        .expect("imported");
+    assert!(imported(&seen));
+    server.abort();
+}
+
 #[test]
 fn require_gateway_is_a_global_fail_closed_control_flag() {
     let args = Args::try_parse_from([
