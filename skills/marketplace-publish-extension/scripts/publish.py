@@ -22,6 +22,11 @@ _FENCE = re.compile(r"-{3,}")
 # `key: value` or `key:`. The key ends at the first colon followed by
 # whitespace or the end of the line, so `url: https://a:b` keeps its value.
 _KEY_VALUE = re.compile(r"(?P<key>.+?):(?:[ \t]+(?P<value>.*))?")
+# What may follow a quoted key: the colon, then the value if there is one.
+_AFTER_QUOTED_KEY = re.compile(r"[ \t]*:(?:[ \t]+(?P<value>.*))?")
+# Supported block scalar headers: (literal, clip). Clip chomping (no `-`)
+# ends the text with one newline; `-` strips it.
+_BLOCK_SCALAR_HEADERS = {">-": (False, False), ">": (False, True), "|-": (True, False), "|": (True, True)}
 # Value prefixes for YAML outside the supported subset: flow mappings,
 # anchors, aliases and tags.
 _UNSUPPORTED_VALUE_START = ("{", "&", "*", "!")
@@ -65,13 +70,16 @@ def _parse_simple_yaml(text: str, first_line: int = 1) -> dict[str, Any]:
     - block sequences (``- item``), indented under their key or at the key's
       own indent; an item is a scalar or a mapping (``- kind: node``)
     - nested mappings indented with spaces or tabs (a tab counts as two columns)
-    - ``>-`` folded scalars, including blank and more-indented lines
+    - quoted keys (``"a: b": c``)
+    - ``|``, ``|-``, ``>`` and ``>-`` block scalars, including blank and
+      more-indented lines
     - full-line ``#`` comments
 
-    Anything else (other block scalar styles, non-empty flow mappings, anchors,
-    nested lists, values continued on the next line, inconsistent indentation)
-    raises ValueError naming the line, counted from ``first_line``, instead of
-    landing a different value in the catalog.
+    Anything else (``|+``/``>+`` and indentation indicators, non-empty flow
+    mappings, anchors, aliases and tags, nested lists, values continued on the
+    next line, inconsistent indentation) raises ValueError naming the line,
+    counted from ``first_line``, instead of landing a different value in the
+    catalog.
     """
     result: dict[str, Any] = {}
     # Open containers, innermost last: [indent of their entries, path, is a
@@ -79,26 +87,32 @@ def _parse_simple_yaml(text: str, first_line: int = 1) -> dict[str, Any]:
     frames: list[list[Any]] = []
     # A `key:` with nothing after it; its next line decides mapping or list.
     pending: tuple[int, list[str | int]] | None = None
-    # The open `>-` scalar: its key's indent and path, then its lines as
-    # (line number, indent, text), with None for a blank line.
-    fold_indent = 0
-    fold_path: list[str | int] | None = None
-    fold_lines: list[tuple[int, int, str] | None] = []
+    # The open block scalar: its key's indent and path, its header's style
+    # (literal, clip), then its lines as (line number, indent, line), with
+    # None for a blank line.
+    block_indent = 0
+    block_path: list[str | int] | None = None
+    block_style = (False, False)
+    block_lines: list[tuple[int, int, str] | None] = []
 
     for lineno, line in enumerate(text.splitlines(), start=first_line):
         stripped = line.strip()
         indent = _measure_indent(line)
         where = f"line {lineno}"
 
-        if fold_path is not None:
+        if block_path is not None:
             if not stripped:
-                fold_lines.append(None)
+                block_lines.append(None)
                 continue
-            if indent > fold_indent:
-                fold_lines.append((lineno, indent, line.lstrip(" \t")))
+            text_indent = next((entry[1] for entry in block_lines if entry is not None), None)
+            # A comment indented less than the text ends the block scalar; any
+            # other line indented more than its key belongs to it.
+            ends_with_comment = text_indent is not None and indent < text_indent and stripped.startswith("#")
+            if indent > block_indent and not ends_with_comment:
+                block_lines.append((lineno, indent, line))
                 continue
-            _set_nested(result, fold_path, _join_folded(fold_lines))
-            fold_path = None
+            _set_nested(result, block_path, _join_block_scalar(block_lines, *block_style))
+            block_path = None
 
         if not stripped or stripped.startswith("#"):
             continue
@@ -138,11 +152,20 @@ def _parse_simple_yaml(text: str, first_line: int = 1) -> dict[str, Any]:
                 raise ValueError(f"{where}: list item {stripped!r} does not belong to a key")
             items = _get_nested(result, top_path)
             rest = stripped[1:]
-            body = _strip_comment(rest.strip())
+            body = rest.strip()
             if body[:1] == "[" or body == "-" or body.startswith(("- ", "-\t")):
                 raise ValueError(f"{where}: nested lists are not supported: {body!r}")
-            if body[:1] in ("'", '"', *_UNSUPPORTED_VALUE_START) or not _KEY_VALUE.fullmatch(body):
-                items.append(_parse_scalar(body, where) if body else "")
+            # Split `key: value` first, as for any key, so a `#` inside the
+            # quoted value is not taken for a comment. A ` #` before the
+            # colon starts a comment, so the item is a scalar.
+            entry = None if body[:1] in ("#", *_UNSUPPORTED_VALUE_START) else _match_key(body, where)
+            if entry is not None and body[:1] not in ("'", '"') and _strip_comment(entry[0]) != entry[0]:
+                entry = None
+            if entry is None:
+                scalar = _strip_comment(body)
+                if scalar[:1] in ("|", ">"):
+                    raise ValueError(f"{where}: block scalars in list items are not supported: {scalar!r}")
+                items.append(_parse_scalar(scalar, where) if scalar else "")
                 continue
             # `- key: value` starts a mapping item; its keys line up after the dash.
             items.append({})
@@ -152,23 +175,29 @@ def _parse_simple_yaml(text: str, first_line: int = 1) -> dict[str, Any]:
             stripped = body
         elif top_is_list or indent != top_indent:
             raise ValueError(
-                f"{where}: unexpected indentation in {stripped!r} (a value that continues on the next line needs '>-')"
+                f"{where}: unexpected indentation in {stripped!r} "
+                "(a value that continues on the next line needs a block scalar: 'key: |' or 'key: >-')"
             )
 
         if stripped.startswith(_UNSUPPORTED_VALUE_START):
             raise ValueError(f"{where}: {stripped!r} is not supported (flow mappings, anchors, aliases and tags)")
-        match = _KEY_VALUE.fullmatch(stripped)
-        if match is None:
-            raise ValueError(f"{where}: expected 'key: value', got {stripped!r}")
-        path = [*top_path, _strip_quotes(match["key"].strip())]
-        value = _strip_comment(match["value"] or "")
+        entry = _match_key(stripped, where)
+        if entry is None:
+            if stripped[0] not in ("'", '"'):
+                raise ValueError(f"{where}: expected 'key: value', got {stripped!r}")
+            if _closing_quote(stripped, 0) < 0:
+                raise ValueError(f"{where}: unterminated quoted key in {stripped!r}")
+            raise ValueError(f"{where}: expected ':' after the quoted key in {stripped!r}")
+        path = [*top_path, entry[0]]
+        value = _strip_comment(entry[1] or "")
         if not value:
             # A repeated key replaces the earlier value, as in YAML, instead of
             # merging a new block into it.
             _discard_nested(result, path)
             pending = (indent, path)
-        elif value == ">-":
-            fold_indent, fold_path, fold_lines = indent, path, []
+        elif value in _BLOCK_SCALAR_HEADERS:
+            block_indent, block_path, block_lines = indent, path, []
+            block_style = _BLOCK_SCALAR_HEADERS[value]
         elif value == "{}":
             _set_nested(result, path, {})
         elif value.startswith("["):
@@ -181,9 +210,30 @@ def _parse_simple_yaml(text: str, first_line: int = 1) -> dict[str, Any]:
         else:
             _set_nested(result, path, _parse_scalar(value, where))
 
-    if fold_path is not None:
-        _set_nested(result, fold_path, _join_folded(fold_lines))
+    if block_path is not None:
+        _set_nested(result, block_path, _join_block_scalar(block_lines, *block_style))
     return result
+
+
+def _match_key(text: str, where: str) -> tuple[str, str | None] | None:
+    """Split ``key: value`` or ``key:`` into the key and the raw value.
+
+    Returns None when ``text`` is not a mapping entry. A quoted key may hold
+    colons and escapes (``"a: b": c``).
+    """
+    if text[:1] in ("'", '"'):
+        end = _closing_quote(text, 0)
+        after = _AFTER_QUOTED_KEY.fullmatch(text, end + 1) if end >= 0 else None
+        if after is None:
+            return None
+        try:
+            return _unquote(text[: end + 1]), after["value"]
+        except ValueError as exc:
+            raise ValueError(f"{where}: {exc}") from exc
+    match = _KEY_VALUE.fullmatch(text)
+    if match is None:
+        return None
+    return match["key"].strip(), match["value"]
 
 
 def _measure_indent(line: str) -> int:
@@ -199,14 +249,19 @@ def _measure_indent(line: str) -> int:
     return indent
 
 
-def _join_folded(lines: list[tuple[int, int, str] | None]) -> str:
-    """Join the lines of a ``>-`` scalar the way YAML folds them.
+def _join_block_scalar(lines: list[tuple[int, int, str] | None], literal: bool, clip: bool) -> str:
+    """Join the lines of a block scalar the way YAML does.
 
-    Adjacent lines join with a space, and each blank line between them becomes
-    a newline instead. A more-indented line keeps its extra indent and the line
-    breaks around it. Trailing blank lines are dropped (the ``-`` chomping).
+    Every line must start with the whitespace of the first text line; the rest
+    of the line is kept as written, tabs included. Literal (``|``) text keeps
+    every line break. Folded (``>``) text joins adjacent lines with a space,
+    and each blank line between them becomes a newline instead; a line that
+    starts with more whitespace keeps the line breaks around it. Trailing
+    blank lines are dropped, and with clip chomping (no ``-``) the text then
+    ends with one newline.
     """
-    base = next((entry[1] for entry in lines if entry is not None), 0)
+    first = next((entry for entry in lines if entry is not None), None)
+    lead = first[2][: len(first[2]) - len(first[2].lstrip(" \t"))] if first else ""
     text = ""
     breaks = 0
     previous_spaced: bool | None = None
@@ -214,19 +269,25 @@ def _join_folded(lines: list[tuple[int, int, str] | None]) -> str:
         if entry is None:
             breaks += 1
             continue
-        lineno, indent, content = entry
-        if indent < base:
-            raise ValueError(f"line {lineno}: this '>-' line is less indented than its first line: {content!r}")
-        spaced = indent > base
-        content = " " * (indent - base) + content
+        lineno, indent, line = entry
+        if not line.startswith(lead):
+            if indent < first[1]:
+                problem = "is less indented than its first line"
+            else:
+                problem = "mixes tabs and spaces differently from its first line"
+            raise ValueError(f"line {lineno}: this block scalar line {problem}: {line.strip()!r}")
+        content = line[len(lead) :]
+        spaced = content[:1] in (" ", "\t")
         if previous_spaced is None:
             text = "\n" * breaks + content
-        elif spaced or previous_spaced:
+        elif literal or spaced or previous_spaced:
             text += "\n" * (breaks + 1) + content
         else:
             text += ("\n" * breaks or " ") + content
         breaks = 0
         previous_spaced = spaced
+    if clip and previous_spaced is not None:
+        text += "\n"
     return text
 
 
@@ -306,16 +367,12 @@ def _parse_scalar(value: str, where: str) -> str:
         except ValueError as exc:
             raise ValueError(f"{where}: {exc}") from exc
     if value[0] in ("|", ">"):
-        raise ValueError(f"{where}: block scalar style {value!r} is not supported; write 'key: >-'")
+        raise ValueError(
+            f"{where}: block scalar header {value!r} is not supported here; "
+            "write 'key: |', 'key: |-', 'key: >' or 'key: >-'"
+        )
     if value.startswith(_UNSUPPORTED_VALUE_START):
         raise ValueError(f"{where}: {value!r} is not supported (flow mappings, anchors, aliases and tags)")
-    return value
-
-
-def _strip_quotes(value: str) -> str:
-    """Remove one layer of matching surrounding quotes."""
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
-        return value[1:-1]
     return value
 
 
@@ -385,16 +442,25 @@ def _parse_flow_sequence(inner: str) -> list[str]:
         item = inner[i:comma].strip()
         if any(ch in item for ch in "[]{}") or _KEY_VALUE.fullmatch(item):
             raise ValueError(f"nested collections in a flow sequence are not supported: [{inner}]")
+        if item.startswith(("&", "*", "!")):
+            raise ValueError(f"anchors, aliases and tags are not supported in a flow sequence: [{inner}]")
         if item:
             items.append(item)
         i = comma + 1
     return items
 
 
-def _text_field(value: Any, field: str) -> str | None:
-    """Return a frontmatter field that must be a single string."""
-    if value is None or isinstance(value, str):
+def _text_field(value: Any, field: str, single_line: bool = False) -> str | None:
+    """Return a frontmatter field that must be a single string.
+
+    ``single_line`` fields (name, version, maintainer) reject line breaks, such
+    as the one a ``|`` or ``>`` block scalar ends with: the catalog matches
+    entries by name.
+    """
+    if value is None or (isinstance(value, str) and not (single_line and "\n" in value)):
         return value
+    if isinstance(value, str):
+        raise ValueError(f"SKILL.md field '{field}' must be a single line")
     raise ValueError(f"SKILL.md field '{field}' must be a single value, not {type(value).__name__}")
 
 
@@ -447,7 +513,7 @@ def _build_catalog_entry(
     meshy_dcc_meta = _mapping_field(metadata.get("meshy-dcc"), "metadata.meshy-dcc")
 
     # Name from SKILL.md frontmatter
-    name = _text_field(skill_md.get("name"), "name")
+    name = _text_field(skill_md.get("name"), "name", single_line=True)
     if not name:
         raise ValueError("SKILL.md frontmatter is missing required 'name' field")
 
@@ -459,7 +525,9 @@ def _build_catalog_entry(
     dcc_targets = ["python"] if dcc_raw is None else _text_list_field(dcc_raw, "metadata.meshy-dcc.dcc")
 
     # Version: CLI override > metadata > None
-    entry_version = version or _text_field(meshy_dcc_meta.get("version"), "metadata.meshy-dcc.version")
+    entry_version = version or _text_field(
+        meshy_dcc_meta.get("version"), "metadata.meshy-dcc.version", single_line=True
+    )
 
     # Tags: merge metadata tags + CLI tags
     meta_tags_raw = meshy_dcc_meta.get("tags")
@@ -467,7 +535,9 @@ def _build_catalog_entry(
     merged_tags = list(dict.fromkeys(meta_tags + tags))  # dedupe, preserve order
 
     # Maintainer: CLI > metadata
-    entry_maintainer = maintainer or _text_field(meshy_dcc_meta.get("maintainer"), "metadata.meshy-dcc.maintainer")
+    entry_maintainer = maintainer or _text_field(
+        meshy_dcc_meta.get("maintainer"), "metadata.meshy-dcc.maintainer", single_line=True
+    )
 
     entry: dict[str, Any] = {
         "name": name,

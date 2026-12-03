@@ -81,6 +81,16 @@ _set_nested = _PUBLISH._set_nested
         pytest.param('name: "say \\"hi\\"\\tnow"\n', {"name": 'say "hi"\tnow'}, id="double-quote-escapes"),
         pytest.param("name:\n", {}, id="key-without-value-creates-no-entry"),
         pytest.param("name: x\n# a: comment\nversion: 1\n", {"name": "x", "version": "1"}, id="comment-line-skipped"),
+        pytest.param('"a: b": c\n', {"a: b": "c"}, id="double-quoted-key-with-colon"),
+        pytest.param("'a: b': c\n", {"a: b": "c"}, id="single-quoted-key-with-colon"),
+        pytest.param("'it''s': c\n", {"it's": "c"}, id="single-quoted-key-escape"),
+        pytest.param('"a\\"b": c\n', {'a"b': "c"}, id="double-quoted-key-escape"),
+        pytest.param('"\\u00e9": c\n', {"\u00e9": "c"}, id="double-quoted-key-unicode-escape"),
+        pytest.param(
+            'metadata:\n  "meshy-dcc":\n    dcc: maya\n',
+            {"metadata": {"meshy-dcc": {"dcc": "maya"}}},
+            id="quoted-key-opens-a-block",
+        ),
     ],
 )
 def test_plain_key_value_pairs(text: str, expected: dict) -> None:
@@ -206,10 +216,90 @@ def test_values_containing_colons(text: str, expected: dict) -> None:
             id="dashes-inside-fold-are-content",
         ),
         pytest.param("description: >-\nname: x\n", {"description": "", "name": "x"}, id="empty-fold"),
+        pytest.param(
+            "b: >-\n    # text\n  # comment\nname: x\n",
+            {"b": "# text", "name": "x"},
+            id="less-indented-comment-ends-the-fold",
+        ),
         pytest.param("description: >-  # note\n  A\n", {"description": "A"}, id="comment-after-fold-header"),
     ],
 )
 def test_folded_block_scalars(text: str, expected: dict) -> None:
+    assert _parse_simple_yaml(text) == expected
+
+
+# 3b. `|`, `|-` and `>` block scalars
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        pytest.param(
+            "description: |-\n  Set up: the host\n  second line\n",
+            {"description": "Set up: the host\nsecond line"},
+            id="literal-strip",
+        ),
+        pytest.param(
+            "description: |\n  line one\n  line two\nname: x\n",
+            {"description": "line one\nline two\n", "name": "x"},
+            id="literal-clip-keeps-one-newline",
+        ),
+        pytest.param(
+            "description: |\n  a\n\n\nname: x\n",
+            {"description": "a\n", "name": "x"},
+            id="literal-clip-drops-extra-trailing-newlines",
+        ),
+        pytest.param(
+            "description: |-\n  a\n\n  b\n\n",
+            {"description": "a\n\nb"},
+            id="literal-keeps-blank-lines-between",
+        ),
+        pytest.param(
+            "description: |\n  a\n    code\n  b\n",
+            {"description": "a\n  code\nb\n"},
+            id="literal-keeps-extra-indent",
+        ),
+        pytest.param("description: |-\n\n  a\n", {"description": "\na"}, id="literal-leading-blank-line"),
+        pytest.param("description: |\nname: x\n", {"description": "", "name": "x"}, id="empty-literal"),
+        pytest.param("description: |  # note\n  a\n", {"description": "a\n"}, id="comment-after-literal-header"),
+        pytest.param(
+            "description: |\n  Run:\n  \tmake install\n",
+            {"description": "Run:\n\tmake install\n"},
+            id="literal-keeps-a-tab-after-the-indent",
+        ),
+        pytest.param(
+            "description: >-\n  a\n  \tb\n  c\n",
+            {"description": "a\n\tb\nc"},
+            id="folded-line-starting-with-a-tab-keeps-its-breaks",
+        ),
+        pytest.param(
+            "metadata:\n\tnotes: |-\n\t\ta\n\t\t  b\n",
+            {"metadata": {"notes": "a\n  b"}},
+            id="tab-indented-literal",
+        ),
+        pytest.param(
+            "b: |\n    text\n\n  # comment\nname: x\n",
+            {"b": "text\n", "name": "x"},
+            id="less-indented-comment-ends-the-literal",
+        ),
+        pytest.param(
+            "description: >\n  a\n  b\n\nname: x\n",
+            {"description": "a b\n", "name": "x"},
+            id="folded-clip",
+        ),
+        pytest.param(
+            "meta:\n  - name: x\n    description: |-\n      A\n        B\n  - name: y\n",
+            {"meta": [{"name": "x", "description": "A\n  B"}, {"name": "y"}]},
+            id="literal-inside-a-mapping-item",
+        ),
+        pytest.param(
+            "metadata:\n  meshy-dcc:\n    notes: |-\n      # not a comment\n      ---\n    dcc: maya\n",
+            {"metadata": {"meshy-dcc": {"notes": "# not a comment\n---", "dcc": "maya"}}},
+            id="literal-inside-a-nested-block",
+        ),
+    ],
+)
+def test_literal_and_clipped_block_scalars(text: str, expected: dict) -> None:
     assert _parse_simple_yaml(text) == expected
 
 
@@ -380,6 +470,38 @@ def test_flow_sequences(text: str, expected: dict) -> None:
             {"install": [{"kind": "node", "package": "x"}, {"kind": "brew"}]},
             id="tab-indented-mapping-items",
         ),
+        # A quoted value on the first line of a mapping item keeps its `#`,
+        # exactly like the same value on a plain key or a later item line.
+        pytest.param(
+            'items:\n  - label: "Issue #12"\n', {"items": [{"label": "Issue #12"}]}, id="item-first-line-quoted-hash"
+        ),
+        pytest.param(
+            "items:\n  - kind: 'see #chan'\n",
+            {"items": [{"kind": "see #chan"}]},
+            id="item-first-line-single-quoted-hash",
+        ),
+        pytest.param('items:\n  - bins: ["a # b"]\n', {"items": [{"bins": ["a # b"]}]}, id="item-first-line-flow-hash"),
+        pytest.param(
+            'items:\n  - label: "Issue #12"  # trailing\n    kind: x\n',
+            {"items": [{"label": "Issue #12", "kind": "x"}]},
+            id="item-first-line-quoted-hash-and-comment",
+        ),
+        pytest.param(
+            'items:\n  - name: x\n    label: "Issue #12"\n    kind: \'see #chan\'\n    bins: ["a # b"]\n',
+            {"items": [{"name": "x", "label": "Issue #12", "kind": "see #chan", "bins": ["a # b"]}]},
+            id="item-later-lines-quoted-hash",
+        ),
+        pytest.param(
+            'label: "Issue #12"\nkind: \'see #chan\'\nbins: ["a # b"]\n',
+            {"label": "Issue #12", "kind": "see #chan", "bins": ["a # b"]},
+            id="plain-keys-quoted-hash",
+        ),
+        pytest.param("items:\n  - maya # note: x\n", {"items": ["maya"]}, id="item-comment-holding-a-colon"),
+        pytest.param(
+            'items:\n  - "a: b": c\n    d: e\n',
+            {"items": [{"a: b": "c", "d": "e"}]},
+            id="item-with-a-quoted-key",
+        ),
         pytest.param(
             "pre:\n  - name: x\n    description: >-\n      A\n      B\n  - name: y\n",
             {"pre": [{"name": "x", "description": "A B"}, {"name": "y"}]},
@@ -408,8 +530,18 @@ def test_nested_blocks(text: str, expected: dict) -> None:
         pytest.param('name: "quoted" tail\n', "unexpected text after the quoted value", id="scalar-text-after-quote"),
         pytest.param('name: "bad \\q escape"\n', "unsupported escape sequence", id="scalar-unsupported-escape"),
         pytest.param('tags: ["a" b, c]\n', "unexpected text after a quoted item", id="flow-text-after-quote"),
-        pytest.param("description: |-\n  text: here\n", "block scalar style '|-'", id="literal-block-scalar"),
-        pytest.param("description: >\n  text\n", "block scalar style '>'", id="clipped-folded-scalar"),
+        pytest.param("description: |+\n  text\n", "block scalar header '|+'", id="literal-keep"),
+        pytest.param("description: >+\n  text\n", "block scalar header '>+'", id="folded-keep"),
+        pytest.param("description: |2\n  text\n", "block scalar header '|2'", id="literal-indent-indicator"),
+        pytest.param("description: >2-\n  text\n", "block scalar header '>2-'", id="folded-indent-indicator"),
+        pytest.param("description: |\n  a\n\tb\n", "mixes tabs and spaces differently", id="literal-mixed-lead"),
+        pytest.param("tags:\n  - >-\n    hello\n", "block scalars in list items", id="block-scalar-list-item"),
+        pytest.param("tags: [&a maya, *a]\n", "anchors, aliases and tags", id="flow-anchor-and-alias"),
+        pytest.param("dcc: [!!str maya]\n", "anchors, aliases and tags", id="flow-tag"),
+        pytest.param("tags: [maya, *a]\n", "anchors, aliases and tags", id="flow-alias"),
+        pytest.param('"a" b: c\n', "expected ':' after the quoted key", id="quoted-key-followed-by-text"),
+        pytest.param('"a: c\n', "unterminated quoted key", id="quoted-key-unterminated"),
+        pytest.param('"bad \\q": c\n', "unsupported escape sequence", id="quoted-key-bad-escape"),
         pytest.param("links: {repo: x}\n", "not supported", id="flow-mapping"),
         pytest.param("{repo: x}\n", "not supported", id="flow-mapping-line"),
         pytest.param("install:\n  - {kind: node}\n", "not supported", id="flow-mapping-item"),

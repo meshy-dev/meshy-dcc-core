@@ -345,6 +345,17 @@ def test_build_catalog_entry_requires_a_name() -> None:
             id="version-list",
         ),
         pytest.param({"name": "skill", "description": "d", "metadata": ["a"]}, "metadata", id="metadata-list"),
+        pytest.param({"name": "skill\n", "description": "d"}, "name", id="name-with-a-line-break"),
+        pytest.param(
+            {"name": "skill", "description": "d", "metadata": {"meshy-dcc": {"version": "1.0.0\n"}}},
+            "metadata.meshy-dcc.version",
+            id="version-with-a-line-break",
+        ),
+        pytest.param(
+            {"name": "skill", "description": "d", "metadata": {"meshy-dcc": {"maintainer": "a\nb"}}},
+            "metadata.meshy-dcc.maintainer",
+            id="maintainer-with-a-line-break",
+        ),
         pytest.param(
             {"name": "skill", "description": "d", "metadata": {"meshy-dcc": "maya"}},
             "metadata.meshy-dcc",
@@ -380,6 +391,43 @@ def test_build_catalog_entry_reads_a_release_please_annotated_version(tmp_path: 
     )
 
     assert _build_entry(_PUBLISH._parse_skill_md(path))["version"] == "0.18.9"
+
+
+def test_clipped_description_keeps_its_final_newline() -> None:
+    """`description: |` ends with one newline, as YAML gives it; only one-line fields reject it."""
+    entry = _build_entry({"name": "skill", "description": "Line one\nLine two\n"})
+
+    assert entry["description"] == "Line one\nLine two\n"
+
+
+def test_adapter_style_skill_md_builds_an_entry(tmp_path: Path) -> None:
+    """The style YAML dumpers write: `|-` text, lists at their key's indent, mapping items."""
+    path = _write_skill_md(
+        tmp_path / "ext",
+        "---\n"
+        "name: maya-setup\n"
+        "description: |-\n"
+        "  Set up the Maya adapter: install dependencies,\n"
+        "  then run a first smoke prompt.\n"
+        "metadata:\n"
+        "  meshy-dcc:\n"
+        "    dcc: maya\n"
+        "    version: 1.0.0\n"
+        "    tags:\n"
+        "    - maya\n"
+        "    - setup\n"
+        "    preconditions:\n"
+        "    - type: software\n"
+        '      label: "Maya #1"\n'
+        "---\n",
+    )
+
+    entry = _build_entry(_PUBLISH._parse_skill_md(path))
+
+    assert entry["description"] == "Set up the Maya adapter: install dependencies,\nthen run a first smoke prompt."
+    assert entry["dcc"] == ["maya"]
+    assert entry["version"] == "1.0.0"
+    assert entry["tags"] == ["maya", "setup"]
 
 
 @pytest.mark.parametrize(
