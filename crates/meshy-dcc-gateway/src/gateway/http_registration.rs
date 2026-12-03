@@ -569,6 +569,48 @@ pub(crate) fn entry_uses_sidecar_dispatch(entry: &ServiceEntry) -> bool {
         == Some(ROLE_PER_DCC_SIDECAR)
 }
 
+/// The MCP URLs a registry row advertises, most authoritative first, with
+/// duplicates and empty values dropped:
+///
+/// 1. [`entry_discovery_mcp_url`]: the full MCP surface that capability
+///    indexing and skill management talk to;
+/// 2. [`entry_mcp_url`]: the advertised dispatch endpoint;
+/// 3. `http://host:port/mcp`: the bare registry address.
+///
+/// A plain row yields one candidate; a dispatch-only sidecar has no discovery
+/// endpoint and starts at its advertised URL. Callers use the first entry
+/// ([`entry_dispatch_mcp_url`]); this is not a failover list, and a call never
+/// moves on to a later URL.
+pub(crate) fn entry_mcp_url_candidates(entry: &ServiceEntry) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::with_capacity(3);
+    for candidate in [
+        entry_discovery_mcp_url(entry),
+        entry_mcp_url(entry),
+        format!("http://{}:{}/mcp", entry.host, entry.port),
+    ] {
+        if !candidate.is_empty() && !urls.contains(&candidate) {
+            urls.push(candidate);
+        }
+    }
+    urls
+}
+
+/// The MCP URL skill management (`load_skill`, `list_skills` and the other
+/// skill tools) sends a row's calls to: its first
+/// [`entry_mcp_url_candidates`] entry.
+///
+/// For a row without a separate discovery endpoint this is the URL the
+/// readiness probe checks. A sidecar row that also advertises a discovery
+/// endpoint sends skill calls there, while the probe and action calls keep
+/// using the sidecar: action dispatch resolves through [`entry_mcp_url`],
+/// not this function.
+pub(crate) fn entry_dispatch_mcp_url(entry: &ServiceEntry) -> String {
+    entry_mcp_url_candidates(entry)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| format!("http://{}:{}/mcp", entry.host, entry.port))
+}
+
 pub(crate) fn entry_registry_source(entry: &ServiceEntry) -> &str {
     entry
         .metadata
@@ -594,6 +636,101 @@ mod tests {
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
     use axum::routing::post;
+
+    fn row(discovery: Option<&str>, mcp: Option<&str>, sidecar: bool) -> ServiceEntry {
+        let mut entry = ServiceEntry::new("maya", "127.0.0.1", 6000);
+        if let Some(url) = discovery {
+            entry
+                .metadata
+                .insert(DISCOVERY_MCP_URL_METADATA_KEY.into(), url.into());
+        }
+        if let Some(url) = mcp {
+            entry
+                .metadata
+                .insert(MCP_URL_METADATA_KEY.into(), url.into());
+        }
+        if sidecar {
+            entry
+                .metadata
+                .insert(ROLE_METADATA_KEY.into(), ROLE_PER_DCC_SIDECAR.into());
+        }
+        entry
+    }
+
+    #[test]
+    fn mcp_url_candidates_put_discovery_first_and_drop_duplicates() {
+        let both = row(
+            Some("http://127.0.0.1:6001/mcp"),
+            Some("http://127.0.0.1:6002/mcp"),
+            true,
+        );
+        assert_eq!(
+            entry_mcp_url_candidates(&both),
+            [
+                "http://127.0.0.1:6001/mcp",
+                "http://127.0.0.1:6002/mcp",
+                "http://127.0.0.1:6000/mcp",
+            ]
+        );
+        assert_eq!(entry_dispatch_mcp_url(&both), "http://127.0.0.1:6001/mcp");
+
+        // A dispatch-only sidecar has no discovery endpoint.
+        let dispatch_only = row(None, Some("http://127.0.0.1:6002/mcp"), true);
+        assert_eq!(
+            entry_mcp_url_candidates(&dispatch_only),
+            ["http://127.0.0.1:6002/mcp", "http://127.0.0.1:6000/mcp"]
+        );
+        assert_eq!(
+            entry_dispatch_mcp_url(&dispatch_only),
+            "http://127.0.0.1:6002/mcp"
+        );
+
+        // Discovery, advertised and bare URLs are the same string here.
+        let plain = row(None, None, false);
+        assert_eq!(
+            entry_mcp_url_candidates(&plain),
+            ["http://127.0.0.1:6000/mcp"]
+        );
+        assert_eq!(entry_dispatch_mcp_url(&plain), "http://127.0.0.1:6000/mcp");
+    }
+
+    #[test]
+    fn dispatch_url_is_the_probe_url_unless_a_sidecar_has_its_own_discovery() {
+        use crate::gateway::backend_client::readiness_probe_url;
+
+        for entry in [
+            row(None, None, false),
+            row(None, Some("http://127.0.0.1:6002/mcp"), false),
+            // A dispatch-only sidecar advertises its own registry port.
+            row(None, Some("http://127.0.0.1:6000/mcp"), true),
+        ] {
+            assert!(crate::gateway::capability_service::safe_discovery_target(
+                &entry
+            ));
+            assert_eq!(
+                entry_dispatch_mcp_url(&entry),
+                readiness_probe_url(&entry),
+                "{:?}",
+                entry.metadata
+            );
+        }
+
+        // Skill management goes to the discovery endpoint; the probe and
+        // action calls stay on the sidecar.
+        let sidecar = row(
+            Some("http://127.0.0.1:6001/mcp"),
+            Some("http://127.0.0.1:6000/mcp"),
+            true,
+        );
+        assert!(crate::gateway::capability_service::safe_discovery_target(
+            &sidecar
+        ));
+        assert_eq!(
+            entry_dispatch_mcp_url(&sidecar),
+            "http://127.0.0.1:6001/mcp"
+        );
+        assert_eq!(readiness_probe_url(&sidecar), "http://127.0.0.1:6000/mcp");
+    }
 
     #[test]
     fn register_builds_service_entry_with_exact_mcp_url() {

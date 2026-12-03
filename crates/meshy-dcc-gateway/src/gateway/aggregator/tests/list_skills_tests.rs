@@ -931,3 +931,92 @@ async fn search_skills_reports_error_when_no_host_returns_json() {
     let _ = stop_a.send(());
     let _ = stop_b.send(());
 }
+
+/// A sidecar row that also advertises a discovery endpoint: every skill
+/// fan-out goes to the discovery endpoint, never to the sidecar that only
+/// dispatches actions.
+#[tokio::test]
+async fn skill_fanout_uses_the_discovery_endpoint_of_a_sidecar_row() {
+    use crate::gateway::http_registration::{
+        DISCOVERY_MCP_URL_METADATA_KEY, MCP_URL_METADATA_KEY, ROLE_METADATA_KEY,
+        ROLE_PER_DCC_SIDECAR,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let (discovery_port, stop_discovery) = spawn_list_skills_backend("maya", 3, seen.clone()).await;
+
+    let sidecar_calls = Arc::new(AtomicUsize::new(0));
+    let sidecar_app = axum::Router::new().fallback({
+        let sidecar_calls = sidecar_calls.clone();
+        move || {
+            let sidecar_calls = sidecar_calls.clone();
+            async move {
+                sidecar_calls.fetch_add(1, Ordering::SeqCst);
+                (axum::http::StatusCode::NOT_FOUND, "dispatch-only sidecar")
+            }
+        }
+    });
+    let sidecar_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sidecar_port = sidecar_listener.local_addr().unwrap().port();
+    let (stop_sidecar, stop_sidecar_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        axum::serve(sidecar_listener, sidecar_app)
+            .with_graceful_shutdown(async {
+                let _ = stop_sidecar_rx.await;
+            })
+            .await
+            .ok();
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(
+        meshy_dcc_transport::discovery::file_registry::FileRegistry::new(dir.path()).unwrap(),
+    );
+    let mut entry =
+        meshy_dcc_transport::discovery::types::ServiceEntry::new("maya", "127.0.0.1", sidecar_port);
+    entry.metadata.insert(
+        MCP_URL_METADATA_KEY.to_string(),
+        format!("http://127.0.0.1:{sidecar_port}/mcp"),
+    );
+    entry.metadata.insert(
+        DISCOVERY_MCP_URL_METADATA_KEY.to_string(),
+        format!("http://127.0.0.1:{discovery_port}/mcp"),
+    );
+    entry.metadata.insert(
+        ROLE_METADATA_KEY.to_string(),
+        ROLE_PER_DCC_SIDECAR.to_string(),
+    );
+    registry.register(entry).unwrap();
+    let gs = super::helpers::make_gateway_state(registry).await;
+
+    let (text, is_error) =
+        crate::gateway::aggregator::skill_mgmt::skill_mgmt_dispatch(&gs, "list_skills", &json!({}))
+            .await;
+    assert!(!is_error, "{text}");
+    let payload: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(payload["total"], 3, "{payload:#}");
+
+    let (text, _) = crate::gateway::aggregator::skill_mgmt::skill_mgmt_dispatch(
+        &gs,
+        "search_skills",
+        &json!({"query": "maya"}),
+    )
+    .await;
+    assert!(text.contains("maya-skill-000"), "{text}");
+
+    let per_instance = crate::gateway::aggregator::list_skills_by_instance(&gs).await;
+    assert_eq!(per_instance.len(), 1);
+    assert_eq!(per_instance[0].2.as_ref().map(Vec::len), Ok(3));
+
+    assert_eq!(seen.lock().unwrap().len(), 3, "one call per fan-out");
+    assert_eq!(
+        sidecar_calls.load(Ordering::SeqCst),
+        0,
+        "skill fan-outs must not reach the dispatch-only sidecar"
+    );
+
+    let _ = stop_discovery.send(());
+    let _ = stop_sidecar.send(());
+}

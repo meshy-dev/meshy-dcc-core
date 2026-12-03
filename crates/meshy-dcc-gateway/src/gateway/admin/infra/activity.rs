@@ -51,11 +51,14 @@ pub(crate) async fn build_tasks_payload(
 
 pub async fn build_debug_bundle(state: &AdminState, lookup_id: &str) -> Option<Value> {
     let audits = collect_audits(state, 1_000).await;
+    // `collect_traces` has flushed the lane, so the single-row lookup below
+    // reads SQLite directly instead of waiting on a second barrier.
     let mut traces = collect_traces(state, 1_000).await;
     if !traces
         .iter()
         .any(|trace| trace.request_id == lookup_id || trace.trace_id == lookup_id)
-        && let Some(trace) = find_trace(state, lookup_id).await
+        && let Some(trace) =
+            recent_trace(state, lookup_id).or_else(|| persisted_trace(state, lookup_id))
     {
         traces.push(trace);
     }
@@ -91,6 +94,7 @@ pub async fn collect_audits(state: &AdminState, limit: usize) -> Vec<AdminAuditR
 }
 
 pub async fn collect_traces(state: &AdminState, limit: usize) -> Vec<DispatchTrace> {
+    flush_admin_sqlite(state).await;
     let mut by_id: HashMap<String, DispatchTrace> = HashMap::new();
     if let Some(lane) = &state.admin_sqlite_lane {
         for trace in lane
@@ -111,14 +115,32 @@ pub async fn collect_traces(state: &AdminState, limit: usize) -> Vec<DispatchTra
     rows
 }
 
-async fn find_trace(state: &AdminState, request_id: &str) -> Option<DispatchTrace> {
-    if let Some(trace) = state.trace_log.as_ref().and_then(|log| log.get(request_id)) {
+pub(crate) async fn find_trace(state: &AdminState, request_id: &str) -> Option<DispatchTrace> {
+    if let Some(trace) = recent_trace(state, request_id) {
         return Some(trace);
     }
+    flush_admin_sqlite(state).await;
+    persisted_trace(state, request_id)
+}
+
+fn recent_trace(state: &AdminState, request_id: &str) -> Option<DispatchTrace> {
+    state.trace_log.as_ref().and_then(|log| log.get(request_id))
+}
+
+/// The SQLite row for `request_id`, read without a barrier: the caller flushes.
+fn persisted_trace(state: &AdminState, request_id: &str) -> Option<DispatchTrace> {
     state
         .admin_sqlite_lane
         .as_ref()
         .and_then(|lane| lane.reader().get_trace(request_id))
+}
+
+/// Let the SQLite writer apply every queued row before a read, so a trace
+/// persisted just before the request is not missing from its answer.
+async fn flush_admin_sqlite(state: &AdminState) {
+    if let Some(lane) = state.admin_sqlite_lane.clone() {
+        let _ = tokio::task::spawn_blocking(move || lane.flush()).await;
+    }
 }
 
 fn gateway_activity_input(event: &ContendEvent) -> GatewayActivityInput {

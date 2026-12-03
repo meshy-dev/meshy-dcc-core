@@ -16,6 +16,7 @@ use super::debug_response::{DebugListQuery, debug_response};
 use super::events::contend_event_to_admin_row;
 use super::issue_report::{IssueReportMode, issue_report_filename, issue_report_json};
 use super::skill_reload::reload_skill_paths_and_refresh_backends;
+use crate::gateway::admin::infra::activity::{collect_traces, find_trace};
 use crate::gateway::admin::state::{AdminAuditRecord, AdminState};
 use crate::gateway::admin::trace::{AgentContext, DispatchTrace};
 use crate::gateway::capability::RefreshReason;
@@ -873,25 +874,7 @@ pub async fn handle_admin_traces(
 ) -> impl IntoResponse {
     let links = AdminLinkBuilder::from_request(&headers, &uri);
     let limit = params.limit(200, 500);
-    let mut by_id: HashMap<String, DispatchTrace> = HashMap::new();
-    if let Some(ref lane) = s.admin_sqlite_lane {
-        let r = lane.reader();
-        for t in r.list_traces_since(None, limit.saturating_mul(4).max(500)) {
-            by_id.insert(t.request_id.clone(), t);
-        }
-    }
-    if let Some(log) = &s.trace_log {
-        for t in log.recent(limit) {
-            by_id.insert(t.request_id.clone(), t);
-        }
-    }
-    let mut traces: Vec<DispatchTrace> = by_id.into_values().collect();
-    traces.sort_by(|a, b| {
-        let ta = a.started_at.duration_since(UNIX_EPOCH).ok();
-        let tb = b.started_at.duration_since(UNIX_EPOCH).ok();
-        tb.cmp(&ta)
-    });
-    traces.truncate(limit);
+    let traces = collect_traces(&s, limit).await;
     let mapped: Vec<Value> = traces
         .iter()
         .map(|trace| dispatch_trace_to_admin_row(trace, Some(links.clone())))
@@ -919,18 +902,10 @@ pub async fn handle_admin_trace_detail(
     axum::extract::Path(request_id): axum::extract::Path<String>,
 ) -> impl IntoResponse {
     let links = AdminLinkBuilder::from_request(&headers, &uri);
-    if let Some(trace) = s.trace_log.as_ref().and_then(|log| log.get(&request_id)) {
+    if let Some(trace) = find_trace(&s, &request_id).await {
         let payload = trace_detail_json(&trace, Some(links.request_links(&request_id)));
         let compact = meshy_dcc_gateway_admin::compact_trace_detail_payload(&payload);
         return debug_response(&headers, &params, StatusCode::OK, payload, Some(compact));
-    }
-    if let Some(ref lane) = s.admin_sqlite_lane {
-        let r = lane.reader();
-        if let Some(trace) = r.get_trace(&request_id) {
-            let payload = trace_detail_json(&trace, Some(links.request_links(&request_id)));
-            let compact = meshy_dcc_gateway_admin::compact_trace_detail_payload(&payload);
-            return debug_response(&headers, &params, StatusCode::OK, payload, Some(compact));
-        }
     }
     (
         StatusCode::NOT_FOUND,
