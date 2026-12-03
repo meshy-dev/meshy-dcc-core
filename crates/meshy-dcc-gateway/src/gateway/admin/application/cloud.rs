@@ -502,6 +502,8 @@ fn cloud_profile_for(state: &AdminState, region: Region) -> CloudProfile {
     profile
 }
 
+// The error is the response the handler returns at once.
+#[allow(clippy::result_large_err)]
 fn build_mcp_client(
     state: &AdminState,
     region_override: Option<Region>,

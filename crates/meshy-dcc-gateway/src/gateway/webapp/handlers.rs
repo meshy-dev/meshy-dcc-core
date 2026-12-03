@@ -391,6 +391,8 @@ async fn collect_combined_targets(state: &WebappState) -> Vec<WebappTarget> {
     instances
 }
 
+// The error is the response the handler returns at once.
+#[allow(clippy::result_large_err)]
 fn validate_import_payload(
     state: &WebappState,
     raw: &Value,

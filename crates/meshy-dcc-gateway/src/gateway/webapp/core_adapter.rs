@@ -570,12 +570,11 @@ fn sanitized_display_name(entry: &ServiceEntry) -> String {
     let dcc_label = meshy_dcc_models::DccName::parse(&entry.dcc_type)
         .display_name()
         .to_string();
-    if let Some(ref scene) = entry.scene {
-        if let Some(base) = Path::new(scene).file_name().and_then(|s| s.to_str())
-            && !base.is_empty()
-        {
-            return format!("{dcc_label} ({base})");
-        }
+    if let Some(ref scene) = entry.scene
+        && let Some(base) = Path::new(scene).file_name().and_then(|s| s.to_str())
+        && !base.is_empty()
+    {
+        return format!("{dcc_label} ({base})");
     }
     dcc_label
 }

@@ -119,9 +119,8 @@ impl WebappState {
 ///
 /// Applies its own scoped Origin/CORS + Private Network Access middleware and
 /// request body limit without relaxing the global loopback-only `origin_guard`.
-#[must_use]
 pub fn build_webapp_subrouter(state: WebappState, max_body_bytes: usize) -> Router {
-    let limit = max_body_bytes.min(WEBAPP_JSON_BODY_LIMIT).max(16 * 1024);
+    let limit = max_body_bytes.clamp(16 * 1024, WEBAPP_JSON_BODY_LIMIT);
     Router::new()
         .route("/status", routing::get(handle_status))
         .route("/targets", routing::get(handle_targets))

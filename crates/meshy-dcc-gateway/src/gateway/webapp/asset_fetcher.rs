@@ -244,7 +244,7 @@ impl AssetUrlPolicy {
 
 fn parse_extra_asset_hosts(raw: &str) -> Vec<String> {
     raw.split(',')
-        .filter_map(|entry| normalize_exact_asset_host(entry))
+        .filter_map(normalize_exact_asset_host)
         .collect()
 }
 

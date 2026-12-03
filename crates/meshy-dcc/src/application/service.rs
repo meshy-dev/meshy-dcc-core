@@ -524,6 +524,7 @@ pub fn windows_reg_add_commands(plan: &WindowsServicePlan) -> Vec<Vec<String>> {
 /// Install the background gateway service and `meshy-dcc://` URL handler for the current OS.
 pub fn install_service(opts: &InstallOptions) -> anyhow::Result<serde_json::Value> {
     let exe = std::env::current_exe().context("resolving current meshy-dcc executable")?;
+    #[cfg(not(windows))]
     let home = dirs::home_dir().context("could not determine user home directory")?;
 
     #[cfg(target_os = "macos")]
@@ -631,6 +632,7 @@ pub fn install_service(opts: &InstallOptions) -> anyhow::Result<serde_json::Valu
 /// Report installation status of the background service and URL handler for the current OS.
 pub fn service_status() -> anyhow::Result<serde_json::Value> {
     let exe = std::env::current_exe().context("resolving current meshy-dcc executable")?;
+    #[cfg(not(windows))]
     let home = dirs::home_dir().context("could not determine user home directory")?;
 
     #[cfg(target_os = "macos")]
@@ -700,6 +702,7 @@ pub fn service_status() -> anyhow::Result<serde_json::Value> {
 /// applet is removed.
 pub fn uninstall_service(dry_run: bool) -> anyhow::Result<serde_json::Value> {
     let exe = std::env::current_exe().context("resolving current meshy-dcc executable")?;
+    #[cfg(not(windows))]
     let home = dirs::home_dir().context("could not determine user home directory")?;
 
     #[cfg(target_os = "macos")]
@@ -1230,9 +1233,12 @@ mod tests {
         let plan = build_macos_plan(&home, &bin);
 
         assert_eq!(plan.label, "ai.meshy.dcc.gateway");
+        // Built with `join`, so compare the same way on every OS.
         assert_eq!(
             plan.plist_path,
-            PathBuf::from("/tmp/fake-home/Library/LaunchAgents/ai.meshy.dcc.gateway.plist")
+            home.join("Library")
+                .join("LaunchAgents")
+                .join("ai.meshy.dcc.gateway.plist")
         );
         assert!(
             plan.plist_xml
@@ -1252,13 +1258,11 @@ mod tests {
         );
         assert!(plan.plist_xml.contains("<key>RunAtLoad</key>"));
 
-        assert_eq!(
-            plan.app_bundle_path,
-            PathBuf::from("/tmp/fake-home/Applications/Meshy DCC.app")
-        );
+        let app = home.join("Applications").join("Meshy DCC.app");
+        assert_eq!(plan.app_bundle_path, app);
         assert_eq!(
             plan.applet_executable_path,
-            PathBuf::from("/tmp/fake-home/Applications/Meshy DCC.app/Contents/MacOS/applet")
+            app.join("Contents").join("MacOS").join("applet")
         );
         assert!(
             plan.applescript_source
@@ -1279,10 +1283,7 @@ mod tests {
         assert!(plan.launcher_script.contains("'/usr/local/bin/meshy-dcc'"));
         assert_eq!(plan.lsregister_command[0], MACOS_LSREGISTER_PATH);
         assert_eq!(plan.lsregister_command[1], "-f");
-        assert_eq!(
-            plan.lsregister_command[2],
-            "/tmp/fake-home/Applications/Meshy DCC.app"
-        );
+        assert_eq!(plan.lsregister_command[2], app.display().to_string());
     }
 
     #[test]
@@ -1440,7 +1441,9 @@ mod tests {
     #[test]
     fn path_line_goes_to_the_login_shell_profile_once() {
         let home = PathBuf::from("/Users/artist");
-        let dir = home.join(".local").join("bin");
+        // Spelled out rather than joined, so the expected line is the same on
+        // every OS.
+        let dir = PathBuf::from("/Users/artist/.local/bin");
         assert_eq!(shell_profile_for(None, &home), Some(home.join(".zshrc")));
         assert_eq!(
             shell_profile_for(Some("/bin/zsh"), &home),
