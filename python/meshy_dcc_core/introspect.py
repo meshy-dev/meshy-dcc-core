@@ -381,6 +381,7 @@ _PLAIN_DOC_TYPES = (*_PLAIN_CALLABLE_TYPES, property, types.GetSetDescriptorType
 _SIGNATURE_METADATA = (
     "__class__",
     "__dict__",
+    "__eq__",  # Older inspect versions compare callables with type and object.
     "__func__",
     "__getattr__",
     "__getattribute__",

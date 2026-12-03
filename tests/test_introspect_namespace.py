@@ -274,7 +274,7 @@ def test_constructor_signature_ignores_hooks_unrelated_to_signatures(qualname, c
     assert result["context"]["signature"] == f"{constructor.__name__}{inspect.signature(constructor)}"
 
 
-@pytest.mark.parametrize("name", ["__call__", "__init__", "__new__", "__signature__", "__text_signature__"])
+@pytest.mark.parametrize("name", ["__call__", "__eq__", "__init__", "__new__", "__signature__", "__text_signature__"])
 def test_constructor_signature_skips_dynamic_descriptors(monkeypatch, name):
     def fail(_):
         pytest.fail(f"Constructor descriptor {name} was called")
@@ -415,8 +415,8 @@ def test_static_listing_skips_shadowed_instance_dictionary(monkeypatch):
     assert [hit["qualname"] for hit in hits] == ["shadowed_dict_sdk.namespace.visible"]
 
 
-@pytest.mark.parametrize("with_descriptors", [False, True])
-def test_callable_metadata_hooks_are_skipped(monkeypatch, with_descriptors):
+@pytest.mark.parametrize("descriptor", [None, "__eq__", "__signature__", "__wrapped__"])
+def test_callable_metadata_hooks_are_skipped(monkeypatch, descriptor):
     class DynamicCallable:
         def __call__(self):
             pytest.fail("Callable instance was called")
@@ -432,16 +432,15 @@ def test_callable_metadata_hooks_are_skipped(monkeypatch, with_descriptors):
         def __doc__(self):
             pytest.fail("Custom __doc__ was called")
 
-        @property
-        def __signature__(self):
-            pytest.fail("Custom __signature__ was called")
-
-        @property
-        def __wrapped__(self):
-            pytest.fail("Custom __wrapped__ was called")
+    def fail(_):
+        pytest.fail(f"Callable descriptor {descriptor} was called")
 
     module = ModuleType("metadata_sdk")
-    module.target = DescriptorCallable() if with_descriptors else DynamicCallable()
+    if descriptor is None:
+        module.target = DynamicCallable()
+    else:
+        monkeypatch.setattr(DescriptorCallable, descriptor, property(fail), raising=False)
+        module.target = DescriptorCallable()
     monkeypatch.setitem(sys.modules, module.__name__, module)
 
     result = introspect_signature("metadata_sdk.target")
