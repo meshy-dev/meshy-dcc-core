@@ -1,5 +1,128 @@
 use super::*;
 
+use std::cell::{Cell, RefCell};
+
+thread_local! {
+    /// Digests of the images a simulated process still runs on this test's
+    /// thread. Windows can rename such an image but refuses to delete it.
+    static RUNNING_IMAGES: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// How the next apply on this test's thread stops after it writes a
+    /// prepared copy.
+    static INTERRUPT_AFTER_PREPARE: Cell<Option<Interrupt>> = const { Cell::new(None) };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Interrupt {
+    /// The process is killed: nothing after this point runs.
+    Kill,
+    /// The step fails and the apply returns its error.
+    Fail,
+}
+
+/// Stop an apply right after it writes a prepared copy, once.
+pub(super) fn interrupt_after_prepare() -> Result<(), UpdateError> {
+    match INTERRUPT_AFTER_PREPARE.with(Cell::take) {
+        None => Ok(()),
+        Some(Interrupt::Fail) => Err(UpdateError::Stage(
+            "injected failure after a prepared copy".into(),
+        )),
+        Some(Interrupt::Kill) => {
+            std::panic::resume_unwind(Box::new("killed after a prepared copy"))
+        }
+    }
+}
+
+/// Run one apply that stops right after its first prepared copy.
+fn apply_server_interrupted(binary_name: &str, current: &Path, interrupt: Interrupt) {
+    INTERRUPT_AFTER_PREPARE.with(|next| next.set(Some(interrupt)));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        apply_server(binary_name, current)
+    }));
+    let reached = INTERRUPT_AFTER_PREPARE.with(Cell::take).is_none();
+    assert!(
+        reached,
+        "{interrupt:?}: the apply never wrote a prepared copy"
+    );
+    match interrupt {
+        Interrupt::Kill => assert!(result.is_err(), "the apply was not killed"),
+        Interrupt::Fail => {
+            let error = result.expect("a failure is not a kill").unwrap_err();
+            assert!(error.to_string().contains("injected failure"), "{error}");
+        }
+    }
+}
+
+/// Whether a simulated process still runs the image at `path`.
+pub(super) fn image_still_runs(path: &Path) -> bool {
+    RUNNING_IMAGES.with(|images| {
+        let images = images.borrow();
+        !images.is_empty() && sha256_file(path).is_ok_and(|digest| images.contains(&digest))
+    })
+}
+
+/// Start a simulated process from the image at `path`; returns its digest.
+fn run_image(path: &Path) -> String {
+    let digest = sha256_file(path).unwrap();
+    RUNNING_IMAGES.with(|images| images.borrow_mut().insert(digest.clone()));
+    digest
+}
+
+fn exit_image(digest: &str) {
+    RUNNING_IMAGES.with(|images| images.borrow_mut().remove(digest));
+}
+
+/// Files beside `target` named `<target><suffix>.<nonce>`.
+fn unique_siblings(target: &Path, suffix: &str) -> Vec<PathBuf> {
+    let prefix = format!("{}{suffix}.", target.file_name().unwrap().to_string_lossy());
+    let mut found: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|entry| entry.path())
+        .collect();
+    found.sort();
+    found
+}
+
+fn committed_sets(root: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(COMMITTED_SET_PREFIX)
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
+fn stage_server(binary_name: &str, current: &Path, downloaded: &Path) {
+    let target = UpdateTarget::CurrentExecutable;
+    stage_update_set_for_build_with_timeout(
+        binary_name,
+        current,
+        "1.0.0",
+        &[UpdateSetSource {
+            downloaded,
+            target: &target,
+            expected_sha256: &sha256_file(downloaded).unwrap(),
+        }],
+        UPDATE_LOCK_TIMEOUT,
+    )
+    .unwrap();
+}
+
+fn apply_server(binary_name: &str, current: &Path) -> Result<bool, UpdateError> {
+    apply_staged_update_set_for_build_with_timeout(
+        binary_name,
+        current,
+        "1.0.0",
+        UPDATE_LOCK_TIMEOUT,
+    )
+}
+
 fn unique_name(label: &str) -> String {
     format!(
         "meshy-dcc-updater-{label}-{}-{}",
@@ -923,6 +1046,319 @@ fn bootstrap_replaces_missing_or_stale_sibling_after_hash_check() {
     assert_eq!(std::fs::read(host).unwrap(), b"new-host");
 }
 
+/// Two self-updates in a row while the process of the first still runs: its
+/// old image keeps the standard backup name, so the second update takes a
+/// unique one. Each kept set is cleaned up once its image is released.
+#[test]
+fn consecutive_self_updates_use_a_unique_backup_while_the_first_still_runs() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(temp.path()).unwrap();
+    let current = write_fixture(&dir, "meshy-dcc-server.exe", b"server-0");
+    let first = write_fixture(&dir, "server-1.download", b"server-1");
+    let second = write_fixture(&dir, "server-2.download", b"server-2");
+    let binary_name = unique_name("consecutive");
+    let root = installation_root(&binary_name, &current);
+    let backup = current.with_file_name("meshy-dcc-server.exe.meshy-dcc-backup");
+
+    let server_0 = run_image(&current);
+    stage_server(&binary_name, &current, &first);
+    assert!(apply_server(&binary_name, &current).unwrap());
+    assert_eq!(std::fs::read(&backup).unwrap(), b"server-0");
+    assert_eq!(committed_sets(&root).len(), 1);
+
+    let server_1 = run_image(&current);
+    stage_server(&binary_name, &current, &second);
+    assert!(apply_server(&binary_name, &current).unwrap());
+    assert_eq!(std::fs::read(&current).unwrap(), b"server-2");
+    assert_eq!(std::fs::read(&backup).unwrap(), b"server-0");
+    let unique = unique_siblings(&current, ".meshy-dcc-backup");
+    assert_eq!(unique.len(), 1);
+    assert_eq!(std::fs::read(&unique[0]).unwrap(), b"server-1");
+    assert!(unique_siblings(&current, ".meshy-dcc-new").is_empty());
+    let sets = committed_sets(&root);
+    assert_eq!(sets.len(), 2);
+    let second_entry = sets
+        .iter()
+        .flat_map(|set| {
+            read_json::<UpdateJournal>(&set.join(JOURNAL_FILE))
+                .unwrap()
+                .entries
+        })
+        .find(|entry| entry.backup == unique[0])
+        .expect("the second set records its unique backup");
+    assert_eq!(second_entry.target, current);
+    assert_eq!(
+        second_entry.original_sha256.as_deref(),
+        Some(server_1.as_str())
+    );
+    assert_eq!(second_entry.expected_sha256, sha256_file(&second).unwrap());
+
+    // A unique backup is checked like the standard one before it is removed.
+    std::fs::write(&unique[0], b"replaced").unwrap();
+    let error = apply_server(&binary_name, &current).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("unrecognized transaction backup"),
+        "{error}"
+    );
+    std::fs::write(&unique[0], b"server-1").unwrap();
+
+    exit_image(&server_0);
+    apply_server(&binary_name, &current).unwrap();
+    assert!(
+        !backup.exists(),
+        "the first backup goes once its image is released"
+    );
+    assert!(unique[0].exists(), "the second old image still runs");
+    assert_eq!(committed_sets(&root).len(), 1);
+
+    exit_image(&server_1);
+    apply_server(&binary_name, &current).unwrap();
+    assert!(unique_siblings(&current, ".meshy-dcc-backup").is_empty());
+    assert!(committed_sets(&root).is_empty());
+    assert_eq!(std::fs::read(&current).unwrap(), b"server-2");
+}
+
+/// A consecutive update that fails after replacing one component restores it
+/// from its unique backup; the retry applies once the failure is gone.
+#[test]
+fn consecutive_update_rolls_back_from_a_unique_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(temp.path()).unwrap();
+    let current = write_fixture(&dir, "meshy-dcc-server.exe", b"server-1");
+    let host = write_fixture(&dir, "meshy-dcc.exe", b"cli-1");
+    let server_download = write_fixture(&dir, "server.download", b"server-2");
+    let host_download = write_fixture(&dir, "cli.download", b"cli-2");
+    let binary_name = unique_name("consecutive-rollback");
+    let root = installation_root(&binary_name, &current);
+
+    // An earlier update replaced the CLI while its old image kept running.
+    let held_backup = write_fixture(&dir, "meshy-dcc.exe.meshy-dcc-backup", b"cli-0");
+    let cli_0 = run_image(&held_backup);
+    let earlier = root.join(format!("{COMMITTED_SET_PREFIX}earlier"));
+    std::fs::create_dir_all(&earlier).unwrap();
+    write_json_atomic(
+        &earlier.join(JOURNAL_FILE),
+        &UpdateJournal {
+            state: JournalState::Committed,
+            entries: vec![JournalEntry {
+                target: host.clone(),
+                prepared: host.with_file_name("meshy-dcc.exe.meshy-dcc-new"),
+                backup: held_backup.clone(),
+                had_original: true,
+                original_sha256: Some(cli_0.clone()),
+                expected_sha256: sha256_file(&host).unwrap(),
+            }],
+        },
+    )
+    .unwrap();
+
+    let server_sha = sha256_file(&server_download).unwrap();
+    let host_sha = sha256_file(&host_download).unwrap();
+    let current_target = UpdateTarget::CurrentExecutable;
+    let host_target = UpdateTarget::Sibling {
+        file_name: "meshy-dcc.exe".into(),
+    };
+    stage_update_set_for(
+        &binary_name,
+        &current,
+        &[
+            UpdateSetSource {
+                downloaded: &server_download,
+                target: &current_target,
+                expected_sha256: &server_sha,
+            },
+            UpdateSetSource {
+                downloaded: &host_download,
+                target: &host_target,
+                expected_sha256: &host_sha,
+            },
+        ],
+    )
+    .unwrap();
+
+    // The server is swapped last; blocking its backup fails the transaction
+    // after the CLI was already replaced.
+    let blocking = current.with_file_name("meshy-dcc-server.exe.meshy-dcc-backup");
+    std::fs::create_dir(&blocking).unwrap();
+    let error = apply_staged_update_set_for(&binary_name, &current)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("update failed (Staging directory error: update backup path is not"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&current).unwrap(), b"server-1");
+    assert_eq!(std::fs::read(&host).unwrap(), b"cli-1");
+    let unique = unique_siblings(&host, ".meshy-dcc-backup");
+    assert_eq!(unique.len(), 1, "the CLI was backed up under a unique name");
+    assert_eq!(std::fs::read(&unique[0]).unwrap(), b"cli-1");
+    assert_eq!(std::fs::read(&held_backup).unwrap(), b"cli-0");
+
+    std::fs::remove_dir(&blocking).unwrap();
+    assert!(apply_staged_update_set_for(&binary_name, &current).unwrap());
+    assert_eq!(std::fs::read(&current).unwrap(), b"server-2");
+    assert_eq!(std::fs::read(&host).unwrap(), b"cli-2");
+    assert!(unique_siblings(&host, ".meshy-dcc-backup").is_empty());
+    assert!(unique_siblings(&host, ".meshy-dcc-new").is_empty());
+    assert_eq!(std::fs::read(&held_backup).unwrap(), b"cli-0");
+    assert!(earlier.is_dir());
+
+    exit_image(&cli_0);
+    apply_staged_update_set_for(&binary_name, &current).unwrap();
+    assert!(!held_backup.exists());
+    assert!(committed_sets(&root).is_empty());
+}
+
+/// Recovery after an interrupted consecutive update restores the target from
+/// the unique backup its journal names, then applies the update again.
+#[test]
+fn recovery_restores_an_interrupted_consecutive_update_from_its_unique_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(temp.path()).unwrap();
+    let current = write_fixture(&dir, "meshy-dcc-server.exe", b"server-0");
+    let first = write_fixture(&dir, "server-1.download", b"server-1");
+    let second = write_fixture(&dir, "server-2.download", b"server-2");
+    let binary_name = unique_name("consecutive-recovery");
+    let root = installation_root(&binary_name, &current);
+    let backup = current.with_file_name("meshy-dcc-server.exe.meshy-dcc-backup");
+
+    let server_0 = run_image(&current);
+    stage_server(&binary_name, &current, &first);
+    assert!(apply_server(&binary_name, &current).unwrap());
+    stage_server(&binary_name, &current, &second);
+
+    // The second update stopped after installing the new server and before
+    // its commit; the old one sits at a unique backup.
+    let interrupted_backup = current.with_file_name("meshy-dcc-server.exe.meshy-dcc-backup.1-1");
+    let interrupted_prepared = current.with_file_name("meshy-dcc-server.exe.meshy-dcc-new.1-1");
+    std::fs::rename(&current, &interrupted_backup).unwrap();
+    std::fs::copy(&second, &current).unwrap();
+    write_json_atomic(
+        &root.join(PENDING_SET_DIR).join(JOURNAL_FILE),
+        &UpdateJournal {
+            state: JournalState::Applying,
+            entries: vec![JournalEntry {
+                target: current.clone(),
+                prepared: interrupted_prepared.clone(),
+                backup: interrupted_backup.clone(),
+                had_original: true,
+                original_sha256: Some(sha256_bytes(b"server-1")),
+                expected_sha256: sha256_file(&second).unwrap(),
+            }],
+        },
+    )
+    .unwrap();
+
+    assert!(apply_server(&binary_name, &current).unwrap());
+    assert_eq!(std::fs::read(&current).unwrap(), b"server-2");
+    assert!(!interrupted_backup.exists());
+    assert!(!interrupted_prepared.exists());
+    assert!(unique_siblings(&current, ".meshy-dcc-backup").is_empty());
+    assert!(unique_siblings(&current, ".meshy-dcc-new").is_empty());
+    assert_eq!(std::fs::read(&backup).unwrap(), b"server-0");
+    assert_eq!(committed_sets(&root).len(), 1);
+
+    exit_image(&server_0);
+    apply_server(&binary_name, &current).unwrap();
+    assert!(!backup.exists());
+    assert!(committed_sets(&root).is_empty());
+}
+
+/// A rolled-back backup that a process still runs is kept in a detached set:
+/// the retry avoids its path, and a later apply removes it once released.
+#[test]
+fn rollback_keeps_a_backup_still_in_use_for_a_later_apply() {
+    for backup_name in [
+        "meshy-dcc-server.exe.meshy-dcc-backup",
+        "meshy-dcc-server.exe.meshy-dcc-backup.1-1",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(temp.path()).unwrap();
+        let current = write_fixture(&dir, "meshy-dcc-server.exe", b"server-1");
+        let downloaded = write_fixture(&dir, "server-2.download", b"server-2");
+        let binary_name = unique_name("rollback-in-use");
+        let root = installation_root(&binary_name, &current);
+        stage_server(&binary_name, &current, &downloaded);
+
+        // The update stopped after installing the new server and before its
+        // commit, while the old server still runs from the backup.
+        let interrupted_backup = current.with_file_name(backup_name);
+        std::fs::rename(&current, &interrupted_backup).unwrap();
+        std::fs::copy(&downloaded, &current).unwrap();
+        write_json_atomic(
+            &root.join(PENDING_SET_DIR).join(JOURNAL_FILE),
+            &UpdateJournal {
+                state: JournalState::Applying,
+                entries: vec![JournalEntry {
+                    target: current.clone(),
+                    prepared: current.with_file_name("meshy-dcc-server.exe.meshy-dcc-new"),
+                    backup: interrupted_backup.clone(),
+                    had_original: true,
+                    original_sha256: Some(sha256_bytes(b"server-1")),
+                    expected_sha256: sha256_file(&downloaded).unwrap(),
+                }],
+            },
+        )
+        .unwrap();
+        let server_1 = run_image(&interrupted_backup);
+
+        assert!(
+            apply_server(&binary_name, &current).unwrap(),
+            "{backup_name}"
+        );
+        assert_eq!(
+            std::fs::read(&current).unwrap(),
+            b"server-2",
+            "{backup_name}"
+        );
+        assert_eq!(std::fs::read(&interrupted_backup).unwrap(), b"server-1");
+        let kept: Vec<_> = committed_sets(&root)
+            .iter()
+            .flat_map(|set| {
+                read_json::<UpdateJournal>(&set.join(JOURNAL_FILE))
+                    .unwrap()
+                    .entries
+            })
+            .map(|entry| entry.backup)
+            .collect();
+        assert!(kept.contains(&interrupted_backup), "{backup_name}");
+        assert!(
+            unique_siblings(&current, ".meshy-dcc-backup")
+                .iter()
+                .any(|path| path != &interrupted_backup),
+            "{backup_name}: the retry took a unique backup"
+        );
+
+        exit_image(&server_1);
+        apply_server(&binary_name, &current).unwrap();
+        assert!(!interrupted_backup.exists(), "{backup_name}");
+        assert!(unique_siblings(&current, ".meshy-dcc-backup").is_empty());
+        assert!(committed_sets(&root).is_empty(), "{backup_name}");
+    }
+}
+
+/// A failed backup step names the backup it was handling.
+#[test]
+fn stale_backup_failure_names_the_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(temp.path()).unwrap();
+    let current = write_fixture(&dir, "meshy-dcc-server.exe", b"server-0");
+    let downloaded = write_fixture(&dir, "server-1.download", b"server-1");
+    let binary_name = unique_name("stale-backup");
+    stage_server(&binary_name, &current, &downloaded);
+    let backup = write_fixture(&dir, "meshy-dcc-server.exe.meshy-dcc-backup", b"unrelated");
+
+    let error = apply_server(&binary_name, &current)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("stale update backup"), "{error}");
+    assert!(error.contains(&backup.display().to_string()), "{error}");
+    assert_eq!(std::fs::read(&current).unwrap(), b"server-0");
+    assert_eq!(std::fs::read(&backup).unwrap(), b"unrelated");
+}
+
 /// A binary that updates itself on Windows cannot delete its old image, which
 /// is still running as the backup. The update is applied all the same, and the
 /// next apply removes the backup once that process has ended.
@@ -993,4 +1429,99 @@ fn self_update_succeeds_while_the_old_image_still_runs() {
         })
         .collect();
     assert!(leftovers.is_empty(), "the detached set is gone");
+}
+
+/// An apply stopped after it wrote a prepared copy, by a kill or by a failed
+/// step, leaves no prepared copy behind once a later apply succeeds. This
+/// holds while an earlier backup is still in use and each attempt takes a
+/// fresh unique path, and that backup itself is never removed.
+#[test]
+fn interrupted_prepare_leaves_no_prepared_copy_after_retry() {
+    for interrupt in [Interrupt::Kill, Interrupt::Fail] {
+        for backup_held in [false, true] {
+            let label = format!("{interrupt:?}, backup held: {backup_held}");
+            let temp = tempfile::tempdir().unwrap();
+            let dir = std::fs::canonicalize(temp.path()).unwrap();
+            let current = write_fixture(&dir, "meshy-dcc-server.exe", b"server-0");
+            let first = write_fixture(&dir, "server-1.download", b"server-1");
+            let second = write_fixture(&dir, "server-2.download", b"server-2");
+            let binary_name = unique_name("interrupted-prepare");
+            let root = installation_root(&binary_name, &current);
+            let prepared = current.with_file_name("meshy-dcc-server.exe.meshy-dcc-new");
+            let backup = current.with_file_name("meshy-dcc-server.exe.meshy-dcc-backup");
+
+            let server_0 = run_image(&current);
+            if !backup_held {
+                exit_image(&server_0);
+            }
+            stage_server(&binary_name, &current, &first);
+            assert!(apply_server(&binary_name, &current).unwrap(), "{label}");
+            assert_eq!(backup.exists(), backup_held, "{label}");
+
+            stage_server(&binary_name, &current, &second);
+            for _ in 0..2 {
+                apply_server_interrupted(&binary_name, &current, interrupt);
+                assert_eq!(std::fs::read(&current).unwrap(), b"server-1", "{label}");
+                if interrupt == Interrupt::Fail {
+                    assert!(!prepared.exists(), "{label}");
+                    assert!(
+                        unique_siblings(&current, ".meshy-dcc-new").is_empty(),
+                        "{label}: a failed apply removes its prepared copy"
+                    );
+                }
+            }
+
+            assert!(apply_server(&binary_name, &current).unwrap(), "{label}");
+            assert_eq!(std::fs::read(&current).unwrap(), b"server-2", "{label}");
+            assert!(!prepared.exists(), "{label}");
+            assert!(
+                unique_siblings(&current, ".meshy-dcc-new").is_empty(),
+                "{label}: an interrupted attempt left its prepared copy"
+            );
+            assert!(
+                unique_siblings(&current, ".meshy-dcc-backup").is_empty(),
+                "{label}"
+            );
+            if backup_held {
+                assert_eq!(
+                    std::fs::read(&backup).unwrap(),
+                    b"server-0",
+                    "{label}: a backup in use stays"
+                );
+                exit_image(&server_0);
+                apply_server(&binary_name, &current).unwrap();
+            }
+            assert!(!backup.exists(), "{label}");
+            assert!(committed_sets(&root).is_empty(), "{label}");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+}
+
+/// A kill while the prepared copies are written leaves the targets untouched,
+/// so recovery only removes the copies: a target replaced before the retry
+/// neither blocks the next apply or clear nor gets removed.
+#[test]
+fn recovery_after_a_kill_while_preparing_keeps_a_replaced_target() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(temp.path()).unwrap();
+    let current = write_fixture(&dir, "meshy-dcc-server.exe", b"server-1");
+    let downloaded = write_fixture(&dir, "server-2.download", b"server-2");
+    let binary_name = unique_name("kill-while-preparing");
+    let root = installation_root(&binary_name, &current);
+    let prepared = current.with_file_name("meshy-dcc-server.exe.meshy-dcc-new");
+
+    stage_server(&binary_name, &current, &downloaded);
+    apply_server_interrupted(&binary_name, &current, Interrupt::Kill);
+    std::fs::write(&current, b"replaced").unwrap();
+
+    let error = apply_server(&binary_name, &current).unwrap_err();
+    assert!(error.to_string().contains("source changed"), "{error}");
+    assert!(!prepared.exists());
+    assert!(!root.join(PENDING_SET_DIR).join(JOURNAL_FILE).exists());
+    clear_staged_binary_update_for(&binary_name, &current).unwrap();
+    assert!(!root.join(PENDING_SET_DIR).exists());
+    assert_eq!(std::fs::read(&current).unwrap(), b"replaced");
+    assert!(unique_siblings(&current, ".meshy-dcc-backup").is_empty());
+    std::fs::remove_dir_all(&root).unwrap();
 }

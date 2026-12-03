@@ -94,6 +94,8 @@ struct StagedComponent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum JournalState {
+    /// The prepared copies are being written; no target has moved yet.
+    Preparing,
     Applying,
     Committed,
 }
@@ -371,8 +373,8 @@ pub fn clear_staged_binary_update_for(
             return Ok(());
         }
         rollback(&journal)?;
+        cleanup_rolled_back(&root, &journal)?;
         std::fs::remove_file(&journal_path)?;
-        cleanup_committed_entries(&journal)?;
     }
     std::fs::remove_dir_all(pending)?;
     Ok(())
@@ -426,7 +428,7 @@ fn apply_staged_update_set_for_build_with_policy(
     let root = installation_staging_dir(binary_name, &current_exe)?;
     let _lock = acquire_installation_lock(&root, &current_exe, lock_timeout)?;
     recover_stage_swap(&root)?;
-    cleanup_committed_sets(&root)?;
+    let mut retained_paths = cleanup_committed_sets(&root)?;
 
     let pending = root.join(PENDING_SET_DIR);
     if !pending.is_dir() {
@@ -474,8 +476,10 @@ fn apply_staged_update_set_for_build_with_policy(
             return applied_generation_requires_reexec(&root, &current_exe, current_build_version);
         }
         rollback(&journal)?;
+        if cleanup_rolled_back(&root, &journal)? {
+            retain_paths(&journal, &mut retained_paths);
+        }
         std::fs::remove_file(&journal_path)?;
-        cleanup_committed_entries(&journal)?;
     }
 
     let actual_source_sha = sha256_file(&current_exe)?;
@@ -495,6 +499,7 @@ fn apply_staged_update_set_for_build_with_policy(
         .parent()
         .ok_or_else(|| UpdateError::Stage("current executable has no parent directory".into()))?;
     let mut entries = Vec::with_capacity(manifest.components.len());
+    let mut copies = Vec::with_capacity(manifest.components.len());
     let mut seen_targets = HashSet::new();
     for component in &manifest.components {
         let source = pending.join(&component.staged_file);
@@ -537,16 +542,11 @@ fn apply_staged_update_set_for_build_with_policy(
             .file_name()
             .and_then(|value| value.to_str())
             .ok_or_else(|| UpdateError::Stage("update target has no filename".into()))?;
-        let prepared = target.with_file_name(format!("{file_name}.meshy-dcc-new"));
-        let backup = target.with_file_name(format!("{file_name}.meshy-dcc-backup"));
+        let (prepared, backup) = transaction_paths(&target, file_name, &retained_paths)?;
         let had_original = ensure_reserved_file_path(&target, "update target")?;
         let original_sha256 = had_original.then(|| sha256_file(&target)).transpose()?;
-        prepare_verified_copy(
-            &source,
-            &prepared,
-            "prepared update path",
-            &component.sha256,
-        )?;
+        ensure_reserved_file_path(&prepared, "prepared update path")?;
+        copies.push((source, prepared.clone(), component.sha256.clone()));
         entries.push(JournalEntry {
             target,
             prepared,
@@ -562,20 +562,27 @@ fn apply_staged_update_set_for_build_with_policy(
     }
     entries.sort_by_key(|entry| paths_equal(&entry.target, &current_exe));
 
+    // The journal names every prepared copy before it is written, so a run
+    // that stops while preparing leaves nothing that recovery cannot find:
+    // with a unique path, a retry would not reuse the copy.
     let mut journal = UpdateJournal {
-        state: JournalState::Applying,
+        state: JournalState::Preparing,
         entries,
     };
     write_json_atomic(&journal_path, &journal)?;
-    let result = apply_entries(&journal);
+    let mut result = prepare_copies(&copies);
+    if result.is_ok() {
+        journal.state = JournalState::Applying;
+        result = write_json_atomic(&journal_path, &journal).and_then(|()| apply_entries(&journal));
+    }
     if let Err(error) = result {
         if let Err(rollback_error) = rollback(&journal) {
             return Err(UpdateError::Stage(format!(
                 "update failed ({error}); rollback also failed ({rollback_error})"
             )));
         }
+        cleanup_rolled_back(&root, &journal)?;
         std::fs::remove_file(&journal_path)?;
-        cleanup_committed_entries(&journal)?;
         return Err(error);
     }
     journal.state = JournalState::Committed;
@@ -676,6 +683,16 @@ fn install_verified_sibling_with_timeout(
     Ok(())
 }
 
+/// Write the prepared copy of each component: (source, prepared, digest).
+fn prepare_copies(copies: &[(PathBuf, PathBuf, String)]) -> Result<(), UpdateError> {
+    for (source, prepared, expected_sha256) in copies {
+        prepare_verified_copy(source, prepared, "prepared update path", expected_sha256)?;
+        #[cfg(test)]
+        tests::interrupt_after_prepare()?;
+    }
+    Ok(())
+}
+
 fn apply_entries(journal: &UpdateJournal) -> Result<(), UpdateError> {
     for index in 0..journal.entries.len() {
         let target = journal.entries[index].target.clone();
@@ -693,9 +710,17 @@ fn apply_entries(journal: &UpdateJournal) -> Result<(), UpdateError> {
                         backup.display()
                     ))
                 })?;
-            require_file_hash(&backup, original_sha256, "stale update backup")?;
+            backup_step(
+                "stale update backup",
+                &backup,
+                require_file_hash(&backup, original_sha256, "stale update backup"),
+            )?;
             require_file_hash(&target, original_sha256, "restored update target")?;
-            std::fs::remove_file(&backup)?;
+            backup_step(
+                "could not remove the stale update backup",
+                &backup,
+                std::fs::remove_file(&backup),
+            )?;
         }
         if journal.entries[index].had_original {
             let original_sha256 = journal.entries[index]
@@ -708,7 +733,11 @@ fn apply_entries(journal: &UpdateJournal) -> Result<(), UpdateError> {
                     ))
                 })?;
             require_file_hash(&target, original_sha256, "update target")?;
-            std::fs::rename(&target, &backup)?;
+            backup_step(
+                "could not move the update target to its backup",
+                &backup,
+                std::fs::rename(&target, &backup),
+            )?;
         } else if ensure_reserved_file_path(&target, "new update target")? {
             return Err(UpdateError::Stage(format!(
                 "new update target appeared during the transaction: {}",
@@ -723,6 +752,14 @@ fn apply_entries(journal: &UpdateJournal) -> Result<(), UpdateError> {
 }
 
 fn rollback(journal: &UpdateJournal) -> Result<(), UpdateError> {
+    if journal.state == JournalState::Preparing {
+        // No target or backup has moved: only the copies are this
+        // transaction's, whatever has happened to the targets since.
+        for entry in &journal.entries {
+            remove_reserved_file(&entry.prepared, "interrupted prepared path")?;
+        }
+        return Ok(());
+    }
     let mut first_error = None;
     for entry in journal.entries.iter().rev() {
         if let Err(error) = rollback_entry(entry)
@@ -793,6 +830,56 @@ fn rollback_entry(entry: &JournalEntry) -> Result<(), UpdateError> {
         }
     }
     Ok(())
+}
+
+/// The prepared and backup paths for one target of a new transaction.
+///
+/// A committed set whose backup is still in use keeps all its paths: on
+/// Windows a process of the previous update can still run its old image from
+/// the standard backup. A consecutive update must not reuse those paths, so it
+/// takes a unique suffix instead, and the kept set cleans up its own files
+/// once the image is released.
+fn transaction_paths(
+    target: &Path,
+    file_name: &str,
+    retained_paths: &HashSet<String>,
+) -> Result<(PathBuf, PathBuf), UpdateError> {
+    let prepared = target.with_file_name(format!("{file_name}.meshy-dcc-new"));
+    let backup = target.with_file_name(format!("{file_name}.meshy-dcc-backup"));
+    if !retained_paths.contains(&path_key(&prepared))
+        && !retained_paths.contains(&path_key(&backup))
+    {
+        return Ok((prepared, backup));
+    }
+    let nonce = unique_nonce()?;
+    let prepared = target.with_file_name(format!("{file_name}.meshy-dcc-new.{nonce}"));
+    let backup = target.with_file_name(format!("{file_name}.meshy-dcc-backup.{nonce}"));
+    for path in [&prepared, &backup] {
+        if std::fs::symlink_metadata(path).is_ok() {
+            return Err(UpdateError::Stage(format!(
+                "unique update path already exists: {}",
+                path.display()
+            )));
+        }
+    }
+    tracing::info!(
+        backup = %backup.display(),
+        "an earlier update still holds the standard backup; using a unique backup path"
+    );
+    Ok((prepared, backup))
+}
+
+/// Name the step and the backup in a failed backup operation; a bare OS error
+/// or digest mismatch does not say which file the transaction was handling.
+fn backup_step<T, E: Into<UpdateError>>(
+    step: &str,
+    backup: &Path,
+    result: Result<T, E>,
+) -> Result<T, UpdateError> {
+    result.map_err(|error| match error.into() {
+        error @ UpdateError::Stage(_) => error,
+        error => UpdateError::Stage(format!("{step} ({}): {error}", backup.display())),
+    })
 }
 
 fn prepare_verified_copy(
@@ -896,15 +983,25 @@ fn cleanup_committed_entries(journal: &UpdateJournal) -> Result<bool, UpdateErro
                     entry.backup.display()
                 ))
             })?;
-            match remove_known_file(&entry.backup, "transaction backup", original_sha256, None) {
-                Err(UpdateError::Io(error)) if cfg!(windows) && is_in_use(&error) => {
-                    removed_all = false;
-                }
-                result => result?,
-            }
+            removed_all &= remove_committed_backup(&entry.backup, original_sha256)?;
         }
     }
     Ok(removed_all)
+}
+
+/// Remove one committed backup. Returns `false` while it is still in use.
+fn remove_committed_backup(backup: &Path, original_sha256: &str) -> Result<bool, UpdateError> {
+    // macOS and Linux delete a running image, so tests mark the backups that
+    // a process still runs.
+    #[cfg(test)]
+    if tests::image_still_runs(backup) {
+        return Ok(false);
+    }
+    match remove_known_file(backup, "transaction backup", original_sha256, None) {
+        Ok(()) => Ok(true),
+        Err(UpdateError::Io(error)) if cfg!(windows) && is_in_use(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Windows: a running image (access denied) or a file open without delete
@@ -913,7 +1010,10 @@ fn is_in_use(error: &std::io::Error) -> bool {
     matches!(error.raw_os_error(), Some(5 | 32))
 }
 
-fn cleanup_committed_sets(root: &Path) -> Result<(), UpdateError> {
+/// Clean up detached committed sets. Returns the prepared and backup paths,
+/// keyed by [`path_key`], of the sets that stay because a backup is in use.
+fn cleanup_committed_sets(root: &Path) -> Result<HashSet<String>, UpdateError> {
+    let mut retained_paths = HashSet::new();
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
         let path = entry.path();
@@ -933,9 +1033,45 @@ fn cleanup_committed_sets(root: &Path) -> Result<(), UpdateError> {
         }
         if cleanup_committed_entries(&journal)? {
             std::fs::remove_dir_all(path)?;
+        } else {
+            retain_paths(&journal, &mut retained_paths);
         }
     }
-    Ok(())
+    Ok(retained_paths)
+}
+
+fn retain_paths(journal: &UpdateJournal, retained_paths: &mut HashSet<String>) {
+    for entry in &journal.entries {
+        retained_paths.insert(path_key(&entry.prepared));
+        retained_paths.insert(path_key(&entry.backup));
+    }
+}
+
+/// Remove what a rolled-back transaction left beside its targets. A backup
+/// that is still in use stays: it is recorded in a detached set, as after a
+/// commit, so a later apply removes it and new transactions avoid its paths.
+/// Returns whether such a set was kept. Callers remove the rolled-back
+/// journal only afterwards, so the backup is always recorded somewhere.
+fn cleanup_rolled_back(root: &Path, journal: &UpdateJournal) -> Result<bool, UpdateError> {
+    // A transaction stopped while preparing owns no backup yet.
+    if journal.state == JournalState::Preparing || cleanup_committed_entries(journal)? {
+        return Ok(false);
+    }
+    let nonce = unique_nonce()?;
+    let temp_dir = root.join(format!("{PENDING_SET_DIR}.{nonce}.tmp"));
+    std::fs::create_dir(&temp_dir)?;
+    let kept = UpdateJournal {
+        state: JournalState::Committed,
+        entries: journal.entries.clone(),
+    };
+    let detached = root.join(format!("{COMMITTED_SET_PREFIX}{nonce}"));
+    let result = write_json_atomic(&temp_dir.join(JOURNAL_FILE), &kept)
+        .and_then(|()| Ok(std::fs::rename(&temp_dir, detached)?));
+    if let Err(error) = result {
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        return Err(error);
+    }
+    Ok(true)
 }
 
 fn recover_stage_swap(root: &Path) -> Result<(), UpdateError> {
