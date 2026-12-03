@@ -686,26 +686,31 @@ struct RunningProbe {
 /// ending.
 const PROBE_CANCELLED: &str = "probe_cancelled: meshy-dcc is exiting";
 
-/// Kill the processes of the probe that is running, if any, remove its
-/// output spool, and keep any further probe from starting. Called when a
-/// signal ends `meshy-dcc`, since exiting skips the probe's own cleanup. On
-/// Windows this waits until a probe being launched is inside its Job Object,
-/// which stops its processes when `meshy-dcc` exits.
+/// Keep any further probe from starting and, on Unix, kill the processes of
+/// the probe that is running, if any, and remove its output spool. Called
+/// when a signal ends `meshy-dcc`, since exiting skips the probe's own
+/// cleanup. On Windows this only waits until a probe being launched is
+/// inside its Job Object, which stops its processes when `meshy-dcc` exits;
+/// its spool can be left behind.
 pub fn stop_running_probe() {
-    // Hold the lock until the cleanup is done, so a second signal's task
-    // waits here instead of ending the process halfway through it.
-    let mut registry = probe_registry();
-    registry.shutting_down = true;
-    #[cfg(unix)]
     {
-        if let Some(probe) = registry.running.take() {
-            if probe.group_live {
-                // SAFETY: a negative PID signals only the probe's own group.
-                unsafe { libc::kill(-probe.process_group, libc::SIGKILL) };
+        // Hold the lock until the cleanup is done, so a second signal's task
+        // waits here instead of ending the process halfway through it.
+        let mut registry = probe_registry();
+        registry.shutting_down = true;
+        #[cfg(unix)]
+        {
+            if let Some(probe) = registry.running.take() {
+                if probe.group_live {
+                    // SAFETY: a negative PID signals only the probe's own group.
+                    unsafe { libc::kill(-probe.process_group, libc::SIGKILL) };
+                }
+                let _ = std::fs::remove_dir_all(probe.spool);
             }
-            let _ = std::fs::remove_dir_all(probe.spool);
         }
     }
+    #[cfg(debug_assertions)]
+    test_pause("stopped", "");
 }
 
 /// Time `meshy-dcc` has spent stopped by job control (Ctrl-Z), including a
@@ -814,6 +819,8 @@ fn suspend_with_probe() {
         .as_ref()
         .filter(|probe| probe.group_live)
         .map(|probe| probe.process_group);
+    #[cfg(debug_assertions)]
+    test_pause("suspend", "");
     if let Some(group) = group {
         // SAFETY: a negative PID signals only the probe's own group.
         unsafe { libc::kill(-group, libc::SIGSTOP) };
@@ -822,9 +829,7 @@ fn suspend_with_probe() {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .since = Some(Instant::now());
-    // SAFETY: SIGSTOP cannot be caught; the whole process stops here until
-    // it is continued, which is what Ctrl-Z asks for.
-    unsafe { libc::raise(libc::SIGSTOP) };
+    stop_as_sigtstp_would();
     if let Some(group) = group {
         // SAFETY: the registry is still held, so this is the same group.
         unsafe { libc::kill(-group, libc::SIGCONT) };
@@ -833,6 +838,31 @@ fn suspend_with_probe() {
     let mut suspension = SUSPENSION.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(since) = suspension.since.take() {
         suspension.total += since.elapsed();
+    }
+}
+
+/// Stop this process the way SIGTSTP's default action does, then put the
+/// installed handler back. Unlike SIGSTOP, the default action is skipped
+/// where nothing could continue the process (an orphaned process group, as
+/// under `ssh -t` or `docker exec -it`), a further SIGTSTP that arrives
+/// while stopped is discarded when the process is continued, and a shell
+/// reports the job as suspended. If the handler cannot be switched, Ctrl-Z
+/// is ignored rather than risking a stop nothing can undo.
+#[cfg(unix)]
+fn stop_as_sigtstp_would() {
+    // SAFETY: an all-zero `sigaction` is valid (empty mask, no flags); only
+    // the handler is set.
+    let mut default: libc::sigaction = unsafe { std::mem::zeroed() };
+    default.sa_sigaction = libc::SIG_DFL;
+    let mut installed = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
+    // SAFETY: every pointer is valid for the call that receives it, and the
+    // saved action is put back exactly as it was.
+    unsafe {
+        if libc::sigaction(libc::SIGTSTP, &default, installed.as_mut_ptr()) != 0 {
+            return;
+        }
+        libc::raise(libc::SIGTSTP);
+        libc::sigaction(libc::SIGTSTP, installed.as_ptr(), std::ptr::null_mut());
     }
 }
 
@@ -847,15 +877,34 @@ fn signal_is_ignored(signal: i32) -> bool {
     queried && unsafe { current.assume_init() }.sa_sigaction == libc::SIG_IGN
 }
 
-/// Test hook (debug builds only): with `MESHY_DCC_TEST_PROBE_LAUNCH_PAUSE`
-/// set to a file path, write the started probe's PID there and pause before
-/// the probe is registered, so a test can signal `meshy-dcc` in that window.
+/// Test hook (debug builds only). `MESHY_DCC_TEST_PAUSE` lists points,
+/// comma-separated, at which to pause for one second; at each, `detail` is
+/// first appended as a line to a file named after the point in
+/// `MESHY_DCC_TEST_PAUSE_DIR`. A test can then signal `meshy-dcc` inside a
+/// window that is otherwise microseconds long.
 #[cfg(debug_assertions)]
-fn pause_after_launch_for_tests(pid: u32) {
-    if let Some(marker) = std::env::var_os("MESHY_DCC_TEST_PROBE_LAUNCH_PAUSE") {
-        let _ = std::fs::write(marker, pid.to_string());
-        thread::sleep(Duration::from_secs(1));
+fn test_pause(point: &str, detail: impl std::fmt::Display) {
+    use std::io::Write as _;
+
+    let Some(points) = std::env::var_os("MESHY_DCC_TEST_PAUSE") else {
+        return;
+    };
+    if !points
+        .to_string_lossy()
+        .split(',')
+        .any(|listed| listed == point)
+    {
+        return;
     }
+    if let Some(dir) = std::env::var_os("MESHY_DCC_TEST_PAUSE_DIR")
+        && let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(Path::new(&dir).join(point))
+    {
+        let _ = writeln!(file, "{detail}");
+    }
+    thread::sleep(Duration::from_secs(1));
 }
 
 /// A probe interpreter and every process it starts inside its own process
@@ -879,6 +928,8 @@ impl ProbeChildTree {
     #[cfg(unix)]
     fn launch(command: &mut Command) -> Result<Self, String> {
         handle_signals_for_probes();
+        #[cfg(debug_assertions)]
+        test_pause("before-launch", "");
         let mut registry = probe_registry();
         if registry.shutting_down {
             return Err(PROBE_CANCELLED.to_string());
@@ -889,7 +940,7 @@ impl ProbeChildTree {
             .spawn()
             .map_err(|err| format!("interpreter_not_launchable: {err}"))?;
         #[cfg(debug_assertions)]
-        pause_after_launch_for_tests(child.id());
+        test_pause("launch", child.id());
         let process_group = child.id() as i32;
         registry.running = Some(RunningProbe {
             process_group,
@@ -911,6 +962,8 @@ impl ProbeChildTree {
     #[cfg(windows)]
     fn launch(command: &mut Command) -> Result<Self, String> {
         const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        #[cfg(debug_assertions)]
+        test_pause("before-launch", "");
         let registry = probe_registry();
         if registry.shutting_down {
             return Err(PROBE_CANCELLED.to_string());
@@ -921,7 +974,7 @@ impl ProbeChildTree {
             .spawn()
             .map_err(|err| format!("interpreter_not_launchable: {err}"))?;
         #[cfg(debug_assertions)]
-        pause_after_launch_for_tests(child.id());
+        test_pause("launch", child.id());
         let job = match assign_probe_job(&child) {
             Ok(job) => job,
             Err(err) => {
@@ -1060,6 +1113,8 @@ impl Drop for ProbeChildTree {
         #[cfg(unix)]
         let mut registry = probe_registry();
         let _ = std::fs::remove_dir_all(self.spool.path());
+        #[cfg(debug_assertions)]
+        test_pause("drop", "");
         #[cfg(unix)]
         {
             // Unregister only this probe, never one that started later.
