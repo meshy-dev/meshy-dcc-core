@@ -28,7 +28,9 @@ async fn a_closed_stream_fails_reads_with_data_waiting() {
     let connections = Connections::new();
     let (_listener, mut stream, mut client) = accept_one(&connections).await;
     client.write_all(b"request").await.unwrap();
-    stream.io.readable().await.unwrap();
+    let mut first_byte = [0];
+    assert_eq!(stream.io.peek(&mut first_byte).await.unwrap(), 1);
+    assert_eq!(first_byte, *b"r");
 
     connections.close.cancel();
     assert_aborted(stream.read(&mut [0u8; 16]).await);
@@ -40,16 +42,17 @@ async fn a_closed_stream_fails_reads_with_data_waiting() {
 async fn dropping_the_connections_closes_what_they_accepted() {
     let connections = Connections::new();
     let (_listener, mut stream, _client) = accept_one(&connections).await;
-    let read = tokio::spawn(async move { stream.read(&mut [0u8; 16]).await });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(!read.is_finished(), "the client has sent nothing yet");
+    let (woken, waker) = wake_flag();
+    let mut buf = [0; 16];
+    let read = Pin::new(&mut stream).poll_read(
+        &mut Context::from_waker(&waker),
+        &mut ReadBuf::new(&mut buf),
+    );
+    assert!(read.is_pending(), "the client has sent nothing");
 
     drop(connections);
-    let result = tokio::time::timeout(Duration::from_secs(1), read)
-        .await
-        .expect("the idle read must wake when the connections go")
-        .unwrap();
-    assert_aborted(result);
+    assert!(woken.0.load(Ordering::SeqCst), "the idle read must wake");
+    assert_aborted(stream.read(&mut buf).await);
 }
 
 /// Records whether it was woken.
