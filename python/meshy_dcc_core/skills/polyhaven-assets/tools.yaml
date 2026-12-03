@@ -1,0 +1,149 @@
+tools:
+  - name: search_polyhaven_assets
+    description: Search Poly Haven CC0 assets by type and text; searches HDRIs unless another type is given.
+    source_file: scripts/search_polyhaven_assets.py
+    execution: sync
+    affinity: any
+    enforce_thread_affinity: true
+    timeout_hint_secs: 20
+    read_only: true
+    destructive: false
+    idempotent: true
+    annotations:
+      read_only_hint: true
+      idempotent_hint: true
+      open_world_hint: true
+    input_schema:
+      type: object
+      properties:
+        query:
+          type: string
+          maxLength: 200
+          description: Case-insensitive text matched against the asset id, name, tags, and categories.
+        asset_type:
+          type: string
+          enum: ["hdris", "textures", "models", "all"]
+          default: "hdris"
+          description: HDRIs for environment lighting, textures for PBR surface materials, or models.
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 50
+          default: 10
+    output_schema:
+      type: object
+    call_examples:
+      - note: Find studio HDRIs for a turntable.
+        arguments:
+          query: studio
+          limit: 3
+
+  - name: list_polyhaven_files
+    description: List the file types download_polyhaven_asset accepts for one asset, with their resolutions.
+    source_file: scripts/list_polyhaven_files.py
+    execution: sync
+    affinity: any
+    enforce_thread_affinity: true
+    timeout_hint_secs: 20
+    read_only: true
+    destructive: false
+    idempotent: true
+    annotations:
+      read_only_hint: true
+      idempotent_hint: true
+      open_world_hint: true
+    input_schema:
+      type: object
+      required: ["asset_id"]
+      properties:
+        asset_id:
+          type: string
+          pattern: "^[A-Za-z0-9_-]{1,128}$"
+          description: An asset id returned by search_polyhaven_assets.
+        include_raw:
+          type: boolean
+          default: false
+          description: Also return Poly Haven's full file listing, with every URL, size, and dependency.
+    output_schema:
+      type: object
+
+  - name: download_polyhaven_asset
+    description: >-
+      Download one Poly Haven variant (and by default the files it depends on) into an absolute
+      output directory and return a validated CC0 AssetDescriptor. Refuses to replace existing
+      files unless overwrite is true.
+    source_file: scripts/download_polyhaven_asset.py
+    execution: sync
+    affinity: any
+    enforce_thread_affinity: true
+    timeout_hint_secs: 900
+    read_only: false
+    destructive: true
+    idempotent: false
+    annotations:
+      read_only_hint: false
+      destructive_hint: true
+      idempotent_hint: false
+      open_world_hint: true
+    input_schema:
+      type: object
+      required: ["asset_id", "output_dir"]
+      properties:
+        asset_id:
+          type: string
+          pattern: "^[A-Za-z0-9_-]{1,128}$"
+        output_dir:
+          type: string
+          minLength: 1
+          description: Absolute directory to download into; created if missing, never a symbolic link.
+        file_type:
+          type: string
+          default: "gltf"
+          description: hdr or exr for HDRIs; gltf, blend, fbx, or usd for models and texture sets.
+        resolution:
+          type: string
+          default: "2k"
+          description: A resolution that list_polyhaven_files reports, such as 1k, 2k, or 4k.
+        include_dependencies:
+          type: boolean
+          default: true
+          description: Also download the textures and buffers the main file references.
+        overwrite:
+          type: boolean
+          default: false
+          description: Replace files that already exist in output_dir.
+    output_schema:
+      type: object
+      required: [success]
+      properties:
+        success:
+          type: boolean
+        context:
+          type: object
+          properties:
+            files:
+              type: array
+              items:
+                type: string
+            asset_descriptor:
+              type: object
+              required: [asset_id, variants, attribution]
+              properties:
+                asset_id:
+                  type: string
+                variants:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: object
+                    required: [local_path, format]
+                attribution:
+                  type: object
+                  required: [source_url, license_spdx]
+    call_examples:
+      - note: Download a small studio HDRI for scene lighting.
+        arguments:
+          asset_id: studio_small_09
+          output_dir: /absolute/path/to/project/assets/hdri
+          file_type: hdr
+          resolution: 1k

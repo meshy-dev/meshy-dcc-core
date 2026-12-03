@@ -3,6 +3,13 @@
 Meshy DCC Core release notes. Crates, the Python wheel and the product share
 one version line.
 
+## Unreleased
+
+### Added
+
+- The bundled `polyhaven-assets` skill can search Poly Haven, list available
+  files, and download CC0 HDRIs, textures, and models.
+
 ## 0.3.0 (unreleased)
 
 ### Added
