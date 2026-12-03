@@ -11,9 +11,11 @@ use serde::Serialize;
 
 /// macOS LaunchAgent reverse-DNS label.
 ///
-/// The service starts `gateway --daemon --gateway-persist`: a gateway that
-/// stops when the last DCC app disconnects would leave the Meshy website with
-/// nothing to reach until a `meshy-dcc://` link starts it again.
+/// The service runs `gateway --gateway-persist`: a gateway that stops when the
+/// last DCC app disconnects would leave the Meshy website with nothing to reach
+/// until a `meshy-dcc://` link starts it again. On macOS launchd runs that
+/// gateway itself (no `--daemon`), so it restarts it after a crash, stops it on
+/// `service uninstall` and writes its output to the log files.
 pub const MACOS_LAUNCH_AGENT_LABEL: &str = "ai.meshy.dcc.gateway";
 /// macOS LaunchAgent plist filename.
 pub const MACOS_LAUNCH_AGENT_PLIST: &str = "ai.meshy.dcc.gateway.plist";
@@ -396,7 +398,6 @@ fn render_launch_agent_plist(cli_bin: &str, stdout_log: &Path, stderr_log: &Path
     <array>
         <string>{bin}</string>
         <string>gateway</string>
-        <string>--daemon</string>
         <string>--gateway-persist</string>
     </array>
     <key>RunAtLoad</key>
@@ -1242,7 +1243,9 @@ mod tests {
                 .contains("<string>/usr/local/bin/meshy-dcc</string>")
         );
         assert!(plan.plist_xml.contains("<string>gateway</string>"));
-        assert!(plan.plist_xml.contains("<string>--daemon</string>"));
+        // launchd runs the gateway itself, so it restarts it after a crash,
+        // stops it on uninstall and keeps its output in the log files.
+        assert!(!plan.plist_xml.contains("--daemon"));
         assert!(
             plan.plist_xml
                 .contains("<string>--gateway-persist</string>")
