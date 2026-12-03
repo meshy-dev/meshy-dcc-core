@@ -375,6 +375,41 @@ _PLAIN_MEMBER_TYPES = (
     types.MemberDescriptorType,
 )
 
+_PLAIN_DOC_TYPES = (*_PLAIN_CALLABLE_TYPES, property, types.GetSetDescriptorType, types.MemberDescriptorType)
+
+# Lookups made by inspect.signature and the source-file lookup it guards.
+_SIGNATURE_METADATA = (
+    "__class__",
+    "__dict__",
+    "__func__",
+    "__getattr__",
+    "__getattribute__",
+    "__module__",
+    "__name__",
+    "__repr__",
+    "__self__",
+    "__signature__",
+    "__text_signature__",
+    "__wrapped__",
+    "_partialmethod",
+    "__partialmethod__",
+)
+_CLASS_SIGNATURE_ATTRIBUTES = (*_SIGNATURE_METADATA, "__init__", "__mro__", "__new__")
+_CALLABLE_TYPE_SIGNATURE_ATTRIBUTES = (
+    *_SIGNATURE_METADATA,
+    "__annotate__",
+    "__annotations__",
+    "__call__",
+    "__code__",
+    "__defaults__",
+    "__delete__",
+    "__file__",
+    "__get__",
+    "__globals__",
+    "__kwdefaults__",
+    "__set__",
+)
+
 
 class _LazyExportError(AttributeError):
     """A mapped lazy export whose source module cannot be imported."""
@@ -438,16 +473,18 @@ def _own_dict(obj: Any) -> dict[str, Any]:
     return found if type(found) is dict else {}
 
 
-def _type_hook_free(kind: type, *, instance_hooks: bool) -> bool:
-    """Whether reading dunder attributes through *kind* runs no Python-level hook.
+def _type_hook_free(kind: type, names: tuple[str, ...], *, instance_hooks: bool = True) -> bool:
+    """Whether reading *names* through *kind* runs no Python-level hook.
 
     *instance_hooks* also counts ``__getattr__`` and ``__getattribute__``,
     which apply to instances of *kind* but not to *kind* itself.
     """
     for klass in _static_mro(kind):
-        for name, value in _class_dict(klass).items():
-            if not (name.startswith("__") and name.endswith("__")) and name != "_partialmethod":
+        members = _class_dict(klass)
+        for name in names:
+            if name not in members:
                 continue
+            value = members[name]
             value_type = type(value)
             if name in ("__getattr__", "__getattribute__"):
                 if instance_hooks and value_type is not types.WrapperDescriptorType:
@@ -476,8 +513,12 @@ def _hook_free(obj: Any) -> bool:
     if any(kind is plain for plain in _PLAIN_CALLABLE_TYPES):
         return True
     if _is_class(obj):
-        return _type_hook_free(kind, instance_hooks=True) and _type_hook_free(obj, instance_hooks=False)
-    return _type_hook_free(kind, instance_hooks=True) and _type_hook_free(type(kind), instance_hooks=True)
+        return _type_hook_free(kind, (*_CLASS_SIGNATURE_ATTRIBUTES, "__call__")) and _type_hook_free(
+            obj, _CLASS_SIGNATURE_ATTRIBUTES, instance_hooks=False
+        )
+    return _type_hook_free(kind, _CALLABLE_TYPE_SIGNATURE_ATTRIBUTES) and _type_hook_free(
+        type(kind), _CALLABLE_TYPE_SIGNATURE_ATTRIBUTES
+    )
 
 
 def _wrapped_chain_hook_free(obj: Any) -> bool:
@@ -580,7 +621,7 @@ def _doc(obj: Any, *, dynamic: bool) -> str:
         return inspect.getdoc(obj) or ""
     if type(obj) is types.MethodType:
         obj = obj.__func__
-    if any(type(obj) is plain for plain in _PLAIN_CALLABLE_TYPES):
+    if any(type(obj) is plain for plain in _PLAIN_DOC_TYPES):
         doc = obj.__doc__
     else:
         doc = inspect.getattr_static(obj, "__doc__", None)

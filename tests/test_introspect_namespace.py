@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import collections
 import ctypes
+import datetime
 import importlib
 import inspect
 from pathlib import Path
@@ -261,6 +263,60 @@ def test_standard_library_method_signatures_follow_binding(qualname, method):
     assert result["context"]["signature"] == f"{method.__name__}{inspect.signature(method)}"
 
 
+@pytest.mark.parametrize(
+    ("qualname", "constructor"),
+    [("subprocess.Popen", subprocess.Popen), ("collections.ChainMap", collections.ChainMap)],
+)
+def test_constructor_signature_ignores_hooks_unrelated_to_signatures(qualname, constructor):
+    result = introspect_signature(qualname)
+
+    assert result["success"]
+    assert result["context"]["signature"] == f"{constructor.__name__}{inspect.signature(constructor)}"
+
+
+@pytest.mark.parametrize("name", ["__call__", "__init__", "__new__", "__signature__", "__text_signature__"])
+def test_constructor_signature_skips_dynamic_descriptors(monkeypatch, name):
+    def fail(_):
+        pytest.fail(f"Constructor descriptor {name} was called")
+
+    attrs = {name: property(fail)}
+    if name in ("__init__", "__new__"):
+        constructor = type("Constructor", (), attrs)
+    else:
+        metaclass = type("Metaclass", (type,), attrs)
+        constructor = metaclass("Constructor", (), {})
+    module = ModuleType("constructor_sdk")
+    module.Constructor = constructor
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    result = introspect_signature("constructor_sdk.Constructor")
+
+    assert result["success"]
+    assert result["context"]["signature"] == "Constructor(...)"
+
+
+@pytest.mark.parametrize(
+    ("namespace", "name", "doc"),
+    [
+        (
+            "meshy_dcc_core.server_base.DccServerBase",
+            "skill_discovery",
+            "Return the component that owns skill discovery and registration.",
+        ),
+        ("builtins.int", "real", int.real.__doc__),
+        ("datetime.timedelta", "days", datetime.timedelta.days.__doc__),
+    ],
+)
+def test_descriptor_docstrings_appear_in_signatures_and_search(namespace, name, doc):
+    qualname = f"{namespace}.{name}"
+    signature = introspect_signature(qualname)
+    search = introspect_search(f"^{name}$", namespace)
+
+    assert signature["success"] and search["success"]
+    assert signature["context"]["doc"] == doc
+    assert search["context"]["hits"] == [{"qualname": qualname, "summary": doc}]
+
+
 def test_core_lazy_export_signature_after_cold_search():
     result = subprocess.run(
         [
@@ -322,6 +378,7 @@ def test_instance_property_is_never_resolved_as_a_namespace(monkeypatch):
     class Namespace:
         @property
         def computed(self):
+            """Stored property description."""
             pytest.fail("Property was called")
 
     module = ModuleType("descriptor_sdk")
@@ -336,6 +393,9 @@ def test_instance_property_is_never_resolved_as_a_namespace(monkeypatch):
     ):
         assert not result["success"]
         assert "computed on access" in result["message"]
+
+    hits = introspect_search("^computed$", "descriptor_sdk.namespace")["context"]["hits"]
+    assert hits == [{"qualname": target, "summary": "Stored property description."}]
 
 
 def test_static_listing_skips_shadowed_instance_dictionary(monkeypatch):
