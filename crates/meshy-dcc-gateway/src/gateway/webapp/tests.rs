@@ -134,7 +134,108 @@ async fn spawn_axum(router: Router) -> (u16, tokio::sync::oneshot::Sender<()>) {
     (port, tx)
 }
 
+// ── 0. Website imports are off unless turned on ──────────────────────────────
+
+#[tokio::test]
+async fn website_imports_answer_not_enabled_while_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let gw = make_gateway_state(dir.path());
+    let mut webapp = WebappState::from_gateway(gw.clone());
+    webapp.import_enabled = false;
+    let app = build_gateway_router_with_webapp(gw, webapp);
+    let call = |method: Method, uri: &str, body: &str| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:19765")
+            .header(header::ORIGIN, "https://www.meshy.ai")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+
+    let import = r#"{"dcc_type":"blender","format":"glb","url":"https://assets.meshy.ai/models/1/crate.glb"}"#;
+    for (uri, body) in [
+        ("/webapp/v1/import", import),
+        (
+            "/webapp/v1/jobs/job-1/resolve",
+            r#"{"conflict_policy":"import_resource"}"#,
+        ),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(call(Method::POST, uri, body))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{uri}");
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!(body["code"], "import_not_enabled", "{uri}");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .contains("MESHY_DCC_WEBAPP_IMPORT"),
+            "{uri}"
+        );
+    }
+
+    // The website can tell before it tries.
+    let resp = app
+        .oneshot(call(Method::GET, "/webapp/v1/status", ""))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap();
+    assert_eq!(body["import_enabled"], false);
+}
+
 // ── 1. Origin isolation & CORS preflight ─────────────────────────────────────
+
+#[tokio::test]
+async fn webapp_routes_answer_only_on_the_loopback_listener() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = build_gateway_router(make_gateway_state(dir.path()));
+    let remote = crate::gateway::router::without_webapp_routes(local.clone());
+    let request = |method: Method, uri: &str| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, "192.168.1.50:29765")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(if uri.ends_with("/import") { "{}" } else { "" }))
+            .unwrap()
+    };
+
+    let resp = local
+        .clone()
+        .oneshot(request(Method::GET, "/webapp/v1/status"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    for (method, uri) in [
+        (Method::GET, "/webapp/v1/status"),
+        (Method::GET, "/webapp/v1/targets"),
+        (Method::POST, "/webapp/v1/import"),
+        (Method::GET, "/webapp/v1/jobs/job-1"),
+        (Method::POST, "/webapp/v1/jobs/job-1/resolve"),
+        (Method::OPTIONS, "/webapp/v1/import"),
+    ] {
+        let resp = remote
+            .clone()
+            .oneshot(request(method.clone(), uri))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+    }
+    let resp = remote
+        .oneshot(request(Method::GET, "/health"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
 
 #[tokio::test]
 async fn origin_isolation_blocks_meshy_origin_on_core_routes_and_allows_webapp_routes() {
@@ -193,50 +294,6 @@ async fn origin_isolation_blocks_meshy_origin_on_core_routes_and_allows_webapp_r
             headers
                 .get("access-control-allow-private-network")
                 .and_then(|v| v.to_str().ok()),
-#[tokio::test]
-async fn webapp_routes_answer_only_on_the_loopback_listener() {
-    let dir = tempfile::tempdir().unwrap();
-    let local = build_gateway_router(make_gateway_state(dir.path()));
-    let remote = crate::gateway::router::without_webapp_routes(local.clone());
-    let request = |method: Method, uri: &str| {
-        Request::builder()
-            .method(method)
-            .uri(uri)
-            .header(header::HOST, "192.168.1.50:29765")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(if uri.ends_with("/import") { "{}" } else { "" }))
-            .unwrap()
-    };
-
-    let resp = local
-        .clone()
-        .oneshot(request(Method::GET, "/webapp/v1/status"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    for (method, uri) in [
-        (Method::GET, "/webapp/v1/status"),
-        (Method::GET, "/webapp/v1/targets"),
-        (Method::POST, "/webapp/v1/import"),
-        (Method::GET, "/webapp/v1/jobs/job-1"),
-        (Method::POST, "/webapp/v1/jobs/job-1/resolve"),
-        (Method::OPTIONS, "/webapp/v1/import"),
-    ] {
-        let resp = remote
-            .clone()
-            .oneshot(request(method.clone(), uri))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {uri}");
-    }
-    let resp = remote
-        .oneshot(request(Method::GET, "/health"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-}
-
             Some("true")
         );
         assert_eq!(body["protocol_version"], 1);
@@ -747,6 +804,7 @@ async fn async_import_conflict_resolution_resumes_without_redownloading() {
         ),
         jobs: WebappJobStore::new(),
         port_conflict_fallback_override: None,
+        import_enabled: true,
     };
     let app = build_gateway_router_with_webapp(gs, webapp_state);
 
@@ -977,6 +1035,7 @@ async fn legacy_bridge_discovers_forwards_normalizes_zbrush_error_and_hides_when
         asset_fetcher: AssetFetcher::new(),
         jobs: WebappJobStore::new(),
         port_conflict_fallback_override: None,
+        import_enabled: true,
     };
     let app = build_gateway_router_with_webapp(gs.clone(), webapp_state);
 
@@ -1171,6 +1230,7 @@ async fn import_validation_disambiguation_and_not_running_contracts() {
         asset_fetcher: AssetFetcher::new(),
         jobs: WebappJobStore::new(),
         port_conflict_fallback_override: None,
+        import_enabled: true,
     };
     let app = build_gateway_router_with_webapp(gs, webapp_state);
 
@@ -1434,6 +1494,7 @@ async fn webapp_status_and_targets_expose_ui_url_and_auto_launch_uses_launching_
     let dir = tempfile::tempdir().unwrap();
     let gw = make_gateway_state(dir.path());
     let mut webapp = WebappState::from_gateway(gw.clone());
+    webapp.import_enabled = true;
     webapp.core_executor = CoreAdapterExecutor::with_installed_provider(
         gw.clone(),
         Arc::new(|| {

@@ -68,6 +68,8 @@ pub struct StatusResponse {
     pub service_mode: ServiceMode,
     pub legacy_bridge_compat: bool,
     pub port_conflict_fallback: bool,
+    /// Whether `/webapp/v1/import` accepts imports; off by default.
+    pub import_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ui_url: Option<String>,
 }

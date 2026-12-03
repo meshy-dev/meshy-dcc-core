@@ -28,6 +28,7 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::gateway::admin::state::AdminState;
+use crate::gateway::webapp::{IMPORT_NOT_ENABLED, IMPORT_NOT_ENABLED_MESSAGE};
 
 /// Maximum number of pending `meshy-dcc://import` items retained in memory.
 const MAX_PENDING_IMPORTS: usize = 32;
@@ -166,12 +167,28 @@ pub struct EnqueuePendingImportBody {
 #[derive(Debug, Default)]
 pub struct PendingImportStore {
     items: Mutex<VecDeque<PendingImportItem>>,
+    /// Imports from the website, `meshy-dcc://` links included
+    /// (`MESHY_DCC_WEBAPP_IMPORT`); off by default.
+    import_enabled: bool,
 }
 
 impl PendingImportStore {
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_import_enabled(crate::gateway::webapp::webapp_import_enabled_from_env())
+    }
+
+    #[must_use]
+    pub fn with_import_enabled(import_enabled: bool) -> Self {
+        Self {
+            items: Mutex::default(),
+            import_enabled,
+        }
+    }
+
+    #[must_use]
+    pub fn import_enabled(&self) -> bool {
+        self.import_enabled
     }
 
     /// Validate and enqueue a `meshy-dcc://import` payload.
@@ -779,6 +796,9 @@ pub async fn handle_pending_imports_enqueue(
     State(state): State<AdminState>,
     Json(body): Json<EnqueuePendingImportBody>,
 ) -> Response {
+    if !state.pending_imports.import_enabled() {
+        return import_not_enabled();
+    }
     match state.pending_imports.enqueue(body) {
         Ok(item) => (
             StatusCode::CREATED,
@@ -814,6 +834,9 @@ pub async fn handle_pending_imports_confirm(
     Path(id): Path<String>,
     body: Option<Json<ConfirmPendingImportBody>>,
 ) -> Response {
+    if !state.pending_imports.import_enabled() {
+        return import_not_enabled();
+    }
     let body = body.map(|Json(b)| b).unwrap_or_default();
     let Some(item) = state.pending_imports.get(&id) else {
         return error_response(
@@ -943,6 +966,15 @@ pub async fn handle_pending_imports_confirm(
         "import_request": Value::Object(import_request),
     }))
     .into_response()
+}
+
+/// The response while website imports, links included, are off.
+fn import_not_enabled() -> Response {
+    error_response(
+        StatusCode::FORBIDDEN,
+        IMPORT_NOT_ENABLED,
+        IMPORT_NOT_ENABLED_MESSAGE,
+    )
 }
 
 /// `POST /admin/api/pending-imports/{id}/dismiss`

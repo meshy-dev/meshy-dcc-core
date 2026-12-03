@@ -20,7 +20,7 @@ mod tests {
     use tokio::sync::{RwLock, broadcast, watch};
     use tower::ServiceExt;
 
-    use crate::gateway::admin::application::cloud::CloudAdminOverrides;
+    use crate::gateway::admin::application::cloud::{CloudAdminOverrides, PendingImportStore};
     use crate::gateway::admin::application::router::build_admin_router;
     use crate::gateway::admin::state::AdminState;
     use crate::gateway::state::GatewayState;
@@ -236,13 +236,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_imports_enqueue_validates_cdn_and_supports_confirm_and_dismiss() {
+    async fn link_imports_are_refused_while_website_imports_are_off() {
         let dir = tempfile::tempdir().unwrap();
-        let state = make_admin_state(CloudAdminOverrides {
+        let mut state = make_admin_state(CloudAdminOverrides {
             token_store_dir: Some(dir.path().to_path_buf()),
             disable_env_api_key: true,
             ..Default::default()
         });
+        state.pending_imports = Arc::new(PendingImportStore::with_import_enabled(false));
+        let router = build_admin_router(state);
+        for (uri, body) in [
+            (
+                "/api/pending-imports",
+                Some(json!({
+                    "dcc_type": "blender",
+                    "format": "glb",
+                    "url": "https://assets.meshy.ai/models/task-7/hero.glb?sig=ok"
+                })),
+            ),
+            ("/api/pending-imports/pending-1/confirm", None),
+        ] {
+            let (status, body) =
+                send_json(router.clone(), local_peer(), Method::POST, uri, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+            assert_eq!(body["error"], "import_not_enabled", "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_imports_enqueue_validates_cdn_and_supports_confirm_and_dismiss() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = make_admin_state(CloudAdminOverrides {
+            token_store_dir: Some(dir.path().to_path_buf()),
+            disable_env_api_key: true,
+            ..Default::default()
+        });
+        state.pending_imports = Arc::new(PendingImportStore::with_import_enabled(true));
         let router = build_admin_router(state);
 
         // Evil non-CDN URL must be rejected.

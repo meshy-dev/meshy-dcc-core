@@ -43,6 +43,31 @@ use self::types::{DEFAULT_GATEWAY_PORT, ServiceMode};
 /// Default request body cap for `/webapp/v1/*` JSON control payloads (1 MiB).
 const WEBAPP_JSON_BODY_LIMIT: usize = 1024 * 1024;
 
+/// Turns on imports started from the Meshy website (`/webapp/v1/import` and
+/// `meshy-dcc://import` links). Off unless set to `1`, `true`, `yes` or `on`.
+pub const WEBAPP_IMPORT_ENV: &str = "MESHY_DCC_WEBAPP_IMPORT";
+
+/// Error code returned while website imports are off.
+pub const IMPORT_NOT_ENABLED: &str = "import_not_enabled";
+
+/// Message returned while website imports are off.
+pub const IMPORT_NOT_ENABLED_MESSAGE: &str = "Importing from the Meshy website is turned off in this version of Meshy DCC. To turn it on, start the gateway with MESHY_DCC_WEBAPP_IMPORT=1.";
+
+/// Whether [`WEBAPP_IMPORT_ENV`] turns website imports on.
+#[must_use]
+pub fn webapp_import_enabled_from_env() -> bool {
+    import_enabled_from(std::env::var(WEBAPP_IMPORT_ENV).ok().as_deref())
+}
+
+fn import_enabled_from(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
 /// Shared state for the `/webapp/v1/*` sub-router.
 #[derive(Clone)]
 pub struct WebappState {
@@ -52,6 +77,8 @@ pub struct WebappState {
     pub asset_fetcher: AssetFetcher,
     pub jobs: WebappJobStore,
     pub port_conflict_fallback_override: Option<bool>,
+    /// Imports from the website ([`WEBAPP_IMPORT_ENV`]); off by default.
+    pub import_enabled: bool,
 }
 
 impl WebappState {
@@ -66,6 +93,7 @@ impl WebappState {
             asset_fetcher: AssetFetcher::new(),
             jobs: WebappJobStore::new(),
             port_conflict_fallback_override: None,
+            import_enabled: webapp_import_enabled_from_env(),
         }
     }
 
@@ -103,4 +131,27 @@ pub fn build_webapp_subrouter(state: WebappState, max_body_bytes: usize) -> Rout
         .with_state(state)
         .layer(RequestBodyLimitLayer::new(limit))
         .layer(middleware::from_fn(webapp_origin_cors_middleware))
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::import_enabled_from;
+
+    #[test]
+    fn website_imports_are_off_unless_turned_on() {
+        for off in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+            Some("2"),
+        ] {
+            assert!(!import_enabled_from(off), "{off:?}");
+        }
+        for on in ["1", "true", "TRUE", "yes", "on", " On "] {
+            assert!(import_enabled_from(Some(on)), "{on}");
+        }
+    }
 }

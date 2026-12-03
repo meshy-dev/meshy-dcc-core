@@ -56,6 +56,14 @@ fn bad_request(code: &str, message: impl Into<String>) -> Response {
     )
 }
 
+/// The response while website imports are off ([`super::WEBAPP_IMPORT_ENV`]).
+fn import_not_enabled() -> Response {
+    err_response(
+        StatusCode::FORBIDDEN,
+        WebappErrorResponse::new(super::IMPORT_NOT_ENABLED, super::IMPORT_NOT_ENABLED_MESSAGE),
+    )
+}
+
 fn gateway_ui_url(state: &WebappState) -> Option<String> {
     let port = state.gateway.own_port;
     if port == 0 {
@@ -72,6 +80,7 @@ pub async fn handle_status(State(state): State<WebappState>) -> Response {
         service_mode: state.service_mode(),
         legacy_bridge_compat: state.legacy_executor.is_enabled(),
         port_conflict_fallback: state.port_conflict_fallback(),
+        import_enabled: state.import_enabled,
         ui_url: gateway_ui_url(&state),
     };
     (StatusCode::OK, Json(payload)).into_response()
@@ -92,6 +101,9 @@ pub async fn handle_targets(State(state): State<WebappState>) -> Response {
 
 /// `POST /webapp/v1/import`
 pub async fn handle_import(State(state): State<WebappState>, Json(raw): Json<Value>) -> Response {
+    if !state.import_enabled {
+        return import_not_enabled();
+    }
     let validated = match validate_import_payload(&state, &raw) {
         Ok(req) => req,
         Err(resp) => return resp,
@@ -288,6 +300,9 @@ pub async fn handle_resolve_job(
     Path(job_id): Path<String>,
     Json(body): Json<ResolveJobRequest>,
 ) -> Response {
+    if !state.import_enabled {
+        return import_not_enabled();
+    }
     let policy = match ConflictPolicy::parse_str(&body.conflict_policy) {
         Some(p @ (ConflictPolicy::CloseAndNew | ConflictPolicy::ImportResource)) => p,
         _ => {
