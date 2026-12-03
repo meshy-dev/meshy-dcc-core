@@ -32,8 +32,7 @@ use std::fs::{File, Metadata};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-#[cfg(unix)]
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -496,23 +495,13 @@ fn run_probe_with_spool_check(
     spool_metadata: impl Fn(&Path) -> std::io::Result<Metadata>,
 ) -> Result<Map<String, Value>, String> {
     let started = Instant::now();
-    let interpreter_deadline = started + timeout;
-    let timed_out = |deadline: Instant| {
+    let interpreter_deadline = Deadline::after(timeout);
+    let timed_out = |deadline: &Deadline| {
         format!(
             "probe_timed_out_after_{}s",
-            deadline.duration_since(started).as_secs()
+            deadline.at.duration_since(started).as_secs()
         )
     };
-
-    // Declared before the tree so it is removed after the tree is gone.
-    let spool = private_spool_dir()
-        .map_err(|err| format!("probe_failed: output spool unavailable: {err}"))?;
-    let stdout_path = spool.path().join("stdout");
-    let stderr_path = spool.path().join("stderr");
-    let stdout = create_spool_file(&stdout_path)
-        .map_err(|err| format!("probe_failed: stdout spool unavailable: {err}"))?;
-    let stderr = create_spool_file(&stderr_path)
-        .map_err(|err| format!("probe_failed: stderr spool unavailable: {err}"))?;
 
     let mut command = Command::new(python);
     command
@@ -521,10 +510,10 @@ fn run_probe_with_spool_check(
         .arg(PROBE_SCRIPT)
         .arg(module)
         .arg(distribution)
-        .stdin(Stdio::null())
-        .stdout(stdout)
-        .stderr(stderr);
-    let mut tree = ProbeChildTree::spawn(&mut command, spool.path())?;
+        .stdin(Stdio::null());
+    let mut tree = ProbeChildTree::launch(&mut command)?;
+    let stdout_path = tree.spool.path().join("stdout");
+    let stderr_path = tree.spool.path().join("stderr");
 
     let check_spools = |tree: &mut ProbeChildTree| -> Result<(), String> {
         for path in [stdout_path.as_path(), stderr_path.as_path()] {
@@ -541,8 +530,8 @@ fn run_probe_with_spool_check(
     let status = loop {
         match tree.child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < interpreter_deadline => {}
-            Ok(None) => return Err(tree.stop_with(timed_out(interpreter_deadline))),
+            Ok(None) if !interpreter_deadline.passed() => {}
+            Ok(None) => return Err(tree.stop_with(timed_out(&interpreter_deadline))),
             Err(err) => return Err(tree.stop_with(format!("probe_failed: {err}"))),
         }
         check_spools(&mut tree)?;
@@ -553,15 +542,15 @@ fn run_probe_with_spool_check(
     // to it, so give the group or job a short grace to empty. One that keeps
     // running, such as a service the adapter starts on import, is stopped,
     // and the report the interpreter already wrote still counts.
-    let writer_deadline = Instant::now() + PROBE_WRITER_GRACE;
+    let writer_deadline = Deadline::after(PROBE_WRITER_GRACE);
     let mut writers_stopped = None;
     loop {
         check_spools(&mut tree)?;
         match tree.has_members() {
             Ok(false) => break,
-            Ok(true) if Instant::now() < writer_deadline => thread::sleep(PROBE_POLL_INTERVAL),
+            Ok(true) if !writer_deadline.passed() => thread::sleep(PROBE_POLL_INTERVAL),
             Ok(true) => {
-                let reason = timed_out(writer_deadline);
+                let reason = timed_out(&writer_deadline);
                 if !tree.stop() {
                     return Err(format!("{PROBE_CLEANUP_UNCONFIRMED}: {reason}"));
                 }
@@ -600,6 +589,40 @@ fn run_probe_with_spool_check(
         })
 }
 
+/// A deadline that moves by the time `meshy-dcc` spends stopped by job
+/// control, so a probe continued with `fg` keeps the time it had left.
+struct Deadline {
+    at: Instant,
+    suspended_before: Duration,
+}
+
+impl Deadline {
+    fn after(duration: Duration) -> Self {
+        Self {
+            at: Instant::now() + duration,
+            suspended_before: suspended_time(),
+        }
+    }
+
+    fn passed(&self) -> bool {
+        let suspended = suspended_time().saturating_sub(self.suspended_before);
+        Instant::now() >= self.at + suspended
+    }
+}
+
+/// Create the probe's private spool and point `command`'s stdout and stderr
+/// at it.
+fn open_spool(command: &mut Command) -> Result<tempfile::TempDir, String> {
+    let spool = private_spool_dir()
+        .map_err(|err| format!("probe_failed: output spool unavailable: {err}"))?;
+    let stdout = create_spool_file(&spool.path().join("stdout"))
+        .map_err(|err| format!("probe_failed: stdout spool unavailable: {err}"))?;
+    let stderr = create_spool_file(&spool.path().join("stderr"))
+        .map_err(|err| format!("probe_failed: stderr spool unavailable: {err}"))?;
+    command.stdout(stdout).stderr(stderr);
+    Ok(spool)
+}
+
 /// A temporary directory only this user can open.
 #[cfg(unix)]
 fn private_spool_dir() -> std::io::Result<tempfile::TempDir> {
@@ -627,9 +650,29 @@ fn create_spool_file(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
-/// The probe that is running, so a signal that ends `meshy-dcc` can stop
-/// it: its process group is not the terminal's foreground group, so signals
-/// from the terminal never reach it.
+/// Probe launches and the paths that end `meshy-dcc` share this lock, so a
+/// signal either keeps a probe from starting or waits until the started
+/// probe can be stopped: registered with its spool on Unix, inside its
+/// kill-on-close Job Object on Windows.
+struct ProbeRegistry {
+    /// Set once `meshy-dcc` is ending; no probe starts after that.
+    shutting_down: bool,
+    /// The probe that is running. Its process group is not the terminal's
+    /// foreground group, so signals from the terminal never reach it.
+    #[cfg(unix)]
+    running: Option<RunningProbe>,
+}
+
+static PROBES: Mutex<ProbeRegistry> = Mutex::new(ProbeRegistry {
+    shutting_down: false,
+    #[cfg(unix)]
+    running: None,
+});
+
+fn probe_registry() -> MutexGuard<'static, ProbeRegistry> {
+    PROBES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[cfg(unix)]
 struct RunningProbe {
     process_group: i32,
@@ -639,20 +682,23 @@ struct RunningProbe {
     spool: PathBuf,
 }
 
-#[cfg(unix)]
-static RUNNING_PROBE: Mutex<Option<RunningProbe>> = Mutex::new(None);
+/// Reason given for a probe that was not started because `meshy-dcc` is
+/// ending.
+const PROBE_CANCELLED: &str = "probe_cancelled: meshy-dcc is exiting";
 
-/// Kill the processes of the probe that is running, if any, and remove its
-/// output spool. Called when a signal ends `meshy-dcc`, since exiting skips
-/// the probe's own cleanup. On Windows the probe's Job Object stops its
-/// processes when `meshy-dcc` exits.
+/// Kill the processes of the probe that is running, if any, remove its
+/// output spool, and keep any further probe from starting. Called when a
+/// signal ends `meshy-dcc`, since exiting skips the probe's own cleanup. On
+/// Windows this waits until a probe being launched is inside its Job Object,
+/// which stops its processes when `meshy-dcc` exits.
 pub fn stop_running_probe() {
+    // Hold the lock until the cleanup is done, so a second signal's task
+    // waits here instead of ending the process halfway through it.
+    let mut registry = probe_registry();
+    registry.shutting_down = true;
     #[cfg(unix)]
     {
-        // Hold the lock until the cleanup is done, so a second signal's task
-        // waits here instead of ending the process halfway through it.
-        let mut running = RUNNING_PROBE.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(probe) = running.take() {
+        if let Some(probe) = registry.running.take() {
             if probe.group_live {
                 // SAFETY: a negative PID signals only the probe's own group.
                 unsafe { libc::kill(-probe.process_group, libc::SIGKILL) };
@@ -662,21 +708,52 @@ pub fn stop_running_probe() {
     }
 }
 
-/// Stop a running probe before `meshy-dcc` ends on SIGHUP (terminal
-/// closed), SIGQUIT (`Ctrl-\`) or SIGTERM. The terminal sends the first two to
-/// its foreground process group, which the probe has left, and SIGTERM goes
-/// to `meshy-dcc` alone. Ctrl-C is handled in `main` for every command.
+/// Time `meshy-dcc` has spent stopped by job control (Ctrl-Z), including a
+/// stop in progress.
+#[cfg(unix)]
+struct Suspension {
+    total: Duration,
+    since: Option<Instant>,
+}
+
+#[cfg(unix)]
+static SUSPENSION: Mutex<Suspension> = Mutex::new(Suspension {
+    total: Duration::ZERO,
+    since: None,
+});
+
+fn suspended_time() -> Duration {
+    #[cfg(unix)]
+    {
+        let suspension = SUSPENSION.lock().unwrap_or_else(PoisonError::into_inner);
+        suspension.total
+            + suspension
+                .since
+                .map_or(Duration::ZERO, |since| since.elapsed())
+    }
+    #[cfg(windows)]
+    {
+        Duration::ZERO
+    }
+}
+
+/// Let the probe follow `meshy-dcc` through the signals the terminal sends
+/// to its foreground process group, which the probe has left: SIGHUP
+/// (terminal closed), SIGQUIT (`Ctrl-\`) and SIGTERM stop it, and SIGTSTP
+/// (Ctrl-Z) suspends it with `meshy-dcc`. Ctrl-C is handled in `main` for
+/// every command.
 ///
 /// Registered once, when the first probe starts, so commands that never run
 /// a probe keep their own handling of these signals (the in-process gateway
 /// drains on SIGTERM). A signal `meshy-dcc` was started with set to be
 /// ignored, as `nohup` and the background jobs of non-interactive shells
 /// leave SIGHUP and SIGQUIT, is not registered and stays ignored. Once the
-/// probe is stopped, the signal's default action is restored and the signal
-/// raised again, so `meshy-dcc` ends exactly as it would have without a
-/// probe. Needs a Tokio runtime; without one, nothing is registered.
+/// probe is stopped, a termination signal's default action is restored and
+/// the signal raised again, so `meshy-dcc` ends exactly as it would have
+/// without a probe. Needs a Tokio runtime; without one, nothing is
+/// registered.
 #[cfg(unix)]
-fn stop_running_probe_on_termination_signals() {
+fn handle_signals_for_probes() {
     use tokio::signal::unix::{SignalKind, signal};
 
     static REGISTERED: std::sync::Once = std::sync::Once::new();
@@ -709,7 +786,58 @@ fn stop_running_probe_on_termination_signals() {
                 }
             });
         }
+        if !signal_is_ignored(libc::SIGTSTP)
+            && let Ok(mut received) = signal(SignalKind::from_raw(libc::SIGTSTP))
+        {
+            runtime.spawn(async move {
+                while received.recv().await.is_some() {
+                    suspend_with_probe();
+                }
+            });
+        }
     });
+}
+
+/// Stop the running probe's group together with `meshy-dcc` on Ctrl-Z, and
+/// continue it when `meshy-dcc` is continued. While `meshy-dcc` is stopped,
+/// nothing enforces the probe's limits, so it must not keep running.
+#[cfg(unix)]
+fn suspend_with_probe() {
+    let group = {
+        let registry = probe_registry();
+        let group = registry
+            .running
+            .as_ref()
+            .filter(|probe| probe.group_live)
+            .map(|probe| probe.process_group);
+        if let Some(group) = group {
+            // SAFETY: a negative PID signals only the probe's own group.
+            unsafe { libc::kill(-group, libc::SIGSTOP) };
+        }
+        group
+    };
+    SUSPENSION
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .since = Some(Instant::now());
+    // SAFETY: SIGSTOP cannot be caught; the whole process stops here until
+    // it is continued, which is what Ctrl-Z asks for.
+    unsafe { libc::raise(libc::SIGSTOP) };
+    if let Some(group) = group {
+        let registry = probe_registry();
+        let still_running = registry
+            .running
+            .as_ref()
+            .is_some_and(|probe| probe.group_live && probe.process_group == group);
+        if still_running {
+            // SAFETY: a negative PID signals only the probe's own group.
+            unsafe { libc::kill(-group, libc::SIGCONT) };
+        }
+    }
+    let mut suspension = SUSPENSION.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(since) = suspension.since.take() {
+        suspension.total += since.elapsed();
+    }
 }
 
 /// Whether `signal` is currently set to be ignored. A failed query counts as
@@ -723,11 +851,24 @@ fn signal_is_ignored(signal: i32) -> bool {
     queried && unsafe { current.assume_init() }.sa_sigaction == libc::SIG_IGN
 }
 
+/// Test hook (debug builds only): with `MESHY_DCC_TEST_PROBE_LAUNCH_PAUSE`
+/// set to a file path, write the started probe's PID there and pause before
+/// the probe is registered, so a test can signal `meshy-dcc` in that window.
+#[cfg(debug_assertions)]
+fn pause_after_launch_for_tests(pid: u32) {
+    if let Some(marker) = std::env::var_os("MESHY_DCC_TEST_PROBE_LAUNCH_PAUSE") {
+        let _ = std::fs::write(marker, pid.to_string());
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
 /// A probe interpreter and every process it starts inside its own process
-/// group (Unix) or Job Object (Windows). A helper that deliberately leaves
-/// the group, for example with `setsid`, is outside what this can stop.
+/// group (Unix) or Job Object (Windows), with the spool it writes to. A
+/// helper that deliberately leaves the group, for example with `setsid`, is
+/// outside what this can stop.
 struct ProbeChildTree {
     child: Child,
+    spool: tempfile::TempDir,
     #[cfg(unix)]
     process_group: i32,
     #[cfg(windows)]
@@ -735,36 +876,56 @@ struct ProbeChildTree {
 }
 
 impl ProbeChildTree {
-    /// Spawn `command` as the leader of a new process group, registered
-    /// with its spool for `stop_running_probe`.
+    /// Create the probe's spool and start `command` writing to it as the
+    /// leader of a new process group, registered for `stop_running_probe`.
+    /// The registry lock is held from before the spool exists until the
+    /// probe is registered, so no signal can end `meshy-dcc` in between.
     #[cfg(unix)]
-    fn spawn(command: &mut Command, spool: &Path) -> Result<Self, String> {
-        stop_running_probe_on_termination_signals();
+    fn launch(command: &mut Command) -> Result<Self, String> {
+        handle_signals_for_probes();
+        let mut registry = probe_registry();
+        if registry.shutting_down {
+            return Err(PROBE_CANCELLED.to_string());
+        }
+        let spool = open_spool(command)?;
         let child = command
             .process_group(0)
             .spawn()
             .map_err(|err| format!("interpreter_not_launchable: {err}"))?;
+        #[cfg(debug_assertions)]
+        pause_after_launch_for_tests(child.id());
         let process_group = child.id() as i32;
-        *RUNNING_PROBE.lock().unwrap_or_else(PoisonError::into_inner) = Some(RunningProbe {
+        registry.running = Some(RunningProbe {
             process_group,
             group_live: true,
-            spool: spool.to_path_buf(),
+            spool: spool.path().to_path_buf(),
         });
         Ok(Self {
             child,
+            spool,
             process_group,
         })
     }
 
-    /// Spawn `command` suspended, put it in a kill-on-close Job Object, then
-    /// let it run, so nothing it starts can be created outside the job.
+    /// Create the probe's spool and start `command` suspended, put it in a
+    /// kill-on-close Job Object, then let it run, so nothing it starts can be
+    /// created outside the job. The registry lock is held until the child is
+    /// in the job, so a Ctrl-C that ends `meshy-dcc` waits for that instead
+    /// of leaving the child suspended outside the job.
     #[cfg(windows)]
-    fn spawn(command: &mut Command, _spool: &Path) -> Result<Self, String> {
+    fn launch(command: &mut Command) -> Result<Self, String> {
         const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        let registry = probe_registry();
+        if registry.shutting_down {
+            return Err(PROBE_CANCELLED.to_string());
+        }
+        let spool = open_spool(command)?;
         let mut child = command
             .creation_flags(CREATE_SUSPENDED)
             .spawn()
             .map_err(|err| format!("interpreter_not_launchable: {err}"))?;
+        #[cfg(debug_assertions)]
+        pause_after_launch_for_tests(child.id());
         let job = match assign_probe_job(&child) {
             Ok(job) => job,
             Err(err) => {
@@ -782,7 +943,8 @@ impl ProbeChildTree {
                 }
             }
         };
-        let mut tree = Self { child, job };
+        drop(registry);
+        let mut tree = Self { child, spool, job };
         match resume_probe_process(&tree.child) {
             Ok(()) => Ok(tree),
             Err(err) => Err(tree.stop_with(err)),
@@ -793,8 +955,9 @@ impl ProbeChildTree {
     /// no longer signals its ID but still removes the spool.
     #[cfg(unix)]
     fn group_emptied(&self) {
-        let mut running = RUNNING_PROBE.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(probe) = running
+        let mut registry = probe_registry();
+        if let Some(probe) = registry
+            .running
             .as_mut()
             .filter(|probe| probe.process_group == self.process_group)
         {
@@ -824,11 +987,11 @@ impl ProbeChildTree {
         // call is not evidence; the observations below are.
         self.kill_members();
         let _ = self.child.kill();
-        let deadline = Instant::now() + PROBE_CLEANUP_GRACE;
+        let deadline = Deadline::after(PROBE_CLEANUP_GRACE);
         loop {
             match (self.child.try_wait(), self.has_members()) {
                 (Ok(Some(_)), Ok(false)) => return true,
-                (Ok(_), Ok(_)) if Instant::now() < deadline => thread::sleep(PROBE_POLL_INTERVAL),
+                (Ok(_), Ok(_)) if !deadline.passed() => thread::sleep(PROBE_POLL_INTERVAL),
                 _ => return false,
             }
         }
@@ -893,16 +1056,24 @@ impl ProbeChildTree {
     }
 }
 
-#[cfg(unix)]
 impl Drop for ProbeChildTree {
+    /// Remove the spool before the probe is unregistered, under the registry
+    /// lock, so a signal that ends `meshy-dcc` never finds it unregistered
+    /// while it still exists.
     fn drop(&mut self) {
-        let mut running = RUNNING_PROBE.lock().unwrap_or_else(PoisonError::into_inner);
-        // Unregister only this probe, never one that started later.
-        if running
-            .as_ref()
-            .is_some_and(|probe| probe.process_group == self.process_group)
+        #[cfg(unix)]
+        let mut registry = probe_registry();
+        let _ = std::fs::remove_dir_all(self.spool.path());
+        #[cfg(unix)]
         {
-            *running = None;
+            // Unregister only this probe, never one that started later.
+            if registry
+                .running
+                .as_ref()
+                .is_some_and(|probe| probe.process_group == self.process_group)
+            {
+                registry.running = None;
+            }
         }
     }
 }

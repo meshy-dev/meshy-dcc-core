@@ -336,6 +336,31 @@ os.rename(records + ".tmp", records)
 time.sleep(2)
 "#;
 
+/// Probe import that starts a helper holding its output and exits at once.
+/// The helper records itself once the interpreter is gone, writes a line to
+/// stderr every 50 ms for 1.5 s of running time, then prints the report.
+#[cfg(unix)]
+const SUSPENDABLE_PROBE: &str = r#"import os, subprocess, sys
+helper = """
+import json, os, subprocess, sys, time
+parent = int(sys.argv[1])
+while os.getppid() == parent:
+    time.sleep(0.01)
+records = os.environ['MESHY_DCC_TEST_PROBE_RECORDS']
+start = subprocess.check_output(['ps', '-o', 'lstart=', '-p', str(os.getpid())], universal_newlines=True)
+with open(records + '.tmp', 'w') as handle:
+    handle.write('%d %s' % (os.getpid(), start.strip()) + chr(10))
+os.rename(records + '.tmp', records)
+for _ in range(30):
+    sys.stderr.write('x' * 100 + chr(10))
+    sys.stderr.flush()
+    time.sleep(0.05)
+print(json.dumps({'imported': True, 'module_version': 'helper-final'}))
+"""
+subprocess.Popen([sys.executable, "-c", helper, str(os.getpid())], stdin=subprocess.DEVNULL)
+sys.exit(0)
+"#;
+
 /// Doctor running one adapter probe. The probe runs outside the terminal's
 /// process group, so a signal the terminal sends (Ctrl-C, a closed window)
 /// would never reach it on its own.
@@ -344,6 +369,7 @@ struct ProbingDoctor {
     doctor: std::process::Child,
     /// PID and `ps` start time of each process the probe recorded.
     probe: Vec<(String, String)>,
+    records: std::path::PathBuf,
     /// The temporary directory doctor's probe spool goes under.
     temp_root: TempDir,
     _site: TempDir,
@@ -357,8 +383,18 @@ impl ProbingDoctor {
     /// set to its disposition (`SIG_DFL` or `SIG_IGN`) and core dumps off,
     /// and return once the probe has recorded its processes.
     fn start(probe_body: &str, dispositions: &[(i32, libc::sighandler_t)]) -> Option<Self> {
+        let mut doctor = Self::spawn(probe_body, dispositions, &[])?;
+        doctor.wait_for_records();
+        Some(doctor)
+    }
+
+    /// Start doctor as `start` does, with `envs` added, without waiting.
+    fn spawn(
+        probe_body: &str,
+        dispositions: &[(i32, libc::sighandler_t)],
+        envs: &[(&str, &std::path::Path)],
+    ) -> Option<Self> {
         use std::os::unix::process::CommandExt;
-        use std::time::{Duration, Instant};
 
         let Some(python) = real_python() else {
             eprintln!("skipping: no python interpreter available");
@@ -394,6 +430,7 @@ impl ProbingDoctor {
             .env("PYTHONPATH", site.path())
             .env("MESHY_DCC_TEST_PROBE_RECORDS", &records)
             .env("TMPDIR", temp_root.path())
+            .envs(envs.iter().copied())
             .env_remove("MESHY_DCC_PYTHON_EXECUTABLE")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
@@ -412,32 +449,70 @@ impl ProbingDoctor {
                 Ok(())
             });
         }
-        let mut doctor = command.spawn().unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !records.exists() {
-            if Instant::now() >= deadline || doctor.try_wait().unwrap().is_some() {
-                let _ = doctor.kill();
-                panic!("the probe never recorded its processes");
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let probe = std::fs::read_to_string(&records)
-            .unwrap()
-            .lines()
-            .map(|line| {
-                let (pid, start) = line.split_once(' ').unwrap();
-                (pid.to_string(), start.to_string())
-            })
-            .collect();
+        let doctor = command.spawn().unwrap();
         Some(Self {
             doctor,
-            probe,
+            probe: Vec::new(),
+            records,
             temp_root,
             _site: site,
             _registry: registry,
             _profiles: profiles,
         })
+    }
+
+    /// Wait until `path` holds what `read` accepts, while doctor runs.
+    fn wait_for<T>(&mut self, path: &std::path::Path, read: impl Fn(String) -> Option<T>) -> T {
+        use std::time::{Duration, Instant};
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(value) = std::fs::read_to_string(path).ok().and_then(&read) {
+                return value;
+            }
+            if Instant::now() >= deadline || self.doctor.try_wait().unwrap().is_some() {
+                let _ = self.doctor.kill();
+                panic!("doctor's probe never wrote {}", path.display());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Wait until the probe has recorded its processes.
+    fn wait_for_records(&mut self) {
+        let records = self.records.clone();
+        self.probe = self.wait_for(&records, |text| {
+            Some(
+                text.lines()
+                    .map(|line| {
+                        let (pid, start) = line.split_once(' ').unwrap();
+                        (pid.to_string(), start.to_string())
+                    })
+                    .collect(),
+            )
+        });
+    }
+
+    /// Wait until doctor has started the probe and paused before registering
+    /// it (`MESHY_DCC_TEST_PROBE_LAUNCH_PAUSE`), and record the interpreter.
+    fn wait_for_launch_pause(&mut self, marker: &std::path::Path) {
+        let pid = self.wait_for(marker, |text| text.trim().parse::<u32>().ok());
+        let pid = pid.to_string();
+        let start = process_start(&pid);
+        assert!(!start.is_empty(), "the started probe {pid} is already gone");
+        self.probe = vec![(pid, start)];
+    }
+
+    /// Size of one of the probe's spool files, found under the temporary
+    /// directory doctor was given.
+    fn spool_len(&self, name: &str) -> u64 {
+        let spool = std::fs::read_dir(self.temp_root.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .next()
+            .expect("the probe has a spool");
+        std::fs::metadata(spool.join(name)).unwrap().len()
     }
 
     fn send(&self, signal: i32) {
@@ -588,7 +663,7 @@ fn two_signals_at_once_still_stop_the_probe_and_remove_its_spool() {
 #[cfg(unix)]
 #[test]
 fn doctor_keeps_ignoring_signals_it_was_started_to_ignore() {
-    for signal in [libc::SIGHUP, libc::SIGQUIT, libc::SIGTERM] {
+    for signal in [libc::SIGHUP, libc::SIGQUIT, libc::SIGTERM, libc::SIGTSTP] {
         let Some(mut doctor) = ProbingDoctor::start(FINISHING_PROBE, &[(signal, libc::SIG_IGN)])
         else {
             return;
@@ -604,6 +679,107 @@ fn doctor_keeps_ignoring_signals_it_was_started_to_ignore() {
         );
         doctor.assert_probe_gone(&format!("an ignored signal {signal}"));
     }
+}
+
+/// A signal that lands after the probe has started but before it is
+/// registered still stops it and removes its spool: the launch holds the
+/// probe registry until then, and the signal's cleanup waits for it.
+#[cfg(unix)]
+#[test]
+fn a_signal_during_probe_launch_still_stops_the_probe() {
+    use std::os::unix::process::ExitStatusExt;
+
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        let marker_dir = TempDir::new().unwrap();
+        let marker = marker_dir.path().join("launched");
+        let Some(mut doctor) = ProbingDoctor::spawn(
+            HANGING_PROBE,
+            &[(signal, libc::SIG_DFL)],
+            &[("MESHY_DCC_TEST_PROBE_LAUNCH_PAUSE", &marker)],
+        ) else {
+            return;
+        };
+        doctor.wait_for_launch_pause(&marker);
+        doctor.send(signal);
+        let (status, _) = doctor.wait();
+        if signal == libc::SIGINT {
+            assert_eq!(status.code(), Some(5), "{status:?}");
+        } else {
+            assert_eq!(status.signal(), Some(signal), "{status:?}");
+        }
+        doctor.assert_probe_gone(&format!("signal {signal} during the launch"));
+    }
+}
+
+/// `ps` state of `pid`, such as `S`, `R` or `T` (stopped).
+#[cfg(unix)]
+fn process_state(pid: &str) -> String {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .expect("ps must run");
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+#[cfg(unix)]
+fn wait_until_stopped(pid: &str, what: &str) {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !process_state(pid).starts_with('T') {
+        assert!(
+            Instant::now() < deadline,
+            "{what} (pid {pid}) was not stopped: {}",
+            process_state(pid)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Ctrl-Z stops the probe's process group together with doctor, so the
+/// probe makes no progress and its output stops growing while doctor is
+/// stopped. Continuing doctor continues the probe, and the time spent
+/// stopped does not count against the probe: the helper here is stopped
+/// for longer than its 5 s grace and still delivers its report.
+#[cfg(unix)]
+#[test]
+fn suspending_doctor_suspends_the_running_probe() {
+    use std::time::Duration;
+
+    let Some(mut doctor) = ProbingDoctor::start(
+        SUSPENDABLE_PROBE,
+        &[
+            (libc::SIGTSTP, libc::SIG_DFL),
+            (libc::SIGCONT, libc::SIG_DFL),
+        ],
+    ) else {
+        return;
+    };
+    let helper = doctor.probe[0].0.clone();
+    // Let doctor reap the interpreter, so the helper's grace is running.
+    std::thread::sleep(Duration::from_millis(300));
+
+    doctor.send(libc::SIGTSTP);
+    wait_until_stopped(&doctor.doctor.id().to_string(), "doctor");
+    wait_until_stopped(&helper, "the probe's helper");
+    let written = doctor.spool_len("stderr");
+    std::thread::sleep(Duration::from_secs(6));
+    assert_eq!(
+        doctor.spool_len("stderr"),
+        written,
+        "the probe kept writing while doctor was stopped"
+    );
+    assert!(process_state(&helper).starts_with('T'));
+
+    doctor.send(libc::SIGCONT);
+    let (status, stdout) = doctor.wait();
+    assert_eq!(status.code(), Some(0), "{status:?}");
+    let value: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|err| panic!("doctor did not emit JSON: {err}"));
+    let probe = &value["adapter_imports"]["probes"][0];
+    assert_eq!(probe["status"], "ok", "{value}");
+    assert_eq!(probe["module_version"], "helper-final", "{value}");
+    doctor.assert_probe_gone("Ctrl-Z and fg");
 }
 
 /// Every file under `dir` (relative path -> bytes), to prove doctor changed nothing.
