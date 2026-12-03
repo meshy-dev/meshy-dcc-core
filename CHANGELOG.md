@@ -9,23 +9,43 @@ one version line.
 
 - Send to a DCC app from the Meshy website. The gateway serves a separate
   `/webapp/v1` surface for the Meshy website only (exact Meshy origins, CORS
-  preflight): it lists the connected apps and imports a model from an
-  allowlisted Meshy CDN URL into the chosen instance, then reads the result
-  back. Substance 3D Painter asks before replacing an open project.
+  preflight), on its loopback address only, never on a LAN listener: it lists
+  the connected apps and imports a model from an allowlisted Meshy CDN URL
+  into the chosen instance, then reads the result back. Substance 3D Painter
+  asks before replacing an open project. Imports are off by default in this
+  release: start the gateway with `MESHY_DCC_WEBAPP_IMPORT=1` to turn them on.
+  The window's Meshy Library and `meshy-dcc import --url` / `--task-id` use
+  the same import path and are off with it. While it is off, the import
+  routes answer `import_not_enabled` and `/webapp/v1/status` reports
+  `import_enabled: false`.
 - `meshy-dcc://` links. `meshy-dcc://open` opens a panel of the Meshy DCC
   window; `meshy-dcc://import` checks the URL against the Meshy CDN allowlist
   before anything starts, then asks for confirmation in the window before it
-  imports. `meshy-dcc handle-url` handles them.
+  imports (it also needs `MESHY_DCC_WEBAPP_IMPORT=1`). `meshy-dcc handle-url`
+  handles them. Only `--yes` skips the confirmation; a link reaches it as a
+  single argument after `--`, so nothing in a link can add options. It uses
+  the gateway recorded in `gateway.json` only while that process runs and
+  answers `/health`.
 - `meshy-dcc service install | status | uninstall` registers the gateway to
   start at sign-in and the `meshy-dcc://` link handler (a LaunchAgent and a
   small handler app on macOS; per-user registry entries on Windows). The
-  install scripts run it unless told not to.
+  install scripts run it unless told not to (`--no-service`,
+  `MESHY_DCC_NO_SERVICE=1`, or `-NoService` on Windows). On macOS launchd runs
+  the gateway itself: it restarts the gateway after a crash, stops it on
+  `service uninstall`, and keeps its output in `~/Library/Logs/meshy-dcc`.
 - Sign in with Meshy (`meshy-dcc auth login`, browser or device code;
   `auth status`, `auth logout`). Tokens are stored for the user only and never
-  printed, logged or sent in bug reports or telemetry.
+  printed, logged or sent in bug reports or telemetry. Discovered OAuth
+  metadata is used only when it names the configured issuer and keeps every
+  endpoint on that issuer over HTTPS; otherwise sign-in uses the known
+  endpoints.
 - `meshy-dcc assets list` and the window's Meshy Library list the models on
   your Meshy account; `meshy-dcc import` imports a Meshy task, a Meshy CDN URL
-  or a local file into a live instance.
+  or a local file into a live instance. In a browser, only the gateway's own
+  window can read the library, get download links, sign out, or queue and
+  confirm a link import; other pages on this computer are refused whatever
+  `MESHY_DCC_GATEWAY_ALLOWED_ORIGINS` or `MESHY_DCC_GATEWAY_ALLOWED_HOSTS`
+  allow.
 - Installers. A macOS app (`Meshy DCC.app`, in a disk image) and a Windows
   per-user installer set up the gateway service and link handler without a
   terminal. The macOS app copies the binaries to `~/.local/bin`, where

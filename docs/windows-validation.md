@@ -195,7 +195,7 @@ python -m http.server 8765 --bind 127.0.0.1 --directory <builds>     # 另一个
   - 安装后 `~\.local\bin` 里除了 `meshy-dcc.exe`、`meshy-dcc-server.exe`，还有 `meshy-dcc-launcher.exe`（清单里列出、校验过 sha256）。
   - 已有旧版本 gateway 在运行时再跑一次安装：输出的 `gateway_restart.status` 是 `restarted`，`meshy-dcc gateway status` 显示新版本。
 - [ ] `meshy-dcc --output json service install --dry-run`：
-  - 核对计划包含 `HKCU\Software\Classes\meshy-dcc`（含 `URL Protocol` 空值与 `shell\open\command` -> `"<exe>" handle-url "%1"`）以及 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\MeshyDccGateway`（`"<exe>" gateway --daemon --gateway-persist`）。
+  - 核对计划包含 `HKCU\Software\Classes\meshy-dcc`（含 `URL Protocol` 空值与 `shell\open\command` -> `"<exe>" handle-url -- "%1"`）以及 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\MeshyDccGateway`（`"<exe>" gateway --daemon --gateway-persist`）。
   - `<exe>` 是 CLI 旁边的 `meshy-dcc-launcher.exe`（`install-cli.ps1` 会装上它）；没有启动器时才是 `meshy-dcc.exe`。
 - [ ] 经用户确认后执行 `meshy-dcc service install` 与 `meshy-dcc --output json service status`：
   - 确认 `url_handler.registered == true` 且 `startup.registered == true`；
@@ -205,6 +205,8 @@ python -m http.server 8765 --bind 127.0.0.1 --directory <builds>     # 另一个
   - `Start-Process "meshy-dcc://import?v=1&dcc=substance3d_painter&format=glb&url=<允许的URL>&name=TestAsset&conflict_policy=ask"` → 自动读取 `gateway.json` 确认网关存活，写入 `/admin/api/pending-imports`，打开 `meshy-dcc ui` 并在顶部展示 **Confirm Send To Import** 确认卡；
   - 在确认卡中测试 **Cancel**（确认未发起导入且队列清空），再次触发后测试 **Confirm & Import**（验证实例选择、自动启动确认、冲突策略与导入读回）；
   - 安全拒绝：`meshy-dcc handle-url "meshy-dcc://import?v=1&dcc=blender&format=glb&url=https%3A%2F%2Fevil.example%2Fbad.glb"` 与 `javascript:alert(1)` 均在启动网关前即被拒绝并返回非零退出码。
+  - 参数注入：`meshy-dcc-launcher.exe handle-url -- "<合法 import 链接>" --yes` 与 `meshy-dcc-launcher.exe handle-url "<合法 import 链接>" --yes` 都弹出错误框、退出码 2，不导入也不排队；`meshy-dcc.exe handle-url -- "<合法 import 链接>" --yes` 被参数解析拒绝。
+  - 网站导入默认关闭：不设 `MESHY_DCC_WEBAPP_IMPORT` 时，import 链接报 `import_not_enabled`（launcher 弹错误框），不出现确认卡；gateway 以 `MESHY_DCC_WEBAPP_IMPORT=1` 启动后才走上面的确认流程。
 - [ ] `meshy-dcc service uninstall` 与 `service status`：
   - 确认 `HKCU\Software\Classes\meshy-dcc` 与 `Run\MeshyDccGateway` 已干净移除，`installed == false`。
 

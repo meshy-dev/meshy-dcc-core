@@ -16,9 +16,9 @@ Stage 1 gives artists a download that sets everything up without a terminal. It 
 | Build | `scripts/release/build_macos_app.sh --bin-dir <dir>` | `scripts/release/build_windows_installer.sh --bin-dir <dir>` (makensis runs on Windows, macOS or Linux) |
 | Sources | `packaging/macos/MeshyDCC.applescript`, `packaging/macos/AppIcon.icns` | `packaging/windows/meshy-dcc.nsi`, `packaging/windows/meshy-dcc.ico` |
 | Where the binaries run from | `~/.local/bin` (copied out of the app) | `%LOCALAPPDATA%\Programs\Meshy DCC` |
-| Link handler | the app itself (`CFBundleURLTypes`, bundle ID `ai.meshy.dcc.desktop`) | `meshy-dcc-launcher.exe handle-url "%1"` |
+| Link handler | the app itself (`CFBundleURLTypes`, bundle ID `ai.meshy.dcc.desktop`) | `meshy-dcc-launcher.exe handle-url -- "%1"`; the launcher refuses any other argument |
 | Start at sign-in | LaunchAgent `ai.meshy.dcc.gateway` | `HKCU\...\Run\MeshyDccGateway` through the launcher |
-| Gateway lifetime | `gateway --daemon --gateway-persist`: keeps running with no DCC app connected | the same |
+| Gateway lifetime | `gateway --gateway-persist`, run by launchd itself: keeps running with no DCC app connected, restarts after a crash, stops on `service uninstall` | `gateway --daemon --gateway-persist`: keeps running with no DCC app connected |
 | Signing | Developer ID + hardened runtime + notarization when credentials are given; ad hoc otherwise | not signed yet |
 | Release | not yet: Developer ID signing is not set up (below) | built in the `build` job |
 | Published as | `meshy-dcc-installer-macos-arm64.dmg`, once signed | GitHub: `meshy-dcc-installer-windows-x86_64.exe`; CDN: `meshy-dcc-installer-windows-x64.exe` |
