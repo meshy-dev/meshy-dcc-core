@@ -1,10 +1,10 @@
 import { RiCloseLine, RiRefreshLine } from '@remixicon/react';
 import { type InterpolationValues, type MessageKey } from '../../i18n';
-import { compactId } from '../../admin-ui-core';
 import { type SkillDetailInstance, type SkillDetailPayload, type SkillRow } from '../../admin-types';
 import { SkillMarkdownPreview } from '../../components/SkillMarkdownPreview';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
+import { skillStateLabels } from './skill-load-state';
 
 type Translator = (key: MessageKey, values?: InterpolationValues) => string;
 
@@ -68,9 +68,8 @@ export function SkillDetailPanel({
 }: SkillDetailPanelProps) {
   const selected = detail?.skill ?? detail?.instances?.[0] ?? null;
   const tools = skillDetailTools(selected);
-  const dccLabel = selected?.dcc_type ?? selected?.dcc ?? skill.dcc_type;
-  const instanceCount =
-    detail?.instances?.length || skill.instance_count || (selected?.instance_id ? 1 : 0);
+  const dccLabel = skill.dcc_types.join(', ') || selected?.dcc_type || selected?.dcc;
+  const loadStateLabel = t(skillStateLabels[skill.load_state]);
 
   return (
     <section className="skill-detail-panel" aria-live="polite">
@@ -80,10 +79,7 @@ export function SkillDetailPanel({
           <div className="skill-detail-meta">
             <Badge variant="outline" className="source-pill">{dccLabel || t('common.status.unknown')}</Badge>
             <Badge variant={skill.loaded ? 'default' : 'secondary'} className={skill.loaded ? 'badge-ok' : 'badge-muted'}>
-              {selected?.state
-                ?? (skill.loaded
-                  ? t('skillPaths.state.loaded')
-                  : t('skillPaths.state.unloaded'))}
+              {loadStateLabel}
             </Badge>
             {selected?.instance_short ? (
               <span className="mono-path">
@@ -98,7 +94,7 @@ export function SkillDetailPanel({
             type="button"
             variant="outline"
             size="sm"
-            disabled={busy}
+            disabled={busy || skill.load_state === 'catalog_only'}
             onClick={onReload}
           >
             <RiRefreshLine data-icon="inline-start" aria-hidden="true" />
@@ -125,16 +121,15 @@ export function SkillDetailPanel({
       <div className="skill-detail-summary-grid">
         <span>
           <strong>{t('skillPaths.table.state')}</strong>
-          {selected?.state
-            ?? (skill.loaded ? t('skillPaths.state.loaded') : t('skillPaths.state.unloaded'))}
+          {loadStateLabel}
         </span>
         <span>
           <strong>{t('skillPaths.metric.actions')}</strong>
-          {tools.length || skill.action_count}
+          {skill.action_count}
         </span>
         <span>
           <strong>{t('skillPaths.table.instances')}</strong>
-          {instanceCount}
+          {skill.instance_count}
         </span>
         <span>
           <strong>DCC</strong>
@@ -164,24 +159,25 @@ export function SkillDetailPanel({
           ))}
         </div>
       ) : null}
-      <SkillMarkdownPreview
-        markdown={selected?.markdown}
-        frontmatterLabel={t('skillPaths.label.frontmatter')}
-        noMarkdownLabel={t('skillPaths.detail.noMarkdown')}
-        noBodyLabel={t('skillPaths.detail.noBody')}
-        copyLabel={t('action.copy')}
-        copiedLabel={t('skillPaths.action.copiedCode')}
-      />
-      {detail?.instances && detail.instances.length > 1 ? (
+      {skill.load_state !== 'catalog_only' ? (
+        <SkillMarkdownPreview
+          markdown={selected?.markdown}
+          frontmatterLabel={t('skillPaths.label.frontmatter')}
+          noMarkdownLabel={t('skillPaths.detail.noMarkdown')}
+          noBodyLabel={t('skillPaths.detail.noBody')}
+          copyLabel={t('action.copy')}
+          copiedLabel={t('skillPaths.action.copiedCode')}
+        />
+      ) : null}
+      {skill.instance_details.length > 1 ? (
         <div className="skill-detail-instances">
-          {detail.instances.map((instance) => (
+          {skill.instance_details.map((instance) => (
             <Badge
               variant="outline"
               className="source-pill"
-              key={`${instance.instance_id ?? instance.instance_short ?? instance.name}`}
+              key={instance.id}
             >
-              {instance.dcc_type ?? instance.dcc ?? skill.dcc_type}:
-              {instance.instance_short ?? compactId(instance.instance_id)}
+              {instance.dcc_type ?? skill.dcc_type}:{instance.prefix}
             </Badge>
           ))}
         </div>

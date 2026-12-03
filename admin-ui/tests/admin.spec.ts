@@ -1071,7 +1071,8 @@ test.describe('Admin Page', () => {
         contentType: 'application/json',
         body: JSON.stringify({
           total: 3,
-          loaded: 3,
+          loaded: 2,
+          partial: 1,
           unloaded: 0,
           action_count: 6,
           skills: [
@@ -1098,10 +1099,11 @@ test.describe('Admin Page', () => {
             {
               name: 'houdini-fx',
               dcc_type: 'houdini',
-              loaded: true,
+              loaded: false,
+              load_state: 'partial',
               action_count: 1,
-              instance_count: 1,
-              instances: ['fedcba98'],
+              instance_count: 2,
+              instances: ['fedcba98', 'ffedcba9'],
               tools: ['simulate_smoke'],
               summary: 'FX tools discovered after manual refresh.',
             },
@@ -1114,6 +1116,7 @@ test.describe('Admin Page', () => {
     await expect(page.locator('.skill-paths-panel')).toContainText('houdini-fx');
     await expect(page.locator('.skill-paths-panel')).toContainText('simulate_smoke');
     await expect(page.locator('.skill-summary-grid')).toContainText('3 indexed');
+    await expect(page.locator('[data-skill-name="houdini-fx"]')).toContainText('Partially loaded');
   });
 
   test('shows logs and panel search metadata', async ({ page }) => {

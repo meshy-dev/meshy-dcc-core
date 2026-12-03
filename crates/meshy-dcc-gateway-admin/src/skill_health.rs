@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 
 use crate::{AdminAuditRecord, DispatchTrace};
 
+const CATALOG_INSTANCE_ID: &str = "00000000-0000-0000-0000-000000000000";
+
 /// One gateway capability reduced to the fields needed by the admin projection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillCapabilityInput {
@@ -49,18 +51,9 @@ pub struct SkillSearchInput {
     pub followups: Vec<SkillSearchFollowupInput>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct SkillKey {
-    dcc_type: String,
-    name: String,
-}
-
-impl SkillKey {
-    fn new(dcc_type: impl Into<String>, name: impl Into<String>) -> Self {
-        Self {
-            dcc_type: dcc_type.into(),
-            name: name.into(),
-        }
+impl SkillCapabilityInput {
+    fn logical_skill_name(&self) -> &str {
+        self.skill_name.as_deref().unwrap_or(&self.backend_tool)
     }
 }
 
@@ -100,7 +93,9 @@ struct SkillAdoptionMetrics {
 struct SkillHealthSummary {
     discovered_skill_roots: usize,
     loaded_skills: usize,
+    partial_skills: usize,
     unloaded_skills: usize,
+    catalog_only_skills: usize,
     action_count: usize,
     searched_skills: usize,
     used_skills: usize,
@@ -108,6 +103,33 @@ struct SkillHealthSummary {
     load_error_count: usize,
     missing_path_count: usize,
     path_redaction: &'static str,
+}
+
+#[derive(PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SkillLoadState {
+    Loaded,
+    Partial,
+    Unloaded,
+    CatalogOnly,
+}
+
+impl SkillLoadState {
+    fn from_counts(loaded: usize, unloaded: usize) -> Self {
+        match (loaded, unloaded) {
+            (0, 0) => Self::CatalogOnly,
+            (0, _) => Self::Unloaded,
+            (_, 0) => Self::Loaded,
+            _ => Self::Partial,
+        }
+    }
+}
+
+#[derive(Default)]
+struct DccSkillState {
+    loaded: usize,
+    unloaded: usize,
+    catalog_available: bool,
 }
 
 /// Build the public admin skill inventory from backend-neutral projection inputs.
@@ -121,19 +143,18 @@ pub fn skill_inventory_payload(
     missing_path_count: usize,
 ) -> Value {
     let adoption = build_adoption_metrics(&records, searches, audits, traces);
-    let mut grouped: BTreeMap<(String, String, bool), Vec<SkillCapabilityInput>> = BTreeMap::new();
-    for record in records {
-        let skill_name = record
-            .skill_name
-            .clone()
-            .unwrap_or_else(|| record.backend_tool.clone());
+    let mut grouped: BTreeMap<&str, Vec<&SkillCapabilityInput>> = BTreeMap::new();
+    for record in &records {
         grouped
-            .entry((record.dcc_type.clone(), skill_name, record.loaded))
+            .entry(record.logical_skill_name())
             .or_default()
             .push(record);
     }
 
     let mut loaded = 0usize;
+    let mut partial = 0usize;
+    let mut unloaded = 0usize;
+    let mut catalog_only = 0usize;
     let mut action_count = 0usize;
     let mut searched_skills = 0usize;
     let mut used_skills = 0usize;
@@ -142,40 +163,88 @@ pub fn skill_inventory_payload(
 
     let skills: Vec<Value> = grouped
         .into_iter()
-        .map(|((dcc_type, name, is_loaded), records)| {
-            if is_loaded {
-                loaded += 1;
-            }
-            action_count += records.len();
-            let mut instance_details = BTreeMap::new();
+        .map(|(name, records)| {
+            let mut instance_states = BTreeMap::<&str, (&str, bool)>::new();
+            let mut dcc_states = BTreeMap::<&str, DccSkillState>::new();
+            let mut tools = BTreeSet::new();
             for record in &records {
-                let id = record.instance_id.clone();
-                instance_details.entry(id.clone()).or_insert_with(|| {
+                tools.insert(record.backend_tool.as_str());
+                let dcc_type = record.dcc_type.as_str();
+                if record.instance_id == CATALOG_INSTANCE_ID {
+                    dcc_states.entry(dcc_type).or_default().catalog_available = true;
+                    continue;
+                }
+                instance_states
+                    .entry(&record.instance_id)
+                    .and_modify(|(_, loaded)| *loaded |= record.loaded)
+                    .or_insert((dcc_type, record.loaded));
+            }
+
+            let mut loaded_instance_count = 0;
+            for &(dcc_type, is_loaded) in instance_states.values() {
+                let state = dcc_states.entry(dcc_type).or_default();
+                if is_loaded {
+                    state.loaded += 1;
+                    loaded_instance_count += 1;
+                } else {
+                    state.unloaded += 1;
+                }
+            }
+            let instance_count = instance_states.len();
+            let unloaded_instance_count = instance_count - loaded_instance_count;
+            let load_state =
+                SkillLoadState::from_counts(loaded_instance_count, unloaded_instance_count);
+            match load_state {
+                SkillLoadState::Loaded => loaded += 1,
+                SkillLoadState::Partial => partial += 1,
+                SkillLoadState::Unloaded => unloaded += 1,
+                SkillLoadState::CatalogOnly => catalog_only += 1,
+            }
+
+            action_count += tools.len();
+            let instance_ids: Vec<_> = instance_states.keys().copied().collect();
+            let instances: Vec<_> = instance_ids.iter().map(|id| instance_short(id)).collect();
+            let instance_details: Vec<_> = instance_states
+                .iter()
+                .zip(&instances)
+                .map(|((&id, &(dcc_type, loaded)), prefix)| {
                     json!({
                         "id": id,
-                        "instance_id": record.instance_id,
-                        "prefix": instance_short(&record.instance_id),
-                        "instance_short": instance_short(&record.instance_id),
-                        "dcc_type": record.dcc_type,
+                        "instance_id": id,
+                        "prefix": prefix,
+                        "instance_short": prefix,
+                        "dcc_type": dcc_type,
+                        "loaded": loaded,
                     })
-                });
-            }
-            let instances: BTreeSet<String> = instance_details
-                .values()
-                .filter_map(|value| value.get("instance_short").and_then(Value::as_str))
-                .map(str::to_owned)
+                })
                 .collect();
-            let instance_ids: Vec<String> = instance_details.keys().cloned().collect();
-            let instance_details: Vec<Value> = instance_details.into_values().collect();
-            let tools: Vec<String> = records
+            let dcc_types: Vec<_> = dcc_states.keys().copied().collect();
+            let dcc_type = match dcc_types.as_slice() {
+                [only] => *only,
+                _ => "",
+            };
+            let catalog_dcc_types: Vec<_> = dcc_states
                 .iter()
-                .map(|record| record.backend_tool.clone())
+                .filter_map(|(&dcc_type, state)| state.catalog_available.then_some(dcc_type))
+                .collect();
+            let dcc_states: Vec<_> = dcc_states
+                .into_iter()
+                .map(|(dcc_type, state)| {
+                    json!({
+                        "dcc_type": dcc_type,
+                        "load_state": SkillLoadState::from_counts(state.loaded, state.unloaded),
+                        "loaded_instance_count": state.loaded,
+                        "unloaded_instance_count": state.unloaded,
+                        "catalog_available": state.catalog_available,
+                    })
+                })
                 .collect();
             let summary = records
                 .iter()
-                .find_map(|record| (!record.summary.is_empty()).then(|| record.summary.clone()))
+                .map(|record| record.summary.as_str())
+                .find(|summary| !summary.is_empty())
                 .unwrap_or_default();
-            let metrics = adoption.metrics_for(&SkillKey::new(&dcc_type, &name), is_loaded);
+            let metrics = adoption.metrics_for(name, loaded_instance_count > 0);
             searched_skills += usize::from(metrics.searched);
             used_skills += usize::from(metrics.used);
             low_adoption_skills += usize::from(metrics.low_adoption);
@@ -184,10 +253,17 @@ pub fn skill_inventory_payload(
             json!({
                 "name": name,
                 "dcc_type": dcc_type,
-                "loaded": is_loaded,
-                "action_count": records.len(),
-                "instance_count": instances.len(),
-                "instances": instances.into_iter().collect::<Vec<_>>(),
+                "dcc_types": dcc_types,
+                "load_state": load_state,
+                "loaded": load_state == SkillLoadState::Loaded,
+                "loaded_instance_count": loaded_instance_count,
+                "unloaded_instance_count": unloaded_instance_count,
+                "catalog_only": load_state == SkillLoadState::CatalogOnly,
+                "catalog_dcc_types": catalog_dcc_types,
+                "dcc_states": dcc_states,
+                "action_count": tools.len(),
+                "instance_count": instance_count,
+                "instances": instances,
                 "instance_ids": instance_ids,
                 "instance_details": instance_details,
                 "tools": tools,
@@ -202,7 +278,9 @@ pub fn skill_inventory_payload(
     let health = SkillHealthSummary {
         discovered_skill_roots,
         loaded_skills: loaded,
-        unloaded_skills: skills.len().saturating_sub(loaded),
+        partial_skills: partial,
+        unloaded_skills: unloaded,
+        catalog_only_skills: catalog_only,
         action_count,
         searched_skills,
         used_skills,
@@ -214,7 +292,10 @@ pub fn skill_inventory_payload(
     json!({
         "total": skills.len(),
         "loaded": loaded,
-        "unloaded": skills.len().saturating_sub(loaded),
+        "partial": partial,
+        // Some clients derive the inventory size by adding these legacy totals.
+        "unloaded": unloaded + partial + catalog_only,
+        "catalog_only": catalog_only,
         "action_count": action_count,
         "adoption_scope": "gateway_routed",
         "health": health,
@@ -236,9 +317,9 @@ fn build_adoption_metrics(
 }
 
 struct AdoptionIndex {
-    builders: HashMap<SkillKey, SkillAdoptionBuilder>,
-    tool_to_skill: HashMap<String, SkillKey>,
-    backend_to_skill: HashMap<(String, String), SkillKey>,
+    builders: HashMap<String, SkillAdoptionBuilder>,
+    tool_to_skill: HashMap<String, String>,
+    backend_to_skill: HashMap<(String, String), String>,
 }
 
 impl AdoptionIndex {
@@ -247,19 +328,15 @@ impl AdoptionIndex {
         let mut tool_to_skill = HashMap::new();
         let mut backend_to_skill = HashMap::new();
         for record in records {
-            let skill_name = record
-                .skill_name
-                .clone()
-                .unwrap_or_else(|| record.backend_tool.clone());
-            let key = SkillKey::new(record.dcc_type.clone(), skill_name);
-            builders.entry(key.clone()).or_default();
-            tool_to_skill.insert(record.tool_slug.clone(), key.clone());
+            let name = record.logical_skill_name().to_owned();
+            builders.entry(name.clone()).or_default();
+            tool_to_skill.insert(record.tool_slug.clone(), name.clone());
             backend_to_skill.insert(
                 (
                     record.dcc_type.to_ascii_lowercase(),
                     record.backend_tool.to_ascii_lowercase(),
                 ),
-                key,
+                name,
             );
         }
         Self {
@@ -269,8 +346,8 @@ impl AdoptionIndex {
         }
     }
 
-    fn metrics_for(&self, key: &SkillKey, loaded: bool) -> SkillAdoptionMetrics {
-        let builder = self.builders.get(key);
+    fn metrics_for(&self, name: &str, loaded: bool) -> SkillAdoptionMetrics {
+        let builder = self.builders.get(name);
         let search_hits = builder.map_or(0, |item| item.search_hits);
         let selected_count = builder.map_or(0, |item| item.selected_count);
         let call_count = builder.map_or(0, |item| item.call_count);
@@ -311,8 +388,10 @@ impl AdoptionIndex {
         for search in searches {
             let mut hit_keys = BTreeSet::new();
             for hit in &search.hits {
-                if let Some(key) =
-                    self.key_for_hit(&hit.dcc_type, hit.skill_name.as_deref(), &hit.tool_slug)
+                if let Some(key) = hit
+                    .skill_name
+                    .clone()
+                    .or_else(|| self.tool_to_skill.get(&hit.tool_slug).cloned())
                 {
                     let builder = self.builders.entry(key.clone()).or_default();
                     builder.search_hits += 1;
@@ -347,7 +426,7 @@ impl AdoptionIndex {
         }
     }
 
-    fn ingest_followup_for_key(&mut self, key: SkillKey, followup: &SkillSearchFollowupInput) {
+    fn ingest_followup_for_key(&mut self, key: String, followup: &SkillSearchFollowupInput) {
         let builder = self.builders.entry(key).or_default();
         if followup.selected_rank.is_some()
             || matches!(followup.kind.as_str(), "describe" | "load_skill" | "call")
@@ -408,7 +487,7 @@ impl AdoptionIndex {
 
     fn ingest_call_for_key(
         &mut self,
-        key: SkillKey,
+        key: String,
         request_id: &str,
         success: bool,
         timestamp_ms: Option<u64>,
@@ -424,29 +503,18 @@ impl AdoptionIndex {
         builder.last_used_ms = max_ms(builder.last_used_ms, timestamp_ms);
     }
 
-    fn key_for_hit(
-        &self,
-        dcc_type: &str,
-        skill_name: Option<&str>,
-        tool_slug: &str,
-    ) -> Option<SkillKey> {
-        skill_name
-            .map(|skill| SkillKey::new(dcc_type, skill))
-            .or_else(|| self.tool_to_skill.get(tool_slug).cloned())
-    }
-
-    fn key_for_followup(&self, followup: &SkillSearchFollowupInput) -> Option<SkillKey> {
+    fn key_for_followup(&self, followup: &SkillSearchFollowupInput) -> Option<String> {
         followup
             .tool_slug
             .as_deref()
             .and_then(|slug| self.tool_to_skill.get(slug).cloned())
             .or_else(|| {
                 let skill = followup.skill_name.as_deref()?;
-                self.builders.keys().find(|key| key.name == skill).cloned()
+                self.builders.contains_key(skill).then(|| skill.to_owned())
             })
     }
 
-    fn key_for_action(&self, action: &str, dcc_type: Option<&str>) -> Option<SkillKey> {
+    fn key_for_action(&self, action: &str, dcc_type: Option<&str>) -> Option<String> {
         if let Some(key) = self.tool_to_skill.get(action) {
             return Some(key.clone());
         }
@@ -570,6 +638,105 @@ mod tests {
             .find(|skill| skill["name"] == "maya-render")
             .unwrap();
         assert_eq!(render["adoption"]["low_adoption"], true);
+    }
+
+    #[test]
+    fn aggregates_skill_observations_across_instances() {
+        let first = capability("shared-tools", "inspect");
+        let duplicate_unloaded = SkillCapabilityInput {
+            loaded: false,
+            ..first.clone()
+        };
+        // The live instances deliberately share their display prefix.
+        let second_id = "deadbeef-0000-0000-0000-000000000001";
+        let second = SkillCapabilityInput {
+            dcc_type: "blender".into(),
+            instance_id: second_id.into(),
+            tool_slug: "blender.deadbeef.inspect".into(),
+            ..first.clone()
+        };
+        let catalog = SkillCapabilityInput {
+            dcc_type: "houdini".into(),
+            instance_id: uuid::Uuid::nil().to_string(),
+            tool_slug: "houdini.00000000.inspect".into(),
+            loaded: false,
+            ..first.clone()
+        };
+        let catalog_only = SkillCapabilityInput {
+            skill_name: Some("offline-tools".into()),
+            backend_tool: "preview".into(),
+            tool_slug: "houdini.00000000.preview".into(),
+            ..catalog.clone()
+        };
+        let searches = [SkillSearchInput {
+            timestamp_ms: 1_000,
+            hits: [&first, &second]
+                .into_iter()
+                .enumerate()
+                .map(|(index, record)| SkillSearchHitInput {
+                    tool_slug: record.tool_slug.clone(),
+                    skill_name: record.skill_name.clone(),
+                    dcc_type: record.dcc_type.clone(),
+                    rank: index as u32 + 1,
+                })
+                .collect(),
+            followups: vec![],
+        }];
+
+        let payload = skill_inventory_payload(
+            vec![
+                first.clone(),
+                duplicate_unloaded,
+                second.clone(),
+                catalog.clone(),
+                catalog_only,
+            ],
+            &searches,
+            &[],
+            &[],
+            0,
+            0,
+        );
+
+        assert_eq!(payload["total"], 2, "{payload}");
+        assert_eq!(payload["loaded"], 1);
+        assert_eq!(payload["partial"], 0);
+        assert_eq!(payload["unloaded"], 1);
+        assert_eq!(payload["health"]["unloaded_skills"], 0);
+        assert_eq!(payload["catalog_only"], 1);
+        assert_eq!(payload["action_count"], 2);
+        let offline = &payload["skills"][0];
+        assert_eq!(offline["name"], "offline-tools");
+        assert_eq!(offline["load_state"], "catalog_only");
+        assert_eq!(offline["instance_count"], 0);
+        assert_eq!(offline["instance_details"], json!([]));
+        assert_eq!(offline["instances"], json!([]));
+        let shared = &payload["skills"][1];
+        assert_eq!(shared["load_state"], "loaded");
+        assert_eq!(shared["loaded_instance_count"], 2);
+        assert_eq!(shared["unloaded_instance_count"], 0);
+        assert_eq!(shared["instance_count"], 2);
+        assert_eq!(
+            shared["instance_ids"],
+            json!([first.instance_id, second_id])
+        );
+        assert_eq!(shared["instance_details"].as_array().unwrap().len(), 2);
+        assert_eq!(shared["catalog_dcc_types"], json!(["houdini"]));
+        assert_eq!(shared["tools"], json!(["inspect"]));
+        assert_eq!(shared["action_count"], 1);
+        assert_eq!(shared["adoption"]["search_hits"], 2);
+        assert_eq!(shared["adoption"]["average_rank"], 1.5);
+
+        let unloaded = SkillCapabilityInput {
+            loaded: false,
+            ..second
+        };
+        let payload = skill_inventory_payload(vec![first, unloaded, catalog], &[], &[], &[], 0, 0);
+        assert_eq!(payload["total"], 1);
+        assert_eq!(payload["partial"], 1);
+        assert_eq!(payload["skills"][0]["load_state"], "partial");
+        assert_eq!(payload["skills"][0]["loaded_instance_count"], 1);
+        assert_eq!(payload["skills"][0]["unloaded_instance_count"], 1);
     }
 
     #[test]

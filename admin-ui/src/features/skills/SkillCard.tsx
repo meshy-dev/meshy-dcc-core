@@ -57,7 +57,7 @@ export function SkillCard({ skill, selected, onOpen, t }: SkillCardProps) {
               <span>{t('skillPaths.metric.actions').toLowerCase()}</span>
             </span>
             <span className="skill-card-stat">
-              <strong>{skill.instances.length}</strong>
+              <strong>{skill.instance_count}</strong>
               <span>{t('skillPaths.table.instances').toLowerCase()}</span>
             </span>
           </div>

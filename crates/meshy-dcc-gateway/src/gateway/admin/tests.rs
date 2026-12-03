@@ -535,6 +535,58 @@ filters:
     }
 
     #[tokio::test]
+    async fn admin_endpoint_aggregates_skill_inventory_from_live_backends() {
+        use crate::gateway::capability::CapabilityRecord;
+
+        let gs = make_gateway_state();
+        gs.capability_index.set_unloaded_records(vec![
+            CapabilityRecord::from_skill_tool("shared-tools", "inspect", "", "houdini", None),
+            CapabilityRecord::from_skill_tool("offline-tools", "preview", "", "houdini", None),
+        ]);
+        let hits = json!([{
+            "skill": "shared-tools",
+            "action": "inspect",
+            "summary": "Inspect the scene",
+            "loaded": true,
+            "has_schema": false
+        }]);
+        let (maya_port, stop_maya) = spawn_search_backend(hits.clone()).await;
+        let (blender_port, stop_blender) = spawn_search_backend(hits).await;
+        let maya = make_service_entry("maya", "127.0.0.1", maya_port, None);
+        let blender = make_service_entry("blender", "127.0.0.1", blender_port, None);
+        let mut ids = [
+            maya.instance_id.to_string(),
+            blender.instance_id.to_string(),
+        ];
+        ids.sort();
+        gs.registry.register(maya).unwrap();
+        gs.registry.register(blender).unwrap();
+        let router =
+            build_gateway_router_with_admin(gs.clone(), Some(AdminState::new(gs)), "/admin");
+
+        let (status, body) = body_json(router, "/admin/api/skills").await;
+        let _ = stop_maya.send(());
+        let _ = stop_blender.send(());
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["total"], 2, "{body}");
+        assert_eq!(body["action_count"], 2);
+        assert_eq!(body["catalog_only"], 1);
+        let offline = &body["skills"][0];
+        assert_eq!(offline["name"], "offline-tools");
+        assert_eq!(offline["instance_count"], 0);
+        assert_eq!(offline["instance_ids"], json!([]));
+        let shared = &body["skills"][1];
+        assert_eq!(shared["name"], "shared-tools");
+        assert_eq!(shared["load_state"], "loaded");
+        assert_eq!(shared["instance_count"], 2);
+        assert_eq!(shared["instance_ids"], json!(ids));
+        assert_eq!(shared["dcc_types"], json!(["blender", "houdini", "maya"]));
+        assert_eq!(shared["catalog_dcc_types"], json!(["houdini"]));
+        assert_eq!(shared["tools"], json!(["inspect"]));
+    }
+
+    #[tokio::test]
     async fn test_admin_skills_refreshes_via_discovery_endpoint_metadata() {
         let gs = make_gateway_state();
         let (discovery_port, stop) = spawn_search_backend(json!([

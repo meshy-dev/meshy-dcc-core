@@ -1001,10 +1001,23 @@ export type SkillLinks = {
   chat?: string | null;
 };
 
+export type SkillLoadState = 'loaded' | 'partial' | 'unloaded' | 'catalog_only';
+
+export type SkillDccState = {
+  dcc_type: string;
+  load_state: SkillLoadState;
+  catalog_available: boolean;
+  loaded_instance_count: number;
+  unloaded_instance_count: number;
+};
+
 export type SkillRow = {
   name: string;
   dcc_type: string;
+  dcc_types: string[];
+  dcc_states: SkillDccState[];
   loaded: boolean;
+  load_state: SkillLoadState;
   action_count: number;
   instance_count: number;
   instances: string[];
@@ -1031,9 +1044,12 @@ export type SkillPayload = {
   total?: number;
   loaded?: number;
   unloaded?: number;
+  partial?: number;
+  catalog_only?: number;
   action_count?: number;
   adoption_scope?: 'gateway_routed';
   health?: {
+    unloaded_skills?: number;
     searched_skills?: number;
     used_skills?: number;
     low_adoption_skills?: number;
@@ -1088,7 +1104,7 @@ export function recordOrNull(value: unknown): Record<string, unknown> | null {
 export function normalizeSkillInstanceRef(raw: unknown, fallbackPrefix = '', fallbackDcc = ''): SkillInstanceRef {
   const o = recordOrNull(raw);
   const id = String(o?.id ?? o?.instance_id ?? fallbackPrefix);
-  const prefix = String(o?.prefix ?? o?.instance_short ?? fallbackPrefix ?? id);
+  const prefix = String(o?.prefix ?? o?.instance_short ?? (fallbackPrefix || id.slice(0, 8)));
   return {
     id,
     prefix,
@@ -1173,12 +1189,27 @@ export function normalizeSkillPathRow(raw: unknown): SkillPathRow {
   };
 }
 
+function normalizeSkillLoadState(value: unknown, fallback: SkillLoadState): SkillLoadState {
+  switch (value) {
+    case 'loaded':
+    case 'partial':
+    case 'unloaded':
+    case 'catalog_only':
+      return value;
+    default:
+      return fallback;
+  }
+}
+
 export function normalizeSkillRow(raw: unknown): SkillRow {
   if (!raw || typeof raw !== 'object') {
     return {
       name: '',
       dcc_type: '',
+      dcc_types: [],
+      dcc_states: [],
       loaded: false,
+      load_state: 'unloaded',
       action_count: 0,
       instance_count: 0,
       instances: [],
@@ -1192,19 +1223,34 @@ export function normalizeSkillRow(raw: unknown): SkillRow {
   const instances = stringList(o.instances);
   const instanceIds = stringList(o.instance_ids);
   const dccType = String(o.dcc_type ?? o.dcc ?? '');
+  const dccTypes = stringList(o.dcc_types);
+  const loadState = normalizeSkillLoadState(o.load_state, o.loaded === true ? 'loaded' : 'unloaded');
+  const dccStates = Array.isArray(o.dcc_states) ? o.dcc_states.flatMap((raw) => {
+    const state = recordOrNull(raw);
+    if (typeof state?.dcc_type !== 'string') return [];
+    return [{
+      dcc_type: state.dcc_type,
+      load_state: normalizeSkillLoadState(state.load_state, 'unloaded'),
+      catalog_available: state.catalog_available === true,
+      loaded_instance_count: Number(state.loaded_instance_count ?? 0),
+      unloaded_instance_count: Number(state.unloaded_instance_count ?? 0),
+    }];
+  }) : [];
   const explicitDetails = Array.isArray(o.instance_details)
     ? o.instance_details.map((item, index) => normalizeSkillInstanceRef(item, instances[index], dccType))
     : [];
-  const instanceDetails = explicitDetails.length > 0
-    ? explicitDetails
-    : instances.map((prefix, index) => ({ id: instanceIds[index] ?? prefix, prefix, dcc_type: dccType }));
+  const instanceDetails = explicitDetails.length ? explicitDetails : (instanceIds.length ? instanceIds : instances)
+    .map((id, index) => ({ id, prefix: instances[index] ?? id.slice(0, 8), dcc_type: dccType }));
   const tools = stringList(o.tools);
   return {
     name: String(o.name ?? ''),
     dcc_type: dccType,
-    loaded: o.loaded === true,
+    dcc_types: dccTypes.length ? dccTypes : dccType ? [dccType] : [],
+    dcc_states: dccStates,
+    loaded: loadState === 'loaded',
+    load_state: loadState,
     action_count: Number(o.action_count ?? tools.length ?? 0),
-    instance_count: Number(o.instance_count ?? instances.length ?? 0),
+    instance_count: Number(o.instance_count ?? instanceDetails.length),
     instances,
     instance_ids: instanceIds,
     instance_details: instanceDetails,

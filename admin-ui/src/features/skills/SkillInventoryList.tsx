@@ -5,6 +5,7 @@ import { type SkillRow } from '../../admin-types';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
 import { deriveAccentColor, deriveBrandingInitial } from './branding';
+import { skillStateLabels } from './skill-load-state';
 import './SkillInventoryList.css';
 
 type Translator = (key: MessageKey, values?: InterpolationValues) => string;
@@ -33,11 +34,11 @@ export function SkillInventoryList({ skills, selected, onOpen, t }: SkillInvento
         <span>{t('action.view')}</span>
       </div>
       {skills.map((skill) => {
-        const selectedRow = selected?.name === skill.name && selected?.dcc_type === skill.dcc_type;
+        const selectedRow = selected?.name === skill.name;
         return (
           <article
-            key={`${skill.dcc_type}-${skill.name}-${skill.loaded ? 'on' : 'off'}`}
-            className={`skill-inventory-row${selectedRow ? ' is-selected' : ''}${skill.loaded ? '' : ' is-unloaded'}`}
+            key={skill.name}
+            className={`skill-inventory-row${selectedRow ? ' is-selected' : ''}${skill.loaded || skill.load_state === 'partial' ? '' : ' is-unloaded'}`}
             data-skill-name={skill.name}
             data-dcc={skill.dcc_type || 'unknown'}
             role="listitem"
@@ -135,11 +136,19 @@ function SkillStateCell({ skill, t }: { skill: SkillRow; t: Translator }) {
 
   return (
     <div className="skill-inventory-state-cell">
-      <Badge variant="outline" className="source-pill" data-dcc={skill.dcc_type || 'unknown'}>
-        {skill.dcc_type || t('common.status.unknown')}
-      </Badge>
+      {skill.dcc_types.map((dcc) => {
+        const state = skill.dcc_states.find((item) => item.dcc_type === dcc);
+        const title = state && [
+          state.load_state === 'catalog_only' ? null : t('skillPaths.dcc.instances', {
+            loaded: state.loaded_instance_count,
+            unloaded: state.unloaded_instance_count,
+          }),
+          state.catalog_available ? t('skillPaths.state.catalogAvailable') : null,
+        ].filter(Boolean).join(' · ');
+        return <Badge key={dcc} variant="outline" className="source-pill" data-dcc={dcc} title={title}>{dcc}</Badge>;
+      })}
       <Badge variant={skill.loaded ? 'default' : 'secondary'}>
-        {skill.loaded ? t('skillPaths.state.loaded') : t('skillPaths.state.unloaded')}
+        {t(skillStateLabels[skill.load_state])}
       </Badge>
       <Badge
         variant={adoptionTone === 'err' ? 'destructive' : adoptionTone === 'muted' ? 'secondary' : 'outline'}
@@ -201,19 +210,19 @@ function SkillToolsCell({ skill, t }: { skill: SkillRow; t: Translator }) {
 }
 
 function SkillInstancesCell({ skill, t }: { skill: SkillRow; t: Translator }) {
-  const instances = skill.instances.slice(0, 3);
-  const overflow = skill.instances.length - instances.length;
+  const instances = skill.instance_details.slice(0, 3);
+  const overflow = skill.instance_count - instances.length;
   return (
     <div className="skill-inventory-instances-cell">
       <span className="skill-inventory-count">
-        <strong>{skill.instances.length}</strong>
+        <strong>{skill.instance_count}</strong>
         {t('skillPaths.table.instances').toLowerCase()}
       </span>
       {instances.length > 0 ? (
         <div className="skill-inventory-instances">
           {instances.map((instance) => (
-            <code key={instance} title={t('skillPaths.label.instance', { id: instance })}>
-              {instance}
+            <code key={instance.id} title={t('skillPaths.label.instance', { id: instance.id })}>
+              {instance.prefix}
             </code>
           ))}
           {overflow > 0 ? <span>+{overflow}</span> : null}

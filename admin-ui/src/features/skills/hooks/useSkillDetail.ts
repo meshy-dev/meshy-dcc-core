@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import {
   normalizeSkillDetailPayload,
   type SkillDetailPayload,
@@ -21,34 +21,45 @@ export function useSkillDetail({ onUpdated, onError }: UseSkillDetailArgs) {
   const [selected, setSelected] = useState<SkillRow | null>(null);
   const [detail, setDetail] = useState<SkillDetailPayload | null>(null);
   const [busy, setBusy] = useState(false);
+  const requestVersion = useRef(0);
 
   const open = useCallback(
     async (skill: SkillRow) => {
+      const version = ++requestVersion.current;
       setSelected(skill);
-      setBusy(true);
       setDetail(null);
+      if (skill.load_state === 'catalog_only') {
+        setBusy(false);
+        return;
+      }
+      setBusy(true);
       try {
         const params = new URLSearchParams({ name: skill.name });
-        if (skill.dcc_type) params.set('dcc_type', skill.dcc_type);
-        const instanceId = skill.instance_details[0]?.id || skill.instance_ids[0];
-        if (instanceId) params.set('instance_id', instanceId);
+        const instance = skill.instance_count === 1 ? skill.instance_details[0] : undefined;
+        const dcc = instance?.dcc_type || skill.dcc_type;
+        if (dcc) params.set('dcc_type', dcc);
+        if (instance?.id) params.set('instance_id', instance.id);
         const payload = await apiJson<SkillDetailPayload>(`/skill-detail?${params.toString()}`);
+        if (version !== requestVersion.current) return;
         setDetail(normalizeSkillDetailPayload(payload));
         onUpdated(skill.name);
       } catch (error) {
+        if (version !== requestVersion.current) return;
         const message = error instanceof Error ? error.message : String(error);
         setDetail({ skill: null, instances: [], error: message });
         onError(error);
       } finally {
-        setBusy(false);
+        if (version === requestVersion.current) setBusy(false);
       }
     },
     [onError, onUpdated],
   );
 
   const close = useCallback(() => {
+    requestVersion.current += 1;
     setSelected(null);
     setDetail(null);
+    setBusy(false);
   }, []);
 
   const reload = useCallback(() => {
