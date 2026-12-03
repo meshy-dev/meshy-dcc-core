@@ -2980,6 +2980,7 @@ dependencies = [
  "meshy-dcc-http-server",
  "meshy-dcc-jsonrpc",
  "meshy-dcc-lifecycle",
+ "meshy-dcc-logging",
  "meshy-dcc-marketplace",
  "meshy-dcc-models",
  "meshy-dcc-sidecar",

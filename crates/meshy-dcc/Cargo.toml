@@ -23,6 +23,7 @@ meshy-dcc-attestation.workspace = true
 meshy-dcc-gateway.workspace = true
 meshy-dcc-gateway-ensure.workspace = true
 meshy-dcc-jsonrpc.workspace = true
+meshy-dcc-logging.workspace = true
 meshy-dcc-http-server.workspace = true
 # Keep the path override: Cargo cannot override inherited workspace default features.
 meshy-dcc-sidecar = { path = "../meshy-dcc-sidecar", default-features = false, features = ["gateway-daemon", "admin"] }

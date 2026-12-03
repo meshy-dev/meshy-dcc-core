@@ -1144,6 +1144,9 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 if daemon.restart {
                     meshy_dcc_sidecar::gateway_daemon::restart_gateway(&daemon).await?;
                 } else {
+                    // The login item keeps this process in the foreground and
+                    // sends stderr to its log file.
+                    meshy_dcc_logging::init_logging_with_default("info");
                     meshy_dcc_sidecar::gateway_daemon::run(daemon).await?;
                 }
                 return Ok(());
