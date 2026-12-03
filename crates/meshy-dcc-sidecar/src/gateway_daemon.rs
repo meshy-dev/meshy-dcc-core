@@ -1095,8 +1095,9 @@ mod tests {
         );
     }
 
-    /// A host whose MCP endpoint answers `delay` after a call reaches it.
-    /// The returned `Notify` fires once the host has the call.
+    /// A host whose MCP endpoint answers the test's `ping` `delay` after it
+    /// arrives. The returned `Notify` fires once the host has the ping. Other
+    /// requests, such as the gateway's own `tools/list`, are answered at once.
     async fn spawn_slow_host(
         delay: std::time::Duration,
     ) -> (u16, std::sync::Arc<tokio::sync::Notify>) {
@@ -1111,9 +1112,14 @@ mod tests {
             )
             .route(
                 "/mcp",
-                axum::routing::post(move || {
+                axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
                     let notify = notify.clone();
                     async move {
+                        if request["method"] != "ping" {
+                            return axum::Json(
+                                json!({"jsonrpc": "2.0", "id": request["id"], "result": {"tools": []}}),
+                            );
+                        }
                         notify.notify_one();
                         tokio::time::sleep(delay).await;
                         axum::Json(json!({"jsonrpc": "2.0", "id": 1, "result": {"done": true}}))

@@ -1,5 +1,6 @@
 use super::rest_impl_tests::{CaptureSink, policy_record, response_json, test_gateway_state};
 use super::*;
+use meshy_dcc_transport::discovery::types::ServiceEntry;
 use std::sync::Arc;
 
 async fn seed_call_backend(

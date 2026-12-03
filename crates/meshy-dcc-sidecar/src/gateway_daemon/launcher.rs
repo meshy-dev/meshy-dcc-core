@@ -11,6 +11,10 @@ use serde_json::Value;
 const GATEWAY_SENTINEL_STALE_SECS: u64 = 30;
 const GATEWAY_TAKEOVER_WAIT_SECS: u64 = 20;
 const RESIDENT_GATEWAY_PROBE_TIMEOUT_MS: u64 = 800;
+/// How long a challenger that got no answer to its yield watches for the
+/// resident to stop. A resident of an older version may wait on the registry
+/// lock (2 s by default) before it stops accepting.
+const LOST_YIELD_WAIT_SECS: u64 = 6;
 pub const AUTO_ENSURE_GATEWAY_IDLE_TIMEOUT_SECS: u64 =
     meshy_dcc_gateway::gateway::idle_timeout::AUTO_ENSURE_DEFAULT;
 
@@ -57,8 +61,10 @@ pub async fn ensure_gateway_running(opts: &EnsureGatewayOptions) -> anyhow::Resu
     let lock_path = opts.registry_dir.join("gateway-launch.lock");
     let mut launch = None;
     match ensure::acquire_launch_lock(&lock_path) {
-        Ok(_lock) => {
+        Ok(lock) => {
             if ensure::gateway_health_ok(&opts.host, opts.port).await {
+                // A takeover launches its replacement under this lock itself.
+                drop(lock);
                 try_version_takeover(opts).await?;
                 return Ok(());
             }
@@ -73,7 +79,14 @@ pub async fn ensure_gateway_running(opts: &EnsureGatewayOptions) -> anyhow::Resu
         Err(err) => return Err(err).with_context(|| format!("creating {}", lock_path.display())),
     }
 
-    wait_gateway_ready(opts, &lock_path, launch.as_ref(), started).await
+    wait_gateway_ready(
+        opts,
+        &lock_path,
+        launch.as_ref(),
+        started,
+        Duration::from_secs(ensure::resolve_ensure_timeout_secs(0)),
+    )
+    .await
 }
 
 // ── Version takeover ───────────────────────────────────────────────────────
@@ -174,6 +187,20 @@ async fn try_direct_gateway_takeover(
     opts: &EnsureGatewayOptions,
     crate_version: &str,
 ) -> anyhow::Result<()> {
+    direct_gateway_takeover(opts, crate_version, spawn_gateway_with_lock).await
+}
+
+/// [`try_direct_gateway_takeover`] with the replacement launch passed in, so
+/// tests can tell whether a replacement is started.
+async fn direct_gateway_takeover<'a, F, Fut>(
+    opts: &'a EnsureGatewayOptions,
+    crate_version: &str,
+    spawn_replacement: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce(&'a EnsureGatewayOptions) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>> + 'a,
+{
     let Some(resident_version) = probe_resident_gateway_version(&opts.host, opts.port).await else {
         tracing::debug!(
             host = %opts.host,
@@ -200,30 +227,33 @@ async fn try_direct_gateway_takeover(
         "sidecar is newer than resident gateway without a local sentinel; requesting direct yield"
     );
 
-    if !request_gateway_yield(&opts.host, opts.port, crate_version).await {
-        tracing::warn!(
-            host = %opts.host,
-            port = opts.port,
-            "resident gateway did not accept direct yield request; continuing with existing gateway"
-        );
-        return Ok(());
-    }
+    let wait_secs = match request_gateway_yield(&opts.host, opts.port, crate_version).await {
+        YieldAnswer::Accepted => GATEWAY_TAKEOVER_WAIT_SECS,
+        YieldAnswer::Refused => {
+            tracing::warn!(
+                host = %opts.host,
+                port = opts.port,
+                "resident gateway refused direct yield request; continuing with existing gateway"
+            );
+            return Ok(());
+        }
+        YieldAnswer::Unknown => LOST_YIELD_WAIT_SECS,
+    };
 
-    if wait_for_gateway_down(
-        &opts.host,
-        opts.port,
-        Duration::from_secs(GATEWAY_TAKEOVER_WAIT_SECS),
-    )
-    .await
-    {
+    // A lost answer may have stopped the resident. A connection refusal tells
+    // us the listener closed; a slow health response alone does not.
+    if wait_for_port_closed(&opts.host, opts.port, Duration::from_secs(wait_secs)).await {
         tracing::info!("resident gateway yielded — spawning new gateway");
-        return spawn_gateway_with_lock(opts).await;
+        return spawn_replacement(opts).await;
     }
 
-    tracing::warn!(
-        timeout_secs = GATEWAY_TAKEOVER_WAIT_SECS,
-        "resident gateway accepted yield but did not exit within timeout; continuing with existing gateway"
+    anyhow::ensure!(
+        ensure::gateway_health_ok(&opts.host, opts.port).await,
+        "no healthy gateway at {}:{} after direct yield request",
+        opts.host,
+        opts.port
     );
+    tracing::debug!("a healthy gateway is still serving after the direct yield request");
     Ok(())
 }
 
@@ -253,7 +283,18 @@ fn resident_gateway_version_from_admin_health(body: &Value) -> Option<&str> {
         .filter(|value| !value.is_empty())
 }
 
-async fn request_gateway_yield(host: &str, port: u16, crate_version: &str) -> bool {
+/// What a resident gateway made of a yield request.
+#[derive(Debug, PartialEq, Eq)]
+enum YieldAnswer {
+    Accepted,
+    /// The resident rejected the request.
+    Refused,
+    /// No answer: a timeout or a connection error, after which the resident
+    /// may or may not be stepping down.
+    Unknown,
+}
+
+async fn request_gateway_yield(host: &str, port: u16, crate_version: &str) -> YieldAnswer {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
         .build()
@@ -261,7 +302,7 @@ async fn request_gateway_yield(host: &str, port: u16, crate_version: &str) -> bo
         Ok(client) => client,
         Err(err) => {
             tracing::warn!(error = %err, "failed to build HTTP client for gateway yield");
-            return false;
+            return YieldAnswer::Unknown;
         }
     };
 
@@ -277,12 +318,36 @@ async fn request_gateway_yield(host: &str, port: u16, crate_version: &str) -> bo
     {
         Ok(response) => response,
         Err(err) => {
-            tracing::debug!(error = %err, "gateway yield request failed");
-            return false;
+            tracing::debug!(error = %err, "gateway yield request got no answer");
+            return YieldAnswer::Unknown;
         }
     };
 
-    response.status().is_success()
+    if response.status().is_success() {
+        YieldAnswer::Accepted
+    } else if response.status().is_client_error() {
+        YieldAnswer::Refused
+    } else {
+        YieldAnswer::Unknown
+    }
+}
+
+/// Whether `host:port` refuses connections within `timeout`. A refusal is the
+/// only proof that nothing serves there: a busy resident times out instead.
+async fn wait_for_port_closed(host: &str, port: u16, timeout: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let connect = tokio::net::TcpStream::connect((host, port));
+        if let Ok(Err(err)) = tokio::time::timeout(Duration::from_millis(500), connect).await
+            && err.kind() == std::io::ErrorKind::ConnectionRefused
+        {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 }
 
 async fn wait_for_gateway_down(host: &str, port: u16, timeout: Duration) -> bool {
@@ -319,7 +384,22 @@ async fn spawn_gateway_with_lock(opts: &EnsureGatewayOptions) -> anyhow::Result<
         }
         Err(err) => return Err(err).with_context(|| format!("creating {}", lock_path.display())),
     }
-    wait_gateway_ready(opts, &lock_path, launch.as_ref(), started).await
+    wait_gateway_ready(
+        opts,
+        &lock_path,
+        launch.as_ref(),
+        started,
+        takeover_ready_timeout(),
+    )
+    .await
+}
+
+fn takeover_ready_timeout() -> Duration {
+    // A closed listener can still hold the port in TIME_WAIT. Give the
+    // replacement daemon time to finish its exclusive-bind retries.
+    Duration::from_secs(ensure::resolve_ensure_timeout_secs(
+        super::CONTEST_PORT_SECS + ensure::DEFAULT_ENSURE_TIMEOUT_SECS,
+    ))
 }
 
 async fn wait_gateway_ready(
@@ -327,11 +407,12 @@ async fn wait_gateway_ready(
     lock_path: &Path,
     launch: Option<&ensure::GatewayLaunchArtifacts>,
     started: Instant,
+    timeout: Duration,
 ) -> anyhow::Result<()> {
     ensure::wait_gateway_ready_with_diagnostics(
         &opts.host,
         opts.port,
-        Duration::from_secs(ensure::resolve_ensure_timeout_secs(0)),
+        timeout,
         ensure::GatewayReadyDiagnostics {
             registry_dir: Some(&opts.registry_dir),
             launch_lock: Some(lock_path),
@@ -480,6 +561,190 @@ mod tests {
         let _ = server.await;
     }
 
+    /// How a resident gateway of an older version answers a yield.
+    #[derive(Clone, Copy)]
+    enum ResidentAnswer {
+        /// Answers 409 at once and keeps serving.
+        Refuse,
+        /// Stops accepting at once, but answers only after the challenger
+        /// gave up waiting.
+        StopThenAnswerLate,
+        /// Keeps serving and answers only after the challenger gave up.
+        AnswerLate,
+    }
+
+    /// Start a resident gateway that reports version 0.0.1 and has no
+    /// sentinel in the challenger's registry; returns its port.
+    async fn spawn_resident(answer: ResidentAnswer) -> u16 {
+        use axum::Json;
+        use axum::http::StatusCode;
+        use axum::routing::{get, post};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let stop_tx = std::sync::Arc::new(stop_tx);
+        let app = axum::Router::new()
+            .route(
+                "/health",
+                get(|| async { Json(serde_json::json!({"ok": true})) }),
+            )
+            .route(
+                "/admin/api/health",
+                get(|| async { Json(serde_json::json!({"version": "0.0.1"})) }),
+            )
+            .route(
+                "/gateway/yield",
+                post(move || {
+                    let stop_tx = stop_tx.clone();
+                    async move {
+                        if matches!(answer, ResidentAnswer::StopThenAnswerLate) {
+                            let _ = stop_tx.send(true);
+                        }
+                        if !matches!(answer, ResidentAnswer::Refuse) {
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                        }
+                        match answer {
+                            ResidentAnswer::StopThenAnswerLate => (
+                                StatusCode::OK,
+                                Json(serde_json::json!({"ok": true, "handoff": true})),
+                            ),
+                            ResidentAnswer::Refuse | ResidentAnswer::AnswerLate => {
+                                (StatusCode::CONFLICT, Json(serde_json::json!({"ok": false})))
+                            }
+                        }
+                    }
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop_rx.wait_for(|stopped| *stopped).await;
+                })
+                .await;
+        });
+        port
+    }
+
+    /// Run a direct takeover of the gateway on `port`; returns whether it
+    /// started a replacement.
+    async fn direct_takeover(port: u16) -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = takeover_options(port, dir.path());
+        let mut spawned = false;
+        direct_gateway_takeover(&opts, "999.0.0", |_| async {
+            spawned = true;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        spawned
+    }
+
+    fn takeover_options(port: u16, registry_dir: &Path) -> EnsureGatewayOptions {
+        EnsureGatewayOptions {
+            host: "127.0.0.1".to_string(),
+            port,
+            name: None,
+            registry_dir: registry_dir.to_path_buf(),
+            remote_host: "127.0.0.1".to_string(),
+            remote_port: 0,
+            crate_version: Some("999.0.0".to_string()),
+            adapter_version: None,
+            adapter_dcc: None,
+            gateway_idle_timeout_secs: 30,
+        }
+    }
+
+    #[cfg(feature = "admin")]
+    #[tokio::test]
+    async fn direct_takeover_leaves_a_healthy_replacement_while_resident_registry_is_locked() {
+        use meshy_dcc_gateway::gateway::{AdminPersistConfig, GatewayConfig, GatewayRunner};
+
+        let resident_dir = tempfile::tempdir().unwrap();
+        let challenger_dir = tempfile::tempdir().unwrap();
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        drop(socket);
+
+        let gateway_config = |dir: &Path, version: &str| GatewayConfig {
+            gateway_port: port,
+            registry_dir: Some(dir.to_path_buf()),
+            server_version: version.to_string(),
+            gateway_persist: true,
+            challenger_poll_interval_secs: 1,
+            admin_persist: AdminPersistConfig {
+                sqlite_path: Some(dir.join("admin.sqlite")),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let resident = GatewayRunner::new(gateway_config(resident_dir.path(), "0.0.1")).unwrap();
+        let mut resident_outcome = resident.run_election().await.unwrap();
+        assert!(resident_outcome.is_gateway);
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(resident_dir.path().join("services.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+
+        let opts = takeover_options(port, challenger_dir.path());
+        let replacement =
+            GatewayRunner::new(gateway_config(&opts.registry_dir, "999.0.0")).unwrap();
+        let mut replacement_outcome = None;
+        direct_gateway_takeover(&opts, "999.0.0", |_| async {
+            replacement_outcome = Some(replacement.run_election().await.unwrap());
+            ensure::wait_gateway_ready(&opts.host, opts.port, takeover_ready_timeout()).await
+        })
+        .await
+        .unwrap();
+        assert!(ensure::gateway_health_ok(&opts.host, opts.port).await);
+        assert_eq!(
+            probe_resident_gateway_version(&opts.host, opts.port)
+                .await
+                .as_deref(),
+            Some("999.0.0")
+        );
+
+        lock.unlock().unwrap();
+        resident_outcome.wait_stopped().await;
+        let mut outcome = replacement_outcome.unwrap();
+        if let Some(challenger) = outcome.challenger_abort.take() {
+            challenger.abort();
+        }
+        outcome.stop_gateway().await;
+    }
+
+    /// The answer to a yield can be lost (a timeout, a dropped connection)
+    /// after the resident has started stepping down. The challenger then
+    /// finds the resident down and starts the replacement.
+    #[tokio::test]
+    async fn direct_takeover_replaces_a_resident_whose_yield_answer_is_lost() {
+        let port = spawn_resident(ResidentAnswer::StopThenAnswerLate).await;
+        assert!(
+            direct_takeover(port).await,
+            "a resident that stopped must get a replacement"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_takeover_keeps_a_resident_that_refuses() {
+        let port = spawn_resident(ResidentAnswer::Refuse).await;
+        assert!(!direct_takeover(port).await);
+        assert!(ensure::gateway_health_ok("127.0.0.1", port).await);
+    }
+
+    /// A lost answer from a resident that is still serving starts nothing:
+    /// a second gateway would fight it for the port.
+    #[tokio::test]
+    async fn direct_takeover_keeps_a_resident_still_serving_after_a_lost_answer() {
+        let port = spawn_resident(ResidentAnswer::AnswerLate).await;
+        assert!(!direct_takeover(port).await);
+        assert!(ensure::gateway_health_ok("127.0.0.1", port).await);
+    }
+
     #[tokio::test]
     async fn direct_yield_request_sends_challenger_version() {
         use std::sync::{Arc, Mutex};
@@ -508,7 +773,10 @@ mod tests {
                 .unwrap();
         });
 
-        assert!(request_gateway_yield("127.0.0.1", port, "0.19.17").await);
+        assert_eq!(
+            request_gateway_yield("127.0.0.1", port, "0.19.17").await,
+            YieldAnswer::Accepted
+        );
 
         let body = seen
             .lock()

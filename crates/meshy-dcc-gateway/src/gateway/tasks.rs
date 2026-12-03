@@ -1211,6 +1211,9 @@ pub(crate) async fn start_gateway_tasks(
     #[cfg(not(feature = "admin"))]
     let gw_router = build_gateway_router(gw_state);
 
+    // The yield handler must only mark this listener's own registration.
+    let gw_router = gw_router.layer(axum::Extension(sentinel_key));
+
     #[cfg(feature = "prometheus")]
     let gw_router = super::metrics::attach_gateway_metrics_route(gw_router);
 

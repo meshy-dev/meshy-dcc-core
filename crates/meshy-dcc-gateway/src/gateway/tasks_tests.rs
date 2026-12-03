@@ -39,8 +39,9 @@ async fn start_gateway(dir: &std::path::Path) -> (GatewayRunner, ElectionOutcome
     (runner, outcome, port)
 }
 
-/// A host whose MCP endpoint answers `delay` after the request arrives.
-/// The returned `Notify` fires once the host has the request.
+/// A host whose MCP endpoint answers the test's `ping` `delay` after it
+/// arrives. The returned `Notify` fires once the host has the ping. Other
+/// requests, such as the gateway's own `tools/list`, are answered at once.
 async fn spawn_slow_host(delay: Duration) -> (u16, Arc<Notify>) {
     let received = Arc::new(Notify::new());
     let notify = received.clone();
@@ -52,9 +53,14 @@ async fn spawn_slow_host(delay: Duration) -> (u16, Arc<Notify>) {
         .route("/health", get(|| async { Json(json!({"ok": true})) }))
         .route(
             "/mcp",
-            post(move || {
+            post(move |Json(request): Json<serde_json::Value>| {
                 let notify = notify.clone();
                 async move {
+                    if request["method"] != "ping" {
+                        return Json(
+                            json!({"jsonrpc": "2.0", "id": request["id"], "result": {"tools": []}}),
+                        );
+                    }
                     notify.notify_one();
                     tokio::time::sleep(delay).await;
                     Json(json!({"jsonrpc": "2.0", "id": 1, "result": {"done": true}}))
@@ -166,6 +172,39 @@ async fn yield_waits_for_an_in_flight_call_to_finish() {
         .await
         .expect("the gateway must stop once the call is answered")
         .unwrap();
+}
+
+/// A challenger gives up on a yield after 2 s and then keeps the resident.
+/// The gateway answers at once, even while another process holds the
+/// registry lock that the handoff announcement writes through, and stops.
+#[tokio::test]
+async fn yield_is_answered_while_the_registry_is_locked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_runner, mut outcome, port) = start_gateway(dir.path()).await;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.path().join("services.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+
+    let response = reqwest::Client::builder()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .unwrap()
+        .post(format!("http://127.0.0.1:{port}/gateway/yield"))
+        .json(&json!({"challenger_version": "999.0.0", "reason": "test"}))
+        .send()
+        .await
+        .expect("the yield must be answered without waiting for the registry");
+    assert!(response.status().is_success());
+    let supervisor = outcome.gateway_supervisor.take().unwrap();
+    tokio::time::timeout(DRAIN_GRACE + Duration::from_secs(3), supervisor)
+        .await
+        .expect("the gateway must stop after accepting the yield")
+        .unwrap();
+    lock.unlock().unwrap();
 }
 
 /// Stopping the gateway role, as `gateway stop` and `gateway restart` do to
