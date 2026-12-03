@@ -369,6 +369,59 @@ def test_build_catalog_entry_rejects_fields_of_the_wrong_shape(skill_md: dict, f
         _build_entry(skill_md)
 
 
+@pytest.mark.parametrize(
+    ("meta", "field", "message"),
+    [
+        pytest.param(
+            {"dcc": "maya\nblender\n"},
+            "metadata.meshy-dcc.dcc",
+            "spans several lines",
+            id="dcc-string-with-a-line-break",
+        ),
+        pytest.param(
+            {"dcc": ["maya\nblender"]}, "metadata.meshy-dcc.dcc", "spans several lines", id="dcc-item-with-a-line-break"
+        ),
+        pytest.param(
+            {"tags": "low poly\nrigging"}, "metadata.meshy-dcc.tags", "spans several lines", id="tags-with-a-line-break"
+        ),
+        pytest.param({"dcc": "maya blender"}, "metadata.meshy-dcc.dcc", "contains spaces", id="dcc-with-a-space"),
+        pytest.param(
+            {"dcc": ["maya", "3ds\tmax"]}, "metadata.meshy-dcc.dcc", "contains spaces", id="dcc-item-with-a-tab"
+        ),
+    ],
+)
+def test_build_catalog_entry_rejects_list_entries_that_are_not_one_name(meta: dict, field: str, message: str) -> None:
+    """A block scalar under `dcc` or `tags` must not land in the catalog as one multi-line entry."""
+    with pytest.raises(ValueError, match=f"SKILL.md field '{field}'.*{message}"):
+        _build_entry({"name": "skill", "description": "d", "metadata": {"meshy-dcc": meta}})
+
+
+def test_build_catalog_entry_keeps_tags_with_spaces() -> None:
+    entry = _build_entry(
+        {"name": "skill", "description": "d", "metadata": {"meshy-dcc": {"tags": ["low poly", "rigging"]}}}
+    )
+
+    assert entry["tags"] == ["low poly", "rigging"]
+
+
+@pytest.mark.parametrize(
+    ("frontmatter", "field"),
+    [
+        pytest.param("dcc: |\n      maya\n      blender\n", "metadata.meshy-dcc.dcc", id="dcc-literal"),
+        pytest.param("dcc: >-\n      maya\n      blender\n", "metadata.meshy-dcc.dcc", id="dcc-folded"),
+        pytest.param("tags: |-\n      low poly\n      rigging\n", "metadata.meshy-dcc.tags", id="tags-literal"),
+    ],
+)
+def test_block_scalar_list_fields_fail_to_publish(tmp_path: Path, frontmatter: str, field: str) -> None:
+    path = _write_skill_md(
+        tmp_path / "ext",
+        "---\nname: block-list\ndescription: d\nmetadata:\n  meshy-dcc:\n    " + frontmatter + "---\n",
+    )
+
+    with pytest.raises(ValueError, match=f"SKILL.md field '{field}'"):
+        _build_entry(_PUBLISH._parse_skill_md(path))
+
+
 def test_build_catalog_entry_trims_and_deduplicates_list_fields() -> None:
     """Empty or repeated DCC names would make the entry uninstallable or invalid."""
     skill_md = {

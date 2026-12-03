@@ -535,6 +535,19 @@ def test_nested_blocks(text: str, expected: dict) -> None:
         pytest.param("description: |2\n  text\n", "block scalar header '|2'", id="literal-indent-indicator"),
         pytest.param("description: >2-\n  text\n", "block scalar header '>2-'", id="folded-indent-indicator"),
         pytest.param("description: |\n  a\n\tb\n", "mixes tabs and spaces differently", id="literal-mixed-lead"),
+        # YAML indents with spaces only: a tab after the first line's spaces is
+        # text, not indentation, so it is rejected rather than dropped.
+        pytest.param("d: |\n  \tfoo\n  \tbar\n", "spaces followed by a tab", id="literal-clip-first-line-space-tab"),
+        pytest.param("d: |-\n  \tfoo\n  \tbar\n", "spaces followed by a tab", id="literal-strip-first-line-space-tab"),
+        pytest.param("d: >\n  \tfoo\n  \tbar\n", "spaces followed by a tab", id="folded-clip-first-line-space-tab"),
+        pytest.param("d: >-\n  \tfoo\n  \tbar\n", "spaces followed by a tab", id="folded-strip-first-line-space-tab"),
+        pytest.param(
+            "d: |\n  \tfoo\n  # bar\nname: x\n",
+            "spaces followed by a tab",
+            id="space-tab-first-line-does-not-swallow-a-hash-line",
+        ),
+        pytest.param('"k":v\n', "expected ':' after the quoted key", id="quoted-key-colon-without-space"),
+        pytest.param("'k':v\n", "expected ':' after the quoted key", id="single-quoted-key-colon-without-space"),
         pytest.param("tags:\n  - >-\n    hello\n", "block scalars in list items", id="block-scalar-list-item"),
         pytest.param("tags: [&a maya, *a]\n", "anchors, aliases and tags", id="flow-anchor-and-alias"),
         pytest.param("dcc: [!!str maya]\n", "anchors, aliases and tags", id="flow-tag"),

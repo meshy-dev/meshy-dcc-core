@@ -262,6 +262,13 @@ def _join_block_scalar(lines: list[tuple[int, int, str] | None], literal: bool, 
     """
     first = next((entry for entry in lines if entry is not None), None)
     lead = first[2][: len(first[2]) - len(first[2].lstrip(" \t"))] if first else ""
+    # YAML indents with spaces only, so a tab after the first line's spaces is
+    # text, not indentation. Guessing either way changes the text silently.
+    if " \t" in lead:
+        raise ValueError(
+            f"line {first[0]}: this block scalar line is indented with spaces followed by a tab: "
+            f"{first[2].strip()!r}; indent with spaces only"
+        )
     text = ""
     breaks = 0
     previous_spaced: bool | None = None
@@ -464,11 +471,14 @@ def _text_field(value: Any, field: str, single_line: bool = False) -> str | None
     raise ValueError(f"SKILL.md field '{field}' must be a single value, not {type(value).__name__}")
 
 
-def _text_list_field(value: Any, field: str) -> list[str]:
+def _text_list_field(value: Any, field: str, allow_spaces: bool = True) -> list[str]:
     """Return a frontmatter field written as a list or a comma-separated string.
 
     Items are trimmed, and empty or repeated ones dropped: the catalog requires
     unique items, and an empty DCC name would fail every install of the entry.
+    An item that spans several lines (a block scalar under the field) is
+    rejected, and so is one with spaces unless ``allow_spaces``: a DCC name
+    has none, while a tag such as ``low poly`` may.
     """
     if isinstance(value, str):
         items = value.split(",")
@@ -476,7 +486,13 @@ def _text_list_field(value: Any, field: str) -> list[str]:
         items = value
     else:
         raise ValueError(f"SKILL.md field '{field}' must be a list of strings or a comma-separated string")
-    return list(dict.fromkeys(item.strip() for item in items if item.strip()))
+    cleaned = list(dict.fromkeys(item.strip() for item in items if item.strip()))
+    for item in cleaned:
+        if "\n" in item:
+            raise ValueError(f"SKILL.md field '{field}' has an entry that spans several lines: {item!r}")
+        if not allow_spaces and any(ch.isspace() for ch in item):
+            raise ValueError(f"SKILL.md field '{field}' has an entry that contains spaces: {item!r}")
+    return cleaned
 
 
 def _mapping_field(value: Any, field: str) -> dict[str, Any]:
@@ -522,7 +538,9 @@ def _build_catalog_entry(
 
     # DCC targets from metadata.meshy-dcc.dcc
     dcc_raw = meshy_dcc_meta.get("dcc", "python")
-    dcc_targets = ["python"] if dcc_raw is None else _text_list_field(dcc_raw, "metadata.meshy-dcc.dcc")
+    dcc_targets = (
+        ["python"] if dcc_raw is None else _text_list_field(dcc_raw, "metadata.meshy-dcc.dcc", allow_spaces=False)
+    )
 
     # Version: CLI override > metadata > None
     entry_version = version or _text_field(
