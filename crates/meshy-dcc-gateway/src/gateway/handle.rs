@@ -193,13 +193,26 @@ impl ElectionOutcome {
     /// [`DRAIN_GRACE`](super::idle_timeout::DRAIN_GRACE) to finish before
     /// the role is aborted. The sentinel is left to the caller.
     pub async fn stop_gateway(&mut self) {
+        self.signal_stop();
+        self.wait_stopped().await;
+    }
+
+    /// Start stopping the gateway role without waiting: its listeners stop
+    /// accepting at once. [`Self::wait_stopped`] waits for the drain.
+    pub fn signal_stop(&mut self) {
         if let Some(yield_tx) = self.gateway_yield.take() {
             let _ = yield_tx.send(true);
         }
+    }
+
+    /// Wait for a gateway role told to stop to drain, then abort it.
+    pub async fn wait_stopped(&mut self) {
         if let Some(supervisor) = self.gateway_supervisor.take() {
-            // The supervisor bounds the drain itself; the extra second
-            // covers its teardown.
-            let bound = super::idle_timeout::DRAIN_GRACE + Duration::from_secs(1);
+            // The supervisor bounds the drain and the release of the
+            // connections itself; the extra second covers its teardown.
+            let bound = super::idle_timeout::DRAIN_GRACE
+                + super::idle_timeout::CONNECTION_RELEASE
+                + Duration::from_secs(1);
             let _ = tokio::time::timeout(bound, supervisor).await;
         }
         if let Some(abort) = self.gateway_abort.take() {

@@ -1,5 +1,6 @@
 use super::*;
 
+mod connections;
 mod health;
 #[cfg(feature = "prometheus")]
 mod metrics;
@@ -1228,13 +1229,17 @@ pub(crate) async fn start_gateway_tasks(
         );
     }
 
+    // Both listeners accept through `connections`, so the supervisor can
+    // close what they accepted once the drain window ends.
+    let mut connections = connections::Connections::new();
+    let local_listener = connections.listener(listener);
     let local_yield_rx = yield_rx.clone();
     let local_router = gw_router.clone();
     let gw_handle = tokio::spawn(async move {
         use std::net::SocketAddr;
 
         axum::serve(
-            listener,
+            local_listener,
             local_router.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .with_graceful_shutdown(async move {
@@ -1255,6 +1260,7 @@ pub(crate) async fn start_gateway_tasks(
 
     let remote_handle = remote_listener
         .map(|remote_listener| {
+            let remote_listener = connections.listener(remote_listener);
             let mut remote_yield_rx = yield_rx.clone();
             let remote_router = gw_router.clone();
             tokio::spawn(async move {
@@ -1363,7 +1369,17 @@ pub(crate) async fn start_gateway_tasks(
             _ = listeners.wait_all() => {}
             _ = task_group.wait_all() => {}
         }
-        // Dropping the groups aborts whatever is still running.
+        // axum keeps each connection on a task of its own, which aborting a
+        // listener does not reach. Close them, stop the listeners and wait
+        // for the sockets, so a gateway that stays in its process neither
+        // keeps streaming nor holds the port from a successor. An aborted
+        // supervisor drops `connections`, which closes them as well.
+        connections.close();
+        drop(listeners);
+        if !connections.released(idle_timeout::CONNECTION_RELEASE).await {
+            tracing::warn!("gateway connections still open after closing them");
+        }
+        // Dropping the task group aborts whatever is still running.
     });
 
     // ── Post-spawn self-probe (issue #303) ────────────────────────────────

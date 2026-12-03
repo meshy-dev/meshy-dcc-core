@@ -43,7 +43,7 @@ pub const FIRST_BACKEND_GRACE: Duration = Duration::from_secs(600);
 pub const IDLE_POLL: Duration = Duration::from_secs(5);
 
 /// How long a stopping gateway lets in-flight requests finish before it
-/// aborts its listeners.
+/// closes the connections still open.
 ///
 /// The listeners stop accepting at once; this only bounds the wait for
 /// requests already accepted, and a call that needs longer is still cut off.
@@ -53,6 +53,10 @@ pub const IDLE_POLL: Duration = Duration::from_secs(5);
 /// `gateway restart` wait for the old gateway. Those drain on Unix, where they
 /// send the daemon a termination signal; on Windows they end the process.
 pub const DRAIN_GRACE: Duration = Duration::from_secs(5);
+
+/// How long a stopping gateway waits for the connections it closed after the
+/// drain window to release their sockets.
+pub const CONNECTION_RELEASE: Duration = Duration::from_secs(1);
 
 #[cfg(test)]
 mod tests {
@@ -72,6 +76,6 @@ mod tests {
     #[test]
     fn drain_window_is_bounded_and_short() {
         assert!(DRAIN_GRACE > Duration::ZERO);
-        assert!(DRAIN_GRACE < Duration::from_secs(10));
+        assert!(DRAIN_GRACE + CONNECTION_RELEASE < Duration::from_secs(10));
     }
 }

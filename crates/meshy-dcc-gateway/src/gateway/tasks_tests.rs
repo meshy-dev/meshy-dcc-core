@@ -83,6 +83,15 @@ async fn call_through_gateway(port: u16, instance_id: uuid::Uuid) -> reqwest::Re
         .await
 }
 
+/// Whether `stream` ends (EOF or a connection error) within `within`.
+async fn stream_ends(stream: &mut reqwest::Response, within: Duration) -> bool {
+    tokio::time::timeout(within, async {
+        while let Ok(Some(_)) = stream.chunk().await {}
+    })
+    .await
+    .is_ok()
+}
+
 /// Ask the gateway to step down the way a newer gateway does.
 async fn request_yield(port: u16) -> reqwest::Response {
     reqwest::Client::new()
@@ -204,12 +213,13 @@ async fn stopping_the_gateway_answers_an_in_flight_call_before_exit() {
 }
 
 /// A connection that never finishes (an open event stream) holds shutdown
-/// for the drain window at most; then the listeners are aborted.
+/// for the drain window at most; then it is closed, although the runtime and
+/// the client are still there.
 #[tokio::test]
 async fn drain_window_bounds_a_connection_that_never_ends() {
     let dir = tempfile::tempdir().unwrap();
     let (_runner, mut outcome, port) = start_gateway(dir.path()).await;
-    let stream = open_event_stream(port).await;
+    let mut stream = open_event_stream(port).await;
 
     assert!(request_yield(port).await.status().is_success());
     let supervisor = outcome.gateway_supervisor.take().unwrap();
@@ -224,7 +234,44 @@ async fn drain_window_bounds_a_connection_that_never_ends() {
         .expect("the drain window must bound shutdown")
         .unwrap();
     assert!(!accepts_connections(port).await);
-    drop(stream);
+    assert!(
+        stream_ends(&mut stream, Duration::from_secs(1)).await,
+        "the event stream must be closed once the drain window ends"
+    );
+}
+
+/// A gateway that stays in its process after a yield (one embedded in a
+/// host) closes the connections it still holds, so a successor can bind the
+/// port exclusively while the old runtime and the client are still there.
+#[tokio::test]
+async fn a_gateway_that_yields_in_process_frees_its_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let runner = GatewayRunner::new(gateway_config(dir.path(), port)).unwrap();
+    let mut outcome = runner.run_election().await.unwrap();
+    assert!(outcome.is_gateway, "a free port must win the election");
+    let mut stream = open_event_stream(port).await;
+
+    // The yield a newer gateway asks for, without an HTTP request of its own
+    // whose server-side close would hold the port in TIME_WAIT.
+    let _ = outcome.gateway_yield.as_ref().unwrap().send(true);
+    let supervisor = outcome.gateway_supervisor.take().unwrap();
+    tokio::time::timeout(DRAIN_GRACE + Duration::from_secs(3), supervisor)
+        .await
+        .expect("the drain window must bound shutdown")
+        .unwrap();
+    assert!(
+        stream_ends(&mut stream, Duration::from_secs(1)).await,
+        "the event stream must be closed once the drain window ends"
+    );
+
+    let successor = GatewayRunner::new(gateway_config(dir.path(), port)).unwrap();
+    let mut next = successor.run_election().await.unwrap();
+    assert!(next.is_gateway, "a successor must bind the freed port");
+    next.stop_gateway().await;
+    if let Some(challenger) = next.challenger_abort.take() {
+        challenger.abort();
+    }
 }
 
 /// Dropping the handle is a hard stop: the listeners go at once, even with a

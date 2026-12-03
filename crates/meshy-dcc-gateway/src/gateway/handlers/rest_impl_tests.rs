@@ -1328,6 +1328,44 @@ async fn gateway_yield_broadcasts_handoff_and_marks_sentinel_shutting_down() {
     );
 }
 
+/// A yield stops the listeners before the announcement's registry write,
+/// which can wait on the registry lock while another process holds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_yield_stops_accepting_before_the_registry_write() {
+    let gs = test_gateway_state("1.2.3");
+    let mut sentinel = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", 19765);
+    sentinel.version = Some("1.2.3".to_string());
+    gs.registry.register(sentinel).unwrap();
+    let mut yielded = gs.yield_tx.subscribe();
+
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(gs.registry.registry_dir().join("services.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let handler = tokio::spawn(handle_gateway_yield(
+        State(gs.clone()),
+        axum::body::Bytes::from_static(br#"{"challenger_version":"1.2.4"}"#),
+    ));
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        yielded.wait_for(|yielded| *yielded),
+    )
+    .await
+    .expect("the yield must not wait for the registry lock")
+    .unwrap();
+    assert!(
+        !handler.is_finished(),
+        "the announcement must still be waiting on the registry lock"
+    );
+    lock.unlock().unwrap();
+
+    let (status, _) = response_json(handler.await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
 #[tokio::test]
 async fn rest_describe_bad_request_can_return_compact_toon() {
     let mut headers = HeaderMap::new();

@@ -82,6 +82,9 @@ pub async fn handle_gateway_yield(
             reason = %reason,
             "Gateway yield requested — initiating graceful handoff"
         );
+        // Stop accepting before the registry write in the announcement,
+        // which can wait on the registry lock. Open streams still get it.
+        let _ = gs.yield_tx.send(true);
         announce_gateway_handoff(
             &gs,
             &challenger_version,
@@ -89,7 +92,6 @@ pub async fn handle_gateway_yield(
             request.suggested_successor.as_deref(),
         )
         .await;
-        let _ = gs.yield_tx.send(true);
         Json(json!({
             "ok": true,
             "handoff": true,

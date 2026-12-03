@@ -528,13 +528,19 @@ async fn wait_for_supervisor(outcome: &mut meshy_dcc_gateway::ElectionOutcome) {
 /// sentinel. While the calls finish, the sentinel says the gateway is
 /// shutting down.
 async fn stop_gateway(runner: &GatewayRunner, outcome: &mut meshy_dcc_gateway::ElectionOutcome) {
-    if let Some(key) = outcome.sentinel_key.clone() {
-        let _ = runner
-            .registry
-            .update_status_async(key, ServiceStatus::ShuttingDown)
-            .await;
-    }
-    outcome.stop_gateway().await;
+    // Stop accepting before any registry write, which can wait on the
+    // registry lock; mark the sentinel while the calls finish.
+    outcome.signal_stop();
+    let sentinel_key = outcome.sentinel_key.clone();
+    let mark_shutting_down = async {
+        if let Some(key) = sentinel_key {
+            let _ = runner
+                .registry
+                .update_status_async(key, ServiceStatus::ShuttingDown)
+                .await;
+        }
+    };
+    tokio::join!(mark_shutting_down, outcome.wait_stopped());
     if let Some(key) = outcome.sentinel_key.take() {
         let _ = runner.registry.deregister_async(key).await;
     }
@@ -1089,16 +1095,11 @@ mod tests {
         );
     }
 
-    /// On Unix, `gateway stop` and `gateway restart` send the daemon a
-    /// termination signal. A call already in flight must still be answered
-    /// before the process exits, and meanwhile the sentinel says the gateway
-    /// is shutting down.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn stopping_the_daemon_answers_an_in_flight_call_before_exit() {
-        let dir = tempfile::tempdir().unwrap();
-        let gw_port = ephemeral_port();
-
-        // The host answers 1.5 s after the call reaches it.
+    /// A host whose MCP endpoint answers `delay` after a call reaches it.
+    /// The returned `Notify` fires once the host has the call.
+    async fn spawn_slow_host(
+        delay: std::time::Duration,
+    ) -> (u16, std::sync::Arc<tokio::sync::Notify>) {
         let received = std::sync::Arc::new(tokio::sync::Notify::new());
         let notify = received.clone();
         let host = axum::Router::new()
@@ -1114,7 +1115,7 @@ mod tests {
                     let notify = notify.clone();
                     async move {
                         notify.notify_one();
-                        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                        tokio::time::sleep(delay).await;
                         axum::Json(json!({"jsonrpc": "2.0", "id": 1, "result": {"done": true}}))
                     }
                 }),
@@ -1124,16 +1125,27 @@ mod tests {
         tokio::spawn(async move {
             let _ = axum::serve(host_listener, host).await;
         });
+        (host_port, received)
+    }
 
-        // The daemon runs on a runtime of its own that is dropped once
-        // `stop_gateway` returns, as the process exits after `run`.
+    /// Start the daemon's gateway on a runtime of its own that is dropped
+    /// once `stop_gateway` returns, as the process exits after `run`. Send on
+    /// the returned channel to stop it.
+    async fn spawn_daemon(
+        registry_dir: &std::path::Path,
+        gw_port: u16,
+    ) -> (
+        std::sync::Arc<FileRegistry>,
+        tokio::sync::oneshot::Sender<()>,
+        std::thread::JoinHandle<()>,
+    ) {
         let args = GatewayArgs {
             host: "127.0.0.1".to_string(),
             port: gw_port,
             name: Some("standalone-daemon-drain".to_string()),
             remote_host: "127.0.0.1".to_string(),
             remote_port: 0,
-            registry_dir: Some(dir.path().to_path_buf()),
+            registry_dir: Some(registry_dir.to_path_buf()),
             no_admin: true,
             admin_path: "/admin".to_string(),
             stale_timeout_secs: 30,
@@ -1163,12 +1175,20 @@ mod tests {
                 stop_gateway(&runner, &mut outcome).await;
             });
         });
-
         let registry = registry_rx.await.expect("the daemon must start");
+        (registry, stop_tx, daemon)
+    }
+
+    /// Register a host and start a call to it through the daemon.
+    async fn start_call(
+        registry: &std::sync::Arc<FileRegistry>,
+        gw_port: u16,
+        host_port: u16,
+    ) -> tokio::task::JoinHandle<reqwest::Result<String>> {
         let entry = ServiceEntry::new("blender", "127.0.0.1", host_port);
         let instance_id = entry.instance_id;
         registry.register_async(entry).await.unwrap();
-        let call = tokio::spawn(async move {
+        tokio::spawn(async move {
             reqwest::Client::new()
                 .post(format!("http://127.0.0.1:{gw_port}/mcp/{instance_id}"))
                 .header("content-type", "application/json")
@@ -1178,7 +1198,22 @@ mod tests {
                 .await?
                 .text()
                 .await
-        });
+        })
+    }
+
+    /// On Unix, `gateway stop` and `gateway restart` send the daemon a
+    /// termination signal. A call already in flight must still be answered
+    /// before the process exits, and meanwhile the sentinel says the gateway
+    /// is shutting down.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopping_the_daemon_answers_an_in_flight_call_before_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let gw_port = ephemeral_port();
+        // Longer than the registry lock timeout (2 s), which bounds the
+        // status write, so the status shows while the call is in flight.
+        let (host_port, received) = spawn_slow_host(std::time::Duration::from_secs(3)).await;
+        let (registry, stop_tx, daemon) = spawn_daemon(dir.path(), gw_port).await;
+        let call = start_call(&registry, gw_port, host_port).await;
         received.notified().await;
 
         let _ = stop_tx.send(());
@@ -1189,7 +1224,7 @@ mod tests {
                 .find(|entry| entry.dcc_type == GATEWAY_SENTINEL_DCC_TYPE)
                 .map(|entry| entry.status)
         };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
         while sentinel_status(&registry) != Some(ServiceStatus::ShuttingDown) {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -1212,5 +1247,47 @@ mod tests {
             std::net::TcpStream::connect(("127.0.0.1", gw_port)).is_err(),
             "the stopped daemon must release its port"
         );
+    }
+
+    /// A stopping daemon refuses new calls at once, before its registry write,
+    /// which can wait on the registry lock while a backend heartbeat holds it.
+    /// A call already in flight still finishes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopping_the_daemon_refuses_new_calls_while_the_registry_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let gw_port = ephemeral_port();
+        let (host_port, received) = spawn_slow_host(std::time::Duration::from_millis(1500)).await;
+        let (registry, stop_tx, daemon) = spawn_daemon(dir.path(), gw_port).await;
+        let call = start_call(&registry, gw_port, host_port).await;
+        received.notified().await;
+
+        // Hold the registry lock the way a writing process does.
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.path().join("services.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        let _ = stop_tx.send(());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::net::TcpStream::connect(("127.0.0.1", gw_port)).is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a stopping daemon must refuse new calls while the registry is locked"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        lock.unlock().unwrap();
+
+        let body = call
+            .await
+            .unwrap()
+            .expect("the in-flight call must be answered before the daemon exits");
+        assert!(body.contains(r#""done":true"#), "unexpected body: {body}");
+        tokio::task::spawn_blocking(move || daemon.join())
+            .await
+            .unwrap()
+            .expect("the daemon thread must exit cleanly");
     }
 }
