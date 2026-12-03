@@ -801,21 +801,23 @@ fn handle_signals_for_probes() {
 /// Stop the running probe's group together with `meshy-dcc` on Ctrl-Z, and
 /// continue it when `meshy-dcc` is continued. While `meshy-dcc` is stopped,
 /// nothing enforces the probe's limits, so it must not keep running.
+///
+/// The registry lock is held from choosing the group until the group is
+/// continued, so no probe can start between that choice and `meshy-dcc`
+/// stopping. Holding it while stopped is safe: every thread stops with the
+/// process, and a launch simply waits until `meshy-dcc` is continued.
 #[cfg(unix)]
 fn suspend_with_probe() {
-    let group = {
-        let registry = probe_registry();
-        let group = registry
-            .running
-            .as_ref()
-            .filter(|probe| probe.group_live)
-            .map(|probe| probe.process_group);
-        if let Some(group) = group {
-            // SAFETY: a negative PID signals only the probe's own group.
-            unsafe { libc::kill(-group, libc::SIGSTOP) };
-        }
-        group
-    };
+    let registry = probe_registry();
+    let group = registry
+        .running
+        .as_ref()
+        .filter(|probe| probe.group_live)
+        .map(|probe| probe.process_group);
+    if let Some(group) = group {
+        // SAFETY: a negative PID signals only the probe's own group.
+        unsafe { libc::kill(-group, libc::SIGSTOP) };
+    }
     SUSPENSION
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -824,16 +826,10 @@ fn suspend_with_probe() {
     // it is continued, which is what Ctrl-Z asks for.
     unsafe { libc::raise(libc::SIGSTOP) };
     if let Some(group) = group {
-        let registry = probe_registry();
-        let still_running = registry
-            .running
-            .as_ref()
-            .is_some_and(|probe| probe.group_live && probe.process_group == group);
-        if still_running {
-            // SAFETY: a negative PID signals only the probe's own group.
-            unsafe { libc::kill(-group, libc::SIGCONT) };
-        }
+        // SAFETY: the registry is still held, so this is the same group.
+        unsafe { libc::kill(-group, libc::SIGCONT) };
     }
+    drop(registry);
     let mut suspension = SUSPENSION.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(since) = suspension.since.take() {
         suspension.total += since.elapsed();
