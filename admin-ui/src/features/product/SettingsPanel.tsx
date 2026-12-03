@@ -5,6 +5,7 @@ import { SUPPORTED_LOCALES, type SupportedLocale } from '../../i18n';
 import { LOCALE_LABELS } from '../../locale';
 import type { ThemeMode } from '../../theme';
 import {
+  cloudSessionUsable,
   errorMessage,
   useCloudAuthStatus,
   useCloudLogin,
@@ -47,7 +48,7 @@ export function SettingsPanel(props: {
   const cloudAuth = useCloudAuthStatus(props.local, Boolean(pendingAuthUrl));
   const cloudLogin = useCloudLogin();
   const cloudLogout = useCloudLogout();
-  const cloudSignedIn = Boolean(cloudAuth.data?.signed_in && !cloudAuth.data?.expired);
+  const cloudSignedIn = cloudSessionUsable(cloudAuth.data);
   const network = health?.service?.network_listener;
 
   if (reporting) return <ReportPanel t={t} local={props.local} onBack={() => setReporting(false)} onDebug={props.onDebug} />;

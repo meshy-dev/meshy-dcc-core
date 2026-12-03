@@ -758,4 +758,113 @@ mod tests {
 
         server.abort();
     }
+
+    #[tokio::test]
+    async fn library_renews_an_expired_session_and_reports_a_failed_renewal_as_signed_out() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // The token endpoint renews once, then answers invalid_grant as it
+        // does for an expired or revoked refresh token.
+        let renew = Arc::new(AtomicBool::new(true));
+        let renew_for_route = renew.clone();
+        let mock_app = Router::new()
+            .route(
+                "/openapi/oauth/token",
+                post(move || {
+                    let renew = renew_for_route.clone();
+                    async move {
+                        if renew.load(Ordering::SeqCst) {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "access_token": "renewed-token",
+                                    "refresh_token": "refresh-2",
+                                    "token_type": "Bearer",
+                                    "expires_in": 3600
+                                })),
+                            )
+                        } else {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({
+                                    "error": "invalid_grant",
+                                    "error_description": "refresh token expired"
+                                })),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/mcp",
+                post(|Json(body): Json<Value>| async move {
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": { "structuredContent": { "items": [], "page": 1 } }
+                    }))
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(dir.path());
+        let mcp_url = format!("http://{addr}/mcp");
+        let expired = |generation: u64| {
+            let now = meshy_dcc_cloud::token_store::now_unix_secs();
+            StoredCredentials {
+                region: Region::Global,
+                issuer: format!("http://{addr}"),
+                mcp_resource: mcp_url.clone(),
+                client_id: OAUTH_CLIENT_ID.to_string(),
+                access_token: "expired-token".to_string(),
+                refresh_token: Some("refresh-1".to_string()),
+                token_type: "Bearer".to_string(),
+                scope: Some("mcp".to_string()),
+                expires_at: now - 600,
+                generation,
+                updated_at: now - 4200,
+            }
+        };
+        store.save(&expired(1)).unwrap();
+
+        let router = build_admin_router(make_admin_state(CloudAdminOverrides {
+            token_store_dir: Some(dir.path().to_path_buf()),
+            mcp_url_override: Some(mcp_url.clone()),
+            oauth_issuer_override: Some(format!("http://{addr}")),
+            disable_env_api_key: true,
+        }));
+        let library = "/api/cloud/library?kind=models&page=1&page_size=20";
+
+        // Expired access token with a refresh token: the status still says
+        // signed in, and a library call renews the session.
+        let (_, auth) = send_json(
+            router.clone(),
+            local_peer(),
+            Method::GET,
+            "/api/cloud/auth/status",
+            None,
+        )
+        .await;
+        assert_eq!(auth["signed_in"], true);
+        assert_eq!(auth["expired"], true);
+        assert_eq!(auth["has_refresh_token"], true);
+        let (status, _) = send_json(router.clone(), local_peer(), Method::GET, library, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(store.load().unwrap().unwrap().access_token, "renewed-token");
+
+        // A renewal the server refuses reads as signed out, so the page
+        // offers sign-in instead of a generic error.
+        renew.store(false, Ordering::SeqCst);
+        store.save(&expired(3)).unwrap();
+        let (status, body) = send_json(router, local_peer(), Method::GET, library, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"], "not_signed_in");
+
+        server.abort();
+    }
 }

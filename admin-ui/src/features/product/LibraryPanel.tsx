@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from 'react';
 
 import type { Panel } from '../../admin-types';
 import {
+  cloudSessionUsable,
+  errorCode,
   errorMessage,
   extractLibraryItems,
   pollWebappJobUntilSettled,
@@ -100,18 +102,20 @@ export function LibraryPanel(props: {
   const logoutMutation = useCloudLogout();
   const targetsQuery = useWebappTargets(local);
 
-  const signedIn = Boolean(authQuery.data?.signed_in && !authQuery.data?.expired);
+  const sessionUsable = cloudSessionUsable(authQuery.data);
+  const libraryQuery = useCloudLibraryQuery(
+    { kind, filter: filterQuery, page, pageSize: 20, generation: authQuery.data?.generation },
+    local && sessionUsable,
+  );
+  // The gateway renews an expired session on the library call; only a
+  // renewal it could not make sends the user back to sign-in.
+  const signedIn = sessionUsable && errorCode(libraryQuery.error) !== 'not_signed_in';
 
   useEffect(() => {
     if (signedIn && pendingAuthorizeUrl) {
       setPendingAuthorizeUrl(null);
     }
   }, [signedIn, pendingAuthorizeUrl]);
-
-  const libraryQuery = useCloudLibraryQuery(
-    { kind, filter: filterQuery, page, pageSize: 20 },
-    local && signedIn,
-  );
 
   const targetOptions = useMemo(
     () => buildTargetOptions(targetsQuery.data?.instances ?? [], targetsQuery.data?.installed_dccs ?? []),

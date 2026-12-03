@@ -345,6 +345,39 @@ test.describe('meshy-dcc ui', () => {
     await expect(page.getByRole('heading', { name: 'Settings', level: 1 })).toBeVisible();
   });
 
+  test('an expired sign-in that can be renewed still loads the library', async ({ page }) => {
+    let libraryCalls = 0;
+    await page.route('**/admin/api/cloud/auth/status', (route) =>
+      route.fulfill({ json: { ok: true, signed_in: true, source: 'o_auth_store', region: 'global', expired: true, has_refresh_token: true, generation: 4 } }));
+    await page.route('**/admin/api/cloud/library?**', (route) => {
+      libraryCalls += 1;
+      return route.fulfill({ json: { ok: true, data: { items: [{ id: 'task-1', name: 'Sci-fi crate', status: 'SUCCEEDED', model_urls: { glb: 'https://assets.meshy.ai/models/1/crate.glb' } }] } } });
+    });
+    await open(page, 'library');
+    await expect(page.getByText('Sci-fi crate')).toBeVisible();
+    await expect(page.getByText('Signed in', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
+    expect(libraryCalls).toBeGreaterThan(0);
+  });
+
+  test('a renewal the server refuses asks for sign-in again', async ({ page }) => {
+    await page.route('**/admin/api/cloud/auth/status', (route) =>
+      route.fulfill({ json: { ok: true, signed_in: true, source: 'o_auth_store', region: 'global', expired: true, has_refresh_token: true, generation: 4 } }));
+    await page.route('**/admin/api/cloud/library?**', (route) =>
+      route.fulfill({ status: 401, json: { ok: false, error: 'not_signed_in', message: 'not signed in' } }));
+    await open(page, 'library');
+    await expect(page.getByRole('button', { name: 'Sign in with Meshy' })).toBeVisible();
+    await expect(page.getByText('Not signed in', { exact: true })).toBeVisible();
+    await expect(page.getByText(/Could not load Meshy Library/)).toHaveCount(0);
+  });
+
+  test('settings count a renewable sign-in as signed in', async ({ page }) => {
+    await page.route('**/admin/api/cloud/auth/status', (route) =>
+      route.fulfill({ json: { ok: true, signed_in: true, source: 'o_auth_store', region: 'global', expired: true, has_refresh_token: true, generation: 4 } }));
+    await open(page, 'settings');
+    await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
+  });
+
   test('settings turn on the collapsed Developer section', async ({ page }) => {
     await open(page, 'settings');
     await shot(page, 'settings-en');

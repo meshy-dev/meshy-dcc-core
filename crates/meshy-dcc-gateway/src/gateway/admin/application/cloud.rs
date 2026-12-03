@@ -531,6 +531,11 @@ fn map_cloud_error(err: CloudError) -> Response {
         CloudError::NotSignedIn | CloudError::MissingRefreshToken => {
             error_response(StatusCode::UNAUTHORIZED, "not_signed_in", err.to_string())
         }
+        // The token endpoint refused the refresh token (expired or revoked):
+        // the session cannot be renewed, so the user has to sign in again.
+        CloudError::OAuthProtocol { ref error, .. } if error == "invalid_grant" => {
+            error_response(StatusCode::UNAUTHORIZED, "not_signed_in", err.to_string())
+        }
         CloudError::InvalidRegion(_) | CloudError::InvalidUrl { .. } => {
             error_response(StatusCode::BAD_REQUEST, "invalid_request", err.to_string())
         }

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { auditI18nNamespaces } from '../../i18n';
-import { extractLibraryItems, waitForVersion } from './api';
+import { cloudSessionUsable, extractLibraryItems, waitForVersion } from './api';
 
 describe('waitForVersion', () => {
   it('keeps polling through a restart until the new version answers', async () => {
@@ -59,5 +59,22 @@ describe('extractLibraryItems', () => {
 
   it('keeps every locale namespace synchronized', () => {
     expect(auditI18nNamespaces()).toEqual([]);
+  });
+});
+
+describe('cloudSessionUsable', () => {
+  it('keeps an expired session that can be renewed', () => {
+    expect(cloudSessionUsable({ signed_in: true, expired: true, has_refresh_token: true })).toBe(true);
+  });
+
+  it('accepts a live session and an API key', () => {
+    expect(cloudSessionUsable({ signed_in: true, expired: false, has_refresh_token: false })).toBe(true);
+    expect(cloudSessionUsable({ signed_in: true, source: 'env_api_key', expired: false })).toBe(true);
+  });
+
+  it('asks for sign-in when the session is gone or cannot be renewed', () => {
+    expect(cloudSessionUsable(undefined)).toBe(false);
+    expect(cloudSessionUsable({ signed_in: false, expired: false, has_refresh_token: false })).toBe(false);
+    expect(cloudSessionUsable({ signed_in: true, expired: true, has_refresh_token: false })).toBe(false);
   });
 });

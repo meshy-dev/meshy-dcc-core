@@ -272,6 +272,14 @@ export type CloudAuthStatus = {
   generation?: number | null;
 };
 
+/// Whether the stored sign-in can still make cloud calls. An expired access
+/// token with a refresh token still counts: the gateway renews it on the next
+/// call, and a renewal the server refuses comes back as `not_signed_in`.
+export function cloudSessionUsable(status: CloudAuthStatus | undefined): boolean {
+  if (!status?.signed_in) return false;
+  return !status.expired || Boolean(status.has_refresh_token);
+}
+
 export type CloudLoginStartResult = {
   ok: boolean;
   status: 'awaiting_browser';
@@ -481,11 +489,13 @@ export function useCloudLogout() {
 }
 
 export function useCloudLibraryQuery(
-  params: { kind: 'models' | 'images'; filter: string; page: number; pageSize?: number },
+  params: { kind: 'models' | 'images'; filter: string; page: number; pageSize?: number; generation?: number | null },
   enabled: boolean,
 ) {
   return useQuery({
-    queryKey: keys.cloudLibrary(params.kind, params.filter, params.page),
+    // The sign-in generation is part of the key, so a new sign-in after a
+    // refused renewal starts a fresh query instead of keeping its error.
+    queryKey: [...keys.cloudLibrary(params.kind, params.filter, params.page), params.generation ?? null],
     queryFn: async () => {
       const qs = new URLSearchParams();
       qs.set('kind', params.kind);
