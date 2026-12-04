@@ -274,3 +274,184 @@ fn start_instance_points_the_host_at_the_user_registry() {
     assert_eq!(observed, sandbox.user_registry().display().to_string());
     assert!(!temp.join(LEGACY_DIR_NAME).exists());
 }
+
+/// Ends the host a test launched, even when the test fails.
+#[cfg(unix)]
+struct KillOnDrop(Option<i32>);
+
+#[cfg(unix)]
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            // SAFETY: plain signal to a process this test started.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// While another instance of the DCC runs, `start-instance` for a new project
+/// reads the start records of the legacy registry. An unreadable one there is
+/// skipped: the host is launched, registers and the start succeeds.
+#[cfg(unix)]
+fn start_beside_unreadable_legacy_records(damage: impl FnOnce(&Path, &Path)) {
+    let fixture = spawn_local_mcp_fixture();
+    let port = local_mcp_port(&fixture);
+    let sandbox = Sandbox::new();
+    let temp = sandbox.temp("tmp");
+    let running_project = sandbox.temp("project-a").canonicalize().unwrap();
+    let project = sandbox.temp("project-b").canonicalize().unwrap();
+
+    let user = FileRegistry::new(sandbox.user_registry()).unwrap();
+    let mut running = ServiceEntry::new("custom-host", "127.0.0.1", port);
+    running
+        .metadata
+        .insert("project".to_string(), running_project.display().to_string());
+    user.register(running).unwrap();
+
+    let legacy_dir = temp.join(LEGACY_DIR_NAME);
+    let legacy_records = legacy_dir.join("start-instance");
+    std::fs::create_dir_all(&legacy_records).unwrap();
+    damage(&legacy_records, &running_project);
+    let legacy_before = tree(&legacy_dir);
+
+    let marker = sandbox.root.path().join("host-pid.txt");
+    let plan = sandbox.root.path().join("plan.json");
+    std::fs::write(
+        &plan,
+        serde_json::json!({
+            "schema_version": 1,
+            "dcc_type": "custom-host",
+            "executable": "/bin/sh",
+            "argv": [
+                "{executable}",
+                "-c",
+                "printf '%s' \"$$\" > \"$1\"; exec sleep 60",
+                "host",
+                marker.display().to_string(),
+            ],
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut command = sandbox.cli(&temp);
+    command
+        .args([
+            "--output",
+            "json",
+            "start-instance",
+            "--dcc-type",
+            "custom-host",
+            "--project",
+            project.to_str().unwrap(),
+            "--launch-plan",
+            plan.to_str().unwrap(),
+            "--timeout-secs",
+            "30",
+            "--yes",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let host_pid = loop {
+        if let Some(pid) = std::fs::read_to_string(&marker)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u32>().ok())
+        {
+            break pid;
+        }
+        if child.try_wait().unwrap().is_some() || std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "host was not launched; stdout: {} stderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let _host = KillOnDrop(Some(host_pid as i32));
+
+    // The host registers for its project.
+    let mut launched = ServiceEntry::new("custom-host", "127.0.0.1", port).with_pid(host_pid);
+    launched
+        .metadata
+        .insert("project".to_string(), project.display().to_string());
+    launched
+        .metadata
+        .insert("dispatch_status".to_string(), "ready".to_string());
+    user.register(launched.clone()).unwrap();
+
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["ok"], true, "{report:#}");
+    assert_eq!(report["launched"], true, "{report:#}");
+    assert_eq!(
+        report["instance"]["instance_id"],
+        launched.instance_id.to_string(),
+        "{report:#}"
+    );
+    assert_eq!(
+        tree(&legacy_dir),
+        legacy_before,
+        "legacy registry is read-only"
+    );
+}
+
+#[cfg(unix)]
+fn legacy_index_for(project: &Path) -> String {
+    serde_json::json!({
+        "operations": {
+            format!("custom-host|{}", project.display().to_string().to_ascii_lowercase()): "old-op",
+        },
+    })
+    .to_string()
+}
+
+#[cfg(unix)]
+#[test]
+fn start_instance_skips_an_unreadable_legacy_start_index() {
+    start_beside_unreadable_legacy_records(|records, _| {
+        std::fs::write(records.join("index.json"), "{not json").unwrap();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn start_instance_skips_an_unreadable_legacy_start_record() {
+    start_beside_unreadable_legacy_records(|records, project| {
+        std::fs::write(records.join("index.json"), legacy_index_for(project)).unwrap();
+        std::fs::write(records.join("old-op.json"), "{not json").unwrap();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn start_instance_skips_a_legacy_start_record_of_a_newer_schema() {
+    start_beside_unreadable_legacy_records(|records, project| {
+        let mut record = serde_json::to_value(
+            meshy_dcc_lifecycle::domain::start_instance::LifecycleOperation::new(
+                "old-op",
+                "custom-host",
+                project,
+                Path::new("/bin/sh"),
+                None,
+            ),
+        )
+        .unwrap();
+        record["schema_version"] = 99.into();
+        std::fs::write(records.join("index.json"), legacy_index_for(project)).unwrap();
+        std::fs::write(records.join("old-op.json"), record.to_string()).unwrap();
+    });
+}

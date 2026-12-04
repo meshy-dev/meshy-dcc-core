@@ -136,21 +136,29 @@ impl LifecycleStore {
         if path.is_file() {
             return Self::read_operation(&path, operation_id).map(Some);
         }
-        match &self.fallback_dir {
-            Some(dir) => {
-                let path = dir.join(format!("{operation_id}.json"));
-                if path.is_file() {
-                    Self::read_operation(&path, operation_id).map(Some)
-                } else {
-                    Ok(None)
-                }
-            }
-            None => Ok(None),
+        Ok(self
+            .fallback_dir
+            .as_deref()
+            .and_then(|dir| Self::load_transition(dir, operation_id)))
+    }
+
+    /// A record of the transition registry. That registry belongs to an
+    /// older CLI and is never cleaned up here, so an unreadable record is
+    /// skipped with a warning instead of failing the caller.
+    fn load_transition(dir: &Path, operation_id: &str) -> Option<LifecycleOperation> {
+        let path = dir.join(format!("{operation_id}.json"));
+        if !path.is_file() {
+            return None;
         }
+        Self::read_operation(&path, operation_id)
+            .inspect_err(|error| {
+                tracing::warn!("skipping transition registry record: {error:#}");
+            })
+            .ok()
     }
 
     fn read_operation(path: &Path, operation_id: &str) -> anyhow::Result<LifecycleOperation> {
-        let raw = std::fs::read_to_string(&path)
+        let raw = std::fs::read_to_string(path)
             .with_context(|| format!("reading lifecycle operation {}", path.display()))?;
         let operation: LifecycleOperation = serde_json::from_str(&raw)
             .with_context(|| format!("parsing lifecycle operation {}", path.display()))?;
@@ -167,42 +175,47 @@ impl LifecycleStore {
 
     /// Owning operation recorded for `dcc_type` + `project`, when it still
     /// points at a stored record. The transition registry's index is consulted
-    /// only when this store binds no operation to the project.
+    /// only when this store binds no operation to the project; unreadable
+    /// records there are skipped (see [`Self::load_transition`]).
     pub fn find_owned(
         &self,
         dcc_type: &str,
         project: &Path,
     ) -> anyhow::Result<Option<LifecycleOperation>> {
-        if let Some(operation) = self.find_owned_in(&self.read_index()?, dcc_type, project)? {
+        let index = read_index_at(&self.index_path())?;
+        if let Some(operation) = Self::find_owned_in(&index, dcc_type, project, |id| self.load(id))?
+        {
             return Ok(Some(operation));
         }
-        match &self.fallback_dir {
-            Some(dir) => {
-                let fallback = Self {
-                    dir: dir.clone(),
-                    fallback_dir: None,
-                };
-                let index = fallback.read_index()?;
-                fallback.find_owned_in(&index, dcc_type, project)
+        let Some(dir) = &self.fallback_dir else {
+            return Ok(None);
+        };
+        let index = match read_index_at(&dir.join(LIFECYCLE_INDEX_FILE)) {
+            Ok(index) => index,
+            Err(error) => {
+                tracing::warn!("skipping transition registry index: {error:#}");
+                return Ok(None);
             }
-            None => Ok(None),
-        }
+        };
+        Self::find_owned_in(&index, dcc_type, project, |id| {
+            Ok(Self::load_transition(dir, id))
+        })
     }
 
     fn find_owned_in(
-        &self,
         index: &OperationIndex,
         dcc_type: &str,
         project: &Path,
+        load: impl Fn(&str) -> anyhow::Result<Option<LifecycleOperation>>,
     ) -> anyhow::Result<Option<LifecycleOperation>> {
         if let Some(operation_id) = index.operations.get(&binding_key(dcc_type, project)) {
-            return self.load(operation_id);
+            return load(operation_id);
         }
         // Records store the canonical project path, so a caller that passes a
         // non-canonical (or differently-prefixed) path still has to find its
         // operation: fall back to a path comparison instead of only key lookup.
         for operation_id in index.operations.values() {
-            let Some(operation) = self.load(operation_id)? else {
+            let Some(operation) = load(operation_id)? else {
                 continue;
             };
             if operation.dcc_type.eq_ignore_ascii_case(dcc_type)
@@ -253,14 +266,7 @@ impl LifecycleStore {
     }
 
     fn read_index(&self) -> anyhow::Result<OperationIndex> {
-        let path = self.index_path();
-        if !path.is_file() {
-            return Ok(OperationIndex::default());
-        }
-        let raw = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading lifecycle index {}", path.display()))?;
-        serde_json::from_str(&raw)
-            .with_context(|| format!("parsing lifecycle index {}", path.display()))
+        read_index_at(&self.index_path())
     }
 
     fn write_index(&self, index: &OperationIndex) -> anyhow::Result<()> {
@@ -275,6 +281,16 @@ impl LifecycleStore {
             .with_context(|| format!("writing lifecycle index {}", self.index_path().display()))?;
         Ok(())
     }
+}
+
+fn read_index_at(path: &Path) -> anyhow::Result<OperationIndex> {
+    if !path.is_file() {
+        return Ok(OperationIndex::default());
+    }
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading lifecycle index {}", path.display()))?;
+    serde_json::from_str(&raw)
+        .with_context(|| format!("parsing lifecycle index {}", path.display()))
 }
 
 /// Stable key binding one DCC type + project to one owning operation.
@@ -440,5 +456,53 @@ mod tests {
             "new-op"
         );
         assert_eq!(snapshot(&legacy_records), legacy_before);
+    }
+
+    /// Unreadable records an older CLI left in the transition registry are
+    /// skipped, so they never block a start; this store's own stay errors.
+    #[test]
+    fn unreadable_transition_records_are_skipped() {
+        let mut newer =
+            serde_json::to_value(operation("old-op", "blender", Path::new("/projects/Old")))
+                .unwrap();
+        newer["schema_version"] = 99.into();
+        let newer = newer.to_string();
+        let index = r#"{"operations":{"blender|/projects/old":"old-op"}}"#;
+        for (label, index, record) in [
+            ("index", "{not json", None),
+            ("record", index, Some("{not json")),
+            ("schema", index, Some(newer.as_str())),
+        ] {
+            let primary = tempfile::tempdir().unwrap();
+            let legacy = tempfile::tempdir().unwrap();
+            std::fs::write(legacy.path().join(LIFECYCLE_INDEX_FILE), index).unwrap();
+            if let Some(record) = record {
+                std::fs::write(legacy.path().join("old-op.json"), record).unwrap();
+            }
+            let store = LifecycleStore {
+                dir: primary.path().join(LIFECYCLE_DIR_NAME),
+                fallback_dir: Some(legacy.path().to_path_buf()),
+            };
+
+            for project in ["/projects/New", "/projects/Old"] {
+                assert!(
+                    store
+                        .find_owned("blender", Path::new(project))
+                        .unwrap_or_else(|error| panic!("{label}: {error:#}"))
+                        .is_none(),
+                    "{label}"
+                );
+            }
+            assert!(store.load("old-op").unwrap().is_none(), "{label}");
+
+            std::fs::create_dir_all(store.dir()).unwrap();
+            std::fs::write(store.dir().join(LIFECYCLE_INDEX_FILE), "{not json").unwrap();
+            assert!(
+                store
+                    .find_owned("blender", Path::new("/projects/New"))
+                    .is_err(),
+                "{label}"
+            );
+        }
     }
 }

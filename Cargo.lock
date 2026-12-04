@@ -3521,6 +3521,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "toon-format",
+ "tracing",
  "uuid",
  "windows-sys 0.61.2",
  "zip",
