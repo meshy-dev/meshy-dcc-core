@@ -1,9 +1,12 @@
 //! Bounded in-memory async job store and execution orchestration for `/webapp/v1/import`.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use meshy_dcc_lifecycle::application::instance_launch::plan::state_plan_path;
+use meshy_dcc_lifecycle::domain::start_instance::StartInstanceRequest;
 use parking_lot::RwLock;
 use serde_json::Value;
 use uuid::Uuid;
@@ -272,17 +275,13 @@ pub(crate) fn spawn_auto_launch_import_job(
     let spawned_job_id = job_id.clone();
     tokio::spawn(async move {
         let transition = meshy_dcc_paths::transition_registry_dir(&registry_dir);
-        let recorded_plan =
-            meshy_dcc_lifecycle::application::instance_launch::plan::state_plan_path(
-                &registry_dir,
-                transition.as_deref(),
-                &request.dcc_type,
-            );
-        let launched_instance_id = if let Some(plan_path) = recorded_plan {
+        let launched_instance_id = if let Some(launch_request) =
+            recorded_launch_request(&registry_dir, transition.as_deref(), &request.dcc_type)
+        {
             // Fast path when a launch plan file is already published (either by
             // `meshy-dcc install`, an older install in the transition registry,
             // or an isolated test fixture).
-            match launch_via_lifecycle_or_plan(&registry_dir, &request.dcc_type, &plan_path).await {
+            match launch_via_lifecycle_or_plan(launch_request).await {
                 Ok(instance_id) => instance_id,
                 Err((code, msg, retryable)) => {
                     fail_launch_job(&jobs, &spawned_job_id, code, msg, retryable);
@@ -514,22 +513,25 @@ fn fail_launch_job(
     });
 }
 
-/// Workspace directory passed to `start_instance` for global (non-per-project) hosts.
-fn auto_launch_project_dir(registry_dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    let dir = registry_dir.join("webapp-auto-launch");
-    std::fs::create_dir_all(&dir)
-        .map_err(|err| format!("failed to prepare auto-launch workspace directory: {err}"))?;
-    Ok(dir)
+fn recorded_launch_request(
+    registry_dir: &Path,
+    transition: Option<&Path>,
+    dcc_type: &str,
+) -> Option<StartInstanceRequest> {
+    let path = state_plan_path(registry_dir, transition, dcc_type)?;
+    Some(start_instance_request(registry_dir, dcc_type, &path))
 }
 
 /// Launch via `meshy_dcc_lifecycle::application::instance_launch::start_instance`
 /// when `plan_path` conforms to `LaunchPlanDocument`, falling back to `launch_from_plan`
 /// only for lightweight test fixtures without `schema_version`.
 async fn launch_via_lifecycle_or_plan(
-    registry_dir: &std::path::Path,
-    dcc_type: &str,
-    plan_path: &std::path::Path,
+    request: StartInstanceRequest,
 ) -> Result<Option<String>, (&'static str, String, bool)> {
+    let plan_path = request
+        .launch_plan
+        .as_deref()
+        .expect("recorded launch request has a plan");
     let has_schema_version = std::fs::read_to_string(plan_path)
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -541,7 +543,7 @@ async fn launch_via_lifecycle_or_plan(
         return Ok(None);
     }
 
-    run_lifecycle_start_instance(registry_dir, dcc_type, plan_path).await
+    run_lifecycle_start_instance(request).await
 }
 
 /// Discover the installed host binary from the bundled catalog's `dcc_paths`,
@@ -643,19 +645,17 @@ async fn launch_global_host_via_lifecycle(
         )
     })?;
 
-    run_lifecycle_start_instance(registry_dir, dcc_type, &plan_path).await
+    run_lifecycle_start_instance(start_instance_request(registry_dir, dcc_type, &plan_path)).await
 }
 
-async fn run_lifecycle_start_instance(
-    registry_dir: &std::path::Path,
+fn start_instance_request(
+    registry_dir: &Path,
     dcc_type: &str,
-    plan_path: &std::path::Path,
-) -> Result<Option<String>, (&'static str, String, bool)> {
-    let project =
-        auto_launch_project_dir(registry_dir).map_err(|err| ("launch_failed", err, false))?;
-    let request = meshy_dcc_lifecycle::domain::start_instance::StartInstanceRequest {
+    plan_path: &Path,
+) -> StartInstanceRequest {
+    StartInstanceRequest {
         dcc_type: dcc_type.to_string(),
-        project,
+        project: registry_dir.join("webapp-auto-launch"),
         launch_plan: Some(plan_path.to_path_buf()),
         version: None,
         wait_ready: true,
@@ -667,7 +667,19 @@ async fn run_lifecycle_start_instance(
         registry_dir: registry_dir.to_path_buf(),
         instance_id: None,
         invocation: Default::default(),
-    };
+    }
+}
+
+async fn run_lifecycle_start_instance(
+    request: StartInstanceRequest,
+) -> Result<Option<String>, (&'static str, String, bool)> {
+    std::fs::create_dir_all(&request.project).map_err(|err| {
+        (
+            "launch_failed",
+            format!("failed to prepare auto-launch workspace directory: {err}"),
+            false,
+        )
+    })?;
     let report = meshy_dcc_lifecycle::application::instance_launch::start_instance(request)
         .await
         .map_err(|err| {
@@ -735,4 +747,25 @@ fn launch_from_plan(plan_path: &std::path::Path) -> Result<(), String> {
     cmd.spawn()
         .map_err(|err| format!("failed to launch host process: {err}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{launch_plan_file, recorded_launch_request};
+
+    #[test]
+    fn auto_launch_request_uses_the_plan_from_the_transition_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("registry");
+        let transition = dir.path().join("legacy");
+        let legacy_plan = launch_plan_file(&transition, "blender");
+        std::fs::create_dir_all(legacy_plan.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_plan, "{}").unwrap();
+
+        let request = recorded_launch_request(&primary, Some(&transition), "blender")
+            .expect("a plan in the transition registry must take the fast path");
+        assert_eq!(request.launch_plan, Some(legacy_plan));
+        assert_eq!(request.registry_dir, primary);
+        assert!(!primary.exists());
+    }
 }
