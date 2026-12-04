@@ -528,8 +528,9 @@ fn recorded_launch_request(
     let launch_plan = match state_plan(registry_dir, transition, dcc_type)? {
         StatePlan::Own(path) => Some(path),
         // `start_instance` reads the transition registry's plan itself, through
-        // checked handles; its path is not handed on to be opened.
-        StatePlan::Transition { .. } => None,
+        // checked handles, and reports one it cannot read; its path is not
+        // handed on to be opened.
+        StatePlan::Transition { .. } | StatePlan::TransitionUnreadable(_) => None,
     };
     Some(start_instance_request(registry_dir, dcc_type, launch_plan))
 }
@@ -790,6 +791,25 @@ mod tests {
         std::fs::write(&own_plan, "{}").unwrap();
         let request = recorded_launch_request(&primary, Some(&transition), "blender").unwrap();
         assert_eq!(request.launch_plan, Some(own_plan));
+    }
+
+    /// A transition registry plan that passes the checks but cannot be read
+    /// still takes the fast path, where the launch reports it, instead of the
+    /// catalog path writing a plan to the registry that would shadow it.
+    #[test]
+    fn an_unreadable_transition_plan_is_not_replaced_by_a_catalog_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("registry");
+        let transition = dir.path().join("legacy");
+        let legacy_plan = launch_plan_file(&transition, "blender");
+        std::fs::create_dir_all(legacy_plan.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_plan, b"{\"dcc_type\": \"\xff\"}").unwrap();
+
+        assert!(
+            recorded_launch_request(&primary, Some(&transition), "blender").is_some(),
+            "an unreadable plan must not look missing"
+        );
+        assert!(!primary.exists());
     }
 
     /// The auto-launch request does not name the transition registry's plan

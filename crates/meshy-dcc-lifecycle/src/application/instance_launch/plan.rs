@@ -74,6 +74,10 @@ fn resolve_state_plan(
         StatePlan::Transition { path, raw } => {
             resolve_document(&raw, &path, project, dcc_type, version, source)
         }
+        StatePlan::TransitionUnreadable(path) => PlanResolution::Invalid {
+            plan_path: Some(path.clone()),
+            error: LaunchPlanError::UnreadablePlan(path),
+        },
     }
 }
 
@@ -85,6 +89,10 @@ pub enum StatePlan {
     /// The plan an older install recorded in the transition registry, already
     /// read: its path must not be opened again (see [`state_plan`]).
     Transition { path: PathBuf, raw: String },
+    /// A plan of the transition registry that passed the checks but could not
+    /// be read. It is reported, not treated as missing, so nothing replaces it
+    /// with another plan.
+    TransitionUnreadable(PathBuf),
 }
 
 /// The registry's recorded plan for `dcc_type`, else the one an older install
@@ -92,7 +100,8 @@ pub enum StatePlan {
 /// executable `start-instance` runs, so it is read once, through handles that
 /// are checked to belong to this user
 /// ([`meshy_dcc_paths::read_transition_file`]), and only its content is
-/// returned.
+/// returned. One that passes the checks but cannot be read is
+/// [`StatePlan::TransitionUnreadable`].
 pub fn state_plan(
     registry_dir: &Path,
     transition: Option<&Path>,
@@ -109,12 +118,19 @@ pub fn state_plan(
     match meshy_dcc_paths::read_transition_file(transition, &path) {
         Ok(raw) => Some(StatePlan::Transition { path, raw }),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
             tracing::warn!(
                 "ignoring launch plan {} of the previous registry: {error}",
                 path.display()
             );
             None
+        }
+        Err(error) => {
+            tracing::warn!(
+                "cannot read launch plan {} of the previous registry: {error}",
+                path.display()
+            );
+            Some(StatePlan::TransitionUnreadable(path))
         }
     }
 }
@@ -483,6 +499,27 @@ mod tests {
                 swapped.display()
             );
         }
+    }
+
+    /// A transition registry plan that passes the checks but cannot be read
+    /// is reported as unreadable, not as missing.
+    #[test]
+    fn an_unreadable_transition_plan_is_invalid_not_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("MyProject");
+        std::fs::create_dir_all(&project).unwrap();
+        let registry = dir.path().join("registry");
+        let legacy = dir.path().join("legacy");
+        let plan = legacy.join(LAUNCH_PLAN_DIR_NAME).join("unity.json");
+        std::fs::create_dir_all(plan.parent().unwrap()).unwrap();
+        std::fs::write(&plan, b"{\"dcc_type\": \"\xff\"}").unwrap();
+
+        let resolved = resolve_state_plan(&request(&project, &registry), &project, Some(&legacy));
+        let PlanResolution::Invalid { plan_path, error } = resolved else {
+            panic!("expected an invalid launch plan, got {resolved:?}");
+        };
+        assert_eq!(plan_path, Some(plan.clone()));
+        assert_eq!(error, LaunchPlanError::UnreadablePlan(plan));
     }
 
     #[test]
