@@ -97,9 +97,9 @@ CLI clients can recover safe-stop ownership through the
 
 ## Usage telemetry
 
-Meshy DCC Core sends anonymous, aggregate usage counts once a day. Turn it off
-with `meshy-dcc telemetry off` or `DO_NOT_TRACK=1`. See
-[docs/telemetry.md](docs/telemetry.md) for every field.
+Meshy DCC Core sends anonymous, aggregate usage counts to Meshy's analytics
+service once a day. Turn it off with `meshy-dcc telemetry off` or
+`DO_NOT_TRACK=1`. See [docs/telemetry.md](docs/telemetry.md) for every field.
 
 ## Build
 

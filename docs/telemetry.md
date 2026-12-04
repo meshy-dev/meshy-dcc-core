@@ -1,8 +1,8 @@
 # Usage telemetry
 
-Meshy DCC Core sends anonymous, aggregate usage counts to Meshy once a day, so
-we can see which apps, connectors and skills people use and where tool calls
-fail. It never sends what you work on.
+Meshy DCC Core sends anonymous, aggregate usage counts to Meshy's analytics
+service once a day, so we can see which apps, connectors and skills people use
+and where tool calls fail. It never sends what you work on.
 
 ## Turn it off
 
@@ -25,8 +25,8 @@ Other commands:
 
 - `meshy-dcc telemetry status` shows whether telemetry is on, what turned it
   off, and the destination.
-- `meshy-dcc telemetry preview` prints the request (URL, headers, body) the
-  gateway would build from its current state. Nothing is sent.
+- `meshy-dcc telemetry preview` shows the full request the gateway would build
+  from its current state, including the URL, headers and body. Nothing is sent.
 - `meshy-dcc telemetry on`
 - `meshy-dcc telemetry reset`: a new random install ID; unsent data is deleted.
 
@@ -38,8 +38,7 @@ to turn it off, and link here.
 
 ## What is sent
 
-Once a day the local gateway sends one request to Meshy's analytics project
-at `https://events.statsigapi.net/v1/log_event`.
+Once a day the local gateway sends one request to Meshy's analytics service.
 
 Every event name starts with `meshy_dcc_`.
 
@@ -101,11 +100,9 @@ Not recognized, so their skills are `custom`:
 - `meshy_dcc_updated`: the gateway version changed since the last rollup.
   `from_version`, `server_version`, `os`, `arch`.
 
-### Statsig
+### Event payload
 
-The request carries the headers `statsig-api-key` (Meshy's public client key,
-the one its web app ships to browsers) and `statsig-client-time` (time of the
-rollup, in milliseconds), and the body `{"events": [...]}`. Each event:
+The request body contains an `events` array. Each event uses these fields.
 
 | Field | Example | Notes |
 |---|---|---|
@@ -119,10 +116,10 @@ rollup, in milliseconds), and the body `{"events": [...]}`. Each event:
 | `metadata.client_type` | `meshy_dcc` | |
 | `metadata.meta` | `{"event_id":"…","schema_version":1}` | JSON text. `event_id` is a UUID v5 of the install ID, UTC day, event name and row, so a day sent again keeps its IDs and duplicates can be dropped. |
 
-Statsig limits each event's metadata, so `meshy_dcc_daily_usage` goes without
-`tool_calls`, and each `tool_calls` row is its own `meshy_dcc_tool_calls`
-event: metadata `dcc_type`, `skill`, `outcome`, `p50`, `p95` (plus
-`client_type` and `meta`), `value` the count. Still at most 200 rows a day.
+The `meshy_dcc_daily_usage` event omits `tool_calls`. Each row goes in its own
+`meshy_dcc_tool_calls` event with `dcc_type`, `skill`, `outcome`, `p50`, `p95`,
+`client_type` and `meta` in `metadata`, and the count in `value`. The limit is
+200 rows a day.
 
 ### Never sent
 
@@ -155,14 +152,12 @@ history, so its tool-call counts are zero.
 
 ## IP address and location
 
-Statsig receives your IP address as the source of the request and records a
-city and country derived from it, along with the `meshy-dcc/<version>` user
-agent. Its event API has no per-event switch that turns this off, and Meshy DCC
-Core does not set `user.ip`. Everything else in the event stays as described
-above: no account, no names, no paths.
+Meshy's analytics service uses the request's source IP address to record the
+approximate city and country. It also records the `meshy-dcc/<version>` user
+agent. The event payload omits `user.ip`.
 
 ## Testing
 
-`MESHY_DCC_TELEMETRY_HOST` replaces the request host and keeps the
-`/v1/log_event` path. `MESHY_DCC_TELEMETRY_DELAY_SECS` sets the number of
-seconds before the first rollup. Both are for tests only.
+`MESHY_DCC_TELEMETRY_HOST` replaces the request host.
+`MESHY_DCC_TELEMETRY_DELAY_SECS` sets the number of seconds before the first
+rollup. Both are for tests only.
