@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -28,6 +29,8 @@ import urllib.parse
 import urllib.request
 
 from meshy_dcc_core.cancellation import check_cancelled
+
+logger = logging.getLogger(__name__)
 
 BASE_URL = "https://api.polyhaven.com"
 HEADERS = {"User-Agent": "meshy-dcc-polyhaven/0.1"}
@@ -335,7 +338,10 @@ class DownloadBatch:
                     directory.rmdir()
             raise
         for backup in backups.values():
-            _unlink_quietly(backup)
+            try:
+                _unlink_quietly(backup)
+            except OSError as exc:
+                logger.warning("Could not remove obsolete Poly Haven backup %s (%s)", backup.name, type(exc).__name__)
         return [str(target) for target in targets], total
 
     def _prepare_output_dir(self, created_dirs: List[Path]) -> Path:

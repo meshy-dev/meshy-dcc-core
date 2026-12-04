@@ -779,6 +779,31 @@ def test_interrupt_after_rename_rolls_download_back(polyhaven, tmp_path, monkeyp
         assert target.read_bytes() == b"original"
 
 
+def test_backup_cleanup_failure_keeps_download_successful(polyhaven, tmp_path, monkeypatch, caplog) -> None:
+    polyhaven.add_json(f"{API}/files/studio_small_09", _hdri_files())
+    polyhaven.add(HDR_URL, HDR_BYTES)
+    target = tmp_path / "studio_small_09_1k.hdr"
+    target.write_bytes(b"original")
+    real_unlink = Path.unlink
+
+    def deny_backup_unlink(self, *args, **kwargs):
+        if self.suffix == ".bak":
+            raise PermissionError("backup is read-only")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", deny_backup_unlink)
+    result = load_script("download_polyhaven_asset").main(
+        asset_id="studio_small_09", output_dir=str(tmp_path), file_type="hdr", resolution="1k", overwrite=True
+    )
+
+    assert result["success"] is True, result
+    assert result["context"]["files"] == [str(target.resolve())]
+    assert target.read_bytes() == HDR_BYTES
+    (backup,) = tmp_path.glob(".polyhaven-*.bak")
+    assert backup.read_bytes() == b"original"
+    assert "Could not remove obsolete Poly Haven backup" in caplog.text
+
+
 def test_stale_partial_files_from_a_killed_call_are_swept(polyhaven, tmp_path) -> None:
     _serve_model(polyhaven)
     (tmp_path / "textures").mkdir()
