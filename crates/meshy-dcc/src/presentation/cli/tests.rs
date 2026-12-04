@@ -12,6 +12,345 @@ use crate::application::gateway_profile::GatewayTarget;
 use crate::presentation::feedback_cmd::FeedbackAction;
 
 #[test]
+fn auth_assets_import_service_and_handle_url_cli_surface_parses() {
+    use crate::presentation::auth_cmd::{AssetsAction, AuthAction};
+    use crate::presentation::service_cmd::ServiceAction;
+
+    let auth_login = Args::try_parse_from([
+        "meshy-dcc",
+        "auth",
+        "login",
+        "--device",
+        "--region",
+        "cn",
+    ])
+    .expect("parse auth login");
+    assert!(matches!(
+        auth_login.command,
+        Command::Auth {
+            action: AuthAction::Login { device: true, ref region }
+        } if region == "cn"
+    ));
+
+    let auth_status = Args::try_parse_from(["meshy-dcc", "auth", "status"]).expect("auth status");
+    assert!(matches!(
+        auth_status.command,
+        Command::Auth {
+            action: AuthAction::Status
+        }
+    ));
+
+    let auth_logout = Args::try_parse_from(["meshy-dcc", "auth", "logout"]).expect("auth logout");
+    assert!(matches!(
+        auth_logout.command,
+        Command::Auth {
+            action: AuthAction::Logout
+        }
+    ));
+
+    let assets_list = Args::try_parse_from([
+        "meshy-dcc",
+        "assets",
+        "list",
+        "--kind",
+        "models",
+        "--page",
+        "2",
+        "--page-size",
+        "25",
+    ])
+    .expect("parse assets list");
+    assert!(matches!(
+        assets_list.command,
+        Command::Assets {
+            action: AssetsAction::List {
+                kind: Some(ref kind),
+                page: Some(2),
+                page_size: Some(25),
+                ..
+            }
+        } if kind == "models"
+    ));
+
+    let import_task = Args::try_parse_from([
+        "meshy-dcc",
+        "import",
+        "--instance-id",
+        "abcd1234",
+        "--task-id",
+        "task-99",
+        "--format",
+        "glb",
+        "--name",
+        "Hero",
+        "--conflict-policy",
+        "import_resource",
+    ])
+    .expect("parse import --task-id");
+    assert!(matches!(
+        import_task.command,
+        Command::Import {
+            ref instance_id,
+            task_id: Some(ref task_id),
+            format: Some(ref fmt),
+            ref conflict_policy,
+            ..
+        } if instance_id == "abcd1234"
+            && task_id == "task-99"
+            && fmt == "glb"
+            && conflict_policy == "import_resource"
+    ));
+
+    let service_install =
+        Args::try_parse_from(["meshy-dcc", "service", "install", "--dry-run"])
+            .expect("parse service install");
+    assert!(matches!(
+        service_install.command,
+        Command::Service {
+            action: ServiceAction::Install { dry_run: true, app: None }
+        }
+    ));
+
+    let app_install = Args::try_parse_from([
+        "meshy-dcc",
+        "service",
+        "install",
+        "--app",
+        "/Applications/Meshy DCC.app",
+    ])
+    .expect("parse service install --app");
+    assert!(matches!(
+        app_install.command,
+        Command::Service {
+            action: ServiceAction::Install { dry_run: false, app: Some(ref app) }
+        } if app == std::path::Path::new("/Applications/Meshy DCC.app")
+    ));
+
+    let handle_url = Args::try_parse_from([
+        "meshy-dcc",
+        "handle-url",
+        "meshy-dcc://open?tab=connectors&dcc=blender",
+        "--yes",
+    ])
+    .expect("parse handle-url");
+    assert!(matches!(
+        handle_url.command,
+        Command::HandleUrl { yes: true, .. }
+    ));
+
+    let local = GatewayTarget::Local;
+    assert!(gateway_endpoint_for_command(DEFAULT_BASE_URL, &auth_status.command, &local).is_none());
+    assert!(gateway_endpoint_for_command(DEFAULT_BASE_URL, &assets_list.command, &local).is_none());
+    assert!(gateway_endpoint_for_command(DEFAULT_BASE_URL, &service_install.command, &local).is_none());
+    assert!(gateway_endpoint_for_command(DEFAULT_BASE_URL, &handle_url.command, &local).is_none());
+    assert!(gateway_endpoint_for_command(DEFAULT_BASE_URL, &import_task.command, &local).is_some());
+}
+
+#[test]
+fn a_link_after_the_separator_cannot_add_options() {
+    let link = "meshy-dcc://import?v=1&dcc=blender&url=https%3A%2F%2Fassets.meshy.ai%2Fa.glb";
+    // The link handler runs `handle-url -- "%1"`. A link that splits into
+    // several arguments must not reach `--yes` or a global option.
+    for injected in [
+        vec!["meshy-dcc", "handle-url", "--", link, "--yes"],
+        vec![
+            "meshy-dcc",
+            "handle-url",
+            "--",
+            link,
+            "--base-url",
+            "http://127.0.0.1:1",
+        ],
+        vec!["meshy-dcc", "handle-url", "--", link, "--", "--yes"],
+    ] {
+        assert!(Args::try_parse_from(&injected).is_err(), "{injected:?}");
+    }
+    let parsed = Args::try_parse_from(["meshy-dcc", "handle-url", "--", "--yes"]).unwrap();
+    assert!(matches!(
+        parsed.command,
+        Command::HandleUrl { ref uri, yes: false } if uri == "--yes"
+    ));
+    let parsed = Args::try_parse_from(["meshy-dcc", "handle-url", "--", link]).unwrap();
+    assert!(matches!(
+        parsed.command,
+        Command::HandleUrl { yes: false, .. }
+    ));
+}
+
+#[test]
+fn the_confirmation_flag_cannot_come_from_the_environment() {
+    use clap::CommandFactory;
+    let command = Args::command();
+    let handle_url = command
+        .find_subcommand("handle-url")
+        .expect("handle-url subcommand");
+    let yes = handle_url
+        .get_arguments()
+        .find(|arg| arg.get_id() == "yes")
+        .expect("--yes flag");
+    assert!(yes.get_env().is_none());
+    assert!(!yes.is_global_set());
+}
+
+/// A stand-in gateway that records every request it receives.
+async fn recording_gateway(
+    enqueue: (u16, Value),
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use axum::Router;
+    use axum::http::{Method, StatusCode, Uri};
+
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let app = Router::new().fallback(move |method: Method, uri: Uri, body: String| {
+        let log = log.clone();
+        let enqueue = enqueue.clone();
+        async move {
+            let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            log.lock()
+                .unwrap()
+                .push((format!("{method} {}", uri.path()), body));
+            let (status, payload) = match uri.path() {
+                "/admin/api/pending-imports" => enqueue,
+                _ => (200, serde_json::json!({"status": "ok"})),
+            };
+            (StatusCode::from_u16(status).unwrap(), axum::Json(payload))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (url, seen, server)
+}
+
+async fn handle_link(
+    link: &str,
+    yes: bool,
+    non_interactive: bool,
+    gateway_url: &str,
+    opened: &std::sync::Mutex<Vec<String>>,
+) -> anyhow::Result<Value> {
+    let parsed = crate::application::handle_url::parse_meshy_dcc_url(link)?;
+    run_handle_url(
+        parsed,
+        HandleUrlOptions {
+            yes,
+            non_interactive,
+            gateway_url,
+            no_auto_gateway: true,
+            auto_gateway_bin: None,
+            auto_gateway_timeout_secs: 1,
+        },
+        &OutputWriter::new(OutputFormat::Json),
+        &|url: &str| {
+            opened.lock().unwrap().push(url.to_string());
+            true
+        },
+    )
+    .await
+}
+
+const IMPORT_LINK: &str = "meshy-dcc://import?v=1&dcc=blender&format=glb&url=https%3A%2F%2Fassets.meshy.ai%2Fmodels%2F1%2Fcrate.glb&name=Crate";
+
+fn imported(seen: &std::sync::Mutex<Vec<(String, Value)>>) -> bool {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .any(|(request, _)| request == "POST /webapp/v1/import")
+}
+
+#[tokio::test]
+async fn an_import_link_waits_for_confirmation_in_the_window() {
+    let created = serde_json::json!({"ok": true, "item": {"id": "pending-1"}});
+    let (url, seen, server) = recording_gateway((201, created)).await;
+    let opened = std::sync::Mutex::new(Vec::new());
+
+    // Whatever else the link carries, it only queues a confirmation.
+    let smuggled = format!("{IMPORT_LINK}&yes=1&confirm=true&auto_launch_confirmed=true&--yes=1");
+    for link in [IMPORT_LINK, smuggled.as_str()] {
+        let value = handle_link(link, false, false, &url, &opened)
+            .await
+            .expect("queued");
+        assert_eq!(value["status"], "pending_confirmation", "{link}");
+    }
+    assert!(!imported(&seen));
+    let requests = seen.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    for (request, body) in &requests {
+        assert_eq!(request, "POST /admin/api/pending-imports");
+        for key in ["yes", "confirm", "auto_launch_confirmed", "--yes"] {
+            assert!(body.get(key).is_none(), "{key} reached the queue: {body}");
+        }
+    }
+    let opened = opened.lock().unwrap().clone();
+    assert_eq!(opened.len(), 2);
+    assert!(
+        opened
+            .iter()
+            .all(|u| u.contains("pending_import=pending-1"))
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_import_link_without_a_way_to_confirm_is_refused() {
+    let created = serde_json::json!({"ok": true, "item": {"id": "pending-1"}});
+    let (url, seen, server) = recording_gateway((201, created)).await;
+    let opened = std::sync::Mutex::new(Vec::new());
+
+    let err = handle_link(IMPORT_LINK, false, true, &url, &opened)
+        .await
+        .expect_err("non-interactive without --yes");
+    let refusal = err
+        .downcast_ref::<crate::domain::refusal::Refusal>()
+        .expect("a refusal");
+    assert_eq!(refusal.reason, "confirmation_required");
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(opened.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_link_the_gateway_refuses_is_not_confirmed_another_way() {
+    let refused = serde_json::json!({
+        "ok": false,
+        "error": "import_not_enabled",
+        "message": "Importing from the Meshy website is turned off.",
+    });
+    let (url, seen, server) = recording_gateway((403, refused)).await;
+    let opened = std::sync::Mutex::new(Vec::new());
+
+    let err = handle_link(IMPORT_LINK, false, false, &url, &opened)
+        .await
+        .expect_err("refused by the gateway");
+    let refusal = err
+        .downcast_ref::<crate::domain::refusal::Refusal>()
+        .expect("a refusal");
+    assert_eq!(refusal.reason, "import_not_enabled");
+    assert!(!imported(&seen));
+    assert!(opened.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn only_the_yes_flag_imports_without_a_confirmation() {
+    let created = serde_json::json!({"ok": true, "item": {"id": "pending-1"}});
+    let (url, seen, server) = recording_gateway((201, created)).await;
+    let opened = std::sync::Mutex::new(Vec::new());
+
+    handle_link(IMPORT_LINK, true, true, &url, &opened)
+        .await
+        .expect("imported");
+    assert!(imported(&seen));
+    server.abort();
+}
+
+#[test]
 fn require_gateway_is_a_global_fail_closed_control_flag() {
     let args = Args::try_parse_from([
         "meshy-dcc",
@@ -1532,6 +1871,7 @@ fn default_gateway_daemon_args() -> meshy_dcc_sidecar::gateway_daemon::GatewayAr
         stale_timeout_secs: 30,
         relay_sources: Vec::new(),
         gateway_persist: false,
+        standby: false,
         gateway_idle_timeout_secs: Some(30),
         semantic_search_enabled: false,
         daemon: false,

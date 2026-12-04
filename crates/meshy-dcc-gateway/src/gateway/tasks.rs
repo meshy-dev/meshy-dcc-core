@@ -1007,6 +1007,8 @@ pub(crate) async fn start_gateway_tasks(
         tracing::info!("Gateway traffic capture enabled");
     }
 
+    let discovery_version = server_version.clone();
+
     #[cfg_attr(not(feature = "admin"), allow(unused_mut))]
     let mut gw_state = GatewayState {
         ingress,
@@ -1265,7 +1267,7 @@ pub(crate) async fn start_gateway_tasks(
         .map(|remote_listener| {
             let remote_listener = connections.listener(remote_listener);
             let mut remote_yield_rx = yield_rx.clone();
-            let remote_router = gw_router.clone();
+            let remote_router = super::router::without_webapp_routes(gw_router.clone());
             tokio::spawn(async move {
                 use std::net::SocketAddr;
 
@@ -1353,7 +1355,14 @@ pub(crate) async fn start_gateway_tasks(
         task_handles.push(handle);
     }
 
+    // `gateway.json` is published only once the self-probe below passes. The
+    // supervisor holds this slot, so the record is removed when it ends.
+    let discovery_slot: Arc<
+        std::sync::Mutex<Option<super::webapp::discovery_file::GatewayDiscoveryFileGuard>>,
+    > = Arc::new(std::sync::Mutex::new(None));
+    let supervisor_discovery = Arc::clone(&discovery_slot);
     let combined = tokio::spawn(async move {
+        let _discovery = supervisor_discovery;
         let mut task_group = GatewayTaskGroup::new(task_handles);
         let mut listeners = GatewayTaskGroup::new(listener_handles);
         tokio::select! {
@@ -1425,6 +1434,19 @@ pub(crate) async fn start_gateway_tasks(
             "Gateway remote listener self-probe failed — local gateway remains active"
         );
     }
+
+    // Publish actual bound loopback address/port + PID to `gateway.json` now
+    // that the listener is verified ready; the supervisor drops the guard on
+    // exit, which cleans it up.
+    let discovery_guard =
+        super::webapp::discovery_file::GatewayDiscoveryFileGuard::publish_for_listener(
+            actual,
+            &discovery_version,
+        );
+    if let Ok(mut slot) = discovery_slot.lock() {
+        *slot = discovery_guard;
+    }
+    drop(discovery_slot);
 
     Ok(GatewayTasks {
         abort: combined.abort_handle(),

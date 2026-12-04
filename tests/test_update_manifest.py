@@ -76,3 +76,24 @@ def test_windows_on_github_keeps_the_release_platform_name(tmp_path: Path) -> No
     assert result.returncode == 0, result.stderr
     manifest = json.loads((tmp_path / "dist" / "meshy-dcc-update-manifest-windows-x86_64.json").read_text())
     assert manifest["meshy-dcc-server"]["url"].endswith("/v1.2.3/meshy-dcc-server-windows-x86_64.exe")
+
+
+@pytest.mark.parametrize(("source", "url_end"), [
+    ("cdn", "/v1-2-3/meshy-dcc-launcher-windows-x64.exe"),
+    ("github", "/v1.2.3/meshy-dcc-launcher-windows-x86_64.exe"),
+])
+def test_windows_lists_the_launcher_when_given(tmp_path: Path, source: str, url_end: str) -> None:
+    (tmp_path / "launcher").write_bytes(b"launcher")
+    result = _run(tmp_path, "windows-x86_64", "--source", source, "--launcher-bin", str(tmp_path / "launcher"))
+    assert result.returncode == 0, result.stderr
+    label = "windows-x64" if source == "cdn" else "windows-x86_64"
+    manifest = json.loads((tmp_path / "dist" / f"meshy-dcc-update-manifest-{label}.json").read_text())
+    assert set(manifest) == {"meshy-dcc", "meshy-dcc-server", "meshy-dcc-launcher"}
+    assert manifest["meshy-dcc-launcher"]["url"].endswith(url_end)
+    assert manifest["meshy-dcc-launcher"]["sha256"] == hashlib.sha256(b"launcher").hexdigest()
+
+
+def test_the_launcher_is_refused_for_macos(tmp_path: Path) -> None:
+    (tmp_path / "launcher").write_bytes(b"launcher")
+    result = _run(tmp_path, "macos-arm64", "--launcher-bin", str(tmp_path / "launcher"))
+    assert result.returncode != 0

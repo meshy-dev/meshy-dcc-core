@@ -1,0 +1,882 @@
+//! Tests for cloud OAuth status, Hosted MCP Meshy Library proxy, and pending
+//! `meshy-dcc://import` confirmation queue admin endpoints.
+
+#[cfg(all(test, feature = "admin"))]
+mod tests {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use axum::Router;
+    use axum::body::to_bytes;
+    use axum::extract::ConnectInfo;
+    use axum::http::{Method, Request, StatusCode};
+    use axum::routing::post;
+    use axum::{Json, response::IntoResponse};
+    use meshy_dcc_cloud::{OAUTH_CLIENT_ID, Region, StoredCredentials, TokenStore};
+    use meshy_dcc_transport::discovery::file_registry::FileRegistry;
+    use serde_json::{Value, json};
+    use tokio::net::TcpListener;
+    use tokio::sync::{RwLock, broadcast, watch};
+    use tower::ServiceExt;
+
+    use crate::gateway::admin::application::cloud::{CloudAdminOverrides, PendingImportStore};
+    use crate::gateway::admin::application::router::build_admin_router;
+    use crate::gateway::admin::state::AdminState;
+    use crate::gateway::state::GatewayState;
+
+    fn make_gateway_state() -> GatewayState {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(FileRegistry::new(dir.path()).unwrap());
+        let (yield_tx, _) = watch::channel(false);
+        let (events_tx, _) = broadcast::channel::<String>(8);
+        GatewayState {
+            ingress: Arc::new(crate::gateway::http_limits::GatewayIngressState::from_env()),
+            resilience: Arc::new(Default::default()),
+            registry,
+            http_instance_registry: Arc::new(parking_lot::RwLock::new(
+                crate::gateway::http_registration::HttpInstanceRegistry::default(),
+            )),
+            mdns_instance_registry: Arc::new(parking_lot::RwLock::new(
+                crate::gateway::mdns_registration::MdnsInstanceRegistry::default(),
+            )),
+            relay_instance_registry: Arc::new(parking_lot::RwLock::new(
+                crate::gateway::relay_registration::RelayInstanceRegistry::default(),
+            )),
+            stale_timeout: Duration::from_secs(30),
+            backend_timeout: Duration::from_secs(10),
+            async_dispatch_timeout: Duration::from_secs(60),
+            wait_terminal_timeout: Duration::from_secs(600),
+            server_name: "test-gateway".into(),
+            server_version: "0.2.4-test".into(),
+            own_host: "127.0.0.1".into(),
+            own_port: 19765,
+            http_client: reqwest::Client::new(),
+            yield_tx: Arc::new(yield_tx),
+            events_tx: Arc::new(events_tx),
+            protocol_version: Arc::new(RwLock::new(None)),
+            resource_subscriptions: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            client_attribution: Arc::new(
+                crate::gateway::caller_attribution::ClientAttributionStore::default(),
+            ),
+            pending_calls: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            subscriber: crate::gateway::sse_subscriber::SubscriberManager::default(),
+            allow_unknown_tools: false,
+            policy: Arc::new(crate::gateway::GatewayPolicy::default()),
+            adapter_version: None,
+            adapter_dcc: None,
+            capability_index: Arc::new(crate::gateway::capability::CapabilityIndex::new()),
+            search_cache: Arc::new(crate::gateway::capability::search_cache::SearchCache::new(
+                Default::default(),
+            )),
+            event_log: Arc::new(Default::default()),
+            #[cfg(feature = "prometheus")]
+            gateway_metrics: Arc::new(crate::gateway::event_log::GatewayMetrics::new()),
+            middleware_chain: Arc::new(crate::gateway::middleware::MiddlewareChain::new()),
+            instance_diagnostics: Arc::new(
+                crate::gateway::instance_diagnostics::InstanceDiagnosticsStore::new(),
+            ),
+            traffic_capture: Arc::new(crate::gateway::traffic::TrafficCapture::disabled()),
+            search_telemetry: Arc::new(
+                crate::gateway::search_telemetry::SearchTelemetryStore::new(),
+            ),
+            debug_routes_enabled: false,
+            auth: Arc::new(crate::gateway::security::GatewayAuth::disabled()),
+            update_manifest_url: None,
+            gateway_persist: false,
+            gateway_idle_timeout_secs: 30,
+            semantic_search_enabled: false,
+            #[cfg(feature = "admin-persist-sqlite")]
+            admin_sqlite_lane: None,
+        }
+    }
+
+    fn make_admin_state(overrides: CloudAdminOverrides) -> AdminState {
+        let mut state = AdminState::new(make_gateway_state());
+        state.cloud_overrides = overrides;
+        state
+    }
+
+    fn local_peer() -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], 49152))
+    }
+
+    fn remote_peer() -> SocketAddr {
+        SocketAddr::from(([192, 168, 1, 20], 49152))
+    }
+
+    async fn send_json(
+        router: Router,
+        peer: SocketAddr,
+        method: Method,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        let req_body = if let Some(val) = body {
+            builder = builder.header("content-type", "application/json");
+            axum::body::Body::from(serde_json::to_vec(&val).unwrap())
+        } else {
+            axum::body::Body::empty()
+        };
+        let mut req = builder.body(req_body).unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer));
+        let resp = router.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn cloud_and_pending_import_routes_enforce_local_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_admin_state(CloudAdminOverrides {
+            token_store_dir: Some(dir.path().to_path_buf()),
+            disable_env_api_key: true,
+            ..Default::default()
+        });
+        let router = build_admin_router(state);
+
+        let (status, body) = send_json(
+            router.clone(),
+            remote_peer(),
+            Method::GET,
+            "/api/cloud/auth/status",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"], "local_only");
+
+        let (status, body) = send_json(
+            router,
+            remote_peer(),
+            Method::POST,
+            "/api/pending-imports",
+            Some(json!({
+                "dcc_type": "blender",
+                "format": "glb",
+                "url": "https://assets.meshy.ai/models/a/hero.glb"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"], "local_only");
+    }
+
+    #[tokio::test]
+    async fn auth_status_never_leaks_tokens_and_logout_clears_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(dir.path());
+        let now = meshy_dcc_cloud::token_store::now_unix_secs();
+        store
+            .save(&StoredCredentials {
+                region: Region::Global,
+                issuer: "https://auth.meshy.ai".to_string(),
+                mcp_resource: "https://mcp.meshy.ai/mcp".to_string(),
+                client_id: OAUTH_CLIENT_ID.to_string(),
+                access_token: "super-secret-access-token-xyz".to_string(),
+                refresh_token: Some("super-secret-refresh-token-abc".to_string()),
+                token_type: "Bearer".to_string(),
+                scope: Some("mcp".to_string()),
+                expires_at: now + 3600,
+                generation: 2,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let state = make_admin_state(CloudAdminOverrides {
+            token_store_dir: Some(dir.path().to_path_buf()),
+            disable_env_api_key: true,
+            ..Default::default()
+        });
+        let router = build_admin_router(state);
+
+        let (status, body) = send_json(
+            router.clone(),
+            local_peer(),
+            Method::GET,
+            "/api/cloud/auth/status",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["signed_in"], true);
+        assert_eq!(body["region"], "global");
+        assert_eq!(body["has_refresh_token"], true);
+        let serialized = serde_json::to_string(&body).unwrap();
+        assert!(!serialized.contains("super-secret-access-token"));
+        assert!(!serialized.contains("super-secret-refresh-token"));
+        assert!(body.get("store_path").is_none());
+
+        let (status, logout_body) = send_json(
+            router.clone(),
+            local_peer(),
+            Method::POST,
+            "/api/cloud/auth/logout",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(logout_body["signed_in"], false);
+        assert_eq!(logout_body["cleared"], true);
+
+        let (status, after_body) = send_json(
+            router,
+            local_peer(),
+            Method::GET,
+            "/api/cloud/auth/status",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(after_body["signed_in"], false);
+    }
+
+    async fn send_from(
+        router: Router,
+        method: Method,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let req_body = match body {
+            Some(val) => {
+                builder = builder.header("content-type", "application/json");
+                axum::body::Body::from(serde_json::to_vec(&val).unwrap())
+            }
+            None => axum::body::Body::empty(),
+        };
+        let mut req = builder.body(req_body).unwrap();
+        req.extensions_mut().insert(ConnectInfo(local_peer()));
+        let resp = router.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    fn enabled_admin_state(dir: &std::path::Path) -> AdminState {
+        let mut state = make_admin_state(CloudAdminOverrides {
+            token_store_dir: Some(dir.to_path_buf()),
+            disable_env_api_key: true,
+            ..Default::default()
+        });
+        state.pending_imports = Arc::new(PendingImportStore::with_import_enabled(true));
+        state
+    }
+
+    /// The routes only the gateway's own pages may call from a browser.
+    fn own_page_routes() -> Vec<(Method, &'static str, Option<Value>)> {
+        vec![
+            (Method::GET, "/api/cloud/library", None),
+            (
+                Method::POST,
+                "/api/cloud/library/resolve-download",
+                Some(json!({"task_id": "task-1", "format": "glb", "dcc_type": "blender"})),
+            ),
+            (Method::POST, "/api/cloud/auth/logout", None),
+            (
+                Method::POST,
+                "/api/pending-imports",
+                Some(json!({
+                    "dcc_type": "blender",
+                    "format": "glb",
+                    "url": "https://assets.meshy.ai/models/task-7/hero.glb?sig=ok"
+                })),
+            ),
+            (Method::POST, "/api/pending-imports/pending-1/confirm", None),
+            (Method::GET, "/api/pending-imports", None),
+            (Method::POST, "/api/pending-imports/pending-1/dismiss", None),
+            (Method::GET, "/api/cloud/auth/status", None),
+            // An unknown region stops before any network call.
+            (
+                Method::POST,
+                "/api/cloud/auth/login",
+                Some(json!({"region": "nowhere"})),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn account_and_link_import_routes_refuse_other_local_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let router = build_admin_router(enabled_admin_state(dir.path()));
+        let host = ("host", "127.0.0.1:19765");
+        let refused: Vec<Vec<(&str, &str)>> = vec![
+            // Another page on this computer.
+            vec![host, ("origin", "http://localhost:3000")],
+            vec![host, ("origin", "http://127.0.0.1:5173")],
+            vec![host, ("origin", "http://127.0.0.1:19766")],
+            vec![host, ("origin", "null")],
+            // No Origin, but the browser says it is not this page.
+            vec![host, ("sec-fetch-site", "same-site")],
+            vec![host, ("sec-fetch-site", "cross-site")],
+            vec![host, ("sec-fetch-site", "none")],
+            // A name that resolves here only by DNS rebinding.
+            vec![
+                ("host", "rebind.example:19765"),
+                ("origin", "http://rebind.example:19765"),
+            ],
+            // Two origins.
+            vec![
+                host,
+                ("origin", "http://127.0.0.1:19765"),
+                ("origin", "http://localhost:3000"),
+            ],
+        ];
+        for headers in &refused {
+            for (method, uri, body) in own_page_routes() {
+                let (status, body) =
+                    send_from(router.clone(), method.clone(), uri, headers, body).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri} {headers:?}");
+                assert_eq!(body["error"], "origin_not_allowed", "{method} {uri}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn account_and_link_import_routes_accept_the_gateways_own_page_and_programs() {
+        let dir = tempfile::tempdir().unwrap();
+        let router = build_admin_router(enabled_admin_state(dir.path()));
+        let accepted: Vec<Vec<(&str, &str)>> = vec![
+            vec![
+                ("host", "127.0.0.1:19765"),
+                ("origin", "http://127.0.0.1:19765"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+            vec![
+                ("host", "localhost:19765"),
+                ("origin", "http://localhost:19765"),
+            ],
+            vec![("host", "[::1]:19765"), ("origin", "http://[::1]:19765")],
+            // A same-origin GET carries no Origin.
+            vec![
+                ("host", "127.0.0.1:19765"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+            // The CLI.
+            vec![("host", "127.0.0.1:19765")],
+        ];
+        for headers in &accepted {
+            for (method, uri, body) in own_page_routes() {
+                let has_origin = headers.iter().any(|(name, _)| *name == "origin");
+                let from_browser = headers.iter().any(|(name, _)| *name == "sec-fetch-site");
+                if from_browser && !has_origin && method != Method::GET {
+                    // A same-origin POST always carries Origin.
+                    continue;
+                }
+                let (status, body) =
+                    send_from(router.clone(), method.clone(), uri, headers, body).await;
+                assert_ne!(
+                    body["error"], "origin_not_allowed",
+                    "{method} {uri} {headers:?}: {status}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn other_local_pages_pass_the_gateway_guard_but_not_the_account_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = enabled_admin_state(dir.path());
+        let app = crate::gateway::router::build_gateway_router_with_admin(
+            make_gateway_state(),
+            Some(admin),
+            "/admin",
+        );
+        let headers = [
+            ("host", "127.0.0.1:19765"),
+            ("origin", "http://localhost:3000"),
+        ];
+        // The gateway-wide guard lets a loopback page through...
+        let (status, _) = send_from(
+            app.clone(),
+            Method::GET,
+            "/admin/api/connectors",
+            &headers,
+            None,
+        )
+        .await;
+        assert_ne!(status, StatusCode::FORBIDDEN);
+        // ...the account and link-import routes do not.
+        for (method, uri, body) in own_page_routes() {
+            let uri = format!("/admin{uri}");
+            // CORS answers the preflight for a loopback page...
+            let mut preflight = Request::builder()
+                .method(Method::OPTIONS)
+                .uri(&uri)
+                .header("host", "127.0.0.1:19765")
+                .header("origin", "http://localhost:3000")
+                .header("access-control-request-method", method.as_str())
+                .header("access-control-request-headers", "content-type")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            preflight.extensions_mut().insert(ConnectInfo(local_peer()));
+            let resp = app.clone().oneshot(preflight).await.unwrap();
+            assert_eq!(
+                resp.headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|v| v.to_str().ok()),
+                Some("http://localhost:3000"),
+                "preflight {uri}"
+            );
+            // ...but the request itself is refused.
+            let (status, body) = send_from(app.clone(), method, &uri, &headers, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+            assert_eq!(body["error"], "origin_not_allowed", "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_gateway_allowlists_do_not_open_the_account_routes() {
+        use crate::gateway::origin_guard::{ALLOWED_HOSTS_ENV, ALLOWED_ORIGINS_ENV};
+        // Names no other test uses, so setting them cannot change another
+        // test's outcome.
+        let host = "dcc-allowlist.example.test:19765";
+        let origin = "http://dcc-allowlist.example.test:3000";
+        // SAFETY: only this test sets these variables, and the values affect
+        // only requests that name the host above.
+        unsafe {
+            std::env::set_var(ALLOWED_HOSTS_ENV, "dcc-allowlist.example.test");
+            std::env::set_var(ALLOWED_ORIGINS_ENV, origin);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::gateway::router::build_gateway_router_with_admin(
+            make_gateway_state(),
+            Some(enabled_admin_state(dir.path())),
+            "/admin",
+        );
+        let headers = [("host", host), ("origin", origin)];
+        let (guard_status, _) = send_from(
+            app.clone(),
+            Method::GET,
+            "/admin/api/connectors",
+            &headers,
+            None,
+        )
+        .await;
+        let mut refused = Vec::new();
+        for (method, uri, body) in own_page_routes() {
+            let uri = format!("/admin{uri}");
+            let (status, body) = send_from(app.clone(), method, &uri, &headers, body).await;
+            refused.push((uri, status, body["error"].clone()));
+        }
+        unsafe {
+            std::env::remove_var(ALLOWED_HOSTS_ENV);
+            std::env::remove_var(ALLOWED_ORIGINS_ENV);
+        }
+        // The allowlists let this page past the gateway-wide guard...
+        assert_ne!(guard_status, StatusCode::FORBIDDEN);
+        // ...but not into the account and link-import routes.
+        for (uri, status, error) in refused {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+            assert_eq!(error, "origin_not_allowed", "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn link_imports_are_refused_while_website_imports_are_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = make_admin_state(CloudAdminOverrides {
+            token_store_dir: Some(dir.path().to_path_buf()),
+            disable_env_api_key: true,
+            ..Default::default()
+        });
+        state.pending_imports = Arc::new(PendingImportStore::with_import_enabled(false));
+        let router = build_admin_router(state);
+        for (uri, body) in [
+            (
+                "/api/pending-imports",
+                Some(json!({
+                    "dcc_type": "blender",
+                    "format": "glb",
+                    "url": "https://assets.meshy.ai/models/task-7/hero.glb?sig=ok"
+                })),
+            ),
+            ("/api/pending-imports/pending-1/confirm", None),
+        ] {
+            let (status, body) =
+                send_json(router.clone(), local_peer(), Method::POST, uri, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+            assert_eq!(body["error"], "import_not_enabled", "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_imports_enqueue_validates_cdn_and_supports_confirm_and_dismiss() {
+        let dir = tempfile::tempdir().unwrap();
+        let router = build_admin_router(enabled_admin_state(dir.path()));
+
+        // Evil non-CDN URL must be rejected.
+        let (status, err_body) = send_json(
+            router.clone(),
+            local_peer(),
+            Method::POST,
+            "/api/pending-imports",
+            Some(json!({
+                "dcc_type": "blender",
+                "format": "glb",
+                "url": "https://evil.example/payload.glb"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(err_body["error"], "disallowed_url");
+
+        // Enqueue valid Meshy CDN URL.
+        let (status, created) = send_json(
+            router.clone(),
+            local_peer(),
+            Method::POST,
+            "/api/pending-imports",
+            Some(json!({
+                "request_id": "req-scheme-1",
+                "dcc_type": "substance3d_painter",
+                "format": "glb",
+                "url": "https://assets.meshy.ai/models/task-7/hero.glb?sig=ok",
+                "name": "Hero Mesh",
+                "conflict_policy": "ask"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = created["item"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created["item"]["source_host"], "assets.meshy.ai");
+
+        // List pending imports includes our item.
+        let (status, list) = send_json(
+            router.clone(),
+            local_peer(),
+            Method::GET,
+            "/api/pending-imports",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list["items"].as_array().unwrap().len(), 1);
+        assert_eq!(list["items"][0]["id"], id);
+
+        // Confirm returns a clean /webapp/v1/import payload with overrides applied.
+        let (status, confirmed) = send_json(
+            router.clone(),
+            local_peer(),
+            Method::POST,
+            &format!("/api/pending-imports/{id}/confirm"),
+            Some(json!({
+                "instance_id": "inst-9999",
+                "conflict_policy": "import_resource",
+                "auto_launch_confirmed": true
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            confirmed["import_request"]["dcc_type"],
+            "substance3d_painter"
+        );
+        assert_eq!(confirmed["import_request"]["instance_id"], "inst-9999");
+        assert_eq!(
+            confirmed["import_request"]["conflict_policy"],
+            "import_resource"
+        );
+        assert_eq!(confirmed["import_request"]["auto_launch_confirmed"], true);
+        assert_eq!(
+            confirmed["import_request"]["url"],
+            "https://assets.meshy.ai/models/task-7/hero.glb?sig=ok"
+        );
+
+        // Dismiss removes it from the pending list.
+        let (status, dismissed) = send_json(
+            router.clone(),
+            local_peer(),
+            Method::POST,
+            &format!("/api/pending-imports/{id}/dismiss"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(dismissed["item"]["status"], "dismissed");
+
+        let (status, list_after) = send_json(
+            router,
+            local_peer(),
+            Method::GET,
+            "/api/pending-imports",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(list_after["items"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cloud_library_and_resolve_download_proxy_hosted_mcp_and_validate_cdn() {
+        async fn mock_mcp(Json(body): Json<Value>) -> impl IntoResponse {
+            let name = body["params"]["name"].as_str().unwrap_or_default();
+            match name {
+                "list_tasks" => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "structuredContent": {
+                            "items": [
+                                {
+                                    "id": "task-101",
+                                    "name": "Cyber Helmet",
+                                    "status": "SUCCEEDED",
+                                    "thumbnail_url": "https://assets.meshy.ai/thumbs/101.png",
+                                    "model_urls": {
+                                        "glb": "https://assets.meshy.ai/models/101/helmet.glb",
+                                        "fbx": "https://assets.meshy.ai/models/101/helmet.fbx"
+                                    }
+                                }
+                            ],
+                            "page": 1,
+                            "total": 1
+                        }
+                    }
+                })),
+                "download_model" => {
+                    let task_id = body["params"]["arguments"]["task_id"]
+                        .as_str()
+                        .unwrap_or("");
+                    let url = if task_id == "task-evil" {
+                        "https://evil.example/bad.glb"
+                    } else {
+                        "https://assets.meshy.ai/models/101/helmet.glb?sig=signed"
+                    };
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": {
+                            "structuredContent": {
+                                "url": url,
+                                "format": body["params"]["arguments"]["format"]
+                            }
+                        }
+                    }))
+                }
+                _ => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "error": { "code": -32601, "message": "method not found" }
+                })),
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_app = Router::new().route("/mcp", post(mock_mcp));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(dir.path());
+        let now = meshy_dcc_cloud::token_store::now_unix_secs();
+        let mcp_url = format!("http://{addr}/mcp");
+        store
+            .save(&StoredCredentials {
+                region: Region::Global,
+                issuer: format!("http://{addr}"),
+                mcp_resource: mcp_url.clone(),
+                client_id: OAUTH_CLIENT_ID.to_string(),
+                access_token: "valid-test-token".to_string(),
+                refresh_token: None,
+                token_type: "Bearer".to_string(),
+                scope: Some("mcp".to_string()),
+                expires_at: now + 3600,
+                generation: 1,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let state = make_admin_state(CloudAdminOverrides {
+            token_store_dir: Some(dir.path().to_path_buf()),
+            mcp_url_override: Some(mcp_url),
+            oauth_issuer_override: Some(format!("http://{addr}")),
+            disable_env_api_key: true,
+        });
+        let router = build_admin_router(state);
+
+        // Library listing returns Hosted MCP items.
+        let (status, lib) = send_json(
+            router.clone(),
+            local_peer(),
+            Method::GET,
+            "/api/cloud/library?kind=models&page=1&page_size=20",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(lib["ok"], true);
+        assert_eq!(lib["data"]["items"][0]["id"], "task-101");
+
+        // Resolve download returns allowlisted CDN URL.
+        let (status, resolved) = send_json(
+            router.clone(),
+            local_peer(),
+            Method::POST,
+            "/api/cloud/library/resolve-download",
+            Some(json!({
+                "task_id": "task-101",
+                "format": "glb",
+                "dcc_type": "blender"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            resolved["url"],
+            "https://assets.meshy.ai/models/101/helmet.glb?sig=signed"
+        );
+
+        // Non-allowlisted URL from Hosted MCP is rejected.
+        let (status, bad) = send_json(
+            router,
+            local_peer(),
+            Method::POST,
+            "/api/cloud/library/resolve-download",
+            Some(json!({
+                "task_id": "task-evil",
+                "format": "glb",
+                "dcc_type": "blender"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(bad["error"], "disallowed_download_url");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn library_renews_an_expired_session_and_reports_a_failed_renewal_as_signed_out() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // The token endpoint renews once, then answers invalid_grant as it
+        // does for an expired or revoked refresh token.
+        let renew = Arc::new(AtomicBool::new(true));
+        let renew_for_route = renew.clone();
+        let mock_app = Router::new()
+            .route(
+                "/openapi/oauth/token",
+                post(move || {
+                    let renew = renew_for_route.clone();
+                    async move {
+                        if renew.load(Ordering::SeqCst) {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "access_token": "renewed-token",
+                                    "refresh_token": "refresh-2",
+                                    "token_type": "Bearer",
+                                    "expires_in": 3600
+                                })),
+                            )
+                        } else {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({
+                                    "error": "invalid_grant",
+                                    "error_description": "refresh token expired"
+                                })),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/mcp",
+                post(|Json(body): Json<Value>| async move {
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": { "structuredContent": { "items": [], "page": 1 } }
+                    }))
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(dir.path());
+        let mcp_url = format!("http://{addr}/mcp");
+        let expired = |generation: u64| {
+            let now = meshy_dcc_cloud::token_store::now_unix_secs();
+            StoredCredentials {
+                region: Region::Global,
+                issuer: format!("http://{addr}"),
+                mcp_resource: mcp_url.clone(),
+                client_id: OAUTH_CLIENT_ID.to_string(),
+                access_token: "expired-token".to_string(),
+                refresh_token: Some("refresh-1".to_string()),
+                token_type: "Bearer".to_string(),
+                scope: Some("mcp".to_string()),
+                expires_at: now - 600,
+                generation,
+                updated_at: now - 4200,
+            }
+        };
+        store.save(&expired(1)).unwrap();
+
+        let router = build_admin_router(make_admin_state(CloudAdminOverrides {
+            token_store_dir: Some(dir.path().to_path_buf()),
+            mcp_url_override: Some(mcp_url.clone()),
+            oauth_issuer_override: Some(format!("http://{addr}")),
+            disable_env_api_key: true,
+        }));
+        let library = "/api/cloud/library?kind=models&page=1&page_size=20";
+
+        // Expired access token with a refresh token: the status still says
+        // signed in, and a library call renews the session.
+        let (_, auth) = send_json(
+            router.clone(),
+            local_peer(),
+            Method::GET,
+            "/api/cloud/auth/status",
+            None,
+        )
+        .await;
+        assert_eq!(auth["signed_in"], true);
+        assert_eq!(auth["expired"], true);
+        assert_eq!(auth["has_refresh_token"], true);
+        let (status, _) = send_json(router.clone(), local_peer(), Method::GET, library, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(store.load().unwrap().unwrap().access_token, "renewed-token");
+
+        // A renewal the server refuses reads as signed out, so the page
+        // offers sign-in instead of a generic error.
+        renew.store(false, Ordering::SeqCst);
+        store.save(&expired(3)).unwrap();
+        let (status, body) =
+            send_json(router.clone(), local_peer(), Method::GET, library, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"], "not_signed_in");
+        // The refused credentials are gone, so every view agrees.
+        assert!(!store.auth_path().exists());
+        let (_, auth) = send_json(
+            router,
+            local_peer(),
+            Method::GET,
+            "/api/cloud/auth/status",
+            None,
+        )
+        .await;
+        assert_eq!(auth["signed_in"], false);
+
+        server.abort();
+    }
+}

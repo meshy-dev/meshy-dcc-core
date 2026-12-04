@@ -30,9 +30,10 @@ Cinema 4D is not supported in this release.
 
 For any other host, tell the user it is not supported yet instead of improvising.
 
-Meshy generation, sign-in, credits and downloads belong to the published `meshy` CLI and
-its `meshy-3d-generation` skill. This Skill takes over once the model file is on disk.
-Tag each `meshy` call as described in [Meshy models](#meshy-models).
+Meshy generation runs through Meshy Hosted MCP (`https://mcp.meshy.ai/mcp`, or
+`https://mcp.meshy.cn/mcp` for `cn`). This Skill handles Meshy sign-in (`meshy-dcc auth`),
+browsing and importing Meshy assets (`meshy-dcc assets list`, `meshy-dcc import`), and
+importing local model files directly into a live DCC instance.
 
 ## Invocation
 
@@ -229,24 +230,38 @@ on its next start, or at once with `meshy-dcc gateway restart`.
 
 ## Meshy models
 
-1. Get the model with the `meshy` CLI; its skill covers generation, task recovery and
-   download. If a wait fails, recover the same task ID rather than submitting a new paid
-   task. On every `meshy` call, set `MESHY_CLI_CLIENT` to
-   `meshy-dcc/<core version> (<dcc_type>)` so Meshy can tell these calls come through
-   Meshy DCC Core. The core version is the number `meshy-dcc --version` prints (for
-   example `0.2.2`); `dcc_type` is the target instance's `dcc_type` from `meshy-dcc list`.
-   Older `meshy` versions ignore the variable.
+1. Sign in once with Meshy OAuth 2.1 (or set `MESHY_API_KEY` in CI/automation):
 
    ```sh
-   MESHY_CLI_CLIENT="meshy-dcc/0.2.2 (blender)" meshy ...
+   meshy-dcc auth login              # browser PKCE flow (add --region cn for China)
+   meshy-dcc auth login --device     # headless/SSH device-code flow
+   meshy-dcc auth status             # inspect region, expiry and source (never prints tokens)
    ```
 
-   ```powershell
-   $env:MESHY_CLI_CLIENT="meshy-dcc/0.2.2 (blender)"; meshy ...
+2. List assets on the user's Meshy account via Hosted MCP, or use a task ID returned by
+   Meshy Hosted MCP:
+
+   ```sh
+   meshy-dcc assets list --kind models --page 1 --page-size 20
    ```
-2. Download a format the host imports well (GLB for Blender; FBX or OBJ for Unity, below
-   the project's `Assets/`; GLB for Godot, below `assets/meshy/`; GLB, or FBX with its
-   PNGs, for Unreal, anywhere on disk) into the user's project or a folder they named.
-3. Import it with the host's import tool, using the absolute path.
-4. Read back what arrived (object names, count, materials) and tell the user where it is.
-   Save only when asked.
+
+3. Import into an explicit live DCC instance (`--instance-id` from `meshy-dcc list`):
+
+   ```sh
+   # From a Meshy Hosted MCP task ID (fetches signed CDN URL with DCC consumer + no_zip=true):
+   meshy-dcc import --instance-id ID --task-id TASK_ID --format glb --name "Hero"
+
+   # From a signed Meshy CDN HTTPS URL (assets.meshy.ai / cdn.meshy.ai / assets.meshy.cn / cdn.meshy.cn):
+   meshy-dcc import --instance-id ID --url "https://assets.meshy.ai/..." --format glb
+
+   # From a local model file already on disk (uses the host's meshy-import or interchange tool):
+   meshy-dcc import --instance-id ID --path /absolute/model.glb
+   ```
+
+   Choose a format the host imports well (GLB for Blender, Godot, Substance 3D Painter,
+   Unreal; FBX or OBJ for Unity; OBJ for ZBrush). When targeting a host with an open
+   project (such as Substance 3D Painter), keep `--conflict-policy ask` unless the user
+   explicitly chose `close_and_new` or `import_resource`.
+
+4. Read back what arrived (object names, count, materials, or texture sets) and tell the
+   user where it is. Save only when asked.

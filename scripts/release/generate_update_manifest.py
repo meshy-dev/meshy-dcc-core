@@ -4,7 +4,9 @@
 Writes, into ``--out-dir``:
 
 - ``meshy-dcc-<platform>[.exe]`` and ``meshy-dcc-server-<platform>[.exe]``,
-  copies of the two binaries under their published names;
+  copies of the two binaries under their published names, and on Windows
+  ``meshy-dcc-launcher-<platform>.exe`` (``--launcher-bin``), which
+  ``install.ps1`` installs so links and the startup entry open no console;
 - ``meshy-dcc-update-manifest-<platform>.json``, mapping each binary to its
   version, download URL and SHA-256.
 
@@ -88,12 +90,18 @@ def main() -> int:
     parser.add_argument("--cli-bin", type=Path, required=True)
     parser.add_argument("--server-bin", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--launcher-bin", type=Path, help="Windows only: meshy-dcc-launcher.exe")
     parser.add_argument("--source", choices=SOURCES, default="cdn")
     args = parser.parse_args()
+    binaries = {"meshy-dcc": args.cli_bin, "meshy-dcc-server": args.server_bin}
+    if args.launcher_bin is not None:
+        if not args.platform.startswith("windows"):
+            parser.error("--launcher-bin is for Windows only")
+        binaries["meshy-dcc-launcher"] = args.launcher_bin
     path = generate(
         version=args.version,
         platform=args.platform,
-        binaries={"meshy-dcc": args.cli_bin, "meshy-dcc-server": args.server_bin},
+        binaries=binaries,
         out_dir=args.out_dir,
         source=args.source,
     )

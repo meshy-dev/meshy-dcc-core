@@ -1688,7 +1688,7 @@ wheels = [
 
 [[package]]
 name = "meshy-dcc-core"
-version = "0.2.4"
+version = "0.3.0"
 source = { editable = "." }
 
 [package.optional-dependencies]
@@ -1768,7 +1768,7 @@ requires-dist = [
     { name = "maturin", marker = "extra == 'dev'", specifier = ">=1.0" },
     { name = "meshy-dcc-core", extras = ["test"], marker = "extra == 'dev'" },
     { name = "meshy-dcc-core-semantic", marker = "extra == 'semantic'", specifier = ">=0.17.37" },
-    { name = "meshy-dcc-server", specifier = ">=0.2.0,<0.3.0" },
+    { name = "meshy-dcc-server", specifier = ">=0.3.0,<0.4.0" },
     { name = "mypy", marker = "python_full_version >= '3.8' and extra == 'dev'", specifier = ">=1.0" },
     { name = "pyside6-essentials", marker = "python_full_version >= '3.9' and extra == 'test'", specifier = ">=6.5" },
     { name = "pytest", marker = "python_full_version >= '3.8' and extra == 'test'", specifier = ">=8.3.0" },

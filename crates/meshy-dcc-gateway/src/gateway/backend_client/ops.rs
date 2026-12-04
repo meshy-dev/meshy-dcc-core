@@ -209,18 +209,18 @@ pub async fn call_backend_with_observability(
         }
     }
     request.timeout = request.timeout.saturating_sub(started.elapsed());
-    if request.method == "tools/call" {
-        if let Some(params) = request.params.as_mut().and_then(Value::as_object_mut) {
-            let meta = crate::gateway::request_meta::meta_after_elapsed(
-                params.remove("_meta"),
-                started.elapsed(),
-            );
-            if meshy_dcc_jsonrpc::timeout_ms_from_meta(meta.as_ref()) == Some(0) {
-                return Err(not_applied);
-            }
-            if let Some(meta) = meta {
-                params.insert("_meta".into(), meta);
-            }
+    if request.method == "tools/call"
+        && let Some(params) = request.params.as_mut().and_then(Value::as_object_mut)
+    {
+        let meta = crate::gateway::request_meta::meta_after_elapsed(
+            params.remove("_meta"),
+            started.elapsed(),
+        );
+        if meshy_dcc_jsonrpc::timeout_ms_from_meta(meta.as_ref()) == Some(0) {
+            return Err(not_applied);
+        }
+        if let Some(meta) = meta {
+            params.insert("_meta".into(), meta);
         }
     }
     if request.timeout.is_zero() {

@@ -381,9 +381,26 @@ impl GatewayRunner {
         self.run_election_with_startup_ready(None).await
     }
 
+    /// Same as [`Self::run_election`], but finding a healthy resident on
+    /// the port logs at debug level only. For a process that waits for the
+    /// port and checks it again and again, so the log does not fill up.
+    pub async fn run_election_quietly(
+        &self,
+    ) -> Result<ElectionOutcome, Box<dyn std::error::Error + Send + Sync>> {
+        self.run_election_inner(None, true).await
+    }
+
     async fn run_election_with_startup_ready(
         &self,
         startup_ready: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<ElectionOutcome, Box<dyn std::error::Error + Send + Sync>> {
+        self.run_election_inner(startup_ready, false).await
+    }
+
+    async fn run_election_inner(
+        &self,
+        startup_ready: Option<tokio::sync::watch::Receiver<bool>>,
+        quiet_when_resident: bool,
     ) -> Result<ElectionOutcome, Box<dyn std::error::Error + Send + Sync>> {
         let stale_timeout = Duration::from_secs(self.config.stale_timeout_secs);
         let backend_timeout = Duration::from_millis(self.config.backend_timeout_ms);
@@ -652,17 +669,25 @@ impl GatewayRunner {
                         gateway_yield: None,
                     })
                 } else {
-                    tracing::info!(
-                        port = self.config.gateway_port,
-                        gateway_version = %gw_version,
-                        gateway_adapter_version = ?gw_adapter_version,
-                        gateway_adapter_dcc = ?gw_adapter_dcc,
-                        own_version = %own_version,
-                        own_adapter_version = ?own_adapter_version,
-                        own_adapter_dcc = ?own_adapter_dcc,
-                        resident_health = ?resident_health,
-                        "Gateway port held by healthy resident — running as plain DCC instance"
-                    );
+                    if quiet_when_resident {
+                        tracing::debug!(
+                            port = self.config.gateway_port,
+                            gateway_version = %gw_version,
+                            "Gateway port still held by healthy resident"
+                        );
+                    } else {
+                        tracing::info!(
+                            port = self.config.gateway_port,
+                            gateway_version = %gw_version,
+                            gateway_adapter_version = ?gw_adapter_version,
+                            gateway_adapter_dcc = ?gw_adapter_dcc,
+                            own_version = %own_version,
+                            own_adapter_version = ?own_adapter_version,
+                            own_adapter_dcc = ?own_adapter_dcc,
+                            resident_health = ?resident_health,
+                            "Gateway port held by healthy resident — running as plain DCC instance"
+                        );
+                    }
                     Ok(ElectionOutcome {
                         is_gateway: false,
                         gateway_abort: None,

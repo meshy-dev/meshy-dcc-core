@@ -47,6 +47,8 @@ members = [
     "crates/meshy-dcc-tunnel-agent",
     "crates/meshy-dcc-marketplace",
     "crates/meshy-dcc-catalog",
+    "crates/meshy-dcc-cloud",
+    "crates/meshy-dcc-launcher",
     "crates/meshy-dcc-db",
     "crates/meshy-dcc-semantic",
     "crates/meshy-dcc-updater",
@@ -57,7 +59,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.2.4"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Meshy <support@meshy.ai>"]
@@ -105,6 +107,8 @@ meshy-dcc-tunnel-relay = { path = "crates/meshy-dcc-tunnel-relay" }
 meshy-dcc-tunnel-agent = { path = "crates/meshy-dcc-tunnel-agent" }
 meshy-dcc-marketplace = { path = "crates/meshy-dcc-marketplace" }
 meshy-dcc-catalog = { path = "crates/meshy-dcc-catalog" }
+meshy-dcc-cloud = { path = "crates/meshy-dcc-cloud" }
+meshy-dcc-launcher = { path = "crates/meshy-dcc-launcher" }
 meshy-dcc-db = { path = "crates/meshy-dcc-db" }
 meshy-dcc-gateway = { path = "crates/meshy-dcc-gateway" }
 meshy-dcc-gateway-admin = { path = "crates/meshy-dcc-gateway-admin" }

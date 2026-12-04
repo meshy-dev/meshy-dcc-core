@@ -1,5 +1,7 @@
 //! Admin UI axum router — registered only when the `admin` feature is enabled.
 
+use axum::handler::Handler;
+use axum::middleware::from_fn;
 use axum::{Router, routing};
 
 use super::super::infra::integrations::{
@@ -12,6 +14,12 @@ use super::analytics::{
     handle_admin_analytics_timeseries,
 };
 use super::artifacts::handle_admin_artifacts;
+use super::cloud::{
+    handle_cloud_auth_login, handle_cloud_auth_logout, handle_cloud_auth_status,
+    handle_cloud_library, handle_cloud_resolve_download, handle_pending_imports_confirm,
+    handle_pending_imports_dismiss, handle_pending_imports_enqueue, handle_pending_imports_list,
+    own_page_only,
+};
 use super::events::handle_admin_events;
 use super::experiments::{
     handle_experiment_create, handle_experiment_detail, handle_experiment_judge_result,
@@ -131,6 +139,39 @@ pub fn build_admin_router(state: AdminState) -> Router {
         .route(
             "/api/marketplace/update",
             routing::post(handle_marketplace_update),
+        )
+        .route(
+            "/api/cloud/auth/status",
+            routing::get(handle_cloud_auth_status.layer(from_fn(own_page_only))),
+        )
+        .route(
+            "/api/cloud/auth/login",
+            routing::post(handle_cloud_auth_login.layer(from_fn(own_page_only))),
+        )
+        .route(
+            "/api/cloud/auth/logout",
+            routing::post(handle_cloud_auth_logout.layer(from_fn(own_page_only))),
+        )
+        .route(
+            "/api/cloud/library",
+            routing::get(handle_cloud_library.layer(from_fn(own_page_only))),
+        )
+        .route(
+            "/api/cloud/library/resolve-download",
+            routing::post(handle_cloud_resolve_download.layer(from_fn(own_page_only))),
+        )
+        .route(
+            "/api/pending-imports",
+            routing::get(handle_pending_imports_list.layer(from_fn(own_page_only)))
+                .post(handle_pending_imports_enqueue.layer(from_fn(own_page_only))),
+        )
+        .route(
+            "/api/pending-imports/{id}/confirm",
+            routing::post(handle_pending_imports_confirm.layer(from_fn(own_page_only))),
+        )
+        .route(
+            "/api/pending-imports/{id}/dismiss",
+            routing::post(handle_pending_imports_dismiss.layer(from_fn(own_page_only))),
         )
         .route_layer(axum::middleware::from_fn(local_only));
     Router::new()

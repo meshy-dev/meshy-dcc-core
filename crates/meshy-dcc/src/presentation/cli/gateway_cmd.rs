@@ -87,7 +87,8 @@ pub(crate) fn gateway_endpoint_for_command(
         | Command::RecordReplay { .. }
         | Command::WaitReady { .. }
         | Command::ReloadSkills { .. }
-        | Command::StopInstance { .. } => Some(Endpoint::new(base_url)),
+        | Command::StopInstance { .. }
+        | Command::Import { .. } => Some(Endpoint::new(base_url)),
         // The preview is built by the gateway from its call history.
         Command::Telemetry {
             action: crate::presentation::telemetry_cmd::TelemetryAction::Preview,
@@ -108,6 +109,10 @@ pub(crate) fn gateway_endpoint_for_command(
         | Command::Components { .. }
         | Command::Telemetry { .. }
         | Command::Gateway { .. }
+        | Command::Auth { .. }
+        | Command::Assets { .. }
+        | Command::Service { .. }
+        | Command::HandleUrl { .. }
         | Command::StartInstance { dry_run: true, .. } => None,
         // `start-instance` owns the local lifecycle and never routes through
         // the gateway, but it brings the gateway up first so the host it

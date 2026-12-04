@@ -4,7 +4,18 @@ import type { HealthPayload } from '../../admin-types';
 import { SUPPORTED_LOCALES, type SupportedLocale } from '../../i18n';
 import { LOCALE_LABELS } from '../../locale';
 import type { ThemeMode } from '../../theme';
-import { useSetTelemetry, useSetUpdateCheck, useSettings, useUpdateCheck } from './api';
+import {
+  cloudSessionUsable,
+  errorMessage,
+  useCloudAuthStatus,
+  useCloudLogin,
+  useCloudLogout,
+  useSetTelemetry,
+  useSetUpdateCheck,
+  useSettings,
+  useUpdateCheck,
+  type CloudRegion,
+} from './api';
 import { PRODUCT_NAME, WEBSITE_URL } from './catalog';
 import { ReportPanel } from './ReportPanel';
 import { Command, ExternalLink, Icon, Switch, Tag, type T } from './ui';
@@ -32,6 +43,12 @@ export function SettingsPanel(props: {
   const telemetryOffBy = settings.data?.telemetry_off_reason;
   const [remoteHelp, setRemoteHelp] = useState(false);
   const [reporting, setReporting] = useState(false);
+  const [cloudRegion, setCloudRegion] = useState<CloudRegion>('global');
+  const [pendingAuthUrl, setPendingAuthUrl] = useState<string | null>(null);
+  const cloudAuth = useCloudAuthStatus(props.local, Boolean(pendingAuthUrl));
+  const cloudLogin = useCloudLogin();
+  const cloudLogout = useCloudLogout();
+  const cloudSignedIn = cloudSessionUsable(cloudAuth.data);
   const network = health?.service?.network_listener;
 
   if (reporting) return <ReportPanel t={t} local={props.local} onBack={() => setReporting(false)} onDebug={props.onDebug} />;
@@ -58,6 +75,84 @@ export function SettingsPanel(props: {
               <option value="light">{t('product.settings.theme.light')}</option>
               <option value="system">{t('product.settings.theme.system')}</option>
             </select>
+          </div>
+        </div>
+      </section>
+
+      <section className="pd-section" aria-labelledby="pd-account">
+        <h2 id="pd-account" className="pd-h2 caps">{t('product.cloud.account')}</h2>
+        <div className="pd-card round pd-rows">
+          <div className="pd-row">
+            <div className="pd-row-text">
+              <span>
+                {t('product.cloud.account')}
+                {cloudSignedIn
+                  ? <Tag tone="ok">{t('product.cloud.signedIn')}</Tag>
+                  : <Tag tone="muted">{t('product.cloud.signedOut')}</Tag>}
+                {cloudSignedIn && cloudAuth.data?.region
+                  ? <Tag tone="info">{String(cloudAuth.data.region).toUpperCase()}</Tag>
+                  : null}
+              </span>
+              <span className="pd-note">
+                {cloudSignedIn
+                  ? t('product.cloud.signedInHint', { mcp: cloudAuth.data?.mcp_resource ?? 'mcp.meshy.ai' })
+                  : t('product.cloud.signedOutHint')}
+              </span>
+            </div>
+            {props.local ? (
+              cloudSignedIn ? (
+                <button
+                  type="button"
+                  className="pd-btn secondary"
+                  disabled={cloudLogout.isPending}
+                  onClick={() => {
+                    setPendingAuthUrl(null);
+                    cloudLogout.mutate();
+                  }}
+                >
+                  {t('product.cloud.signOut')}
+                </button>
+              ) : (
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <select
+                    className="pd-select"
+                    aria-label={t('product.cloud.region')}
+                    value={cloudRegion}
+                    onChange={(e) => setCloudRegion(e.target.value as CloudRegion)}
+                  >
+                    <option value="global">{t('product.cloud.regionGlobal')}</option>
+                    <option value="cn">{t('product.cloud.regionCn')}</option>
+                  </select>
+                  <button
+                    type="button"
+                    className="pd-btn primary"
+                    disabled={cloudLogin.isPending}
+                    onClick={async () => {
+                      try {
+                        const res = await cloudLogin.mutateAsync(cloudRegion);
+                        setPendingAuthUrl(res.authorize_url);
+                        window.open(res.authorize_url, '_blank', 'noopener,noreferrer');
+                      } catch {
+                        // Shown below
+                      }
+                    }}
+                  >
+                    {cloudLogin.isPending ? t('product.cloud.signingIn') : t('product.cloud.signIn')}
+                  </button>
+                </div>
+              )
+            ) : null}
+            {pendingAuthUrl && !cloudSignedIn ? (
+              <div className="pd-row-detail">
+                <span className="pd-note">{t('product.cloud.awaitingBrowser')}</span>
+                <ExternalLink href={pendingAuthUrl} className="pd-a">
+                  {t('product.cloud.openLoginPage')}
+                </ExternalLink>
+              </div>
+            ) : null}
+            {cloudLogin.isError ? (
+              <p className="pd-row-detail pd-error">{errorMessage(cloudLogin.error)}</p>
+            ) : null}
           </div>
         </div>
       </section>

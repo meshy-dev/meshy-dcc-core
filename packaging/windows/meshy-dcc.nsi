@@ -1,0 +1,172 @@
+; Meshy DCC Windows installer: a per-user install that needs no
+; administrator rights. Build it with scripts/release/build_windows_installer.sh.
+;
+; It installs meshy-dcc.exe, meshy-dcc-server.exe and meshy-dcc-launcher.exe
+; to %LOCALAPPDATA%\Programs\Meshy DCC, runs `meshy-dcc service install` (the
+; meshy-dcc:// link handler and the startup entry, both through the launcher so
+; no console window opens), adds the folder to the user PATH, adds a Start menu
+; shortcut and an Add/Remove Programs entry, and starts the gateway. The
+; uninstaller reverses each step and keeps the user's data in ~\.meshy-dcc.
+
+Unicode true
+ManifestDPIAware true
+RequestExecutionLevel user
+SetCompressor /SOLID lzma
+
+!include "MUI2.nsh"
+!include "LogicLib.nsh"
+
+!ifndef VERSION
+  !error "Pass -DVERSION=<x.y.z>"
+!endif
+!ifndef VI_VERSION
+  !error "Pass -DVI_VERSION=<x.y.z.0>"
+!endif
+!ifndef BIN_DIR
+  !error "Pass -DBIN_DIR=<folder with meshy-dcc.exe, meshy-dcc-server.exe and meshy-dcc-launcher.exe>"
+!endif
+!ifndef ICON
+  !error "Pass -DICON=<path to meshy-dcc.ico>"
+!endif
+!ifndef OUT_FILE
+  !define OUT_FILE "meshy-dcc-installer-windows-x86_64.exe"
+!endif
+
+!define APP_NAME "Meshy DCC"
+!define PUBLISHER "Meshy"
+!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\MeshyDCC"
+!define SHORTCUT "$SMPROGRAMS\Meshy DCC.lnk"
+
+Name "${APP_NAME}"
+OutFile "${OUT_FILE}"
+InstallDir "$LOCALAPPDATA\Programs\Meshy DCC"
+InstallDirRegKey HKCU "${UNINSTALL_KEY}" "InstallLocation"
+BrandingText "${APP_NAME} ${VERSION}"
+
+VIProductVersion "${VI_VERSION}"
+VIAddVersionKey /LANG=0 "ProductName" "${APP_NAME}"
+VIAddVersionKey /LANG=0 "CompanyName" "${PUBLISHER}"
+VIAddVersionKey /LANG=0 "FileDescription" "${APP_NAME} Setup"
+VIAddVersionKey /LANG=0 "FileVersion" "${VERSION}"
+VIAddVersionKey /LANG=0 "ProductVersion" "${VERSION}"
+VIAddVersionKey /LANG=0 "LegalCopyright" "Meshy"
+
+!define MUI_ICON "${ICON}"
+!define MUI_UNICON "${ICON}"
+!define MUI_ABORTWARNING
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_TEXT "$(OpenApp)"
+!define MUI_FINISHPAGE_RUN_FUNCTION OpenMeshyDcc
+
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+
+; The first language is the fallback; the user's Windows language picks the other.
+!insertmacro MUI_LANGUAGE "English"
+!insertmacro MUI_LANGUAGE "SimpChinese"
+
+LangString OpenApp ${LANG_ENGLISH} "Open Meshy DCC"
+LangString OpenApp ${LANG_SIMPCHINESE} "打开 Meshy DCC"
+LangString ServiceFailed ${LANG_ENGLISH} "Meshy DCC is installed, but its background service and meshy-dcc:// links could not be set up. Open a new terminal and run: meshy-dcc service install"
+LangString ServiceFailed ${LANG_SIMPCHINESE} "Meshy DCC 已安装，但后台服务和 meshy-dcc:// 链接没有设置成功。请打开新的终端运行：meshy-dcc service install"
+
+; A file in use (an earlier gateway still running) cannot be overwritten, but
+; it can be renamed; the renamed copy is removed by the next install or the
+; uninstaller.
+!macro InstallBinary NAME
+  Delete "$INSTDIR\${NAME}.old"
+  ClearErrors
+  Delete "$INSTDIR\${NAME}"
+  ${If} ${Errors}
+    Rename "$INSTDIR\${NAME}" "$INSTDIR\${NAME}.old"
+  ${EndIf}
+  File "${BIN_DIR}/${NAME}"
+!macroend
+
+!macro RemoveBinary NAME
+  Delete "$INSTDIR\${NAME}"
+  Delete "$INSTDIR\${NAME}.old"
+!macroend
+
+; PowerShell edits the user PATH (as install-cli.ps1 does). The folder is
+; passed in an environment variable so no quoting can break the command.
+!macro EditUserPath ACTION
+  System::Call 'Kernel32::SetEnvironmentVariable(t "MESHY_DCC_INSTDIR", t "$INSTDIR")'
+  !if "${ACTION}" == "add"
+    nsExec::ExecToLog `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d = $$env:MESHY_DCC_INSTDIR; $$p = [Environment]::GetEnvironmentVariable('Path', 'User'); $$parts = @(); if ($$p) { $$parts = $$p -split ';' | Where-Object { $$_ } }; if ($$parts -notcontains $$d) { [Environment]::SetEnvironmentVariable('Path', (@($$parts) + $$d) -join ';', 'User') }"`
+  !else
+    nsExec::ExecToLog `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d = $$env:MESHY_DCC_INSTDIR; $$p = [Environment]::GetEnvironmentVariable('Path', 'User'); if ($$p) { $$parts = $$p -split ';' | Where-Object { $$_ -and $$_ -ne $$d }; [Environment]::SetEnvironmentVariable('Path', ($$parts -join ';'), 'User') }"`
+  !endif
+  Pop $0
+!macroend
+
+Function OpenMeshyDcc
+  Exec '"$INSTDIR\meshy-dcc-launcher.exe" ui'
+FunctionEnd
+
+Section "Install"
+  SetShellVarContext current
+  SetOutPath "$INSTDIR"
+
+  ; Stop a gateway an earlier install started, so its files can be replaced.
+  ${If} ${FileExists} "$INSTDIR\meshy-dcc.exe"
+    nsExec::Exec '"$INSTDIR\meshy-dcc.exe" gateway stop'
+    Pop $0
+  ${EndIf}
+
+  !insertmacro InstallBinary "meshy-dcc-server.exe"
+  !insertmacro InstallBinary "meshy-dcc.exe"
+  !insertmacro InstallBinary "meshy-dcc-launcher.exe"
+  File "/oname=meshy-dcc.ico" "${ICON}"
+  WriteUninstaller "$INSTDIR\uninstall.exe"
+
+  DetailPrint "Registering meshy-dcc:// links and the background service"
+  nsExec::ExecToLog '"$INSTDIR\meshy-dcc.exe" --output human service install'
+  Pop $0
+  ${If} $0 != 0
+    MessageBox MB_ICONEXCLAMATION|MB_OK "$(ServiceFailed)" /SD IDOK
+  ${EndIf}
+
+  DetailPrint "Adding $INSTDIR to the user PATH"
+  !insertmacro EditUserPath "add"
+
+  CreateShortCut "${SHORTCUT}" "$INSTDIR\meshy-dcc-launcher.exe" "ui" "$INSTDIR\meshy-dcc.ico" 0
+
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${APP_NAME}"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "${PUBLISHER}"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "URLInfoAbout" "https://www.meshy.ai"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\meshy-dcc.ico"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
+  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
+  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
+
+  ; Start the gateway now (persistent, as the startup entry starts it), so a
+  ; Send To from the browser works right away.
+  Exec '"$INSTDIR\meshy-dcc-launcher.exe" gateway --daemon --gateway-persist'
+SectionEnd
+
+Section "Uninstall"
+  SetShellVarContext current
+
+  nsExec::Exec '"$INSTDIR\meshy-dcc.exe" gateway stop'
+  Pop $0
+  nsExec::ExecToLog '"$INSTDIR\meshy-dcc.exe" --output human service uninstall'
+  Pop $0
+  !insertmacro EditUserPath "remove"
+
+  Delete "${SHORTCUT}"
+  !insertmacro RemoveBinary "meshy-dcc-launcher.exe"
+  !insertmacro RemoveBinary "meshy-dcc.exe"
+  !insertmacro RemoveBinary "meshy-dcc-server.exe"
+  Delete "$INSTDIR\meshy-dcc.ico"
+  Delete "$INSTDIR\uninstall.exe"
+  RMDir "$INSTDIR"
+
+  DeleteRegKey HKCU "${UNINSTALL_KEY}"
+SectionEnd

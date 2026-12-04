@@ -1,12 +1,15 @@
 param(
     [string] $Version = $env:MESHY_DCC_VERSION,
-    [string] $InstallDir = $env:MESHY_DCC_INSTALL_DIR
+    [string] $InstallDir = $env:MESHY_DCC_INSTALL_DIR,
+    [switch] $NoService
 )
 
 # Installs meshy-dcc and its gateway from the Meshy CDN, or from the GitHub
 # Release when the CDN cannot be reached (meshy.ai is not reachable everywhere):
 # checks the release manifest's URLs and SHA-256 digests before replacing an
-# existing meshy-dcc, then installs the meshy-dcc Skill for the agents it finds.
+# existing meshy-dcc, installs the meshy-dcc Skill for the agents it finds, and
+# registers the HKCU meshy-dcc:// URL handler and startup service (unless
+# -NoService or MESHY_DCC_NO_SERVICE=1 is set).
 # A download that fails moves on to the next source; a failed check stops.
 
 $ErrorActionPreference = "Stop"
@@ -94,8 +97,12 @@ function Get-File([string] $uri, [string] $outFile) {
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 $manifestTmp = Join-Path $InstallDir (".meshy-dcc-manifest-" + [System.Guid]::NewGuid() + ".json")
 $binaries = @("meshy-dcc", "meshy-dcc-server")
+# meshy-dcc-launcher runs link and startup commands without a console window;
+# releases before 0.3.0 have none, so it is installed only when listed.
+$optionalBinaries = @("meshy-dcc-launcher")
+$fetched = @()
 $downloads = @{}
-foreach ($binary in $binaries) {
+foreach ($binary in $binaries + $optionalBinaries) {
     $downloads[$binary] = Join-Path $InstallDir (".$binary-" + [System.Guid]::NewGuid() + ".exe")
 }
 
@@ -108,7 +115,11 @@ function Get-VerifiedBinaries([string] $source) {
         throw "Official release manifest is not valid JSON: $($_.Exception.Message)"
     }
 
-    foreach ($binary in $binaries) {
+    $listed = @($optionalBinaries | Where-Object {
+        [regex]::Matches($manifestText, '"' + $_ + '"\s*:').Count -gt 0
+    })
+    $script:fetched = @($binaries) + $listed
+    foreach ($binary in $script:fetched) {
         if ([regex]::Matches($manifestText, '"' + $binary + '"\s*:').Count -ne 1) {
             throw "Official release manifest must contain one $binary entry"
         }
@@ -162,6 +173,19 @@ try {
             [System.IO.File]::Move($downloads[$binary], $target)
         }
     }
+    # Before `service install`, which registers the launcher when it is there.
+    if ($fetched -contains "meshy-dcc-launcher") {
+        $target = Join-Path $InstallDir "meshy-dcc-launcher.exe"
+        try {
+            if (Test-Path -LiteralPath $target) {
+                [System.IO.File]::Replace($downloads["meshy-dcc-launcher"], $target, $null)
+            } else {
+                [System.IO.File]::Move($downloads["meshy-dcc-launcher"], $target)
+            }
+        } catch {
+            Write-Warning "Could not replace meshy-dcc-launcher.exe (in use?); links keep the previous one."
+        }
+    }
 } finally {
     foreach ($path in @($manifestTmp) + @($downloads.Values)) {
         if (Test-Path -LiteralPath $path) {
@@ -179,6 +203,19 @@ $skill = Start-Process -FilePath $cli -ArgumentList @(
 ) -Wait -PassThru -NoNewWindow
 if ($skill.ExitCode -ne 0) {
     Write-Warning "The meshy-dcc Skill was not installed for every agent; run: meshy-dcc agent-skill"
+}
+
+$skipService = $NoService.IsPresent -or ($env:MESHY_DCC_NO_SERVICE -in @("1", "true", "TRUE", "yes", "YES"))
+if ($skipService) {
+    Write-Host "Skipping background service and meshy-dcc:// registration (-NoService / MESHY_DCC_NO_SERVICE=1)."
+} else {
+    Write-Host "Registering the background gateway service and meshy-dcc:// URL handler:"
+    $svc = Start-Process -FilePath $cli -ArgumentList @(
+        "--output", "human", "service", "install"
+    ) -Wait -PassThru -NoNewWindow
+    if ($svc.ExitCode -ne 0) {
+        Write-Warning "Could not register the background service automatically; run: meshy-dcc service install"
+    }
 }
 
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")

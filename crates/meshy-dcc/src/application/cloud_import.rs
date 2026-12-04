@@ -1,0 +1,533 @@
+//! Cloud-assisted and local asset import execution (`meshy-dcc import` and
+//! `meshy-dcc handle-url`).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, anyhow};
+use meshy_dcc_cloud::{
+    AuthManager, CloudProfile, HostedMcpClient, Region, TokenStore, dcc_type_to_consumer,
+    validate_meshy_cdn_url,
+};
+use serde_json::{Map, Value, json};
+
+use crate::application::control_plane::DccControlPlane;
+use crate::domain::refusal::{Refusal, RefusalKind};
+use crate::domain::rest::LoadSkillRequest;
+
+const DEFAULT_IMPORT_POLL_TIMEOUT: Duration = Duration::from_secs(300);
+const IMPORT_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const LOCAL_IMPORT_TOOL_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Input source for `meshy-dcc import`.
+#[derive(Debug, Clone)]
+pub enum ImportSource {
+    Url {
+        url: String,
+        format: Option<String>,
+    },
+    TaskId {
+        task_id: String,
+        format: String,
+    },
+    Path {
+        path: PathBuf,
+        format: Option<String>,
+    },
+}
+
+/// Request parameters for `meshy-dcc import`.
+#[derive(Debug, Clone)]
+pub struct CliImportRequest {
+    pub instance_id: String,
+    pub source: ImportSource,
+    pub name: Option<String>,
+    pub conflict_policy: String,
+    pub region: Option<Region>,
+}
+
+/// Parameters for submitting an async import job to local gateway `/webapp/v1/import`.
+#[derive(Debug, Clone)]
+pub struct GatewayWebappImportRequest {
+    pub request_id: String,
+    pub dcc_type: String,
+    pub instance_id: Option<String>,
+    pub url: String,
+    pub format: String,
+    pub name: Option<String>,
+    pub conflict_policy: Option<String>,
+    pub animation: Option<bool>,
+    pub frame_rate: Option<f64>,
+    pub sim_ready: Option<bool>,
+}
+
+/// Resolved live instance routing coordinates.
+#[derive(Debug, Clone)]
+struct ResolvedInstance {
+    instance_id: String,
+    instance_short: String,
+    dcc_type: String,
+}
+
+/// Execute `meshy-dcc import`.
+pub async fn run_cli_import(
+    base_url: &str,
+    control: &DccControlPlane,
+    req: CliImportRequest,
+) -> anyhow::Result<Value> {
+    let instance = resolve_live_instance(control, &req.instance_id).await?;
+
+    match req.source {
+        ImportSource::Path { path, format } => {
+            import_local_path(
+                control,
+                &instance,
+                &path,
+                format.as_deref(),
+                req.name.as_deref(),
+                &req.conflict_policy,
+            )
+            .await
+        }
+        ImportSource::Url { url, format } => {
+            let validated = validate_meshy_cdn_url(&url).map_err(|err| {
+                Refusal::new(
+                    RefusalKind::InvalidInput,
+                    "disallowed_url",
+                    format!("import URL rejected: {err}"),
+                )
+            })?;
+            let resolved_format = format
+                .or_else(|| infer_format_from_path_str(validated.path()))
+                .ok_or_else(|| {
+                    Refusal::new(
+                        RefusalKind::InvalidInput,
+                        "missing_format",
+                        "could not infer asset format from URL; pass --format <glb|fbx|obj|...>",
+                    )
+                })?;
+
+            submit_and_poll_gateway_import(
+                base_url,
+                GatewayWebappImportRequest {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    dcc_type: instance.dcc_type,
+                    instance_id: Some(instance.instance_id),
+                    url: validated.to_string(),
+                    format: resolved_format,
+                    name: req.name,
+                    conflict_policy: Some(req.conflict_policy),
+                    animation: None,
+                    frame_rate: None,
+                    sim_ready: None,
+                },
+            )
+            .await
+        }
+        ImportSource::TaskId { task_id, format } => {
+            let signed_url =
+                resolve_task_download_url(&task_id, &format, &instance.dcc_type, req.region)
+                    .await?;
+
+            submit_and_poll_gateway_import(
+                base_url,
+                GatewayWebappImportRequest {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    dcc_type: instance.dcc_type,
+                    instance_id: Some(instance.instance_id),
+                    url: signed_url,
+                    format,
+                    name: req.name,
+                    conflict_policy: Some(req.conflict_policy),
+                    animation: None,
+                    frame_rate: None,
+                    sim_ready: None,
+                },
+            )
+            .await
+        }
+    }
+}
+
+/// Resolve a signed Meshy CDN URL via Hosted MCP `download_model`.
+pub async fn resolve_task_download_url(
+    task_id: &str,
+    format: &str,
+    dcc_type: &str,
+    region_override: Option<Region>,
+) -> anyhow::Result<String> {
+    let store = TokenStore::default_store();
+    let region = region_override
+        .or_else(|| store.load().ok().flatten().map(|c| c.region))
+        .unwrap_or(Region::Global);
+    let profile = CloudProfile::from_env(region);
+    let auth = Arc::new(AuthManager::new(store, profile)?);
+    let mcp = HostedMcpClient::new(auth);
+
+    let consumer = dcc_type_to_consumer(dcc_type);
+    let downloaded = mcp
+        .download_model(task_id, format, Some(&consumer), Some(true))
+        .await
+        .with_context(|| {
+            format!("Hosted MCP download_model failed for task '{task_id}' ({format})")
+        })?;
+
+    let validated = validate_meshy_cdn_url(&downloaded.url).map_err(|err| {
+        Refusal::new(
+            RefusalKind::InvalidInput,
+            "disallowed_download_url",
+            format!("Hosted MCP returned a non-allowlisted download URL: {err}"),
+        )
+    })?;
+    Ok(validated.to_string())
+}
+
+/// Submit an import job to `POST <gateway>/webapp/v1/import` and poll
+/// `GET <gateway>/webapp/v1/jobs/{job_id}` until terminal or `needs_action`.
+pub async fn submit_and_poll_gateway_import(
+    base_url: &str,
+    req: GatewayWebappImportRequest,
+) -> anyhow::Result<Value> {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let trimmed = base_url.trim_end_matches('/');
+    let import_url = format!("{trimmed}/webapp/v1/import");
+
+    let mut body = Map::new();
+    body.insert("request_id".to_string(), json!(req.request_id));
+    body.insert("dcc_type".to_string(), json!(req.dcc_type));
+    body.insert("url".to_string(), json!(req.url));
+    body.insert("format".to_string(), json!(req.format));
+    if let Some(instance_id) = req.instance_id {
+        body.insert("instance_id".to_string(), json!(instance_id));
+    }
+    if let Some(name) = req.name {
+        body.insert("name".to_string(), json!(name));
+    }
+    if let Some(conflict_policy) = req.conflict_policy {
+        body.insert("conflict_policy".to_string(), json!(conflict_policy));
+    }
+    if let Some(animation) = req.animation {
+        body.insert("animation".to_string(), json!(animation));
+    }
+    if let Some(frame_rate) = req.frame_rate {
+        body.insert("frame_rate".to_string(), json!(frame_rate));
+    }
+    if let Some(sim_ready) = req.sim_ready {
+        body.insert("sim_ready".to_string(), json!(sim_ready));
+    }
+
+    let response = http
+        .post(&import_url)
+        .header("content-type", "application/json")
+        .header("accept", "application/json")
+        .json(&Value::Object(body))
+        .send()
+        .await
+        .with_context(|| format!("failed to reach local gateway at {import_url}"))?;
+
+    let status = response.status();
+    let payload: Value = response.json().await.unwrap_or(Value::Null);
+
+    if status == reqwest::StatusCode::CONFLICT {
+        let code = payload
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("import_conflict");
+        let message = payload
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("gateway reported a conflict while admitting import");
+        return Err(
+            Refusal::new(RefusalKind::Conflict, "import_conflict", message)
+                .with_details(json!({ "code": code, "response": payload }))
+                .into(),
+        );
+    }
+
+    if status == reqwest::StatusCode::NOT_FOUND {
+        let message = payload.get("message").and_then(Value::as_str).unwrap_or(
+            "local gateway does not expose /webapp/v1/import or target adapter is not installed",
+        );
+        return Err(
+            Refusal::new(RefusalKind::NotFound, "import_target_not_found", message)
+                .with_details(payload)
+                .into(),
+        );
+    }
+
+    if !status.is_success() {
+        let message = payload
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("gateway import request failed");
+        anyhow::bail!(
+            "gateway /webapp/v1/import returned HTTP {}: {message}",
+            status.as_u16()
+        );
+    }
+
+    let Some(job_id) = payload.get("job_id").and_then(Value::as_str) else {
+        return Ok(payload);
+    };
+
+    let job_url = format!("{trimmed}/webapp/v1/jobs/{job_id}");
+    let deadline = Instant::now() + DEFAULT_IMPORT_POLL_TIMEOUT;
+    loop {
+        if Instant::now() >= deadline {
+            anyhow::bail!("timed out waiting for import job '{job_id}'");
+        }
+        let poll = http
+            .get(&job_url)
+            .header("accept", "application/json")
+            .send()
+            .await
+            .with_context(|| format!("failed polling import job '{job_id}'"))?;
+        let poll_status = poll.status();
+        let job: Value = poll.json().await.unwrap_or(Value::Null);
+        if !poll_status.is_success() {
+            anyhow::bail!(
+                "gateway /webapp/v1/jobs/{job_id} returned HTTP {}",
+                poll_status.as_u16()
+            );
+        }
+
+        match job.get("status").and_then(Value::as_str) {
+            Some("running") | Some("pending") => {
+                tokio::time::sleep(IMPORT_POLL_INTERVAL).await;
+            }
+            Some("ok") | Some("needs_action") => return Ok(job),
+            Some("error") => {
+                let message = job
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("import job failed");
+                return Err(anyhow!("{message}"));
+            }
+            _ => return Ok(job),
+        }
+    }
+}
+
+async fn import_local_path(
+    control: &DccControlPlane,
+    instance: &ResolvedInstance,
+    path: &Path,
+    format: Option<&str>,
+    name: Option<&str>,
+    conflict_policy: &str,
+) -> anyhow::Result<Value> {
+    if !path.is_file() {
+        return Err(Refusal::new(
+            RefusalKind::NotFound,
+            "file_not_found",
+            format!(
+                "local asset path does not exist or is not a file: {}",
+                path.display()
+            ),
+        )
+        .into());
+    }
+    let canonical = std::fs::canonicalize(path)
+        .with_context(|| format!("canonicalizing local asset path {}", path.display()))?;
+
+    // Best-effort load of the standardized `meshy-import` skill on the target instance.
+    let _ = control
+        .load_skill(LoadSkillRequest {
+            body: json!({
+                "skill_name": "meshy-import",
+                "dcc_type": instance.dcc_type,
+                "instance_id": instance.instance_id,
+            }),
+        })
+        .await;
+
+    let mut args = Map::new();
+    args.insert("path".to_string(), json!(canonical.display().to_string()));
+    if let Some(fmt) = format
+        .map(str::to_string)
+        .or_else(|| infer_format_from_path(&canonical))
+    {
+        args.insert("format".to_string(), json!(fmt));
+    }
+    if let Some(name) = name {
+        args.insert("name".to_string(), json!(name));
+    }
+    args.insert("conflict_policy".to_string(), json!(conflict_policy));
+
+    let slug = format!(
+        "{}.{}.meshy_import__import_asset",
+        instance.dcc_type, instance.instance_short
+    );
+    control
+        .call(
+            slug,
+            Some(instance.dcc_type.clone()),
+            Some(instance.instance_id.clone()),
+            Value::Object(args),
+            None,
+            LOCAL_IMPORT_TOOL_TIMEOUT,
+        )
+        .await
+}
+
+async fn resolve_live_instance(
+    control: &DccControlPlane,
+    requested_id: &str,
+) -> anyhow::Result<ResolvedInstance> {
+    let target = requested_id.trim();
+    if target.len() < 4 {
+        return Err(Refusal::new(
+            RefusalKind::InvalidInput,
+            "invalid_instance_id",
+            "--instance-id must be a full UUID or unique prefix of at least 4 characters",
+        )
+        .into());
+    }
+
+    let listing = control.list_instances().await?;
+    let instances = listing
+        .get("instances")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let matches: Vec<ResolvedInstance> = instances
+        .into_iter()
+        .filter_map(|item| {
+            let id = item.get("instance_id").and_then(Value::as_str)?.to_string();
+            let short = item
+                .get("instance_short")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| id.chars().take(8).collect());
+            let dcc_type = item.get("dcc_type").and_then(Value::as_str)?.to_string();
+            if id == target || short == target || id.starts_with(target) {
+                Some(ResolvedInstance {
+                    instance_id: id,
+                    instance_short: short,
+                    dcc_type,
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    match matches.as_slice() {
+        [single] => Ok(single.clone()),
+        [] => Err(Refusal::new(
+            RefusalKind::NotFound,
+            "instance_not_found",
+            format!("no live DCC instance matches --instance-id '{target}'"),
+        )
+        .into()),
+        many => Err(Refusal::new(
+            RefusalKind::Conflict,
+            "ambiguous_instance",
+            format!(
+                "--instance-id '{target}' matches {} live instances; provide a longer prefix or full UUID",
+                many.len()
+            ),
+        )
+        .into()),
+    }
+}
+
+fn infer_format_from_path(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+fn infer_format_from_path_str(path: &str) -> Option<String> {
+    infer_format_from_path(Path::new(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn submit_and_poll_gateway_import_polls_until_ok() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/webapp/v1/import",
+                post(|Json(body): Json<Value>| async move {
+                    assert_eq!(body["dcc_type"], "substance3d_painter");
+                    assert_eq!(body["format"], "glb");
+                    assert_eq!(body["conflict_policy"], "ask");
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(json!({
+                            "job_id": "job-77",
+                            "request_id": body["request_id"],
+                            "status": "running",
+                            "stage": "downloading"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/webapp/v1/jobs/job-77",
+                get(|State(polls): State<Arc<AtomicUsize>>| async move {
+                    let n = polls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        Json(json!({
+                            "job_id": "job-77",
+                            "status": "running",
+                            "stage": "importing"
+                        }))
+                    } else {
+                        Json(json!({
+                            "job_id": "job-77",
+                            "status": "ok",
+                            "instance_id": "inst-1234",
+                            "readback": { "mesh_imported": true }
+                        }))
+                    }
+                }),
+            )
+            .with_state(polls.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let result = submit_and_poll_gateway_import(
+            &format!("http://{addr}"),
+            GatewayWebappImportRequest {
+                request_id: "req-77".to_string(),
+                dcc_type: "substance3d_painter".to_string(),
+                instance_id: Some("inst-1234".to_string()),
+                url: "https://assets.meshy.ai/models/task-1/model.glb".to_string(),
+                format: "glb".to_string(),
+                name: Some("Hero".to_string()),
+                conflict_policy: Some("ask".to_string()),
+                animation: None,
+                frame_rate: None,
+                sim_ready: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result["status"], "ok");
+        assert_eq!(result["readback"]["mesh_imported"], true);
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+}

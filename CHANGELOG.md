@@ -3,31 +3,93 @@
 Meshy DCC Core release notes. Crates, the Python wheel and the product share
 one version line.
 
-## Unreleased
+## 0.3.0 (unreleased)
+
+### Added
+
+- Send to a DCC app from the Meshy website. The gateway serves a separate
+  `/webapp/v1` surface for the Meshy website only (exact Meshy origins, CORS
+  preflight), on its loopback address only, never on a LAN listener: it lists
+  the connected apps and imports a model from an allowlisted Meshy CDN URL
+  into the chosen instance, then reads the result back. Substance 3D Painter
+  asks before replacing an open project. Imports are off by default in this
+  release: start the gateway with `MESHY_DCC_WEBAPP_IMPORT=1` to turn them on.
+  The window's Meshy Library and `meshy-dcc import --url` / `--task-id` use
+  the same import path and are off with it. While it is off, the import
+  routes answer `import_not_enabled` and `/webapp/v1/status` reports
+  `import_enabled: false`.
+- `meshy-dcc://` links. `meshy-dcc://open` opens a panel of the Meshy DCC
+  window; `meshy-dcc://import` checks the URL against the Meshy CDN allowlist
+  before anything starts, then asks for confirmation in the window before it
+  imports (it also needs `MESHY_DCC_WEBAPP_IMPORT=1`). `meshy-dcc handle-url`
+  handles them. Only `--yes` skips the confirmation; a link reaches it as a
+  single argument after `--`, so nothing in a link can add options. It uses
+  the gateway recorded in `gateway.json` only while that process runs and
+  answers `/health`.
+- `meshy-dcc service install | status | uninstall` registers the gateway to
+  start at sign-in and the `meshy-dcc://` link handler (a LaunchAgent and a
+  small handler app on macOS; per-user registry entries on Windows). The
+  install scripts run it unless told not to (`--no-service`,
+  `MESHY_DCC_NO_SERVICE=1`, or `-NoService` on Windows). On macOS launchd runs
+  the gateway itself: it restarts the gateway after a crash, stops it on
+  `service uninstall`, and keeps its output in `~/Library/Logs/meshy-dcc`.
+  When a DCC app already hosts the gateway at sign-in, the service's gateway
+  (`gateway --standby`) waits and takes the port over a few seconds after
+  that app closes.
+- Sign in with Meshy (`meshy-dcc auth login`, browser or device code;
+  `auth status`, `auth logout`). Tokens are stored for the user only and never
+  printed, logged or sent in bug reports or telemetry. Discovered OAuth
+  metadata is used only when it names the configured issuer and keeps every
+  endpoint on that issuer over HTTPS; otherwise sign-in uses the known
+  endpoints.
+- `meshy-dcc assets list` and the window's Meshy Library list the models on
+  your Meshy account; `meshy-dcc import` imports a Meshy task, a Meshy CDN URL
+  or a local file into a live instance. In a browser, only the gateway's own
+  window can see the sign-in state, sign in or out, read the library, get
+  download links, or list, queue, confirm and dismiss link imports; other
+  pages on this computer are refused whatever
+  `MESHY_DCC_GATEWAY_ALLOWED_ORIGINS` or `MESHY_DCC_GATEWAY_ALLOWED_HOSTS`
+  allow.
+- Installers. A macOS app (`Meshy DCC.app`, in a disk image) and a Windows
+  per-user installer set up the gateway service and link handler without a
+  terminal. The macOS app copies the binaries to `~/.local/bin`, where
+  `meshy-dcc update` keeps them current. On Windows, `meshy-dcc-launcher.exe`
+  runs link and startup commands without opening a console window. The
+  Windows installer is attached to each GitHub Release and copied to the Meshy
+  CDN; `install.ps1` installs the launcher too. The macOS app is not published
+  yet: it ships once it is signed and notarized.
+- `install.sh` takes `MESHY_DCC_NO_MODIFY_PATH=1`, or `--no-modify-path`, to
+  leave shell profiles unchanged; it prints the PATH line instead.
+
+### Changed
+
+- `service install` never replaces or removes an app it did not generate:
+  with the Meshy DCC app installed, the app handles `meshy-dcc://` links and the
+  generated handler app is removed.
+- The gateway the service starts at sign-in keeps running when the last DCC app
+  disconnects, so links and Send To from the website work at any time.
+  `service install` also restarts a standalone gateway of another version (one
+  an earlier install started) onto the version just installed.
+- The `meshy_dcc_core` wheel requires `meshy-dcc-server` 0.3.x, the server of
+  the same release.
 
 ### Fixed
 
-- The macOS installer makes a relative `--install-dir` or
-  `MESHY_DCC_INSTALL_DIR`, and a leading `~`, absolute before adding it to
-  PATH, so the line works from any folder; a trailing `/` no longer hides that
-  the folder is already on PATH. A relative line left by an earlier install is
-  pointed out, not changed.
+- `install.sh` makes a relative `--install-dir` or `MESHY_DCC_INSTALL_DIR`,
+  and a leading `~`, absolute before adding it to PATH, so the line works from
+  any folder; a trailing `/` no longer hides that the folder is already on
+  PATH. A relative line left by an earlier install is pointed out, not
+  changed.
 - The PATH line quotes the install folder for the shell: `$`, quotes,
   backticks and backslashes in it no longer run or break at every shell start,
   and a folder with `:` or a line break is refused. Messages print the folder
   as is, and a backslash in it no longer fails the SHA-256 check.
 - A commented-out PATH line no longer counts as already added. When the line
-  is already there, the installer names the file instead of asking for a new
+  is already there, `install.sh` names the file instead of asking for a new
   terminal.
-- A shell profile that can't be written no longer fails the install; the
-  installer prints the line to add.
+- A shell profile that can't be written no longer fails the install;
+  `install.sh` prints the line to add.
 - With `ZDOTDIR` set, the zsh line goes to `$ZDOTDIR/.zshrc`, which zsh reads.
-
-### Added
-
-- The macOS installer takes `MESHY_DCC_NO_MODIFY_PATH=1`, or
-  `--no-modify-path`, to leave shell profiles unchanged; it prints the PATH
-  line instead.
 
 ## 0.2.4 (2026-11-09)
 

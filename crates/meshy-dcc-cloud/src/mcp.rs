@@ -1,0 +1,545 @@
+//! Stateless Hosted MCP client speaking JSON-RPC 2.0 over Streamable HTTP JSON.
+//!
+//! Handles transparent single-flight OAuth refresh + single retry on HTTP 401.
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::CloudError;
+use crate::oauth::{AuthManager, redirect_refused};
+use crate::token_store::CredentialSource;
+
+/// Result of Hosted MCP `download_model`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadModelResult {
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    pub raw: Value,
+}
+
+/// Stateless JSON-RPC 2.0 client for Meshy's Hosted MCP endpoint.
+#[derive(Debug, Clone)]
+pub struct HostedMcpClient {
+    auth: Arc<AuthManager>,
+    mcp_url: String,
+}
+
+impl HostedMcpClient {
+    /// Construct a Hosted MCP client targeting `auth.profile().mcp_resource`.
+    #[must_use]
+    pub fn new(auth: Arc<AuthManager>) -> Self {
+        let mcp_url = auth.profile().mcp_resource.clone();
+        Self { auth, mcp_url }
+    }
+
+    /// Construct a Hosted MCP client targeting an explicit MCP URL.
+    #[must_use]
+    pub fn with_url(auth: Arc<AuthManager>, mcp_url: impl Into<String>) -> Self {
+        Self {
+            auth,
+            mcp_url: mcp_url.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn mcp_url(&self) -> &str {
+        &self.mcp_url
+    }
+
+    /// List tasks on the user's Meshy account via Hosted MCP `list_tasks`.
+    pub async fn list_tasks(
+        &self,
+        kind: Option<&str>,
+        filter: Option<&str>,
+        page: Option<u32>,
+        page_size: Option<u32>,
+    ) -> Result<Value, CloudError> {
+        let mut args = Map::new();
+        if let Some(kind) = kind.filter(|v| !v.trim().is_empty()) {
+            args.insert("kind".to_string(), Value::String(kind.to_string()));
+        }
+        if let Some(filter) = filter.filter(|v| !v.trim().is_empty()) {
+            args.insert("filter".to_string(), Value::String(filter.to_string()));
+        }
+        if let Some(page) = page {
+            args.insert("page".to_string(), json!(page));
+        }
+        if let Some(page_size) = page_size {
+            args.insert("page_size".to_string(), json!(page_size));
+        }
+        self.call_tool("list_tasks", Value::Object(args)).await
+    }
+
+    /// Fetch details for a single task via Hosted MCP `get_task`.
+    pub async fn get_task(&self, task_id: &str) -> Result<Value, CloudError> {
+        self.call_tool("get_task", json!({ "task_id": task_id }))
+            .await
+    }
+
+    /// Request a signed CDN download URL for a task via Hosted MCP `download_model`.
+    pub async fn download_model(
+        &self,
+        task_id: &str,
+        format: &str,
+        consumer: Option<&str>,
+        no_zip: Option<bool>,
+    ) -> Result<DownloadModelResult, CloudError> {
+        let mut args = Map::new();
+        args.insert("task_id".to_string(), Value::String(task_id.to_string()));
+        args.insert("format".to_string(), Value::String(format.to_string()));
+        if let Some(consumer) = consumer.filter(|v| !v.trim().is_empty()) {
+            args.insert("consumer".to_string(), Value::String(consumer.to_string()));
+        }
+        if let Some(no_zip) = no_zip {
+            args.insert("no_zip".to_string(), Value::Bool(no_zip));
+        }
+
+        let payload = self
+            .call_tool("download_model", Value::Object(args))
+            .await?;
+        let url = extract_download_url(&payload).ok_or_else(|| CloudError::InvalidResponse {
+            endpoint: self.mcp_url.clone(),
+            message: "download_model response did not contain a download URL".to_string(),
+        })?;
+
+        Ok(DownloadModelResult {
+            url,
+            format: Some(format.to_string()),
+            task_id: Some(task_id.to_string()),
+            raw: payload,
+        })
+    }
+
+    /// Fetch current credit balance via Hosted MCP `get_balance`.
+    pub async fn get_balance(&self) -> Result<Value, CloudError> {
+        self.call_tool("get_balance", json!({})).await
+    }
+
+    /// Invoke a Hosted MCP tool via stateless JSON-RPC 2.0 `tools/call`.
+    ///
+    /// On HTTP `401`, performs one single-flight refresh (when backed by OAuth
+    /// credentials) and retries the request once.
+    pub async fn call_tool(&self, tool_name: &str, arguments: Value) -> Result<Value, CloudError> {
+        let mut credential = self.auth.resolve_bearer_token().await?;
+        let mut retried_after_401 = false;
+
+        loop {
+            let rpc_body = json!({
+                "jsonrpc": "2.0",
+                "id": uuid::Uuid::new_v4().to_string(),
+                "method": "tools/call",
+                "params": {
+                    "name": tool_name,
+                    "arguments": arguments,
+                }
+            });
+
+            let resp = self
+                .auth
+                .http()
+                .post(&self.mcp_url)
+                .bearer_auth(&credential.bearer_token)
+                .header("content-type", "application/json")
+                .header("accept", "application/json")
+                .json(&rpc_body)
+                .send()
+                .await?;
+
+            let status = resp.status();
+            if status.is_redirection() {
+                return Err(redirect_refused(&self.mcp_url, status));
+            }
+            let www_auth = resp
+                .headers()
+                .get(http::header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+
+            if status == http::StatusCode::UNAUTHORIZED
+                && !retried_after_401
+                && credential.source == CredentialSource::OAuthStore
+                && should_refresh_on_401(www_auth.as_deref())
+            {
+                retried_after_401 = true;
+                let refreshed = self
+                    .auth
+                    .refresh_single_flight(credential.generation, Some(&credential.bearer_token))
+                    .await?;
+                credential.bearer_token = refreshed.access_token;
+                credential.generation = refreshed.generation;
+                credential.expires_at = Some(refreshed.expires_at);
+                continue;
+            }
+
+            let text = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                return Err(CloudError::HttpStatus {
+                    endpoint: self.mcp_url.clone(),
+                    status: status.as_u16(),
+                    message: text.chars().take(240).collect(),
+                });
+            }
+
+            let rpc_resp: Value =
+                serde_json::from_str(&text).map_err(|err| CloudError::InvalidResponse {
+                    endpoint: self.mcp_url.clone(),
+                    message: err.to_string(),
+                })?;
+
+            if let Some(error) = rpc_resp.get("error").filter(|v| !v.is_null()) {
+                let code = error.get("code").and_then(Value::as_i64).unwrap_or(-32000);
+                let message = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Hosted MCP JSON-RPC error")
+                    .to_string();
+                return Err(CloudError::McpRpc { code, message });
+            }
+
+            let result = rpc_resp.get("result").cloned().unwrap_or(Value::Null);
+            return unwrap_tool_result(result);
+        }
+    }
+}
+
+fn should_refresh_on_401(www_authenticate: Option<&str>) -> bool {
+    match www_authenticate {
+        // Standard RFC 6750 Bearer challenge or empty header on 401: attempt single-flight refresh.
+        None => true,
+        Some(header) => {
+            let lower = header.to_ascii_lowercase();
+            lower.contains("bearer") || lower.contains("invalid_token")
+        }
+    }
+}
+
+fn unwrap_tool_result(result: Value) -> Result<Value, CloudError> {
+    let is_error = result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if let Some(structured) = result
+        .get("structuredContent")
+        .filter(|v| !v.is_null())
+        .cloned()
+    {
+        if is_error {
+            let message = structured
+                .get("message")
+                .or_else(|| structured.get("error"))
+                .and_then(Value::as_str)
+                .unwrap_or("Hosted MCP tool returned an error")
+                .to_string();
+            return Err(CloudError::McpRpc {
+                code: -32001,
+                message,
+            });
+        }
+        return Ok(structured);
+    }
+
+    if let Some(content) = result.get("content").and_then(Value::as_array) {
+        let first_text = content.iter().find_map(|item| {
+            (item.get("type").and_then(Value::as_str) == Some("text"))
+                .then(|| item.get("text").and_then(Value::as_str))
+                .flatten()
+        });
+
+        if is_error {
+            return Err(CloudError::McpRpc {
+                code: -32001,
+                message: first_text
+                    .unwrap_or("Hosted MCP tool returned an error")
+                    .to_string(),
+            });
+        }
+
+        if let Some(text) = first_text {
+            if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+                return Ok(parsed);
+            }
+            return Ok(json!({ "text": text }));
+        }
+    }
+
+    if is_error {
+        return Err(CloudError::McpRpc {
+            code: -32001,
+            message: "Hosted MCP tool returned an error".to_string(),
+        });
+    }
+
+    Ok(result)
+}
+
+fn extract_download_url(payload: &Value) -> Option<String> {
+    for pointer in [
+        "/url",
+        "/download_url",
+        "/asset_url",
+        "/model_url",
+        "/data/url",
+        "/result/url",
+    ] {
+        if let Some(url) = payload
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(url.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::OAUTH_CLIENT_ID;
+    use crate::oauth::OAuthMetadata;
+    use crate::profile::{CloudProfile, Region};
+    use crate::token_store::{StoredCredentials, TokenStore, now_unix_secs};
+
+    #[derive(Clone, Default)]
+    struct MockState {
+        refresh_calls: Arc<AtomicUsize>,
+        mcp_calls: Arc<AtomicUsize>,
+        captured_args: Arc<parking_lot::Mutex<Option<Value>>>,
+    }
+
+    #[tokio::test]
+    async fn mcp_401_triggers_single_flight_refresh_and_retries_download_model() {
+        let state = MockState::default();
+
+        async fn token_handler(State(state): State<MockState>) -> impl IntoResponse {
+            state.refresh_calls.fetch_add(1, Ordering::SeqCst);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "access_token": "fresh_token_v2",
+                    "refresh_token": "fresh_refresh_v2",
+                    "token_type": "Bearer",
+                    "expires_in": 3600
+                })),
+            )
+        }
+
+        async fn mcp_handler(
+            State(state): State<MockState>,
+            headers: HeaderMap,
+            Json(body): Json<Value>,
+        ) -> impl IntoResponse {
+            state.mcp_calls.fetch_add(1, Ordering::SeqCst);
+            let auth = headers
+                .get(http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+
+            if auth == "Bearer stale_token_v1" {
+                let mut resp_headers = HeaderMap::new();
+                resp_headers.insert(
+                    http::header::WWW_AUTHENTICATE,
+                    "Bearer error=\"invalid_token\", error_description=\"expired\""
+                        .parse()
+                        .unwrap(),
+                );
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    resp_headers,
+                    Json(json!({"error": "invalid_token"})),
+                );
+            }
+
+            assert_eq!(auth, "Bearer fresh_token_v2");
+            assert_eq!(body["jsonrpc"], "2.0");
+            assert_eq!(body["method"], "tools/call");
+            assert_eq!(body["params"]["name"], "download_model");
+            *state.captured_args.lock() = Some(body["params"]["arguments"].clone());
+
+            (
+                StatusCode::OK,
+                HeaderMap::new(),
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "structuredContent": {
+                            "url": "https://assets.meshy.ai/models/task-42/model.glb?sig=ok",
+                            "format": "glb"
+                        }
+                    }
+                })),
+            )
+        }
+
+        let app = Router::new()
+            .route("/openapi/oauth/token", post(token_handler))
+            .route("/mcp", post(mcp_handler))
+            .with_state(state.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(temp.path());
+        let base = format!("http://{addr}");
+        let profile = CloudProfile {
+            region: Region::Global,
+            mcp_resource: format!("{base}/mcp"),
+            oauth_issuer: base.clone(),
+            web_origin: "https://www.meshy.ai".to_string(),
+        };
+
+        // Token looks valid locally (+3600s) so first call uses stale_token_v1 and hits 401.
+        let now = now_unix_secs();
+        store
+            .save(&StoredCredentials {
+                region: Region::Global,
+                issuer: base,
+                mcp_resource: profile.mcp_resource.clone(),
+                client_id: OAUTH_CLIENT_ID.to_string(),
+                access_token: "stale_token_v1".to_string(),
+                refresh_token: Some("refresh_v1".to_string()),
+                token_type: "Bearer".to_string(),
+                scope: Some("mcp".to_string()),
+                expires_at: now + 3600,
+                generation: 1,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let metadata = OAuthMetadata::fallback(&profile);
+        let auth = Arc::new(
+            AuthManager::new(store, profile)
+                .unwrap()
+                .with_metadata_override(metadata)
+                .without_env_api_key(),
+        );
+        let client = HostedMcpClient::new(auth);
+
+        let result = client
+            .download_model("task-42", "glb", Some("dcc:painter"), Some(true))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result.url,
+            "https://assets.meshy.ai/models/task-42/model.glb?sig=ok"
+        );
+        assert_eq!(state.refresh_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.mcp_calls.load(Ordering::SeqCst), 2);
+
+        let captured = state.captured_args.lock().clone().unwrap();
+        assert_eq!(captured["task_id"], "task-42");
+        assert_eq!(captured["format"], "glb");
+        assert_eq!(captured["consumer"], "dcc:painter");
+        assert_eq!(captured["no_zip"], true);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn hosted_mcp_redirect_is_refused_with_the_oauth_wording() {
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let hits = target_hits.clone();
+        let target = Router::new().fallback(move || {
+            let hits = hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                StatusCode::OK
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let target_server = tokio::spawn(async move {
+            let _ = axum::serve(listener, target).await;
+        });
+
+        let app = Router::new().route(
+            "/mcp",
+            post(move || {
+                let location = target_url.clone();
+                async move {
+                    (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [(http::header::LOCATION, location)],
+                    )
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(temp.path());
+        let profile = CloudProfile {
+            region: Region::Global,
+            mcp_resource: format!("{base}/mcp"),
+            oauth_issuer: base.clone(),
+            web_origin: "https://www.meshy.ai".to_string(),
+        };
+        let now = now_unix_secs();
+        store
+            .save(&StoredCredentials {
+                region: Region::Global,
+                issuer: base,
+                mcp_resource: profile.mcp_resource.clone(),
+                client_id: OAUTH_CLIENT_ID.to_string(),
+                access_token: "access_v1".to_string(),
+                refresh_token: Some("refresh_v1".to_string()),
+                token_type: "Bearer".to_string(),
+                scope: Some("mcp".to_string()),
+                expires_at: now + 3600,
+                generation: 1,
+                updated_at: now,
+            })
+            .unwrap();
+        let metadata = OAuthMetadata::fallback(&profile);
+        let auth = Arc::new(
+            AuthManager::new(store, profile)
+                .unwrap()
+                .with_metadata_override(metadata)
+                .without_env_api_key(),
+        );
+
+        let err = HostedMcpClient::new(auth)
+            .call_tool("list_tasks", json!({}))
+            .await
+            .unwrap_err();
+        match err {
+            CloudError::HttpStatus {
+                status, message, ..
+            } => {
+                assert_eq!(status, 307);
+                assert!(message.starts_with("redirect refused"), "{message}");
+            }
+            other => panic!("expected a refused redirect, got {other:?}"),
+        }
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+
+        server.abort();
+        target_server.abort();
+    }
+}

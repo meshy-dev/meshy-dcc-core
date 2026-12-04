@@ -47,6 +47,21 @@ impl Running {
 /// Restart the gateway at `base_url` when it runs a version other than
 /// `target_version`, and report `status` with the old and new version.
 pub async fn restart_local_gateway(base_url: &str, target_version: Option<&str>) -> Value {
+    restart_local_gateway_with(base_url, target_version, None, false).await
+}
+
+/// As [`restart_local_gateway`], for `service install`: starts `gateway_bin`
+/// in place of the server next to this CLI (the Meshy DCC app restarts onto
+/// the copy it installed), and with `persist` keeps the new gateway running
+/// when no DCC app is connected, as the installed service does. With
+/// `persist`, a gateway already at `target_version` that would stop when idle
+/// is restarted too.
+pub async fn restart_local_gateway_with(
+    base_url: &str,
+    target_version: Option<&str>,
+    gateway_bin: Option<std::path::PathBuf>,
+    persist: bool,
+) -> Value {
     let Some((host, port)) = local_auto_gateway_target(&Endpoint::new(base_url)) else {
         return skipped(
             "not_local",
@@ -68,22 +83,33 @@ pub async fn restart_local_gateway(base_url: &str, target_version: Option<&str>)
             });
         }
     };
-    if let Some(outcome) = refuse(&before, target_version) {
+    if let Some(outcome) = refuse(&before, target_version, persist) {
         return outcome;
     }
+    let mut start = start_request(&host, port, &before);
+    start.gateway_bin = gateway_bin;
+    if persist {
+        start.gateway_idle_timeout_secs = 0;
+    }
     let restart = gateway_ctrl::run_gateway_daemon(GatewayDaemonRequest::Restart {
-        start: start_request(&host, port, &before),
+        start,
         stop_timeout_secs: STOP_TIMEOUT_SECS,
     })
     .await;
     let after = admin_health(&host, port)
         .await
         .map(|health| Running::from_health(&health));
-    verify(&before, after.as_ref(), target_version, restart.err())
+    verify(
+        &before,
+        after.as_ref(),
+        target_version,
+        persist,
+        restart.err(),
+    )
 }
 
 /// Why this gateway must not, or need not, be restarted.
-fn refuse(before: &Running, target_version: Option<&str>) -> Option<Value> {
+fn refuse(before: &Running, target_version: Option<&str>, persist: bool) -> Option<Value> {
     if before.started_by.as_deref() != Some("gateway") {
         let app = before.started_by.as_deref().unwrap_or("an app");
         return Some(json!({
@@ -96,7 +122,8 @@ fn refuse(before: &Running, target_version: Option<&str>) -> Option<Value> {
             ),
         }));
     }
-    if target_version.is_some() && before.version.as_deref() == target_version {
+    let lifetime_ok = before.persist || !persist;
+    if target_version.is_some() && before.version.as_deref() == target_version && lifetime_ok {
         return Some(json!({
             "status": "not_needed",
             "old_version": before.version,
@@ -111,6 +138,7 @@ fn verify(
     before: &Running,
     after: Option<&Running>,
     target_version: Option<&str>,
+    persist: bool,
     error: Option<anyhow::Error>,
 ) -> Value {
     let message = error.as_ref().map(|error| format!("{error:#}"));
@@ -132,14 +160,20 @@ fn verify(
             }),
         };
     };
-    let updated = match target_version {
+    let version_ok = match target_version {
         Some(target) => after.version.as_deref() == Some(target),
         None => after.version != before.version,
     };
+    let lifetime_ok = after.persist || !persist;
+    let updated = version_ok && lifetime_ok;
     let status = if updated { "restarted" } else { "failed" };
     let message = match (updated, message) {
         (true, _) => None,
         (false, Some(message)) => Some(message),
+        (false, None) if version_ok => Some(
+            "The gateway restarted but stops when idle; run `meshy-dcc service install` again."
+                .to_owned(),
+        ),
         (false, None) => Some(format!(
             "The gateway still runs {}; run `meshy-dcc gateway restart`.",
             after.version.as_deref().unwrap_or("an unknown version")
@@ -215,35 +249,79 @@ mod tests {
 
     #[test]
     fn an_app_hosted_gateway_is_never_restarted() {
-        let outcome = refuse(&running("0.2.1", "blender"), Some("0.2.2")).unwrap();
+        let outcome = refuse(&running("0.2.1", "blender"), Some("0.2.2"), true).unwrap();
         assert_eq!(outcome["status"], "skipped");
         assert_eq!(outcome["reason"], "started_by_app");
     }
 
     #[test]
     fn a_gateway_on_the_target_version_is_left_running() {
-        let outcome = refuse(&running("0.2.2", "gateway"), Some("0.2.2")).unwrap();
+        let outcome = refuse(&running("0.2.2", "gateway"), Some("0.2.2"), false).unwrap();
         assert_eq!(outcome["status"], "not_needed");
-        assert!(refuse(&running("0.2.1", "gateway"), Some("0.2.2")).is_none());
+        assert!(refuse(&running("0.2.1", "gateway"), Some("0.2.2"), false).is_none());
+    }
+
+    #[test]
+    fn service_install_makes_an_idle_stopping_gateway_persistent() {
+        let idle_stopping = running("0.2.2", "gateway");
+        assert!(refuse(&idle_stopping, Some("0.2.2"), true).is_none());
+        let mut persistent = running("0.2.2", "gateway");
+        persistent.persist = true;
+        assert_eq!(
+            refuse(&persistent, Some("0.2.2"), true).unwrap()["status"],
+            "not_needed"
+        );
+
+        let restarted = verify(&idle_stopping, Some(&persistent), Some("0.2.2"), true, None);
+        assert_eq!(restarted["status"], "restarted");
+        let still_idle = verify(
+            &idle_stopping,
+            Some(&idle_stopping),
+            Some("0.2.2"),
+            true,
+            None,
+        );
+        assert_eq!(still_idle["status"], "failed");
     }
 
     #[test]
     fn the_new_version_must_answer_after_the_restart() {
         let before = running("0.2.1", "gateway");
-        let restarted = verify(&before, Some(&running("0.2.2", "gateway")), Some("0.2.2"), None);
+        let restarted = verify(
+            &before,
+            Some(&running("0.2.2", "gateway")),
+            Some("0.2.2"),
+            false,
+            None,
+        );
         assert_eq!(restarted["status"], "restarted");
         assert_eq!(restarted["old_version"], "0.2.1");
         assert_eq!(restarted["new_version"], "0.2.2");
 
-        let stale = verify(&before, Some(&running("0.2.1", "gateway")), Some("0.2.2"), None);
+        let stale = verify(
+            &before,
+            Some(&running("0.2.1", "gateway")),
+            Some("0.2.2"),
+            false,
+            None,
+        );
         assert_eq!(stale["status"], "failed");
     }
 
     #[test]
     fn silence_after_an_accepted_restart_is_unknown() {
         let before = running("0.2.1", "gateway");
-        assert_eq!(verify(&before, None, Some("0.2.2"), None)["status"], "unknown");
-        let refused = verify(&before, None, Some("0.2.2"), Some(anyhow::anyhow!("refusing")));
+        assert_eq!(
+            verify(&before, None, Some("0.2.2"), false, None)["status"],
+            "unknown"
+        );
+        let refused = verify(
+            &before,
+            None,
+            Some("0.2.2"),
+            false,
+            Some(anyhow::anyhow!("refusing")),
+        );
         assert_eq!(refused["status"], "failed");
     }
 
@@ -254,6 +332,9 @@ mod tests {
         before.network_listener = Some("0.0.0.0:19766".into());
         let request = start_request("127.0.0.1", 19865, &before);
         assert_eq!(request.gateway_idle_timeout_secs, 0);
-        assert_eq!((request.remote_host.as_str(), request.remote_port), ("0.0.0.0", 19766));
+        assert_eq!(
+            (request.remote_host.as_str(), request.remote_port),
+            ("0.0.0.0", 19766)
+        );
     }
 }

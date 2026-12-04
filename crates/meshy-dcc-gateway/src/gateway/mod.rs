@@ -71,6 +71,7 @@ pub mod telemetry;
 pub mod tools;
 pub mod traffic;
 pub(crate) mod update_manifest;
+pub mod webapp;
 
 pub use caller_attribution::ClientAttributionStore;
 pub use meshy_dcc_gateway_core::policy::{

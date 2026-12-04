@@ -99,6 +99,12 @@ static RELOAD_HANDLE: OnceLock<FileLayerReloadHandle> = OnceLock::new();
 /// Safe to call multiple times — subsequent calls are no-ops thanks to
 /// the internal [`std::sync::Once`].
 pub fn init_logging() {
+    init_logging_with_default(DEFAULT_LOG_FILTER);
+}
+
+/// [`init_logging`] with another fallback filter, used when none of the
+/// log-level variables is set.
+pub fn init_logging_with_default(default_filter: &str) {
     INIT.call_once(|| {
         let filter = [ENV_LOG_LEVEL, LEGACY_ENV_LOG_LEVEL, RUST_LOG_ENV]
             .into_iter()
@@ -107,7 +113,7 @@ pub fn init_logging() {
                     .ok()
                     .and_then(|value| EnvFilter::try_new(value).ok())
             })
-            .unwrap_or_else(|| EnvFilter::new(DEFAULT_LOG_FILTER));
+            .unwrap_or_else(|| EnvFilter::new(default_filter));
 
         #[cfg(feature = "tracy")]
         let filter = enable_tracy_target(filter);

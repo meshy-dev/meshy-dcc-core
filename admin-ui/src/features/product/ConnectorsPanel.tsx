@@ -45,7 +45,10 @@ export function ConnectorsPanel({ t, local }: { t: T; local: boolean }) {
   const query = useConnectorsQuery();
   const install = useInstallConnector();
   const [filter, setFilter] = useState<Filter>('all');
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = useState(() => {
+    const dcc = new URL(window.location.href).searchParams.get('dcc')?.trim();
+    return dcc ?? '';
+  });
   const [form, setForm] = useState<PathForm | null>(null);
   const [formPath, setFormPath] = useState('');
   const [pending, setPending] = useState<string | null>(null);

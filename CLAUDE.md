@@ -3,7 +3,7 @@
 ## Scope and current stage
 
 `meshy-dcc-core` is a public Meshy product repository (`meshy-dev/meshy-dcc-core`),
-checked out on its own. Version 0.2.4: one version line for crates, the Python
+checked out on its own. Version 0.3.0: one version line for crates, the Python
 wheel and the product.
 
 The code began as a fork of an MIT-licensed project and has fully diverged
@@ -23,8 +23,11 @@ A planning request authorizes a plan; implement when the user requests it.
 Agent-facing entries include Core's native MCP gateway and the `meshy-dcc`
 CLI (built from `crates/meshy-dcc`) with `skills/meshy-dcc/SKILL.md`. Their
 software preparation and project lifecycle use shared application services.
-Meshy API calls, authentication, billing, polling and downloads belong to the
-published `meshy-cli`; core only consumes its machine-output contract.
+Core owns its first-party OAuth 2.1 public client (`crates/meshy-dcc-cloud`,
+`client_id = "meshy-dcc"`), stateless Hosted MCP consumption (`mcp.meshy.ai` /
+`mcp.meshy.cn`), and allowlisted Meshy CDN asset transfer for Send To and
+`meshy-dcc import`. Core still does not duplicate Meshy business REST APIs,
+billing, or generation task orchestration.
 
 The Node.js prototype 0.3.30 lives on the local branch
 `archive/js-prototype-0.3.30` as a behavior reference only; do not revive the JS
@@ -61,19 +64,25 @@ each one on a real host before porting it as a Rust test.
   command does not establish that the scene changed. Read back after writes.
 - Preserve user scenes and files, reject path and symlink escapes, protect
   credentials, and report unknown outcomes instead of replaying mutations.
-- Do not add Meshy API calls, OAuth, download logic or a second auth store.
-- Besides installs and updates, two things leave the machine. A bug report, sent
-  only when the user runs `meshy-dcc report --yes` (or clicks **Send** in the
-  window) after seeing it; its intake (`scripts/reports/`) holds no GitHub
-  credentials. And anonymous usage telemetry (`docs/telemetry.md`): on by
-  default, off with `meshy-dcc telemetry off`, `DO_NOT_TRACK=1`,
-  `MESHY_DCC_TELEMETRY=0` or in CI. The gateway posts one aggregate rollup a day
-  to Meshy's PostHog and Statsig (the `SINKS` list in the telemetry module;
-  each tracked on its own): counts, versions, OS, host types and known skill names
-  only, never arguments, outputs, paths, scene/project/instance names, IDs or
-  prompts. The CLI only appends local counters. Its random install ID never
-  goes into a bug report or the `MESHY_CLI_CLIENT` tag. Any new field must be
-  added to `docs/telemetry.md` and the leak test in
+- Core's cloud surface (`crates/meshy-dcc-cloud`) is limited to first-party
+  OAuth 2.1 (`client_id = "meshy-dcc"`), stateless Hosted MCP calls, and
+  allowlisted Meshy CDN downloads. Do not duplicate Meshy business REST APIs,
+  billing logic, or a second credential store; protect stored tokens with `0600`
+  permissions, single-flight refresh locking, and redacted `Debug` output so
+  secrets never enter logs, bug reports, or telemetry.
+- Besides installs, updates, Hosted MCP calls and allowlisted CDN downloads, two
+  things leave the machine. A bug report, sent only when the user runs
+  `meshy-dcc report --yes` (or clicks **Send** in the window) after seeing it;
+  its intake (`scripts/reports/`) holds no GitHub credentials. And anonymous
+  usage telemetry (`docs/telemetry.md`): on by default, off with
+  `meshy-dcc telemetry off`, `DO_NOT_TRACK=1`, `MESHY_DCC_TELEMETRY=0` or in
+  CI. The gateway posts one aggregate rollup a day to Meshy's PostHog and
+  Statsig (the `SINKS` list in the telemetry module; each tracked on its own):
+  counts, versions, OS, host types and known skill names only, never arguments,
+  outputs, paths, scene/project/instance names, IDs, OAuth tokens or prompts.
+  The CLI only appends local counters. Its random install ID never goes into a
+  bug report or cloud auth requests. Any new field must be added to
+  `docs/telemetry.md` and the leak test in
   `crates/meshy-dcc-gateway/src/gateway/telemetry.rs`.
 - Only list OS × host × adapter combinations in the support matrix after a real
   host check passes; a mock or loopback fixture is not host support.

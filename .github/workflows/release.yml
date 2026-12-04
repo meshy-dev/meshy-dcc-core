@@ -39,6 +39,14 @@ name: release
 # dry_run builds both platforms from main for the given tag's version, runs the
 # load check and publishes nothing (no GitHub Release needed); the builds stay
 # as run artifacts.
+#
+# The Windows installer (meshy-dcc-installer-windows-x86_64.exe, windows-x64 on
+# the CDN; not code signed yet) goes to the GitHub Release and the CDN with the
+# binaries; the website links to releases/latest/download/<name>. The macOS
+# installer is published only Developer ID signed and notarized, which this
+# workflow does not do yet, so it is not published
+# (docs/desktop-installer-plan.md). The build job's ad hoc signed disk image is
+# a run artifact for checks only.
 
 on:
   workflow_dispatch:
@@ -124,13 +132,34 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
         run: |
+          # install.ps1 also installs the Windows launcher listed here.
+          launcher=()
+          if [ -f "out/meshy-dcc-launcher${{ matrix.ext }}" ]; then
+            launcher=(--launcher-bin "out/meshy-dcc-launcher${{ matrix.ext }}")
+          fi
           for source in github cdn; do
             python scripts/release/generate_update_manifest.py \
               --version "${TAG#v}" --platform "${{ matrix.platform }}" \
               --cli-bin "out/meshy-dcc${{ matrix.ext }}" \
               --server-bin "out/meshy-dcc-server${{ matrix.ext }}" \
+              "${launcher[@]}" \
               --out-dir "release/$source" --source "$source"
           done
+
+      # macOS: signed ad hoc, a run artifact for checks; it is not published.
+      # Windows: the one that ships (not code signed yet).
+      - name: Build the installer
+        run: |
+          if [ "${{ matrix.platform }}" = macos-arm64 ]; then
+            scripts/release/build_macos_app.sh --bin-dir out --out-dir installer
+          else
+            if ! command -v makensis > /dev/null 2>&1; then
+              nsis="/c/Program Files (x86)/NSIS"
+              [ -x "$nsis/makensis.exe" ] || choco install nsis --yes --no-progress
+              export PATH="$nsis:$PATH"
+            fi
+            scripts/release/build_windows_installer.sh --bin-dir out --out-dir installer
+          fi
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -138,6 +167,7 @@ jobs:
           path: |
             out/
             release/
+            installer/
           if-no-files-found: error
 
   load-check:
@@ -198,6 +228,10 @@ jobs:
           done
           cp scripts/install-cli.sh github/install.sh
           cp scripts/install-cli.ps1 github/install.ps1
+          # The Windows installer; CDN names allow no underscore, so windows-x64 there.
+          windows=artifacts/release-windows-x86_64/installer/meshy-dcc-installer-windows-x86_64.exe
+          cp "$windows" github/
+          cp "$windows" cdn/meshy-dcc-installer-windows-x64.exe
 
       # meshy-dcc verifies official manifests against this workflow's signature.
       - name: Sign the manifests
@@ -219,6 +253,13 @@ jobs:
           for manifest in cdn/meshy-dcc-update-manifest-*.json; do
             cp "$BUNDLE" "${manifest%.json}-sigstore.json"
           done
+
+      # Provenance for the installer, after the manifests' signature has been
+      # copied so the two bundles never mix.
+      - name: Record the installer's provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: github/meshy-dcc-installer-*
 
       # The Release is a pre-release, so `releases/latest` still names the
       # previous one until it is marked latest.

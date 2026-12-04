@@ -11,6 +11,11 @@ const keys = {
   skills: ['product', 'skills'] as const,
   update: (version: string) => ['product', 'update', version] as const,
   settings: ['product', 'settings'] as const,
+  cloudAuth: ['product', 'cloud', 'auth'] as const,
+  cloudLibrary: (kind: string, filter: string, page: number) =>
+    ['product', 'cloud', 'library', kind, filter, page] as const,
+  webappTargets: ['product', 'webapp', 'targets'] as const,
+  pendingImports: ['product', 'pending-imports'] as const,
 };
 
 // Installs download and run host installers; give them the gateway's own ceiling.
@@ -246,5 +251,390 @@ export function useUpdateCheck(currentVersion: string | undefined) {
     enabled: Boolean(currentVersion) && automatic,
     retry: false,
     staleTime: 24 * 60 * 60_000,
+  });
+}
+
+// ── Cloud OAuth 2.1, Meshy Library & Pending Scheme Imports ──────────────────
+
+export type CloudRegion = 'global' | 'cn';
+
+export type CloudAuthStatus = {
+  ok?: boolean;
+  signed_in: boolean;
+  source?: 'o_auth_store' | 'env_api_key' | string | null;
+  region?: CloudRegion | string | null;
+  issuer?: string | null;
+  mcp_resource?: string | null;
+  expires_at?: number | null;
+  expires_in_secs?: number | null;
+  expired?: boolean;
+  has_refresh_token?: boolean;
+  generation?: number | null;
+};
+
+/// Whether the stored sign-in can still make cloud calls. An expired access
+/// token with a refresh token still counts: the gateway renews it on the next
+/// call, and a renewal the server refuses comes back as `not_signed_in`.
+export function cloudSessionUsable(status: CloudAuthStatus | undefined): boolean {
+  if (!status?.signed_in) return false;
+  return !status.expired || Boolean(status.has_refresh_token);
+}
+
+export type CloudLoginStartResult = {
+  ok: boolean;
+  status: 'awaiting_browser';
+  authorize_url: string;
+  region: CloudRegion;
+};
+
+export type CloudLibraryItem = {
+  id: string;
+  name: string;
+  status: string;
+  thumbnailUrl?: string;
+  createdAt?: string;
+  formats: string[];
+};
+
+export type WebappTarget = {
+  instance_id: string;
+  instance_short: string;
+  dcc_type: string;
+  display_name: string;
+  host_version?: string | null;
+  adapter_version?: string | null;
+  status: string;
+  transport: 'core_adapter' | 'legacy_plugin';
+  import_contract: {
+    formats: string[];
+    accepts_animation: boolean;
+    max_file_size_mb: number;
+    readback_guaranteed: boolean;
+    supports_project_open_options: boolean;
+  };
+};
+
+export type InstalledDccInfo = {
+  dcc_type: string;
+  display_name: string;
+  adapter_version?: string | null;
+  per_project: boolean;
+  can_auto_launch: boolean;
+  installed: boolean;
+};
+
+export type WebappTargetsResponse = {
+  protocol_version: number;
+  instances: WebappTarget[];
+  installed_dccs: InstalledDccInfo[];
+};
+
+export type WebappCandidateInstance = {
+  instance_id: string;
+  instance_short: string;
+  dcc_type: string;
+  display_name: string;
+  host_version?: string | null;
+  transport: string;
+};
+
+export type WebappImportPayload = {
+  request_id?: string;
+  dcc_type: string;
+  instance_id?: string;
+  url: string;
+  format: string;
+  name?: string;
+  conflict_policy?: 'ask' | 'close_and_new' | 'import_resource' | string;
+  animation?: boolean;
+  frame_rate?: number;
+  sim_ready?: boolean;
+  auto_launch_confirmed?: boolean;
+};
+
+export type WebappImportAccepted = {
+  job_id: string;
+  request_id: string;
+  status: 'running' | 'needs_action' | 'ok' | 'error';
+  stage: string;
+};
+
+export type WebappConflictError = {
+  status: 'error';
+  code: string;
+  message: string;
+  candidates?: WebappCandidateInstance[];
+  can_auto_launch?: boolean;
+  per_project?: boolean;
+};
+
+export type WebappJobStatus = {
+  job_id: string;
+  request_id: string;
+  status: 'running' | 'needs_action' | 'ok' | 'error';
+  stage?: string;
+  code?: string;
+  message?: string;
+  details?: Record<string, unknown>;
+  readback?: Record<string, unknown>;
+  instance_id?: string;
+  duration_ms?: number;
+  retryable?: boolean;
+};
+
+export type PendingImportItem = {
+  id: string;
+  request_id: string;
+  dcc_type: string;
+  format?: string | null;
+  url?: string | null;
+  source_host?: string | null;
+  task_id?: string | null;
+  name?: string | null;
+  instance_id?: string | null;
+  conflict_policy?: string | null;
+  animation?: boolean | null;
+  frame_rate?: number | null;
+  sim_ready?: boolean | null;
+  created_at_unix: number;
+  expires_at_unix: number;
+  status: 'pending' | 'confirmed' | 'dismissed';
+};
+
+/// Normalize Hosted MCP `list_tasks` responses into renderable library cards.
+export function extractLibraryItems(payload: unknown): CloudLibraryItem[] {
+  const root = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : null;
+  const rawList = Array.isArray(payload)
+    ? payload
+    : Array.isArray(root?.items)
+      ? root.items
+      : Array.isArray(root?.tasks)
+        ? root.tasks
+        : Array.isArray(root?.results)
+          ? root.results
+          : Array.isArray(root?.data)
+            ? root.data
+            : [];
+
+  const items: CloudLibraryItem[] = [];
+  for (const entry of rawList) {
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    const rawId = obj.id ?? obj.task_id ?? obj.taskId;
+    if (typeof rawId !== 'string' || !rawId.trim()) continue;
+    const rawName = obj.name ?? obj.prompt ?? obj.title;
+    const name = typeof rawName === 'string' && rawName.trim() ? rawName.trim() : rawId;
+    const status = typeof obj.status === 'string' ? obj.status : 'SUCCEEDED';
+    const thumb = obj.thumbnail_url ?? obj.thumbnailUrl ?? obj.preview_url;
+    const created = obj.created_at ?? obj.createdAt;
+    const formatsSet = new Set<string>();
+    const modelUrls = obj.model_urls ?? obj.modelUrls;
+    if (modelUrls && typeof modelUrls === 'object') {
+      for (const [fmt, val] of Object.entries(modelUrls as Record<string, unknown>)) {
+        if (typeof val === 'string' && val.trim()) {
+          formatsSet.add(fmt.toLowerCase());
+        }
+      }
+    }
+    if (Array.isArray(obj.formats)) {
+      for (const fmt of obj.formats) {
+        if (typeof fmt === 'string' && fmt.trim()) formatsSet.add(fmt.toLowerCase());
+      }
+    }
+    if (formatsSet.size === 0) {
+      formatsSet.add('glb');
+      formatsSet.add('fbx');
+      formatsSet.add('obj');
+    }
+    items.push({
+      id: rawId.trim(),
+      name,
+      status,
+      thumbnailUrl: typeof thumb === 'string' && thumb.trim() ? thumb.trim() : undefined,
+      createdAt: typeof created === 'string' || typeof created === 'number' ? String(created) : undefined,
+      formats: [...formatsSet],
+    });
+  }
+  return items;
+}
+
+export function useCloudAuthStatus(enabled = true, polling = false) {
+  return useQuery({
+    queryKey: keys.cloudAuth,
+    queryFn: () => apiJson<CloudAuthStatus>('/cloud/auth/status'),
+    enabled,
+    staleTime: 15_000,
+    refetchInterval: polling ? 2_000 : false,
+  });
+}
+
+export function useCloudLogin() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (region: CloudRegion) =>
+      postJson<CloudLoginStartResult>('/cloud/auth/login', { region }, 15_000),
+    onSuccess: () => void client.invalidateQueries({ queryKey: keys.cloudAuth }),
+  });
+}
+
+export function useCloudLogout() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: () => postJson<{ ok: boolean; signed_in: boolean }>('/cloud/auth/logout', {}, 15_000),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: keys.cloudAuth });
+      void client.invalidateQueries({ queryKey: ['product', 'cloud', 'library'] });
+    },
+  });
+}
+
+export function useCloudLibraryQuery(
+  params: { kind: 'models' | 'images'; filter: string; page: number; pageSize?: number; generation?: number | null },
+  enabled: boolean,
+) {
+  const client = useQueryClient();
+  return useQuery({
+    // The sign-in generation is part of the key, so a new sign-in after a
+    // refused renewal starts a fresh query instead of keeping its error.
+    queryKey: [...keys.cloudLibrary(params.kind, params.filter, params.page), params.generation ?? null],
+    queryFn: async () => {
+      const qs = new URLSearchParams();
+      qs.set('kind', params.kind);
+      qs.set('page', String(params.page));
+      qs.set('page_size', String(params.pageSize ?? 20));
+      if (params.filter.trim()) qs.set('filter', params.filter.trim());
+      try {
+        return await apiJson<{ ok: boolean; data: unknown }>(`/cloud/library?${qs.toString()}`);
+      } catch (err) {
+        // A refused renewal signs the gateway out; refresh the shared sign-in
+        // status so Settings shows sign-in too.
+        if (errorCode(err) === 'not_signed_in') {
+          void client.invalidateQueries({ queryKey: keys.cloudAuth });
+        }
+        throw err;
+      }
+    },
+    enabled,
+    staleTime: 30_000,
+    retry: false,
+  });
+}
+
+export async function resolveCloudDownload(body: {
+  task_id: string;
+  format: string;
+  dcc_type: string;
+}): Promise<{ ok: boolean; url: string; format: string; task_id: string }> {
+  return postJson('/cloud/library/resolve-download', body, 30_000);
+}
+
+export function useWebappTargets(enabled = true) {
+  return useQuery({
+    queryKey: keys.webappTargets,
+    queryFn: async () => {
+      const path = '/webapp/v1/targets';
+      const res = await fetch(gatewayRootUrl(path), { signal: AbortSignal.timeout(10_000) });
+      return adminJsonResponse<WebappTargetsResponse>(res, path);
+    },
+    enabled,
+    refetchInterval: enabled ? 5_000 : false,
+  });
+}
+
+export async function submitWebappImport(
+  payload: WebappImportPayload,
+): Promise<{ accepted: WebappImportAccepted } | { conflict: WebappConflictError }> {
+  const path = '/webapp/v1/import';
+  const res = await fetch(gatewayRootUrl(path), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (res.status === 409) {
+    const conflict = (await res.json()) as WebappConflictError;
+    return { conflict };
+  }
+  const accepted = await adminJsonResponse<WebappImportAccepted>(res, path);
+  return { accepted };
+}
+
+export async function fetchWebappJob(jobId: string): Promise<WebappJobStatus> {
+  const path = `/webapp/v1/jobs/${encodeURIComponent(jobId)}`;
+  const res = await fetch(gatewayRootUrl(path), {
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(15_000),
+  });
+  return adminJsonResponse<WebappJobStatus>(res, path);
+}
+
+export async function resolveWebappJob(
+  jobId: string,
+  conflictPolicy: 'close_and_new' | 'import_resource',
+): Promise<WebappImportAccepted> {
+  const path = `/webapp/v1/jobs/${encodeURIComponent(jobId)}/resolve`;
+  const res = await fetch(gatewayRootUrl(path), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ conflict_policy: conflictPolicy }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  return adminJsonResponse<WebappImportAccepted>(res, path);
+}
+
+export async function pollWebappJobUntilSettled(
+  jobId: string,
+  onProgress?: (job: WebappJobStatus) => void,
+  timeoutMs = 180_000,
+): Promise<WebappJobStatus> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const job = await fetchWebappJob(jobId);
+    onProgress?.(job);
+    if (job.status !== 'running') {
+      return job;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 600));
+  }
+  throw new Error('Timed out waiting for import job to finish');
+}
+
+export function usePendingImportsQuery(enabled = true) {
+  return useQuery({
+    queryKey: keys.pendingImports,
+    queryFn: () => apiJson<{ ok: boolean; items: PendingImportItem[] }>('/pending-imports'),
+    enabled,
+    refetchInterval: enabled ? 4_000 : false,
+  });
+}
+
+export function useConfirmPendingImport() {
+  return useMutation({
+    mutationFn: (body: {
+      id: string;
+      instance_id?: string;
+      conflict_policy?: string;
+      auto_launch_confirmed?: boolean;
+      mark_confirmed?: boolean;
+    }) =>
+      postJson<{ ok: boolean; id: string; import_request: WebappImportPayload }>(
+        `/pending-imports/${encodeURIComponent(body.id)}/confirm`,
+        {
+          instance_id: body.instance_id,
+          conflict_policy: body.conflict_policy,
+          auto_launch_confirmed: body.auto_launch_confirmed,
+          mark_confirmed: body.mark_confirmed,
+        },
+        30_000,
+      ),
+  });
+}
+
+export function useDismissPendingImport() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) =>
+      postJson<{ ok: boolean }>(`/pending-imports/${encodeURIComponent(id)}/dismiss`, {}, 10_000),
+    onSettled: () => void client.invalidateQueries({ queryKey: keys.pendingImports }),
   });
 }

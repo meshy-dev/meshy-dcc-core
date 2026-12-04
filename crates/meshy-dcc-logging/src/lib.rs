@@ -10,7 +10,8 @@ pub mod constants;
 pub mod file_logging;
 
 pub use config::{
-    BoxedLayer, FileLayerInstallError, init_logging, install_file_layer_boxed, reload_handle,
+    BoxedLayer, FileLayerInstallError, init_logging, init_logging_with_default,
+    install_file_layer_boxed, reload_handle,
 };
 pub use file_logging::{
     FileLoggingConfig, FileLoggingError, RollingFileWriter, RotationPolicy, flush_logs,

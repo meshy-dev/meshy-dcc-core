@@ -38,6 +38,8 @@ import {
   AgentsPanel,
   ConnectorsPanel,
   HomePanel,
+  LibraryPanel,
+  PendingImportBanner,
   ProductSidebar,
   SettingsPanel,
   TelemetryBanner,
@@ -130,7 +132,7 @@ const DEV_GROUPS: { id: string; labelKey: MessageKey; nav: string }[] = [
   { id: 'integrations', labelKey: 'product.nav.dev.integrations', nav: 'integrations' },
   { id: 'api', labelKey: 'product.nav.dev.api', nav: 'openapi' },
 ];
-const PRODUCT_PANELS = new Set<Panel>(['home', 'connectors', 'skills', 'agents', 'settings']);
+const PRODUCT_PANELS = new Set<Panel>(['home', 'library', 'connectors', 'skills', 'agents', 'settings']);
 
 function App() {
   const [localeOverride, setLocaleOverride] = useState<SupportedLocale | null>(() => readLocaleOverride());
@@ -1476,10 +1478,14 @@ function App() {
       />
       <main className={PRODUCT_PANELS.has(activePanel) ? 'main-stage pd-stage' : 'main-stage'}>
         {PRODUCT_PANELS.has(activePanel) && <TelemetryBanner t={t} local={localPage} />}
+        {PRODUCT_PANELS.has(activePanel) && (
+          <PendingImportBanner t={t} local={localPage} onNavigate={(panel) => goToPanel(panel)} />
+        )}
         <PanelBoundary key={activePanel} message={(message) => t('common.status.panelError', { message })}>
         {activePanel === 'home' && (
           <HomePanel t={t} data={homeData} onNavigate={(panel) => goToPanel(panel)} onRecheck={() => void workersQuery.refetch()} />
         )}
+        {activePanel === 'library' && <LibraryPanel t={t} local={localPage} onNavigate={(panel) => goToPanel(panel)} />}
         {activePanel === 'connectors' && <ConnectorsPanel t={t} local={localPage} />}
         {activePanel === 'skills' && <SkillsPanel t={t} local={localPage} rows={connectedRows} />}
         {activePanel === 'agents' && <AgentsPanel t={t} local={localPage} />}
