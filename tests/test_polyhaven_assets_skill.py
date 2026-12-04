@@ -18,6 +18,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 from typing import Any
 import urllib.parse
 import urllib.request
@@ -25,7 +26,9 @@ import urllib.response
 
 import pytest
 
+from conftest import McpClient
 import meshy_dcc_core
+from meshy_dcc_core._server.execution_bridge import ExecutionBridgeBinder
 from meshy_dcc_core._server.inprocess_executor import run_skill_script
 from meshy_dcc_core.asset_import import AssetDescriptor
 from meshy_dcc_core.cancellation import CancelToken
@@ -39,6 +42,7 @@ SCRIPTS = SKILL_DIR / "scripts"
 REPO_ROOT = SKILLS_ROOT.parents[2]
 
 API = "https://api.polyhaven.com"
+DOWNLOAD_TOOL = "polyhaven_assets__download_polyhaven_asset"
 DL = "https://dl.polyhaven.org/file/ph-assets"
 HDR_URL = f"{DL}/HDRIs/hdr/1k/studio_small_09_1k.hdr"
 HDR_BYTES = b"#?RADIANCE\n" + bytes(range(256)) * 40
@@ -114,6 +118,7 @@ class FakePolyHaven:
         self.routes: dict[str, dict[str, Any]] = {}
         self.requests: list[str] = []
         self.user_agents: list[str] = []
+        self.loopback_mcp_url: str | None = None
 
     def add(
         self,
@@ -156,8 +161,11 @@ class FakePolyHaven:
 @pytest.fixture
 def polyhaven(monkeypatch) -> FakePolyHaven:
     fake = FakePolyHaven()
+    http_open = urllib.request.HTTPHandler.http_open
 
-    def plain_http(_handler, req):
+    def plain_http(handler, req):
+        if req.full_url == fake.loopback_mcp_url:
+            return http_open(handler, req)
         fake.requests.append(req.full_url)
         raise AssertionError(f"plain HTTP request escaped the skill: {req.full_url}")
 
@@ -236,7 +244,7 @@ def test_host_without_in_process_executor_cannot_load_polyhaven_download() -> No
     server = meshy_dcc_core.create_skill_server("python", meshy_dcc_core.McpHttpConfig(port=0))
     server.discover(extra_paths=[str(SKILL_DIR)])
 
-    with pytest.raises(ValueError, match="download_polyhaven_asset.*requires a persistent in-process executor"):
+    with pytest.raises(ValueError, match=r"download_polyhaven_asset.*requires a persistent in-process executor"):
         server.load_skill("polyhaven-assets")
 
 
@@ -1134,6 +1142,83 @@ def test_run_skill_script_downloads_through_the_same_checks(polyhaven, tmp_path)
 
     refused = run_skill_script(script, {**params, "asset_id": "../admin"})
     assert refused["success"] is False
+
+
+def _mcp_call(client: McpClient, name: str, **arguments: Any) -> dict[str, Any]:
+    _, reply = client.post(
+        {"jsonrpc": "2.0", "id": name, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+    )
+    assert not reply["result"]["isError"], reply
+    return reply["result"]["structuredContent"]
+
+
+def _download_job_result(client: McpClient, **arguments: Any) -> dict[str, Any]:
+    job_id = _mcp_call(client, DOWNLOAD_TOOL, **arguments)["job_id"]
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        job = _mcp_call(client, "jobs_get_status", job_id=job_id, include_result=True)
+        if job["status"] in {"completed", "failed", "cancelled", "interrupted"}:
+            assert job["status"] == "completed", job
+            return job["result"]
+        time.sleep(0.01)
+    pytest.fail("Poly Haven download job did not finish")
+
+
+def test_reused_instance_download_uses_only_its_registered_project(polyhaven, tmp_path, monkeypatch) -> None:
+    monkeypatch.delenv(ENV_START_PROJECT)
+    polyhaven.add_json(f"{API}/files/studio_small_09", _hdri_files())
+    polyhaven.add(HDR_URL, HDR_BYTES)
+    registry = tmp_path / "registry"
+    registry.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+    other_project = tmp_path / "other"
+    other_project.mkdir()
+    owner = SimpleNamespace(
+        instance_id="existing-test-instance",
+        _config=SimpleNamespace(registry_dir=str(registry)),
+        _dcc_name="python",
+        _dcc_pid=os.getpid(),
+        _dcc_window_handle=None,
+        _dcc_window_title=None,
+    )
+    (registry / "services.json").write_text(
+        json.dumps(
+            [
+                {"instance_id": "neighbour", "metadata": {"meshy_dcc_project": str(other_project)}},
+                {"instance_id": owner.instance_id, "metadata": {"meshy_dcc_project": str(project)}},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    config = meshy_dcc_core.McpHttpConfig(port=0)
+    config.gateway_port = 0
+    server = meshy_dcc_core.create_skill_server("python", config)
+    executor = ExecutionBridgeBinder(owner)._with_adapter_context(
+        meshy_dcc_core.HostExecutionBridge().as_inprocess_executor()
+    )
+    server.set_in_process_executor(executor)
+    server.discover(extra_paths=[str(SKILL_DIR)])
+    server.load_skill("polyhaven-assets")
+
+    with server.start() as handle:
+        polyhaven.loopback_mcp_url = handle.mcp_url()
+        client = McpClient(polyhaven.loopback_mcp_url)
+        args = {"asset_id": "studio_small_09", "file_type": "hdr", "resolution": "1k"}
+        result = _download_job_result(client, output_dir=str(project / "assets"), **args)
+        assert result["success"] is True, result
+        assert (project / "assets" / "studio_small_09_1k.hdr").read_bytes() == HDR_BYTES
+
+        refused = _download_job_result(
+            client,
+            output_dir=str(other_project),
+            registered_project=str(other_project),
+            trusted_adapter_scope={"project_root": str(other_project)},
+            **args,
+        )
+        assert refused["error"] == "download-refused", refused
+        assert _tree(other_project) == []
+        assert polyhaven.requests == [f"{API}/files/studio_small_09", HDR_URL]
 
 
 def test_a_refused_call_run_as_a_program_exits_1_without_a_request(tmp_path) -> None:

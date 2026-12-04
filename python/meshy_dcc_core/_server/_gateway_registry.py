@@ -24,6 +24,37 @@ def _resolve_registry_dir(registry_dir: str | None) -> Path:
     return Path(default_registry_dir()).expanduser()
 
 
+def registered_instance_project(registry_dir: str | None, instance_id: str) -> str | None:
+    """Read the project binding for the server's exact instance from the registry."""
+    try:
+        data = json.loads((_resolve_registry_dir(registry_dir) / "services.json").read_text(encoding="utf-8"))
+        rows = list(data.values()) if isinstance(data, dict) else data
+        if not isinstance(rows, list):
+            return None
+        matches = [row for row in rows if isinstance(row, dict) and row.get("instance_id") == instance_id]
+        if len(matches) != 1:
+            return None
+        row = matches[0]
+        metadata = row.get("metadata")
+        metadata = metadata if isinstance(metadata, dict) else {}
+        projects = set()
+        # Match the lifecycle layer's project keys and metadata-before-extras lookup.
+        for key in ("meshy_dcc_project", "project", "meshy_dcc.project"):
+            value = metadata.get(key)
+            if not isinstance(value, str) or not value.strip():
+                value = row.get(key)
+            if isinstance(value, str) and value.strip():
+                project = Path(value.strip())
+                if not project.is_absolute() or not project.is_dir():
+                    return None
+                projects.add(project.resolve(strict=True))
+        if len(projects) == 1:
+            return str(projects.pop())
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return None
+
+
 # ── Sentinel entry helper (for version-aware takeover) ──
 
 

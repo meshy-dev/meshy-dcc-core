@@ -29,6 +29,7 @@ from typing import Tuple
 import urllib.parse
 import urllib.request
 
+from meshy_dcc_core._server.inprocess_executor import current_registered_project
 from meshy_dcc_core.cancellation import check_cancelled
 from meshy_dcc_core.constants import ENV_START_PROJECT
 
@@ -233,7 +234,7 @@ def downloadable_files(data: Any) -> Dict[str, List[str]]:
 
 
 def validate_output_dir(output_dir: Any) -> Path:
-    """Resolve ``output_dir`` inside the project selected at process launch."""
+    """Resolve ``output_dir`` inside the launch or registered instance project."""
     if not isinstance(output_dir, str) or not output_dir.strip():
         raise RefusedRequest("output_dir must be a non-empty path")
     if "\x00" in output_dir:
@@ -243,7 +244,7 @@ def validate_output_dir(output_dir: Any) -> Path:
         raise RefusedRequest("output_dir must be an absolute path")
     if ".." in path.parts:
         raise RefusedRequest("output_dir must not contain '..'")
-    project = Path(os.environ.get(ENV_START_PROJECT, ""))
+    project = Path(os.environ.get(ENV_START_PROJECT) or current_registered_project() or "")
     if not project.is_absolute() or not project.is_dir():
         raise RefusedRequest("Download requires an instance bound to an existing project directory")
     if path.is_symlink():

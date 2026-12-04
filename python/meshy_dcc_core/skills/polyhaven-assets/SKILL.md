@@ -50,7 +50,7 @@ asks for a stock prop.
 1. `search_polyhaven_assets {"query": "studio", "limit": 3}` and pick an id.
 2. `list_polyhaven_files {"asset_id": "<id>"}` to see what exists.
 3. `download_polyhaven_asset` with an absolute `output_dir` inside the project
-   bound by `meshy-dcc start-instance`. For a standalone script invocation,
+   bound at launch or recorded in the instance registry. For a standalone script invocation,
    set `MESHY_DCC_START_PROJECT` to the existing project directory before running it.
    - HDRI: `"file_type": "hdr"` (or `exr`) and a resolution such as `"1k"` or `"2k"`;
    - texture set or model: `"file_type": "gltf"` (or `blend`, `fbx`, `usd`); the

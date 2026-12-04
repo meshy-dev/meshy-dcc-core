@@ -17,6 +17,7 @@ this module supplies its executor closure and dispatcher protocol.
 from __future__ import annotations
 
 import collections.abc
+from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field
 import importlib.machinery
@@ -58,6 +59,14 @@ from meshy_dcc_core.script_execution import FileBackedScriptExecutionParams
 from meshy_dcc_core.script_execution import normalize_file_backed_script_execution_params
 
 logger = logging.getLogger(__name__)
+
+_REGISTERED_PROJECT: ContextVar[str | None] = ContextVar("meshy_dcc_registered_project", default=None)
+
+
+def current_registered_project() -> str | None:
+    """Return the server-verified project binding for the current skill script."""
+    return _REGISTERED_PROJECT.get()
+
 
 _SCRIPT_PACKAGE_LOCK = threading.RLock()
 _SCRIPT_PACKAGE_CONDITION = threading.Condition(_SCRIPT_PACKAGE_LOCK)
@@ -376,6 +385,7 @@ class HostExecutionBridge:
         job_id: str | None = None,
         cancel_token: Any | None = None,
         trusted_adapter_scope: Mapping[str, Any] | None = None,
+        registered_project: str | None = None,
     ) -> Any:
         """Execute a skill script using the same bridge as direct callables."""
         effective_params = dict(params)
@@ -386,6 +396,15 @@ class HostExecutionBridge:
         if generation is None:
             return self._shutdown_error()
         script_admission = self._remember_script_dir(script_path)
+        runner = self._script_runner(generation, script_admission)
+
+        def run_script(path: str, arguments: Mapping[str, Any]) -> Any:
+            project_token = _REGISTERED_PROJECT.set(registered_project)
+            try:
+                return runner(path, arguments)
+            finally:
+                _REGISTERED_PROJECT.reset(project_token)
+
         resolved_job_id = job_id or getattr(cancel_token, "job_id", None)
         resolved_action = _resolve_sandbox_action_name(action_name, script_path)
         if self.sandbox_context is not None:
@@ -400,11 +419,10 @@ class HostExecutionBridge:
                 job_strategy=job_strategy,
                 job_id=resolved_job_id,
                 cancel_token=cancel_token,
-                admission_generation=generation,
-                script_admission=script_admission,
+                runner=run_script,
             )
         return self.dispatch_callable(
-            self._script_runner(generation, script_admission),
+            run_script,
             script_path,
             effective_params,
             action_name=action_name,
@@ -551,8 +569,7 @@ class HostExecutionBridge:
         job_strategy: str,
         job_id: str | None,
         cancel_token: Any | None,
-        admission_generation: int,
-        script_admission: tuple[str, int] | None,
+        runner: Callable[[str, Mapping[str, Any]], Any],
     ) -> Any:
         """Run a skill script inside :class:`SandboxContext` when configured."""
         context = self.execution_context(
@@ -569,7 +586,7 @@ class HostExecutionBridge:
 
         def _sandbox_handler(_params: Mapping[str, Any]) -> Any:
             return self._dispatch_raw(
-                self._script_runner(admission_generation, script_admission),
+                runner,
                 (script_path, _params),
                 {},
                 context,
@@ -601,6 +618,7 @@ class HostExecutionBridge:
             job_id: str | None = None,
             cancel_token: Any | None = None,
             trusted_adapter_scope: Mapping[str, Any] | None = None,
+            registered_project: str | None = None,
         ) -> Any:
             return self.execute_script(
                 script_path,
@@ -614,6 +632,7 @@ class HostExecutionBridge:
                 job_id=job_id,
                 cancel_token=cancel_token,
                 trusted_adapter_scope=trusted_adapter_scope,
+                registered_project=registered_project,
             )
 
         return _executor
