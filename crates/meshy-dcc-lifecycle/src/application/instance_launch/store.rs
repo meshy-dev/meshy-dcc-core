@@ -197,9 +197,9 @@ impl LifecycleStore {
                 return Ok(None);
             }
         };
-        Self::find_owned_in(&index, dcc_type, project, |id| {
-            Ok(Self::load_transition(dir, id))
-        })
+        // This store's copy of a record wins: a late registration may have
+        // added the instance id to it.
+        Self::find_owned_in(&index, dcc_type, project, |id| self.load(id))
     }
 
     fn find_owned_in(
@@ -456,6 +456,41 @@ mod tests {
             "new-op"
         );
         assert_eq!(snapshot(&legacy_records), legacy_before);
+    }
+
+    /// The transition registry's index binds the project, and a late
+    /// registration added the instance id to the record saved here: the
+    /// binding resolves to that record, not to the older copy without an id.
+    #[test]
+    fn transition_bindings_resolve_to_the_record_saved_here() {
+        let primary = tempfile::tempdir().unwrap();
+        let legacy = tempfile::tempdir().unwrap();
+        let legacy_records = legacy.path().join(LIFECYCLE_DIR_NAME);
+        let project = primary.path().join("Scene");
+        LifecycleStore {
+            dir: legacy_records.clone(),
+            fallback_dir: None,
+        }
+        .save(&operation("old-op", "unity", &project))
+        .unwrap();
+        let store = LifecycleStore {
+            dir: primary.path().join(LIFECYCLE_DIR_NAME),
+            fallback_dir: Some(legacy_records),
+        };
+        let instance_id = uuid::Uuid::new_v4().to_string();
+        assert!(
+            store
+                .modify("old-op", |operation| {
+                    operation.instance_id = Some(instance_id.clone());
+                    Ok(true)
+                })
+                .unwrap()
+        );
+
+        let loaded = store.load("old-op").unwrap().unwrap();
+        let owned = store.find_owned("unity", &project).unwrap().unwrap();
+        assert_eq!(loaded.instance_id.as_deref(), Some(instance_id.as_str()));
+        assert_eq!(owned.instance_id, loaded.instance_id);
     }
 
     /// Unreadable records an older CLI left in the transition registry are
