@@ -14,8 +14,22 @@ one version line.
   (`$TMPDIR/meshy-dcc-registry`) and never write to it: instances, launch
   plans, `start-instance` records, stop markers and the gateway pidfile and
   sentinel. The new registry's copy of an instance wins, and an unreadable
-  record in the old registry is skipped. `doctor` shows how many running
-  instances still register there, with a hint to update their connector.
+  record in the old registry is skipped. The old registry is read only when it
+  belongs to the current user: on Unix the directory and each file read from
+  it must be owned by the current user and not writable by the group or
+  others; on Windows it must be under the user's profile. Otherwise it is
+  ignored with a warning. `doctor` shows how many running instances still
+  register there, with a hint to update their connector.
+- When the CLI starts or reuses the gateway and finds one an earlier release
+  started, which reads only the old registry, it restarts that gateway if no
+  host is registered in either registry, the gateway reports idle and its
+  process listens on the gateway port. Otherwise the command says that hosts
+  started now appear in `meshy-dcc list` only after `meshy-dcc gateway
+  restart`, and its JSON output includes `gateway_restart_pending` with the
+  reason.
+- `acquire_dcc_instance` and `release_dcc_instance` answer
+  `instance_in_previous_registry` for an instance only the old registry
+  lists, which the gateway reads but does not lease.
 
 ### Fixed
 
@@ -27,9 +41,11 @@ one version line.
   error that names `MESHY_DCC_REGISTRY_DIR`. `start-instance` passes its
   registry to the host as `MESHY_DCC_REGISTRY_DIR`, so connectors built on
   older releases register where the CLI waits.
-
-### Fixed
-
+- `doctor` and the `gateway` commands use their `--registry-dir` (and the
+  gateway daemon `MESHY_DCC_REGISTRY_DIR`) even when the default registry
+  cannot be placed.
+- `gateway stop` and `restart` stop a gateway found through the old registry
+  only when its process listens on the gateway port.
 - Status and diagnostic commands leave staged updates in place, including
   when they start a CLI helper or gateway. A later command that needs the
   gateway can restart it to pick up the update when no hosts are live or
