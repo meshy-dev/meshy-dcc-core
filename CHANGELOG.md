@@ -3,78 +3,24 @@
 Meshy DCC Core release notes. Crates, the Python wheel and the product share
 one version line.
 
-## Unreleased
+## 0.3.0 (2026-12-05)
 
 ### Added
 
+- OpenUSD, TouchDesigner and SketchUp are registered: the Connectors page
+  shows them, and the bundled agent skill covers all three. They become
+  installable when their connectors are published.
 - The bundled `polyhaven-assets` skill can search Poly Haven, list available
   files, and download CC0 HDRIs, textures, and models.
-- While connectors move to the new registry location (see Fixed), the CLI
-  and gateway also read the temp-dir registry earlier releases used
-  (`$TMPDIR/meshy-dcc-registry`) and never write to it: instances, launch
-  plans, `start-instance` records, stop markers and the gateway pidfile and
-  sentinel. The new registry's copy of an instance wins, and an unreadable
-  record in the old registry is skipped. The old registry is read only when it
-  belongs to the current user: on Unix the directory and each file read from
-  it must be owned by the current user and not writable by the group or
-  others; on Windows it must be under the user's profile. Otherwise it is
-  ignored with a warning. On Unix each file there is opened one directory at
-  a time without following symlinks below the registry, checked through the
-  open handle and read from it, so a launch plan is never checked at one path
-  and then opened again. `doctor` shows how many running instances still
-  register there, with a hint to update their connector.
-- When the CLI reuses a gateway an earlier release started, which reads only
-  the old registry, it leaves that gateway running and says that hosts started
-  now appear in `meshy-dcc list` only after `meshy-dcc gateway restart`. Its
-  JSON output includes `gateway_restart_pending` with reason
-  `legacy_registry_gateway`. Gateways of this release mark their sentinel with
-  `registry_transition_reads`, so one started with the old registry as its
-  own is not mistaken for an earlier one.
-- `acquire_dcc_instance` and `release_dcc_instance` answer
-  `instance_in_previous_registry` for an instance only the old registry
-  lists, which the gateway reads but does not lease.
-
-### Changed
-
-- Usage statistics now go to one analytics service.
-
-### Fixed
-
-- The instance registry no longer lives in the temp directory, which differs
-  between an agent's shell and a desktop-launched app, so the CLI could miss a
-  running app. Without `MESHY_DCC_REGISTRY_DIR`, the CLI, gateway, server,
-  sidecar and Python runtime all use `$MESHY_DCC_DATA_DIR/registry`, else
-  `~/.meshy-dcc/registry`; a relative home or data root is refused with an
-  error that names `MESHY_DCC_REGISTRY_DIR`. `start-instance` passes its
-  registry to the host as `MESHY_DCC_REGISTRY_DIR`, so connectors built on
-  older releases register where the CLI waits.
-- `doctor` and the `gateway` commands use their `--registry-dir` (and the
-  gateway daemon `MESHY_DCC_REGISTRY_DIR`) even when the default registry
-  cannot be placed.
-- `gateway stop` and `restart` stop a gateway found through the old registry
-  only when its process listens on the gateway port.
-- Status and diagnostic commands leave staged updates in place, including
-  when they start a CLI helper or gateway. A later command that needs the
-  gateway can restart it to pick up the update when no hosts are live or
-  starting and no calls, jobs, lifecycle operations or admin writes are in
-  progress. When website imports are enabled, running imports and those
-  awaiting user action also defer the restart. If the gateway is busy or its
-  activity cannot be confirmed, the command leaves it running and prints a
-  restart hint. Successful JSON output can include `gateway_restart_pending`.
-- Local `meshy-dcc list` falls back to a read-only registry snapshot when
-  the registry cannot be written. Slow registry-lock waits produce at most
-  one warning per minute per directory, with a count of suppressed warnings.
-- A symlinked `meshy-dcc` finds the gateway and companion components beside
-  the real executable.
-- On Linux and macOS, a Maya `maya.bin` path recommends the adjacent `mayapy`
-  interpreter. On Windows, `DccLauncher` starts DCC processes without opening
-  a console window.
-- Usage statistics no longer count ordinary tool errors as timeouts.
-
-## 0.3.0 (unreleased)
-
-### Added
-
+- During upgrades, Core can still read the old registry
+  (`$TMPDIR/meshy-dcc-registry`). On Unix, the directory and records must belong
+  to the current user, with write access restricted to that user. On Windows,
+  the directory must be under the user's profile. Core skips unreadable records,
+  gives precedence to the new registry, and never writes to the old one.
+  `meshy-dcc doctor` counts running instances that still register there and
+  suggests updating their connectors.
+- The `acquire_dcc_instance` and `release_dcc_instance` MCP tools return
+  `instance_in_previous_registry` for instances found only in the old registry.
 - Send to a DCC app from the Meshy website. The gateway serves a separate
   `/webapp/v1` surface for the Meshy website only (exact Meshy origins, CORS
   preflight), on its loopback address only, never on a LAN listener: it lists
@@ -140,9 +86,40 @@ one version line.
   an earlier install started) onto the version just installed.
 - The `meshy_dcc_core` wheel requires `meshy-dcc-server` 0.3.x, the server of
   the same release.
+- Usage statistics now go to one analytics service.
 
 ### Fixed
 
+- The instance registry now defaults to `~/.meshy-dcc/registry`, or
+  `$MESHY_DCC_DATA_DIR/registry` when set. Desktop-launched apps and agents
+  now use the same registry. `MESHY_DCC_REGISTRY_DIR` still overrides the
+  default, and `start-instance` passes the selected directory to older
+  connectors. If Core cannot resolve the default directory, set
+  `MESHY_DCC_REGISTRY_DIR` to an absolute path. `doctor` and `gateway` also
+  accept `--registry-dir`.
+- If a gateway from an earlier release is still running after the upgrade, run
+  `meshy-dcc gateway restart` once so it can see instances in the new registry.
+  The CLI leaves the old gateway running and can report
+  `gateway_restart_pending` with the reason `legacy_registry_gateway` in JSON.
+  When stopping or restarting a gateway found in the old registry, the CLI
+  checks that the recorded process is listening on the gateway port.
+- Status and diagnostic commands leave staged updates in place, including
+  when they start a CLI helper or gateway. A later command that needs the
+  gateway can restart it to pick up the update when no hosts are live or
+  starting and no calls, jobs, lifecycle operations or admin writes are in
+  progress. When website imports are enabled, running imports and those
+  awaiting user action also defer the restart. If the gateway is busy or its
+  activity cannot be confirmed, the command leaves it running and prints a
+  restart hint. Successful JSON output can include `gateway_restart_pending`.
+- Local `meshy-dcc list` falls back to a read-only registry snapshot when
+  the registry cannot be written. Slow registry-lock waits produce at most
+  one warning per minute per directory, with a count of suppressed warnings.
+- A symlinked `meshy-dcc` finds the gateway and companion components beside
+  the real executable.
+- On Linux and macOS, a Maya `maya.bin` path recommends the adjacent `mayapy`
+  interpreter. On Windows, `DccLauncher` starts DCC processes without opening
+  a console window.
+- Usage statistics no longer count ordinary tool errors as timeouts.
 - `install.sh` makes a relative `--install-dir` or `MESHY_DCC_INSTALL_DIR`,
   and a leading `~`, absolute before adding it to PATH, so the line works from
   any folder; a trailing `/` no longer hides that the folder is already on
