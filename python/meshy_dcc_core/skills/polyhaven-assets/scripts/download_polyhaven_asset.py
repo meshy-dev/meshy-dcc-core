@@ -14,6 +14,7 @@ import _polyhaven as polyhaven
 from meshy_dcc_core.asset_import import AssetAttribution
 from meshy_dcc_core.asset_import import AssetDescriptor
 from meshy_dcc_core.asset_import import AssetFileVariant
+from meshy_dcc_core.asset_import import AssetFormat
 from meshy_dcc_core.skill import skill_entry
 from meshy_dcc_core.skill import skill_error
 from meshy_dcc_core.skill import skill_exception
@@ -24,12 +25,13 @@ _KEY = re.compile(r"[A-Za-z0-9_]{1,32}")
 
 def asset_descriptor(asset_id: str, local_path: str, dependencies: List[str]) -> Dict[str, Any]:
     """Build a validated CC0 descriptor for a downloaded Poly Haven file."""
+    suffix = Path(local_path).suffix.lstrip(".").lower()
     descriptor = AssetDescriptor(
         asset_id=f"polyhaven:{asset_id}",
         variants=[
             AssetFileVariant(
                 local_path=local_path,
-                format=Path(local_path).suffix.lstrip(".").lower() or "unknown",
+                format=AssetFormat.USD if suffix in {"usda", "usdc"} else suffix or AssetFormat.UNKNOWN,
                 preferred=True,
             )
         ],

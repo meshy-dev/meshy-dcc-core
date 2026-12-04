@@ -321,6 +321,14 @@ def test_descriptor_carries_cc0_attribution_and_dependencies() -> None:
     assert descriptor["extra"]["dependencies"] == ["/assets/chair.bin"]
 
 
+@pytest.mark.parametrize("suffix", ["usd", "usda", "usdc"])
+def test_usd_descriptor_uses_the_stable_format_hint(suffix) -> None:
+    path = f"/assets/chair.{suffix}"
+    descriptor = load_script("download_polyhaven_asset").asset_descriptor("ArmChair_01", path, [])
+
+    assert descriptor["variants"][0] == {"local_path": path, "format": "usd", "preferred": True}
+
+
 def test_download_hdri_writes_the_file_and_returns_a_valid_descriptor(polyhaven, tmp_path) -> None:
     polyhaven.add_json(f"{API}/files/studio_small_09", _hdri_files())
     polyhaven.add(HDR_URL, HDR_BYTES)
