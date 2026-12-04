@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import time
 from time import monotonic
 from typing import Any
@@ -270,6 +271,61 @@ def _remaining_download_time(deadline: float) -> float:
     return remaining
 
 
+class _DownloadDirectory:
+    def __init__(self, path: Path, stack: contextlib.ExitStack) -> None:
+        self.path = path
+        self.identity = self._identity()
+        self.fd: Optional[int] = None
+        if {os.rename, os.stat, os.unlink} <= os.supports_dir_fd:
+            # Keep a cleanup handle in case the verified directory is moved.
+            self.fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, self.fd)
+            opened = os.fstat(self.fd)
+            if (opened.st_dev, opened.st_ino) != self.identity:
+                raise RefusedRequest("Download directory changed during validation")
+
+    def _identity(self) -> Tuple[int, int]:
+        info = self.path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or self.path.resolve(strict=True) != self.path:
+            raise RefusedRequest("Download directory is no longer a canonical directory")
+        return info.st_dev, info.st_ino
+
+    def check(self) -> None:
+        try:
+            if self._identity() == self.identity:
+                return
+        except (OSError, RuntimeError) as exc:
+            raise RefusedRequest("Download directory changed before writing") from exc
+        raise RefusedRequest("Download directory changed before writing")
+
+    def remove(self, path: Path) -> None:
+        with contextlib.suppress(FileNotFoundError):
+            if self.fd is not None:
+                os.unlink(path.name, dir_fd=self.fd)
+            else:
+                self.check()
+                path.unlink()
+
+    def restore(self, backup: Path, target: Path) -> None:
+        with contextlib.suppress(FileNotFoundError):
+            if self.fd is not None:
+                os.rename(backup.name, target.name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+            else:
+                self.check()
+                backup.replace(target)
+
+    def has_partial(self, part: Path) -> bool:
+        try:
+            if self.fd is not None:
+                os.stat(part.name, dir_fd=self.fd, follow_symlinks=False)
+            else:
+                self.check()
+                part.lstat()
+        except FileNotFoundError:
+            return False
+        return True
+
+
 class DownloadBatch:
     """Download several files into one directory, all or nothing.
 
@@ -309,58 +365,86 @@ class DownloadBatch:
 
     def run(self) -> Tuple[List[str], int]:
         """Download every added file; return the final paths and the bytes written."""
-        created_dirs: List[Path] = []
+        created_dirs: Dict[Path, os.stat_result] = {}
         staged: List[Tuple[Path, Path]] = []
         backups: Dict[Path, Path] = {}
         installing: List[Tuple[Path, Path]] = []
+        directories: Dict[Path, _DownloadDirectory] = {}
+        handles = contextlib.ExitStack()
         try:
             _remaining_download_time(self._deadline)
             base = self._prepare_output_dir(created_dirs)
-            targets = [self._target(base, parts, created_dirs) for _url, parts, _size in self._entries]
+            targets = []
+            for _url, parts, _size in self._entries:
+                target = self._target(base, parts, created_dirs)
+                if target.parent not in directories:
+                    directories[target.parent] = _DownloadDirectory(target.parent, handles)
+                targets.append(target)
             for target in targets:
+                directories[target.parent].check()
                 _sweep_stale_partials(target)
             total = 0
             for (url, _parts, _size), target in zip(self._entries, targets):
                 limit = min(MAX_FILE_BYTES, MAX_TOTAL_DOWNLOAD_BYTES - total)
-                part, written = _stream_to_partial(url, target, limit, self._deadline)
+                part, written = _stream_to_partial(url, target, limit, self._deadline, directories[target.parent])
                 staged.append((part, target))
                 total += written
             for part, target in staged:
                 _remaining_download_time(self._deadline)
+                directory = directories[target.parent]
                 self._check_target(target)
                 if target.exists():
                     backup = target.parent / f"{PARTIAL_PREFIX}{secrets.token_hex(8)}{BACKUP_SUFFIX}"
+                    directory.check()
                     backups[target] = backup
                     target.replace(backup)
                 _remaining_download_time(self._deadline)
+                # A malicious local process with write access can still race this check and rename.
+                directory.check()
                 installing.append((part, target))
                 part.replace(target)
+            for directory in directories.values():
+                directory.check()
             _remaining_download_time(self._deadline)
         except BaseException:
+            for target, backup in backups.items():
+                try:
+                    directories[target.parent].restore(backup, target)
+                except (OSError, RefusedRequest) as exc:
+                    logger.warning("Could not restore Poly Haven backup %s (%s)", backup.name, type(exc).__name__)
             for part, target in reversed(installing):
                 # A rename can complete before Python delivers an interrupt.
-                if target not in backups and not part.exists():
-                    _unlink_quietly(target)
-            for target, backup in backups.items():
-                with contextlib.suppress(OSError):
-                    backup.replace(target)
+                with contextlib.suppress(OSError, RefusedRequest):
+                    directory = directories[target.parent]
+                    if target not in backups and not directory.has_partial(part):
+                        directory.remove(target)
             for part, _target in staged:
-                _unlink_quietly(part)
+                with contextlib.suppress(OSError, RefusedRequest):
+                    directories[part.parent].remove(part)
             for directory in reversed(created_dirs):
-                with contextlib.suppress(OSError):
-                    directory.rmdir()
+                with contextlib.suppress(OSError, RuntimeError):
+                    if directory.resolve(strict=True) == directory and os.path.samestat(
+                        directory.lstat(), created_dirs[directory]
+                    ):
+                        directory.rmdir()
             raise
-        for backup in backups.values():
-            try:
-                _unlink_quietly(backup)
-            except OSError as exc:
-                logger.warning("Could not remove obsolete Poly Haven backup %s (%s)", backup.name, type(exc).__name__)
-        return [str(target) for target in targets], total
+        else:
+            for backup in backups.values():
+                try:
+                    directories[backup.parent].check()
+                    _unlink_quietly(backup)
+                except (OSError, RefusedRequest) as exc:
+                    logger.warning(
+                        "Could not remove obsolete Poly Haven backup %s (%s)", backup.name, type(exc).__name__
+                    )
+            return [str(target) for target in targets], total
+        finally:
+            handles.close()
 
-    def _prepare_output_dir(self, created_dirs: List[Path]) -> Path:
+    def _prepare_output_dir(self, created_dirs: Dict[Path, os.stat_result]) -> Path:
         path = self.output_dir
-        if path.is_symlink():
-            raise RefusedRequest("output_dir must not be a symbolic link")
+        if path.resolve() != path or path.is_symlink():
+            raise RefusedRequest("output_dir changed before preparing the download")
         missing = []
         probe = path
         while not probe.exists() and not probe.is_symlink() and probe.parent != probe:
@@ -370,12 +454,12 @@ class DownloadBatch:
             raise RefusedRequest(f"{probe} is not a directory")
         for directory in reversed(missing):
             directory.mkdir()
-            created_dirs.append(directory)
+            created_dirs[directory] = directory.lstat()
         if not path.is_dir():
             raise RefusedRequest("output_dir is not a directory")
-        return path.resolve()
+        return path
 
-    def _target(self, base: Path, parts: Tuple[str, ...], created_dirs: List[Path]) -> Path:
+    def _target(self, base: Path, parts: Tuple[str, ...], created_dirs: Dict[Path, os.stat_result]) -> Path:
         directory = base
         for part in parts[:-1]:
             directory = directory / part
@@ -383,7 +467,7 @@ class DownloadBatch:
                 raise RefusedRequest(f"{directory} is a symbolic link")
             if not directory.exists():
                 directory.mkdir()
-                created_dirs.append(directory)
+                created_dirs[directory] = directory.lstat()
             elif not directory.is_dir():
                 raise RefusedRequest(f"{directory} is not a directory")
         target = directory / parts[-1]
@@ -421,15 +505,19 @@ def _sweep_stale_partials(target: Path) -> None:
                 part.unlink()
 
 
-def _stream_to_partial(url: str, target: Path, limit: int, deadline: float) -> Tuple[Path, int]:
+def _stream_to_partial(
+    url: str, target: Path, limit: int, deadline: float, directory: _DownloadDirectory
+) -> Tuple[Path, int]:
     """Stream ``url`` into a new ``.part`` file beside ``target``; return it and its size."""
     with _open(url, ALLOWED_DOWNLOAD_HOSTS, _remaining_download_time(deadline)) as response:
         _remaining_download_time(deadline)
         expected = _refuse_if_declared_too_large(response, limit, target.name)
         part = target.parent / f"{_partial_prefix(target)}{secrets.token_hex(8)}{PARTIAL_SUFFIX}"
+        directory.check()
+        handle = part.open("xb")
         try:
             written = 0
-            with part.open("xb") as handle:
+            with handle:
                 while True:
                     chunk = response.read(DOWNLOAD_CHUNK_BYTES)
                     _remaining_download_time(deadline)
@@ -442,6 +530,7 @@ def _stream_to_partial(url: str, target: Path, limit: int, deadline: float) -> T
             if expected is not None and written != expected:
                 raise OSError(f"Incomplete download of {target.name}: {written} of {expected} bytes")
         except BaseException:
-            _unlink_quietly(part)
+            with contextlib.suppress(OSError, RefusedRequest):
+                directory.remove(part)
             raise
     return part, written

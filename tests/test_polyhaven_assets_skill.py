@@ -1033,6 +1033,37 @@ def test_an_interrupt_mid_stream_still_cleans_up(polyhaven, tmp_path) -> None:
     assert _tree(tmp_path) == []
 
 
+def test_parent_replacement_aborts_commit_and_preserves_replacement_directory(polyhaven, tmp_path, monkeypatch) -> None:
+    _serve_model(polyhaven)
+    textures = tmp_path / "textures"
+    textures.mkdir()
+    original_parent = tmp_path / "moved-textures"
+    stream = polyhaven.routes[DIFF_URL]["body"]
+    read = stream.read
+
+    def read_after_move(size):
+        if stream.reads == 0:
+            textures.rename(original_parent)
+            textures.mkdir()
+            (textures / "keep.txt").write_bytes(b"unrelated")
+        return read(size)
+
+    monkeypatch.setattr(stream, "read", read_after_move)
+    result = load_script("download_polyhaven_asset").main(
+        asset_id="Barrel_01", output_dir=str(tmp_path), resolution="1k"
+    )
+
+    _assert_failed(result)
+    assert result["error"] == "download-refused"
+    assert "changed before writing" in result["context"]["reason"]
+    assert _tree(textures) == ["keep.txt"]
+    assert not (tmp_path / "Barrel_01_1k.gltf").exists()
+    assert not (tmp_path / "Barrel_01.bin").exists()
+    assert list(tmp_path.glob(".polyhaven-*.part")) == []
+    if {os.rename, os.stat, os.unlink} <= os.supports_dir_fd:
+        assert _tree(original_parent) == []
+
+
 @pytest.mark.parametrize("stop", ["cancel", "deadline"])
 def test_download_checks_for_stop_after_a_blocking_read(polyhaven, tmp_path, monkeypatch, stop) -> None:
     polyhaven.add_json(f"{API}/files/studio_small_09", _hdri_files())
