@@ -49,7 +49,9 @@ asks for a stock prop.
 
 1. `search_polyhaven_assets {"query": "studio", "limit": 3}` and pick an id.
 2. `list_polyhaven_files {"asset_id": "<id>"}` to see what exists.
-3. `download_polyhaven_asset` with an absolute `output_dir` inside the user's project:
+3. `download_polyhaven_asset` with an absolute `output_dir` inside the project
+   bound by `meshy-dcc start-instance`. For a standalone script invocation,
+   set `MESHY_DCC_START_PROJECT` to the existing project directory before running it.
    - HDRI: `"file_type": "hdr"` (or `exr`) and a resolution such as `"1k"` or `"2k"`;
    - texture set or model: `"file_type": "gltf"` (or `blend`, `fbx`, `usd`); the
      referenced textures land under the same directory, at the relative paths the
@@ -79,7 +81,8 @@ retry with a lower resolution or download independent assets in separate jobs.
   same targets removes its matching `.part` files left untouched for ten minutes,
   even with `overwrite` off. Partials without a target-specific name are kept.
 - Existing files are never replaced unless `overwrite` is true; symbolic links are
-  never replaced. `output_dir` must be absolute and must not contain `..`.
+  never replaced. `output_dir` must be absolute, must not contain `..`, and must
+  resolve inside the bound project.
 
 ## License
 

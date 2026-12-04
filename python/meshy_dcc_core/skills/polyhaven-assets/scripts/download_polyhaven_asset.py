@@ -57,7 +57,7 @@ def _refused(exc: Exception) -> Dict[str, Any]:
         "download-refused",
         prompt=str(exc),
         possible_solutions=[
-            "Use an asset id from search_polyhaven_assets and an absolute output_dir.",
+            "Use an asset id from search_polyhaven_assets and an absolute output_dir in the bound project.",
             "Pick a smaller resolution if the file or the dependencies exceed the size limits.",
             "Pass overwrite=true only to replace files this skill downloaded before.",
         ],

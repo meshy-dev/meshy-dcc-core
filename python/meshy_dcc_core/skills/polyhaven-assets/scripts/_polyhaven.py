@@ -29,6 +29,7 @@ import urllib.parse
 import urllib.request
 
 from meshy_dcc_core.cancellation import check_cancelled
+from meshy_dcc_core.constants import ENV_START_PROJECT
 
 logger = logging.getLogger(__name__)
 
@@ -231,7 +232,7 @@ def downloadable_files(data: Any) -> Dict[str, List[str]]:
 
 
 def validate_output_dir(output_dir: Any) -> Path:
-    """Check ``output_dir`` without touching the file system."""
+    """Resolve ``output_dir`` inside the project selected at process launch."""
     if not isinstance(output_dir, str) or not output_dir.strip():
         raise RefusedRequest("output_dir must be a non-empty path")
     if "\x00" in output_dir:
@@ -241,7 +242,19 @@ def validate_output_dir(output_dir: Any) -> Path:
         raise RefusedRequest("output_dir must be an absolute path")
     if ".." in path.parts:
         raise RefusedRequest("output_dir must not contain '..'")
-    return path
+    project = Path(os.environ.get(ENV_START_PROJECT, ""))
+    if not project.is_absolute() or not project.is_dir():
+        raise RefusedRequest("Download requires an instance bound to an existing project directory")
+    if path.is_symlink():
+        raise RefusedRequest("output_dir must not be a symbolic link")
+    try:
+        root = project.resolve(strict=True)
+        resolved = path.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise RefusedRequest("Could not resolve the project and output directories") from exc
+    if resolved != root and root not in resolved.parents:
+        raise RefusedRequest("output_dir resolves outside the project directory")
+    return resolved
 
 
 def _unlink_quietly(path: Path) -> None:

@@ -95,7 +95,7 @@ tools:
         output_dir:
           type: string
           minLength: 1
-          description: Absolute directory to download into; created if missing, never a symbolic link.
+          description: Absolute directory in the bound project; created if missing, never a symbolic link.
         file_type:
           type: string
           default: "gltf"

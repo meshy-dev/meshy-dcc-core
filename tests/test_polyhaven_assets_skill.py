@@ -31,6 +31,7 @@ from meshy_dcc_core.asset_import import AssetDescriptor
 from meshy_dcc_core.cancellation import CancelToken
 from meshy_dcc_core.cancellation import reset_cancel_token
 from meshy_dcc_core.cancellation import set_cancel_token
+from meshy_dcc_core.constants import ENV_START_PROJECT
 
 SKILLS_ROOT = Path(__file__).resolve().parents[1] / "python" / "meshy_dcc_core" / "skills"
 SKILL_DIR = SKILLS_ROOT / "polyhaven-assets"
@@ -165,6 +166,11 @@ def polyhaven(monkeypatch) -> FakePolyHaven:
     # urlopen() caches its opener, with the handler methods bound when it was built.
     monkeypatch.setattr(urllib.request, "_opener", None)
     return fake
+
+
+@pytest.fixture(autouse=True)
+def bind_test_project(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv(ENV_START_PROJECT, str(tmp_path))
 
 
 def _hdri_files(url: str = HDR_URL, size: int | None = None) -> dict[str, Any]:
@@ -678,6 +684,35 @@ def test_output_dir_that_is_a_symlink_is_refused(polyhaven, tmp_path) -> None:
 
     _assert_failed(result)
     assert _tree(real) == []
+
+
+def test_output_dir_ancestor_cannot_redirect_outside_the_bound_project(polyhaven, tmp_path, monkeypatch) -> None:
+    project = tmp_path / "project"
+    outside = tmp_path / "outside"
+    project.mkdir()
+    outside.mkdir()
+    (project / "linked").symlink_to(outside, target_is_directory=True)
+    monkeypatch.setenv(ENV_START_PROJECT, str(project))
+    _serve_model(polyhaven)
+
+    result = load_script("download_polyhaven_asset").main(
+        asset_id="Barrel_01", output_dir=str(project / "linked" / "assets"), resolution="1k"
+    )
+
+    _assert_failed(result)
+    assert result["error"] == "download-refused"
+    assert polyhaven.requests == []
+    assert _tree(outside) == []
+
+
+def test_download_requires_a_process_bound_to_a_project(polyhaven, tmp_path, monkeypatch) -> None:
+    monkeypatch.delenv(ENV_START_PROJECT)
+
+    result = load_script("download_polyhaven_asset").main(asset_id="Barrel_01", output_dir=str(tmp_path))
+
+    _assert_failed(result)
+    assert result["error"] == "download-refused"
+    assert polyhaven.requests == []
 
 
 def test_a_symlinked_intermediate_directory_is_refused(polyhaven, tmp_path) -> None:
