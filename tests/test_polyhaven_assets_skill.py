@@ -752,16 +752,22 @@ def test_a_failed_overwrite_restores_every_replaced_file(polyhaven, tmp_path, mo
 def test_stale_partial_files_from_a_killed_call_are_swept(polyhaven, tmp_path) -> None:
     _serve_model(polyhaven)
     (tmp_path / "textures").mkdir()
-    stale = [tmp_path / ".polyhaven-0123456789abcdef.part", tmp_path / "textures" / ".polyhaven-feedfacecafebeef.part"]
-    fresh = tmp_path / ".polyhaven-aaaaaaaaaaaaaaaa.part"
-    for path in [*stale, fresh]:
+    prefix = load_script("_polyhaven")._partial_prefix
+    model = tmp_path / "Barrel_01_1k.gltf"
+    texture = tmp_path / "textures" / "Barrel_01_diff_1k.jpg"
+    stale = [target.with_name(f"{prefix(target)}0123456789abcdef.part") for target in (model, texture)]
+    fresh = model.with_name(f"{prefix(model)}aaaaaaaaaaaaaaaa.part")
+    unrelated = [
+        tmp_path / ".polyhaven-notes.part",
+        tmp_path / ".polyhaven-0123456789abcdef.part",
+        tmp_path / f"{prefix(model)}not-a-random-id.part",
+        tmp_path / f"{prefix(tmp_path / 'other.gltf')}0123456789abcdef.part",
+    ]
+    for path in [*stale, fresh, *unrelated]:
         path.write_bytes(b"partial")
     old = time.time() - 3600
-    for path in stale:
+    for path in [*stale, *unrelated]:
         os.utime(path, (old, old))
-    unrelated = tmp_path / ".polyhaven-notes.txt"
-    unrelated.write_text("keep", encoding="utf-8")
-    os.utime(unrelated, (old, old))
 
     result = load_script("download_polyhaven_asset").main(
         asset_id="Barrel_01", output_dir=str(tmp_path), resolution="1k"
@@ -770,7 +776,7 @@ def test_stale_partial_files_from_a_killed_call_are_swept(polyhaven, tmp_path) -
     assert result["success"] is True, result
     assert not any(path.exists() for path in stale)
     assert fresh.exists()
-    assert unrelated.exists()
+    assert all(path.read_bytes() == b"partial" for path in unrelated)
 
 
 # ---------------------------------------------------------------------------

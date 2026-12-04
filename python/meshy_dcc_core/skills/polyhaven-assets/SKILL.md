@@ -74,7 +74,8 @@ Start with `1k` or `2k`; larger files take longer and may exceed the size limits
   file of the call is complete. A refused, failed, or interrupted call removes its
   temporary files and any directories it created, and puts back any file it had
   started to replace. If the process is killed outright, the next download into the
-  same directory removes `.part` files left untouched for ten minutes.
+  same targets removes its matching `.part` files left untouched for ten minutes,
+  even with `overwrite` off. Partials without a target-specific name are kept.
 - Existing files are never replaced unless `overwrite` is true; symbolic links are
   never replaced. `output_dir` must be absolute and must not contain `..`.
 

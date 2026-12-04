@@ -10,7 +10,9 @@ refused call leaves no partial or new files behind.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -286,8 +288,8 @@ class DownloadBatch:
         try:
             base = self._prepare_output_dir(created_dirs)
             targets = [self._target(base, parts, created_dirs) for _url, parts, _size in self._entries]
-            for directory in {target.parent for target in targets}:
-                _sweep_stale_partials(directory)
+            for target in targets:
+                _sweep_stale_partials(target)
             total = 0
             for (url, _parts, _size), target in zip(self._entries, targets):
                 limit = min(MAX_FILE_BYTES, MAX_TOTAL_DOWNLOAD_BYTES - total)
@@ -365,10 +367,19 @@ class DownloadBatch:
                 raise RefusedRequest(f"{target} already exists; pass overwrite=true to replace it")
 
 
-def _sweep_stale_partials(directory: Path) -> None:
-    """Remove ``.part`` files that a killed call left in ``directory``."""
+def _partial_prefix(target: Path) -> str:
+    digest = hashlib.sha256(os.fsencode(os.path.normcase(target.name))).hexdigest()
+    return f"{PARTIAL_PREFIX}{digest}-"
+
+
+def _sweep_stale_partials(target: Path) -> None:
+    """Remove only stale staging files for this target, regardless of overwrite."""
+    prefix = _partial_prefix(target)
+    partial_name = re.compile(rf"{re.escape(prefix)}[0-9a-f]{{16}}{re.escape(PARTIAL_SUFFIX)}")
     cutoff = time.time() - STALE_PARTIAL_SECS
-    for part in directory.glob(f"{PARTIAL_PREFIX}*{PARTIAL_SUFFIX}"):
+    for part in target.parent.glob(f"{prefix}*{PARTIAL_SUFFIX}"):
+        if not partial_name.fullmatch(part.name):
+            continue
         with contextlib.suppress(OSError):
             if not part.is_symlink() and part.is_file() and part.stat().st_mtime < cutoff:
                 part.unlink()
@@ -378,7 +389,7 @@ def _stream_to_partial(url: str, target: Path, limit: int) -> Tuple[Path, int]:
     """Stream ``url`` into a new ``.part`` file beside ``target``; return it and its size."""
     with _open(url, ALLOWED_DOWNLOAD_HOSTS, DOWNLOAD_TIMEOUT_SECS) as response:
         expected = _refuse_if_declared_too_large(response, limit, target.name)
-        part = target.parent / f"{PARTIAL_PREFIX}{secrets.token_hex(8)}{PARTIAL_SUFFIX}"
+        part = target.parent / f"{_partial_prefix(target)}{secrets.token_hex(8)}{PARTIAL_SUFFIX}"
         try:
             written = 0
             with part.open("xb") as handle:
