@@ -248,6 +248,14 @@ impl PendingImportStore {
         self.import_enabled
     }
 
+    pub(crate) fn has_unconfirmed(&self) -> bool {
+        let now = now_unix_secs();
+        self.import_enabled
+            && self.items.lock().iter().any(|item| {
+                item.expires_at_unix > now && item.status == PendingImportStatus::Pending
+            })
+    }
+
     /// Validate and enqueue a `meshy-dcc://import` payload.
     pub fn enqueue(
         &self,

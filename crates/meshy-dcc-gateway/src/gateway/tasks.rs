@@ -1011,6 +1011,7 @@ pub(crate) async fn start_gateway_tasks(
 
     #[cfg_attr(not(feature = "admin"), allow(unused_mut))]
     let mut gw_state = GatewayState {
+        import_activity: Default::default(),
         ingress,
         resilience,
         registry: registry.clone(),

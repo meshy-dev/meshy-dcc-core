@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
 use clap::Parser;
+use meshy_dcc_updater::leave_staged;
 use serde_json::Value;
 
 use super::output::{
@@ -53,14 +54,14 @@ use ui_control_output::compact_ui_control_result;
 
 pub(crate) use cli_args::{Command, UiControlAction, UiControlArgs};
 use cli_args::{
-    build_load_skill_request, command_has_configured_timeout_env, command_has_distinct_per_timeout,
-    endpoint_for_mcp, parse_json_object, parse_marketplace_target, parse_output_format,
-    read_batch_request, read_call_arguments, resolve_query,
+    GatewayAction, GatewayDaemonAction, build_load_skill_request,
+    command_has_configured_timeout_env, command_has_distinct_per_timeout, endpoint_for_mcp,
+    parse_json_object, parse_marketplace_target, parse_output_format, read_batch_request,
+    read_call_arguments, resolve_query,
 };
 use gateway_cmd::{ensure_gateway_for_command, run_gateway_cmd};
 
 use super::marketplace_cmd::{self, MarketplaceAction};
-#[cfg(test)]
 use super::update_cmd::UpdateAction;
 
 const DEFAULT_BASE_URL: &str = "http://127.0.0.1:19765";
@@ -140,10 +141,16 @@ pub struct Args {
 
 pub async fn run() -> anyhow::Result<()> {
     // Keep legacy staged-update quarantine before clap's --version/--help exit,
-    // while valid read-only inspections bypass all update writes.
+    // while valid status and diagnostic commands leave any staged update,
+    // legacy ones included, for the next command that acts, and ask the
+    // helpers they start to do the same.
     let parsed = Args::try_parse();
-    let inspection = matches!(&parsed, Ok(args) if is_read_only_inspection(&args.command));
-    if !inspection && apply_staged_update() {
+    let read_only = matches!(&parsed, Ok(args) if leaves_staged_update_alone(&args.command));
+    if read_only {
+        leave_staged::leave_in_place();
+    }
+    let helper = leave_staged::requested_by_parent() && is_staged_update_helper(&parsed);
+    if !read_only && !helper && apply_staged_update() {
         let error =
             meshy_dcc_updater::relaunch_current_exe(&[("MESHY_DCC_UPDATE_JUST_APPLIED", "1")]);
         anyhow::bail!("could not start the updated meshy-dcc: {error}");
@@ -166,6 +173,51 @@ fn is_read_only_inspection(command: &Command) -> bool {
             | Command::ActiveWork { .. }
             | Command::PrepareAdapter { execute: false, .. }
     )
+}
+
+/// Status and diagnostic commands that leave a staged update alone. Applying
+/// one replaces the binary and restarts it, which checking on the install must
+/// never trigger: the next command that acts (`call`, `start-instance`,
+/// `install`, `gateway start`, ...) applies it. This governs update
+/// application only. Unlike [`is_read_only_inspection`] these still run the
+/// normal command path, which may write (a local `list` evicts dead registry
+/// rows; `list` and `health` auto-start the gateway).
+fn leaves_staged_update_alone(command: &Command) -> bool {
+    is_read_only_inspection(command)
+        || matches!(
+            command,
+            Command::Doctor { .. }
+                | Command::List
+                | Command::DccTypes { .. }
+                | Command::Health
+                | Command::Gateway {
+                    action: Some(
+                        GatewayAction::Status(_)
+                            | GatewayAction::Daemon {
+                                action: GatewayDaemonAction::Status(_),
+                            }
+                    ),
+                    ..
+                }
+        )
+}
+
+/// The invocations a status or diagnostic command starts as helpers: the
+/// `--version` probe, the background update check and a gateway. Only they
+/// honour its request to leave a staged update; a command that acts applies
+/// the update even when it inherited the request (from a gateway that runs
+/// it for its update button, say).
+fn is_staged_update_helper(parsed: &Result<Args, clap::Error>) -> bool {
+    match parsed {
+        Err(error) => error.kind() == clap::error::ErrorKind::DisplayVersion,
+        Ok(args) => match &args.command {
+            Command::Gateway { action: None, .. } => true,
+            Command::Update {
+                action: UpdateAction::Check { .. },
+            } => crate::application::update::is_background_refresh(),
+            _ => false,
+        },
+    }
 }
 
 fn output_format(command: &Command, output: Option<OutputFormat>) -> Result<OutputFormat, String> {
@@ -392,7 +444,8 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
         require_gateway,
         &endpoint,
     )?;
-    if !no_auto_gateway {
+    let direct_local_list = matches!(&command, Command::List) && control.uses_direct_local();
+    if !no_auto_gateway && !direct_local_list {
         ensure_gateway_for_command(
             &base_url,
             &command,
@@ -1251,6 +1304,15 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
         !explicit_update_command,
     )?;
 
+    if !explicit_update_command
+        && !failed
+        && explicit_exit_code.unwrap_or_default() == 0
+        && let Some(notice) = gateway_ensure::pending_server_update_notice()
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert("gateway_restart_pending".into(), notice.clone());
+    }
+
     repeat_global_flags(&mut value, &global_flags);
     writer.write_data(&value)?;
     if let Some(code) = explicit_exit_code
@@ -1309,6 +1371,7 @@ async fn run_handle_url(
             &Endpoint::new(resolved_base_url),
             auto_gateway_bin,
             auto_gateway_timeout_secs,
+            true,
         )
         .await?;
     }
@@ -1498,3 +1561,7 @@ mod tests;
 #[cfg(test)]
 #[path = "cli/confirmation_timeout_tests.rs"]
 mod confirmation_timeout_tests;
+
+#[cfg(test)]
+#[path = "cli/read_only_tests.rs"]
+mod read_only_tests;

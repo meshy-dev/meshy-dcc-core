@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::body::Body;
 use axum::extract::ConnectInfo;
@@ -41,6 +42,7 @@ impl MinuteWindow {
 pub struct GatewayIngressState {
     limits: GatewayLimits,
     rate_window: Mutex<MinuteWindow>,
+    pending_admin_writes: AtomicUsize,
 }
 
 impl GatewayIngressState {
@@ -50,6 +52,7 @@ impl GatewayIngressState {
         Self {
             limits,
             rate_window: Mutex::new(MinuteWindow::new()),
+            pending_admin_writes: AtomicUsize::new(0),
         }
     }
 
@@ -63,6 +66,16 @@ impl GatewayIngressState {
     /// Return this gateway's captured ingress limits.
     pub fn limits(&self) -> &GatewayLimits {
         &self.limits
+    }
+
+    #[cfg(feature = "admin")]
+    pub(crate) fn begin_admin_write(&self) -> impl Drop + '_ {
+        self.pending_admin_writes.fetch_add(1, Ordering::Relaxed);
+        AdminWrite(&self.pending_admin_writes)
+    }
+
+    pub(crate) fn pending_admin_writes(&self) -> usize {
+        self.pending_admin_writes.load(Ordering::Relaxed)
     }
 
     fn allow_request(&self, client_ip: IpAddr) -> bool {
@@ -82,6 +95,16 @@ impl GatewayIngressState {
         }
         *count += 1;
         true
+    }
+}
+
+#[cfg(feature = "admin")]
+struct AdminWrite<'a>(&'a AtomicUsize);
+
+#[cfg(feature = "admin")]
+impl Drop for AdminWrite<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 

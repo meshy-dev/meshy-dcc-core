@@ -904,6 +904,9 @@ fn spawn_host(
 ) -> std::io::Result<std::process::Child> {
     let mut command = Command::new(&plan.argv[0]);
     meshy_dcc_gateway_ensure::remove_inherited_host_ui_target(&mut command);
+    // Belt and braces: the process launching the host already removed a
+    // staged-update request from its environment at start-up.
+    meshy_dcc_gateway_ensure::remove_inherited_staged_update_request(&mut command);
     command.args(plan.argv.iter().skip(1));
     let cwd = plan
         .cwd

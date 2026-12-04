@@ -7,7 +7,7 @@
 //! Nothing is downloaded: a binary fetched at run time and executed without
 //! verification is not worth the start-up it saves.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use serde::Serialize;
@@ -38,10 +38,9 @@ pub async fn resolve_gateway_bin(gateway_bin: Option<&PathBuf>) -> anyhow::Resul
         return Ok(found);
     }
 
-    // Layer 2: Sub-command fallback (current executable)
-    let current =
-        std::env::current_exe().context("resolving current executable for sub-command fallback")?;
-    Ok(current)
+    // Layer 2: Sub-command fallback (current executable, symlink resolved)
+    crate::application::current_exe::current_exe()
+        .context("resolving current executable for sub-command fallback")
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -87,7 +86,12 @@ pub fn diagnose_gateway_bin(gateway_bin: Option<&PathBuf>) -> GatewayBinaryDiagn
     }
 
     // The CLI runs the gateway itself.
-    binary_diagnostic("ok", "cli", std::env::current_exe().ok(), None)
+    binary_diagnostic(
+        "ok",
+        "cli",
+        crate::application::current_exe::current_exe().ok(),
+        None,
+    )
 }
 
 fn binary_diagnostic(
@@ -111,7 +115,16 @@ fn binary_diagnostic(
 }
 
 fn probe_binary_version(path: &std::path::Path) -> (Option<String>, Option<String>) {
-    match std::process::Command::new(path).arg("--version").output() {
+    // Diagnosis only: when the probed binary is this CLI, `--version` must
+    // not apply its staged update on the way.
+    let probe = std::process::Command::new(path)
+        .arg("--version")
+        .env(
+            meshy_dcc_updater::leave_staged::LEAVE_STAGED_UPDATE_ENV,
+            "1",
+        )
+        .output();
+    match probe {
         Ok(output) if output.status.success() => {
             let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
             if !text.is_empty() {
@@ -144,7 +157,14 @@ fn probe_binary_version(path: &std::path::Path) -> (Option<String>, Option<Strin
 /// Look for `meshy-dcc-server` (or `.exe` on Windows) in the same directory
 /// as the current executable.
 pub(crate) fn find_in_same_dir() -> Option<PathBuf> {
-    let current_exe = std::env::current_exe().ok()?;
+    find_beside(&std::env::current_exe().ok()?)
+}
+
+/// Look for the gateway binary beside `exe`. A symlinked launch (a Homebrew,
+/// npm or WinGet link on `PATH`) is resolved first, so the lookup happens
+/// beside the real binary, where the installer put `meshy-dcc-server`.
+fn find_beside(exe: &Path) -> Option<PathBuf> {
+    let current_exe = crate::application::current_exe::resolve(exe);
     let exe_dir = current_exe.parent()?;
     let candidate = exe_dir.join(GATEWAY_BINARY_NAME_WITH_EXT);
     if candidate.is_file() {
@@ -174,6 +194,22 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    #[test]
+    fn symlinked_cli_finds_the_gateway_beside_the_real_binary() {
+        let root = tempfile::tempdir().unwrap();
+        let Some((real_exe, link_exe)) =
+            crate::application::current_exe::symlinked_install(root.path())
+        else {
+            return;
+        };
+        let server = real_exe.with_file_name(GATEWAY_BINARY_NAME_WITH_EXT);
+        std::fs::write(&server, b"gateway").unwrap();
+
+        let found = find_beside(&link_exe).expect("gateway beside the real binary");
+        assert_eq!(found, crate::application::current_exe::resolve(&server));
+        assert_eq!(find_beside(&real_exe), Some(found));
     }
 
     #[test]

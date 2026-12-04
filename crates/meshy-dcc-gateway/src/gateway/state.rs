@@ -139,6 +139,27 @@ impl fmt::Display for ResolveInstanceError {
     }
 }
 
+/// The import stores used by the gateway's unscoped activity check.
+#[derive(Clone, Default)]
+pub struct ImportActivity {
+    pub(crate) jobs: Option<super::webapp::jobs::WebappJobStore>,
+    #[cfg(feature = "admin")]
+    pub(crate) pending: Option<Arc<super::admin::application::cloud::PendingImportStore>>,
+}
+
+impl ImportActivity {
+    pub(crate) fn is_busy(&self) -> bool {
+        let busy = self.jobs.as_ref().is_some_and(|jobs| jobs.has_unfinished());
+        #[cfg(feature = "admin")]
+        let busy = busy
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|store| store.has_unconfirmed());
+        busy
+    }
+}
+
 /// Shared state passed to every gateway axum handler.
 ///
 /// This struct owns the concrete fields; [`DiscoveryState`] / [`RoutingState`]
@@ -149,6 +170,7 @@ impl fmt::Display for ResolveInstanceError {
 pub struct GatewayState {
     pub registry: Arc<FileRegistry>,
     pub ingress: Arc<GatewayIngressState>,
+    pub import_activity: ImportActivity,
     /// Gateway-scoped outbound retry policy and per-backend circuit table.
     pub resilience: Arc<GatewayResilienceState>,
     pub http_instance_registry: Arc<parking_lot::RwLock<HttpInstanceRegistry>>,

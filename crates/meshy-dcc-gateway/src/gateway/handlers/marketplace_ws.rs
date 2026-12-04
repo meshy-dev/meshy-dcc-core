@@ -326,6 +326,12 @@ async fn handle_message(state: &MarketplaceWsState, text: &str) -> Option<String
     // Notifications: no id, no response expected.
     let is_notification = request.id.is_none();
 
+    let _write = matches!(
+        request.method.as_str(),
+        methods::INSTALL | methods::UNINSTALL | methods::SOURCES_ADD | methods::SOURCES_REMOVE
+    )
+    .then(|| state.admin.gateway.ingress.begin_admin_write());
+
     match request.method.as_str() {
         methods::HELLO => Some(handle_hello(request.id).await),
         methods::CATALOG_LIST => Some(handle_catalog_list(state, request.id).await),
@@ -933,6 +939,7 @@ mod tests {
         let (yield_tx, _) = tokio::sync::watch::channel(false);
         let (gw_events_tx, _) = broadcast::channel::<String>(8);
         let gw_state = crate::gateway::state::GatewayState {
+            import_activity: Default::default(),
             ingress: std::sync::Arc::new(
                 crate::gateway::http_limits::GatewayIngressState::from_env(),
             ),

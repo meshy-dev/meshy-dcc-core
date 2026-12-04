@@ -102,6 +102,13 @@ impl WebappJobStore {
         self.jobs.read().get(job_id).cloned()
     }
 
+    pub(crate) fn has_unfinished(&self) -> bool {
+        self.jobs
+            .read()
+            .values()
+            .any(|job| matches!(job.status, JobStatus::Running | JobStatus::NeedsAction))
+    }
+
     pub fn update<F>(&self, job_id: &str, f: F) -> Option<JobRecord>
     where
         F: FnOnce(&mut JobRecord),

@@ -470,6 +470,9 @@ fn print_list_pretty(value: &Value) {
     }
 
     println!();
+    if let Some(note) = read_only_snapshot_note(value) {
+        println!("{note}");
+    }
     println!("Instances");
     let instances = value
         .get("instances")
@@ -509,6 +512,21 @@ fn print_list_pretty(value: &Value) {
             .unwrap_or("-");
         println!("  {dcc:<12} {short:<12} {status:<12} pid={pid:<8} name={name} mcp={mcp_url}");
     }
+}
+
+/// A local `list` that could not write the registry shows the read-only
+/// snapshot instead; say so, since dead rows stay listed under `dead`.
+fn read_only_snapshot_note(value: &Value) -> Option<String> {
+    if value.get("read_only").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let reason = value
+        .get("read_only_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("the registry could not be written");
+    Some(format!(
+        "Read-only registry snapshot: nothing was evicted ({reason})"
+    ))
 }
 
 fn gateway_summary(value: &Value, fallback_role: &str) -> String {

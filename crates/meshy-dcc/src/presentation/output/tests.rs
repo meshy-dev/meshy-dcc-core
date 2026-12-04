@@ -197,6 +197,20 @@ fn is_list_payload_detection() {
     assert!(!is_list_payload(&not_list));
 }
 
+#[test]
+fn human_list_names_a_read_only_snapshot() {
+    let snapshot = json!({
+        "instances": [], "gateway": {"current": null}, "read_only": true,
+        "read_only_reason": "failed to open registry lock: Permission denied",
+    });
+    let note = read_only_snapshot_note(&snapshot).expect("snapshot note");
+    assert!(note.starts_with("Read-only registry snapshot"), "{note}");
+    assert!(note.contains("Permission denied"), "{note}");
+
+    let live = json!({"instances": [], "gateway": {"current": null}});
+    assert_eq!(read_only_snapshot_note(&live), None);
+}
+
 /// A request to a peer that accepts the connection and never answers.
 async fn timed_out_request(path: &str) -> anyhow::Error {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

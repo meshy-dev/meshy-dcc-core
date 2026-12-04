@@ -190,6 +190,11 @@ gateway calls and the backend Core JobManager, including queued jobs. Job
 origin is recorded before admission and persists in the existing job store;
 children inherit it when they have no separate origin.
 
+Unscoped activity includes `pending_admin_writes`. An in-progress admin write
+sets `state` to `busy`. When website imports are enabled, unfinished import
+jobs and unconfirmed link imports also count as busy. Open pages and read-only
+polling do not count.
+
 `unknown_instances`, `unobserved_instances` and unattributed counts expose
 coverage gaps. In scoped queries an unrelated legacy backend with no attribution
 support is not automatically assigned to the caller. A relevant associated

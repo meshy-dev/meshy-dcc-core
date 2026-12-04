@@ -18,6 +18,7 @@ use super::cli_args::{
 };
 
 use crate::presentation::marketplace_cmd::MarketplaceAction;
+use crate::presentation::update_cmd::UpdateAction;
 
 pub(crate) async fn ensure_gateway_for_command(
     base_url: &str,
@@ -29,9 +30,22 @@ pub(crate) async fn ensure_gateway_for_command(
     let Some(endpoint) = gateway_endpoint_for_command(base_url, command, gateway_target) else {
         return Ok(());
     };
-    let ensured =
-        gateway_ctrl::ensure_local_gateway_for_endpoint(&endpoint, gateway_bin, wait_timeout_secs)
-            .await;
+    let allow_staged_restart = !matches!(
+        command,
+        Command::Update {
+            action: UpdateAction::Apply {
+                no_restart: true,
+                ..
+            },
+        }
+    );
+    let ensured = gateway_ctrl::ensure_local_gateway_for_endpoint(
+        &endpoint,
+        gateway_bin,
+        wait_timeout_secs,
+        allow_staged_restart,
+    )
+    .await;
     let result = match ensured {
         Ok(Some(result)) => result,
         Ok(None) => return Ok(()),
@@ -176,6 +190,7 @@ pub(crate) async fn run_gateway_cmd(
                 gateway_idle_timeout_secs: request.gateway_idle_timeout_secs,
                 gateway_bin: request.gateway_bin,
                 wait_timeout_secs: request.wait_timeout_secs,
+                allow_staged_restart: true,
                 pidfile: None,
             };
             let result = gateway_ensure::ensure_gateway_running(&args).await?;

@@ -3,7 +3,10 @@
 # Import built-in modules
 from __future__ import annotations
 
+import importlib.util
 from pathlib import Path
+import sys
+from typing import Any
 
 # Import third-party modules
 import pytest
@@ -77,6 +80,59 @@ def test_hint_recommended_replacement_when_sibling_exists(tmp_path: Path) -> Non
     assert hint.recommended_replacement is not None
     # str() to normalise path separators across Windows / POSIX.
     assert Path(hint.recommended_replacement).resolve() == mayapy.resolve()
+
+
+@pytest.fixture(params=["native", "lite"])
+def gui_impl(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Return the package-level helpers, or the pure-Python fallback loaded in isolation."""
+    if request.param == "native":
+        return meshy_dcc_core
+    monkeypatch.setitem(sys.modules, "meshy_dcc_core._core", None)
+    source = Path(meshy_dcc_core.__file__).with_name("_lite_fallback.py")
+    spec = importlib.util.spec_from_file_location("_gui_executable_lite_under_test", source)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module._HAS_CORE is False
+    return module
+
+
+@pytest.mark.parametrize(
+    ("gui_name", "python_name"),
+    [
+        ("maya.exe", "mayapy.exe"),
+        ("MAYA.EXE", "Mayapy.EXE"),
+        ("maya", "mayapy"),
+        ("maya.bin", "mayapy"),
+        ("MAYA.BIN", "Mayapy"),
+        ("houdinifx.exe", "hython.exe"),
+        ("Houdini", "hython"),
+    ],
+)
+def test_only_an_exe_suffix_carries_over_to_the_interpreter(
+    gui_impl: Any, tmp_path: Path, gui_name: str, python_name: str
+) -> None:
+    gui = tmp_path / gui_name
+    python = tmp_path / python_name
+    gui.write_bytes(b"")
+    python.write_bytes(b"")
+
+    hint = gui_impl.is_gui_executable(str(gui))
+    assert hint is not None
+    assert hint.recommended_replacement is not None
+    assert Path(hint.recommended_replacement).name == python_name
+    assert Path(gui_impl.correct_python_executable(str(gui))).name == python_name
+
+
+def test_maya_bin_does_not_recommend_a_bin_suffixed_interpreter(gui_impl: Any, tmp_path: Path) -> None:
+    gui = tmp_path / "maya.bin"
+    gui.write_bytes(b"")
+    (tmp_path / "mayapy.bin").write_bytes(b"")
+
+    hint = gui_impl.is_gui_executable(str(gui))
+    assert hint is not None
+    assert hint.recommended_replacement is None
+    assert Path(gui_impl.correct_python_executable(str(gui))) == gui
 
 
 def test_hint_recommended_replacement_none_when_sibling_missing(tmp_path: Path) -> None:

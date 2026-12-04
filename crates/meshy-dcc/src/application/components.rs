@@ -65,17 +65,20 @@ pub struct ComponentService {
 impl ComponentService {
     pub fn for_current_process() -> anyhow::Result<Self> {
         Self::new(
-            std::env::current_exe().context("cannot resolve the meshy-dcc executable")?,
+            crate::application::current_exe::current_exe()?,
             current_target()?,
         )
     }
 
+    /// Bind to the executable at `current_exe`. A symlink is resolved, so a
+    /// launch through a package-manager link reads and installs the component
+    /// beside the real binary instead of beside the link.
     pub fn new(current_exe: PathBuf, target: &'static str) -> anyhow::Result<Self> {
         Ok(Self {
             client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(60))
                 .build()?,
-            current_exe,
+            current_exe: crate::application::current_exe::resolve(&current_exe),
             target,
         })
     }
@@ -556,6 +559,27 @@ fn validate_candidate(path: &Path, expected_version: Option<&str>) -> anyhow::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symlinked_launch_places_the_component_beside_the_real_binary() {
+        let root = tempfile::tempdir().unwrap();
+        let Some((real_exe, link_exe)) =
+            crate::application::current_exe::symlinked_install(root.path())
+        else {
+            return;
+        };
+        let target = "x86_64-pc-windows-msvc";
+
+        let via_link = ComponentService::new(link_exe, target).unwrap();
+        let via_real = ComponentService::new(real_exe.clone(), target).unwrap();
+
+        let path = via_link.component_path().unwrap();
+        assert_eq!(path, via_real.component_path().unwrap());
+        assert_eq!(
+            path.parent().unwrap(),
+            crate::application::current_exe::resolve(real_exe.parent().unwrap())
+        );
+    }
 
     fn manifest(target: &str) -> InstallManifest {
         let version = "0.6.0";

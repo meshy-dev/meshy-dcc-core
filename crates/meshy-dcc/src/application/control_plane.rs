@@ -71,7 +71,7 @@ impl DccControlPlane {
         self
     }
 
-    fn uses_direct_local(&self) -> bool {
+    pub(crate) fn uses_direct_local(&self) -> bool {
         self.target.is_local() && !self.require_gateway && self.transport != TransportMode::Rest
     }
 

@@ -68,6 +68,9 @@ pub fn build_gateway_router_with_webapp(
     webapp_state: super::webapp::WebappState,
 ) -> Router {
     state.debug_routes_enabled = false;
+    state.import_activity.jobs = webapp_state
+        .import_enabled
+        .then(|| webapp_state.jobs.clone());
     let ingress = state.ingress.clone();
     let body_max_bytes = ingress.limits().body_max_bytes;
     let rate_limit_enabled = ingress.limits().rate_limit_per_minute_per_ip > 0;
@@ -110,13 +113,18 @@ pub fn build_gateway_router_with_admin(
     #[cfg(feature = "admin")] admin_state: Option<super::admin::state::AdminState>,
     #[cfg(feature = "admin")] admin_path: &str,
 ) -> Router {
-    #[cfg(feature = "admin")]
     let mut state = state;
     #[cfg(feature = "admin")]
     {
         state.debug_routes_enabled = admin_state.is_some();
+        state.import_activity.pending = admin_state
+            .as_ref()
+            .map(|admin| admin.pending_imports.clone());
     }
     let webapp_state = super::webapp::WebappState::from_gateway(state.clone());
+    state.import_activity.jobs = webapp_state
+        .import_enabled
+        .then(|| webapp_state.jobs.clone());
     let ingress = state.ingress.clone();
     let body_max_bytes = ingress.limits().body_max_bytes;
     let rate_limit_enabled = ingress.limits().rate_limit_per_minute_per_ip > 0;
@@ -210,7 +218,7 @@ fn build_base_router(state: GatewayState) -> Router {
     Router::new()
         .route(
             "/v1/activity",
-            axum::routing::get(super::lifecycle::activity_endpoint),
+            routing::get(super::lifecycle::activity_endpoint),
         )
         .route("/health", routing::get(handle_health))
         .route("/instances", routing::get(handle_instances))
