@@ -18,7 +18,10 @@ one version line.
   belongs to the current user: on Unix the directory and each file read from
   it must be owned by the current user and not writable by the group or
   others; on Windows it must be under the user's profile. Otherwise it is
-  ignored with a warning. `doctor` shows how many running instances still
+  ignored with a warning. On Unix each file there is opened one directory at
+  a time without following symlinks below the registry, checked through the
+  open handle and read from it, so a launch plan is never checked at one path
+  and then opened again. `doctor` shows how many running instances still
   register there, with a hint to update their connector.
 - When the CLI reuses a gateway an earlier release started, which reads only
   the old registry, it leaves that gateway running and says that hosts started
