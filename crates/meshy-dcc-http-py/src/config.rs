@@ -280,7 +280,9 @@ impl PyMcpHttpConfig {
         self.inner.job.job_retention_hours = hours;
     }
 
-    /// Shared FileRegistry directory path. ``None`` uses a system temp dir.
+    /// Shared FileRegistry directory path. ``None`` uses the default registry:
+    /// ``MESHY_DCC_REGISTRY_DIR``, else ``$MESHY_DCC_DATA_DIR/registry``, else
+    /// ``~/.meshy-dcc/registry``.
     #[getter]
     fn registry_dir(&self) -> Option<String> {
         self.inner
@@ -290,7 +292,9 @@ impl PyMcpHttpConfig {
             .map(|p| p.to_string_lossy().to_string())
     }
 
-    /// Shared FileRegistry directory path. ``None`` uses a system temp dir.
+    /// Shared FileRegistry directory path. ``None`` uses the default registry:
+    /// ``MESHY_DCC_REGISTRY_DIR``, else ``$MESHY_DCC_DATA_DIR/registry``, else
+    /// ``~/.meshy-dcc/registry``.
     #[setter]
     fn set_registry_dir(&mut self, dir: Option<String>) {
         self.inner.gateway.registry_dir = dir.map(std::path::PathBuf::from);
