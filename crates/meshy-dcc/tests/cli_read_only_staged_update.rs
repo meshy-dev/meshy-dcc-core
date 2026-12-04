@@ -676,6 +676,17 @@ fn automatic_restart_keeps_the_staged_server_installation() {
 #[cfg(unix)]
 #[test]
 fn a_named_server_symlink_applies_the_stage_bound_to_its_versioned_target() {
+    assert_server_symlink_applies_stage(SERVER_STAGE, "meshy-dcc-server-0.3.0");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_server_alias_applies_the_stage_bound_to_its_standard_named_target() {
+    assert_server_symlink_applies_stage("gateway-current", SERVER_STAGE);
+}
+
+#[cfg(unix)]
+fn assert_server_symlink_applies_stage(link_name: &str, target_name: &str) {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     use sha2::{Digest, Sha256};
@@ -703,8 +714,8 @@ fn a_named_server_symlink_applies_the_stage_bound_to_its_versioned_target() {
     let fixture = Fixture::new(false);
     let _stop = GatewayStop(&fixture);
     let root = fixture.root.path();
-    let link = root.join(SERVER_STAGE);
-    let target = root.join("meshy-dcc-server-0.3.0");
+    let link = root.join(link_name);
+    let target = root.join(target_name);
     let replacement = root.join("replacement");
     let launched = target.with_extension("launched");
     std::fs::write(

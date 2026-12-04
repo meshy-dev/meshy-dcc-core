@@ -218,15 +218,17 @@ async fn resolve_gateway_bin(args: &EnsureGatewayArgs) -> anyhow::Result<Gateway
     use super::update::CLI_BINARY_NAME;
 
     let executable = gateway_discovery::resolve_gateway_bin(args.gateway_bin.as_ref()).await?;
-    // A named server link can point at a versioned file. Keep its role from
-    // discovery and bind the update and the launch to the resolved file.
-    let update_binary = match executable.file_stem().and_then(|stem| stem.to_str()) {
-        Some(GATEWAY_BINARY_NAME) => Some(GATEWAY_BINARY_NAME),
-        Some(CLI_BINARY_NAME) => Some(CLI_BINARY_NAME),
-        _ => None,
-    };
+    let path = super::current_exe::resolve(&executable);
+    // Keep the role of a standard link name even when its target is versioned.
+    let update_binary = [&executable, &path].into_iter().find_map(|candidate| {
+        match candidate.file_stem().and_then(|stem| stem.to_str()) {
+            Some(GATEWAY_BINARY_NAME) => Some(GATEWAY_BINARY_NAME),
+            Some(CLI_BINARY_NAME) => Some(CLI_BINARY_NAME),
+            _ => None,
+        }
+    });
     Ok(GatewayExecutable {
-        path: super::current_exe::resolve(&executable),
+        path,
         update_binary,
     })
 }
