@@ -220,6 +220,7 @@ def test_skill_validates_clean_and_registers_its_three_tools() -> None:
 
     registry = meshy_dcc_core.ToolRegistry()
     catalog = meshy_dcc_core.SkillCatalog(registry)
+    catalog.set_in_process_executor(meshy_dcc_core.HostExecutionBridge().as_inprocess_executor())
     catalog.discover(extra_paths=[str(SKILL_DIR)])
     catalog.load_skill("polyhaven-assets")
     registered = {action["name"] for action in registry.list_actions()}
@@ -229,6 +230,14 @@ def test_skill_validates_clean_and_registers_its_three_tools() -> None:
         "polyhaven_assets__list_polyhaven_files",
         "polyhaven_assets__download_polyhaven_asset",
     } <= registered
+
+
+def test_host_without_in_process_executor_cannot_load_polyhaven_download() -> None:
+    server = meshy_dcc_core.create_skill_server("python", meshy_dcc_core.McpHttpConfig(port=0))
+    server.discover(extra_paths=[str(SKILL_DIR)])
+
+    with pytest.raises(ValueError, match="download_polyhaven_asset.*requires a persistent in-process executor"):
+        server.load_skill("polyhaven-assets")
 
 
 def test_search_defaults_to_hdris_in_the_schema_and_the_script(polyhaven) -> None:

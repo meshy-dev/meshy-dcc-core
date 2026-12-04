@@ -115,6 +115,7 @@ def test_cross_dcc_skills_are_discovered_from_the_wheel(monkeypatch) -> None:
 def test_cross_dcc_skills_register_every_tool_from_bundled_paths() -> None:
     registry = meshy_dcc_core.ToolRegistry()
     catalog = meshy_dcc_core.SkillCatalog(registry)
+    catalog.set_in_process_executor(meshy_dcc_core.HostExecutionBridge().as_inprocess_executor())
     catalog.discover(extra_paths=skill_module._get_bundled_skill_discovery_paths())
 
     for skill_name, expected in CROSS_DCC_SKILL_TOOLS.items():

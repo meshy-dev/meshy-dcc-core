@@ -6,7 +6,7 @@ description: >-
   material, or a stock prop from Poly Haven; downloads are HTTPS-only, size-limited, and kept
   inside the output directory.
 license: MIT
-compatibility: "meshy-dcc-core 0.2+, Python 3.7+, network access to Poly Haven"
+compatibility: "meshy-dcc-core 0.2+, Python 3.7+, in-process skill executor, network access to Poly Haven"
 metadata:
   meshy-dcc:
     version: "0.1.0"
