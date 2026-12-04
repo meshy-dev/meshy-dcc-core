@@ -1071,10 +1071,16 @@ impl FileRegistry {
         let Some(content) = Self::read_with_retry(&path)? else {
             return Ok(RegistrySnapshot::default());
         };
-        if content.trim().is_empty() || Self::looks_like_zero_padded_empty_registry(&content) {
+        Self::snapshot_from_str(&path, &content)
+    }
+
+    /// [`Self::read_snapshot`] of `content`, already read from the registry
+    /// file `path` (named in errors only).
+    pub fn snapshot_from_str(path: &Path, content: &str) -> TransportResult<RegistrySnapshot> {
+        if content.trim().is_empty() || Self::looks_like_zero_padded_empty_registry(content) {
             return Ok(RegistrySnapshot::default());
         }
-        let entries = match parse_registry_entries(&content) {
+        let entries = match parse_registry_entries(content) {
             Ok(entries) => entries,
             Err(RegistryParseError::Json(e)) => {
                 return Err(TransportError::RegistryFile(format!(

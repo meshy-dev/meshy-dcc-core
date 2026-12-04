@@ -148,10 +148,8 @@ impl LifecycleStore {
     /// failing the caller.
     fn load_transition(dir: &Path, operation_id: &str) -> Option<LifecycleOperation> {
         let path = dir.join(format!("{operation_id}.json"));
-        if !transition_file_readable(dir, &path) {
-            return None;
-        }
-        Self::read_operation(&path, operation_id)
+        let raw = read_transition_file(dir, &path)?;
+        Self::parse_operation(&raw, &path, operation_id)
             .inspect_err(|error| {
                 tracing::warn!("skipping transition registry record: {error:#}");
             })
@@ -161,7 +159,15 @@ impl LifecycleStore {
     fn read_operation(path: &Path, operation_id: &str) -> anyhow::Result<LifecycleOperation> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("reading lifecycle operation {}", path.display()))?;
-        let operation: LifecycleOperation = serde_json::from_str(&raw)
+        Self::parse_operation(&raw, path, operation_id)
+    }
+
+    fn parse_operation(
+        raw: &str,
+        path: &Path,
+        operation_id: &str,
+    ) -> anyhow::Result<LifecycleOperation> {
+        let operation: LifecycleOperation = serde_json::from_str(raw)
             .with_context(|| format!("parsing lifecycle operation {}", path.display()))?;
         if operation.schema_version > LIFECYCLE_OPERATION_SCHEMA_VERSION {
             anyhow::bail!(
@@ -192,10 +198,10 @@ impl LifecycleStore {
             return Ok(None);
         };
         let index_path = dir.join(LIFECYCLE_INDEX_FILE);
-        if !transition_file_readable(dir, &index_path) {
+        let Some(raw) = read_transition_file(dir, &index_path) else {
             return Ok(None);
-        }
-        let index = match read_index_at(&index_path) {
+        };
+        let index = match parse_index(&raw, &index_path) {
             Ok(index) => index,
             Err(error) => {
                 tracing::warn!("skipping transition registry index: {error:#}");
@@ -250,10 +256,11 @@ impl LifecycleStore {
     pub fn is_stopping(&self, instance_id: &uuid::Uuid) -> bool {
         self.stopping_path(instance_id).is_file()
             || self.fallback_dir.as_ref().is_some_and(|dir| {
-                transition_file_readable(
+                read_transition_file(
                     dir,
                     &dir.join(STOPPING_DIR_NAME).join(instance_id.to_string()),
                 )
+                .is_some()
             })
     }
 
@@ -289,22 +296,23 @@ impl LifecycleStore {
     }
 }
 
-/// `path`, under the transition registry's lifecycle `dir`, exists and is
-/// private to this user from the registry down
-/// ([`meshy_dcc_paths::transition_path_trusted`]).
-fn transition_file_readable(dir: &Path, path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
+/// The content of `path`, under the transition registry's lifecycle `dir`,
+/// read through handles checked to be private to this user from the registry
+/// down ([`meshy_dcc_paths::read_transition_file`]). `None` when it is
+/// missing, or with a warning when it may not or cannot be read.
+fn read_transition_file(dir: &Path, path: &Path) -> Option<String> {
     let registry = dir.parent().unwrap_or(dir);
-    if meshy_dcc_paths::transition_path_trusted(registry, path) {
-        return true;
+    match meshy_dcc_paths::read_transition_file(registry, path) {
+        Ok(raw) => Some(raw),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            tracing::warn!(
+                "skipping {} of the previous registry: {error}",
+                path.display()
+            );
+            None
+        }
     }
-    tracing::warn!(
-        "skipping {} of the previous registry: it is not private to this user",
-        path.display()
-    );
-    false
 }
 
 fn read_index_at(path: &Path) -> anyhow::Result<OperationIndex> {
@@ -313,8 +321,11 @@ fn read_index_at(path: &Path) -> anyhow::Result<OperationIndex> {
     }
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("reading lifecycle index {}", path.display()))?;
-    serde_json::from_str(&raw)
-        .with_context(|| format!("parsing lifecycle index {}", path.display()))
+    parse_index(&raw, path)
+}
+
+fn parse_index(raw: &str, path: &Path) -> anyhow::Result<OperationIndex> {
+    serde_json::from_str(raw).with_context(|| format!("parsing lifecycle index {}", path.display()))
 }
 
 /// Stable key binding one DCC type + project to one owning operation.

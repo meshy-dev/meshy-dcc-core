@@ -100,8 +100,9 @@ pub fn transition_live_rows(registry_dir: &Path) -> Vec<ServiceEntry> {
 
 /// The rows of the transition registry `dir`, read without writing. `None`
 /// when it does not exist, cannot be read, or its row file is not private to
-/// this user ([`meshy_dcc_paths::transition_path_trusted`]); the last is
-/// logged once.
+/// this user ([`meshy_dcc_paths::read_transition_file`]); the last is logged
+/// once. The rows are parsed from the content read through the checked
+/// handles.
 pub fn transition_snapshot(dir: &Path) -> Option<RegistrySnapshot> {
     static WARNED: std::sync::Once = std::sync::Once::new();
     if !dir.exists() {
@@ -109,17 +110,25 @@ pub fn transition_snapshot(dir: &Path) -> Option<RegistrySnapshot> {
     }
     // The file `FileRegistry` keeps its rows in.
     let rows = dir.join("services.json");
-    let checked = if rows.exists() { rows.as_path() } else { dir };
-    if !meshy_dcc_paths::transition_path_trusted(dir, checked) {
-        WARNED.call_once(|| {
-            tracing::warn!(
-                "ignoring {} of the previous registry: it is not private to this user",
-                checked.display()
-            );
-        });
-        return None;
+    match meshy_dcc_paths::read_transition_file(dir, &rows) {
+        Ok(content) => FileRegistry::snapshot_from_str(&rows, &content).ok(),
+        // The registry and the directories down to the file were checked
+        // before the file was found missing.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && dir.exists() => {
+            Some(RegistrySnapshot::default())
+        }
+        Err(error) => {
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                WARNED.call_once(|| {
+                    tracing::warn!(
+                        "ignoring {} of the previous registry: {error}",
+                        rows.display()
+                    );
+                });
+            }
+            None
+        }
     }
-    FileRegistry::read_snapshot(dir).ok()
 }
 
 /// Append the `transition` rows whose instance is not already in `primary`:

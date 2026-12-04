@@ -266,7 +266,7 @@ pub fn legacy_registry_dir() -> PathBuf {
 /// Callers only read the returned directory; nothing is written to it.
 ///
 /// The legacy registry is returned only while it belongs to this user (see
-/// [`transition_path_trusted`]); otherwise it is ignored and a warning is
+/// [`read_transition_file`]); otherwise it is ignored and a warning is
 /// logged once.
 #[must_use]
 pub fn transition_registry_dir(primary: &Path) -> Option<PathBuf> {
@@ -278,26 +278,48 @@ pub fn transition_registry_dir(primary: &Path) -> Option<PathBuf> {
     Some(peer)
 }
 
-/// Whether `path`, the legacy registry `root` or a file or directory in it,
-/// may be read.
+/// Read the file `path` of the legacy registry `root`
+/// ([`transition_registry_dir`]); `path` must name a file below `root`.
 ///
-/// On Unix, `root` and every path from it down to `path` must belong to the
-/// current user and must not be writable by the group or others; a sticky
-/// bit does not change that. Symlinks count by what they resolve to, and
-/// `path` must resolve inside `root`. On Windows the legacy registry is read
-/// only under the user's own profile (see [`transition_registry_dir`]), so
-/// this holds for any path there.
-#[must_use]
-pub fn transition_path_trusted(root: &Path, path: &Path) -> bool {
+/// On Unix the file is opened one path component at a time, each through the
+/// directory handle opened before it and without following a symlink below
+/// `root`. Every handle, `root` included, must belong to the current user and
+/// must not be writable by the group or others (a sticky bit does not change
+/// that), and the content is read from the last handle. The checks and the
+/// read therefore concern the same file even when an entry on the way is
+/// replaced meanwhile, and no path is handed on to be opened again. On Windows
+/// the legacy registry is read only under the user's own profile (see
+/// [`transition_registry_dir`]), and the content comes from the one handle
+/// opened here.
+///
+/// # Errors
+/// `NotFound` when a part is missing; `PermissionDenied` when a part is not
+/// private to this user, is a symlink below `root`, or `path` is not a regular
+/// file below `root`; other I/O errors as they occur.
+pub fn read_transition_file(root: &Path, path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
     #[cfg(unix)]
-    {
-        untrusted_part(root, path, current_uid()).is_none()
-    }
+    let mut file = open_private(root, path, current_uid())?;
     #[cfg(not(unix))]
-    {
-        let _ = (root, path);
-        true
+    let mut file = {
+        if path.strip_prefix(root).is_err() {
+            return Err(not_private(path));
+        }
+        std::fs::File::open(path)?
+    };
+    if !file.metadata()?.is_file() {
+        return Err(not_private(path));
     }
+    let mut content = String::new();
+    file.read_to_string(&mut content)?;
+    Ok(content)
+}
+
+fn not_private(part: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!("{} is not private to this user", part.display()),
+    )
 }
 
 /// The legacy registry `dir` may be read; logs a warning once when it exists
@@ -308,8 +330,9 @@ fn legacy_registry_readable(dir: &Path) -> bool {
         return true;
     }
     #[cfg(unix)]
-    let reason = untrusted_part(dir, dir, current_uid())
-        .map(|part| format!("{} is not private to this user", part.display()));
+    let reason = open_private(dir, dir, current_uid())
+        .err()
+        .map(|err| err.to_string());
     #[cfg(windows)]
     let reason = (!under_user_home(dir, user_home().as_deref()))
         .then(|| "it is outside this user's profile".to_string());
@@ -330,33 +353,60 @@ fn current_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// The first path from `root` down to `path` (both resolved) that is missing,
-/// not owned by `uid` or writable by the group or others; `path` itself when
-/// it does not resolve inside `root`. `None` when every one is private.
+/// `path`, below `root` or `root` itself, opened as described in
+/// [`read_transition_file`]: `root` as given, then each component of `path`
+/// below it through the handle of its directory, without following symlinks.
+/// Every handle must be owned by `uid` and not writable by the group or
+/// others.
 #[cfg(unix)]
-fn untrusted_part(root: &Path, path: &Path, uid: u32) -> Option<PathBuf> {
-    use std::os::unix::fs::MetadataExt;
-    let private = |part: &Path| {
-        std::fs::metadata(part).is_ok_and(|meta| meta.uid() == uid && meta.mode() & 0o022 == 0)
-    };
-    let (Ok(root), Ok(resolved)) = (std::fs::canonicalize(root), std::fs::canonicalize(path))
-    else {
-        return Some(path.to_path_buf());
-    };
-    let Ok(rest) = resolved.strip_prefix(&root) else {
-        return Some(resolved);
-    };
-    let mut part = root.clone();
-    if !private(&part) {
-        return Some(part);
-    }
-    for name in rest.components() {
-        part.push(name);
-        if !private(&part) {
-            return Some(part);
+fn open_private(root: &Path, path: &Path, uid: u32) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let check = |file: &std::fs::File, part: &Path| {
+        let meta = file.metadata()?;
+        if meta.uid() == uid && meta.mode() & 0o022 == 0 {
+            Ok(())
+        } else {
+            Err(not_private(part))
         }
+    };
+    let rest = path.strip_prefix(root).map_err(|_| not_private(path))?;
+    let mut handle = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(root)?;
+    check(&handle, root)?;
+    let mut part = root.to_path_buf();
+    let mut names = rest.components().peekable();
+    while let Some(component) = names.next() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(not_private(path));
+        };
+        part.push(name);
+        let name = std::ffi::CString::new(name.as_bytes()).map_err(|_| not_private(&part))?;
+        // O_NONBLOCK keeps a FIFO from blocking the open; it is refused below.
+        let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+        if names.peek().is_some() {
+            flags |= libc::O_DIRECTORY;
+        }
+        #[cfg(test)]
+        tests::before_open(&part);
+        // SAFETY: `handle` is an open directory and `name` a NUL-terminated
+        // single component; a non-negative result is a descriptor we own.
+        let fd = unsafe { libc::openat(handle.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(match err.raw_os_error() {
+                Some(libc::ELOOP | libc::ENOTDIR) => not_private(&part),
+                _ => err,
+            });
+        }
+        // SAFETY: `fd` was just opened and nothing else owns it.
+        handle = unsafe { std::fs::File::from_raw_fd(fd) };
+        check(&handle, &part)?;
     }
-    None
+    Ok(handle)
 }
 
 /// `dir` lies under `home`, compared like [`transition_peer`] compares.
@@ -605,7 +655,9 @@ mod tests {
     }
 
     /// The previous registry and what is read from it must belong to this
-    /// user and be writable by nobody else, also through a symlink.
+    /// user and be writable by nobody else. The registry itself may be
+    /// reached through a symlink to such a directory; nothing below it may be
+    /// a symlink.
     #[cfg(unix)]
     #[test]
     fn previous_registry_reads_need_private_paths_of_this_user() {
@@ -613,23 +665,29 @@ mod tests {
         let chmod = |path: &Path, mode: u32| {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
         };
+        let denied = |result: std::io::Result<String>| {
+            result.is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+        };
         let root = tempfile_dir("trust");
         let registry = root.join("registry");
         let plans = registry.join("launch-plans");
         let plan = plans.join("blender.json");
         std::fs::create_dir_all(&plans).unwrap();
-        std::fs::write(&plan, "{}").unwrap();
+        std::fs::write(&plan, "{\"plan\":1}").unwrap();
         for dir in [&root, &registry, &plans] {
             chmod(dir, 0o755);
         }
         chmod(&plan, 0o644);
         let uid = std::fs::metadata(&registry).unwrap().uid();
 
-        assert_eq!(untrusted_part(&registry, &registry, uid), None);
-        assert_eq!(untrusted_part(&registry, &plan, uid), None);
+        assert!(open_private(&registry, &registry, uid).is_ok());
+        assert_eq!(
+            read_transition_file(&registry, &plan).unwrap(),
+            "{\"plan\":1}"
+        );
         // Owned by another user.
-        assert!(untrusted_part(&registry, &plan, uid + 1).is_some());
-        assert!(untrusted_part(&registry, &registry, uid + 1).is_some());
+        assert!(open_private(&registry, &plan, uid + 1).is_err());
+        assert!(open_private(&registry, &registry, uid + 1).is_err());
         // Writable by the group or others, sticky or not.
         for (path, open) in [
             (&registry, 0o777),
@@ -642,36 +700,134 @@ mod tests {
             let private = if path == &plan { 0o644 } else { 0o755 };
             chmod(path, open);
             assert!(
-                untrusted_part(&registry, &plan, uid).is_some(),
+                denied(read_transition_file(&registry, &plan)),
                 "{} {open:o}",
                 path.display()
             );
             chmod(path, private);
         }
-        // Missing, or outside the registry.
-        assert!(untrusted_part(&registry, &plans.join("maya.json"), uid).is_some());
-        assert!(untrusted_part(&registry, &root, uid).is_some());
+        // Missing, not a file, or outside the registry.
+        assert_eq!(
+            read_transition_file(&registry, &plans.join("maya.json"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(denied(read_transition_file(&registry, &plans)));
+        assert!(denied(read_transition_file(&registry, &root)));
+        assert!(denied(read_transition_file(
+            &registry,
+            &plans.join("..").join("launch-plans").join("blender.json")
+        )));
 
-        // A symlink counts by what it resolves to.
+        // The registry counts by the directory it resolves to.
         let open = root.join("open");
         std::fs::create_dir_all(&open).unwrap();
         std::fs::write(open.join("blender.json"), "{}").unwrap();
         chmod(&open, 0o777);
         let linked_registry = root.join("linked-registry");
         std::os::unix::fs::symlink(&open, &linked_registry).unwrap();
-        assert!(untrusted_part(&linked_registry, &linked_registry, uid).is_some());
+        assert!(open_private(&linked_registry, &linked_registry, uid).is_err());
         let private = root.join("private");
         std::fs::create_dir_all(&private).unwrap();
         chmod(&private, 0o755);
         let linked_private = root.join("linked-private");
         std::os::unix::fs::symlink(&private, &linked_private).unwrap();
-        assert_eq!(untrusted_part(&linked_private, &linked_private, uid), None);
-        // A plan linked out of the registry.
+        assert!(open_private(&linked_private, &linked_private, uid).is_ok());
+        // Below it, a symlink is refused, even to a private file in the
+        // registry.
         let linked_plan = plans.join("maya.json");
         std::os::unix::fs::symlink(open.join("blender.json"), &linked_plan).unwrap();
-        assert!(untrusted_part(&registry, &linked_plan, uid).is_some());
-        assert!(!transition_path_trusted(&registry, &linked_plan));
-        assert!(transition_path_trusted(&registry, &plan));
+        assert!(denied(read_transition_file(&registry, &linked_plan)));
+        let inner_link = plans.join("unity.json");
+        std::os::unix::fs::symlink(&plan, &inner_link).unwrap();
+        assert!(denied(read_transition_file(&registry, &inner_link)));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    type BeforeOpen = Box<dyn FnMut(&Path)>;
+
+    #[cfg(unix)]
+    thread_local! {
+        static BEFORE_OPEN: std::cell::RefCell<Option<BeforeOpen>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Runs the hook a test set, after the directory holding `part` was
+    /// opened and checked and before `part` is opened.
+    #[cfg(unix)]
+    pub(super) fn before_open(part: &Path) {
+        let hook = BEFORE_OPEN.with(|hook| hook.borrow_mut().take());
+        if let Some(mut hook) = hook {
+            hook(part);
+            BEFORE_OPEN.with(|slot| *slot.borrow_mut() = Some(hook));
+        }
+    }
+
+    #[cfg(unix)]
+    fn on_before_open(hook: impl FnMut(&Path) + 'static) {
+        BEFORE_OPEN.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// Replacing a directory entry after the directory above it was checked
+    /// changes neither what is checked nor what is read: the read either
+    /// continues in the directory already opened or refuses the replacement.
+    #[cfg(unix)]
+    #[test]
+    fn previous_registry_reads_survive_a_replaced_entry() {
+        use std::os::unix::fs::PermissionsExt;
+        let chmod = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let root = tempfile_dir("swap");
+        let registry = root.join("registry");
+        let plans = registry.join("launch-plans");
+        let plan = plans.join("blender.json");
+        std::fs::create_dir_all(&plans).unwrap();
+        std::fs::write(&plan, "trusted").unwrap();
+        for dir in [&root, &registry, &plans] {
+            chmod(dir, 0o755);
+        }
+        chmod(&plan, 0o644);
+        // Somewhere anyone could have written.
+        let open = root.join("open");
+        std::fs::create_dir_all(open.join("launch-plans")).unwrap();
+        std::fs::write(open.join("launch-plans/blender.json"), "replaced").unwrap();
+        chmod(&open, 0o777);
+
+        // `launch-plans` becomes a symlink to the open directory once the
+        // registry was checked.
+        let (from, moved) = (plans.clone(), root.join("moved-plans"));
+        let target = open.join("launch-plans");
+        on_before_open(move |part| {
+            if part == from {
+                std::fs::rename(&from, &moved).unwrap();
+                std::os::unix::fs::symlink(&target, &from).unwrap();
+            }
+        });
+        let read = read_transition_file(&registry, &plan);
+        on_before_open(|_| {});
+        assert_eq!(
+            read.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        std::fs::remove_file(&plans).unwrap();
+        std::fs::rename(root.join("moved-plans"), &plans).unwrap();
+
+        // The registry itself is moved away and a symlink to the open
+        // directory takes its place: the read stays in the registry opened.
+        let (from, moved) = (registry.clone(), root.join("moved-registry"));
+        let target = open.clone();
+        on_before_open(move |part| {
+            if part.file_name().is_some_and(|name| name == "launch-plans") && !moved.exists() {
+                std::fs::rename(&from, &moved).unwrap();
+                std::os::unix::fs::symlink(&target, &from).unwrap();
+            }
+        });
+        let read = read_transition_file(&registry, &plan);
+        on_before_open(|_| {});
+        assert_eq!(read.unwrap(), "trusted");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

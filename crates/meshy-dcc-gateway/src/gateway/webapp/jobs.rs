@@ -1,11 +1,11 @@
 //! Bounded in-memory async job store and execution orchestration for `/webapp/v1/import`.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use meshy_dcc_lifecycle::application::instance_launch::plan::state_plan_path;
+use meshy_dcc_lifecycle::application::instance_launch::plan::{StatePlan, state_plan};
 use meshy_dcc_lifecycle::domain::start_instance::StartInstanceRequest;
 use parking_lot::RwLock;
 use serde_json::Value;
@@ -525,20 +525,25 @@ fn recorded_launch_request(
     transition: Option<&Path>,
     dcc_type: &str,
 ) -> Option<StartInstanceRequest> {
-    let path = state_plan_path(registry_dir, transition, dcc_type)?;
-    Some(start_instance_request(registry_dir, dcc_type, &path))
+    let launch_plan = match state_plan(registry_dir, transition, dcc_type)? {
+        StatePlan::Own(path) => Some(path),
+        // `start_instance` reads the transition registry's plan itself, through
+        // checked handles; its path is not handed on to be opened.
+        StatePlan::Transition { .. } => None,
+    };
+    Some(start_instance_request(registry_dir, dcc_type, launch_plan))
 }
 
 /// Launch via `meshy_dcc_lifecycle::application::instance_launch::start_instance`
 /// when `plan_path` conforms to `LaunchPlanDocument`, falling back to `launch_from_plan`
-/// only for lightweight test fixtures without `schema_version`.
+/// only for lightweight test fixtures without `schema_version` in the registry
+/// itself. A transition registry plan is always resolved by `start_instance`.
 async fn launch_via_lifecycle_or_plan(
     request: StartInstanceRequest,
 ) -> Result<Option<String>, (&'static str, String, bool)> {
-    let plan_path = request
-        .launch_plan
-        .as_deref()
-        .expect("recorded launch request has a plan");
+    let Some(plan_path) = request.launch_plan.as_deref() else {
+        return run_lifecycle_start_instance(request).await;
+    };
     let has_schema_version = std::fs::read_to_string(plan_path)
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -652,18 +657,23 @@ async fn launch_global_host_via_lifecycle(
         )
     })?;
 
-    run_lifecycle_start_instance(start_instance_request(registry_dir, dcc_type, &plan_path)).await
+    run_lifecycle_start_instance(start_instance_request(
+        registry_dir,
+        dcc_type,
+        Some(plan_path),
+    ))
+    .await
 }
 
 fn start_instance_request(
     registry_dir: &Path,
     dcc_type: &str,
-    plan_path: &Path,
+    launch_plan: Option<PathBuf>,
 ) -> StartInstanceRequest {
     StartInstanceRequest {
         dcc_type: dcc_type.to_string(),
         project: registry_dir.join("webapp-auto-launch"),
-        launch_plan: Some(plan_path.to_path_buf()),
+        launch_plan,
         version: None,
         wait_ready: true,
         timeout: Duration::from_secs(90),
@@ -771,8 +781,59 @@ mod tests {
 
         let request = recorded_launch_request(&primary, Some(&transition), "blender")
             .expect("a plan in the transition registry must take the fast path");
-        assert_eq!(request.launch_plan, Some(legacy_plan));
+        assert_eq!(request.launch_plan, None);
         assert_eq!(request.registry_dir, primary);
         assert!(!primary.exists());
+
+        let own_plan = launch_plan_file(&primary, "blender");
+        std::fs::create_dir_all(own_plan.parent().unwrap()).unwrap();
+        std::fs::write(&own_plan, "{}").unwrap();
+        let request = recorded_launch_request(&primary, Some(&transition), "blender").unwrap();
+        assert_eq!(request.launch_plan, Some(own_plan));
+    }
+
+    /// The auto-launch request does not name the transition registry's plan
+    /// for the launch to open again: a plan swapped for an untrusted one after
+    /// the request was made is not what the launch resolves.
+    #[cfg(unix)]
+    #[test]
+    fn auto_launch_does_not_reopen_a_swapped_transition_plan() {
+        use meshy_dcc_lifecycle::application::instance_launch::plan::{PlanResolution, resolve};
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("registry");
+        let transition = dir.path().join("legacy");
+        let plan = |executable: &std::path::Path| {
+            std::fs::write(executable, b"x").unwrap();
+            serde_json::json!({
+                "schema_version": 1,
+                "dcc_type": "blender",
+                "executable": executable.display().to_string(),
+                "argv": ["{executable}"],
+            })
+            .to_string()
+        };
+        let legacy_plan = launch_plan_file(&transition, "blender");
+        std::fs::create_dir_all(legacy_plan.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_plan, plan(&dir.path().join("Blender"))).unwrap();
+        let open = dir.path().join("open");
+        std::fs::create_dir_all(&open).unwrap();
+        std::fs::write(open.join("blender.json"), plan(&dir.path().join("Other"))).unwrap();
+        std::fs::set_permissions(&open, std::os::unix::fs::PermissionsExt::from_mode(0o777))
+            .unwrap();
+
+        let request = recorded_launch_request(&primary, Some(&transition), "blender")
+            .expect("a plan in the transition registry must take the fast path");
+        let plans = legacy_plan.parent().unwrap();
+        std::fs::rename(plans, dir.path().join("moved")).unwrap();
+        std::os::unix::fs::symlink(&open, plans).unwrap();
+
+        std::fs::create_dir_all(&request.project).unwrap();
+        if let PlanResolution::Resolved(plan) = resolve(&request, &request.project) {
+            assert_eq!(
+                plan.executable.file_name().unwrap(),
+                "Blender",
+                "the swapped plan was launched"
+            );
+        }
     }
 }

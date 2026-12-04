@@ -651,7 +651,7 @@ pub(crate) fn classify_installed_dccs_from_receipts(
         let lookup_key =
             meshy_dcc_lifecycle::application::instance_launch::plan::normalized_dcc_key(&dcc);
         let launch_plan_exists =
-            meshy_dcc_lifecycle::application::instance_launch::plan::state_plan_path(
+            meshy_dcc_lifecycle::application::instance_launch::plan::state_plan(
                 registry_dir,
                 transition,
                 &dcc,

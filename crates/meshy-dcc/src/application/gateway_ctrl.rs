@@ -240,7 +240,7 @@ fn resolve_gateway_pid_with(
 /// found there still needs a sentinel that proves it owns the endpoint
 /// ([`verify_gateway_pid_ownership_in`]). Files of the transition registry
 /// are read only while they are private to this user
-/// ([`meshy_dcc_paths::transition_path_trusted`]).
+/// ([`meshy_dcc_paths::read_transition_file`]).
 fn resolve_gateway_pid_in(
     args: &GatewayCtrlArgs,
     transition: Option<&Path>,
@@ -252,10 +252,11 @@ fn resolve_gateway_pid_in(
         return pidfile_pid;
     }
     let transition_pid = transition.and_then(|dir| {
-        let pidfile = default_pidfile(dir);
-        meshy_dcc_paths::transition_path_trusted(dir, &pidfile)
-            .then(|| gateway_ensure::read_pid_from_pidfile(Some(&pidfile)))
-            .flatten()
+        meshy_dcc_paths::read_transition_file(dir, &default_pidfile(dir))
+            .ok()?
+            .trim()
+            .parse::<u32>()
+            .ok()
     });
     if !healthy {
         return transition_pid
