@@ -40,7 +40,7 @@ impl Sandbox {
     }
 
     fn temp(&self, name: &str) -> PathBuf {
-        let path = self.root.path().join(name);
+        let path = self.home().join(name);
         std::fs::create_dir_all(&path).unwrap();
         path
     }

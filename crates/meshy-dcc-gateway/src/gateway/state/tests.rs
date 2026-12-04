@@ -1625,7 +1625,7 @@ async fn discovery_reads_the_transition_registry_without_writing_it() {
 
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
-    let temp = root.path().join("tmp");
+    let temp = home.join("tmp");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&temp).unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())

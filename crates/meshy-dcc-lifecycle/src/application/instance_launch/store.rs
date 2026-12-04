@@ -545,13 +545,31 @@ mod tests {
         ] {
             let primary = tempfile::tempdir().unwrap();
             let legacy = tempfile::tempdir().unwrap();
-            std::fs::write(legacy.path().join(LIFECYCLE_INDEX_FILE), index).unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(
+                legacy.path(),
+                std::os::unix::fs::PermissionsExt::from_mode(0o700),
+            )
+            .unwrap();
+            let legacy_records = legacy.path().join(LIFECYCLE_DIR_NAME);
+            std::fs::create_dir(&legacy_records).unwrap();
+            let index_path = legacy_records.join(LIFECYCLE_INDEX_FILE);
+            std::fs::write(&index_path, index).unwrap();
+            assert_eq!(
+                read_transition_file(&legacy_records, &index_path).as_deref(),
+                Some(index)
+            );
             if let Some(record) = record {
-                std::fs::write(legacy.path().join("old-op.json"), record).unwrap();
+                let record_path = legacy_records.join("old-op.json");
+                std::fs::write(&record_path, record).unwrap();
+                assert_eq!(
+                    read_transition_file(&legacy_records, &record_path).as_deref(),
+                    Some(record)
+                );
             }
             let store = LifecycleStore {
                 dir: primary.path().join(LIFECYCLE_DIR_NAME),
-                fallback_dir: Some(legacy.path().to_path_buf()),
+                fallback_dir: Some(legacy_records),
             };
 
             for project in ["/projects/New", "/projects/Old"] {
