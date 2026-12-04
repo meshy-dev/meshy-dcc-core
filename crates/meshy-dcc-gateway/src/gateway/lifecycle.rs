@@ -203,13 +203,19 @@ pub async fn activity_endpoint(
     axum::extract::State(gs): axum::extract::State<GatewayState>,
     axum::extract::Query(scope): axum::extract::Query<meshy_dcc_models::CallerFilter>,
     jobs: Option<axum::Extension<super::webapp::jobs::WebappJobStore>>,
+    #[cfg(feature = "admin")] pending_imports: Option<
+        axum::Extension<std::sync::Arc<super::admin::application::cloud::PendingImportStore>>,
+    >,
 ) -> axum::Json<Value> {
     let mut activity = scoped_activity(&gs, &scope).await;
-    if !scope.is_scoped()
-        && activity["state"] == "idle"
-        && jobs.is_some_and(|axum::Extension(jobs)| jobs.has_unfinished())
-    {
-        activity["state"] = json!("busy");
+    if !scope.is_scoped() && activity["state"] == "idle" {
+        let busy = jobs.is_some_and(|axum::Extension(jobs)| jobs.has_unfinished());
+        #[cfg(feature = "admin")]
+        let busy = busy
+            || pending_imports.is_some_and(|axum::Extension(imports)| imports.has_unconfirmed());
+        if busy {
+            activity["state"] = json!("busy");
+        }
     }
     axum::Json(activity)
 }

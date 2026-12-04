@@ -120,7 +120,14 @@ pub fn build_gateway_router_with_admin(
     let ingress = state.ingress.clone();
     let body_max_bytes = ingress.limits().body_max_bytes;
     let rate_limit_enabled = ingress.limits().rate_limit_per_minute_per_ip > 0;
-    let mut router = build_base_router(state, activity_route(&webapp_state));
+    let activity = activity_route(&webapp_state);
+    #[cfg(feature = "admin")]
+    let activity = if let Some(admin) = &admin_state {
+        activity.layer(Extension(admin.pending_imports.clone()))
+    } else {
+        activity
+    };
+    let mut router = build_base_router(state, activity);
     router = router.layer(RequestBodyLimitLayer::new(body_max_bytes));
     router = router.layer(middleware::from_fn_with_state(
         ingress.clone(),

@@ -16,9 +16,10 @@ one version line.
   when they start a CLI helper or gateway. A later command that needs the
   gateway can restart it to pick up the update when no hosts are live or
   starting and no calls, jobs, lifecycle operations or admin writes are in
-  progress. If the gateway is busy or its activity cannot be confirmed, the
-  command leaves it running and prints a restart hint. Successful JSON
-  output can include `gateway_restart_pending`.
+  progress. When website imports are enabled, running imports and those
+  awaiting user action also defer the restart. If the gateway is busy or its
+  activity cannot be confirmed, the command leaves it running and prints a
+  restart hint. Successful JSON output can include `gateway_restart_pending`.
 - Local `meshy-dcc list` falls back to a read-only registry snapshot when
   the registry cannot be written. Slow registry-lock waits produce at most
   one warning per minute per directory, with a count of suppressed warnings.
