@@ -301,15 +301,64 @@ fn registry_dir_under(
 
 fn transition_peer(primary: &Path, user: Option<PathBuf>, legacy: PathBuf) -> Option<PathBuf> {
     let user = user?;
-    if user == legacy {
+    let (primary_key, user_key, legacy_key) = (
+        comparable_path(primary),
+        comparable_path(&user),
+        comparable_path(&legacy),
+    );
+    if user_key == legacy_key {
         None
-    } else if primary == user {
+    } else if primary_key == user_key {
         Some(legacy)
-    } else if primary == legacy {
+    } else if primary_key == legacy_key {
         Some(user)
     } else {
         None
     }
+}
+
+/// `path` as compared by [`transition_peer`]: symlinks resolved (macOS
+/// `/tmp` is `/private/tmp`, `/var` is `/private/var`) and, on Windows,
+/// without case or the `\\?\` prefix.
+fn comparable_path(path: &Path) -> PathBuf {
+    let resolved = resolve_symlinks(path);
+    if cfg!(windows) {
+        PathBuf::from(fold_windows_path(&resolved.to_string_lossy()))
+    } else {
+        resolved
+    }
+}
+
+/// `path` canonicalized when it exists; otherwise its longest existing
+/// ancestor canonicalized, with the remaining components appended.
+fn resolve_symlinks(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut existing = path;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(existing) {
+            return rest.iter().rev().fold(real, |dir, name| dir.join(name));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// A Windows path spelled for comparison: no `\\?\` (or `\\?\UNC\`)
+/// prefix, backslashes, no trailing separator, lower case.
+fn fold_windows_path(path: &str) -> String {
+    let path = if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
+    };
+    path.replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
 }
 
 // ── Python bindings ──
@@ -426,6 +475,102 @@ mod tests {
         assert_eq!(
             transition_peer(&legacy, Some(legacy.clone()), legacy.clone()),
             None
+        );
+    }
+
+    /// A registry passed in its resolved spelling still pairs with the
+    /// registry its default spelling names, before and after it exists.
+    #[cfg(unix)]
+    #[test]
+    fn transition_pairs_registries_reached_through_a_symlink() {
+        let root =
+            std::env::temp_dir().join(format!("meshy-dcc-paths-link-{}", std::process::id()));
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let user = link.join("home").join(".meshy-dcc").join("registry");
+        let legacy = link.join("tmp").join(LEGACY_REGISTRY_DIR_NAME);
+        let peer = |primary: &Path| transition_peer(primary, Some(user.clone()), legacy.clone());
+
+        for created in [false, true] {
+            if created {
+                std::fs::create_dir_all(&user).unwrap();
+                std::fs::create_dir_all(&legacy).unwrap();
+            }
+            let real_user = real.join("home").join(".meshy-dcc").join("registry");
+            let real_legacy = real.join("tmp").join(LEGACY_REGISTRY_DIR_NAME);
+            assert_eq!(peer(&real_user), Some(legacy.clone()), "created={created}");
+            assert_eq!(peer(&real_legacy), Some(user.clone()), "created={created}");
+            assert_eq!(peer(&user), Some(legacy.clone()), "created={created}");
+            assert_eq!(peer(&real.join("pinned")), None, "created={created}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// macOS: `/tmp` is a symlink to `/private/tmp` (and `/var` to
+    /// `/private/var`), so a resolved temp or home path is the same directory.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn transition_pairs_tmp_with_private_tmp() {
+        let id = format!("meshy-dcc-paths-never-created-{}", std::process::id());
+        let user = Path::new("/tmp").join(&id).join("home/.meshy-dcc/registry");
+        let legacy = Path::new("/tmp")
+            .join(&id)
+            .join("T")
+            .join(LEGACY_REGISTRY_DIR_NAME);
+        let private = Path::new("/private/tmp").join(&id);
+        assert_eq!(
+            transition_peer(
+                &private.join("home/.meshy-dcc/registry"),
+                Some(user.clone()),
+                legacy.clone()
+            ),
+            Some(legacy.clone())
+        );
+        assert_eq!(
+            transition_peer(
+                &private.join("T").join(LEGACY_REGISTRY_DIR_NAME),
+                Some(user.clone()),
+                legacy
+            ),
+            Some(user)
+        );
+        assert!(!Path::new("/tmp").join(&id).exists());
+    }
+
+    #[test]
+    fn windows_paths_compare_without_case_or_verbatim_prefix() {
+        let same = |left: &str, right: &str| fold_windows_path(left) == fold_windows_path(right);
+        assert!(same(
+            r"\\?\C:\Users\A\.meshy-dcc\registry",
+            r"c:\users\a\.meshy-dcc\registry\"
+        ));
+        assert!(same(r"C:/Users/A/AppData", r"c:\users\a\appdata"));
+        assert!(same(r"\\?\UNC\server\share\reg", r"\\Server\Share\reg"));
+        assert!(!same(r"C:\Users\A\registry", r"D:\Users\A\registry"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn transition_pairs_windows_spellings_of_one_registry() {
+        let user = PathBuf::from(r"C:\Users\A\.meshy-dcc\registry");
+        let legacy = PathBuf::from(r"C:\Users\A\AppData\Local\Temp\meshy-dcc-registry");
+        assert_eq!(
+            transition_peer(
+                Path::new(r"\\?\c:\users\a\.meshy-dcc\registry"),
+                Some(user.clone()),
+                legacy.clone()
+            ),
+            Some(legacy.clone())
+        );
+        assert_eq!(
+            transition_peer(
+                Path::new(r"c:\USERS\a\appdata\local\temp\meshy-dcc-registry"),
+                Some(user.clone()),
+                legacy
+            ),
+            Some(user)
         );
     }
 
