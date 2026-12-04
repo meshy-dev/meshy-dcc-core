@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import secrets
 import time
+from time import monotonic
 from typing import Any
 from typing import Dict
 from typing import Iterable
@@ -25,6 +26,8 @@ from typing import Optional
 from typing import Tuple
 import urllib.parse
 import urllib.request
+
+from meshy_dcc_core.cancellation import check_cancelled
 
 BASE_URL = "https://api.polyhaven.com"
 HEADERS = {"User-Agent": "meshy-dcc-polyhaven/0.1"}
@@ -243,6 +246,14 @@ def _unlink_quietly(path: Path) -> None:
         path.unlink()
 
 
+def _remaining_download_time(deadline: float) -> float:
+    check_cancelled()
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Poly Haven download exceeded its time limit")
+    return remaining
+
+
 class DownloadBatch:
     """Download several files into one directory, all or nothing.
 
@@ -259,6 +270,7 @@ class DownloadBatch:
     def __init__(self, output_dir: str, overwrite: bool = False) -> None:
         self.output_dir = validate_output_dir(output_dir)
         self.overwrite = overwrite
+        self._deadline = monotonic() + DOWNLOAD_TIMEOUT_SECS
         self._entries: List[Tuple[str, Tuple[str, ...], Optional[int]]] = []
         self._names = set()
 
@@ -286,6 +298,7 @@ class DownloadBatch:
         backups: Dict[Path, Path] = {}
         committed: List[Path] = []
         try:
+            _remaining_download_time(self._deadline)
             base = self._prepare_output_dir(created_dirs)
             targets = [self._target(base, parts, created_dirs) for _url, parts, _size in self._entries]
             for target in targets:
@@ -293,17 +306,20 @@ class DownloadBatch:
             total = 0
             for (url, _parts, _size), target in zip(self._entries, targets):
                 limit = min(MAX_FILE_BYTES, MAX_TOTAL_DOWNLOAD_BYTES - total)
-                part, written = _stream_to_partial(url, target, limit)
+                part, written = _stream_to_partial(url, target, limit, self._deadline)
                 staged.append((part, target))
                 total += written
             for part, target in staged:
+                _remaining_download_time(self._deadline)
                 self._check_target(target)
                 if target.exists():
                     backup = target.parent / f"{PARTIAL_PREFIX}{secrets.token_hex(8)}{BACKUP_SUFFIX}"
                     target.replace(backup)
                     backups[target] = backup
+                _remaining_download_time(self._deadline)
                 part.replace(target)
                 committed.append(target)
+            _remaining_download_time(self._deadline)
         except BaseException:
             for part, _target in staged:
                 _unlink_quietly(part)
@@ -385,9 +401,10 @@ def _sweep_stale_partials(target: Path) -> None:
                 part.unlink()
 
 
-def _stream_to_partial(url: str, target: Path, limit: int) -> Tuple[Path, int]:
+def _stream_to_partial(url: str, target: Path, limit: int, deadline: float) -> Tuple[Path, int]:
     """Stream ``url`` into a new ``.part`` file beside ``target``; return it and its size."""
-    with _open(url, ALLOWED_DOWNLOAD_HOSTS, DOWNLOAD_TIMEOUT_SECS) as response:
+    with _open(url, ALLOWED_DOWNLOAD_HOSTS, _remaining_download_time(deadline)) as response:
+        _remaining_download_time(deadline)
         expected = _refuse_if_declared_too_large(response, limit, target.name)
         part = target.parent / f"{_partial_prefix(target)}{secrets.token_hex(8)}{PARTIAL_SUFFIX}"
         try:
@@ -395,6 +412,7 @@ def _stream_to_partial(url: str, target: Path, limit: int) -> Tuple[Path, int]:
             with part.open("xb") as handle:
                 while True:
                     chunk = response.read(DOWNLOAD_CHUNK_BYTES)
+                    _remaining_download_time(deadline)
                     if not chunk:
                         break
                     written += len(chunk)

@@ -28,6 +28,9 @@ import pytest
 import meshy_dcc_core
 from meshy_dcc_core._server.inprocess_executor import run_skill_script
 from meshy_dcc_core.asset_import import AssetDescriptor
+from meshy_dcc_core.cancellation import CancelToken
+from meshy_dcc_core.cancellation import reset_cancel_token
+from meshy_dcc_core.cancellation import set_cancel_token
 
 SKILLS_ROOT = Path(__file__).resolve().parents[1] / "python" / "meshy_dcc_core" / "skills"
 SKILL_DIR = SKILLS_ROOT / "polyhaven-assets"
@@ -932,6 +935,40 @@ def test_an_interrupt_mid_stream_still_cleans_up(polyhaven, tmp_path) -> None:
     )
 
     _assert_failed(result)
+    assert _tree(tmp_path) == []
+
+
+@pytest.mark.parametrize("stop", ["cancel", "deadline"])
+def test_download_checks_for_stop_after_a_blocking_read(polyhaven, tmp_path, monkeypatch, stop) -> None:
+    polyhaven.add_json(f"{API}/files/studio_small_09", _hdri_files())
+    stream = polyhaven.add(HDR_URL, HDR_BYTES)
+    downloader = load_script("download_polyhaven_asset")
+    clock = 0.0
+    monkeypatch.setattr(downloader.polyhaven, "monotonic", lambda: clock)
+    token = CancelToken()
+    read = stream.read
+
+    def interrupted_read(size):
+        nonlocal clock
+        chunk = read(min(size, 1024))
+        if stream.reads == 2:
+            if stop == "cancel":
+                token.cancel()
+            else:
+                clock = 121.0
+        return chunk
+
+    monkeypatch.setattr(stream, "read", interrupted_read)
+    reset = set_cancel_token(token)
+    try:
+        result = downloader.main(
+            asset_id="studio_small_09", output_dir=str(tmp_path / "new"), file_type="hdr", resolution="1k"
+        )
+    finally:
+        reset_cancel_token(reset)
+
+    _assert_failed(result)
+    assert stream.reads == 2
     assert _tree(tmp_path) == []
 
 

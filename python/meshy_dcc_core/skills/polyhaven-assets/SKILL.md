@@ -54,11 +54,13 @@ asks for a stock prop.
    - texture set or model: `"file_type": "gltf"` (or `blend`, `fbx`, `usd`); the
      referenced textures land under the same directory, at the relative paths the
      main file expects.
-4. Pass `asset_descriptor.variants[0].local_path` to the host: a world or
+4. Wait for the download job to succeed (`meshy-dcc call --wait` or poll the job).
+   Pass `asset_descriptor.variants[0].local_path` to the host: a world or
    environment lighting tool for an HDRI, an import tool for a model or texture set.
    Read the scene back afterwards.
 
-Start with `1k` or `2k`; larger files take longer and may exceed the size limits.
+Start with `1k` or `2k`. If the job times out after two minutes of execution,
+retry with a lower resolution or download independent assets in separate jobs.
 
 ## Safety limits
 
