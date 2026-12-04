@@ -143,7 +143,7 @@
   "connectors.desc.c4d": "通过 c4dpy 编辑项目文件夹里的 .c4d，不打开软件窗口",
   "connectors.desc.roblox": "场景树、实例，以及把 Meshy 模型导入 place",
   "connectors.desc.3dsmax": "场景与带 Physical 材质的 FBX 导入，仅 Windows",
-  "connectors.desc.openusd": "编写与读取 USD 场景、导入 Meshy USDZ 模型、校验并打包 USDZ，无需额外软件",
+  "connectors.desc.openusd": "编写与读取 USD 场景、导入 Meshy USDZ 模型、校验并打包 USDZ",
   "connectors.desc.touchdesigner": "算子网络、参数、DAT 内容，以及把 Meshy 模型导入当前工程",
   "connectors.desc.sketchup": "模型实体、材质、场景，以及导入 Meshy GLB 或 USDZ 并读回 PBR",
   "connectors.install": "安装",
