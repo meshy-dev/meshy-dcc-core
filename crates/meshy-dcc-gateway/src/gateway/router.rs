@@ -1,6 +1,6 @@
 //! Gateway axum router builder.
 
-use axum::{Router, middleware, routing};
+use axum::{Extension, Router, middleware, routing};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
 
@@ -71,7 +71,7 @@ pub fn build_gateway_router_with_webapp(
     let ingress = state.ingress.clone();
     let body_max_bytes = ingress.limits().body_max_bytes;
     let rate_limit_enabled = ingress.limits().rate_limit_per_minute_per_ip > 0;
-    let mut r = build_base_router(state);
+    let mut r = build_base_router(state, activity_route(&webapp_state));
     r = r.layer(RequestBodyLimitLayer::new(body_max_bytes));
     r = r.layer(middleware::from_fn_with_state(
         ingress.clone(),
@@ -120,7 +120,7 @@ pub fn build_gateway_router_with_admin(
     let ingress = state.ingress.clone();
     let body_max_bytes = ingress.limits().body_max_bytes;
     let rate_limit_enabled = ingress.limits().rate_limit_per_minute_per_ip > 0;
-    let mut router = build_base_router(state);
+    let mut router = build_base_router(state, activity_route(&webapp_state));
     router = router.layer(RequestBodyLimitLayer::new(body_max_bytes));
     router = router.layer(middleware::from_fn_with_state(
         ingress.clone(),
@@ -206,12 +206,18 @@ async fn hide_webapp_routes(
     next.run(req).await
 }
 
-fn build_base_router(state: GatewayState) -> Router {
+fn activity_route(webapp: &super::webapp::WebappState) -> routing::MethodRouter<GatewayState> {
+    let activity = routing::get(super::lifecycle::activity_endpoint);
+    if webapp.import_enabled {
+        activity.layer(Extension(webapp.jobs.clone()))
+    } else {
+        activity
+    }
+}
+
+fn build_base_router(state: GatewayState, activity: routing::MethodRouter<GatewayState>) -> Router {
     Router::new()
-        .route(
-            "/v1/activity",
-            axum::routing::get(super::lifecycle::activity_endpoint),
-        )
+        .route("/v1/activity", activity)
         .route("/health", routing::get(handle_health))
         .route("/instances", routing::get(handle_instances))
         // GET /mcp → SSE stream; POST /mcp → JSON-RPC handler

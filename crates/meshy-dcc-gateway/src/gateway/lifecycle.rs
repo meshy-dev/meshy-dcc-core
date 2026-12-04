@@ -202,8 +202,16 @@ async fn scoped_activity(gs: &GatewayState, scope: &meshy_dcc_models::CallerFilt
 pub async fn activity_endpoint(
     axum::extract::State(gs): axum::extract::State<GatewayState>,
     axum::extract::Query(scope): axum::extract::Query<meshy_dcc_models::CallerFilter>,
+    jobs: Option<axum::Extension<super::webapp::jobs::WebappJobStore>>,
 ) -> axum::Json<Value> {
-    axum::Json(scoped_activity(&gs, &scope).await)
+    let mut activity = scoped_activity(&gs, &scope).await;
+    if !scope.is_scoped()
+        && activity["state"] == "idle"
+        && jobs.is_some_and(|axum::Extension(jobs)| jobs.has_unfinished())
+    {
+        activity["state"] = json!("busy");
+    }
+    axum::Json(activity)
 }
 
 pub async fn dispatch(

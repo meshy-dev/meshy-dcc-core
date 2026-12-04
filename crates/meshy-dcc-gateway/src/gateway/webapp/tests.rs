@@ -137,6 +137,74 @@ async fn spawn_axum(router: Router) -> (u16, tokio::sync::oneshot::Sender<()>) {
 // ── 0. Website imports are off unless turned on ──────────────────────────────
 
 #[tokio::test]
+async fn gateway_activity_protects_unfinished_website_import_jobs() {
+    use std::time::Instant;
+
+    use super::jobs::JobRecord;
+    use super::types::{JobStatus, ValidatedImportRequest};
+
+    let dir = tempfile::tempdir().unwrap();
+    let gw = make_gateway_state(dir.path());
+    let mut webapp = WebappState::from_gateway(gw.clone());
+    let jobs = webapp.jobs.clone();
+    webapp.import_enabled = false;
+    let disabled = build_gateway_router_with_webapp(gw.clone(), webapp.clone());
+    webapp.import_enabled = true;
+    let app = build_gateway_router_with_webapp(gw, webapp);
+    let activity = |app: Router| async move {
+        let response = app
+            .oneshot(Request::get("/v1/activity").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let (status, _, body) = read_json(response).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    };
+
+    assert_eq!(activity(app.clone()).await["state"], "idle");
+    jobs.insert(JobRecord {
+        job_id: "job-fixture".into(),
+        request_id: "request-fixture".into(),
+        status: JobStatus::Running,
+        stage: Some("launching_host".into()),
+        code: None,
+        message: None,
+        details: None,
+        readback: None,
+        instance_id: None,
+        duration_ms: None,
+        retryable: None,
+        created_at: Instant::now(),
+        target: None,
+        request: ValidatedImportRequest {
+            request_id: "request-fixture".into(),
+            dcc_type: "blender".into(),
+            instance_id: None,
+            url: "https://assets.meshy.ai/models/1/crate.glb".into(),
+            format: "glb".into(),
+            name: None,
+            animation: None,
+            frame_rate: None,
+            sim_ready: None,
+            conflict_policy: Default::default(),
+            auto_launch_confirmed: true,
+        },
+        staged_asset: None,
+    });
+    assert_eq!(activity(disabled).await["state"], "idle");
+    assert_eq!(activity(app.clone()).await["state"], "busy");
+    for (status, expected) in [
+        (JobStatus::NeedsAction, "busy"),
+        (JobStatus::Ok, "idle"),
+        (JobStatus::Error, "idle"),
+    ] {
+        jobs.update("job-fixture", |job| job.status = status)
+            .unwrap();
+        assert_eq!(activity(app.clone()).await["state"], expected);
+    }
+}
+
+#[tokio::test]
 async fn website_imports_answer_not_enabled_while_off() {
     let dir = tempfile::tempdir().unwrap();
     let gw = make_gateway_state(dir.path());
