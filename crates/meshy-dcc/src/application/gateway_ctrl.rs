@@ -163,16 +163,25 @@ pub async fn gateway_stop(
     Ok(gateway_status(args).await)
 }
 
-/// `pid` still has a `__gateway__` sentinel for this endpoint.
+/// `pid` still has a `__gateway__` sentinel for this endpoint, in this
+/// registry or the transition registry.
 fn sentinel_holds(args: &GatewayCtrlArgs, pid: u32) -> bool {
-    let Ok(registry) = FileRegistry::new(args.registry_dir.clone()) else {
-        return false;
-    };
-    registry.list_all().into_iter().any(|entry| {
-        entry.dcc_type == GATEWAY_SENTINEL_DCC_TYPE
-            && gateway_sentinel_targets(&entry, &args.host, args.port)
-            && gateway_sentinel_pid(&entry) == Some(pid)
-    })
+    let transition = meshy_dcc_paths::transition_registry_dir(&args.registry_dir);
+    sentinel_holds_in(args, transition.as_deref(), pid)
+}
+
+/// Read only: a gateway an older CLI started keeps its sentinel in the
+/// `transition` registry until it exits.
+fn sentinel_holds_in(args: &GatewayCtrlArgs, transition: Option<&Path>, pid: u32) -> bool {
+    std::iter::once(args.registry_dir.as_path())
+        .chain(transition)
+        .filter_map(|dir| FileRegistry::read_snapshot(dir).ok())
+        .flat_map(|snapshot| snapshot.live.into_iter().chain(snapshot.dead))
+        .any(|entry| {
+            entry.dcc_type == GATEWAY_SENTINEL_DCC_TYPE
+                && gateway_sentinel_targets(&entry, &args.host, args.port)
+                && gateway_sentinel_pid(&entry) == Some(pid)
+        })
 }
 
 fn prune_stopped_gateway_registry(args: &GatewayCtrlArgs) -> anyhow::Result<usize> {
@@ -220,10 +229,13 @@ fn resolve_gateway_pid_with(
     resolve_gateway_pid_in(args, transition.as_deref(), healthy, is_alive)
 }
 
-/// Pidfile, else the unique live sentinel of `args.registry_dir`, else the
-/// unique live sentinel of the `transition` registry: a gateway an older CLI
-/// started keeps its pidfile and sentinel there. The transition registry is
-/// only read.
+/// The live pid of the pidfile of `args`, else of the `transition` registry's
+/// pidfile: a gateway an older CLI started keeps its pidfile and sentinel
+/// there. A healthy endpoint without one is matched to the unique live
+/// sentinel of `args.registry_dir`, else of `transition`; a stopped one keeps
+/// the recorded pid. The transition registry is only read, and stopping a pid
+/// found there still needs a sentinel that proves it owns the endpoint
+/// ([`verify_gateway_pid_ownership_in`]).
 fn resolve_gateway_pid_in(
     args: &GatewayCtrlArgs,
     transition: Option<&Path>,
@@ -231,13 +243,23 @@ fn resolve_gateway_pid_in(
     is_alive: impl Fn(u32) -> bool + Copy,
 ) -> Option<u32> {
     let pidfile_pid = gateway_ensure::read_pid_from_pidfile(Some(&args.pidfile));
-    if pidfile_pid.is_some_and(is_alive) || !healthy {
+    if pidfile_pid.is_some_and(is_alive) {
         return pidfile_pid;
+    }
+    let transition_pid = transition
+        .and_then(|dir| gateway_ensure::read_pid_from_pidfile(Some(&default_pidfile(dir))));
+    if !healthy {
+        return transition_pid
+            .filter(|pid| is_alive(*pid))
+            .or(pidfile_pid)
+            .or(transition_pid);
     }
 
     live_gateway_sentinel_pid(&args.registry_dir, args, is_alive)
         .or_else(|| transition.and_then(|dir| live_gateway_sentinel_pid(dir, args, is_alive)))
+        .or_else(|| transition_pid.filter(|pid| is_alive(*pid)))
         .or(pidfile_pid)
+        .or(transition_pid)
 }
 
 fn live_gateway_sentinel_pid(
@@ -787,5 +809,111 @@ mod tests {
         verify_gateway_pid_ownership_in(&args, Some(&legacy), pid).unwrap();
         assert!(verify_gateway_pid_ownership_in(&args, Some(&legacy), pid + 1).is_err());
         assert_eq!(std::fs::read(&services).unwrap(), before);
+    }
+
+    /// Keep the returned registry: dropping it ends the row's owner.
+    fn transition_sentinel(legacy: &Path, pid: u32) -> FileRegistry {
+        let mut sentinel = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", 19765);
+        sentinel.metadata.insert(
+            "gateway_health_url".to_string(),
+            "http://127.0.0.1:19765/health".to_string(),
+        );
+        sentinel
+            .metadata
+            .insert("gateway_process_pid".to_string(), pid.to_string());
+        let registry = FileRegistry::new(legacy).unwrap();
+        registry.register(sentinel).unwrap();
+        registry
+    }
+
+    /// Every file under `dir` with its contents.
+    fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file())
+            .map(|path| {
+                let bytes = std::fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// The pidfile an older CLI wrote in the transition registry names the
+    /// gateway when this registry has neither pidfile nor sentinel, healthy
+    /// or not; it is only read.
+    #[test]
+    fn gateway_pid_falls_back_to_the_transition_pidfile() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("registry");
+        let legacy = dir.path().join("legacy");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let args =
+            gateway_ctrl_args("127.0.0.1".to_string(), 19765, Some(primary.clone()), None).unwrap();
+        let pid = std::process::id();
+        let alive = |candidate| candidate == pid;
+        std::fs::write(default_pidfile(&legacy), pid.to_string()).unwrap();
+
+        // Healthy, transition pidfile only.
+        assert_eq!(
+            resolve_gateway_pid_in(&args, Some(&legacy), true, alive),
+            Some(pid)
+        );
+        // Not healthy, transition pidfile only.
+        assert_eq!(
+            resolve_gateway_pid_in(&args, Some(&legacy), false, alive),
+            Some(pid)
+        );
+        // Not healthy, transition sentinel and pidfile.
+        let _sentinel = transition_sentinel(&legacy, pid);
+        let before = tree(&legacy);
+        assert_eq!(
+            resolve_gateway_pid_in(&args, Some(&legacy), false, alive),
+            Some(pid)
+        );
+        // Stopping it still needs the sentinel to prove ownership.
+        verify_gateway_pid_ownership_in(&args, Some(&legacy), pid).unwrap();
+        assert_eq!(tree(&legacy), before);
+        assert!(!primary.exists());
+
+        // A dead pid there is reported only when this registry has no pidfile;
+        // a live one is preferred over a dead one here.
+        assert_eq!(
+            resolve_gateway_pid_in(&args, Some(&legacy), false, |_| false),
+            Some(pid)
+        );
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::write(&args.pidfile, "42").unwrap();
+        assert_eq!(
+            resolve_gateway_pid_in(&args, Some(&legacy), false, |_| false),
+            Some(42)
+        );
+        assert_eq!(
+            resolve_gateway_pid_in(&args, Some(&legacy), false, alive),
+            Some(pid)
+        );
+    }
+
+    /// `gateway stop` waits for the sentinel of a gateway an older CLI started
+    /// to go away from the transition registry, without writing it.
+    #[test]
+    fn stop_waits_on_the_transition_registry_sentinel() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("registry");
+        let legacy = dir.path().join("legacy");
+        let args =
+            gateway_ctrl_args("127.0.0.1".to_string(), 19765, Some(primary.clone()), None).unwrap();
+        let pid = std::process::id();
+
+        assert!(!sentinel_holds_in(&args, Some(&legacy), pid));
+        let _sentinel = transition_sentinel(&legacy, pid);
+        let before = tree(&legacy);
+        assert!(!sentinel_holds_in(&args, None, pid));
+        assert!(sentinel_holds_in(&args, Some(&legacy), pid));
+        assert!(!sentinel_holds_in(&args, Some(&legacy), pid + 1));
+        assert_eq!(tree(&legacy), before);
+        assert!(!primary.exists());
     }
 }
