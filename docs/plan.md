@@ -24,9 +24,9 @@
 - **DCC 范围与 adapter**：
   - adapter 都是 Meshy 自有，放在同一个仓库 `meshy-dev/meshy-dcc-adapters`（每个宿主一个目录、各自的版本线，
     发版 tag 为 `<host>-v<version>`），都基于本仓库的 `meshy_dcc_core` 构建，经 Meshy 渠道发布。
-  - 内置 catalog（`meshy-dcc-catalog.yml`）列出 23 个宿主：Blender、Unity、Godot、Unreal、ZBrush、
+  - 内置 catalog（`meshy-dcc-catalog.yml`）列出 24 个宿主：Blender、Unity、Godot、Unreal、ZBrush、
     Maya、3ds Max、Roblox、Omniverse、Houdini、Cinema 4D、Marmoset、Substance 3D Painter / Designer、
-    Mari、OpenUSD、Katana、MotionBuilder、SketchUp、FreeCAD、OpenSCAD、Material Maker、Photoshop。
+    Mari、OpenUSD、Katana、MotionBuilder、SketchUp、TouchDesigner、FreeCAD、OpenSCAD、Material Maker、Photoshop。
   - adapter 发布前，条目为 `not_available`。
   - 其他宿主以后作为 Meshy marketplace 的可选包提供，有需要时按同样方式制作，不进内置 catalog。
 - **Send To 并入 core（2026-10-19 定方向，待做，见第 6 节 R4）**：core 的目标是统一的 Meshy
@@ -143,7 +143,8 @@ ORM 打包图要按 glTF 约定取通道：G = roughness，B = metallic。现有
 | FreeCAD | `meshy-dcc-freecad` 0.1.2 已发布，真机验证过（1.1.4） | 按项目安装的服务每次调用起 FreeCADCmd（safe mode，不写用户目录）；Meshy GLB 转 Mesh::Feature 读回 | day-0 |
 | Maya | `meshy-dcc-maya` 0.1.2 已发布，真机：Windows 2027.2（macOS 未跑） | 用户 modules 目录一个 `.mod` 指向解开的包；Meshy FBX 导入建 standardSurface（G=roughness、B=metalness） | day-0 |
 | ZBrush | `meshy-dcc-zbrush` 0.1.2 已发布，真机：Windows 2026.2.1（macOS 本机企业限制不能启动） | 按项目：`ZBrush -script <包内 bridge>`，只认 start-instance 启动的；每次启动一个 token；OBJ 导入、.zpr/.ztl 存取 | day-0 |
-| Marmoset、Substance 3D Designer、Mari、OpenUSD、Katana、MotionBuilder、SketchUp、Photoshop | 待建 | 改造为 Meshy adapter；本机无宿主的只做构建与单测，标 experimental | 以后 |
+| OpenUSD、TouchDesigner、SketchUp | 已在 core 0.3.0 登记（内置 catalog 占位、Admin 页面、内嵌 Agent Skill），连接器随后单独发版；发版前条目为 `not_available`，发版后才进支持矩阵 | OpenUSD：按项目安装的 headless 服务，自带 `usd-core`，不依赖宿主应用；TouchDesigner（2025+）：用户目录放启动脚本，每个工程接一次 Execute DAT；SketchUp（2021+）：Plugins 里一个 Ruby 扩展 + 外部 Python sidecar，只做过桩测试 | 0.3.0 |
+| Marmoset、Substance 3D Designer、Mari、Katana、MotionBuilder、Photoshop | 待建 | 改造为 Meshy adapter；本机无宿主的只做构建与单测，标 experimental | 以后 |
 | Omniverse | 新做 | Kit 扩展加载 wheel；参考 Send To 版 Kit 扩展 | 暂缓 |
 
 只有真实 OS × 宿主 × adapter 验证通过的组合才进入支持矩阵。
