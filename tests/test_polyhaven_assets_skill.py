@@ -265,6 +265,16 @@ def test_search_filters_by_query_and_limit(polyhaven) -> None:
     assert polyhaven.user_agents == ["meshy-dcc-polyhaven/0.1"]
 
 
+def test_search_text_is_never_sent_to_the_public_api(polyhaven) -> None:
+    polyhaven.add_json(f"{API}/assets?t=textures", {"example": {"name": "Stone & Moss", "type": 1}})
+
+    result = load_script("search_polyhaven_assets").main(query="Stone & Moss", asset_type="textures")
+
+    assert result["success"] is True, result
+    assert [asset["id"] for asset in result["context"]["assets"]] == ["example"]
+    assert polyhaven.requests == [f"{API}/assets?t=textures"]
+
+
 def test_search_tolerates_malformed_entries(polyhaven) -> None:
     polyhaven.add_json(
         f"{API}/assets",
