@@ -143,11 +143,12 @@ impl LifecycleStore {
     }
 
     /// A record of the transition registry. That registry belongs to an
-    /// older CLI and is never cleaned up here, so an unreadable record is
-    /// skipped with a warning instead of failing the caller.
+    /// older CLI and is never cleaned up here, so an unreadable record, or one
+    /// that is not private to this user, is skipped with a warning instead of
+    /// failing the caller.
     fn load_transition(dir: &Path, operation_id: &str) -> Option<LifecycleOperation> {
         let path = dir.join(format!("{operation_id}.json"));
-        if !path.is_file() {
+        if !transition_file_readable(dir, &path) {
             return None;
         }
         Self::read_operation(&path, operation_id)
@@ -190,7 +191,11 @@ impl LifecycleStore {
         let Some(dir) = &self.fallback_dir else {
             return Ok(None);
         };
-        let index = match read_index_at(&dir.join(LIFECYCLE_INDEX_FILE)) {
+        let index_path = dir.join(LIFECYCLE_INDEX_FILE);
+        if !transition_file_readable(dir, &index_path) {
+            return Ok(None);
+        }
+        let index = match read_index_at(&index_path) {
             Ok(index) => index,
             Err(error) => {
                 tracing::warn!("skipping transition registry index: {error:#}");
@@ -245,9 +250,10 @@ impl LifecycleStore {
     pub fn is_stopping(&self, instance_id: &uuid::Uuid) -> bool {
         self.stopping_path(instance_id).is_file()
             || self.fallback_dir.as_ref().is_some_and(|dir| {
-                dir.join(STOPPING_DIR_NAME)
-                    .join(instance_id.to_string())
-                    .is_file()
+                transition_file_readable(
+                    dir,
+                    &dir.join(STOPPING_DIR_NAME).join(instance_id.to_string()),
+                )
             })
     }
 
@@ -281,6 +287,24 @@ impl LifecycleStore {
             .with_context(|| format!("writing lifecycle index {}", self.index_path().display()))?;
         Ok(())
     }
+}
+
+/// `path`, under the transition registry's lifecycle `dir`, exists and is
+/// private to this user from the registry down
+/// ([`meshy_dcc_paths::transition_path_trusted`]).
+fn transition_file_readable(dir: &Path, path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let registry = dir.parent().unwrap_or(dir);
+    if meshy_dcc_paths::transition_path_trusted(registry, path) {
+        return true;
+    }
+    tracing::warn!(
+        "skipping {} of the previous registry: it is not private to this user",
+        path.display()
+    );
+    false
 }
 
 fn read_index_at(path: &Path) -> anyhow::Result<OperationIndex> {

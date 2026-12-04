@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use crate::domain::refusal::{Refusal, RefusalKind};
 use anyhow::Context;
-use meshy_dcc_transport::discovery::file_registry::FileRegistry;
+use meshy_dcc_transport::discovery::file_registry::{FileRegistry, RegistrySnapshot};
 use meshy_dcc_transport::discovery::types::{
     GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry, ServiceStatus, instance_status_from_entry,
 };
@@ -93,9 +93,33 @@ pub fn transition_dcc_entries(registry_dir: &Path) -> Vec<ServiceEntry> {
 /// not break the primary registry.
 pub fn transition_live_rows(registry_dir: &Path) -> Vec<ServiceEntry> {
     meshy_dcc_paths::transition_registry_dir(registry_dir)
-        .and_then(|dir| FileRegistry::read_snapshot(&dir).ok())
+        .and_then(|dir| transition_snapshot(&dir))
         .map(|snapshot| snapshot.live)
         .unwrap_or_default()
+}
+
+/// The rows of the transition registry `dir`, read without writing. `None`
+/// when it does not exist, cannot be read, or its row file is not private to
+/// this user ([`meshy_dcc_paths::transition_path_trusted`]); the last is
+/// logged once.
+pub fn transition_snapshot(dir: &Path) -> Option<RegistrySnapshot> {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    if !dir.exists() {
+        return None;
+    }
+    // The file `FileRegistry` keeps its rows in.
+    let rows = dir.join("services.json");
+    let checked = if rows.exists() { rows.as_path() } else { dir };
+    if !meshy_dcc_paths::transition_path_trusted(dir, checked) {
+        WARNED.call_once(|| {
+            tracing::warn!(
+                "ignoring {} of the previous registry: it is not private to this user",
+                checked.display()
+            );
+        });
+        return None;
+    }
+    FileRegistry::read_snapshot(dir).ok()
 }
 
 /// Append the `transition` rows whose instance is not already in `primary`:

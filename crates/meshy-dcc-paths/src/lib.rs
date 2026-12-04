@@ -264,9 +264,105 @@ pub fn legacy_registry_dir() -> PathBuf {
 /// its default to the gateway it starts, and `start-instance` to the host, as
 /// `MESHY_DCC_REGISTRY_DIR`, and both must still read the other registry.
 /// Callers only read the returned directory; nothing is written to it.
+///
+/// The legacy registry is returned only while it belongs to this user (see
+/// [`transition_path_trusted`]); otherwise it is ignored and a warning is
+/// logged once.
 #[must_use]
 pub fn transition_registry_dir(primary: &Path) -> Option<PathBuf> {
-    transition_peer(primary, user_registry_dir().ok(), legacy_registry_dir())
+    let legacy = legacy_registry_dir();
+    let peer = transition_peer(primary, user_registry_dir().ok(), legacy.clone())?;
+    if peer == legacy && !legacy_registry_readable(&legacy) {
+        return None;
+    }
+    Some(peer)
+}
+
+/// Whether `path`, the legacy registry `root` or a file or directory in it,
+/// may be read.
+///
+/// On Unix, `root` and every path from it down to `path` must belong to the
+/// current user and must not be writable by the group or others; a sticky
+/// bit does not change that. Symlinks count by what they resolve to, and
+/// `path` must resolve inside `root`. On Windows the legacy registry is read
+/// only under the user's own profile (see [`transition_registry_dir`]), so
+/// this holds for any path there.
+#[must_use]
+pub fn transition_path_trusted(root: &Path, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        untrusted_part(root, path, current_uid()).is_none()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, path);
+        true
+    }
+}
+
+/// The legacy registry `dir` may be read; logs a warning once when it exists
+/// but may not.
+fn legacy_registry_readable(dir: &Path) -> bool {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    if !dir.exists() {
+        return true;
+    }
+    #[cfg(unix)]
+    let reason = untrusted_part(dir, dir, current_uid())
+        .map(|part| format!("{} is not private to this user", part.display()));
+    #[cfg(windows)]
+    let reason = (!under_user_home(dir, user_home().as_deref()))
+        .then(|| "it is outside this user's profile".to_string());
+    #[cfg(not(any(unix, windows)))]
+    let reason = Some("this platform cannot check its owner".to_string());
+    let Some(reason) = reason else {
+        return true;
+    };
+    WARNED.call_once(|| {
+        tracing::warn!("ignoring the previous registry {}: {reason}", dir.display());
+    });
+    false
+}
+
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// The first path from `root` down to `path` (both resolved) that is missing,
+/// not owned by `uid` or writable by the group or others; `path` itself when
+/// it does not resolve inside `root`. `None` when every one is private.
+#[cfg(unix)]
+fn untrusted_part(root: &Path, path: &Path, uid: u32) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let private = |part: &Path| {
+        std::fs::metadata(part).is_ok_and(|meta| meta.uid() == uid && meta.mode() & 0o022 == 0)
+    };
+    let (Ok(root), Ok(resolved)) = (std::fs::canonicalize(root), std::fs::canonicalize(path))
+    else {
+        return Some(path.to_path_buf());
+    };
+    let Ok(rest) = resolved.strip_prefix(&root) else {
+        return Some(resolved);
+    };
+    let mut part = root.clone();
+    if !private(&part) {
+        return Some(part);
+    }
+    for name in rest.components() {
+        part.push(name);
+        if !private(&part) {
+            return Some(part);
+        }
+    }
+    None
+}
+
+/// `dir` lies under `home`, compared like [`transition_peer`] compares.
+#[cfg(windows)]
+fn under_user_home(dir: &Path, home: Option<&Path>) -> bool {
+    home.is_some_and(|home| comparable_path(dir).starts_with(comparable_path(home)))
 }
 
 fn user_home() -> Option<PathBuf> {
@@ -508,6 +604,91 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// The previous registry and what is read from it must belong to this
+    /// user and be writable by nobody else, also through a symlink.
+    #[cfg(unix)]
+    #[test]
+    fn previous_registry_reads_need_private_paths_of_this_user() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let chmod = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let root = tempfile_dir("trust");
+        let registry = root.join("registry");
+        let plans = registry.join("launch-plans");
+        let plan = plans.join("blender.json");
+        std::fs::create_dir_all(&plans).unwrap();
+        std::fs::write(&plan, "{}").unwrap();
+        for dir in [&root, &registry, &plans] {
+            chmod(dir, 0o755);
+        }
+        chmod(&plan, 0o644);
+        let uid = std::fs::metadata(&registry).unwrap().uid();
+
+        assert_eq!(untrusted_part(&registry, &registry, uid), None);
+        assert_eq!(untrusted_part(&registry, &plan, uid), None);
+        // Owned by another user.
+        assert!(untrusted_part(&registry, &plan, uid + 1).is_some());
+        assert!(untrusted_part(&registry, &registry, uid + 1).is_some());
+        // Writable by the group or others, sticky or not.
+        for (path, open) in [
+            (&registry, 0o777),
+            (&registry, 0o1777),
+            (&registry, 0o775),
+            (&plans, 0o757),
+            (&plan, 0o666),
+            (&plan, 0o664),
+        ] {
+            let private = if path == &plan { 0o644 } else { 0o755 };
+            chmod(path, open);
+            assert!(
+                untrusted_part(&registry, &plan, uid).is_some(),
+                "{} {open:o}",
+                path.display()
+            );
+            chmod(path, private);
+        }
+        // Missing, or outside the registry.
+        assert!(untrusted_part(&registry, &plans.join("maya.json"), uid).is_some());
+        assert!(untrusted_part(&registry, &root, uid).is_some());
+
+        // A symlink counts by what it resolves to.
+        let open = root.join("open");
+        std::fs::create_dir_all(&open).unwrap();
+        std::fs::write(open.join("blender.json"), "{}").unwrap();
+        chmod(&open, 0o777);
+        let linked_registry = root.join("linked-registry");
+        std::os::unix::fs::symlink(&open, &linked_registry).unwrap();
+        assert!(untrusted_part(&linked_registry, &linked_registry, uid).is_some());
+        let private = root.join("private");
+        std::fs::create_dir_all(&private).unwrap();
+        chmod(&private, 0o755);
+        let linked_private = root.join("linked-private");
+        std::os::unix::fs::symlink(&private, &linked_private).unwrap();
+        assert_eq!(untrusted_part(&linked_private, &linked_private, uid), None);
+        // A plan linked out of the registry.
+        let linked_plan = plans.join("maya.json");
+        std::os::unix::fs::symlink(open.join("blender.json"), &linked_plan).unwrap();
+        assert!(untrusted_part(&registry, &linked_plan, uid).is_some());
+        assert!(!transition_path_trusted(&registry, &linked_plan));
+        assert!(transition_path_trusted(&registry, &plan));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn tempfile_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "meshy-dcc-paths-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     /// macOS: `/tmp` is a symlink to `/private/tmp` (and `/var` to
     /// `/private/var`), so a resolved temp or home path is the same directory.
     #[cfg(target_os = "macos")]
@@ -549,6 +730,29 @@ mod tests {
         assert!(same(r"C:/Users/A/AppData", r"c:\users\a\appdata"));
         assert!(same(r"\\?\UNC\server\share\reg", r"\\Server\Share\reg"));
         assert!(!same(r"C:\Users\A\registry", r"D:\Users\A\registry"));
+    }
+
+    /// Windows reads the legacy registry only under the user's own profile.
+    #[cfg(windows)]
+    #[test]
+    fn windows_reads_the_legacy_registry_only_under_the_user_profile() {
+        let home = Path::new(r"C:\Users\A");
+        for (dir, readable) in [
+            (r"C:\Users\A\AppData\Local\Temp\meshy-dcc-registry", true),
+            (r"c:\users\a\appdata\local\temp\meshy-dcc-registry", true),
+            (r"C:\Windows\Temp\meshy-dcc-registry", false),
+            (r"C:\Users\AB\Temp\meshy-dcc-registry", false),
+        ] {
+            assert_eq!(
+                under_user_home(Path::new(dir), Some(home)),
+                readable,
+                "{dir}"
+            );
+        }
+        assert!(!under_user_home(
+            Path::new(r"C:\Users\A\Temp\meshy-dcc-registry"),
+            None
+        ));
     }
 
     #[cfg(windows)]

@@ -3601,10 +3601,12 @@ name = "meshy-dcc-paths"
 version = "0.3.0"
 dependencies = [
  "dirs",
+ "libc",
  "pyo3",
  "pyo3-stub-gen",
  "pyo3-stub-gen-derive",
  "serde_json",
+ "tracing",
  "workspace-hack",
 ]
 

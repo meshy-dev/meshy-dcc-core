@@ -162,6 +162,52 @@ fn list_merges_the_user_registry_with_the_legacy_temp_registry() {
     );
 }
 
+/// The legacy registry is read only while it belongs to this user and nobody
+/// else can write it; a symlink counts by what it resolves to.
+#[cfg(unix)]
+#[test]
+fn a_legacy_registry_others_can_write_is_ignored() {
+    use std::os::unix::fs::PermissionsExt;
+    let chmod = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let fixture = spawn_local_mcp_fixture();
+    let port = local_mcp_port(&fixture);
+    let sandbox = Sandbox::new();
+    let temp = sandbox.temp("tmp");
+    let legacy_dir = temp.join(LEGACY_DIR_NAME);
+    let legacy = FileRegistry::new(&legacy_dir).unwrap();
+    let mut older = ServiceEntry::new("blender", "127.0.0.1", port);
+    older.display_name = Some("Legacy-Registry".to_string());
+    legacy.register(older).unwrap();
+    chmod(&legacy_dir, 0o755);
+    let listed = || {
+        let mut command = sandbox.cli(&temp);
+        command.args(["--output", "json", "--gateway", "local", "list"]);
+        display_names(&run_json(command)).contains("Legacy-Registry")
+    };
+    assert!(listed());
+
+    for open in [0o777, 0o1777, 0o775] {
+        chmod(&legacy_dir, open);
+        assert!(!listed(), "{open:o}");
+    }
+    chmod(&legacy_dir, 0o755);
+    chmod(&legacy_dir.join("services.json"), 0o666);
+    assert!(!listed(), "services.json 666");
+    chmod(&legacy_dir.join("services.json"), 0o644);
+    assert!(listed());
+
+    // A symlink to a directory others can write.
+    let open = temp.join("open");
+    std::fs::rename(&legacy_dir, &open).unwrap();
+    chmod(&open, 0o777);
+    std::os::unix::fs::symlink(&open, &legacy_dir).unwrap();
+    assert!(!listed(), "symlink");
+    chmod(&open, 0o755);
+    assert!(listed());
+}
+
 #[test]
 fn explicit_registry_dir_wins_and_skips_the_legacy_registry() {
     let fixture = spawn_local_mcp_fixture();

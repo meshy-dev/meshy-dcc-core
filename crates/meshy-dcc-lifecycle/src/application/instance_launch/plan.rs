@@ -70,17 +70,34 @@ pub fn resolve(request: &StartInstanceRequest, project: &Path) -> PlanResolution
 }
 
 /// The registry's recorded plan for `dcc_type`, else the one an older install
-/// recorded in the `transition` registry (read only).
+/// recorded in the `transition` registry (read only). A plan there is used
+/// only while it belongs to this user
+/// ([`meshy_dcc_paths::transition_path_trusted`]): it names the executable
+/// `start-instance` runs.
 pub fn state_plan_path(
     registry_dir: &Path,
     transition: Option<&Path>,
     dcc_type: &str,
 ) -> Option<PathBuf> {
     let file = format!("{}.json", normalized_dcc_key(dcc_type));
-    std::iter::once(registry_dir)
-        .chain(transition)
-        .map(|dir| dir.join(LAUNCH_PLAN_DIR_NAME).join(&file))
-        .find(|path| path.is_file())
+    let path = |dir: &Path| dir.join(LAUNCH_PLAN_DIR_NAME).join(&file);
+    let own = path(registry_dir);
+    if own.is_file() {
+        return Some(own);
+    }
+    let transition = transition?;
+    let plan = path(transition);
+    if !plan.is_file() {
+        return None;
+    }
+    if !meshy_dcc_paths::transition_path_trusted(transition, &plan) {
+        tracing::warn!(
+            "ignoring launch plan {} of the previous registry: it is not private to this user",
+            plan.display()
+        );
+        return None;
+    }
+    Some(plan)
 }
 
 /// True when a validated launch plan exists for `dcc_type` + `project`.
@@ -296,6 +313,58 @@ mod tests {
             state_plan_path(&registry, Some(&legacy), "Unity"),
             Some(current_plan)
         );
+    }
+
+    /// A plan in the transition registry is only read while it, its
+    /// directory and the registry belong to this user and nobody else can
+    /// write them; a symlink counts by what it resolves to.
+    #[cfg(unix)]
+    #[test]
+    fn transition_registry_plan_must_be_private_to_this_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let chmod = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let registry = dir.path().join("registry");
+        let legacy = dir.path().join("legacy");
+        let plans = legacy.join(LAUNCH_PLAN_DIR_NAME);
+        std::fs::create_dir_all(&plans).unwrap();
+        let executable = dir.path().join("LegacyUnity");
+        std::fs::write(&executable, b"x").unwrap();
+        let plan = plans.join("unity.json");
+        std::fs::write(&plan, write_plan(dir.path(), "unity", &executable)).unwrap();
+        chmod(&legacy, 0o755);
+        chmod(&plans, 0o755);
+        chmod(&plan, 0o644);
+        assert_eq!(
+            state_plan_path(&registry, Some(&legacy), "Unity"),
+            Some(plan.clone())
+        );
+
+        for (path, open, private) in [
+            (&legacy, 0o777, 0o755),
+            (&legacy, 0o1777, 0o755),
+            (&plans, 0o775, 0o755),
+            (&plan, 0o666, 0o644),
+        ] {
+            chmod(path, open);
+            assert_eq!(
+                state_plan_path(&registry, Some(&legacy), "Unity"),
+                None,
+                "{} {open:o}",
+                path.display()
+            );
+            chmod(path, private);
+        }
+
+        // Linked to a file others can replace.
+        let open = dir.path().join("open");
+        std::fs::create_dir_all(&open).unwrap();
+        chmod(&open, 0o777);
+        std::fs::rename(&plan, open.join("unity.json")).unwrap();
+        std::os::unix::fs::symlink(open.join("unity.json"), &plan).unwrap();
+        assert_eq!(state_plan_path(&registry, Some(&legacy), "Unity"), None);
     }
 
     #[test]
