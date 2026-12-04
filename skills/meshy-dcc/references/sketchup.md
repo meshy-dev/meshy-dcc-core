@@ -25,7 +25,7 @@ change you make.
 | Skill | Tools |
 |---|---|
 | `meshy-sketchup` | `import_model` (Meshy GLB or USDZ), `inspect_model` |
-| `sketchup-session` | `get_status`, inspection, root entities, `save_model`, `save_copy`, `validate`, `import_model`, `export_model` |
+| `sketchup-session` | `get_status`, `inspect_model`, `list_entities`, `save_model`, `save_copy`, `validate_model`, `import_model`, `export_model` |
 | `sketchup-modeling` | Box, cylinder, group, transform, rename, erase, select |
 | `sketchup-materials` | List, create, update (SketchUp 2025+ PBR channels), assign, remove |
 | `sketchup-scenes` | Scenes and Tags |

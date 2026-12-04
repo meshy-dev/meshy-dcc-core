@@ -19,6 +19,8 @@ Windows user and 3ds Max version, with the app closed.
 and tested without the host itself. Tell the user that before installing it, and read
 back every change you make with it.
 
+- A connector whose `dcc-types` entry has `catalog_install_available: false` is registered but
+  not published yet. Tell the user it cannot be installed yet instead of trying.
 - `status` `ok` or `partial` is a normal install: the host registers when it starts.
 - `error.code` `DCC_PATH_REQUIRED`: the host was not found in its usual places, or more
   than one copy was. `error.message` lists any copies found. Ask the user which app to

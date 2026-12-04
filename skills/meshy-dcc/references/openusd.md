@@ -19,7 +19,7 @@ USD files with Pixar's `usd-core` 26.8 (`pxr`).
 | `meshy-openusd` | `import_model`, `inspect_model`, `validate_and_package` |
 | `openusd-project` | Project folders and snapshots |
 | `openusd-stage` | Create stages, list prims, define xforms and meshes, author UVs, add references |
-| `openusd-validate` | `validate_stage`, USDZ packaging with dependency checks |
+| `openusd-validate` | `validate_stage`, `package_usdz` (USDZ packaging with dependency checks) |
 | `openusd-material` | Materials and UsdPreviewSurface shaders, UV textures, bindings |
 | `openusd-light-camera` | Cameras and distant, dome and sphere lights |
 | `openusd-animation`, `openusd-composition` | Time samples; sublayers, payloads, variant sets |
