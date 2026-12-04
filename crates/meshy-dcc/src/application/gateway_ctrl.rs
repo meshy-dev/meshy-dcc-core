@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
-use meshy_dcc_transport::discovery::file_registry::FileRegistry;
+use meshy_dcc_lifecycle::application::local_instance::transition_snapshot;
+use meshy_dcc_transport::discovery::file_registry::{FileRegistry, RegistrySnapshot};
 use meshy_dcc_transport::discovery::types::{GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry};
 use serde::Serialize;
 use serde_json::Value;
@@ -174,9 +175,10 @@ fn sentinel_holds(args: &GatewayCtrlArgs, pid: u32) -> bool {
 /// Read only: a gateway an older CLI started keeps its sentinel in the
 /// `transition` registry until it exits.
 fn sentinel_holds_in(args: &GatewayCtrlArgs, transition: Option<&Path>, pid: u32) -> bool {
-    std::iter::once(args.registry_dir.as_path())
-        .chain(transition)
-        .filter_map(|dir| FileRegistry::read_snapshot(dir).ok())
+    FileRegistry::read_snapshot(&args.registry_dir)
+        .ok()
+        .into_iter()
+        .chain(transition.and_then(transition_snapshot))
         .flat_map(|snapshot| snapshot.live.into_iter().chain(snapshot.dead))
         .any(|entry| {
             entry.dcc_type == GATEWAY_SENTINEL_DCC_TYPE
@@ -236,7 +238,9 @@ fn resolve_gateway_pid_with(
 /// sentinel of `args.registry_dir`, else of `transition`; a stopped one keeps
 /// the recorded pid. The transition registry is only read, and stopping a pid
 /// found there still needs a sentinel that proves it owns the endpoint
-/// ([`verify_gateway_pid_ownership_in`]).
+/// ([`verify_gateway_pid_ownership_in`]). Files of the transition registry
+/// are read only while they are private to this user
+/// ([`meshy_dcc_paths::transition_path_trusted`]).
 fn resolve_gateway_pid_in(
     args: &GatewayCtrlArgs,
     transition: Option<&Path>,
@@ -247,8 +251,12 @@ fn resolve_gateway_pid_in(
     if pidfile_pid.is_some_and(is_alive) {
         return pidfile_pid;
     }
-    let transition_pid = transition
-        .and_then(|dir| gateway_ensure::read_pid_from_pidfile(Some(&default_pidfile(dir))));
+    let transition_pid = transition.and_then(|dir| {
+        let pidfile = default_pidfile(dir);
+        meshy_dcc_paths::transition_path_trusted(dir, &pidfile)
+            .then(|| gateway_ensure::read_pid_from_pidfile(Some(&pidfile)))
+            .flatten()
+    });
     if !healthy {
         return transition_pid
             .filter(|pid| is_alive(*pid))
@@ -256,21 +264,25 @@ fn resolve_gateway_pid_in(
             .or(transition_pid);
     }
 
-    live_gateway_sentinel_pid(&args.registry_dir, args, is_alive)
-        .or_else(|| transition.and_then(|dir| live_gateway_sentinel_pid(dir, args, is_alive)))
-        .or_else(|| transition_pid.filter(|pid| is_alive(*pid)))
-        .or(pidfile_pid)
-        .or(transition_pid)
+    // Read-only: `gateway status` and `doctor` report on the registry, they do
+    // not prune it.
+    live_gateway_sentinel_pid(
+        FileRegistry::read_snapshot(&args.registry_dir).ok(),
+        args,
+        is_alive,
+    )
+    .or_else(|| live_gateway_sentinel_pid(transition.and_then(transition_snapshot), args, is_alive))
+    .or_else(|| transition_pid.filter(|pid| is_alive(*pid)))
+    .or(pidfile_pid)
+    .or(transition_pid)
 }
 
 fn live_gateway_sentinel_pid(
-    registry_dir: &Path,
+    snapshot: Option<RegistrySnapshot>,
     args: &GatewayCtrlArgs,
     is_alive: impl Fn(u32) -> bool,
 ) -> Option<u32> {
-    // Read-only: `gateway status` and `doctor` report on the registry, they do
-    // not prune it.
-    let snapshot = FileRegistry::read_snapshot(registry_dir).ok()?;
+    let snapshot = snapshot?;
     let mut pids = snapshot
         .live
         .into_iter()
@@ -393,26 +405,38 @@ pub fn gateway_ctrl_args(
 
 fn verify_gateway_pid_ownership(args: &GatewayCtrlArgs, pid: u32) -> anyhow::Result<()> {
     let transition = meshy_dcc_paths::transition_registry_dir(&args.registry_dir);
-    verify_gateway_pid_ownership_in(args, transition.as_deref(), pid)
+    verify_gateway_pid_ownership_in(
+        args,
+        transition.as_deref(),
+        pid,
+        gateway_ensure::listener_pids_on_port,
+    )
 }
 
 /// Like the registry of `args`, a live sentinel in the `transition` registry
-/// (read only) proves `pid` owns the endpoint.
+/// (read only, and only while it is private to this user) proves `pid` owns
+/// the endpoint, as long as `listeners` (the pids listening on the
+/// endpoint's port) include `pid`.
 fn verify_gateway_pid_ownership_in(
     args: &GatewayCtrlArgs,
     transition: Option<&Path>,
     pid: u32,
+    listeners: impl Fn(u16) -> Vec<u32>,
 ) -> anyhow::Result<()> {
     let proves = |entry: &ServiceEntry| {
         entry.dcc_type == GATEWAY_SENTINEL_DCC_TYPE
             && gateway_sentinel_targets(entry, &args.host, args.port)
             && gateway_sentinel_pid(entry) == Some(pid)
     };
-    if transition
-        .and_then(|dir| FileRegistry::read_snapshot(dir).ok())
-        .is_some_and(|snapshot| snapshot.live.iter().any(proves))
+    let mut not_listening = None;
+    if let Some(dir) = transition
+        && transition_snapshot(dir).is_some_and(|snapshot| snapshot.live.iter().any(proves))
     {
-        return Ok(());
+        let listening = listeners(args.port);
+        if listening.contains(&pid) {
+            return Ok(());
+        }
+        not_listening = Some((dir, listening));
     }
     let registry = FileRegistry::new(args.registry_dir.clone()).with_context(|| {
         format!(
@@ -434,6 +458,15 @@ fn verify_gateway_pid_ownership_in(
         .any(|entry| gateway_sentinel_pid(entry) == Some(pid))
     {
         return Ok(());
+    }
+
+    if let Some((dir, listening)) = not_listening {
+        anyhow::bail!(
+            "refusing to stop gateway at {host}:{port}: pid {pid} holds the gateway sentinel in the previous registry {dir}, but it does not listen on port {port} (listening pids: {listening:?}). Stop the gateway process yourself once you have checked which one it is",
+            host = args.host,
+            port = args.port,
+            dir = dir.display(),
+        );
     }
 
     let observed = if sentinels.is_empty() {
@@ -808,9 +841,12 @@ mod tests {
             resolve_gateway_pid_in(&args, Some(&legacy), true, alive),
             Some(pid)
         );
-        assert!(verify_gateway_pid_ownership_in(&args, None, pid).is_err());
-        verify_gateway_pid_ownership_in(&args, Some(&legacy), pid).unwrap();
-        assert!(verify_gateway_pid_ownership_in(&args, Some(&legacy), pid + 1).is_err());
+        assert!(verify_gateway_pid_ownership_in(&args, None, pid, |_| vec![pid]).is_err());
+        verify_gateway_pid_ownership_in(&args, Some(&legacy), pid, |_| vec![pid]).unwrap();
+        assert!(
+            verify_gateway_pid_ownership_in(&args, Some(&legacy), pid + 1, |_| vec![pid + 1])
+                .is_err()
+        );
         assert_eq!(std::fs::read(&services).unwrap(), before);
     }
 
@@ -877,7 +913,7 @@ mod tests {
             Some(pid)
         );
         // Stopping it still needs the sentinel to prove ownership.
-        verify_gateway_pid_ownership_in(&args, Some(&legacy), pid).unwrap();
+        verify_gateway_pid_ownership_in(&args, Some(&legacy), pid, |_| vec![pid]).unwrap();
         assert_eq!(tree(&legacy), before);
         assert!(!primary.exists());
 
@@ -897,6 +933,74 @@ mod tests {
             resolve_gateway_pid_in(&args, Some(&legacy), false, alive),
             Some(pid)
         );
+    }
+
+    /// A sentinel in the transition registry proves that a pid owns the
+    /// endpoint only while that pid listens on the endpoint's port, and only
+    /// while the registry and the files read from it are private to this user.
+    #[test]
+    fn transition_sentinel_needs_a_listening_pid_and_a_private_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("registry");
+        let legacy = dir.path().join("legacy");
+        let args =
+            gateway_ctrl_args("127.0.0.1".to_string(), 19765, Some(primary.clone()), None).unwrap();
+        let pid = std::process::id();
+        let _sentinel = transition_sentinel(&legacy, pid);
+        let listening = |port: u16| {
+            assert_eq!(port, 19765);
+            vec![pid]
+        };
+        verify_gateway_pid_ownership_in(&args, Some(&legacy), pid, listening).unwrap();
+        for listeners in [vec![], vec![pid + 1]] {
+            let error =
+                verify_gateway_pid_ownership_in(&args, Some(&legacy), pid, |_| listeners.clone())
+                    .expect_err("a pid that does not listen on the port is not stopped");
+            assert!(format!("{error:#}").contains("listen"), "{error:#}");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let chmod = |path: &Path, mode: u32| {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            let services = legacy.join("services.json");
+            std::fs::write(default_pidfile(&legacy), pid.to_string()).unwrap();
+            chmod(&legacy, 0o755);
+            chmod(&services, 0o644);
+            chmod(&default_pidfile(&legacy), 0o644);
+            let alive = |candidate| candidate == pid;
+            assert!(sentinel_holds_in(&args, Some(&legacy), pid));
+            assert_eq!(
+                resolve_gateway_pid_in(&args, Some(&legacy), false, alive),
+                Some(pid)
+            );
+            for (path, open, private) in [
+                (legacy.clone(), 0o777, 0o755),
+                (services.clone(), 0o666, 0o644),
+            ] {
+                chmod(&path, open);
+                assert!(
+                    verify_gateway_pid_ownership_in(&args, Some(&legacy), pid, listening).is_err(),
+                    "{} {open:o}",
+                    path.display()
+                );
+                assert!(!sentinel_holds_in(&args, Some(&legacy), pid));
+                chmod(&path, private);
+            }
+            chmod(&legacy, 0o777);
+            assert_eq!(
+                resolve_gateway_pid_in(&args, Some(&legacy), true, alive),
+                None
+            );
+            chmod(&legacy, 0o755);
+            chmod(&default_pidfile(&legacy), 0o666);
+            assert_eq!(
+                resolve_gateway_pid_in(&args, Some(&legacy), false, alive),
+                None
+            );
+        }
     }
 
     /// `gateway stop` waits for the sentinel of a gateway an older CLI started

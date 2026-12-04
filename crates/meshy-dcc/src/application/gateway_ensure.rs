@@ -251,8 +251,8 @@ fn apply_staged_server_update(exe: &GatewayExecutable) {
 // ── Re-exports for convenience ──────────────────────────────────────────────
 
 pub use ensure::{
-    default_registry_dir, gateway_health_ok, is_process_alive, read_pid_from_pidfile,
-    remove_pidfile, stop_process,
+    default_registry_dir, gateway_health_ok, is_process_alive, listener_pids_on_port,
+    read_pid_from_pidfile, remove_pidfile, stop_process,
 };
 
 #[cfg(test)]
