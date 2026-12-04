@@ -10,7 +10,7 @@ use meshy_dcc_actions::{DispatchJobContext, with_dispatch_job_context};
 use meshy_dcc_jsonrpc::{CallToolMeta, CallToolResult, ToolContent};
 use meshy_dcc_models::{ThreadAffinity, is_valid_progress_token};
 
-use crate::job_aware_invoker::attach_job_id_to_meta;
+use crate::job_aware_invoker::{attach_job_id_to_meta, records_launch_output_dir};
 use crate::server_state::ServerState;
 
 use crate::rmcp_tool_call_dispatch::use_main_thread_route;
@@ -297,9 +297,11 @@ pub(super) async fn dispatch_async_registry_tool(
     // Remember where this job writes its outputs while it is still running:
     // only `complete()` carries a result, so a Running job would otherwise
     // never reconcile its counters against disk (issue #2262).
-    state
-        .jobs
-        .set_output(&job_id, output_target_from_arguments(&call_params));
+    if records_launch_output_dir(&resolved_name) {
+        state
+            .jobs
+            .set_output(&job_id, output_target_from_arguments(&call_params));
+    }
 
     if let Some(session) = session_id {
         state.job_notifier.subscribe_session(session);
@@ -337,6 +339,37 @@ mod admission_tests {
     use super::*;
     use meshy_dcc_jsonrpc::CallToolMetaDcc;
     use meshy_dcc_models::ExecutionMode;
+
+    #[tokio::test]
+    async fn mcp_polyhaven_job_does_not_record_the_unvalidated_output_dir() {
+        use meshy_dcc_actions::{ToolDispatcher, registry::ToolRegistry};
+        use meshy_dcc_skills::SkillCatalog;
+
+        let registry = Arc::new(ToolRegistry::new());
+        let dispatcher = Arc::new(ToolDispatcher::new((*registry).clone()));
+        let catalog = Arc::new(SkillCatalog::new_with_dispatcher(
+            Arc::clone(&registry),
+            Arc::clone(&dispatcher),
+        ));
+        let state = ServerState::builder(registry, dispatcher, catalog).build();
+        let tool = ToolMeta {
+            execution: ExecutionMode::Async,
+            ..Default::default()
+        };
+        let pending = dispatch_async_registry_tool(
+            &state,
+            None,
+            "polyhaven_assets__download_polyhaven_asset".to_string(),
+            json!({"output_dir": "unvalidated"}),
+            None,
+            async_dispatch_config(None, &tool).unwrap(),
+        )
+        .await;
+        let pending = pending.structured_content.unwrap();
+        let job = state.jobs.get(pending["job_id"].as_str().unwrap()).unwrap();
+
+        assert!(job.read().output.is_none());
+    }
 
     #[test]
     fn invalid_tokens_are_not_registered_even_when_async_is_requested() {
