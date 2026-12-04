@@ -70,8 +70,8 @@ pub fn resolve(request: &StartInstanceRequest, project: &Path) -> PlanResolution
 }
 
 /// The registry's recorded plan for `dcc_type`, else the one an older install
-/// recorded in the transition registry (read only).
-fn state_plan_path(
+/// recorded in the `transition` registry (read only).
+pub fn state_plan_path(
     registry_dir: &Path,
     transition: Option<&Path>,
     dcc_type: &str,

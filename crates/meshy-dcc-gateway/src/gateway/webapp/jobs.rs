@@ -271,10 +271,17 @@ pub(crate) fn spawn_auto_launch_import_job(
 
     let spawned_job_id = job_id.clone();
     tokio::spawn(async move {
-        let plan_path = launch_plan_file(&registry_dir, &request.dcc_type);
-        let launched_instance_id = if plan_path.is_file() {
+        let transition = meshy_dcc_paths::transition_registry_dir(&registry_dir);
+        let recorded_plan =
+            meshy_dcc_lifecycle::application::instance_launch::plan::state_plan_path(
+                &registry_dir,
+                transition.as_deref(),
+                &request.dcc_type,
+            );
+        let launched_instance_id = if let Some(plan_path) = recorded_plan {
             // Fast path when a launch plan file is already published (either by
-            // `meshy-dcc install` or an isolated test fixture).
+            // `meshy-dcc install`, an older install in the transition registry,
+            // or an isolated test fixture).
             match launch_via_lifecycle_or_plan(&registry_dir, &request.dcc_type, &plan_path).await {
                 Ok(instance_id) => instance_id,
                 Err((code, msg, retryable)) => {
