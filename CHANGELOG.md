@@ -20,13 +20,13 @@ one version line.
   others; on Windows it must be under the user's profile. Otherwise it is
   ignored with a warning. `doctor` shows how many running instances still
   register there, with a hint to update their connector.
-- When the CLI starts or reuses the gateway and finds one an earlier release
-  started, which reads only the old registry, it restarts that gateway if no
-  host is registered in either registry, the gateway reports idle and its
-  process listens on the gateway port. Otherwise the command says that hosts
-  started now appear in `meshy-dcc list` only after `meshy-dcc gateway
-  restart`, and its JSON output includes `gateway_restart_pending` with the
-  reason.
+- When the CLI reuses a gateway an earlier release started, which reads only
+  the old registry, it leaves that gateway running and says that hosts started
+  now appear in `meshy-dcc list` only after `meshy-dcc gateway restart`. Its
+  JSON output includes `gateway_restart_pending` with reason
+  `legacy_registry_gateway`. Gateways of this release mark their sentinel with
+  `registry_transition_reads`, so one started with the old registry as its
+  own is not mistaken for an earlier one.
 - `acquire_dcc_instance` and `release_dcc_instance` answer
   `instance_in_previous_registry` for an instance only the old registry
   lists, which the gateway reads but does not lease.
