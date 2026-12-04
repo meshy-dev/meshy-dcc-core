@@ -970,6 +970,61 @@ mod gateway_side {
         }
     }
 
+    #[cfg(test)]
+    #[tokio::test]
+    async fn truncated_timeout_span_survives_trace_readback() {
+        use crate::gateway::admin::trace::{
+            DispatchTrace, MAX_OUTPUT_BYTES, TraceLog, TracePayload, TraceSpan,
+        };
+        use crate::gateway::handlers::test_gateway_state;
+        use std::sync::Arc;
+
+        let raw = json!({"data": "x".repeat(MAX_OUTPUT_BYTES), "error": "BridgeTimeoutError"})
+            .to_string();
+        let output = TracePayload::from_str(&raw, MAX_OUTPUT_BYTES);
+        assert!(output.truncated);
+        assert_eq!(outcome(false, Some(&output.content)), "error");
+        let span = capture_timeout_if_truncated(
+            TraceSpan::new("response", 0, 0).with_error(),
+            true,
+            &raw,
+            output.truncated,
+        );
+        let trace: DispatchTrace = serde_json::from_value(json!({
+            "request_id": "truncated-timeout",
+            "method": "tools/call",
+            "tool_slug": "blender.fixture__inspect",
+            "dcc_type": "blender",
+            "started_at": now_ms(),
+            "total_ms": 1,
+            "ok": false,
+            "spans": [span],
+            "output": output
+        }))
+        .unwrap();
+
+        let log = Arc::new(TraceLog::new(10));
+        #[cfg(feature = "admin-persist-sqlite")]
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(feature = "admin-persist-sqlite")]
+        let reader = {
+            use crate::gateway::admin::sqlite_lane::AdminSqliteLane;
+            let lane = AdminSqliteLane::spawn(dir.path().join("admin.sqlite"), 30).unwrap();
+            lane.try_persist_trace(&trace);
+            assert!(lane.flush());
+            Some(lane.reader())
+        };
+        #[cfg(not(feature = "admin-persist-sqlite"))]
+        let reader = {
+            log.push(trace);
+            None
+        };
+        let state = AdminState::new(test_gateway_state(VERSION)).with_trace_log(log, reader);
+        let rollup = input(&state, BTreeSet::new(), 0, now_ms(), Counters::default()).await;
+        assert_eq!(rollup.calls.len(), 1);
+        assert_eq!(rollup.calls[0].outcome, "timeout");
+    }
+
     fn window_start(st: &State, now: u64) -> u64 {
         st.last_rollup_ms
             .filter(|&ms| ms < now)
@@ -1529,6 +1584,27 @@ mod tests {
         assert_eq!(skill_of("plain_tool"), None);
         assert_eq!(host_major(Some("2022.3.1f1")), "2022");
         assert_eq!(host_major(None), "unknown");
+    }
+
+    #[test]
+    fn capture_timeout_marks_only_truncated_timeout_errors() {
+        use crate::gateway::admin::trace::TraceSpan;
+
+        let timeout = r#"{"error":"BridgeTimeoutError"}"#;
+        for (is_error, output, truncated, expected) in [
+            (true, timeout, true, Some(&Value::Bool(true))),
+            (true, timeout, false, None),
+            (false, timeout, true, None),
+            (true, r#"{"message":"timed out"}"#, true, None),
+        ] {
+            let span = capture_timeout_if_truncated(
+                TraceSpan::new("response", 0, 0),
+                is_error,
+                output,
+                truncated,
+            );
+            assert_eq!(span.attributes.get(TIMEOUT_SPAN_ATTRIBUTE), expected);
+        }
     }
 
     #[test]

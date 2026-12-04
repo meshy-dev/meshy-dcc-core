@@ -49,6 +49,8 @@ pub use proxy_impl::{handle_proxy_dcc, handle_proxy_instance};
 pub use registration_impl::{
     handle_v1_instances_deregister, handle_v1_instances_heartbeat, handle_v1_instances_register,
 };
+#[cfg(all(test, feature = "admin"))]
+pub(crate) use rest_impl::rest_impl_tests::test_gateway_state;
 pub use rest_impl::{
     handle_gateway_yield, handle_health, handle_instances, handle_v1_call, handle_v1_call_batch,
     handle_v1_context, handle_v1_dcc_instance_call, handle_v1_dcc_instance_describe,
