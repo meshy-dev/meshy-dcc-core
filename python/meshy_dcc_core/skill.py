@@ -101,6 +101,7 @@ _BUNDLED_SKILL_NAMES: tuple[str, ...] = (
     "lookdev-turntable",
     "media",
     "modeling-spec",
+    "polyhaven-assets",
     "qt-ui-inspector",
     "ui-control",
     "workflow",

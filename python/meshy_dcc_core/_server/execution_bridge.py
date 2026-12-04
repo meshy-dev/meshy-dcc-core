@@ -10,13 +10,16 @@ attachment.
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any
 from typing import Callable
 from typing import Mapping
 
 from meshy_dcc_core._runtime.core_availability import is_core_extension_available
+from meshy_dcc_core._server._gateway_registry import registered_instance_project
 from meshy_dcc_core._server.inprocess_executor import BaseDccCallableDispatcher
 from meshy_dcc_core._server.inprocess_executor import HostExecutionBridge
+from meshy_dcc_core.constants import ENV_START_PROJECT
 from meshy_dcc_core.script_execution import allow_script_materialization_root
 
 try:
@@ -48,7 +51,7 @@ class ExecutionBridgeBinder:
         self._owner = owner
 
     def _with_adapter_context(self, executor: Callable[..., Any]) -> Callable[..., Any]:
-        """Inject server-owned UI scope after public argument validation."""
+        """Inject server-owned context after public argument validation."""
         owner = self._owner
         trusted_adapter_scope = {
             "dcc_type": owner._dcc_name,
@@ -66,6 +69,12 @@ class ExecutionBridgeBinder:
             skill_name = str(metadata.get("skill_name") or "")
             if skill_name == "ui-control" or action_name.startswith("ui_control__"):
                 metadata["trusted_adapter_scope"] = dict(trusted_adapter_scope)
+            elif action_name == "polyhaven_assets__download_polyhaven_asset" and not os.environ.get(ENV_START_PROJECT):
+                instance_id = owner.instance_id
+                if instance_id:
+                    project = registered_instance_project(owner._config.registry_dir, instance_id)
+                    if project:
+                        metadata["registered_project"] = project
             return executor(script_path, params, **metadata)
 
         return _executor

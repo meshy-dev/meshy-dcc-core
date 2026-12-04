@@ -17,6 +17,7 @@ SKILL_ROOTS = [
     REPO_ROOT / "python" / "meshy_dcc_core" / "skills" / "workflow",
     REPO_ROOT / "python" / "meshy_dcc_core" / "skills" / "lookdev-turntable",
     REPO_ROOT / "python" / "meshy_dcc_core" / "skills" / "modeling-spec",
+    REPO_ROOT / "python" / "meshy_dcc_core" / "skills" / "polyhaven-assets",
 ]
 
 #: Bundled cross-DCC skills and the tools each one must register.
@@ -32,6 +33,11 @@ CROSS_DCC_SKILL_TOOLS = {
         "modeling_spec__validate_scene_vs_spec",
         "modeling_spec__make_comparison_sheet",
         "modeling_spec__image_stats",
+    },
+    "polyhaven-assets": {
+        "polyhaven_assets__search_polyhaven_assets",
+        "polyhaven_assets__list_polyhaven_files",
+        "polyhaven_assets__download_polyhaven_asset",
     },
 }
 
@@ -109,6 +115,7 @@ def test_cross_dcc_skills_are_discovered_from_the_wheel(monkeypatch) -> None:
 def test_cross_dcc_skills_register_every_tool_from_bundled_paths() -> None:
     registry = meshy_dcc_core.ToolRegistry()
     catalog = meshy_dcc_core.SkillCatalog(registry)
+    catalog.set_in_process_executor(meshy_dcc_core.HostExecutionBridge().as_inprocess_executor())
     catalog.discover(extra_paths=skill_module._get_bundled_skill_discovery_paths())
 
     for skill_name, expected in CROSS_DCC_SKILL_TOOLS.items():

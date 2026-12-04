@@ -70,9 +70,16 @@ each one on a real host before porting it as a Rust test.
   billing logic, or a second credential store; protect stored tokens with `0600`
   permissions, single-flight refresh locking, and redacted `Debug` output so
   secrets never enter logs, bug reports, or telemetry.
-- Besides installs, updates, Hosted MCP calls and allowlisted CDN downloads, two
-  things leave the machine. A bug report, sent only when the user runs
-  `meshy-dcc report --yes` (or clicks **Send** in the window) after seeing it;
+- The bundled `polyhaven-assets` skill uses HTTPS only for the allowlisted
+  public Poly Haven API (`api.polyhaven.com`) and asset CDN hosts
+  (`dl.polyhaven.org`, `cdn.polyhaven.org`). Requests send only the asset
+  category, validated asset ID, resolution, and format as needed to select
+  and fetch an asset. Search text is filtered locally. Requests carry no
+  user or device identifiers.
+- Besides installs, updates, Hosted MCP calls, allowlisted CDN downloads and
+  the Poly Haven requests above, two things leave the machine. A bug report,
+  sent only when the user runs `meshy-dcc report --yes` (or clicks **Send** in
+  the window) after seeing it;
   its intake (`scripts/reports/`) holds no GitHub credentials. And anonymous
   usage telemetry (`docs/telemetry.md`): on by default, off with
   `meshy-dcc telemetry off`, `DO_NOT_TRACK=1`, `MESHY_DCC_TELEMETRY=0` or in

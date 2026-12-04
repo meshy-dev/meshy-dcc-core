@@ -12,6 +12,11 @@ use meshy_dcc_skill_rest::{
 };
 use serde_json::Value;
 
+/// Poly Haven establishes its destination boundary inside the skill, after admission.
+pub(crate) fn records_launch_output_dir(tool_name: &str) -> bool {
+    tool_name.rsplit('.').next() != Some("polyhaven_assets__download_polyhaven_asset")
+}
+
 /// Add the server-owned async job identifier to tool-call metadata.
 ///
 /// The identifier is authoritative: callers cannot choose it, but handlers can
@@ -85,10 +90,12 @@ impl ToolInvoker for JobAwareInvoker {
         // Remember where this job writes its outputs while it is still
         // running: only `complete()` carries a result, so a Running job would
         // otherwise never reconcile its counters against disk (issue #2262).
-        self.jobs.set_output(
-            &job_id,
-            meshy_dcc_job::poller::output_counter_from_result(&params).map(Into::into),
-        );
+        if records_launch_output_dir(action_name) {
+            self.jobs.set_output(
+                &job_id,
+                meshy_dcc_job::poller::output_counter_from_result(&params).map(Into::into),
+            );
+        }
 
         let jobs = Arc::clone(&self.jobs);
         let invoker = Arc::clone(&self.inner);
@@ -254,6 +261,24 @@ mod tests {
         let job = job.read();
         assert_eq!(job.status, JobStatus::Completed);
         assert_eq!(job.result, Some(json!({"frame": 1})));
+    }
+
+    #[tokio::test]
+    async fn rest_polyhaven_job_does_not_record_the_unvalidated_output_dir() {
+        let jobs = Arc::new(JobManager::new());
+        let invoker = JobAwareInvoker::new(Arc::new(EchoInvoker), Arc::clone(&jobs));
+        let action = "polyhaven_assets__download_polyhaven_asset";
+        let pending = invoker
+            .invoke_async(
+                &ToolSlug::build("python", "polyhaven-assets", action),
+                action,
+                json!({"output_dir": "unvalidated"}),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+
+        assert!(jobs.get(&pending.job_id).unwrap().read().output.is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

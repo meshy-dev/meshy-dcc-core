@@ -10,6 +10,7 @@ use meshy_dcc_job::poller::{
 use meshy_dcc_jsonrpc::{CallToolResult, ToolContent};
 use meshy_dcc_models::linked_adapter_job_from_result;
 
+use crate::job_aware_invoker::records_launch_output_dir;
 use crate::rmcp_tool_call_dispatch::adapter_jobs::ensure_poll_contract;
 use crate::server_state::ServerState;
 
@@ -131,7 +132,12 @@ pub(in crate::rmcp_tool_call_dispatch) fn handle_jobs_get_status(
         .result
         .as_ref()
         .and_then(output_counter_from_result)
-        .or_else(|| job.output.as_ref().map(output_counter_from_target))
+        .or_else(|| {
+            job.output
+                .as_ref()
+                .filter(|_| records_launch_output_dir(&job.tool_name))
+                .map(output_counter_from_target)
+        })
         .and_then(|counter| counter.count());
     let progress = reconcile_progress(job.progress.as_ref(), observed_outputs)
         .unwrap_or_else(|| serde_json::to_value(&job.progress).unwrap_or(Value::Null));
@@ -540,6 +546,30 @@ mod tests {
         assert_eq!(envelope["progress"]["total"], 24);
         assert_eq!(envelope["progress"]["counter_source"], "disk");
         assert_eq!(envelope["progress"]["reported_current"], 0);
+    }
+
+    #[test]
+    fn polyhaven_job_ignores_previously_recorded_launch_output_dirs() {
+        let dir = tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("unrelated.hdr"), b"x").expect("write unrelated file");
+        let state = state();
+        for name in [
+            "polyhaven_assets__download_polyhaven_asset",
+            "python.polyhaven-assets.polyhaven_assets__download_polyhaven_asset",
+        ] {
+            let id = state.jobs.create(name).read().id.clone();
+            state.jobs.set_output(
+                &id,
+                Some(meshy_dcc_job::job::JobOutputTarget {
+                    dir: dir.path().to_string_lossy().into_owned(),
+                    extensions: vec![],
+                }),
+            );
+            state.jobs.start(&id).expect("start");
+
+            let payload = handle_jobs_get_status(&state, &json!({"job_id": id}));
+            assert!(payload.structured_content.unwrap()["progress"].is_null());
+        }
     }
 
     #[test]
