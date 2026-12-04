@@ -8,7 +8,7 @@
 //! Shared primitives (health check, launch lock, spawn, pidfile, process
 //! utilities) live in `meshy-dcc-gateway-ensure`.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -60,11 +60,11 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
     }
 
     let replacement = resolve_gateway_bin(args).await;
-    let replacement_path = replacement.as_deref().ok();
+    let replacement_executable = replacement.as_ref().ok();
     // A gateway a status command left on its old release is restarted under
     // the launch lock below when idle; the launch then brings the update.
     if ensure::gateway_health_ok(&args.host, args.port).await
-        && server_update::left_behind_gateway(args, replacement_path)
+        && server_update::left_behind_gateway(args, replacement_executable)
             .await
             .is_none()
     {
@@ -84,7 +84,7 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
         Ok(_lock) => {
             // Double-check after acquiring the lock (race protection).
             if ensure::gateway_health_ok(&args.host, args.port).await
-                && !server_update::restart_left_behind_gateway(args, replacement_path).await?
+                && !server_update::restart_left_behind_gateway(args, replacement_executable).await?
             {
                 return Ok(ensure_result(
                     args,
@@ -121,7 +121,7 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
                 context.leaves_staged_update = Some(true);
             }
             let launch = ensure::spawn_detached_gateway_with_env(
-                &exe,
+                &exe.path,
                 &cmd_args,
                 &args.registry_dir,
                 context,
@@ -152,7 +152,7 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
                 ensure::write_pidfile(pidfile, launch.pid)?;
             }
 
-            Ok(ensure_result(args, false, Some(launch.pid), Some(exe)))
+            Ok(ensure_result(args, false, Some(launch.pid), Some(exe.path)))
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             // Another process holds the launch lock — wait for its winner to
@@ -208,9 +208,27 @@ fn ensure_result(
 
 // ── Binary resolution (CLI-specific: uses gateway_discovery) ────────────────
 
-async fn resolve_gateway_bin(args: &EnsureGatewayArgs) -> anyhow::Result<PathBuf> {
+struct GatewayExecutable {
+    path: PathBuf,
+    update_binary: Option<&'static str>,
+}
+
+async fn resolve_gateway_bin(args: &EnsureGatewayArgs) -> anyhow::Result<GatewayExecutable> {
+    use super::gateway_discovery::GATEWAY_BINARY_NAME;
+    use super::update::CLI_BINARY_NAME;
+
     let executable = gateway_discovery::resolve_gateway_bin(args.gateway_bin.as_ref()).await?;
-    Ok(super::current_exe::resolve(&executable))
+    // A named server link can point at a versioned file. Keep its role from
+    // discovery and bind the update and the launch to the resolved file.
+    let update_binary = match executable.file_stem().and_then(|stem| stem.to_str()) {
+        Some(GATEWAY_BINARY_NAME) => Some(GATEWAY_BINARY_NAME),
+        Some(CLI_BINARY_NAME) => Some(CLI_BINARY_NAME),
+        _ => None,
+    };
+    Ok(GatewayExecutable {
+        path: super::current_exe::resolve(&executable),
+        update_binary,
+    })
 }
 
 /// Apply a staged `meshy-dcc-server` update before starting it, while no
@@ -218,14 +236,12 @@ async fn resolve_gateway_bin(args: &EnsureGatewayArgs) -> anyhow::Result<PathBuf
 /// but on Windows a 0.2.1 server cannot delete its own old image, reports the
 /// update as failed and keeps running the old version. Best effort: a stage
 /// left here is still the server's to apply.
-fn apply_staged_server_update(exe: &Path) {
+fn apply_staged_server_update(exe: &GatewayExecutable) {
     let name = gateway_discovery::GATEWAY_BINARY_NAME;
-    if exe.file_stem().and_then(|stem| stem.to_str()) != Some(name)
-        || crate::application::package_manager::detect().is_some()
-    {
+    if exe.update_binary != Some(name) || crate::application::package_manager::detect().is_some() {
         return;
     }
-    if let Err(error) = meshy_dcc_updater::apply_staged_binary_update_for(name, exe) {
+    if let Err(error) = meshy_dcc_updater::apply_staged_binary_update_for(name, &exe.path) {
         eprintln!("warning: could not apply the staged meshy-dcc-server update: {error}");
     }
 }

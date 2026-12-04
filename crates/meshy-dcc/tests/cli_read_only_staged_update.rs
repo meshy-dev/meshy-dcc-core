@@ -673,6 +673,82 @@ fn automatic_restart_keeps_the_staged_server_installation() {
     assert_eq!(launched.canonicalize().unwrap(), path);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_named_server_symlink_applies_the_stage_bound_to_its_versioned_target() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use sha2::{Digest, Sha256};
+
+    // Stage in a child process so the updater sees only this installation's data directory.
+    const STAGE_LINK: &str = "MESHY_DCC_TEST_STAGE_SERVER_LINK";
+    const TEST: &str = "a_named_server_symlink_applies_the_stage_bound_to_its_versioned_target";
+    if let Some(link) = std::env::var_os(STAGE_LINK).map(PathBuf::from) {
+        let replacement = link.with_file_name("replacement");
+        let digest = hex::encode(Sha256::digest(std::fs::read(&replacement).unwrap()));
+        meshy_dcc_updater::stage_verified_binary_update_for(
+            SERVER_STAGE,
+            &link,
+            &replacement,
+            &digest,
+        )
+        .unwrap();
+        assert!(meshy_dcc_updater::staged_update_pending(
+            SERVER_STAGE,
+            &link.canonicalize().unwrap(),
+        ));
+        return;
+    }
+
+    let fixture = Fixture::new(false);
+    let _stop = GatewayStop(&fixture);
+    let root = fixture.root.path();
+    let link = root.join(SERVER_STAGE);
+    let target = root.join("meshy-dcc-server-0.3.0");
+    let replacement = root.join("replacement");
+    let launched = target.with_extension("launched");
+    std::fs::write(
+        &target,
+        "#!/bin/sh\nprintf 'old gateway\\n' >> \"$MESHY_DCC_TEST_LAUNCH_MARKER\"\nexec \"$MESHY_DCC_TEST_CLI\" \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(&target, &link).unwrap();
+    std::fs::copy(&fixture.cli, &replacement).unwrap();
+
+    let stage = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST])
+        .env(STAGE_LINK, &link)
+        .env("HOME", root.join("home"))
+        .env("XDG_DATA_HOME", root.join("xdg-data"))
+        .output()
+        .unwrap();
+    assert!(stage.status.success(), "{:?}", stage);
+
+    let bin_arg = ["--auto-gateway-bin", link.to_str().unwrap()];
+    let list = [&bin_arg[..], &["list"]].concat();
+    let env = [
+        ("MESHY_DCC_TEST_CLI", fixture.cli.to_str().unwrap()),
+        ("MESHY_DCC_TEST_LAUNCH_MARKER", launched.to_str().unwrap()),
+    ];
+    let output = fixture.run_with(&list, &env, &AUTO_START);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let first = fixture.gateway_pid().unwrap();
+    assert_eq!(std::fs::read_to_string(&launched).unwrap(), "old gateway\n");
+
+    let search = [&bin_arg[..], &["search", "--query", "sphere"]].concat();
+    let output = fixture.run_with(&search, &env, &AUTO_START);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stderr(&output).contains("restarting the idle gateway"));
+    assert_ne!(fixture.gateway_pid().unwrap(), first);
+    assert_eq!(
+        Sha256::digest(std::fs::read(&target).unwrap()),
+        Sha256::digest(std::fs::read(replacement).unwrap())
+    );
+    assert!(std::fs::symlink_metadata(link).unwrap().is_symlink());
+    assert_eq!(std::fs::read_to_string(launched).unwrap(), "old gateway\n");
+}
+
 /// With a DCC backend connected the gateway is not idle: the command does not
 /// interrupt it and only says that a server update is waiting.
 #[test]
