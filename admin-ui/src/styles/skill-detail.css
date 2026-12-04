@@ -406,3 +406,15 @@
 .skill-detail-instances {
   margin-top: 0.8rem;
 }
+
+.skill-detail-instances-label {
+  color: var(--muted-foreground);
+  font-size: 0.75rem;
+  font-weight: 700;
+}
+
+.skill-detail-instances button[aria-pressed='true'] {
+  background: color-mix(in srgb, var(--primary) 14%, transparent);
+  border-color: var(--primary);
+  color: var(--foreground);
+}

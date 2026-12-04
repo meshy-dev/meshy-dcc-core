@@ -13,6 +13,7 @@ import { SkillsSummaryGrid } from './SkillsSummaryGrid';
 import { useSkillDetail } from './hooks/useSkillDetail';
 import { useSkillPaths } from './hooks/useSkillPaths';
 import { useSkillsInventory } from './hooks/useSkillsInventory';
+import { skillStateLabels } from './skill-load-state';
 
 type Translator = (key: MessageKey, values?: InterpolationValues) => string;
 type SkillInsight = { tone: 'ok' | 'warn' | 'err' | 'muted'; label: string; value: number | string; detail: string };
@@ -25,7 +26,9 @@ function buildSkillInsights(skills: SkillRow[], paths: SkillPathRow[], totals: {
   const failures = skills.filter((skill) => skill.adoption.failure_count > 0 || skill.adoption.load_error_count > 0);
   const missingPaths = paths.filter((path) => path.status === 'missing' || path.exists === false);
   const lowAdoption = skills.filter((skill) => skill.adoption.low_adoption);
-  const unused = skills.filter((skill) => skill.loaded && !skill.adoption.used && !skill.adoption.low_adoption);
+  const unused = skills.filter((skill) =>
+    (skill.loaded || skill.load_state === 'partial') && !skill.adoption.used && !skill.adoption.low_adoption,
+  );
   const insights: SkillInsight[] = [];
 
   if (failures.length > 0) {
@@ -173,18 +176,20 @@ export function SkillsPanel({
         q,
         haystack(
           skill.name,
-          skill.dcc_type,
-          skill.loaded ? 'loaded' : 'unloaded',
+          skill.dcc_types.join(' '),
+          // State and adoption words match in English and in the UI language.
+          skill.load_state,
+          t(skillStateLabels[skill.load_state]),
           skill.summary ?? '',
           skill.instances.join(' '),
           skill.tools.join(' '),
-          skill.adoption.low_adoption ? 'low adoption' : '',
-          skill.adoption.searched ? 'searched' : '',
-          skill.adoption.used ? 'used' : '',
+          skill.adoption.low_adoption ? `low adoption ${t('skillPaths.state.lowAdoption')}` : '',
+          skill.adoption.searched ? `searched ${t('skillPaths.state.searched')}` : '',
+          skill.adoption.used ? `used ${t('skillPaths.state.used')}` : '',
         ),
       ),
     );
-  }, [inventory.skills, search]);
+  }, [inventory.skills, search, t]);
 
   const filteredPaths = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -249,7 +254,7 @@ export function SkillsPanel({
         ))}
       </div>
       <div className="skill-inventory-section">
-        <h3 className="section-kicker">{t('skillPaths.section.loadedSkills')}</h3>
+        <h3 className="section-kicker">{t('skillPaths.section.inventory')}</h3>
         {inventory.skills.length === 0 ? (
           <p className="empty">{t('skillPaths.empty.skills')}</p>
         ) : filteredSkills.length === 0 ? (
@@ -264,8 +269,10 @@ export function SkillsPanel({
         )}
         <SkillDetailModal
           skill={detailStore.selected}
+          instanceId={detailStore.instanceId}
           detail={detailStore.detail}
           busy={detailStore.busy}
+          onSelectInstance={detailStore.selectInstance}
           onReload={detailStore.reload}
           onClose={detailStore.close}
           t={t}
@@ -289,15 +296,19 @@ export function SkillsPanel({
 /// Handles backdrop dismiss, Escape key close, and body scroll lock.
 function SkillDetailModal({
   skill,
+  instanceId,
   detail,
   busy,
+  onSelectInstance,
   onReload,
   onClose,
   t,
 }: {
   skill: import('../../admin-types').SkillRow | null;
+  instanceId: string | null;
   detail: import('../../admin-types').SkillDetailPayload | null;
   busy: boolean;
+  onSelectInstance: (instanceId: string) => void;
   onReload: () => void;
   onClose: () => void;
   t: (key: import('../../i18n').MessageKey, values?: import('../../i18n').InterpolationValues) => string;
@@ -342,8 +353,10 @@ function SkillDetailModal({
         </button>
         <SkillDetailPanel
           skill={skill}
+          instanceId={instanceId}
           detail={detail}
           busy={busy}
+          onSelectInstance={onSelectInstance}
           onReload={onReload}
           onClose={onClose}
           t={t}

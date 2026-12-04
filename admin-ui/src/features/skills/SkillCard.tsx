@@ -27,7 +27,7 @@ export function SkillCard({ skill, selected, onOpen, t }: SkillCardProps) {
   return (
     <article
       className={`skill-card${selected ? ' skill-card-selected' : ''}${
-        skill.loaded ? '' : ' skill-card-unloaded'
+        skill.loaded || skill.load_state === 'partial' ? '' : ' skill-card-unloaded'
       }`}
       data-skill-name={skill.name}
       data-dcc={skill.dcc_type || 'unknown'}
@@ -57,7 +57,7 @@ export function SkillCard({ skill, selected, onOpen, t }: SkillCardProps) {
               <span>{t('skillPaths.metric.actions').toLowerCase()}</span>
             </span>
             <span className="skill-card-stat">
-              <strong>{skill.instances.length}</strong>
+              <strong>{skill.instance_count}</strong>
               <span>{t('skillPaths.table.instances').toLowerCase()}</span>
             </span>
           </div>

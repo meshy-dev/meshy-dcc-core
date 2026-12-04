@@ -386,6 +386,21 @@ filters:
     }
 
     async fn spawn_skill_detail_backend(hits: Value, detail: Value) -> (u16, oneshot::Sender<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (
+            port,
+            serve_skill_detail_backend(listener, hits, Some(detail)),
+        )
+    }
+
+    /// Serves `get_skill_info` with `detail`, or the backend's "not found"
+    /// error when the instance does not offer the skill (`None`).
+    fn serve_skill_detail_backend(
+        listener: tokio::net::TcpListener,
+        hits: Value,
+        detail: Option<Value>,
+    ) -> oneshot::Sender<()> {
         let app = Router::new()
             .route("/health", axum::routing::get(|| async { StatusCode::OK }))
             .route(
@@ -406,13 +421,24 @@ filters:
                             .and_then(Value::as_str)
                             .unwrap_or_default();
                         if tool_name == "get_skill_info" {
-                            let text = serde_json::to_string_pretty(&detail).unwrap();
+                            let (text, is_error) = match &detail {
+                                Some(detail) => {
+                                    (serde_json::to_string_pretty(detail).unwrap(), false)
+                                }
+                                None => {
+                                    let name = req
+                                        .pointer("/params/arguments/skill_name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default();
+                                    (format!("Skill '{name}' not found"), true)
+                                }
+                            };
                             axum::Json(json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
                                 "result": {
                                     "content": [{ "type": "text", "text": text }],
-                                    "isError": false
+                                    "isError": is_error
                                 }
                             }))
                         } else {
@@ -425,8 +451,6 @@ filters:
                     }
                 }),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
         let (tx, rx) = oneshot::channel::<()>();
         tokio::spawn(async move {
             let _ = axum::serve(listener, app)
@@ -435,7 +459,7 @@ filters:
                 })
                 .await;
         });
-        (port, tx)
+        tx
     }
 
     async fn response_status(router: Router, uri: &str) -> StatusCode {
@@ -532,6 +556,58 @@ filters:
             body["skills"][0]["instances"][0],
             instance_short(&instance_id)
         );
+    }
+
+    #[tokio::test]
+    async fn admin_endpoint_aggregates_skill_inventory_from_live_backends() {
+        use crate::gateway::capability::CapabilityRecord;
+
+        let gs = make_gateway_state();
+        gs.capability_index.set_unloaded_records(vec![
+            CapabilityRecord::from_skill_tool("shared-tools", "inspect", "", "houdini", None),
+            CapabilityRecord::from_skill_tool("offline-tools", "preview", "", "houdini", None),
+        ]);
+        let hits = json!([{
+            "skill": "shared-tools",
+            "action": "inspect",
+            "summary": "Inspect the scene",
+            "loaded": true,
+            "has_schema": false
+        }]);
+        let (maya_port, stop_maya) = spawn_search_backend(hits.clone()).await;
+        let (blender_port, stop_blender) = spawn_search_backend(hits).await;
+        let maya = make_service_entry("maya", "127.0.0.1", maya_port, None);
+        let blender = make_service_entry("blender", "127.0.0.1", blender_port, None);
+        let mut ids = [
+            maya.instance_id.to_string(),
+            blender.instance_id.to_string(),
+        ];
+        ids.sort();
+        gs.registry.register(maya).unwrap();
+        gs.registry.register(blender).unwrap();
+        let router =
+            build_gateway_router_with_admin(gs.clone(), Some(AdminState::new(gs)), "/admin");
+
+        let (status, body) = body_json(router, "/admin/api/skills").await;
+        let _ = stop_maya.send(());
+        let _ = stop_blender.send(());
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["total"], 2, "{body}");
+        assert_eq!(body["action_count"], 2);
+        assert_eq!(body["catalog_only"], 1);
+        let offline = &body["skills"][0];
+        assert_eq!(offline["name"], "offline-tools");
+        assert_eq!(offline["instance_count"], 0);
+        assert_eq!(offline["instance_ids"], json!([]));
+        let shared = &body["skills"][1];
+        assert_eq!(shared["name"], "shared-tools");
+        assert_eq!(shared["load_state"], "loaded");
+        assert_eq!(shared["instance_count"], 2);
+        assert_eq!(shared["instance_ids"], json!(ids));
+        assert_eq!(shared["dcc_types"], json!(["blender", "houdini", "maya"]));
+        assert_eq!(shared["catalog_dcc_types"], json!(["houdini"]));
+        assert_eq!(shared["tools"], json!(["inspect"]));
     }
 
     #[tokio::test]
@@ -1050,6 +1126,94 @@ filters:
             "G:/studio/skills/maya-modeling/SKILL.md"
         );
         assert_eq!(body["instances"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn admin_skill_detail_skips_instances_without_the_skill() {
+        let gs = make_gateway_state();
+        let mut listeners = Vec::new();
+        for _ in 0..3 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            gs.registry
+                .register(make_service_entry("maya", "127.0.0.1", port, None))
+                .unwrap();
+            listeners.push((port, listener));
+        }
+        // The instance without the skill is the one the fan-out reaches first.
+        let order = crate::gateway::aggregator::targets_for_fanout(&gs, Some("maya")).await;
+        assert_eq!(order.len(), 3);
+        let missing = order[0].clone();
+        let owner = order[2].instance_id;
+        let hits = json!([{
+            "skill": "shared-tools",
+            "action": "shared-tools__inspect",
+            "summary": "Inspect the scene",
+            "loaded": true,
+            "has_schema": false
+        }]);
+        let detail = json!({
+            "name": "shared-tools",
+            "description": "Scene inspection shared by two instances.",
+            "dcc": "maya",
+            "markdown": "---\nname: shared-tools\n---\n# Shared Tools\n",
+            "tools": [{ "name": "inspect" }],
+            "state": "loaded"
+        });
+        let stops: Vec<_> = listeners
+            .into_iter()
+            .map(|(port, listener)| {
+                let offers_skill = port != missing.port;
+                serve_skill_detail_backend(
+                    listener,
+                    if offers_skill {
+                        hits.clone()
+                    } else {
+                        json!([])
+                    },
+                    offers_skill.then(|| detail.clone()),
+                )
+            })
+            .collect();
+        let router = build_admin_router(AdminState::new(gs));
+
+        let (status, unscoped) = body_json(
+            router.clone(),
+            "/api/skill-detail?name=shared-tools&dcc_type=maya",
+        )
+        .await;
+        let scoped_uri =
+            format!("/api/skill-detail?name=shared-tools&dcc_type=maya&instance_id={owner}");
+        let (scoped_status, scoped) = body_json(router, &scoped_uri).await;
+        for stop in stops {
+            let _ = stop.send(());
+        }
+
+        assert_eq!(status, StatusCode::OK);
+        let instances = unscoped["instances"].as_array().unwrap();
+        assert_eq!(instances.len(), 3, "{unscoped}");
+        assert_eq!(
+            instances[0]["instance_id"],
+            missing.instance_id.to_string(),
+            "fan-out order: {unscoped}"
+        );
+        assert!(instances[0]["name"].is_null(), "{unscoped}");
+        assert_eq!(unscoped["skill"]["name"], "shared-tools", "{unscoped}");
+        assert_ne!(
+            unscoped["skill"]["instance_id"],
+            missing.instance_id.to_string()
+        );
+        assert!(
+            unscoped["skill"]["markdown"]
+                .as_str()
+                .unwrap()
+                .contains("# Shared Tools")
+        );
+
+        assert_eq!(scoped_status, StatusCode::OK);
+        assert_eq!(scoped["instances"].as_array().unwrap().len(), 1, "{scoped}");
+        assert_eq!(scoped["skill"]["instance_id"], owner.to_string());
+        assert_eq!(scoped["skill"]["name"], "shared-tools");
     }
 
     // ── /api/calls ────────────────────────────────────────────────────────

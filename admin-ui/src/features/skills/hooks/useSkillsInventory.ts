@@ -55,7 +55,7 @@ export function useSkillsInventory({ onUpdated, onError }: UseSkillsInventoryArg
       const totalsNext: SkillTotals = {
         total: Number(payload.total ?? rows.length),
         loaded: Number(payload.loaded ?? rows.filter((s) => s.loaded).length),
-        unloaded: Number(payload.unloaded ?? rows.filter((s) => !s.loaded).length),
+        unloaded: Number(healthSection.unloaded_skills ?? rows.filter((s) => s.load_state === 'unloaded').length),
         action_count: Number(payload.action_count ?? rows.reduce((sum, s) => sum + s.action_count, 0)),
         searched: Number(healthSection.searched_skills ?? rows.filter((s) => s.adoption.searched).length),
         used: Number(healthSection.used_skills ?? rows.filter((s) => s.adoption.used).length),

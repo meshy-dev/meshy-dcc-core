@@ -1,10 +1,10 @@
 import { RiCloseLine, RiRefreshLine } from '@remixicon/react';
 import { type InterpolationValues, type MessageKey } from '../../i18n';
-import { compactId } from '../../admin-ui-core';
 import { type SkillDetailInstance, type SkillDetailPayload, type SkillRow } from '../../admin-types';
 import { SkillMarkdownPreview } from '../../components/SkillMarkdownPreview';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
+import { skillStateBadges, skillStateLabels } from './skill-load-state';
 
 type Translator = (key: MessageKey, values?: InterpolationValues) => string;
 
@@ -46,8 +46,11 @@ function skillDetailTools(detail: SkillDetailInstance | null | undefined): ToolS
 
 export type SkillDetailPanelProps = {
   skill: SkillRow;
+  /// Instance the detail was requested from; one of `skill.instance_details`.
+  instanceId?: string | null;
   detail: SkillDetailPayload | null;
   busy: boolean;
+  onSelectInstance?: (instanceId: string) => void;
   onReload: () => void;
   onClose: () => void;
   t: Translator;
@@ -56,21 +59,31 @@ export type SkillDetailPanelProps = {
 /// Slide-out pane summarising the SKILL.md of a single inventory row.
 ///
 /// Moved from `admin-ui-core.tsx` so the Skills feature owns its own
-/// detail surface end-to-end. Surface is unchanged from the pre-split
-/// version — markdown preview, tool list, instance pills.
+/// detail surface end-to-end: markdown preview, tool list, and a picker
+/// for the instance to inspect when several report the skill. The badge
+/// shows the row's state across instances; the State cell shows the
+/// inspected instance's own state. Catalog-only rows have no backend
+/// detail, so their tool names and summary come from the inventory row.
 export function SkillDetailPanel({
   skill,
+  instanceId,
   detail,
   busy,
+  onSelectInstance,
   onReload,
   onClose,
   t,
 }: SkillDetailPanelProps) {
   const selected = detail?.skill ?? detail?.instances?.[0] ?? null;
-  const tools = skillDetailTools(selected);
-  const dccLabel = selected?.dcc_type ?? selected?.dcc ?? skill.dcc_type;
-  const instanceCount =
-    detail?.instances?.length || skill.instance_count || (selected?.instance_id ? 1 : 0);
+  // Catalog-only rows are never fetched; show what the inventory knows.
+  const catalogOnly = skill.load_state === 'catalog_only';
+  const tools = catalogOnly
+    ? skill.tools.map((name) => ({ name, summary: '', annotations: [] }))
+    : skillDetailTools(selected);
+  const description = catalogOnly ? skill.summary : selected?.description;
+  const dccLabel = skill.dcc_types.join(', ') || selected?.dcc_type || selected?.dcc;
+  const loadStateLabel = t(skillStateLabels[skill.load_state]);
+  const stateBadge = skillStateBadges[skill.load_state];
 
   return (
     <section className="skill-detail-panel" aria-live="polite">
@@ -79,11 +92,8 @@ export function SkillDetailPanel({
           <h3>{selected?.name ?? skill.name}</h3>
           <div className="skill-detail-meta">
             <Badge variant="outline" className="source-pill">{dccLabel || t('common.status.unknown')}</Badge>
-            <Badge variant={skill.loaded ? 'default' : 'secondary'} className={skill.loaded ? 'badge-ok' : 'badge-muted'}>
-              {selected?.state
-                ?? (skill.loaded
-                  ? t('skillPaths.state.loaded')
-                  : t('skillPaths.state.unloaded'))}
+            <Badge variant={stateBadge.variant} className={stateBadge.className}>
+              {loadStateLabel}
             </Badge>
             {selected?.instance_short ? (
               <span className="mono-path">
@@ -98,7 +108,7 @@ export function SkillDetailPanel({
             type="button"
             variant="outline"
             size="sm"
-            disabled={busy}
+            disabled={busy || skill.load_state === 'catalog_only'}
             onClick={onReload}
           >
             <RiRefreshLine data-icon="inline-start" aria-hidden="true" />
@@ -116,8 +126,31 @@ export function SkillDetailPanel({
           </Button>
         </div>
       </div>
-      {selected?.description ? (
-        <p className="skill-detail-description">{selected.description}</p>
+      {skill.instance_details.length > 1 ? (
+        <div
+          className="skill-detail-instances"
+          role="group"
+          aria-label={t('skillPaths.detail.instancePicker')}
+        >
+          <span className="skill-detail-instances-label">{t('skillPaths.detail.instancePicker')}</span>
+          {skill.instance_details.map((instance) => (
+            <Button
+              key={instance.id}
+              type="button"
+              size="sm"
+              variant="outline"
+              aria-pressed={instance.id === instanceId}
+              title={t('skillPaths.label.instance', { id: instance.id })}
+              onClick={() => onSelectInstance?.(instance.id)}
+            >
+              {instance.dcc_type || skill.dcc_type}:{instance.prefix}
+              {instance.loaded === false ? ` · ${t('skillPaths.state.unloaded')}` : ''}
+            </Button>
+          ))}
+        </div>
+      ) : null}
+      {description ? (
+        <p className="skill-detail-description">{description}</p>
       ) : null}
       {selected?.skill_md_path ? (
         <div className="mono-path skill-detail-path">{selected.skill_md_path}</div>
@@ -125,16 +158,15 @@ export function SkillDetailPanel({
       <div className="skill-detail-summary-grid">
         <span>
           <strong>{t('skillPaths.table.state')}</strong>
-          {selected?.state
-            ?? (skill.loaded ? t('skillPaths.state.loaded') : t('skillPaths.state.unloaded'))}
+          {selected?.state ?? loadStateLabel}
         </span>
         <span>
           <strong>{t('skillPaths.metric.actions')}</strong>
-          {tools.length || skill.action_count}
+          {skill.action_count}
         </span>
         <span>
           <strong>{t('skillPaths.table.instances')}</strong>
-          {instanceCount}
+          {skill.instance_count}
         </span>
         <span>
           <strong>DCC</strong>
@@ -164,27 +196,15 @@ export function SkillDetailPanel({
           ))}
         </div>
       ) : null}
-      <SkillMarkdownPreview
-        markdown={selected?.markdown}
-        frontmatterLabel={t('skillPaths.label.frontmatter')}
-        noMarkdownLabel={t('skillPaths.detail.noMarkdown')}
-        noBodyLabel={t('skillPaths.detail.noBody')}
-        copyLabel={t('action.copy')}
-        copiedLabel={t('skillPaths.action.copiedCode')}
-      />
-      {detail?.instances && detail.instances.length > 1 ? (
-        <div className="skill-detail-instances">
-          {detail.instances.map((instance) => (
-            <Badge
-              variant="outline"
-              className="source-pill"
-              key={`${instance.instance_id ?? instance.instance_short ?? instance.name}`}
-            >
-              {instance.dcc_type ?? instance.dcc ?? skill.dcc_type}:
-              {instance.instance_short ?? compactId(instance.instance_id)}
-            </Badge>
-          ))}
-        </div>
+      {skill.load_state !== 'catalog_only' ? (
+        <SkillMarkdownPreview
+          markdown={selected?.markdown}
+          frontmatterLabel={t('skillPaths.label.frontmatter')}
+          noMarkdownLabel={t('skillPaths.detail.noMarkdown')}
+          noBodyLabel={t('skillPaths.detail.noBody')}
+          copyLabel={t('action.copy')}
+          copiedLabel={t('skillPaths.action.copiedCode')}
+        />
       ) : null}
     </section>
   );
