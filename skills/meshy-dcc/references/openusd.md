@@ -10,7 +10,9 @@ USD files with Pixar's `usd-core` 26.8 (`pxr`).
   directory is the instance's first workspace root and working directory.
 - Stages, assets and packages are written only inside the workspace roots. A path outside
   them is refused with `path_outside_roots`.
-- `list` shows `scene: null`; the service has no open stage.
+- After `start-instance --dcc-type openusd --project <dir>`, `list` shows the project
+  directory as `scene`. If the adapter is started manually without `--project`,
+  `list` shows `scene: null`.
 
 ## Tools used most
 
