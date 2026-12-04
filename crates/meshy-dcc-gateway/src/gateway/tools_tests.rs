@@ -295,6 +295,9 @@ async fn metadata_backend(
                 if let Some(ms) = body["params"]["arguments"]["delay_ms"].as_u64() {
                     tokio::time::sleep(Duration::from_millis(ms)).await;
                 }
+                if let Some(error) = body["params"]["arguments"].get("rpc_error") {
+                    return Json(json!({"jsonrpc": "2.0", "id": body["id"], "error": error}));
+                }
                 Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": {
                     "received_meta": body["params"]["_meta"], "arguments": body["params"]["arguments"],
                     "job_id": body["params"]["arguments"]["job_id"]}}))
@@ -401,8 +404,103 @@ async fn single_calls_preserve_metadata_and_bound_normal_sidecar_and_job_dispatc
         )
         .await;
         assert!(failed && text.contains("outcome-unknown"), "{text}");
+        assert_eq!(
+            crate::gateway::telemetry::outcome(false, Some(&text)),
+            "timeout",
+            "{text}"
+        );
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn telemetry_counts_gateway_backend_budget_as_timeout() {
+    let (mut gs, slug, received, _dir, server) = metadata_backend(false, false).await;
+    gs.backend_timeout = std::time::Duration::from_millis(100);
+    let (text, failed) = tool_call_tool(
+        &gs,
+        &json!({"tool_slug": slug, "meta": {"lease_owner": "owner-1"}}),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert!(failed && received.lock().unwrap().is_empty(), "{text}");
+    assert_eq!(
+        crate::gateway::telemetry::outcome(false, Some(&text)),
+        "timeout",
+        "{text}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn telemetry_counts_caller_metadata_budget_as_timeout() {
+    let (gs, slug, received, _dir, server) = metadata_backend(false, false).await;
+    let (text, failed) = tool_call_tool(
+        &gs,
+        &json!({"tool_slug": slug, "meta": {"lease_owner": "owner-1"}}),
+        Some(&json!({"meshy-dcc/timeout_ms": 100})),
+        None,
+        None,
+    )
+    .await;
+    assert!(failed && received.lock().unwrap().is_empty(), "{text}");
+    assert_eq!(
+        crate::gateway::telemetry::outcome(false, Some(&text)),
+        "timeout",
+        "{text}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn telemetry_preserves_sidecar_cancellation_through_dispatch() {
+    let (gs, slug, _, _dir, server) = metadata_backend(true, false).await;
+    let (text, failed) = tool_call_tool(
+        &gs,
+        &json!({"tool_slug": slug, "meta": {"lease_owner": "owner-1"}, "arguments": {
+            "rpc_error": {"code": -32000, "message": "cancelled", "data": {"kind": "cancelled"}}
+        }}),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert!(failed, "{text}");
+    assert_eq!(
+        crate::gateway::telemetry::outcome(false, Some(&text)),
+        "timeout",
+        "{text}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn telemetry_ignores_backend_messages_that_resemble_transport_failures() {
+    let (gs, slug, _, _dir, server) = metadata_backend(true, false).await;
+    for message in [
+        "timed out waiting for the backend: invalid configuration",
+        r#"Invalid configuration: {"kind":"outcome-unknown","message":"backend timed out"}"#,
+    ] {
+        let (text, failed) = tool_call_tool(
+            &gs,
+            &json!({"tool_slug": slug, "meta": {"lease_owner": "owner-1"}, "arguments": {
+                "rpc_error": {"code": -32000, "message": message}
+            }}),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert!(failed, "{text}");
+        assert_eq!(
+            crate::gateway::telemetry::outcome(false, Some(&text)),
+            "error",
+            "{text}"
+        );
+    }
+    server.abort();
 }
 
 #[tokio::test]

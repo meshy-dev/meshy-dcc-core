@@ -1,5 +1,7 @@
 use std::fmt;
 
+pub(super) const BACKEND_TIMEOUT_MARKER: &str = "timed out waiting for the backend: ";
+
 #[derive(Debug)]
 pub(crate) enum BackendCallError {
     Booting {
@@ -11,6 +13,7 @@ pub(crate) enum BackendCallError {
     Transport {
         mcp_url: String,
         reason: String,
+        timed_out: bool,
     },
     Http {
         mcp_url: String,
@@ -20,6 +23,7 @@ pub(crate) enum BackendCallError {
     ReadBody {
         mcp_url: String,
         reason: String,
+        timed_out: bool,
     },
     InvalidJson {
         mcp_url: String,
@@ -34,6 +38,7 @@ pub(crate) enum BackendCallError {
         mcp_url: String,
         code: i64,
         message: String,
+        data: Option<Box<serde_json::Value>>,
     },
     EmptyResult {
         mcp_url: String,
@@ -51,15 +56,35 @@ impl fmt::Display for BackendCallError {
                 f,
                 "{mcp_url}: not a Meshy DCC HTTP endpoint (GET /v1/readyz and legacy /health or /healthz probes failed)"
             ),
-            Self::Transport { mcp_url, reason } => {
-                write!(f, "{mcp_url}: transport error: {reason}")
+            Self::Transport {
+                mcp_url,
+                reason,
+                timed_out,
+            } => {
+                let label = if *timed_out {
+                    BACKEND_TIMEOUT_MARKER
+                } else {
+                    ""
+                };
+                write!(f, "{mcp_url}: transport error: {label}{reason}")
             }
             Self::Http {
                 mcp_url,
                 status,
                 body,
             } => write!(f, "{mcp_url}: HTTP {status}: {body}"),
-            Self::ReadBody { mcp_url, reason } => write!(f, "{mcp_url}: read body: {reason}"),
+            Self::ReadBody {
+                mcp_url,
+                reason,
+                timed_out,
+            } => {
+                let label = if *timed_out {
+                    BACKEND_TIMEOUT_MARKER
+                } else {
+                    ""
+                };
+                write!(f, "{mcp_url}: read body: {label}{reason}")
+            }
             Self::InvalidJson { mcp_url, reason } => {
                 write!(f, "{mcp_url}: invalid JSON-RPC response: {reason}")
             }
@@ -76,8 +101,26 @@ impl fmt::Display for BackendCallError {
                 mcp_url,
                 code,
                 message,
+                ..
             } => write!(f, "{mcp_url}: backend error {code}: {message}"),
             Self::EmptyResult { mcp_url } => write!(f, "{mcp_url}: empty JSON-RPC result"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BackendForwardError {
+    pub message: String,
+    pub timed_out: bool,
+    pub body: Option<serde_json::Value>,
+}
+
+impl From<String> for BackendForwardError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            timed_out: false,
+            body: None,
         }
     }
 }

@@ -31,8 +31,6 @@ pub(crate) mod ops;
 pub(crate) mod probe;
 pub(crate) mod urls;
 
-pub(crate) use http::BACKEND_TIMEOUT_MARKER;
-
 #[cfg(test)]
 pub(crate) use probe::probe_mcp_health;
 #[cfg(test)]
@@ -51,6 +49,9 @@ pub use ops::{
     call_backend_with_observability, fetch_prompts, fetch_resources, fetch_tools,
     forward_prompts_get, forward_tools_call, read_resource, subscribe_resource, try_describe_tool,
     try_fetch_prompts, try_fetch_resources, try_fetch_tools,
+};
+pub(crate) use ops::{
+    call_backend_with_structured_error, forward_tools_call_with_structured_error,
 };
 
 #[cfg(test)]

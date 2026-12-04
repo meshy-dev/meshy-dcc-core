@@ -39,8 +39,8 @@ use crate::gateway::http_registration::{
 
 use super::admin::trace::AgentContext;
 use super::backend_client::{
-    BackendJsonRpcCallRequest, ForwardToolsCallRequest, call_backend_with_observability,
-    forward_tools_call, try_describe_tool,
+    BackendJsonRpcCallRequest, ForwardToolsCallRequest, call_backend_with_structured_error,
+    forward_tools_call_with_structured_error, try_describe_tool,
 };
 use super::capability::{
     CapabilityIndex, CapabilityRecord, IndexSnapshot, RANKER_VERSION, RefreshReason, SearchHit,
@@ -820,7 +820,7 @@ pub async fn call_service(
             "arguments": arguments,
             "_meta": forwarded_meta,
         });
-        call_backend_with_observability(
+        call_backend_with_structured_error(
             &gs.http_client,
             &gs.resilience,
             &url,
@@ -836,7 +836,7 @@ pub async fn call_service(
         )
         .await
     } else {
-        forward_tools_call(
+        forward_tools_call_with_structured_error(
             &gs.http_client,
             &gs.resilience,
             &url,
@@ -858,9 +858,10 @@ pub async fn call_service(
             inject_call_instance_meta(&mut result, &entry);
             Ok(result)
         }
-        Err(e) => {
-            let backend_body = super::instance_diagnostics::parse_rest_error_json(&e);
-            let kind = backend_failure_kind(&e, backend_body.as_ref());
+        Err(failure) => {
+            let e = failure.message;
+            let backend_body = failure.body;
+            let kind = backend_failure_kind(&e, backend_body.as_ref(), failure.timed_out);
             gs.instance_diagnostics.record_call_error(
                 entry.instance_id,
                 kind,
@@ -1675,7 +1676,11 @@ fn is_deadline_kind(kind: &str) -> bool {
     matches!(kind, "not-applied" | "outcome-unknown")
 }
 
-fn backend_failure_kind(message: &str, backend_body: Option<&Value>) -> &'static str {
+fn backend_failure_kind(
+    message: &str,
+    backend_body: Option<&Value>,
+    timed_out: bool,
+) -> &'static str {
     if let Some(kind) = backend_body
         .and_then(|b| b.get("kind"))
         .and_then(Value::as_str)
@@ -1699,7 +1704,7 @@ fn backend_failure_kind(message: &str, backend_body: Option<&Value>) -> &'static
             _ => {}
         }
     }
-    if message.contains(super::backend_client::BACKEND_TIMEOUT_MARKER) {
+    if timed_out {
         // The gateway stopped waiting while the host had the call.
         "outcome-unknown"
     } else if is_host_busy_backend_error(message) {
@@ -2439,15 +2444,14 @@ mod unit_tests {
     fn deadline_outcomes_keep_their_kind_and_a_gateway_timeout_is_unknown() {
         for kind in ["not-applied", "outcome-unknown"] {
             assert_eq!(
-                backend_failure_kind("HTTP 5xx", Some(&json!({"kind": kind}))),
+                backend_failure_kind("HTTP 5xx", Some(&json!({"kind": kind})), false),
                 kind
             );
         }
-        let timed_out = format!(
-            "http://127.0.0.1:1/v1/call: transport error: {}operation timed out",
-            super::super::backend_client::BACKEND_TIMEOUT_MARKER
+        assert_eq!(
+            backend_failure_kind("transport error", None, true),
+            "outcome-unknown"
         );
-        assert_eq!(backend_failure_kind(&timed_out, None), "outcome-unknown");
     }
 
     #[test]
@@ -2475,7 +2479,7 @@ mod unit_tests {
     fn backend_failure_kind_keeps_host_refusals() {
         for kind in ["invalid-params", "skill-not-loaded"] {
             assert_eq!(
-                backend_failure_kind("HTTP 4xx", Some(&json!({"kind": kind}))),
+                backend_failure_kind("HTTP 4xx", Some(&json!({"kind": kind})), false),
                 kind
             );
             assert!(is_host_refusal_kind(kind));
@@ -2487,21 +2491,22 @@ mod unit_tests {
     #[test]
     fn backend_failure_kind_preserves_host_busy_and_host_died() {
         assert_eq!(
-            backend_failure_kind("HTTP 503", Some(&json!({"kind": "host-busy"}))),
+            backend_failure_kind("HTTP 503", Some(&json!({"kind": "host-busy"})), false),
             "host-busy"
         );
         assert_eq!(
-            backend_failure_kind("HTTP 502", Some(&json!({"kind": "host-died"}))),
+            backend_failure_kind("HTTP 502", Some(&json!({"kind": "host-died"})), false),
             "host-died"
         );
         assert_eq!(
-            backend_failure_kind("queue overloaded (depth=16/16)", None),
+            backend_failure_kind("queue overloaded (depth=16/16)", None, false),
             "host-busy"
         );
         assert_eq!(
             backend_failure_kind(
                 "HTTP 409",
-                Some(&json!({"kind": "thread-affinity-violation"}))
+                Some(&json!({"kind": "thread-affinity-violation"})),
+                false,
             ),
             "thread-affinity-violation"
         );

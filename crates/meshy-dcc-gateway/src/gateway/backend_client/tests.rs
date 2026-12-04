@@ -17,9 +17,14 @@ fn jsonrpc_deadline_errors_preserve_the_safe_retry_boundary() {
             &body.to_string(),
             &json!("request-1"),
         )
-        .unwrap_err()
-        .to_string();
-        let details = crate::gateway::instance_diagnostics::parse_rest_error_json(&error).unwrap();
+        .unwrap_err();
+        let BackendCallError::Backend {
+            data: Some(details),
+            ..
+        } = error
+        else {
+            panic!("expected structured deadline data, got {error:?}");
+        };
         assert_eq!(details["kind"], kind);
     }
 }
@@ -349,6 +354,7 @@ fn backend_call_error_display_is_stable() {
             BackendCallError::Transport {
                 mcp_url: "http://x/mcp".into(),
                 reason: "connection refused".into(),
+                timed_out: false,
             },
             &["http://x/mcp", "transport error", "connection refused"],
         ),
@@ -364,6 +370,7 @@ fn backend_call_error_display_is_stable() {
             BackendCallError::ReadBody {
                 mcp_url: "http://x/mcp".into(),
                 reason: "eof".into(),
+                timed_out: false,
             },
             &["http://x/mcp", "read body", "eof"],
         ),
@@ -383,6 +390,7 @@ fn backend_call_error_display_is_stable() {
                 mcp_url: "http://x/mcp".into(),
                 code: -32601,
                 message: "Method not found".into(),
+                data: None,
             },
             &[
                 "http://x/mcp",
@@ -1248,7 +1256,7 @@ async fn readiness_time_narrows_the_forwarded_budget_and_can_prevent_dispatch() 
                 }),
             );
         let (url, stop) = spawn_fake_backend(app).await;
-        let result = call_backend_with_observability(
+        let result = call_backend_with_structured_error(
             &reqwest::Client::new(), &Default::default(), &url,
             BackendJsonRpcCallRequest {
                 method: "tools/call", params: Some(json!({"name": "scene__inspect", "arguments": {},
@@ -1269,8 +1277,7 @@ async fn readiness_time_narrows_the_forwarded_budget_and_can_prevent_dispatch() 
             );
         } else {
             let error = result.unwrap_err();
-            let details =
-                crate::gateway::instance_diagnostics::parse_rest_error_json(&error).unwrap();
+            let details = error.body.unwrap();
             assert_eq!(details["kind"], "not-applied");
             assert!(
                 received.lock().is_empty(),

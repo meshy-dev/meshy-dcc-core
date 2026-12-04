@@ -11,7 +11,7 @@ use crate::gateway::resilience::{
     GatewayResilienceState, is_circuit_worthy_rest_error, is_retryable_rest_error, jittered_backoff,
 };
 
-use super::error::{BackendCallError, rest_error_prometheus_kind};
+use super::error::{BackendCallError, BackendForwardError, rest_error_prometheus_kind};
 use super::http::{
     percent_encode_uri, post_jsonrpc, post_jsonrpc_with_trace_context, rest_get, rest_post,
     rest_post_with_trace_context, uuid_like_id,
@@ -174,17 +174,29 @@ pub async fn call_backend_with_observability(
     client: &reqwest::Client,
     resilience: &GatewayResilienceState,
     mcp_url: &str,
-    mut request: BackendJsonRpcCallRequest<'_>,
+    request: BackendJsonRpcCallRequest<'_>,
 ) -> Result<Value, String> {
+    call_backend_with_structured_error(client, resilience, mcp_url, request)
+        .await
+        .map_err(|error| error.message)
+}
+
+pub(crate) async fn call_backend_with_structured_error(
+    client: &reqwest::Client,
+    resilience: &GatewayResilienceState,
+    mcp_url: &str,
+    mut request: BackendJsonRpcCallRequest<'_>,
+) -> Result<Value, BackendForwardError> {
     let started = std::time::Instant::now();
-    let not_applied = BackendCallError::Http {
-        mcp_url: mcp_url.to_string(),
-        status: "503".into(),
-        body: json!({
-            "kind": "not-applied",
-            "message": "The deadline passed before dispatch. The call was not sent to the host and is safe to retry.",
-        }).to_string(),
-    }.to_string();
+    let body = json!({
+        "kind": "not-applied",
+        "message": "The deadline passed before dispatch. The call was not sent to the host and is safe to retry.",
+    });
+    let not_applied = BackendForwardError {
+        message: format!("{mcp_url}: HTTP 503: {body}"),
+        timed_out: false,
+        body: Some(body),
+    };
     if request.require_ready {
         match tokio::time::timeout(
             request.timeout,
@@ -198,13 +210,15 @@ pub async fn call_backend_with_observability(
                 return Err(BackendCallError::Booting {
                     mcp_url: mcp_url.to_string(),
                 }
-                .to_string());
+                .to_string()
+                .into());
             }
             ProbeOutcome::Unreachable => {
                 return Err(BackendCallError::Unreachable {
                     mcp_url: mcp_url.to_string(),
                 }
-                .to_string());
+                .to_string()
+                .into());
             }
         }
     }
@@ -286,7 +300,23 @@ pub async fn call_backend_with_observability(
                     json!({"success": false, "error": err.to_string()}),
                 );
             }
-            Err(err.to_string())
+            Err(BackendForwardError {
+                message: err.to_string(),
+                timed_out: matches!(
+                    &err,
+                    BackendCallError::Transport {
+                        timed_out: true,
+                        ..
+                    } | BackendCallError::ReadBody {
+                        timed_out: true,
+                        ..
+                    }
+                ),
+                body: match err {
+                    BackendCallError::Backend { data, .. } => data.map(|data| *data),
+                    _ => None,
+                },
+            })
         }
     }
 }
@@ -776,6 +806,17 @@ pub async fn forward_tools_call(
     mcp_url: &str,
     request: ForwardToolsCallRequest<'_>,
 ) -> Result<Value, String> {
+    forward_tools_call_with_structured_error(client, resilience, mcp_url, request)
+        .await
+        .map_err(|error| error.message)
+}
+
+pub(crate) async fn forward_tools_call_with_structured_error(
+    client: &reqwest::Client,
+    resilience: &GatewayResilienceState,
+    mcp_url: &str,
+    request: ForwardToolsCallRequest<'_>,
+) -> Result<Value, BackendForwardError> {
     let ForwardToolsCallRequest {
         tool_name,
         arguments,
@@ -820,7 +861,7 @@ pub async fn forward_tools_call(
                 json!({"success": false, "error": {"kind": "circuit-open", "message": msg}}),
             );
         }
-        return Err(msg);
+        return Err(msg.into());
     }
     let expected_request_id = request_id
         .as_deref()
@@ -851,12 +892,12 @@ pub async fn forward_tools_call(
             Ok(v)
         }
         Err(e) => {
-            if is_circuit_worthy_rest_error(&e) {
+            if is_circuit_worthy_rest_error(&e.message) {
                 resilience.circuits().on_transport_failure(key);
             } else {
                 resilience.circuits().on_success(key);
             }
-            record_gateway_backend_error_kind(rest_error_prometheus_kind(&e));
+            record_gateway_backend_error_kind(rest_error_prometheus_kind(&e.message));
             if let Some(capture) = traffic_capture {
                 emit_backend_traffic_frame(
                     capture,
@@ -865,7 +906,7 @@ pub async fn forward_tools_call(
                     "response",
                     "adapter_to_gateway",
                     None,
-                    json!({"success": false, "error": {"kind": "backend-error", "message": e}}),
+                    json!({"success": false, "error": {"kind": "backend-error", "message": e.message}}),
                 );
             }
             Err(e)
