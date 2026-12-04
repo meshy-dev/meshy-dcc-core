@@ -618,6 +618,61 @@ fn the_next_command_that_acts_restarts_an_idle_gateway_left_on_its_old_release()
     assert_eq!(fixture.gateway_pid(), Some(second));
 }
 
+#[test]
+fn automatic_restart_keeps_the_staged_server_installation() {
+    use sha2::{Digest, Sha256};
+
+    let fixture = Fixture::new(true);
+    let _stop = GatewayStop(&fixture);
+    let custom_dir = fixture.root.path().join("custom");
+    std::fs::create_dir(&custom_dir).unwrap();
+    let name = format!("{SERVER_STAGE}{}", std::env::consts::EXE_SUFFIX);
+    let custom = custom_dir.join(&name);
+    std::fs::copy(&fixture.cli, &custom).unwrap();
+    let path = custom.canonicalize().unwrap();
+    let path_key = path.to_string_lossy();
+    let path_key = if cfg!(windows) {
+        path_key.to_ascii_lowercase().into()
+    } else {
+        path_key
+    };
+    let installation_id = hex::encode(Sha256::digest(path_key.as_bytes()));
+    let installation = fixture
+        .update_root
+        .join(SERVER_STAGE)
+        .join("installations")
+        .join(installation_id);
+    // Only the stage directory's presence is used by preflight.
+    let pending = installation.join("pending-set");
+    std::fs::create_dir_all(&pending).unwrap();
+
+    let override_args = ["--auto-gateway-bin", custom.to_str().unwrap()];
+    let list = [&override_args[..], &["--output", "json", "list"]].concat();
+    let output = fixture.run_with(&list, &[], &AUTO_START);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let first = fixture.gateway_pid().unwrap();
+
+    let search = ["--output", "json", "search", "--query", "sphere"];
+    let output = fixture.run_with(&search, &[], &AUTO_START);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fixture.gateway_pid(), Some(first));
+    assert!(pending.is_dir());
+    assert!(!installation.join("transaction.lock").exists());
+
+    let same_server = [&override_args[..], &search].concat();
+    let output = fixture.run_with(&same_server, &[], &AUTO_START);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_ne!(fixture.gateway_pid().unwrap(), first);
+    assert!(installation.join("transaction.lock").is_file());
+    let manifest = fixture
+        .registry()
+        .join(format!("gateway-autolaunch-{}.json", fixture.port));
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
+    let launched = Path::new(manifest["executable"].as_str().unwrap());
+    assert_eq!(launched.canonicalize().unwrap(), path);
+}
+
 /// With a DCC backend connected the gateway is not idle: the command does not
 /// interrupt it and only says that a server update is waiting.
 #[test]

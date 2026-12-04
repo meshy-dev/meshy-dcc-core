@@ -59,10 +59,14 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
         anyhow::bail!("gateway port must be non-zero");
     }
 
+    let replacement = resolve_gateway_bin(args).await;
+    let replacement_path = replacement.as_deref().ok();
     // A gateway a status command left on its old release is restarted under
     // the launch lock below when idle; the launch then brings the update.
     if ensure::gateway_health_ok(&args.host, args.port).await
-        && server_update::left_behind_gateway(args).await.is_none()
+        && server_update::left_behind_gateway(args, replacement_path)
+            .await
+            .is_none()
     {
         return Ok(ensure_result(
             args,
@@ -80,7 +84,7 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
         Ok(_lock) => {
             // Double-check after acquiring the lock (race protection).
             if ensure::gateway_health_ok(&args.host, args.port).await
-                && !server_update::restart_left_behind_gateway(args).await?
+                && !server_update::restart_left_behind_gateway(args, replacement_path).await?
             {
                 return Ok(ensure_result(
                     args,
@@ -90,7 +94,7 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
                 ));
             }
 
-            let exe = resolve_gateway_bin(args).await?;
+            let exe = replacement?;
             // A status command (`list`, `health`) starts the gateway as it is:
             // the CLI and the server move to a staged release together, with
             // the next command that acts.
@@ -205,7 +209,8 @@ fn ensure_result(
 // ── Binary resolution (CLI-specific: uses gateway_discovery) ────────────────
 
 async fn resolve_gateway_bin(args: &EnsureGatewayArgs) -> anyhow::Result<PathBuf> {
-    gateway_discovery::resolve_gateway_bin(args.gateway_bin.as_ref()).await
+    let executable = gateway_discovery::resolve_gateway_bin(args.gateway_bin.as_ref()).await?;
+    Ok(super::current_exe::resolve(&executable))
 }
 
 /// Apply a staged `meshy-dcc-server` update before starting it, while no

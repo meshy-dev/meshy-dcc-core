@@ -6,7 +6,7 @@
 //! the update. A busy gateway is left alone and the command only says that an
 //! update is waiting.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -42,10 +42,14 @@ pub(super) struct LeftBehind {
 /// The gateway at `args`' endpoint when a status command started it and a
 /// restart would bring an update. Reads files only, except that a gateway the
 /// CLI runs is asked for its version.
-pub(super) async fn left_behind_gateway(args: &EnsureGatewayArgs) -> Option<LeftBehind> {
+pub(super) async fn left_behind_gateway(
+    args: &EnsureGatewayArgs,
+    replacement: Option<&Path>,
+) -> Option<LeftBehind> {
     if !args.allow_staged_restart || meshy_dcc_updater::leave_staged::leaving() {
         return None;
     }
+    let replacement = replacement?;
     let manifest =
         std::fs::read(ensure::launch_manifest_path(&args.registry_dir, args.port)).ok()?;
     let manifest: Value = serde_json::from_slice(&manifest).ok()?;
@@ -53,24 +57,28 @@ pub(super) async fn left_behind_gateway(args: &EnsureGatewayArgs) -> Option<Left
     if manifest["leaves_staged_update"] != json!(true) {
         return None;
     }
+    let executable = Path::new(manifest["executable"].as_str()?);
+    // A signed stage is bound to this executable's installation.
+    if crate::application::current_exe::resolve(executable) != replacement {
+        return None;
+    }
     let pid = u32::try_from(manifest["pid"].as_u64()?).ok()?;
     if !holds_gateway_sentinel(args, pid) || crate::application::package_manager::detect().is_some()
     {
         return None;
     }
-    let executable = PathBuf::from(manifest["executable"].as_str()?);
-    let binary = match executable.file_stem().and_then(|stem| stem.to_str())? {
+    let binary = match replacement.file_stem().and_then(|stem| stem.to_str())? {
         GATEWAY_BINARY_NAME => GATEWAY_BINARY_NAME,
         CLI_BINARY_NAME => CLI_BINARY_NAME,
         _ => return None,
     };
     let update_waits = if binary == GATEWAY_BINARY_NAME {
-        meshy_dcc_updater::staged_update_pending(GATEWAY_BINARY_NAME, &executable)
+        meshy_dcc_updater::staged_update_pending(GATEWAY_BINARY_NAME, replacement)
     } else {
         // The CLI's update replaces the file this gateway runs from, so the
         // gateway lags behind once it reports a version other than ours.
         let running = gateway_version(&args.host, args.port).await?;
-        cli_gateway_outdated(&executable, &running)
+        cli_gateway_outdated(replacement, &running)
     };
     update_waits.then_some(LeftBehind { pid, binary })
 }
@@ -79,8 +87,11 @@ pub(super) async fn left_behind_gateway(args: &EnsureGatewayArgs) -> Option<Left
 /// stopped the gateway, so the caller starts a new one, and `false` when the
 /// gateway keeps running. Call it under the launch lock, so no other command
 /// starts a gateway in between.
-pub(super) async fn restart_left_behind_gateway(args: &EnsureGatewayArgs) -> anyhow::Result<bool> {
-    let Some(LeftBehind { pid, binary }) = left_behind_gateway(args).await else {
+pub(super) async fn restart_left_behind_gateway(
+    args: &EnsureGatewayArgs,
+    replacement: Option<&Path>,
+) -> anyhow::Result<bool> {
+    let Some(LeftBehind { pid, binary }) = left_behind_gateway(args, replacement).await else {
         return Ok(false);
     };
     if !gateway_idle(args).await {
