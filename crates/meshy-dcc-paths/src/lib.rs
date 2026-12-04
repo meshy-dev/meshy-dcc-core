@@ -293,9 +293,12 @@ pub fn transition_registry_dir(primary: &Path) -> Option<PathBuf> {
 /// opened here.
 ///
 /// # Errors
-/// `NotFound` when a part is missing; `PermissionDenied` when a part is not
-/// private to this user, is a symlink below `root`, or `path` is not a regular
-/// file below `root`; other I/O errors as they occur.
+/// `NotFound` when a part is missing. `PermissionDenied` for any other error
+/// while opening or checking a part (one not private to this user, a symlink
+/// below `root`, a symlink loop, something other than a directory where one is
+/// expected), and when `path` is not a regular file below `root`. Only an
+/// error while reading the opened and checked file, such as content that is
+/// not UTF-8, comes back as it is.
 pub fn read_transition_file(root: &Path, path: &Path) -> std::io::Result<String> {
     use std::io::Read;
     #[cfg(unix)]
@@ -305,7 +308,7 @@ pub fn read_transition_file(root: &Path, path: &Path) -> std::io::Result<String>
         if path.strip_prefix(root).is_err() {
             return Err(not_private(path));
         }
-        std::fs::File::open(path)?
+        std::fs::File::open(path).map_err(|err| not_checked(err, path))?
     };
     if !file.metadata()?.is_file() {
         return Err(not_private(path));
@@ -320,6 +323,19 @@ fn not_private(part: &Path) -> std::io::Error {
         std::io::ErrorKind::PermissionDenied,
         format!("{} is not private to this user", part.display()),
     )
+}
+
+/// `err`, raised while opening or checking `part`, as [`read_transition_file`]
+/// reports it: a missing part stays `NotFound`; anything else means the part
+/// cannot be trusted.
+fn not_checked(err: std::io::Error, part: &Path) -> std::io::Error {
+    match err.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => err,
+        _ => std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} cannot be checked: {err}", part.display()),
+        ),
+    }
 }
 
 /// The legacy registry `dir` may be read; logs a warning once when it exists
@@ -364,7 +380,7 @@ fn open_private(root: &Path, path: &Path, uid: u32) -> std::io::Result<std::fs::
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let check = |file: &std::fs::File, part: &Path| {
-        let meta = file.metadata()?;
+        let meta = file.metadata().map_err(|err| not_checked(err, part))?;
         if meta.uid() == uid && meta.mode() & 0o022 == 0 {
             Ok(())
         } else {
@@ -375,7 +391,8 @@ fn open_private(root: &Path, path: &Path, uid: u32) -> std::io::Result<std::fs::
     let mut handle = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY)
-        .open(root)?;
+        .open(root)
+        .map_err(|err| not_checked(err, root))?;
     check(&handle, root)?;
     let mut part = root.to_path_buf();
     let mut names = rest.components().peekable();
@@ -396,11 +413,7 @@ fn open_private(root: &Path, path: &Path, uid: u32) -> std::io::Result<std::fs::
         // single component; a non-negative result is a descriptor we own.
         let fd = unsafe { libc::openat(handle.as_raw_fd(), name.as_ptr(), flags) };
         if fd < 0 {
-            let err = std::io::Error::last_os_error();
-            return Err(match err.raw_os_error() {
-                Some(libc::ELOOP | libc::ENOTDIR) => not_private(&part),
-                _ => err,
-            });
+            return Err(not_checked(std::io::Error::last_os_error(), &part));
         }
         // SAFETY: `fd` was just opened and nothing else owns it.
         handle = unsafe { std::fs::File::from_raw_fd(fd) };

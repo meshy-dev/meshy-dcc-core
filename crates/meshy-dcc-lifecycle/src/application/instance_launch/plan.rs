@@ -522,6 +522,30 @@ mod tests {
         assert_eq!(error, LaunchPlanError::UnreadablePlan(plan));
     }
 
+    /// A transition registry path that cannot be opened as a directory, such
+    /// as a symlink loop or a file someone else put there, holds no plan: it
+    /// is neither read nor reported as an unreadable plan.
+    #[cfg(unix)]
+    #[test]
+    fn a_transition_registry_that_cannot_be_opened_has_no_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = dir.path().join("registry");
+        let looped = dir.path().join("looped");
+        std::os::unix::fs::symlink(dir.path().join("loop-b"), &looped).unwrap();
+        std::os::unix::fs::symlink(&looped, dir.path().join("loop-b")).unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+
+        for legacy in [&looped, &file] {
+            assert_eq!(
+                state_plan(&registry, Some(legacy), "Unity"),
+                None,
+                "{}",
+                legacy.display()
+            );
+        }
+    }
+
     #[test]
     fn no_plan_resolves_to_missing() {
         let dir = tempfile::tempdir().unwrap();
