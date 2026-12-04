@@ -444,3 +444,83 @@ async fn batch_item_metadata_cannot_reset_context_or_extend_either_budget() {
     assert_eq!(received.lock().unwrap().len(), 3);
     server.abort();
 }
+
+/// An instance only the previous registry lists is read, not leased: acquire
+/// and release say so instead of reporting no idle instance or an unknown
+/// one, and nothing is written there. Runs in a child process whose home and
+/// temp directory point into a sandbox.
+#[tokio::test]
+async fn leases_name_instances_of_the_previous_registry() {
+    const CHILD: &str = "MESHY_DCC_TEST_PREVIOUS_REGISTRY_LEASE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        let mut gs = test_gateway_state();
+        gs.registry =
+            Arc::new(FileRegistry::new(home.join(".meshy-dcc").join("registry")).unwrap());
+        let legacy_dir = std::env::temp_dir().join("meshy-dcc-registry");
+        let legacy = FileRegistry::new(&legacy_dir).unwrap();
+        let row =
+            meshy_dcc_transport::discovery::types::ServiceEntry::new("maya", "127.0.0.1", 18812);
+        let instance_id = row.instance_id.to_string();
+        legacy.register(row).unwrap();
+        let before = std::fs::read(legacy_dir.join("services.json")).unwrap();
+
+        for result in [
+            tool_acquire_instance(
+                &gs,
+                &json!({"dcc_type": "maya", "lease_owner": "workflow-a", "instance_id": instance_id}),
+            )
+            .await,
+            tool_acquire_instance(&gs, &json!({"dcc_type": "maya", "lease_owner": "workflow-a"}))
+                .await,
+            tool_release_instance(
+                &gs,
+                &json!({"instance_id": instance_id, "lease_owner": "workflow-a"}),
+            )
+            .await,
+        ] {
+            let error = result.expect_err("a previous-registry instance is not leasable");
+            let error: Value = serde_json::from_str(&error)
+                .unwrap_or_else(|_| panic!("not a structured error: {error}"));
+            assert_eq!(error["reason"], "instance_in_previous_registry", "{error}");
+            assert_eq!(error["instance_ids"][0], instance_id.as_str(), "{error}");
+            assert!(
+                error["hint"].as_str().unwrap().contains("restart"),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(legacy_dir.join("services.json")).unwrap(),
+            before
+        );
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let temp = root.path().join("tmp");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&temp).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "gateway::tools_tests::leases_name_instances_of_the_previous_registry",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("TMPDIR", &temp)
+        .env("TMP", &temp)
+        .env("TEMP", &temp)
+        .env_remove("MESHY_DCC_REGISTRY_DIR")
+        .env_remove("MESHY_DCC_DATA_DIR")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "child failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

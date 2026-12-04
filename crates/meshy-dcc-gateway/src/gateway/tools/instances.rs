@@ -3,7 +3,48 @@
 use serde_json::{Value, json};
 
 use super::super::state::GatewayState;
-use meshy_dcc_transport::discovery::types::ServiceKey;
+use meshy_dcc_transport::discovery::types::{ServiceEntry, ServiceKey};
+
+/// Live instances only the previous registry lists. The gateway reads that
+/// registry but never writes it, so these instances cannot be leased: a lease
+/// recorded here would be invisible to the older processes that use them.
+async fn previous_registry_instances(gs: &GatewayState) -> Vec<ServiceEntry> {
+    let registry_dir = gs.registry.registry_dir().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        meshy_dcc_lifecycle::application::local_instance::transition_dcc_entries(&registry_dir)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// The error for a lease on `instances` of the previous registry.
+fn previous_registry_lease_error(gs: &GatewayState, instances: &[ServiceEntry]) -> String {
+    let previous = meshy_dcc_paths::transition_registry_dir(gs.registry.registry_dir());
+    serde_json::to_string_pretty(&json!({
+        "success": false,
+        "reason": "instance_in_previous_registry",
+        "message": format!(
+            "Instance(s) {} are registered in the previous registry{}, which this gateway reads but does not lease from.",
+            instances
+                .iter()
+                .map(|entry| format!("{} ({})", entry.instance_id, entry.dcc_type))
+                .collect::<Vec<_>>()
+                .join(", "),
+            previous
+                .map(|dir| format!(" ({})", dir.display()))
+                .unwrap_or_default(),
+        ),
+        "hint": format!(
+            "Restart the DCC host through `meshy-dcc start-instance`, or update its Meshy DCC connector, so it registers in {}. If an older gateway started it, run `meshy-dcc gateway restart` first.",
+            gs.registry.registry_dir().display()
+        ),
+        "instance_ids": instances
+            .iter()
+            .map(|entry| entry.instance_id.to_string())
+            .collect::<Vec<_>>(),
+    }))
+    .unwrap_or_else(|_| "instance_in_previous_registry".to_string())
+}
 
 /// `acquire_dcc_instance` — reserve an idle DCC instance for a workflow/client.
 pub async fn tool_acquire_instance(gs: &GatewayState, args: &Value) -> Result<String, String> {
@@ -36,13 +77,23 @@ pub async fn tool_acquire_instance(gs: &GatewayState, args: &Value) -> Result<St
 
     let reg = &gs.registry;
     let resolved_instance_id = if instance_id.is_some() {
-        Some(
-            gs.resolve_instance_async(instance_id, Some(dcc_type))
-                .await
-                .map_err(|err| err.to_string())?
-                .instance_id
-                .to_string(),
-        )
+        let resolved = gs
+            .resolve_instance_async(instance_id, Some(dcc_type))
+            .await
+            .map_err(|err| err.to_string())?;
+        if reg.get(&resolved.key()).is_none() {
+            let previous = previous_registry_instances(gs).await;
+            if let Some(entry) = previous
+                .iter()
+                .find(|entry| entry.instance_id == resolved.instance_id)
+            {
+                return Err(previous_registry_lease_error(
+                    gs,
+                    std::slice::from_ref(entry),
+                ));
+            }
+        }
+        Some(resolved.instance_id.to_string())
     } else {
         None
     };
@@ -57,6 +108,14 @@ pub async fn tool_acquire_instance(gs: &GatewayState, args: &Value) -> Result<St
         .await
         .map_err(|e| e.to_string())?
     else {
+        let previous: Vec<_> = previous_registry_instances(gs)
+            .await
+            .into_iter()
+            .filter(|entry| entry.dcc_type.eq_ignore_ascii_case(dcc_type))
+            .collect();
+        if !previous.is_empty() {
+            return Err(previous_registry_lease_error(gs, &previous));
+        }
         return Err(format!(
             "No idle '{dcc_type}' instance is available for lease. \
              Release a busy instance or start another DCC process."
@@ -89,6 +148,16 @@ pub async fn tool_release_instance(gs: &GatewayState, args: &Value) -> Result<St
     };
 
     let Some(row) = reg.get(&key) else {
+        let previous = previous_registry_instances(gs).await;
+        if let Some(entry) = previous
+            .iter()
+            .find(|entry| entry.instance_id == key.instance_id)
+        {
+            return Err(previous_registry_lease_error(
+                gs,
+                std::slice::from_ref(entry),
+            ));
+        }
         return Err(serde_json::to_string_pretty(&json!({
             "success": false,
             "reason": "unknown_instance",
