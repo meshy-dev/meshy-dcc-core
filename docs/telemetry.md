@@ -23,10 +23,10 @@ Development (debug) builds send nothing unless `MESHY_DCC_TELEMETRY=1`.
 
 Other commands:
 
-- `meshy-dcc telemetry status`: whether it is on, and what turned it off.
-- `meshy-dcc telemetry preview`: the exact requests (URL, headers, body) the
-  next send would post to each destination (only the timestamps differ).
-  Nothing is sent.
+- `meshy-dcc telemetry status` shows whether telemetry is on, what turned it
+  off, and the destination.
+- `meshy-dcc telemetry preview` prints the request (URL, headers, body) the
+  gateway would build from its current state. Nothing is sent.
 - `meshy-dcc telemetry on`
 - `meshy-dcc telemetry reset`: a new random install ID; unsent data is deleted.
 
@@ -38,26 +38,10 @@ to turn it off, and link here.
 
 ## What is sent
 
-Once a day the local gateway posts the same events to two destinations, one
-request each:
-
-- PostHog (`https://us.i.posthog.com/batch/`, Meshy's project), in the shape
-  below.
-- Statsig (`https://events.statsigapi.net/v1/log_event`, Meshy's project), in
-  Statsig's shape: see [Statsig](#statsig).
+Once a day the local gateway sends one request to Meshy's analytics project
+at `https://events.statsigapi.net/v1/log_event`.
 
 Every event name starts with `meshy_dcc_`.
-
-### Every event (PostHog)
-
-| Field | Example | Notes |
-|---|---|---|
-| `distinct_id` | `ff812f9c-…` | Random install ID (UUID v4) in `~/.meshy-dcc/telemetry/install_id`. Not tied to a Meshy account; never in bug reports or cloud OAuth/MCP requests. |
-| `timestamp` | `2026-10-27T08:42:45.412Z` | Time of the rollup |
-| `$process_person_profile` | `false` | PostHog creates no person profile |
-| `$geoip_disable` | `true` | PostHog does not look up a location |
-| `$ip` | `0.0.0.0` | Placeholder stored instead of your address (see below) |
-| `$lib`, `$lib_version` | `meshy-dcc`, `0.2.2` | |
 
 ### `meshy_dcc_daily_usage`
 
@@ -125,13 +109,13 @@ rollup, in milliseconds), and the body `{"events": [...]}`. Each event:
 
 | Field | Example | Notes |
 |---|---|---|
-| `eventName` | `meshy_dcc_daily_usage` | The PostHog event name, or `meshy_dcc_tool_calls` (below) |
+| `eventName` | `meshy_dcc_daily_usage` | One of the event names described on this page |
 | `time` | `1800000000000` | Time of the rollup, in milliseconds |
 | `value` | `12` | Only on `meshy_dcc_tool_calls`: the row's `count` |
-| `user.customIDs.dcc_install_id` | `ff812f9c-…` | The same random install ID as PostHog's `distinct_id`. No `userID`, `email`, `ip` or `userAgent` is set. |
+| `user.customIDs.dcc_install_id` | `ff812f9c-…` | Random install ID (UUID v4) in `~/.meshy-dcc/telemetry/install_id`. It stays separate from Meshy accounts, bug reports, and cloud OAuth/MCP requests. The event omits `userID`, `email`, `ip` and `userAgent`. |
 | `user.appVersion` | `0.2.3` | Gateway version |
 | `user.statsigEnvironment.tier` | `production` | |
-| `metadata` | | The PostHog event's properties (without the `$` ones), every value as a string; lists such as `connectors` as JSON text, empty values left out |
+| `metadata` | | The event fields described above, with each value stored as a string. Lists such as `connectors` are JSON text, and null values are omitted. |
 | `metadata.client_type` | `meshy_dcc` | |
 | `metadata.meta` | `{"event_id":"…","schema_version":1}` | JSON text. `event_id` is a UUID v5 of the install ID, UTC day, event name and row, so a day sent again keeps its IDs and duplicates can be dropped. |
 
@@ -161,41 +145,15 @@ names, OAuth tokens or API keys, Meshy account data.
 ## Cadence and failures
 
 The gateway rolls up 10 minutes after it starts, then checks every hour and
-rolls up once per UTC day. The two requests go out side by side, each with a
-10-second timeout, so one destination that does not answer never holds up the
-other. Each destination keeps its own queue in
-`~/.meshy-dcc/telemetry/state.json`: if its request fails (no answer, a server
-error, 408 or 429), the day stays queued there and goes with that
-destination's next request, and is never sent again to the destination that
-accepted it. At most 3 days are kept per destination, the oldest is dropped. A
-request the destination rejects (any other 4xx) is not retried. Failures are
-silent. Nothing happens while no gateway runs. A gateway started without the
-window (`--no-admin`) keeps no call history, so its tool-call counts are zero.
+rolls up once per UTC day. The request has a 10-second timeout. If it fails
+(no answer, a server error, 408 or 429), the queued days stay in
+`~/.meshy-dcc/telemetry/state.json` for the next day's send. The queue holds
+up to 3 days and drops the oldest first. A successful response or any other
+4xx clears the queue. Failures are silent. Nothing happens while no gateway
+runs. A gateway started without the window (`--no-admin`) keeps no call
+history, so its tool-call counts are zero.
 
 ## IP address and location
-
-### PostHog
-
-The PostHog project that receives these events does not discard client IPs
-(it also holds Meshy web app events), so Meshy DCC Core sets these per event:
-
-- `$ip: "0.0.0.0"`. PostHog documents that it uses the request's IP address
-  only "if an `$ip` isn't passed through `event.properties`"
-  ([how to redact event data](https://posthog.com/tutorials/web-redact-properties#hiding-customer-ip-address)),
-  so the stored `$ip` is the placeholder.
-- `$geoip_disable: true`, the property PostHog's server SDKs set to skip GeoIP
-  enrichment ([Python SDK, GeoIP properties](https://posthog.com/docs/libraries/python)).
-  With the placeholder IP there is nothing to look up either.
-- `$process_person_profile: false`, PostHog's documented switch for anonymous
-  events without a person profile
-  ([capture API](https://posthog.com/docs/api/capture)).
-
-What this does not cover: your IP address still reaches PostHog's servers as
-the source of the HTTPS request, as with any web request, and their logs are
-outside our control. The only documented way to drop it on PostHog's side is
-the project's **Discard client IP data** setting.
-
-### Statsig
 
 Statsig receives your IP address as the source of the request and records a
 city and country derived from it, along with the `meshy-dcc/<version>` user
@@ -205,7 +163,6 @@ above: no account, no names, no paths.
 
 ## Testing
 
-`MESHY_DCC_TELEMETRY_HOST` (send every destination to a local stub, at the
-same paths) and
-`MESHY_DCC_TELEMETRY_DELAY_SECS` (seconds before the first rollup) are for
-tests only.
+`MESHY_DCC_TELEMETRY_HOST` replaces the request host and keeps the
+`/v1/log_event` path. `MESHY_DCC_TELEMETRY_DELAY_SECS` sets the number of
+seconds before the first rollup. Both are for tests only.
