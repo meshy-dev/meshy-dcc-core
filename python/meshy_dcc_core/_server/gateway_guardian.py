@@ -34,6 +34,7 @@ from meshy_dcc_core.constants import ENV_GATEWAY_IDLE_TIMEOUT_SECS
 from meshy_dcc_core.constants import ENV_GATEWAY_LAUNCH_LOCK_STALE_SECS
 from meshy_dcc_core.constants import ENV_GATEWAY_PERSIST
 from meshy_dcc_core.constants import ENV_GATEWAY_PORT
+from meshy_dcc_core.constants import ENV_LEAVE_STAGED_UPDATE
 from meshy_dcc_core.constants import ENV_REGISTRY_DIR
 from meshy_dcc_core.constants import HOST_UI_TARGET_ENV
 from meshy_dcc_core.daemon_launch import launch_detached
@@ -326,6 +327,7 @@ def build_gateway_daemon_command(
     env = os.environ.copy()
     for key in HOST_UI_TARGET_ENV:
         env.pop(key, None)
+    env.pop(ENV_LEAVE_STAGED_UPDATE, None)
     if not env.get(ENV_GATEWAY_PORT):
         env[ENV_GATEWAY_PORT] = str(gateway_port)
     registry_path = _resolve_registry_dir(registry_dir)

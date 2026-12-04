@@ -189,6 +189,13 @@ async fn scoped_activity(gs: &GatewayState, scope: &meshy_dcc_models::CallerFilt
     )
     .await;
     result["unattributed_calls"] = json!(unattributed_urls.len());
+    if !scope.is_scoped() {
+        let pending_admin_writes = gs.ingress.pending_admin_writes();
+        result["pending_admin_writes"] = json!(pending_admin_writes);
+        if pending_admin_writes > 0 || (result["state"] == "idle" && gs.import_activity.is_busy()) {
+            result["state"] = json!("busy");
+        }
+    }
     result
 }
 
@@ -197,6 +204,43 @@ pub async fn activity_endpoint(
     axum::extract::Query(scope): axum::extract::Query<meshy_dcc_models::CallerFilter>,
 ) -> axum::Json<Value> {
     axum::Json(scoped_activity(&gs, &scope).await)
+}
+
+#[cfg(test)]
+pub(crate) async fn assert_activity_parity(app: &axum::Router, scoped: bool) -> Value {
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let (uri, arguments) = if scoped {
+        (
+            "/v1/activity?agent_name=test-agent",
+            json!({"action":"active_work","agent_name":"test-agent"}),
+        )
+    } else {
+        ("/v1/activity", json!({"action":"active_work"}))
+    };
+    let rest = Request::get(uri).body(Body::empty()).unwrap();
+    let mcp = Request::post("/mcp")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"lifecycle","arguments":arguments}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let send = |request: Request<Body>| async move {
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    let rest = send(rest).await;
+    let mcp = send(mcp).await;
+    assert_eq!(rest, mcp["result"]["structuredContent"], "{mcp}");
+    rest
 }
 
 pub async fn dispatch(

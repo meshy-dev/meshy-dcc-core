@@ -23,7 +23,9 @@ use super::types::{
 };
 use crate::error::{TransportError, TransportResult};
 
+mod diagnostics;
 mod membership;
+pub use diagnostics::{RegistryLockDiagnostics, registry_lock_diagnostics};
 use membership::membership_delta;
 
 /// File name for the registry JSON.
@@ -108,24 +110,30 @@ fn row_owner_or_host_dead(entry: &ServiceEntry, sentinel_dead: impl FnOnce(&Path
 /// holds an exclusive lock on, means the owner is gone. The file is opened
 /// read-only and only ever share-locked, so this works on read-only registries.
 fn sentinel_is_dead_read_only(path: &Path) -> bool {
-    let file = match OpenOptions::new().read(true).open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == ErrorKind::NotFound => return true,
+    match probe_sentinel_lock(path) {
+        Ok(held) => !held,
         Err(err) => {
-            tracing::warn!(sentinel = %path.display(), error = %err, "failed to open sentinel; assuming alive");
-            return false;
-        }
-    };
-    match FileExt::try_lock_shared(&file) {
-        Ok(()) => {
-            let _ = file.unlock();
-            true
-        }
-        Err(TryLockError::WouldBlock) => false,
-        Err(TryLockError::Error(err)) => {
             tracing::warn!(sentinel = %path.display(), error = %err, "failed to probe sentinel; assuming alive");
             false
         }
+    }
+}
+
+/// Test whether an exclusive lock is held on a sentinel. A missing file is
+/// unlocked. Other I/O errors leave ownership unconfirmed.
+pub fn probe_sentinel_lock(path: &Path) -> std::io::Result<bool> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    match FileExt::try_lock_shared(&file) {
+        Ok(()) => {
+            let _ = FileExt::unlock(&file);
+            Ok(false)
+        }
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(err)) => Err(err),
     }
 }
 
@@ -261,6 +269,9 @@ pub struct FileRegistry {
     write_lock_timeout: Duration,
     /// Sleep interval between bounded try-lock attempts.
     write_lock_backoff: Duration,
+    /// Lock-wait rate limiting and counters, shared by every handle on this
+    /// registry directory in this process.
+    lock_contention: std::sync::Arc<diagnostics::LockContention>,
 }
 
 impl FileRegistry {
@@ -278,6 +289,12 @@ impl FileRegistry {
     pub fn registry_dir(&self) -> &Path {
         &self.registry_dir
     }
+    /// Lock-contention counters this process recorded for this registry
+    /// directory. Opens no file and takes no lock.
+    #[must_use]
+    pub fn lock_diagnostics(&self) -> RegistryLockDiagnostics {
+        self.lock_contention.snapshot()
+    }
     pub fn owns_sentinel(&self, key: &ServiceKey) -> bool {
         self.sentinel_handles.contains_key(key)
     }
@@ -289,6 +306,7 @@ impl FileRegistry {
         let registry_dir = registry_dir.into();
         ensure_registry_dir(&registry_dir)?;
 
+        let lock_contention = diagnostics::for_registry(&registry_dir);
         let registry = Self {
             services: RwLock::new(EntryMap::new()),
             registry_dir,
@@ -299,6 +317,7 @@ impl FileRegistry {
             committed_write_transactions: std::sync::atomic::AtomicUsize::new(0),
             write_lock_timeout,
             write_lock_backoff: write_lock_backoff.max(Duration::from_millis(1)),
+            lock_contention,
         };
 
         // Load existing entries
@@ -506,6 +525,7 @@ impl FileRegistry {
     fn sleep_or_timeout(&self, started: Instant, target: &str) -> TransportResult<()> {
         let elapsed = started.elapsed();
         if elapsed >= self.write_lock_timeout {
+            self.lock_contention.record_timeout();
             tracing::warn!(
                 waited_ms = elapsed.as_millis() as u64,
                 timeout_ms = self.write_lock_timeout.as_millis() as u64,
@@ -523,25 +543,46 @@ impl FileRegistry {
         Ok(())
     }
 
+    /// Slow waits are rate limited per registry directory (see
+    /// [`diagnostics`]): one WARN opens a contention episode and later slow
+    /// waits are merged into the count the next WARN reports.
     fn log_lock_wait(&self, elapsed: Duration, path: &Path) {
-        match classify_lock_wait(
+        let level = classify_lock_wait(
             elapsed,
             self.write_lock_backoff,
             Duration::from_millis(REGISTRY_LOCK_SLOW_WARN_MS),
-        ) {
-            LockWaitLevel::Slow => tracing::warn!(
-                waited_ms = elapsed.as_millis() as u64,
-                timeout_ms = self.write_lock_timeout.as_millis() as u64,
-                lock = %path.display(),
-                "FileRegistry write transaction acquired registry lock after slow wait"
-            ),
-            LockWaitLevel::Retry => tracing::debug!(
+        );
+        if level == LockWaitLevel::Retry {
+            tracing::debug!(
                 waited_ms = elapsed.as_millis() as u64,
                 timeout_ms = self.write_lock_timeout.as_millis() as u64,
                 lock = %path.display(),
                 "FileRegistry write transaction acquired registry lock after retry"
+            );
+        }
+        match self
+            .lock_contention
+            .record_wait(elapsed, level, Instant::now())
+        {
+            diagnostics::SlowWaitLog::Warn {
+                episode_started,
+                merged,
+            } => tracing::warn!(
+                waited_ms = elapsed.as_millis() as u64,
+                timeout_ms = self.write_lock_timeout.as_millis() as u64,
+                lock = %path.display(),
+                contention = if episode_started { "started" } else { "continuing" },
+                merged_slow_waits = merged,
+                "FileRegistry write transaction acquired registry lock after slow wait"
             ),
-            LockWaitLevel::Quiet => {}
+            diagnostics::SlowWaitLog::Merged => tracing::debug!(
+                waited_ms = elapsed.as_millis() as u64,
+                timeout_ms = self.write_lock_timeout.as_millis() as u64,
+                lock = %path.display(),
+                "FileRegistry write transaction acquired registry lock after slow wait; \
+                 counted into the next warning"
+            ),
+            diagnostics::SlowWaitLog::Quiet => {}
         }
     }
 
@@ -1509,6 +1550,9 @@ mod tests;
 
 #[cfg(test)]
 mod logging_tests;
+
+#[cfg(test)]
+mod diagnostics_tests;
 
 #[cfg(test)]
 mod snapshot_tests;

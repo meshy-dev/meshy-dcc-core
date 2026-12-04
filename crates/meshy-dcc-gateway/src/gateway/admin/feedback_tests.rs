@@ -21,6 +21,7 @@ fn make_gateway_state(registry_dir: &std::path::Path) -> GatewayState {
     let (yield_tx, _) = watch::channel(false);
     let (events_tx, _) = broadcast::channel::<String>(8);
     GatewayState {
+        import_activity: Default::default(),
         ingress: Arc::new(crate::gateway::http_limits::GatewayIngressState::from_env()),
         resilience: Arc::new(Default::default()),
         registry,

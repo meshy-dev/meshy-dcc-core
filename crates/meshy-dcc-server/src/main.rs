@@ -671,6 +671,9 @@ fn parse_otlp_headers(raw: &str) -> HashMap<String, String> {
 // ── main ──────────────────────────────────────────────────────────────────────
 
 fn main() -> anyhow::Result<()> {
+    // SAFETY: this is the first thing the process does, before the runtime
+    // below or any other thread exists to read or write the environment.
+    unsafe { meshy_dcc_updater::leave_staged::take_from_environment() };
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -730,11 +733,12 @@ async fn async_main() -> anyhow::Result<()> {
     // Extract values needed by the Update subcommand before the match
     // to avoid a partial move conflict when borrowing `args` later.
     let _update_gateway_port = args.server.gateway_port;
-    // Every launch path picks up a staged update, the standalone gateway
-    // included; `update` itself runs from the binary that is installed now.
     // A stage that cannot be applied never keeps the installed binary from
     // starting.
-    if !matches!(args.command, Some(SubCmd::Update { .. })) {
+    if update::applies_staged_update_at_startup(
+        args.command.as_ref(),
+        meshy_dcc_updater::leave_staged::requested_by_parent(),
+    ) {
         match update::apply_staged_update() {
             Ok(true) => return update::restart_after_update(),
             Ok(false) => {}

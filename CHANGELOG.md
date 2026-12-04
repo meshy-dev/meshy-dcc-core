@@ -10,6 +10,25 @@ one version line.
 - The bundled `polyhaven-assets` skill can search Poly Haven, list available
   files, and download CC0 HDRIs, textures, and models.
 
+### Fixed
+
+- Status and diagnostic commands leave staged updates in place, including
+  when they start a CLI helper or gateway. A later command that needs the
+  gateway can restart it to pick up the update when no hosts are live or
+  starting and no calls, jobs, lifecycle operations or admin writes are in
+  progress. When website imports are enabled, running imports and those
+  awaiting user action also defer the restart. If the gateway is busy or its
+  activity cannot be confirmed, the command leaves it running and prints a
+  restart hint. Successful JSON output can include `gateway_restart_pending`.
+- Local `meshy-dcc list` falls back to a read-only registry snapshot when
+  the registry cannot be written. Slow registry-lock waits produce at most
+  one warning per minute per directory, with a count of suppressed warnings.
+- A symlinked `meshy-dcc` finds the gateway and companion components beside
+  the real executable.
+- On Linux and macOS, a Maya `maya.bin` path recommends the adjacent `mayapy`
+  interpreter. On Windows, `DccLauncher` starts DCC processes without opening
+  a console window.
+
 ## 0.3.0 (unreleased)
 
 ### Added

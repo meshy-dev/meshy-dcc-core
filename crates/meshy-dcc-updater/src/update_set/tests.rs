@@ -1525,3 +1525,21 @@ fn recovery_after_a_kill_while_preparing_keeps_a_replaced_target() {
     assert!(unique_siblings(&current, ".meshy-dcc-backup").is_empty());
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn a_pending_stage_is_seen_without_touching_it() {
+    let root = tempfile::tempdir().unwrap();
+    let staging = root.path().join("meshy-dcc-server");
+    let installation = staging.join("installations").join("fixture");
+    std::fs::create_dir_all(&installation).unwrap();
+    assert!(!stage_pending(&staging, Some(&installation)));
+
+    std::fs::create_dir(installation.join(PENDING_SET_DIR)).unwrap();
+    assert!(stage_pending(&staging, Some(&installation)));
+    assert!(!stage_pending(&staging, None));
+
+    std::fs::write(staging.join("pending.marker"), "pending").unwrap();
+    assert!(stage_pending(&staging, None));
+    assert!(installation.join(PENDING_SET_DIR).is_dir());
+    assert!(staging.join("pending.marker").is_file());
+}

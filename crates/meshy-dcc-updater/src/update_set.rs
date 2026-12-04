@@ -333,6 +333,27 @@ pub fn apply_staged_binary_update_for(
     )
 }
 
+/// Whether a staged update for `binary_name` waits for the executable at
+/// `executable`: a signed update set staged for that installation, or a legacy
+/// stage its next start-up quarantines. Only reads.
+#[must_use]
+pub fn staged_update_pending(binary_name: &str, executable: &Path) -> bool {
+    let Ok(legacy) = staging_dir(binary_name) else {
+        return false;
+    };
+    let installation = canonical_existing(executable)
+        .ok()
+        .and_then(|executable| installation_staging_dir(binary_name, &executable).ok());
+    stage_pending(&legacy, installation.as_deref())
+}
+
+fn stage_pending(staging: &Path, installation: Option<&Path>) -> bool {
+    ["pending.marker", "pending.bin"]
+        .iter()
+        .any(|name| staging.join(name).exists())
+        || installation.is_some_and(|root| root.join(PENDING_SET_DIR).is_dir())
+}
+
 /// Clear one staged binary update bound to the current executable.
 pub fn clear_staged_binary_update(binary_name: &str) -> Result<(), UpdateError> {
     let current_exe = std::env::current_exe().map_err(|_| UpdateError::NoExePath)?;
