@@ -120,9 +120,10 @@ pub(super) async fn restart_left_behind_gateway(
 }
 
 /// Note the gateway at `args`' endpoint when a release before the user
-/// registry started it: its sentinel is only in the previous registry, so
-/// hosts registered in `args.registry_dir` stay out of its list until it
-/// restarts. It keeps running; restarting it is the user's call.
+/// registry started it: its sentinel is only in the previous registry and does
+/// not say that it reads the user registry too, so hosts registered in
+/// `args.registry_dir` stay out of its list until it restarts. It keeps
+/// running; restarting it is the user's call.
 pub(super) fn note_previous_registry_gateway(args: &EnsureGatewayArgs) {
     let Some(previous) = previous_registry(&args.registry_dir) else {
         return;
@@ -144,13 +145,21 @@ fn previous_registry(registry_dir: &Path) -> Option<PathBuf> {
 }
 
 /// The pid of the gateway at `args`' endpoint when only the `previous`
-/// registry holds its sentinel.
+/// registry holds its sentinel and the sentinel lacks the
+/// `registry_transition_reads` marker that gateways reading both registries
+/// set.
 fn previous_registry_gateway(args: &EnsureGatewayArgs, previous: &Path) -> Option<u32> {
     let own = FileRegistry::read_snapshot(&args.registry_dir).ok()?;
     if !sentinel_pids(&own, args).is_empty() {
         return None;
     }
-    let theirs = transition_snapshot(previous)?;
+    let mut theirs = transition_snapshot(previous)?;
+    theirs.live.retain(|entry| {
+        entry
+            .metadata
+            .get("registry_transition_reads")
+            .is_none_or(|value| value != "1")
+    });
     match sentinel_pids(&theirs, args).as_slice() {
         [pid] => Some(*pid),
         _ => None,
@@ -410,6 +419,44 @@ mod tests {
             .metadata
             .insert("gateway_process_pid".into(), pid.to_string());
         sentinel
+    }
+
+    /// A gateway of this release started with the previous registry as its
+    /// own also reads the user registry: its sentinel says so, and it is not
+    /// taken for a gateway of an earlier release.
+    #[cfg(unix)]
+    #[test]
+    fn a_gateway_that_reads_both_registries_is_not_noted() {
+        let primary = tempfile::tempdir().unwrap();
+        let legacy = tempfile::tempdir().unwrap();
+        let port = 19_999;
+        let pid = std::process::id();
+        let args = EnsureGatewayArgs {
+            host: "127.0.0.1".into(),
+            port,
+            name: None,
+            registry_dir: primary.path().into(),
+            remote_host: "127.0.0.1".into(),
+            remote_port: 0,
+            gateway_idle_timeout_secs: 0,
+            gateway_bin: None,
+            wait_timeout_secs: 0,
+            allow_staged_restart: true,
+            pidfile: None,
+        };
+        let registry = FileRegistry::new(legacy.path()).unwrap();
+        let mut current = sentinel_row(port, pid);
+        current
+            .metadata
+            .insert("registry_transition_reads".into(), "1".into());
+        registry.register(current).unwrap();
+        assert_eq!(previous_registry_gateway(&args, legacy.path()), None);
+
+        // Without the marker it is a gateway of an earlier release.
+        let older = tempfile::tempdir().unwrap();
+        let older_registry = FileRegistry::new(older.path()).unwrap();
+        older_registry.register(sentinel_row(port, pid)).unwrap();
+        assert_eq!(previous_registry_gateway(&args, older.path()), Some(pid));
     }
 
     /// An idle or busy gateway of the previous registry keeps running when the

@@ -1061,6 +1061,12 @@ fn stamp_gateway_sentinel(
         "gateway_idle_timeout_secs".to_string(),
         gateway_idle_timeout_secs.to_string(),
     );
+    // This release reads the user registry and the previous temp-dir registry
+    // together, whichever of the two it was given; the CLI tells it apart from
+    // an earlier gateway that reads only the temp-dir registry by this marker.
+    entry
+        .metadata
+        .insert("registry_transition_reads".to_string(), "1".to_string());
 }
 
 fn challenger_reason(resident_health: ResidentGatewayHealth) -> Option<&'static str> {

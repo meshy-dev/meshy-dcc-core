@@ -498,6 +498,15 @@ async fn test_gateway_winner_stamps_human_readable_name_on_sentinel() {
         sentinel.metadata.get("gateway_persist").map(String::as_str),
         Some("false")
     );
+    // This release also reads the user registry when its own is the previous
+    // temp-dir registry, so the CLI does not take it for an older gateway.
+    assert_eq!(
+        sentinel
+            .metadata
+            .get("registry_transition_reads")
+            .map(String::as_str),
+        Some("1")
+    );
     assert_eq!(
         sentinel
             .metadata
