@@ -31,6 +31,7 @@ mod tests {
         let (yield_tx, _) = watch::channel(false);
         let (events_tx, _) = broadcast::channel::<String>(8);
         GatewayState {
+            import_activity: Default::default(),
             ingress: Arc::new(crate::gateway::http_limits::GatewayIngressState::from_env()),
             resilience: Arc::new(Default::default()),
             registry,
@@ -513,6 +514,8 @@ mod tests {
 
     #[tokio::test]
     async fn gateway_activity_protects_unconfirmed_link_imports_after_enqueue() {
+        use crate::gateway::lifecycle::assert_activity_parity;
+
         let dir = tempfile::tempdir().unwrap();
         let mut admin = enabled_admin_state(dir.path());
         admin.gateway.registry = Arc::new(FileRegistry::new(dir.path().join("registry")).unwrap());
@@ -521,9 +524,8 @@ mod tests {
             Some(admin),
             "/admin",
         );
-        let activity = || send_json(app.clone(), local_peer(), Method::GET, "/v1/activity", None);
-        let (status, idle) = activity().await;
-        assert_eq!(status, StatusCode::OK);
+        let activity = || assert_activity_parity(&app, false);
+        let idle = activity().await;
         assert_eq!(idle["state"], "idle");
 
         for (action, body) in [
@@ -543,15 +545,16 @@ mod tests {
             .await;
             assert_eq!(status, StatusCode::CREATED, "{created}");
             let id = created["item"]["id"].as_str().unwrap();
-            let (_, busy) = activity().await;
+            let busy = activity().await;
             assert_eq!(busy["pending_admin_writes"], 0);
             assert_eq!(busy["state"], "busy");
+            assert_eq!(assert_activity_parity(&app, true).await["state"], "idle");
 
             let path = format!("/admin/api/pending-imports/{id}/{action}");
             let (status, resolved) =
                 send_json(app.clone(), local_peer(), Method::POST, &path, body).await;
             assert_eq!(status, StatusCode::OK, "{resolved}");
-            let (_, idle) = activity().await;
+            let idle = activity().await;
             assert_eq!(idle["state"], "idle");
         }
     }

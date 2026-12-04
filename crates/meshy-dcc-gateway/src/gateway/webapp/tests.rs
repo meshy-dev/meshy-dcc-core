@@ -45,6 +45,7 @@ fn make_gateway_state(registry_dir: &std::path::Path) -> GatewayState {
     let (yield_tx, _) = watch::channel(false);
     let (events_tx, _) = broadcast::channel::<String>(8);
     GatewayState {
+        import_activity: Default::default(),
         ingress: Arc::new(crate::gateway::http_limits::GatewayIngressState::from_env()),
         resilience: Arc::new(Default::default()),
         registry,
@@ -142,6 +143,7 @@ async fn gateway_activity_protects_unfinished_website_import_jobs() {
 
     use super::jobs::JobRecord;
     use super::types::{JobStatus, ValidatedImportRequest};
+    use crate::gateway::lifecycle::assert_activity_parity;
 
     let dir = tempfile::tempdir().unwrap();
     let gw = make_gateway_state(dir.path());
@@ -151,17 +153,7 @@ async fn gateway_activity_protects_unfinished_website_import_jobs() {
     let disabled = build_gateway_router_with_webapp(gw.clone(), webapp.clone());
     webapp.import_enabled = true;
     let app = build_gateway_router_with_webapp(gw, webapp);
-    let activity = |app: Router| async move {
-        let response = app
-            .oneshot(Request::get("/v1/activity").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        let (status, _, body) = read_json(response).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        body
-    };
-
-    assert_eq!(activity(app.clone()).await["state"], "idle");
+    assert_eq!(assert_activity_parity(&app, false).await["state"], "idle");
     jobs.insert(JobRecord {
         job_id: "job-fixture".into(),
         request_id: "request-fixture".into(),
@@ -191,8 +183,12 @@ async fn gateway_activity_protects_unfinished_website_import_jobs() {
         },
         staged_asset: None,
     });
-    assert_eq!(activity(disabled).await["state"], "idle");
-    assert_eq!(activity(app.clone()).await["state"], "busy");
+    assert_eq!(
+        assert_activity_parity(&disabled, false).await["state"],
+        "idle"
+    );
+    assert_eq!(assert_activity_parity(&app, false).await["state"], "busy");
+    assert_eq!(assert_activity_parity(&app, true).await["state"], "idle");
     for (status, expected) in [
         (JobStatus::NeedsAction, "busy"),
         (JobStatus::Ok, "idle"),
@@ -200,7 +196,7 @@ async fn gateway_activity_protects_unfinished_website_import_jobs() {
     ] {
         jobs.update("job-fixture", |job| job.status = status)
             .unwrap();
-        assert_eq!(activity(app.clone()).await["state"], expected);
+        assert_eq!(assert_activity_parity(&app, false).await["state"], expected);
     }
 }
 
