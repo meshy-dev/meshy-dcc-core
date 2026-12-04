@@ -217,6 +217,55 @@ fn relative_home_is_refused() {
     assert!(!temp.join(LEGACY_DIR_NAME).exists());
 }
 
+/// A command that names its registry runs even when the default registry
+/// cannot be placed: here the data root is relative and no registry override
+/// is set.
+#[test]
+fn a_named_registry_runs_without_a_default_registry() {
+    let sandbox = Sandbox::new();
+    let temp = sandbox.temp("tmp");
+    let named = sandbox.temp("named-registry");
+    for args in [
+        &["doctor", "--registry-dir"][..],
+        &["gateway", "status", "--port", "1", "--registry-dir"][..],
+        &[
+            "gateway",
+            "daemon",
+            "status",
+            "--port",
+            "1",
+            "--registry-dir",
+        ][..],
+    ] {
+        let mut command = sandbox.cli(&temp);
+        command
+            .env("MESHY_DCC_DATA_DIR", "relative-data")
+            .args(["--output", "json"])
+            .args(args)
+            .arg(&named);
+        let value = run_json(command);
+        let shown = match value.get("local") {
+            Some(local) => &local["registry_dir"],
+            None => &value["registry_dir"],
+        };
+        assert_eq!(
+            shown,
+            &Value::from(named.display().to_string()),
+            "{args:?}: {value:#}"
+        );
+    }
+
+    // Without one, the relative data root is still refused.
+    let mut command = sandbox.cli(&temp);
+    command
+        .env("MESHY_DCC_DATA_DIR", "relative-data")
+        .args(["--output", "json", "doctor"]);
+    let output = command.output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("MESHY_DCC_REGISTRY_DIR"), "{stderr}");
+}
+
 #[cfg(unix)]
 #[test]
 fn start_instance_points_the_host_at_the_user_registry() {
