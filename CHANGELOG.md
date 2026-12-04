@@ -9,6 +9,24 @@ one version line.
 
 - The bundled `polyhaven-assets` skill can search Poly Haven, list available
   files, and download CC0 HDRIs, textures, and models.
+- While connectors move to the new registry location (see Fixed), the CLI
+  and gateway also read the temp-dir registry earlier releases used
+  (`$TMPDIR/meshy-dcc-registry`) and never write to it: instances, launch
+  plans, `start-instance` records, stop markers and the gateway pidfile and
+  sentinel. The new registry's copy of an instance wins, and an unreadable
+  record in the old registry is skipped. `doctor` shows how many running
+  instances still register there, with a hint to update their connector.
+
+### Fixed
+
+- The instance registry no longer lives in the temp directory, which differs
+  between an agent's shell and a desktop-launched app, so the CLI could miss a
+  running app. Without `MESHY_DCC_REGISTRY_DIR`, the CLI, gateway, server,
+  sidecar and Python runtime all use `$MESHY_DCC_DATA_DIR/registry`, else
+  `~/.meshy-dcc/registry`; a relative home or data root is refused with an
+  error that names `MESHY_DCC_REGISTRY_DIR`. `start-instance` passes its
+  registry to the host as `MESHY_DCC_REGISTRY_DIR`, so connectors built on
+  older releases register where the CLI waits.
 
 ## 0.3.0 (unreleased)
 
