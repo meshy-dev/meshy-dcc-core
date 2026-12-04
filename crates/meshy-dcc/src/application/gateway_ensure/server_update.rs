@@ -43,7 +43,7 @@ pub(super) struct LeftBehind {
 /// restart would bring an update. Reads files only, except that a gateway the
 /// CLI runs is asked for its version.
 pub(super) async fn left_behind_gateway(args: &EnsureGatewayArgs) -> Option<LeftBehind> {
-    if meshy_dcc_updater::leave_staged::leaving() {
+    if !args.allow_staged_restart || meshy_dcc_updater::leave_staged::leaving() {
         return None;
     }
     let manifest =
@@ -272,6 +272,7 @@ mod tests {
                 gateway_idle_timeout_secs: 0,
                 gateway_bin: None,
                 wait_timeout_secs: 0,
+                allow_staged_restart: true,
                 pidfile: None,
             };
             let activity_details = format!("{activity:?}");

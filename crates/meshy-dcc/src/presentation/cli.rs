@@ -1371,6 +1371,7 @@ async fn run_handle_url(
             &Endpoint::new(resolved_base_url),
             auto_gateway_bin,
             auto_gateway_timeout_secs,
+            true,
         )
         .await?;
     }

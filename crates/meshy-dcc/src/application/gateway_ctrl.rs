@@ -101,6 +101,7 @@ pub async fn gateway_start(args: &GatewayCtrlArgs) -> anyhow::Result<gateway_ens
         gateway_idle_timeout_secs: start.gateway_idle_timeout_secs,
         gateway_bin: start.gateway_bin.clone(),
         wait_timeout_secs: start.wait_timeout_secs,
+        allow_staged_restart: true,
         pidfile: Some(args.pidfile.clone()),
     };
     gateway_ensure::ensure_gateway_running(&ensure_args).await
@@ -280,6 +281,7 @@ pub async fn ensure_local_gateway_for_endpoint(
     endpoint: &Endpoint,
     gateway_bin: Option<PathBuf>,
     wait_timeout_secs: u64,
+    allow_staged_restart: bool,
 ) -> anyhow::Result<Option<gateway_ensure::EnsureResult>> {
     let Some((host, port)) = local_auto_gateway_target(endpoint) else {
         return Ok(None);
@@ -300,6 +302,7 @@ pub async fn ensure_local_gateway_for_endpoint(
             .unwrap_or(meshy_dcc_gateway::gateway::idle_timeout::CLI_AUTO_ENSURE_DEFAULT),
         gateway_bin,
         wait_timeout_secs,
+        allow_staged_restart,
         pidfile: Some(pidfile),
     };
 

@@ -48,6 +48,7 @@ pub struct EnsureGatewayArgs {
     pub gateway_idle_timeout_secs: u64,
     pub gateway_bin: Option<PathBuf>,
     pub wait_timeout_secs: u64,
+    pub allow_staged_restart: bool,
     /// Optional path for the PID file written after a successful start.
     pub pidfile: Option<PathBuf>,
 }

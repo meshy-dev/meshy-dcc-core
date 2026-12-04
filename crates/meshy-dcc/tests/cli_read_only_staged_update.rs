@@ -820,12 +820,16 @@ async fn explicit_updates_and_failed_commands_keep_their_json_contracts() {
         types::{GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry},
     };
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
 
     let mut fixture = Fixture::new(true);
     fixture.stage(SERVER_STAGE);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     fixture.port = listener.local_addr().unwrap().port();
-    let process = tokio::process::Command::new("sleep")
+    let mut process = tokio::process::Command::new("sleep")
         .arg("60")
         .kill_on_drop(true)
         .spawn()
@@ -849,6 +853,8 @@ async fn explicit_updates_and_failed_commands_keep_their_json_contracts() {
         json!({"pid":pid, "leaves_staged_update":true, "executable":server}).to_string(),
     )
     .unwrap();
+    let idle = Arc::new(AtomicBool::new(false));
+    let activity_idle = idle.clone();
     let router = Router::new()
         .route("/health", get(|| async { StatusCode::OK }))
         .route(
@@ -857,7 +863,14 @@ async fn explicit_updates_and_failed_commands_keep_their_json_contracts() {
         )
         .route(
             "/v1/activity",
-            get(|| async { Json(json!({"state":"busy"})) }),
+            get(move || async move {
+                let state = if activity_idle.load(Ordering::Relaxed) {
+                    "idle"
+                } else {
+                    "busy"
+                };
+                Json(json!({"state":state,"pending_admin_writes":0}))
+            }),
         )
         .route(
             "/v1/update/check",
@@ -868,6 +881,8 @@ async fn explicit_updates_and_failed_commands_keep_their_json_contracts() {
     let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let checked = tokio::task::spawn_blocking(move || {
         let check = fixture.run_with(&["--output", "json", "update", "check"], &[], &AUTO_START);
+        // The staged update would normally restart this gateway once it is idle.
+        idle.store(true, Ordering::Relaxed);
         let apply = fixture.run_with(
             &[
                 "--output",
@@ -880,6 +895,7 @@ async fn explicit_updates_and_failed_commands_keep_their_json_contracts() {
             &[],
             &AUTO_START,
         );
+        idle.store(false, Ordering::Relaxed);
         let failed = fixture.run_with(
             &["--output", "json", "smoke", "--timeout-secs", "2"],
             &[],
@@ -891,7 +907,11 @@ async fn explicit_updates_and_failed_commands_keep_their_json_contracts() {
     .unwrap();
     task.abort();
     let (_fixture, check, apply, failed) = checked;
-    for output in [&check, &apply, &failed] {
+    assert!(
+        process.try_wait().unwrap().is_none(),
+        "the gateway was stopped"
+    );
+    for output in [&check, &failed] {
         assert!(
             stderr(output).contains("gateway restart"),
             "{}",
@@ -909,6 +929,7 @@ async fn explicit_updates_and_failed_commands_keep_their_json_contracts() {
         apply["server_update"],
         json!({"status":"staged", "latest_version":"9.0.0"})
     );
+    assert_eq!(apply["gateway_restart"]["reason"], "no_restart");
     assert_eq!(failed["ok"], false, "{failed}");
     assert!(check.get("server_update").is_none(), "{check}");
     assert!(failed.get("server_update").is_none(), "{failed}");
