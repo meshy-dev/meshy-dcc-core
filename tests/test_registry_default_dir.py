@@ -61,6 +61,17 @@ def test_relative_home_is_rejected(clean_env: Path, monkeypatch: pytest.MonkeyPa
         runtime_lifecycle.default_registry_dir()
 
 
+def test_unknown_home_names_the_override(clean_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(HOME_ENV)
+
+    def no_home() -> Path:
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(runtime_lifecycle.Path, "home", staticmethod(no_home))
+    with pytest.raises(RuntimeError, match="MESHY_DCC_REGISTRY_DIR"):
+        runtime_lifecycle.default_registry_dir()
+
+
 def test_relative_data_dir_is_rejected(clean_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MESHY_DCC_DATA_DIR", "relative-data")
     with pytest.raises(RuntimeError, match="MESHY_DCC_REGISTRY_DIR"):

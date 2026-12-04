@@ -54,7 +54,8 @@ def default_registry_dir() -> str:
     Same rule as the Rust core: ``MESHY_DCC_REGISTRY_DIR`` as given, else
     ``$MESHY_DCC_DATA_DIR/registry``, else ``~/.meshy-dcc/registry``. The home,
     unlike the temp directory, is the same for every process of the user.
-    Raises ``RuntimeError`` when the data root or home is not absolute.
+    Raises ``RuntimeError`` when the data root or home is not absolute, or
+    the home is unknown.
     """
     override = os.environ.get(REGISTRY_ENV)
     if override:
@@ -66,7 +67,10 @@ def default_registry_dir() -> str:
             raise RuntimeError(f"{ENV_DATA_DIR} is not absolute ({data_root}); set {REGISTRY_ENV} explicitly")
         return str(root / "registry")
     home_env = os.environ.get("USERPROFILE" if os.name == "nt" else "HOME")
-    home = Path(home_env) if home_env else Path.home()
+    try:
+        home = Path(home_env) if home_env else Path.home()
+    except RuntimeError as error:
+        raise RuntimeError(f"the user home is unknown; set {REGISTRY_ENV} explicitly") from error
     if not home.is_absolute():
         raise RuntimeError(f"the user home is not absolute ({home}); set {REGISTRY_ENV} explicitly")
     return str(home / ".meshy-dcc" / "registry")
