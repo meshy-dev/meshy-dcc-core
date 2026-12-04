@@ -444,7 +444,8 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
         require_gateway,
         &endpoint,
     )?;
-    if !no_auto_gateway {
+    let direct_local_list = matches!(&command, Command::List) && control.uses_direct_local();
+    if !no_auto_gateway && !direct_local_list {
         ensure_gateway_for_command(
             &base_url,
             &command,

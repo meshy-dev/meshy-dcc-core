@@ -180,6 +180,36 @@ fn pid_in(pidfile: &Path) -> Option<u32> {
 const LEAVE_REQUEST: (&str, &str) = ("MESHY_DCC_LEAVE_STAGED_UPDATE", "1");
 const AUTO_START: [&str; 2] = ["MESHY_DCC_CLI_NO_AUTO_GATEWAY", "MESHY_DCC_GATEWAY_BIN"];
 
+#[cfg(unix)]
+#[test]
+fn local_list_reads_an_unwritable_registry_without_starting_a_gateway() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new(false);
+    let registry = fixture.registry();
+    std::fs::create_dir(&registry).unwrap();
+    std::fs::write(registry.join("services.json"), "[]").unwrap();
+    let original = std::fs::metadata(&registry).unwrap().permissions();
+    std::fs::set_permissions(
+        &registry,
+        std::fs::Permissions::from_mode(original.mode() & !0o222),
+    )
+    .unwrap();
+    let output = fixture.run_with(
+        &["--gateway", "local", "--output", "json", "list"],
+        &[],
+        &AUTO_START,
+    );
+    std::fs::set_permissions(&registry, original).unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["read_only"], true, "{result}");
+    assert_eq!(result["evicted"], 0, "{result}");
+    assert!(fixture.gateway_pid().is_none());
+    assert!(!registry.join("gateway-launch.lock").exists());
+}
+
 fn kill(pid: u32) {
     #[cfg(unix)]
     let _ = Command::new("kill")
