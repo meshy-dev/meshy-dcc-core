@@ -738,12 +738,110 @@ pub fn outcome(ok: bool, output: Option<&str>) -> &'static str {
     let Some(text) = output else {
         return "unknown";
     };
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("timeout") || lower.contains("timed out") {
+    if serde_json::from_str::<Value>(text).is_ok_and(|value| output_timed_out(&value, 0)) {
         "timeout"
     } else {
         "error"
     }
+}
+
+const TIMEOUT_SPAN_ATTRIBUTE: &str = "timed_out";
+
+/// Keep the classification when the response JSON exceeds the trace cap.
+pub(crate) fn capture_timeout_if_truncated(
+    span: crate::gateway::admin::trace::TraceSpan,
+    is_error: bool,
+    output: &str,
+    truncated: bool,
+) -> crate::gateway::admin::trace::TraceSpan {
+    if is_error && truncated && outcome(false, Some(output)) == "timeout" {
+        span.with_attr(TIMEOUT_SPAN_ATTRIBUTE, true)
+    } else {
+        span
+    }
+}
+
+/// Match only the known result envelopes and stable error fields. A generic
+/// JSON-RPC server error needs the sidecar's accompanying deadline kind.
+fn output_timed_out(result: &Value, depth: u8) -> bool {
+    if depth > 4 || result["success"].as_bool() == Some(true) {
+        return false;
+    }
+    let error = &result["error"];
+    let backend_error = &error["backend"]["error_body"];
+    // The sidecar also uses `not-applied` when the host could not be reached.
+    // That response has transport details, unlike a deadline before dispatch.
+    let deadline_kind = |body: &Value| match body["kind"].as_str() {
+        Some("outcome-unknown" | "cancelled") => true,
+        Some("not-applied") => body.get("detail").is_none(),
+        _ => false,
+    };
+    if error["code"].as_i64() == Some(-32000) && deadline_kind(&error["data"])
+        || deadline_kind(error) && backend_error.get("detail").is_none()
+        || deadline_kind(backend_error)
+    {
+        return true;
+    }
+
+    let skill_error = &result["_meta"]["dcc.error"];
+    if [
+        error,
+        &error["code"],
+        &result["code"],
+        &result["context"]["error_type"],
+        &skill_error["type"],
+        &skill_error["code"],
+        &backend_error["context"]["code"],
+    ]
+    .into_iter()
+    .any(|code| {
+        matches!(
+            code.as_str(),
+            Some(
+                "BridgeTimeoutError"
+                    | "TimeoutError"
+                    | "timeout"
+                    | "TIMEOUT"
+                    | "NOT_APPLIED"
+                    | "OUTCOME_UNKNOWN"
+                    | "REQUEST_CANCELLED"
+                    | "SPLIT_PHASE_TIMEOUT"
+                    | "SPLIT_PHASE_CANCELLED"
+            )
+        )
+    }) {
+        return true;
+    }
+
+    let batch_timed_out = result["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["ok"].as_bool() == Some(false))
+        .flat_map(|item| {
+            ["result", "error"]
+                .into_iter()
+                .filter_map(move |key| item.get(key))
+        })
+        .any(|value| output_timed_out(value, depth + 1));
+    batch_timed_out
+        || [
+            "output",
+            "result",
+            "structuredContent",
+            "structured_content",
+        ]
+        .iter()
+        .filter_map(|key| result.get(key))
+        .any(|value| output_timed_out(value, depth + 1))
+        || result["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["type"] == "text")
+            .filter_map(|item| item["text"].as_str())
+            .filter_map(|text| serde_json::from_str::<Value>(text).ok())
+            .any(|value| output_timed_out(&value, depth + 1))
 }
 
 /// Skill name from a slug such as `blender.1a2b3c4d.blender_interchange__import_file`.
@@ -835,10 +933,21 @@ mod gateway_side {
             .filter(|t| t.started_at >= cutoff)
             .filter_map(|t| {
                 let slug = t.tool_slug.as_deref()?;
+                let outcome = if !t.ok
+                    && t.spans.iter().any(|span| {
+                        span.attributes
+                            .get(TIMEOUT_SPAN_ATTRIBUTE)
+                            .and_then(Value::as_bool)
+                            == Some(true)
+                    }) {
+                    "timeout"
+                } else {
+                    outcome(t.ok, t.output.as_ref().map(|o| o.content.as_str()))
+                };
                 Some(CallSample {
                     dcc_type: t.dcc_type.clone().unwrap_or_else(|| "unknown".into()),
                     skill: skill_of(slug),
-                    outcome: outcome(t.ok, t.output.as_ref().map(|o| o.content.as_str())),
+                    outcome,
                     total_ms: t.total_ms,
                 })
             })
@@ -1407,7 +1516,7 @@ mod tests {
         assert_eq!(outcome(false, None), "unknown");
         assert_eq!(
             outcome(false, Some(r#"{"error":{"message":"backend timed out"}}"#)),
-            "timeout"
+            "error"
         );
         assert_eq!(
             outcome(false, Some(r#"{"error":{"kind":"bad-request"}}"#)),
@@ -1420,6 +1529,86 @@ mod tests {
         assert_eq!(skill_of("plain_tool"), None);
         assert_eq!(host_major(Some("2022.3.1f1")), "2022");
         assert_eq!(host_major(None), "unknown");
+    }
+
+    #[test]
+    fn ordinary_bridge_error_with_traceback_is_an_error() {
+        let result = json!({"output": {
+            "success": false,
+            "message": "Error: [-32001] No running game debugger session",
+            "error": "BridgeRpcError",
+            "_meta": {"dcc.error": {
+                "type": "BridgeRpcError",
+                "message": "[-32001] No running game debugger session",
+                "traceback": "Traceback (most recent call last):\n  File \"bridge.py\", line 522, in call\n    return fut.result(timeout=self._timeout)\nBridgeRpcError: [-32001] No running game debugger session\n"
+            }}
+        }});
+        assert_eq!(outcome(false, Some(&result.to_string())), "error");
+    }
+
+    #[test]
+    fn timeout_in_error_message_is_an_error() {
+        let payload = r#"{"error":{"code":-32001,"message":"Invalid timeout setting"}}"#;
+        assert_eq!(outcome(false, Some(payload)), "error");
+    }
+
+    #[test]
+    fn python_bridge_timeout_uses_structured_mcp_content() {
+        let failure = json!({"success": false, "message": "No reply from host",
+            "_meta": {"dcc.error": {"type": "BridgeTimeoutError"}}});
+        let result = json!({"isError": true, "content": [
+            {"type": "text", "text": failure.to_string()}
+        ]});
+        assert_eq!(outcome(false, Some(&result.to_string())), "timeout");
+        assert_eq!(
+            outcome(false, Some(r#"{"message":"BridgeTimeoutError"}"#)),
+            "error"
+        );
+    }
+
+    #[test]
+    fn skill_timeout_uses_exact_error_codes() {
+        let result = r#"{"success":false,"error":"timeout","message":"No reply from host"}"#;
+        assert_eq!(outcome(false, Some(result)), "timeout");
+        let result = r#"{"success":false,"error":"invalid_timeout","message":"Invalid value"}"#;
+        assert_eq!(outcome(false, Some(result)), "error");
+    }
+
+    #[test]
+    fn sidecar_deadline_and_unsent_calls_have_different_outcomes() {
+        for kind in ["not-applied", "outcome-unknown"] {
+            let result = json!({"jsonrpc": "2.0", "id": "call-1", "error": {
+                "code": -32000, "message": "Budget exhausted", "data": {"kind": kind}
+            }});
+            assert_eq!(outcome(false, Some(&result.to_string())), "timeout");
+        }
+        let unsent = json!({"error": {"kind": "not-applied", "backend": {"error_body": {
+            "kind": "not-applied", "detail": "Connection timed out before dispatch"
+        }}}});
+        assert_eq!(outcome(false, Some(&unsent.to_string())), "error");
+    }
+
+    #[test]
+    fn sidecar_cancellation_uses_structured_rpc_error_data() {
+        let result = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"cancelled","data":{"kind":"cancelled"}}}"#;
+        assert_eq!(outcome(false, Some(result)), "timeout");
+    }
+
+    #[test]
+    fn batch_outcome_uses_structured_signals_from_failed_items() {
+        let gateway_failure = r#"{"success":false,"results":[
+            {"ok":false,"error":{"error":{"kind":"outcome-unknown","message":"Deadline passed"}}}
+        ]}"#;
+        let skill_failure = r#"{"success":false,"results":[
+            {"ok":false,"result":{"output":{"success":false,"error":"TIMEOUT"}}}
+        ]}"#;
+        let ordinary_failure = r#"{"success":false,"results":[
+            {"ok":true,"result":{"output":{"code":"TIMEOUT"}}},
+            {"ok":false,"result":{"output":{"success":false,"error":"invalid_timeout"}}}
+        ]}"#;
+        assert_eq!(outcome(false, Some(gateway_failure)), "timeout");
+        assert_eq!(outcome(false, Some(skill_failure)), "timeout");
+        assert_eq!(outcome(false, Some(ordinary_failure)), "error");
     }
 
     #[test]

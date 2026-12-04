@@ -62,6 +62,18 @@ Every event name starts with `meshy_dcc_`.
 `dcc_type` is one of the host types in the bundled catalog, otherwise `other`.
 Versions that do not look like version numbers are sent as `other`.
 
+#### How a tool call is counted
+
+A successful call counts as `ok`. A failed call counts as `timeout` when the
+result records a deadline or cancellation, or the skill returns a timeout code
+or exception type. A host connection failure counts as `error`. Error messages
+and tracebacks do not affect the outcome. A batch uses the results of the
+failed items.
+
+If a response is too large to store in full, the local trace keeps the timeout
+signal. Other failures with recorded output count as `error`. Failures with
+neither recorded output nor a timeout signal count as `unknown`.
+
 #### When a skill name is sent
 
 `skill` carries a skill's name only when the skill came with a connector or

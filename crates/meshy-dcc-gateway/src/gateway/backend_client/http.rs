@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::error::BackendCallError;
+use super::error::{BACKEND_TIMEOUT_MARKER, BackendCallError, BackendForwardError};
 use super::urls::rest_base_from_mcp_url;
 use crate::gateway::admin::trace::TraceContext;
 use crate::gateway::metrics::record_gateway_backend_error_kind;
@@ -67,11 +67,10 @@ pub(super) async fn rest_post(
     body: Value,
     timeout: Duration,
 ) -> Result<Value, String> {
-    rest_post_with_trace_context(client, url, body, timeout, None, None).await
+    rest_post_with_trace_context(client, url, body, timeout, None, None)
+        .await
+        .map_err(|error| error.message)
 }
-
-/// In a backend error, marks that the gateway stopped waiting for the host.
-pub(crate) const BACKEND_TIMEOUT_MARKER: &str = "timed out waiting for the backend: ";
 
 /// Issue a `POST` with optional W3C Trace Context propagation headers.
 pub(super) async fn rest_post_with_trace_context(
@@ -81,7 +80,7 @@ pub(super) async fn rest_post_with_trace_context(
     timeout: Duration,
     request_id: Option<&str>,
     trace_context: Option<&TraceContext>,
-) -> Result<Value, String> {
+) -> Result<Value, BackendForwardError> {
     let mut request = client
         .post(url)
         .timeout(timeout)
@@ -105,26 +104,31 @@ pub(super) async fn rest_post_with_trace_context(
         }
     }
 
-    let resp = request.send().await.map_err(|e| {
-        let timed_out = if e.is_timeout() {
+    let transport_error = |phase: &str, error: reqwest::Error| {
+        let timed_out = error.is_timeout();
+        let label = if timed_out {
             BACKEND_TIMEOUT_MARKER
         } else {
             ""
         };
-        format!("{url}: transport error: {timed_out}{e}")
-    })?;
+        BackendForwardError {
+            message: format!("{url}: {phase}: {label}{error}"),
+            timed_out,
+            body: None,
+        }
+    };
+    let resp = request
+        .send()
+        .await
+        .map_err(|e| transport_error("transport error", e))?;
 
     let status = resp.status();
-    let body = resp.text().await.map_err(|e| {
-        let timed_out = if e.is_timeout() {
-            BACKEND_TIMEOUT_MARKER
-        } else {
-            ""
-        };
-        format!("{url}: invalid JSON response: {timed_out}{e}")
-    })?;
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| transport_error("invalid JSON response", e))?;
     if expected_request_id.is_none() && !status.is_success() {
-        return Err(format!("{url}: HTTP {status}: {body}"));
+        return Err(format!("{url}: HTTP {status}: {body}").into());
     }
     let response: Value =
         serde_json::from_str(&body).map_err(|e| format!("{url}: invalid JSON response: {e}"))?;
@@ -139,11 +143,16 @@ pub(super) async fn rest_post_with_trace_context(
                         .map_or_else(|| "<missing>".to_string(), Value::to_string),
                     |value| format!("{value:?}"),
                 ),
-            ));
+            )
+            .into());
         }
     }
     if !status.is_success() {
-        return Err(format!("{url}: HTTP {status}: {body}"));
+        return Err(BackendForwardError {
+            message: format!("{url}: HTTP {status}: {body}"),
+            timed_out: false,
+            body: response.get("kind").is_some().then_some(response),
+        });
     }
     Ok(response)
 }
@@ -177,6 +186,7 @@ pub(super) async fn post_jsonrpc_with_trace_context(
         let err = BackendCallError::Transport {
             mcp_url: mcp_url.to_string(),
             reason,
+            timed_out: false,
         };
         record_gateway_backend_error_kind(err.prometheus_error_kind());
         return Err(err);
@@ -212,11 +222,8 @@ pub(super) async fn post_jsonrpc_with_trace_context(
             resilience.circuits().on_transport_failure(&circuit_key);
             let err = BackendCallError::Transport {
                 mcp_url: mcp_url.to_string(),
-                reason: if e.is_timeout() {
-                    format!("{BACKEND_TIMEOUT_MARKER}{e}")
-                } else {
-                    e.to_string()
-                },
+                reason: e.to_string(),
+                timed_out: e.is_timeout(),
             };
             record_gateway_backend_error_kind(err.prometheus_error_kind());
             return Err(err);
@@ -246,11 +253,8 @@ pub(super) async fn post_jsonrpc_with_trace_context(
             resilience.circuits().on_transport_failure(&circuit_key);
             let err = BackendCallError::ReadBody {
                 mcp_url: mcp_url.to_string(),
-                reason: if e.is_timeout() {
-                    format!("{BACKEND_TIMEOUT_MARKER}{e}")
-                } else {
-                    e.to_string()
-                },
+                reason: e.to_string(),
+                timed_out: e.is_timeout(),
             };
             record_gateway_backend_error_kind(err.prometheus_error_kind());
             return Err(err);
@@ -299,18 +303,21 @@ pub(super) fn parse_jsonrpc_result(
             .and_then(Value::as_str)
             .unwrap_or("unknown error")
             .to_string();
-        if let Some(data) = err.get("data").filter(|data| {
-            matches!(
-                data.get("kind").and_then(Value::as_str),
-                Some("not-applied" | "outcome-unknown")
-            )
-        }) {
+        let data = err.get("data").filter(|data| {
+            code == -32000
+                && matches!(
+                    data.get("kind").and_then(Value::as_str),
+                    Some("not-applied" | "outcome-unknown" | "cancelled")
+                )
+        });
+        if let Some(data) = data.filter(|data| data["kind"] != "cancelled") {
             message = data.to_string();
         }
         return Err(BackendCallError::Backend {
             mcp_url: mcp_url.to_string(),
             code,
             message,
+            data: data.cloned().map(Box::new),
         });
     }
 

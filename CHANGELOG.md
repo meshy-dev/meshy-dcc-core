@@ -32,6 +32,7 @@ one version line.
 - On Linux and macOS, a Maya `maya.bin` path recommends the adjacent `mayapy`
   interpreter. On Windows, `DccLauncher` starts DCC processes without opening
   a console window.
+- Usage statistics no longer count ordinary tool errors as timeouts.
 
 ## 0.3.0 (unreleased)
 

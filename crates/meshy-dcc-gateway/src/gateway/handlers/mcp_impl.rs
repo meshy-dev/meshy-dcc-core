@@ -906,17 +906,23 @@ async fn handle_tools_call(
             .duration_since(std::time::SystemTime::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
-        ctx.push_span(
-            ctx.trace_context
-                .child_span(
-                    "backend.execute",
-                    dispatch_ns,
-                    response_ns.saturating_sub(dispatch_ns),
-                )
-                .with_attr("tool_slug", tool)
-                .with_attr("ok", !is_error),
-        );
-        ctx.output_payload = Some(TracePayload::from_str(&text, MAX_OUTPUT_BYTES));
+        let span = ctx
+            .trace_context
+            .child_span(
+                "backend.execute",
+                dispatch_ns,
+                response_ns.saturating_sub(dispatch_ns),
+            )
+            .with_attr("tool_slug", tool)
+            .with_attr("ok", !is_error);
+        let payload = TracePayload::from_str(&text, MAX_OUTPUT_BYTES);
+        ctx.push_span(crate::gateway::telemetry::capture_timeout_if_truncated(
+            span,
+            is_error,
+            &text,
+            payload.truncated,
+        ));
+        ctx.output_payload = Some(payload);
     }
 
     // ── Middleware: AfterCall ────────────────────────────────────────────

@@ -212,8 +212,14 @@ pub(super) async fn call_service_with_admin_trace(
     if is_error {
         span = span.with_error();
     }
-    ctx.push_span(span);
-    ctx.output_payload = Some(TracePayload::from_value(&observed_output, MAX_OUTPUT_BYTES));
+    let payload = TracePayload::from_value(&observed_output, MAX_OUTPUT_BYTES);
+    ctx.push_span(crate::gateway::telemetry::capture_timeout_if_truncated(
+        span,
+        is_error,
+        &preview_text,
+        payload.truncated,
+    ));
+    ctx.output_payload = Some(payload);
     record_token_accounting(
         &mut ctx,
         gs,
@@ -400,8 +406,14 @@ pub(super) async fn call_batch_with_admin_trace(
     if is_error {
         span = span.with_error();
     }
-    ctx.push_span(span);
-    ctx.output_payload = Some(TracePayload::from_value(&observed_output, MAX_OUTPUT_BYTES));
+    let payload = TracePayload::from_value(&observed_output, MAX_OUTPUT_BYTES);
+    ctx.push_span(crate::gateway::telemetry::capture_timeout_if_truncated(
+        span,
+        is_error,
+        &preview_text,
+        payload.truncated,
+    ));
+    ctx.output_payload = Some(payload);
     let compact_output = result
         .as_ref()
         .ok()
