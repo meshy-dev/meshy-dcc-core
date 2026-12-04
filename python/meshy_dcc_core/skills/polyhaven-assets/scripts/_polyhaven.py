@@ -296,7 +296,7 @@ class DownloadBatch:
         created_dirs: List[Path] = []
         staged: List[Tuple[Path, Path]] = []
         backups: Dict[Path, Path] = {}
-        committed: List[Path] = []
+        installing: List[Tuple[Path, Path]] = []
         try:
             _remaining_download_time(self._deadline)
             base = self._prepare_output_dir(created_dirs)
@@ -314,21 +314,22 @@ class DownloadBatch:
                 self._check_target(target)
                 if target.exists():
                     backup = target.parent / f"{PARTIAL_PREFIX}{secrets.token_hex(8)}{BACKUP_SUFFIX}"
-                    target.replace(backup)
                     backups[target] = backup
+                    target.replace(backup)
                 _remaining_download_time(self._deadline)
+                installing.append((part, target))
                 part.replace(target)
-                committed.append(target)
             _remaining_download_time(self._deadline)
         except BaseException:
-            for part, _target in staged:
-                _unlink_quietly(part)
-            for target in committed:
-                if target not in backups:
+            for part, target in reversed(installing):
+                # A rename can complete before Python delivers an interrupt.
+                if target not in backups and not part.exists():
                     _unlink_quietly(target)
             for target, backup in backups.items():
                 with contextlib.suppress(OSError):
                     backup.replace(target)
+            for part, _target in staged:
+                _unlink_quietly(part)
             for directory in reversed(created_dirs):
                 with contextlib.suppress(OSError):
                     directory.rmdir()

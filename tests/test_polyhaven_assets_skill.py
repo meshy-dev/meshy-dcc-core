@@ -752,6 +752,33 @@ def test_a_failed_overwrite_restores_every_replaced_file(polyhaven, tmp_path, mo
     assert _tree(tmp_path) == ["Barrel_01.bin", "Barrel_01_1k.gltf", "textures", "textures/Barrel_01_diff_1k.jpg"]
 
 
+@pytest.mark.parametrize("after", ["backup", "install"])
+def test_interrupt_after_rename_rolls_download_back(polyhaven, tmp_path, monkeypatch, after) -> None:
+    polyhaven.add_json(f"{API}/files/studio_small_09", _hdri_files())
+    polyhaven.add(HDR_URL, HDR_BYTES)
+    target = tmp_path / "studio_small_09_1k.hdr"
+    overwrite = after == "backup"
+    if overwrite:
+        target.write_bytes(b"original")
+    real_replace = Path.replace
+
+    def interrupted_replace(self, destination):
+        result = real_replace(self, destination)
+        if (after == "backup" and result.suffix == ".bak") or (after == "install" and self.suffix == ".part"):
+            raise KeyboardInterrupt
+        return result
+
+    monkeypatch.setattr(Path, "replace", interrupted_replace)
+    result = load_script("download_polyhaven_asset").main(
+        asset_id="studio_small_09", output_dir=str(tmp_path), file_type="hdr", resolution="1k", overwrite=overwrite
+    )
+
+    _assert_failed(result)
+    assert _tree(tmp_path) == ([target.name] if overwrite else [])
+    if overwrite:
+        assert target.read_bytes() == b"original"
+
+
 def test_stale_partial_files_from_a_killed_call_are_swept(polyhaven, tmp_path) -> None:
     _serve_model(polyhaven)
     (tmp_path / "textures").mkdir()
