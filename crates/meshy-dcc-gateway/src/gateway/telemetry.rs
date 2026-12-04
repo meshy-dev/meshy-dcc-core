@@ -1190,6 +1190,14 @@ mod tests {
     }
 
     #[test]
+    fn invalid_json_falls_back_to_default_state() {
+        assert_eq!(
+            serde_json::to_value(State::parse(b"not json")).unwrap(),
+            serde_json::to_value(State::default()).unwrap(),
+        );
+    }
+
+    #[test]
     fn state_from_0_2_3_discards_legacy_queue() {
         let st = State::parse(
             br#"{"last_day":"2026-10-27","last_rollup_ms":1793090565412,"last_version":"0.2.3",
