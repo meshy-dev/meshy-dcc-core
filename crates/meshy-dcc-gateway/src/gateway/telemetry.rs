@@ -2,7 +2,7 @@
 //!
 //! The CLI only appends a line to `counters.log`; the long-lived gateway rolls
 //! the day up from what it already keeps (persisted tool-call traces, live
-//! instances, install receipts) and posts it once a day to each of [`SINKS`].
+//! instances, install receipts) and posts it once a day.
 //! Nothing here sends content: every field is a count, a version, an OS/arch,
 //! a host type, or a skill name whose folder is inside an installed connector's
 //! package folder or that was installed from the marketplace (anything else is
@@ -23,14 +23,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// Meshy's PostHog project. A public client ingestion key, meant to be embedded.
-pub const PROJECT_KEY: &str = "phc_h7d2h1ThCh7D4aAjWRXHKw3WkjVWLBES1C7ZJrR29cm";
-pub const POSTHOG_HOST: &str = "https://us.i.posthog.com";
 /// Meshy's Statsig client SDK key, the one its web app ships to browsers.
 /// Public by design; a server secret never goes here.
 pub const STATSIG_CLIENT_KEY: &str = "client-R6Mroa01eoB5HcNS9bbwH6WGALoYn1ZVTS0Jn3WkELw";
 pub const STATSIG_HOST: &str = "https://events.statsigapi.net";
-/// Test-only: send to this local stub instead of every destination.
+/// Test-only: override the host of the daily request.
 pub const HOST_ENV: &str = "MESHY_DCC_TELEMETRY_HOST";
 /// Test-only: seconds the gateway waits after start before its first rollup.
 pub const DELAY_ENV: &str = "MESHY_DCC_TELEMETRY_DELAY_SECS";
@@ -46,12 +43,8 @@ const TICK: Duration = Duration::from_secs(60 * 60);
 /// Days of unsent rollups kept before the oldest is dropped.
 const MAX_QUEUED_DAYS: usize = 3;
 const MAX_CALL_GROUPS: usize = 200;
-/// Stands in for the client IP: PostHog uses the request IP only when an event
-/// has no `$ip`, so the stored value is this placeholder.
-const PLACEHOLDER_IP: &str = "0.0.0.0";
-
 pub const NOTICE: &str = "Meshy DCC Core sends anonymous, aggregate usage counts once a day \
-(versions, OS, connector types, tool-call counts by skill and outcome) to help improve it. \
+(versions, OS, connector types, tool-call counts by skill and outcome) to Meshy's analytics service. \
 It never sends tool arguments, file paths, scene or project names, or prompts. \
 Turn it off with `meshy-dcc telemetry off` or DO_NOT_TRACK=1. Details:";
 
@@ -121,66 +114,12 @@ pub fn enabled() -> bool {
     disabled_reason().is_none()
 }
 
-/// Where the events go. Each one keeps its own queue, so a send that fails at
-/// one is never repeated at another.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Sink {
-    Posthog,
-    Statsig,
-}
-
-/// Every destination of the daily send. Stopping one is deleting its entry;
-/// what was queued for it is then dropped.
-pub const SINKS: &[Sink] = &[Sink::Posthog, Sink::Statsig];
-
-impl Sink {
-    pub fn url(self) -> String {
-        let (default, path) = match self {
-            Sink::Posthog => (POSTHOG_HOST, "/batch/"),
-            Sink::Statsig => (STATSIG_HOST, "/v1/log_event"),
-        };
-        let host = std::env::var(HOST_ENV)
-            .ok()
-            .filter(|h| !h.trim().is_empty())
-            .unwrap_or_else(|| default.to_string());
-        format!("{}{path}", host.trim_end_matches('/'))
-    }
-
-    fn headers(self, now_ms: u64) -> Value {
-        match self {
-            Sink::Posthog => json!({}),
-            Sink::Statsig => json!({
-                "statsig-api-key": STATSIG_CLIENT_KEY,
-                "statsig-client-time": now_ms.to_string(),
-            }),
-        }
-    }
-
-    /// The request body for the queued days.
-    pub fn body(self, queue: &[Vec<Value>]) -> Value {
-        let events: Vec<&Value> = queue.iter().flatten().collect();
-        match self {
-            Sink::Posthog => json!({ "api_key": PROJECT_KEY, "batch": events }),
-            Sink::Statsig => json!({ "events": events }),
-        }
-    }
-
-    /// Today's events in this destination's shape.
-    pub fn events(
-        self,
-        today: &[(&'static str, Value)],
-        install_id: &str,
-        now_ms: u64,
-    ) -> Vec<Value> {
-        today
-            .iter()
-            .flat_map(|(name, props)| match self {
-                Sink::Posthog => vec![event(name, install_id, now_ms, props.clone())],
-                Sink::Statsig => statsig_events(name, props, install_id, now_ms),
-            })
-            .collect()
-    }
+pub fn destination_url() -> String {
+    let host = std::env::var(HOST_ENV)
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .unwrap_or_else(|| STATSIG_HOST.to_string());
+    format!("{}/v1/log_event", host.trim_end_matches('/'))
 }
 
 /// Turn telemetry on or off. Off also drops anything not yet sent.
@@ -190,7 +129,7 @@ pub fn set_enabled(on: bool) -> anyhow::Result<()> {
         let _ = std::fs::remove_file(dir().join(COUNTERS));
         let _ = std::fs::remove_file(dir().join(SENDING));
         let mut state = State::load();
-        state.queues.clear();
+        state.queues.statsig.clear();
         state.save();
     }
     Ok(())
@@ -232,7 +171,7 @@ pub fn reset() -> String {
     let _ = std::fs::remove_file(dir().join(COUNTERS));
     let _ = std::fs::remove_file(dir().join(SENDING));
     let mut state = State::load();
-    state.queues.clear();
+    state.queues.statsig.clear();
     state.save();
     install_id()
 }
@@ -324,12 +263,15 @@ pub struct State {
     /// Connector-shipped or marketplace skill names seen on any instance.
     #[serde(default)]
     pub known_skills: BTreeSet<String>,
-    /// Unsent events per destination, one entry per day.
     #[serde(default)]
-    pub queues: BTreeMap<Sink, Vec<Vec<Value>>>,
-    /// Up to 0.2.3: PostHog's unsent days. Moved into `queues` on load.
-    #[serde(default, skip_serializing)]
-    queue: Vec<Vec<Value>>,
+    queues: Queues,
+}
+
+// Keep the existing state shape so the current destination's queued days survive upgrades.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct Queues {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    statsig: Vec<Vec<Value>>,
 }
 
 impl State {
@@ -338,16 +280,7 @@ impl State {
     }
 
     fn parse(bytes: &[u8]) -> Self {
-        let mut state: Self = serde_json::from_slice(bytes).unwrap_or_default();
-        let legacy = std::mem::take(&mut state.queue);
-        if !legacy.is_empty() {
-            state
-                .queues
-                .entry(Sink::Posthog)
-                .or_default()
-                .extend(legacy);
-        }
-        state
+        serde_json::from_slice(bytes).unwrap_or_default()
     }
 
     pub fn save(&self) {
@@ -550,31 +483,18 @@ pub fn daily_properties(input: &RollupInput) -> Value {
     })
 }
 
-fn iso(ms: u64) -> String {
+fn day(ms: u64) -> String {
     chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms as i64)
         .unwrap_or_default()
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)[..10]
+        .to_string()
 }
 
-fn day(ms: u64) -> String {
-    iso(ms)[..10].to_string()
-}
-
-/// One PostHog event with the privacy properties every event carries.
-pub fn event(name: &str, distinct_id: &str, now_ms: u64, mut properties: Value) -> Value {
-    if let Some(map) = properties.as_object_mut() {
-        map.insert("$process_person_profile".into(), json!(false));
-        map.insert("$geoip_disable".into(), json!(true));
-        map.insert("$ip".into(), json!(PLACEHOLDER_IP));
-        map.insert("$lib".into(), json!("meshy-dcc"));
-        map.insert("$lib_version".into(), json!(VERSION));
-    }
-    json!({
-        "event": name,
-        "distinct_id": distinct_id,
-        "timestamp": iso(now_ms),
-        "properties": properties,
-    })
+fn events(today: &[(&'static str, Value)], install_id: &str, now_ms: u64) -> Vec<Value> {
+    today
+        .iter()
+        .flat_map(|(name, props)| statsig_events(name, props, install_id, now_ms))
+        .collect()
 }
 
 /// Payload version, sent to Statsig as `meta.schema_version`.
@@ -648,7 +568,7 @@ fn statsig_event(
     event
 }
 
-/// Today's events before they are shaped for a destination: lifecycle
+/// Today's events before they are shaped for sending: lifecycle
 /// (`installed` / `updated`) then the daily rollup.
 pub fn today_events(state: &State, input: &RollupInput) -> Vec<(&'static str, Value)> {
     let platform = json!({"server_version": VERSION, "os": std::env::consts::OS, "arch": std::env::consts::ARCH});
@@ -666,37 +586,32 @@ pub fn today_events(state: &State, input: &RollupInput) -> Vec<(&'static str, Va
     events
 }
 
-/// Queue today's events at every destination as rolled up at `now`, dropping
-/// the oldest days past the cap, and return one request per destination
-/// (`sink`, `url`, `headers`, `body`). Preview runs this on a copy.
-pub fn enqueue(
-    st: &mut State,
-    today: &[(&'static str, Value)],
-    install_id: &str,
-    now: u64,
-) -> Vec<Value> {
-    st.queues.retain(|sink, _| SINKS.contains(sink));
-    let requests = SINKS
-        .iter()
-        .map(|&sink| {
-            let queue = st.queues.entry(sink).or_default();
-            queue.push(sink.events(today, install_id, now));
-            let overflow = queue.len().saturating_sub(MAX_QUEUED_DAYS);
-            queue.drain(..overflow);
-            json!({"sink": sink, "url": sink.url(), "headers": sink.headers(now), "body": sink.body(queue)})
-        })
-        .collect();
+/// Queue today's events, drop the oldest days past the cap, and build the
+/// request. Preview runs this on a copy.
+fn enqueue(st: &mut State, today: &[(&'static str, Value)], install_id: &str, now: u64) -> Value {
+    let queue = &mut st.queues.statsig;
+    queue.push(events(today, install_id, now));
+    let overflow = queue.len().saturating_sub(MAX_QUEUED_DAYS);
+    queue.drain(..overflow);
     st.last_day = Some(day(now));
     st.last_rollup_ms = Some(now);
     st.last_version = Some(VERSION.to_string());
-    requests
+    json!({
+        "sink": "statsig",
+        "url": destination_url(),
+        "headers": {
+            "statsig-api-key": STATSIG_CLIENT_KEY,
+            "statsig-client-time": now.to_string(),
+        },
+        "body": {"events": queue.iter().flatten().collect::<Vec<_>>()},
+    })
 }
 
 /// POST one request from [`enqueue`] once, with a short timeout. True when it
 /// is done with: accepted, or rejected as a request (4xx other than 408/429),
-/// which sending again would not change. Any failure is silent; that
-/// destination keeps its queue and tries again the next day.
-pub async fn post(request: &Value) -> bool {
+/// which sending again would not change. Other failures keep the queue until
+/// the next day's send.
+async fn post(request: &Value) -> bool {
     let Ok(client) = reqwest::Client::builder()
         .timeout(SEND_TIMEOUT)
         .user_agent(format!("meshy-dcc/{VERSION}"))
@@ -720,15 +635,9 @@ pub async fn post(request: &Value) -> bool {
     }
 }
 
-/// Post the requests from [`enqueue`] side by side, so a destination that does
-/// not answer never holds up another. A destination's queue is cleared only
-/// when its own request is done with.
-pub async fn send(st: &mut State, requests: &[Value]) {
-    let done = futures::future::join_all(requests.iter().map(post)).await;
-    for (sink, done) in SINKS.iter().zip(done) {
-        if done {
-            st.queues.remove(sink);
-        }
+async fn send(st: &mut State, request: &Value) {
+    if post(request).await {
+        st.queues.statsig.clear();
     }
 }
 
@@ -971,12 +880,12 @@ mod gateway_side {
             read_counters(false),
         )
         .await;
-        enqueue(
+        vec![enqueue(
             &mut st.clone(),
             &today_events(&st, &input),
             &install_id(),
             now,
-        )
+        )]
     }
 
     /// Roll up and send if today has not been rolled up yet. Returns the
@@ -1001,11 +910,11 @@ mod gateway_side {
         )
         .await;
         let today = today_events(&st, &input);
-        let requests = enqueue(&mut st, &today, &install_id(), now);
+        let request = enqueue(&mut st, &today, &install_id(), now);
         st.save();
-        send(&mut st, &requests).await;
+        send(&mut st, &request).await;
         st.save();
-        Some(requests)
+        Some(vec![request])
     }
 
     /// The gateway's background loop: first rollup after a delay, then hourly
@@ -1200,10 +1109,10 @@ mod tests {
                 .any(|r| r["version"] == "0.3.1")
         );
 
-        // The Statsig payload: same content, nothing more, within its limits.
+        // Check the serialized payload too, including the per-event size limit.
         let id = "11111111-2222-4333-8444-555555555555";
         let today = today_events(&State::default(), &seeded());
-        let events = Sink::Statsig.events(&today, id, 1_800_000_000_000);
+        let events = events(&today, id, 1_800_000_000_000);
         let text = serde_json::to_string(&events).unwrap();
         for secret in [
             "artist", "secret", "Users", "scene", "rig", "macbook", "Hero", "9f1c2d3e", "req-",
@@ -1263,8 +1172,7 @@ mod tests {
     fn statsig_event_ids_are_stable_and_distinct() {
         let today = today_events(&State::default(), &seeded());
         let ids = |now| -> Vec<String> {
-            Sink::Statsig
-                .events(&today, "id-1", now)
+            events(&today, "id-1", now)
                 .iter()
                 .map(|e| {
                     let meta: Value =
@@ -1281,15 +1189,46 @@ mod tests {
         assert!(first.iter().all(|id| !ids(now + 86_400_000).contains(id)));
     }
 
-    /// State written by 0.2.3 and earlier still loads; its queue was PostHog's.
     #[test]
-    fn old_state_queue_moves_to_posthog() {
-        let st = State::parse(br#"{"last_version":"0.2.3","queue":[[{"event":"x"}]]}"#);
-        assert_eq!(st.queues[&Sink::Posthog], vec![vec![json!({"event": "x"})]]);
+    fn invalid_json_falls_back_to_default_state() {
+        assert_eq!(
+            serde_json::to_value(State::parse(b"not json")).unwrap(),
+            serde_json::to_value(State::default()).unwrap(),
+        );
+    }
+
+    #[test]
+    fn state_from_0_2_3_discards_legacy_queue() {
+        let st = State::parse(
+            br#"{"last_day":"2026-10-27","last_rollup_ms":1793090565412,"last_version":"0.2.3",
+                "known_skills":["blender-interchange"],"queue":[[{"event":"obsolete"}]]}"#,
+        );
         let saved = serde_json::to_value(&st).unwrap();
+        assert_eq!(st.last_day.as_deref(), Some("2026-10-27"));
+        assert_eq!(st.last_rollup_ms, Some(1793090565412));
+        assert_eq!(st.last_version.as_deref(), Some("0.2.3"));
+        assert_eq!(saved["known_skills"], json!(["blender-interchange"]));
         assert!(saved.get("queue").is_none());
-        assert_eq!(saved["queues"]["posthog"][0][0]["event"], "x");
-        assert_eq!(State::parse(b"not json").queues.len(), 0);
+        assert_eq!(saved["queues"], json!({}));
+    }
+
+    #[test]
+    fn state_from_0_2_4_keeps_only_current_queue() {
+        let st = State::parse(
+            br#"{"last_day":"2026-11-09","last_rollup_ms":1794213765412,"last_version":"0.2.4",
+                "known_skills":["blender-interchange"],"queues":{
+                    "posthog":[[{"event":"obsolete"}]],
+                    "statsig":[[{"eventName":"meshy_dcc_daily_usage","time":1794213765412}]]}}"#,
+        );
+        let saved = serde_json::to_value(&st).unwrap();
+        assert_eq!(st.last_day.as_deref(), Some("2026-11-09"));
+        assert_eq!(st.last_rollup_ms, Some(1794213765412));
+        assert_eq!(st.last_version.as_deref(), Some("0.2.4"));
+        assert_eq!(saved["known_skills"], json!(["blender-interchange"]));
+        assert_eq!(
+            saved["queues"],
+            json!({"statsig": [[{"eventName": "meshy_dcc_daily_usage", "time": 1_794_213_765_412_u64}]]})
+        );
     }
 
     /// A skill's name leaves the machine only when its folder is inside an
@@ -1438,32 +1377,23 @@ mod tests {
     }
 
     #[test]
-    fn events_carry_the_privacy_properties() {
+    fn lifecycle_events_carry_version_metadata() {
         let st = State::default();
         let now = 1_800_000_000_000;
-        let events = Sink::Posthog.events(&today_events(&st, &seeded()), "id-1", now);
-        assert_eq!(events[0]["event"], "meshy_dcc_installed");
-        assert_eq!(events[1]["event"], "meshy_dcc_daily_usage");
-        for e in &events {
-            assert_eq!(e["properties"]["$process_person_profile"], false);
-            assert_eq!(e["properties"]["$geoip_disable"], true);
-            assert_eq!(e["properties"]["$ip"], PLACEHOLDER_IP);
-            assert!(e["event"].as_str().unwrap().starts_with("meshy_dcc_"));
-        }
+        let installed = events(&today_events(&st, &seeded()), "id-1", now);
+        assert_eq!(installed[0]["eventName"], "meshy_dcc_installed");
+        assert_eq!(installed[1]["eventName"], "meshy_dcc_daily_usage");
         let updated = State {
             last_version: Some("0.2.1".into()),
             ..State::default()
         };
         let today = today_events(&updated, &seeded());
-        let events = Sink::Posthog.events(&today, "id-1", now);
-        let statsig = Sink::Statsig.events(&today, "id-1", now);
+        let events = events(&today, "id-1", now);
         if VERSION != "0.2.1" {
-            assert_eq!(events[0]["event"], "meshy_dcc_updated");
-            assert_eq!(events[0]["properties"]["from_version"], "0.2.1");
-            assert_eq!(statsig[0]["eventName"], "meshy_dcc_updated");
-            assert_eq!(statsig[0]["metadata"]["from_version"], "0.2.1");
+            assert_eq!(events[0]["eventName"], "meshy_dcc_updated");
+            assert_eq!(events[0]["metadata"]["from_version"], "0.2.1");
         }
-        for e in &statsig {
+        for e in &events {
             assert_eq!(e["time"], now);
             assert_eq!(e["user"]["appVersion"], VERSION);
             assert_eq!(e["user"]["statsigEnvironment"]["tier"], "production");
@@ -1505,37 +1435,25 @@ mod tests {
     }
 
     /// Preview and send share `enqueue`; the stub captures what `post` sends.
-    /// Each destination keeps its own queue: one failing never resends to the other.
     #[tokio::test]
-    async fn preview_matches_what_is_sent_and_each_sink_is_tracked_alone() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+    async fn preview_matches_send_and_unsent_days_retry() {
+        use axum::http::{HeaderMap, StatusCode};
         use std::sync::{Arc, Mutex};
-        type Seen = Arc<Mutex<Vec<(String, Option<String>, Value)>>>;
-        let captured: Seen = Arc::default();
-        let statsig_down = Arc::new(AtomicBool::new(true));
-        let handler = |path: &'static str, captured: Seen, down: Option<Arc<AtomicBool>>| {
-            axum::routing::post(
-                move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| async move {
-                    let key = headers
-                        .get("statsig-api-key")
-                        .map(|v| v.to_str().unwrap().to_string());
-                    captured.lock().unwrap().push((path.into(), key, body));
-                    if down.is_some_and(|d| d.load(Ordering::SeqCst)) {
-                        axum::http::StatusCode::SERVICE_UNAVAILABLE
-                    } else {
-                        axum::http::StatusCode::ACCEPTED
-                    }
-                },
-            )
-        };
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let stub_capture = Arc::clone(&captured);
         let app = axum::Router::new()
-            .route("/batch/", handler("/batch/", captured.clone(), None))
             .route(
                 "/v1/log_event",
-                handler(
-                    "/v1/log_event",
-                    captured.clone(),
-                    Some(statsig_down.clone()),
+                axum::routing::post(
+                    move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+                        let mut seen = stub_capture.lock().unwrap();
+                        seen.push((headers, body));
+                        if seen.len() == 1 {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        } else {
+                            StatusCode::ACCEPTED
+                        }
+                    },
                 ),
             )
             .route(
@@ -1549,98 +1467,73 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let host = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let to_stub = |mut requests: Vec<Value>| {
-            for r in &mut requests {
-                let url = r["url"].as_str().unwrap().to_string();
-                assert!(url.starts_with("https://"), "{url}");
-                let path = &url[url[8..].find('/').unwrap() + 8..];
-                r["url"] = json!(format!("{host}{path}"));
-            }
-            requests
+        let at = |mut request: Value, path: &str| {
+            request["url"] = json!(format!("{host}{path}"));
+            request
         };
 
         let now = 1_800_000_000_000;
         let mut st = State {
             last_version: Some(VERSION.into()),
-            queues: BTreeMap::from([(
-                Sink::Posthog,
-                (0..MAX_QUEUED_DAYS)
-                    .map(|d| vec![json!({"event": format!("day{d}")})])
+            queues: Queues {
+                statsig: (0..MAX_QUEUED_DAYS)
+                    .map(|d| vec![json!({"eventName": format!("day{d}")})])
                     .collect(),
-            )]),
+            },
             ..State::default()
         };
         let input = seeded();
         let today = today_events(&st, &input);
         let preview = enqueue(&mut st.clone(), &today, "id-1", now);
-        let requests = enqueue(&mut st, &today, "id-1", now);
-        assert_eq!(preview, requests);
-        assert_eq!(preview[0]["url"], "https://us.i.posthog.com/batch/");
-        assert_eq!(
-            preview[1]["url"],
-            "https://events.statsigapi.net/v1/log_event"
-        );
-        assert_eq!(preview[1]["headers"]["statsig-api-key"], STATSIG_CLIENT_KEY);
-        assert_eq!(
-            preview[1]["headers"]["statsig-client-time"],
-            now.to_string()
-        );
-        // PostHog: the oldest day fell off; three days remain, today last.
-        let batch = preview[0]["body"]["batch"].as_array().unwrap();
-        assert_eq!(batch.len(), MAX_QUEUED_DAYS);
-        assert_eq!(batch[0]["event"], "day1");
-        assert_eq!(batch[MAX_QUEUED_DAYS - 1]["event"], "meshy_dcc_daily_usage");
-        assert_eq!(preview[0]["body"]["api_key"], PROJECT_KEY);
-        let events = preview[1]["body"]["events"].as_array().unwrap();
-        assert_eq!(events[0]["eventName"], "meshy_dcc_daily_usage");
+        let request = enqueue(&mut st, &today, "id-1", now);
+        assert_eq!(preview, request);
+        assert_eq!(preview["url"], "https://events.statsigapi.net/v1/log_event");
+        let queued = preview["body"]["events"].as_array().unwrap();
+        assert_eq!(st.queues.statsig.len(), MAX_QUEUED_DAYS);
+        assert_eq!(queued[0]["eventName"], "day1");
+        assert_eq!(queued[1]["eventName"], "day2");
+        assert_eq!(queued[2]["eventName"], "meshy_dcc_daily_usage");
 
-        // PostHog accepts, Statsig is down.
-        send(&mut st, &to_stub(requests)).await;
+        send(&mut st, &at(request, "/v1/log_event")).await;
         {
-            let mut seen = captured.lock().unwrap();
-            seen.sort_by(|a, b| a.0.cmp(&b.0));
-            assert_eq!(seen.len(), 2);
-            assert_eq!(
-                seen[0],
-                ("/batch/".into(), None, preview[0]["body"].clone())
-            );
-            assert_eq!(
-                seen[1],
-                (
-                    "/v1/log_event".into(),
-                    Some(STATSIG_CLIENT_KEY.into()),
-                    preview[1]["body"].clone()
-                )
-            );
+            let seen = captured.lock().unwrap();
+            let [(headers, body)] = seen.as_slice() else {
+                panic!("expected one request, received {}", seen.len());
+            };
+            for (name, value) in preview["headers"].as_object().unwrap() {
+                assert_eq!(headers[name.as_str()], value.as_str().unwrap());
+            }
+            assert_eq!(body, &preview["body"]);
         }
-        assert!(!st.queues.contains_key(&Sink::Posthog));
-        assert_eq!(st.queues[&Sink::Statsig].len(), 1);
+        assert_eq!(st.queues.statsig.len(), MAX_QUEUED_DAYS);
 
-        // The next day PostHog gets only that day; Statsig both, unchanged.
         let next = now + 86_400_000;
         let today = today_events(&st, &input);
-        let requests = enqueue(&mut st, &today, "id-1", next);
-        let batch = requests[0]["body"]["batch"].as_array().unwrap();
-        assert!(batch.iter().all(|e| e["timestamp"] == iso(next)));
-        let both = requests[1]["body"]["events"].as_array().unwrap();
-        assert_eq!(both.len(), 2 * events.len());
-        assert_eq!(&both[..events.len()], events.as_slice());
-        statsig_down.store(false, Ordering::SeqCst);
-        send(&mut st, &to_stub(requests.clone())).await;
-        assert!(st.queues.is_empty());
+        let request = enqueue(&mut st, &today, "id-1", next);
+        let both = request["body"]["events"].as_array().unwrap();
+        assert_eq!(
+            both.len(),
+            queued.len() - 1 + events(&today, "id-1", next).len()
+        );
+        assert_eq!(&both[..queued.len() - 1], &queued[1..]);
+        assert!(
+            both[queued.len() - 1..]
+                .iter()
+                .all(|event| event["time"] == next)
+        );
+        send(&mut st, &at(request.clone(), "/v1/log_event")).await;
+        assert!(st.queues.statsig.is_empty());
+        assert_eq!(captured.lock().unwrap().len(), 2);
 
-        // A host that does not answer is a silent failure; a rejected request
-        // is done with, except for 408 and 429.
-        let at = |path: &str| {
-            let mut r = requests[0].clone();
-            r["url"] = json!(format!("{host}{path}"));
-            r
-        };
-        let mut dead = requests[0].clone();
-        dead["url"] = json!("http://127.0.0.1:9/batch/");
+        let request = enqueue(&mut st, &today, "id-1", next + 86_400_000);
+        for code in [408, 429, 503] {
+            send(&mut st, &at(request.clone(), &format!("/status/{code}"))).await;
+            assert_eq!(st.queues.statsig.len(), 1);
+        }
+        send(&mut st, &at(request.clone(), "/status/400")).await;
+        assert!(st.queues.statsig.is_empty());
+        let mut dead = request;
+        dead["url"] = json!("http://127.0.0.1:9/v1/log_event");
         assert!(!post(&dead).await);
-        assert!(post(&at("/status/400")).await);
-        assert!(!post(&at("/status/429")).await);
-        assert!(!post(&at("/status/503")).await);
     }
 }

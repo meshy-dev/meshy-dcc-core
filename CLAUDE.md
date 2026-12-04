@@ -83,10 +83,10 @@ each one on a real host before porting it as a Rust test.
   its intake (`scripts/reports/`) holds no GitHub credentials. And anonymous
   usage telemetry (`docs/telemetry.md`): on by default, off with
   `meshy-dcc telemetry off`, `DO_NOT_TRACK=1`, `MESHY_DCC_TELEMETRY=0` or in
-  CI. The gateway posts one aggregate rollup a day to Meshy's PostHog and
-  Statsig (the `SINKS` list in the telemetry module; each tracked on its own):
-  counts, versions, OS, host types and known skill names only, never arguments,
-  outputs, paths, scene/project/instance names, IDs, OAuth tokens or prompts.
+  CI. The gateway posts one aggregate rollup a day to Meshy's analytics
+  service. The rollup carries counts, versions, OS, host types and known skill
+  names. It excludes arguments, outputs, paths, scene/project/instance names,
+  IDs, OAuth tokens and prompts.
   The CLI only appends local counters. Its random install ID never goes into a
   bug report or cloud auth requests. Any new field must be added to
   `docs/telemetry.md` and the leak test in

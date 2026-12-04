@@ -484,8 +484,8 @@ pub async fn handle_settings_update(Json(body): Json<SettingsBody>) -> Response 
     }
 }
 
-/// `GET /admin/api/telemetry/preview`: the exact requests (one per
-/// destination) the next daily send would post. Sends nothing.
+/// `GET /admin/api/telemetry/preview`: the request the next rollup would
+/// send. Nothing is sent.
 pub async fn handle_telemetry_preview(
     axum::extract::State(s): axum::extract::State<super::super::state::AdminState>,
 ) -> Response {

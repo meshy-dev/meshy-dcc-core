@@ -10,6 +10,10 @@ one version line.
 - The bundled `polyhaven-assets` skill can search Poly Haven, list available
   files, and download CC0 HDRIs, textures, and models.
 
+### Changed
+
+- Usage statistics now go to one analytics service.
+
 ### Fixed
 
 - Status and diagnostic commands leave staged updates in place, including
