@@ -5,6 +5,7 @@
 mod support;
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -90,8 +91,9 @@ fn display_names(list: &Value) -> BTreeSet<String> {
         .collect()
 }
 
-/// Every file under `dir` with its contents, to prove a read left it untouched.
-fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+/// Snapshot file paths and contents. Windows can deny reads of held lock files,
+/// so record only their paths.
+fn tree(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
     let mut files = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(next) = pending.pop() {
@@ -100,7 +102,12 @@ fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
             if path.is_dir() {
                 pending.push(path);
             } else {
-                files.push((path.clone(), std::fs::read(&path).unwrap()));
+                let contents = if path.extension() == Some(OsStr::new("lock")) {
+                    None
+                } else {
+                    Some(std::fs::read(&path).unwrap())
+                };
+                files.push((path, contents));
             }
         }
     }
