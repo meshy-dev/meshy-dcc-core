@@ -438,6 +438,18 @@ fn software_observation_fixtures() -> Vec<(&'static str, &'static str, &'static 
             "drive-c/Program Files (x86)/Steam/steamapps/common/Substance 3D Painter 2026/Adobe Substance 3D Painter.exe",
         ),
         (
+            "sketchup",
+            "macos-arm64",
+            "absolute/Applications/SketchUp 2026/SketchUp.app/Contents/MacOS/SketchUp",
+            "home/Applications/SketchUp 2027/SketchUp.app/Contents/MacOS/SketchUp",
+        ),
+        (
+            "touchdesigner",
+            "macos-arm64",
+            "absolute/Applications/TouchDesigner.app/Contents/MacOS/TouchDesigner",
+            "home/Applications/TouchDesigner.2025.30060.app/Contents/MacOS/TouchDesigner",
+        ),
+        (
             "freecad",
             "macos-arm64",
             "absolute/Applications/FreeCAD.app/Contents/MacOS/FreeCAD",
@@ -518,7 +530,7 @@ fn every_available_host_platform_observes_missing_single_and_multiple_installati
         available, covered,
         "every available catalog platform needs a discovery fixture"
     );
-    assert_eq!(covered.len(), 25);
+    assert_eq!(covered.len(), 27);
 
     for (dcc, platform, first, second) in fixtures {
         let root = tempfile::tempdir().unwrap();
@@ -732,6 +744,9 @@ fn windows_catalog_keeps_legacy_paths_for_older_signed_catalog_consumers() {
             continue;
         }
         let mut install = entry.install.unwrap();
+        if !install.platforms.contains_key("windows-x86_64") {
+            continue;
+        }
         install.select_platform("windows-x86_64").unwrap();
         let patterns = &install.host.unwrap().dcc_paths;
         for pattern in patterns {
