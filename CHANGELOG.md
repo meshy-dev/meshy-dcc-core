@@ -121,9 +121,10 @@ one version line.
 - Skill search, details, and loading use the same discovery endpoint when one
   is advertised. Legacy health responses no longer show stale readiness.
   With SQLite trace storage enabled, trace views briefly wait for pending writes.
-- UI control decodes binary PNM images correctly and keeps free-form errors out
-  of operation logs. The Python bridge handles timeouts on Python 3.7–3.10, and
-  sidecars report their adapter version.
+- Image verification decodes binary PNM images correctly. UI control keeps
+  free-form errors out of operation logs. The Python bridge handles timeouts on
+  Python 3.7–3.10, and Python adapters forward their declared adapter version
+  to the registry.
 - Python adapters surface native startup failures earlier, accept compatible
   Python server configurations, and support dotted DCC namespaces in listings,
   searches, and signatures.
