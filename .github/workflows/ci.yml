@@ -183,7 +183,8 @@ jobs:
 
   installer-windows:
     # install-cli.sh under Git Bash and install-cli.ps1 under PowerShell. These
-    # tests don't load the extension, so nothing is built.
+    # tests don't load the extension, so no Rust is built; the installer step
+    # packs placeholder binaries.
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -241,3 +242,20 @@ jobs:
                   print(f"::error::No {kind} installer test passed")
                   ok = False
           sys.exit(0 if ok else 1)
+      # The release build's installer step, fed placeholder binaries under the
+      # names build_release.sh writes to out/ (NSIS packs any bytes), so a
+      # makensis or path problem fails here, not in a release run.
+      - name: Windows installer from the release file names
+        shell: bash
+        run: |
+          mkdir out
+          for bin in meshy-dcc meshy-dcc-server meshy-dcc-launcher; do
+            printf 'placeholder\n' > "out/$bin.exe"
+          done
+          if ! command -v makensis > /dev/null 2>&1; then
+            nsis="/c/Program Files (x86)/NSIS"
+            [ -x "$nsis/makensis.exe" ] || choco install nsis --yes --no-progress
+            export PATH="$nsis:$PATH"
+          fi
+          scripts/release/build_windows_installer.sh --bin-dir out --out-dir installer
+          test -s installer/meshy-dcc-installer-windows-x86_64.exe
