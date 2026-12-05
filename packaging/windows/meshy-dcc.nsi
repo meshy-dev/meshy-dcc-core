@@ -83,7 +83,9 @@ LangString ServiceFailed ${LANG_SIMPCHINESE} "Meshy DCC 已安装，但后台服
   ${If} ${Errors}
     Rename "$INSTDIR\${NAME}" "$INSTDIR\${NAME}.old"
   ${EndIf}
-  File "${BIN_DIR}/${NAME}"
+  ; A backslash: makensis on Windows splits File paths only at "\" (it reads
+  ; "dir/name" as a file name), and makensis elsewhere converts "\" to "/".
+  File "${BIN_DIR}\${NAME}"
 !macroend
 
 !macro RemoveBinary NAME
