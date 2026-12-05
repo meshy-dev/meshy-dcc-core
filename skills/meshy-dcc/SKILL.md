@@ -1,6 +1,6 @@
 ---
 name: meshy-dcc
-description: Work inside a creator's running DCC application through the local meshy-dcc CLI - find the live instance, discover and load its tools, call them, and read the scene back. Use for scene edits and for importing Meshy-generated models into a DCC project. Supported today - Blender, Unity, Godot, Unreal, OpenSCAD, Material Maker, FreeCAD, Roblox Studio, Houdini, Maya, 3ds Max, Substance 3D Painter and ZBrush.
+description: Work inside a creator's running DCC application through the local meshy-dcc CLI - find the live instance, discover and load its tools, call them, and read the scene back. Use for scene edits and for importing Meshy-generated models into a DCC project. Supported today - Blender, Unity, Godot, Unreal, OpenSCAD, Material Maker, FreeCAD, Roblox Studio, Houdini, Maya, 3ds Max, Substance 3D Painter, ZBrush, OpenUSD, TouchDesigner and SketchUp.
 ---
 
 # Meshy DCC
@@ -25,6 +25,9 @@ native MCP entry instead.
 - [3ds Max](references/3dsmax.md) 2023+, Windows only.
 - [Substance 3D Painter](references/substance3d-painter.md) 10.0+
 - [ZBrush](references/zbrush.md) 2026.1+, only when started with `start-instance`.
+- [OpenUSD](references/openusd.md): headless, no application needed.
+- [TouchDesigner](references/touchdesigner.md) 2025+
+- [SketchUp](references/sketchup.md) 2021+
 
 Cinema 4D is not supported in this release.
 

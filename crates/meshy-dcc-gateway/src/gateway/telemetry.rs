@@ -1119,6 +1119,15 @@ mod tests {
     }
 
     #[test]
+    fn host_type_allowlist_covers_registered_connector_hosts() {
+        for dcc in ["openusd", "sketchup", "touchdesigner"] {
+            assert_eq!(host_type(dcc), dcc);
+        }
+        assert_eq!(host_type(" TouchDesigner "), "touchdesigner");
+        assert_eq!(host_type("not-a-registered-host"), "other");
+    }
+
+    #[test]
     fn opt_outs_and_ci_turn_it_off() {
         assert_eq!(disabled_reason_from(env_of(&[]), true, false), None);
         assert_eq!(

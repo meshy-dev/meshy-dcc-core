@@ -113,6 +113,7 @@ impl DccName {
             "katana" => "Katana",
             "mobu" => "MotionBuilder",
             "sketchup" => "SketchUp",
+            "touchdesigner" => "TouchDesigner",
             "figma" => "Figma",
             "nuke" => "Nuke",
             other => other,
@@ -164,6 +165,10 @@ mod tests {
     fn application_labels_do_not_change_wire_identity_and_unknown_names_stay_honest() {
         assert_eq!(DccName::parse("godot").display_name(), "Godot");
         assert_eq!(DccName::parse("blender").display_name(), "Blender");
+        assert_eq!(
+            DccName::parse("TouchDesigner").display_name(),
+            "TouchDesigner"
+        );
         assert_eq!(DccName::parse("Krita").display_name(), "krita");
         assert_eq!(
             serde_json::to_value(DccName::parse("godot")).unwrap(),

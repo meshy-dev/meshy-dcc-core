@@ -68,12 +68,24 @@ const FILES: &[(&str, &str)] = &[
         include_str!("../../../../skills/meshy-dcc/references/openscad.md"),
     ),
     (
+        "references/openusd.md",
+        include_str!("../../../../skills/meshy-dcc/references/openusd.md"),
+    ),
+    (
         "references/roblox.md",
         include_str!("../../../../skills/meshy-dcc/references/roblox.md"),
     ),
     (
+        "references/sketchup.md",
+        include_str!("../../../../skills/meshy-dcc/references/sketchup.md"),
+    ),
+    (
         "references/substance3d-painter.md",
         include_str!("../../../../skills/meshy-dcc/references/substance3d-painter.md"),
+    ),
+    (
+        "references/touchdesigner.md",
+        include_str!("../../../../skills/meshy-dcc/references/touchdesigner.md"),
     ),
     (
         "references/unity.md",

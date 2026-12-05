@@ -23,6 +23,9 @@ const DESCRIPTIONS: Record<string, MessageKey> = {
   c4d: 'product.connectors.desc.c4d',
   roblox: 'product.connectors.desc.roblox',
   '3dsmax': 'product.connectors.desc.3dsmax',
+  openusd: 'product.connectors.desc.openusd',
+  touchdesigner: 'product.connectors.desc.touchdesigner',
+  sketchup: 'product.connectors.desc.sketchup',
 };
 
 function installCommand(view: ConnectorView, t: T): string {

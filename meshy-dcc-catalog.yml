@@ -538,6 +538,16 @@ entries:
       installation: not_available
       reason: "The Meshy SketchUp adapter is planned."
 
+  - name: "meshy-dcc-touchdesigner"
+    description: "Meshy DCC adapter for TouchDesigner (planned)"
+    dcc: ["touchdesigner"]
+    url: "https://www.meshy.ai"
+    tags: ["adapter", "meshy", "touchdesigner"]
+    maintainer: "Meshy"
+    policy:
+      installation: not_available
+      reason: "The Meshy TouchDesigner adapter is planned."
+
   - name: "meshy-dcc-freecad"
     description: "Meshy DCC adapter for FreeCAD 1.0 and 1.1: FCStd documents, parametric modeling, CAD exchange and Meshy GLB import"
     dcc: ["freecad"]

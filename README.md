@@ -30,6 +30,9 @@ Documentation: [docs.meshy.ai](https://docs.meshy.ai/en/webapp/plugins/meshy-dcc
 
 On macOS (Apple Silicon) and Windows x64; 3ds Max on Windows only.
 
+OpenUSD, TouchDesigner (2025+) and SketchUp (2021+) are registered in this release and
+become installable with their first connector release.
+
 ## Install
 
 macOS:

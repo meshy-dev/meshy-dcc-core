@@ -1590,6 +1590,39 @@ fn discover_installed_dccs_reads_launch_plans_of_the_transition_registry() {
     assert!(!registry.exists());
 }
 
+#[test]
+fn classify_ignores_not_yet_available_catalog_placeholders() {
+    use super::core_adapter::classify_installed_dccs_from_receipts;
+    use meshy_dcc_lifecycle::application::install::receipt::InstallReceipt;
+    use std::path::PathBuf;
+
+    const CATALOG_YAML: &str = include_str!("../../../../../meshy-dcc-catalog.yml");
+    let entries = meshy_dcc_catalog::load_from_str(CATALOG_YAML).expect("load bundled catalog");
+    let dir = tempfile::tempdir().unwrap();
+
+    // A connector that is still a placeholder in the bundled catalog (no install
+    // block) can be installed from a newer signed catalog; its receipt must decide
+    // whether it is per-project instead of the placeholder's empty defaults.
+    let receipt = InstallReceipt {
+        dcc_type: "openusd".to_string(),
+        adapter_version: "0.1.0".to_string(),
+        core_version: "0.3.0".to_string(),
+        installed_at: 1_700_000_000,
+        project: Some(PathBuf::from("/tmp/openusd-proj")),
+        package_dir: None,
+    };
+    let classified = classify_installed_dccs_from_receipts(&entries, &[receipt], dir.path(), None);
+    let info = classified
+        .iter()
+        .find(|item| item.dcc_type == "openusd")
+        .expect("openusd classified");
+    assert!(
+        info.per_project,
+        "openusd receipt with a project is per-project"
+    );
+    assert!(!info.can_auto_launch);
+}
+
 #[tokio::test]
 async fn webapp_status_and_targets_expose_ui_url_and_auto_launch_uses_launching_host_stage() {
     let dir = tempfile::tempdir().unwrap();

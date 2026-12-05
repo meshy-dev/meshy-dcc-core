@@ -618,7 +618,10 @@ pub(crate) fn classify_installed_dccs_from_receipts(
 ) -> Vec<InstalledDccInfo> {
     let mut catalog_by_dcc: BTreeMap<String, (bool, bool)> = BTreeMap::new();
     for entry in catalog_entries {
-        if !entry.tags.iter().any(|t| t.eq_ignore_ascii_case("adapter")) {
+        // Placeholders without an install block carry no host facts; skipping them
+        // lets receipts decide for hosts installed from a newer signed catalog.
+        if !entry.tags.iter().any(|t| t.eq_ignore_ascii_case("adapter")) || entry.install.is_none()
+        {
             continue;
         }
         let per_project = entry.install.as_ref().is_some_and(|install| {
