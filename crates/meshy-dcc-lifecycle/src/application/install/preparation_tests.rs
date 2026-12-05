@@ -508,11 +508,13 @@ fn relocate_observation_pattern(pattern: &str, root: &Path) -> String {
 }
 
 #[test]
-fn every_available_host_platform_observes_missing_single_and_multiple_installations() {
+fn every_available_editor_platform_observes_missing_single_and_multiple_installations() {
     let entries = meshy_dcc_catalog::load_from_str(super::super::BUNDLED_CATALOG).unwrap();
     let available: std::collections::BTreeSet<_> = entries
         .iter()
-        .filter(|entry| crate::domain::install::policy::validate(entry).is_ok())
+        .filter(|entry| {
+            entry.dcc != ["openusd"] && crate::domain::install::policy::validate(entry).is_ok()
+        })
         .flat_map(|entry| {
             entry
                 .install
@@ -629,6 +631,33 @@ fn every_available_host_platform_observes_missing_single_and_multiple_installati
 }
 
 #[test]
+fn headless_openusd_has_no_editor_to_observe() {
+    let entries = meshy_dcc_catalog::load_from_str(super::super::BUNDLED_CATALOG).unwrap();
+    let entry = entries
+        .into_iter()
+        .find(|entry| entry.dcc == ["openusd"])
+        .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let _env = meshy_dcc_test_utils::EnvVarGuard::set("MESHY_DCC_DATA_DIR", data.to_str());
+    let catalog = root.path().join("catalog.json");
+    for platform in ["macos-arm64", "windows-x86_64"] {
+        let mut selected = entry.clone();
+        let install = selected.install.as_mut().unwrap();
+        install.select_platform(platform).unwrap();
+        install.platforms.clear();
+        assert!(install.host.as_ref().unwrap().dcc_paths.is_empty());
+        std::fs::write(&catalog, json!({"entries": [selected]}).to_string()).unwrap();
+        let observed = observe_software(Some(&catalog)).unwrap();
+        let row = &observed["software"][0];
+        assert_eq!(row["detection"], "unknown", "{platform}");
+        assert_eq!(row["candidates"], json!([]), "{platform}");
+        assert_eq!(row["adapter"]["available"], true, "{platform}");
+    }
+    assert!(!data.exists());
+}
+
+#[test]
 fn catalog_observations_follow_relocated_windows_roots_with_literal_directory_names() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("data");
@@ -730,11 +759,7 @@ fn project_adapter_preparation_does_not_select_an_editor_on_any_published_platfo
             checked.insert((entry.dcc[0].clone(), platform.clone()));
         }
     }
-    assert_eq!(
-        checked.len(),
-        16,
-        "eight project adapters on both platforms"
-    );
+    assert_eq!(checked.len(), 18, "nine project adapters on both platforms");
 }
 
 #[test]
@@ -764,7 +789,9 @@ fn windows_catalog_keeps_legacy_paths_for_older_signed_catalog_consumers() {
                 }
             }
         }
-        assert!(patterns.iter().any(|pattern| !pattern.starts_with('%')));
+        if entry.dcc != ["openusd"] {
+            assert!(patterns.iter().any(|pattern| !pattern.starts_with('%')));
+        }
     }
 }
 
