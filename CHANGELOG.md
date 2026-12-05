@@ -12,6 +12,9 @@ one version line.
   installable when their connectors are published.
 - The bundled `polyhaven-assets` skill can search Poly Haven, list available
   files, and download CC0 HDRIs, textures, and models.
+- The bundled `lookdev-turntable` and `modeling-spec` skills help prepare
+  lighting and material reviews, check scenes against a modeling spec, and
+  create comparison sheets across DCC apps.
 - During upgrades, Core can still read the old registry
   (`$TMPDIR/meshy-dcc-registry`). On Unix, the directory and records must belong
   to the current user, with write access restricted to that user. On Windows,
@@ -21,13 +24,13 @@ one version line.
   suggests updating their connectors.
 - The `acquire_dcc_instance` and `release_dcc_instance` MCP tools return
   `instance_in_previous_registry` for instances found only in the old registry.
-- Send to a DCC app from the Meshy website. The gateway serves a separate
+- Website imports are off by default. The gateway serves a separate
   `/webapp/v1` surface for the Meshy website only (exact Meshy origins, CORS
   preflight), on its loopback address only, never on a LAN listener: it lists
   the connected apps and imports a model from an allowlisted Meshy CDN URL
   into the chosen instance, then reads the result back. Substance 3D Painter
-  asks before replacing an open project. Imports are off by default in this
-  release: start the gateway with `MESHY_DCC_WEBAPP_IMPORT=1` to turn them on.
+  asks before replacing an open project. Start the gateway with
+  `MESHY_DCC_WEBAPP_IMPORT=1` to enable imports.
   The window's Meshy Library and `meshy-dcc import --url` / `--task-id` use
   the same import path and are off with it. While it is off, the import
   routes answer `import_not_enabled` and `/webapp/v1/status` reports
@@ -81,15 +84,50 @@ one version line.
   with the Meshy DCC app installed, the app handles `meshy-dcc://` links and the
   generated handler app is removed.
 - The gateway the service starts at sign-in keeps running when the last DCC app
-  disconnects, so links and Send To from the website work at any time.
+  disconnects, so `meshy-dcc://open` links can still open the window.
   `service install` also restarts a standalone gateway of another version (one
   an earlier install started) onto the version just installed.
 - The `meshy_dcc_core` wheel requires `meshy-dcc-server` 0.3.x, the server of
   the same release.
 - Usage statistics now go to one analytics service.
+- The bundled catalog updates 13 connectors to version 0.1.3.
 
 ### Fixed
 
+- The Developer Skills view shows one row per skill across connected DCC
+  instances, with a count of distinct live instances, a combined load state,
+  and a deduplicated tool list. You can switch instances in the skill details.
+- `start-instance` waits for an earlier launch of the same project instead of
+  starting a duplicate, and keeps the original launch record linked to the
+  instance. Detailed instance listings show the launch ID, parent process ID,
+  role, and start time when connectors supply them.
+- The gateway gives in-flight requests up to five seconds to finish when it
+  yields, idles out, or receives a termination signal on Unix.
+- `meshy-dcc doctor` bounds adapter import probes and cleans up helper processes
+  so they cannot leave diagnostics hanging.
+- `meshy-dcc install` rejects missing or invalid local catalogs before it runs
+  any steps. Git, ZIP, and local-path installs leave no partial destination when
+  acquisition fails.
+- Marketplace search returns the same results for `--target dcc:<host>` and
+  `--dcc <host>`. Install and uninstall errors explain missing or ambiguous
+  host targets, and packages can be installed for every host they declare.
+  The publishing skill handles more YAML frontmatter formats and reports
+  invalid fields before writing to the catalog.
+- Windows self-updates can run again while a process still holds the binary
+  from an earlier update.
+- Qt-based connectors recover after a dropped connection and ignore late
+  responses from abandoned calls. `meshy-dcc-server translate --stdio`
+  preserves quoted arguments, including paths with spaces and empty values.
+- Skill search, details, and loading use the same discovery endpoint when one
+  is advertised. Legacy health responses no longer show stale readiness.
+  With SQLite trace storage enabled, trace views briefly wait for pending writes.
+- UI control decodes binary PNM images correctly and keeps free-form errors out
+  of operation logs. The Python bridge handles timeouts on Python 3.7–3.10, and
+  sidecars report their adapter version.
+- Python adapters surface native startup failures earlier, accept compatible
+  Python server configurations, and support dotted DCC namespaces in listings,
+  searches, and signatures.
+- A malformed bug report no longer blocks processing of later reports.
 - The instance registry now defaults to `~/.meshy-dcc/registry`, or
   `$MESHY_DCC_DATA_DIR/registry` when set. Desktop-launched apps and agents
   now use the same registry. `MESHY_DCC_REGISTRY_DIR` still overrides the
@@ -135,6 +173,10 @@ one version line.
 - A shell profile that can't be written no longer fails the install;
   `install.sh` prints the line to add.
 - With `ZDOTDIR` set, the zsh line goes to `$ZDOTDIR/.zshrc`, which zsh reads.
+
+### Security
+
+- Updated `rustls` to 0.23.46 to address TLS security advisories.
 
 ## 0.2.4 (2026-11-09)
 
