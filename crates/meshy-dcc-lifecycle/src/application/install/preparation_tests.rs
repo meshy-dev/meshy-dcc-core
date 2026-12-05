@@ -438,6 +438,18 @@ fn software_observation_fixtures() -> Vec<(&'static str, &'static str, &'static 
             "drive-c/Program Files (x86)/Steam/steamapps/common/Substance 3D Painter 2026/Adobe Substance 3D Painter.exe",
         ),
         (
+            "sketchup",
+            "macos-arm64",
+            "absolute/Applications/SketchUp 2026/SketchUp.app/Contents/MacOS/SketchUp",
+            "home/Applications/SketchUp 2027/SketchUp.app/Contents/MacOS/SketchUp",
+        ),
+        (
+            "touchdesigner",
+            "macos-arm64",
+            "absolute/Applications/TouchDesigner.app/Contents/MacOS/TouchDesigner",
+            "home/Applications/TouchDesigner.2025.30060.app/Contents/MacOS/TouchDesigner",
+        ),
+        (
             "freecad",
             "macos-arm64",
             "absolute/Applications/FreeCAD.app/Contents/MacOS/FreeCAD",
@@ -496,11 +508,13 @@ fn relocate_observation_pattern(pattern: &str, root: &Path) -> String {
 }
 
 #[test]
-fn every_available_host_platform_observes_missing_single_and_multiple_installations() {
+fn every_available_editor_platform_observes_missing_single_and_multiple_installations() {
     let entries = meshy_dcc_catalog::load_from_str(super::super::BUNDLED_CATALOG).unwrap();
     let available: std::collections::BTreeSet<_> = entries
         .iter()
-        .filter(|entry| crate::domain::install::policy::validate(entry).is_ok())
+        .filter(|entry| {
+            entry.dcc != ["openusd"] && crate::domain::install::policy::validate(entry).is_ok()
+        })
         .flat_map(|entry| {
             entry
                 .install
@@ -518,7 +532,7 @@ fn every_available_host_platform_observes_missing_single_and_multiple_installati
         available, covered,
         "every available catalog platform needs a discovery fixture"
     );
-    assert_eq!(covered.len(), 25);
+    assert_eq!(covered.len(), 27);
 
     for (dcc, platform, first, second) in fixtures {
         let root = tempfile::tempdir().unwrap();
@@ -614,6 +628,33 @@ fn every_available_host_platform_observes_missing_single_and_multiple_installati
             "observations must not create installation state"
         );
     }
+}
+
+#[test]
+fn headless_openusd_has_no_editor_to_observe() {
+    let entries = meshy_dcc_catalog::load_from_str(super::super::BUNDLED_CATALOG).unwrap();
+    let entry = entries
+        .into_iter()
+        .find(|entry| entry.dcc == ["openusd"])
+        .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let _env = meshy_dcc_test_utils::EnvVarGuard::set("MESHY_DCC_DATA_DIR", data.to_str());
+    let catalog = root.path().join("catalog.json");
+    for platform in ["macos-arm64", "windows-x86_64"] {
+        let mut selected = entry.clone();
+        let install = selected.install.as_mut().unwrap();
+        install.select_platform(platform).unwrap();
+        install.platforms.clear();
+        assert!(install.host.as_ref().unwrap().dcc_paths.is_empty());
+        std::fs::write(&catalog, json!({"entries": [selected]}).to_string()).unwrap();
+        let observed = observe_software(Some(&catalog)).unwrap();
+        let row = &observed["software"][0];
+        assert_eq!(row["detection"], "unknown", "{platform}");
+        assert_eq!(row["candidates"], json!([]), "{platform}");
+        assert_eq!(row["adapter"]["available"], true, "{platform}");
+    }
+    assert!(!data.exists());
 }
 
 #[test]
@@ -718,11 +759,7 @@ fn project_adapter_preparation_does_not_select_an_editor_on_any_published_platfo
             checked.insert((entry.dcc[0].clone(), platform.clone()));
         }
     }
-    assert_eq!(
-        checked.len(),
-        16,
-        "eight project adapters on both platforms"
-    );
+    assert_eq!(checked.len(), 18, "nine project adapters on both platforms");
 }
 
 #[test]
@@ -732,6 +769,9 @@ fn windows_catalog_keeps_legacy_paths_for_older_signed_catalog_consumers() {
             continue;
         }
         let mut install = entry.install.unwrap();
+        if !install.platforms.contains_key("windows-x86_64") {
+            continue;
+        }
         install.select_platform("windows-x86_64").unwrap();
         let patterns = &install.host.unwrap().dcc_paths;
         for pattern in patterns {
@@ -749,7 +789,9 @@ fn windows_catalog_keeps_legacy_paths_for_older_signed_catalog_consumers() {
                 }
             }
         }
-        assert!(patterns.iter().any(|pattern| !pattern.starts_with('%')));
+        if entry.dcc != ["openusd"] {
+            assert!(patterns.iter().any(|pattern| !pattern.starts_with('%')));
+        }
     }
 }
 
