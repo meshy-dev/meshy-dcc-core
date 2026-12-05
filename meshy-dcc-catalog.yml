@@ -499,14 +499,33 @@ entries:
       reason: "The Meshy Mari adapter is planned."
 
   - name: "meshy-dcc-openusd"
-    description: "Meshy DCC adapter for OpenUSD (headless) (planned)"
+    description: "Meshy DCC adapter for OpenUSD: headless USD stage and asset authoring"
     dcc: ["openusd"]
     url: "https://www.meshy.ai"
     tags: ["adapter", "meshy", "openusd"]
+    version: "0.1.1"
     maintainer: "Meshy"
     policy:
-      installation: not_available
-      reason: "The Meshy OpenUSD (headless) adapter is planned."
+      installation: available
+    install:
+      type: host-package
+      platforms:
+        macos-arm64:
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/openusd/v0-1-1/meshy-dcc-openusd-macos-arm64.zip"
+          sha256: "155734b9bf115a2900846f63ad03ac683136a4b0d11c5fba3a3f45f4b03c54a5"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/openusd/v0-1-1/meshy-dcc-openusd-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/openusd-v0.1.1/meshy-dcc-openusd-macos-arm64.zip"]
+        windows-x86_64:
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/openusd/v0-1-1/meshy-dcc-openusd-windows-x64.zip"
+          sha256: "b2536c41d5c82a599291dc8daa9797108166eb2a1d19dc9ac71d632ef8a60ec6"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/openusd/v0-1-1/meshy-dcc-openusd-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/openusd-v0.1.1/meshy-dcc-openusd-windows-x64.zip"]
+          host:
+            extract: true
+            project_steps:
+              - ["{package_dir}/bin/meshy-dcc-openusd.cmd", "install-project", "{project}", "--sidecar", "{package_dir}/bin/meshy-dcc-openusd.cmd"]
+      host:
+        extract: true
+        project_steps:
+          - ["{package_dir}/bin/meshy-dcc-openusd", "install-project", "{project}", "--sidecar", "{package_dir}/bin/meshy-dcc-openusd"]
 
   - name: "meshy-dcc-katana"
     description: "Meshy DCC adapter for Katana (planned)"
