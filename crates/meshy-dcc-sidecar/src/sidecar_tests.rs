@@ -46,17 +46,21 @@ fn guardian_test_args() -> SidecarArgs {
 
 #[test]
 fn default_registry_dir_matches_gateway_runner_fallback() {
-    let _guard = EnvVarGuard::set("MESHY_DCC_REGISTRY_DIR", None);
+    let data = std::env::temp_dir().join("meshy-dcc-sidecar-data-root");
+    let _guard = meshy_dcc_test_utils::EnvVarsGuard::set(&[
+        ("MESHY_DCC_REGISTRY_DIR", None),
+        ("MESHY_DCC_DATA_DIR", data.to_str()),
+    ]);
 
-    let got = default_registry_dir();
-    let expected = std::env::temp_dir().join("meshy-dcc-registry");
+    let got = default_registry_dir().unwrap();
 
     assert_eq!(
-        got, expected,
-        "sidecar default_registry_dir must match GatewayRunner::new \
-             fallback (<tempdir>/meshy-dcc-registry). Mismatch split-brains \
-             the FileRegistry and produces a dark gateway port."
+        got,
+        meshy_dcc_gateway_ensure::default_registry_dir().unwrap(),
+        "sidecar default_registry_dir must match GatewayRunner::new; a \
+             mismatch split-brains the FileRegistry and darkens the gateway port."
     );
+    assert_eq!(got, data.join("registry"));
 }
 
 #[test]
@@ -67,7 +71,7 @@ fn default_registry_dir_honours_env_var_override() {
         Some(custom.to_str().unwrap_or("")),
     );
 
-    let got = default_registry_dir();
+    let got = default_registry_dir().unwrap();
 
     assert_eq!(
         got, custom,

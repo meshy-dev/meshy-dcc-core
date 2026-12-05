@@ -361,10 +361,10 @@ async fn restart_spawn_new(args: &GatewayArgs) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("could not read new PID from pidfile"))?;
 
     let version = env!("CARGO_PKG_VERSION");
-    let log_dir = args
-        .registry_dir
-        .clone()
-        .unwrap_or_else(meshy_dcc_gateway_ensure::default_registry_dir);
+    let log_dir = match args.registry_dir.clone() {
+        Some(dir) => dir,
+        None => meshy_dcc_gateway_ensure::default_registry_dir()?,
+    };
 
     eprintln!("Gateway daemon started (pid {new_pid}, version {version})");
     eprintln!("Logs: {}", log_dir.display());

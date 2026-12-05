@@ -1505,7 +1505,7 @@ fn discover_installed_dccs_classifies_global_hosts_as_auto_launchable_and_projec
         make_receipt("material-maker", Some(PathBuf::from("/tmp/mm-proj"))),
     ];
 
-    let classified = classify_installed_dccs_from_receipts(&entries, &receipts, dir.path());
+    let classified = classify_installed_dccs_from_receipts(&entries, &receipts, dir.path(), None);
     let find = |dcc: &str| {
         classified
             .iter()
@@ -1551,6 +1551,43 @@ fn discover_installed_dccs_classifies_global_hosts_as_auto_launchable_and_projec
             "expected no global launch template for {per_proj}"
         );
     }
+}
+
+/// A launch plan an older install recorded only in the transition registry
+/// still makes its host auto-launchable; that registry is only read.
+#[test]
+fn discover_installed_dccs_reads_launch_plans_of_the_transition_registry() {
+    use super::core_adapter::classify_installed_dccs_from_receipts;
+    use meshy_dcc_lifecycle::application::install::receipt::InstallReceipt;
+
+    let entries =
+        meshy_dcc_catalog::load_from_str(include_str!("../../../../../meshy-dcc-catalog.yml"))
+            .expect("load bundled catalog");
+    let receipts = vec![InstallReceipt {
+        dcc_type: "custom-host".to_string(),
+        adapter_version: "0.1.3".to_string(),
+        core_version: "0.2.4".to_string(),
+        installed_at: 1_700_000_000,
+        project: None,
+        package_dir: None,
+    }];
+    let dir = tempfile::tempdir().unwrap();
+    let registry = dir.path().join("registry");
+    let legacy = dir.path().join("legacy");
+    let launchable = |transition: Option<&std::path::Path>| {
+        let classified =
+            classify_installed_dccs_from_receipts(&entries, &receipts, &registry, transition);
+        assert_eq!(classified.len(), 1);
+        classified[0].can_auto_launch
+    };
+
+    assert!(!launchable(Some(&legacy)));
+    let plans = legacy.join(meshy_dcc_lifecycle::domain::start_instance::LAUNCH_PLAN_DIR_NAME);
+    std::fs::create_dir_all(&plans).unwrap();
+    std::fs::write(plans.join("custom_host.json"), "{}").unwrap();
+    assert!(!launchable(None));
+    assert!(launchable(Some(&legacy)));
+    assert!(!registry.exists());
 }
 
 #[tokio::test]

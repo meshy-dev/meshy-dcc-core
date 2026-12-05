@@ -7,7 +7,6 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import tempfile
 from typing import Any
 from typing import Dict
 from typing import Iterable
@@ -16,6 +15,7 @@ from typing import Optional
 
 from ._install_lifecycle_process import entry_runtime_alive as _entry_runtime_alive
 from ._path_util import to_resolved_path as _to_path
+from .constants import ENV_DATA_DIR
 from .constants import ENV_REGISTRY_DIR
 
 ROLE_METADATA_KEY = "meshy_dcc_role"
@@ -49,8 +49,31 @@ _LAUNCH_COMMAND_KEYS = ("launch_command", "meshy_dcc_launch_command")
 
 
 def default_registry_dir() -> str:
-    """Return the shared FileRegistry directory without importing ``_core``."""
-    return os.environ.get(REGISTRY_ENV) or str(Path(tempfile.gettempdir()) / "meshy-dcc-registry")
+    """Return the shared FileRegistry directory without importing ``_core``.
+
+    Same rule as the Rust core: ``MESHY_DCC_REGISTRY_DIR`` as given, else
+    ``$MESHY_DCC_DATA_DIR/registry``, else ``~/.meshy-dcc/registry``. The home,
+    unlike the temp directory, is the same for every process of the user.
+    Raises ``RuntimeError`` when the data root or home is not absolute, or
+    the home is unknown.
+    """
+    override = os.environ.get(REGISTRY_ENV)
+    if override:
+        return override
+    data_root = os.environ.get(ENV_DATA_DIR)
+    if data_root:
+        root = Path(data_root)
+        if not root.is_absolute():
+            raise RuntimeError(f"{ENV_DATA_DIR} is not absolute ({data_root}); set {REGISTRY_ENV} explicitly")
+        return str(root / "registry")
+    home_env = os.environ.get("USERPROFILE" if os.name == "nt" else "HOME")
+    try:
+        home = Path(home_env) if home_env else Path.home()
+    except RuntimeError as error:
+        raise RuntimeError(f"the user home is unknown; set {REGISTRY_ENV} explicitly") from error
+    if not home.is_absolute():
+        raise RuntimeError(f"the user home is not absolute ({home}); set {REGISTRY_ENV} explicitly")
+    return str(home / ".meshy-dcc" / "registry")
 
 
 def query_runtime_state(

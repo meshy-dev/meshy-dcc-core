@@ -597,16 +597,24 @@ pub(crate) fn normalize_dcc(dcc: &str) -> String {
 pub(crate) fn discover_installed_dccs(registry_dir: &Path) -> Vec<InstalledDccInfo> {
     let catalog_entries = meshy_dcc_catalog::load_from_str(BUNDLED_CATALOG).unwrap_or_default();
     let receipts = meshy_dcc_lifecycle::application::install::receipt::list();
-    classify_installed_dccs_from_receipts(&catalog_entries, &receipts, registry_dir)
+    let transition = meshy_dcc_paths::transition_registry_dir(registry_dir);
+    classify_installed_dccs_from_receipts(
+        &catalog_entries,
+        &receipts,
+        registry_dir,
+        transition.as_deref(),
+    )
 }
 
 /// Pure classifier combining bundled catalog declarations, install receipts,
 /// and launch plan files so global vs per-project auto-launch rules stay
-/// deterministic and unit-testable.
+/// deterministic and unit-testable. Launch plans are looked up in
+/// `registry_dir`, then in the `transition` registry (read only).
 pub(crate) fn classify_installed_dccs_from_receipts(
     catalog_entries: &[meshy_dcc_catalog::CatalogEntry],
     receipts: &[meshy_dcc_lifecycle::application::install::receipt::InstallReceipt],
     registry_dir: &Path,
+    transition: Option<&Path>,
 ) -> Vec<InstalledDccInfo> {
     let mut catalog_by_dcc: BTreeMap<String, (bool, bool)> = BTreeMap::new();
     for entry in catalog_entries {
@@ -642,7 +650,13 @@ pub(crate) fn classify_installed_dccs_from_receipts(
         let dcc = normalize_dcc(&receipt.dcc_type);
         let lookup_key =
             meshy_dcc_lifecycle::application::instance_launch::plan::normalized_dcc_key(&dcc);
-        let launch_plan_exists = launch_plan_file(registry_dir, &dcc).is_file();
+        let launch_plan_exists =
+            meshy_dcc_lifecycle::application::instance_launch::plan::state_plan(
+                registry_dir,
+                transition,
+                &dcc,
+            )
+            .is_some();
 
         // Catalog declarations are authoritative for built-in hosts: an incidental
         // `project` path on an older receipt must not turn a global host (e.g.

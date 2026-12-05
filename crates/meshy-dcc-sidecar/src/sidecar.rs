@@ -115,10 +115,10 @@ pub async fn run(args: SidecarArgs) -> anyhow::Result<()> {
         "meshy-dcc-server sidecar starting"
     );
 
-    let registry_dir = args
-        .registry_dir
-        .clone()
-        .unwrap_or_else(default_registry_dir);
+    let registry_dir = match args.registry_dir.clone() {
+        Some(dir) => dir,
+        None => default_registry_dir()?,
+    };
     std::fs::create_dir_all(&registry_dir)
         .with_context(|| format!("creating registry dir {}", registry_dir.display()))?;
 

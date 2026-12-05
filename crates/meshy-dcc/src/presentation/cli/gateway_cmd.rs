@@ -176,10 +176,10 @@ pub(crate) async fn run_gateway_cmd(
         }
         GatewayAction::Ensure(args) => {
             let request = start_request(args, &address);
-            let reg = request
-                .registry_dir
-                .clone()
-                .unwrap_or_else(gateway_ensure::default_registry_dir);
+            let reg = match request.registry_dir.clone() {
+                Some(dir) => dir,
+                None => gateway_ensure::default_registry_dir()?,
+            };
             let args = gateway_ensure::EnsureGatewayArgs {
                 host: request.host,
                 port: request.port,

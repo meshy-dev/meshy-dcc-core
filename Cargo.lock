@@ -2983,6 +2983,7 @@ dependencies = [
  "meshy-dcc-logging",
  "meshy-dcc-marketplace",
  "meshy-dcc-models",
+ "meshy-dcc-paths",
  "meshy-dcc-sidecar",
  "meshy-dcc-skills",
  "meshy-dcc-transport",
@@ -3189,6 +3190,7 @@ dependencies = [
  "meshy-dcc-marketplace",
  "meshy-dcc-models",
  "meshy-dcc-naming",
+ "meshy-dcc-paths",
  "meshy-dcc-skill-rest",
  "meshy-dcc-skills",
  "meshy-dcc-telemetry",
@@ -3267,6 +3269,7 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "libc",
+ "meshy-dcc-paths",
  "meshy-dcc-test-utils",
  "reqwest 0.13.4",
  "serde",
@@ -3505,6 +3508,7 @@ dependencies = [
  "meshy-dcc-gateway-ensure",
  "meshy-dcc-jsonrpc",
  "meshy-dcc-models",
+ "meshy-dcc-paths",
  "meshy-dcc-test-utils",
  "meshy-dcc-transport",
  "meshy-dcc-updater",
@@ -3517,6 +3521,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "toon-format",
+ "tracing",
  "uuid",
  "windows-sys 0.61.2",
  "zip",
@@ -3596,10 +3601,12 @@ name = "meshy-dcc-paths"
 version = "0.3.0"
 dependencies = [
  "dirs",
+ "libc",
  "pyo3",
  "pyo3-stub-gen",
  "pyo3-stub-gen-derive",
  "serde_json",
+ "tracing",
  "workspace-hack",
 ]
 
@@ -3739,6 +3746,7 @@ dependencies = [
  "meshy-dcc-http",
  "meshy-dcc-jsonrpc",
  "meshy-dcc-logging",
+ "meshy-dcc-paths",
  "meshy-dcc-protocols",
  "meshy-dcc-sidecar",
  "meshy-dcc-skills",

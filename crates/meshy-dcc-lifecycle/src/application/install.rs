@@ -1025,13 +1025,15 @@ fn execute_host_package(
         .map(|dest| StepRollback::RemovePath(dest.to_path_buf())))
 }
 
-fn launch_plan_path(dcc_type: &str) -> PathBuf {
-    crate::application::gateway_ensure::default_registry_dir()
+fn launch_plan_path(dcc_type: &str) -> std::io::Result<PathBuf> {
+    let registry = crate::application::gateway_ensure::default_registry_dir()
+        .map_err(|error| std::io::Error::other(format!("{error:#}")))?;
+    Ok(registry
         .join(crate::domain::start_instance::LAUNCH_PLAN_DIR_NAME)
         .join(format!(
             "{}.json",
             crate::application::instance_launch::plan::normalized_dcc_key(dcc_type)
-        ))
+        )))
 }
 
 fn execute_write_launch_plan(
@@ -1040,7 +1042,7 @@ fn execute_write_launch_plan(
     argv: &[String],
     project_markers: &[String],
 ) -> Result<Option<StepRollback>, InstallError> {
-    let path = launch_plan_path(dcc_type);
+    let path = launch_plan_path(dcc_type)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1134,7 +1136,7 @@ fn execute_verify(plan: &InstallPlan) -> Result<Option<StepRollback>, InstallErr
                 adobe::verify_linked_plugin(dest, manifest.as_deref())?
             }
             InstallStepAction::WriteLaunchPlan { dcc_type, .. } => {
-                verify_installed_path(&launch_plan_path(dcc_type))?
+                verify_installed_path(&launch_plan_path(dcc_type)?)?
             }
             InstallStepAction::HostPackage {
                 extract_to: Some(dest),

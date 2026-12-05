@@ -1540,3 +1540,114 @@ fn test_instance_status_for_failed_dispatch() {
     assert_eq!(is["dispatch_status"].as_str(), Some("failed"));
     assert_eq!(is["retryable"].as_bool(), Some(false));
 }
+
+/// Rows an older connector still writes to the temp-dir registry stay visible
+/// next to the user registry, the newer copy of a row wins, and the other
+/// registry is only read. The body runs in a child test process whose home and
+/// temp directory point into a sandbox, so the real registries are never used.
+#[tokio::test]
+async fn discovery_reads_the_transition_registry_without_writing_it() {
+    const CHILD: &str = "MESHY_DCC_TEST_TRANSITION_REGISTRY_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        let user_dir = home.join(".meshy-dcc").join("registry");
+        let legacy_dir = std::env::temp_dir().join("meshy-dcc-registry");
+
+        let user = Arc::new(FileRegistry::new(&user_dir).unwrap());
+        let current = ServiceEntry::new("maya", "127.0.0.1", 18812);
+        user.register(current.clone()).unwrap();
+
+        let legacy = Arc::new(FileRegistry::new(&legacy_dir).unwrap());
+        let older = ServiceEntry::new("blender", "127.0.0.1", 18813);
+        legacy.register(older.clone()).unwrap();
+        let mut stale = current.clone();
+        stale.display_name = Some("stale-copy".to_string());
+        legacy.register(stale).unwrap();
+        let mut sentinel = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", 19765);
+        sentinel.version = Some("0.0.1".into());
+        legacy.register(sentinel).unwrap();
+        let legacy_file = legacy_dir.join("services.json");
+        let legacy_before = std::fs::read(&legacy_file).unwrap();
+
+        let gs = test_gateway_state(user.clone());
+        let ids = |rows: Vec<ServiceEntry>| {
+            let mut ids = rows
+                .into_iter()
+                .map(|row| (row.instance_id, row.display_name))
+                .collect::<Vec<_>>();
+            ids.sort();
+            ids
+        };
+        let mut expected = vec![(current.instance_id, None), (older.instance_id, None)];
+        expected.sort();
+        assert_eq!(ids(gs.live_instances(user.as_ref())), expected);
+        assert_eq!(ids(gs.live_instances_async().await), expected);
+        assert_eq!(ids(gs.all_instances(user.as_ref())), expected);
+        assert_eq!(
+            ids(gs.read_alive_instances(user.as_ref()).unwrap().0),
+            expected
+        );
+        assert_eq!(
+            ids(gs.read_alive_instances_async().await.unwrap().0),
+            expected
+        );
+        let routed = gs
+            .resolve_instance(user.as_ref(), Some(&older.instance_id.to_string()), None)
+            .unwrap();
+        assert_eq!(routed.instance_id, older.instance_id);
+        assert_eq!(std::fs::read(&legacy_file).unwrap(), legacy_before);
+
+        // The health task's verdict for a transition row is kept in memory.
+        crate::gateway::state::set_transition_status(older.instance_id, ServiceStatus::Unreachable);
+        assert!(
+            !gs.live_instances(user.as_ref())
+                .iter()
+                .any(|row| row.instance_id == older.instance_id)
+        );
+        assert!(gs.all_instances(user.as_ref()).iter().any(|row| {
+            row.instance_id == older.instance_id && row.status == ServiceStatus::Unreachable
+        }));
+        crate::gateway::state::set_transition_status(older.instance_id, ServiceStatus::Available);
+        assert_eq!(ids(gs.live_instances(user.as_ref())), expected);
+        assert_eq!(std::fs::read(&legacy_file).unwrap(), legacy_before);
+
+        // A gateway an older CLI started on the temp-dir registry sees the
+        // user registry the same way.
+        let gs = test_gateway_state(legacy.clone());
+        let live = gs.live_instances(legacy.as_ref());
+        assert!(
+            live.iter()
+                .any(|row| row.instance_id == current.instance_id)
+        );
+        assert!(live.iter().any(|row| row.instance_id == older.instance_id));
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let temp = home.join("tmp");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&temp).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "gateway::state::tests::discovery_reads_the_transition_registry_without_writing_it",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("TMPDIR", &temp)
+        .env("TMP", &temp)
+        .env("TEMP", &temp)
+        .env_remove("MESHY_DCC_REGISTRY_DIR")
+        .env_remove("MESHY_DCC_DATA_DIR")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "child failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

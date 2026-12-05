@@ -82,8 +82,11 @@ use super::capability::search_cache::SearchCache;
 pub use meshy_dcc_gateway_core::PendingCall;
 
 mod views;
-pub(crate) use views::merge_gateway_sources;
 pub use views::{DiscoveryState, EventState, RoutingState, ServerState};
+pub(crate) use views::{
+    merge_gateway_sources, retain_transition_statuses, set_transition_status,
+    transition_live_rows_async,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolveInstanceError {

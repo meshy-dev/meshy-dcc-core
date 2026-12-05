@@ -220,6 +220,38 @@ fn is_staged_update_helper(parsed: &Result<Args, clap::Error>) -> bool {
     }
 }
 
+/// The registry directory `command` names with `--registry-dir` (for the
+/// gateway daemon also `MESHY_DCC_REGISTRY_DIR`).
+fn explicit_registry_dir(command: &Command) -> Option<PathBuf> {
+    let start = |args: &cli_args::GatewayStartArgs| args.registry_dir.clone();
+    match command {
+        Command::Doctor { registry_dir, .. } => registry_dir.clone(),
+        Command::Gateway {
+            action: None,
+            daemon,
+        } => daemon.registry_dir.clone(),
+        Command::Gateway {
+            action: Some(action),
+            ..
+        } => match action {
+            GatewayAction::Ensure(args) | GatewayAction::Start(args) => start(args),
+            GatewayAction::Restart(args) => start(&args.start),
+            GatewayAction::Stop(args) => args.registry_dir.clone(),
+            GatewayAction::Status(args) => args.registry_dir.clone(),
+            GatewayAction::Daemon { action } => match action {
+                GatewayDaemonAction::Start(args) => start(args),
+                GatewayDaemonAction::Restart(args) => start(&args.start),
+                GatewayDaemonAction::Stop(args) => args.registry_dir.clone(),
+                GatewayDaemonAction::Status(args) => args.registry_dir.clone(),
+            },
+            GatewayAction::Register { .. } | GatewayAction::List | GatewayAction::Set { .. } => {
+                None
+            }
+        },
+        _ => None,
+    }
+}
+
 fn output_format(command: &Command, output: Option<OutputFormat>) -> Result<OutputFormat, String> {
     match command {
         Command::Feedback(args) => args.resolve_output(output),
@@ -351,7 +383,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 let default_endpoint =
                     default_base_url(std::env::var("MESHY_DCC_GATEWAY_PORT").ok().as_deref());
                 meshy_dcc_lifecycle::application::lifecycle::inspect_active_work(
-                    &gateway_ensure::default_registry_dir(),
+                    &gateway_ensure::default_registry_dir()?,
                     base_url.as_deref().unwrap_or(&default_endpoint),
                     &meshy_dcc_models::CallerFilter {
                         agent_name: agent_name.clone(),
@@ -427,10 +459,16 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             .unwrap_or(&default_endpoint),
     );
     let base_url = endpoint.base_url.clone();
+    // A registry the command names wins, so it runs even when the default
+    // cannot be placed (a relative data root, say).
+    let registry_dir = match explicit_registry_dir(&command) {
+        Some(dir) => dir,
+        None => gateway_ensure::default_registry_dir()?,
+    };
     let control = DccControlPlane::new(
         gateway_target.clone(),
         endpoint.clone(),
-        gateway_ensure::default_registry_dir(),
+        registry_dir,
         require_gateway,
     )
     .with_auto_gateway_enabled(!no_auto_gateway)
@@ -818,7 +856,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             // supplying both --dcc-type and --instance-id can no longer
             // short-circuit the ownership check.
             let owned_operation = crate::application::instance_launch::resolve_owned_operation(
-                &gateway_ensure::default_registry_dir(),
+                &gateway_ensure::default_registry_dir()?,
                 dcc_type.as_deref(),
                 instance_id.as_deref(),
                 operation_id.as_deref(),
@@ -908,7 +946,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 required: require,
                 authorized: yes,
                 dry_run,
-                registry_dir: gateway_ensure::default_registry_dir(),
+                registry_dir: gateway_ensure::default_registry_dir()?,
                 instance_id,
                 invocation: Invocation { start: start_flags },
             };

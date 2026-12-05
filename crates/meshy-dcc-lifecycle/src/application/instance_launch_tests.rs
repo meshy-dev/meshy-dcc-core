@@ -50,7 +50,14 @@ fn host_spawn_rebinds_ui_target_without_losing_launch_context() {
             source: crate::domain::start_instance::LaunchPlanSource::Explicit,
             plan_path: None,
         };
-        let mut child = spawn_host(&plan, "custom-host", &root, "new-operation").unwrap();
+        let mut child = spawn_host(
+            &plan,
+            "custom-host",
+            &root,
+            "new-operation",
+            Path::new("launch-registry"),
+        )
+        .unwrap();
         let pid = child.id().to_string();
         assert!(child.wait().unwrap().success());
         let observed = std::fs::read_to_string(report).unwrap();
@@ -61,7 +68,7 @@ fn host_spawn_rebinds_ui_target_without_losing_launch_context() {
                 "new-operation",
                 root.to_str().unwrap(),
                 "custom-host",
-                "fixture-registry",
+                "launch-registry",
                 "fixture-data",
                 "fixture-catalog",
                 "19866",

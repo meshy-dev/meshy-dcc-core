@@ -11,7 +11,9 @@ use serde_json::{Map, Value, json};
 
 use crate::application::adapter_import::{self, AdapterImportRequest, probe_adapters};
 use crate::application::gateway_profile::{GatewayProfileStore, GatewayTarget};
-use crate::application::{gateway_ctrl, gateway_discovery, gateway_ensure, local_registry};
+use crate::application::{
+    gateway_ctrl, gateway_discovery, gateway_ensure, local_instance, local_registry,
+};
 use crate::domain::rest::Endpoint;
 
 #[derive(Debug, Clone)]
@@ -114,9 +116,10 @@ pub struct DoctorRequest {
 
 pub async fn run_doctor(request: DoctorRequest) -> anyhow::Result<Value> {
     let direct_local = request.gateway_target.is_local() && !request.require_gateway;
-    let registry_dir = request
-        .registry_dir
-        .unwrap_or_else(gateway_ensure::default_registry_dir);
+    let registry_dir = match request.registry_dir {
+        Some(dir) => dir,
+        None => gateway_ensure::default_registry_dir()?,
+    };
     let pidfile = gateway_ctrl::default_pidfile(&registry_dir);
     let gateway_status = gateway_ctrl::gateway_status(&gateway_ctrl::GatewayCtrlArgs {
         host: request.gateway_host.clone(),
@@ -178,6 +181,7 @@ pub async fn run_doctor(request: DoctorRequest) -> anyhow::Result<Value> {
         "local": {
             "registry_dir": registry_dir,
             "inventory": local_inventory,
+            "transition_registry": transition_registry_summary(&registry_dir),
         },
         "adapter_imports": adapter_imports,
         "gateway": {
@@ -191,6 +195,36 @@ pub async fn run_doctor(request: DoctorRequest) -> anyhow::Result<Value> {
         },
         "server_binary": gateway_discovery::diagnose_gateway_bin(request.server_bin.as_ref()),
     }))
+}
+
+/// The registry read alongside `registry_dir` while connectors move off the
+/// temp-dir registry, and how many live instances only it holds. `null` when
+/// `registry_dir` was chosen explicitly.
+fn transition_registry_summary(registry_dir: &std::path::Path) -> Value {
+    let Some(dir) = meshy_dcc_paths::transition_registry_dir(registry_dir) else {
+        return Value::Null;
+    };
+    let instances = local_instance::transition_dcc_entries(registry_dir);
+    let mut summary = json!({
+        "registry_dir": dir,
+        "read_only": true,
+        "live_instances": instances.len(),
+    });
+    if !instances.is_empty() && dir == meshy_dcc_paths::legacy_registry_dir() {
+        let dcc_types: std::collections::BTreeSet<_> = instances
+            .iter()
+            .map(|entry| entry.dcc_type.as_str())
+            .collect();
+        summary["hint"] = json!(format!(
+            "{} running instance(s) ({}) use an older Meshy DCC connector that registers in {}. \
+             They stay visible for now; update the connector in those apps so they register in {}.",
+            instances.len(),
+            dcc_types.into_iter().collect::<Vec<_>>().join(", "),
+            dir.display(),
+            registry_dir.display(),
+        ));
+    }
+    summary
 }
 
 fn direct_control_summary(inventory: &Value) -> Value {

@@ -4,12 +4,13 @@
 //! way. Keep ID matching, `mcp_url`, summaries, and gateway-sentinel filtering
 //! in one place so list/search/call/wait-ready cannot drift.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::SystemTime;
 
 use crate::domain::refusal::{Refusal, RefusalKind};
 use anyhow::Context;
-use meshy_dcc_transport::discovery::file_registry::FileRegistry;
+use meshy_dcc_transport::discovery::file_registry::{FileRegistry, RegistrySnapshot};
 use meshy_dcc_transport::discovery::types::{
     GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry, ServiceStatus, instance_status_from_entry,
 };
@@ -31,6 +32,10 @@ const GATEWAY_GUARDIAN_ACTIVE_METADATA_KEY: &str = "gateway_guardian_active";
 const GATEWAY_GUARDIAN_FAILURES_METADATA_KEY: &str = "gateway_guardian_failures";
 const GATEWAY_GUARDIAN_RESTARTS_METADATA_KEY: &str = "gateway_guardian_restarts";
 
+/// Live DCC rows of `registry_dir`, plus the live rows of its transition
+/// registry ([`meshy_dcc_paths::transition_registry_dir`]) that are not in it.
+/// Dead rows are evicted from `registry_dir` only; the transition registry is
+/// read without writing.
 pub fn live_dcc_entries(registry_dir: &Path) -> anyhow::Result<(Vec<ServiceEntry>, usize)> {
     let registry = FileRegistry::new(registry_dir.to_path_buf()).with_context(|| {
         format!(
@@ -41,6 +46,7 @@ pub fn live_dcc_entries(registry_dir: &Path) -> anyhow::Result<(Vec<ServiceEntry
     let (entries, evicted) = registry
         .read_alive()
         .context("reading live local DCC instances")?;
+    let entries = with_transition_rows(entries, transition_live_rows(registry_dir));
     Ok((dcc_rows(entries), evicted))
 }
 
@@ -56,7 +62,88 @@ pub fn snapshot_dcc_entries(
             registry_dir.display()
         )
     })?;
-    Ok((dcc_rows(snapshot.live), dcc_rows(snapshot.dead)))
+    Ok((
+        dcc_rows(with_transition_rows(
+            snapshot.live,
+            transition_live_rows(registry_dir),
+        )),
+        dcc_rows(snapshot.dead),
+    ))
+}
+
+/// Live DCC rows that only the transition registry of `registry_dir` holds:
+/// instances started by connectors that still register in the other
+/// registry. Empty when `registry_dir` has no transition registry.
+pub fn transition_dcc_entries(registry_dir: &Path) -> Vec<ServiceEntry> {
+    let primary = FileRegistry::read_snapshot(registry_dir)
+        .map(|snapshot| snapshot.live)
+        .unwrap_or_default();
+    let primary_ids: HashSet<_> = primary.iter().map(|entry| entry.instance_id).collect();
+    dcc_rows(
+        transition_live_rows(registry_dir)
+            .into_iter()
+            .filter(|entry| !primary_ids.contains(&entry.instance_id))
+            .collect(),
+    )
+}
+
+/// Live rows of the transition registry of `registry_dir`
+/// ([`meshy_dcc_paths::transition_registry_dir`]), read without writing.
+/// Empty when there is none or it cannot be read: a broken file there must
+/// not break the primary registry.
+pub fn transition_live_rows(registry_dir: &Path) -> Vec<ServiceEntry> {
+    meshy_dcc_paths::transition_registry_dir(registry_dir)
+        .and_then(|dir| transition_snapshot(&dir))
+        .map(|snapshot| snapshot.live)
+        .unwrap_or_default()
+}
+
+/// The rows of the transition registry `dir`, read without writing. `None`
+/// when it does not exist, cannot be read, or its row file is not private to
+/// this user ([`meshy_dcc_paths::read_transition_file`]); the last is logged
+/// once. The rows are parsed from the content read through the checked
+/// handles.
+pub fn transition_snapshot(dir: &Path) -> Option<RegistrySnapshot> {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    if !dir.exists() {
+        return None;
+    }
+    // The file `FileRegistry` keeps its rows in.
+    let rows = dir.join("services.json");
+    match meshy_dcc_paths::read_transition_file(dir, &rows) {
+        Ok(content) => FileRegistry::snapshot_from_str(&rows, &content).ok(),
+        // The registry and the directories down to the file were checked
+        // before the file was found missing.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && dir.exists() => {
+            Some(RegistrySnapshot::default())
+        }
+        Err(error) => {
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                WARNED.call_once(|| {
+                    tracing::warn!(
+                        "ignoring {} of the previous registry: {error}",
+                        rows.display()
+                    );
+                });
+            }
+            None
+        }
+    }
+}
+
+/// Append the `transition` rows whose instance is not already in `primary`:
+/// the primary registry's copy of an instance wins.
+pub fn with_transition_rows(
+    mut primary: Vec<ServiceEntry>,
+    transition: Vec<ServiceEntry>,
+) -> Vec<ServiceEntry> {
+    let known: HashSet<_> = primary.iter().map(|entry| entry.instance_id).collect();
+    primary.extend(
+        transition
+            .into_iter()
+            .filter(|entry| !known.contains(&entry.instance_id)),
+    );
+    primary
 }
 
 /// Drop the gateway sentinel, clear expired leases in memory and sort.

@@ -23,6 +23,7 @@ meshy-dcc-actions.workspace = true
 meshy-dcc-skills.workspace = true
 meshy-dcc-protocols.workspace = true
 meshy-dcc-logging.workspace = true
+meshy-dcc-paths.workspace = true
 meshy-dcc-transport.workspace = true
 meshy-dcc-telemetry = { workspace = true, optional = true }
 meshy-dcc-catalog.workspace = true

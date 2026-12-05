@@ -2,13 +2,14 @@
 
 use std::path::PathBuf;
 
-use crate::domain::env::{ENV_GATEWAY_ADMIN_DB, ENV_REGISTRY_DIR, GATEWAY_ADMIN_SQLITE_FILENAME};
+use crate::domain::env::{ENV_GATEWAY_ADMIN_DB, GATEWAY_ADMIN_SQLITE_FILENAME};
 
 /// Default path: the platform-local persistent Meshy DCC state directory.
 ///
 /// An explicit registry hint is still honored for embedders that intentionally
-/// colocate state. The registry environment variable is only a last-resort
-/// fallback when the platform state directory cannot be resolved.
+/// colocate state. The default registry directory is only a fallback when the
+/// platform state directory cannot be resolved, and a temp directory (never the
+/// shared temp-dir registry) only when neither can.
 #[must_use]
 pub fn default_gateway_admin_sqlite_path(registry_dir: Option<&PathBuf>) -> PathBuf {
     let base = registry_dir
@@ -18,8 +19,8 @@ pub fn default_gateway_admin_sqlite_path(registry_dir: Option<&PathBuf>) -> Path
                 .ok()
                 .map(PathBuf::from)
         })
-        .or_else(|| std::env::var_os(ENV_REGISTRY_DIR).map(PathBuf::from))
-        .unwrap_or_else(|| std::env::temp_dir().join("meshy-dcc-registry"));
+        .or_else(|| meshy_dcc_paths::default_registry_dir().ok())
+        .unwrap_or_else(|| std::env::temp_dir().join(meshy_dcc_paths::APP_NAME));
     base.join(GATEWAY_ADMIN_SQLITE_FILENAME)
 }
 

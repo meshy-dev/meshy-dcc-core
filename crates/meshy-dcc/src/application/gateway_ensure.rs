@@ -68,6 +68,7 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
             .await
             .is_none()
     {
+        server_update::note_previous_registry_gateway(args);
         return Ok(ensure_result(
             args,
             true,
@@ -86,6 +87,7 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
             if ensure::gateway_health_ok(&args.host, args.port).await
                 && !server_update::restart_left_behind_gateway(args, replacement_executable).await?
             {
+                server_update::note_previous_registry_gateway(args);
                 return Ok(ensure_result(
                     args,
                     true,
@@ -251,8 +253,8 @@ fn apply_staged_server_update(exe: &GatewayExecutable) {
 // ── Re-exports for convenience ──────────────────────────────────────────────
 
 pub use ensure::{
-    default_registry_dir, gateway_health_ok, is_process_alive, read_pid_from_pidfile,
-    remove_pidfile, stop_process,
+    default_registry_dir, gateway_health_ok, is_process_alive, listener_pids_on_port,
+    read_pid_from_pidfile, remove_pidfile, stop_process,
 };
 
 #[cfg(test)]
@@ -273,7 +275,7 @@ mod tests {
 
     #[test]
     fn test_default_registry_dir_is_not_empty() {
-        let dir = default_registry_dir();
+        let dir = default_registry_dir().unwrap();
         assert!(!dir.as_os_str().is_empty());
         assert!(dir.is_absolute());
     }

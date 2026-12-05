@@ -22,6 +22,7 @@ meshy-dcc-cloud.workspace = true
 meshy-dcc-attestation.workspace = true
 meshy-dcc-gateway.workspace = true
 meshy-dcc-gateway-ensure.workspace = true
+meshy-dcc-paths.workspace = true
 meshy-dcc-jsonrpc.workspace = true
 meshy-dcc-logging.workspace = true
 meshy-dcc-http-server.workspace = true

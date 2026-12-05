@@ -9,6 +9,30 @@ one version line.
 
 - The bundled `polyhaven-assets` skill can search Poly Haven, list available
   files, and download CC0 HDRIs, textures, and models.
+- While connectors move to the new registry location (see Fixed), the CLI
+  and gateway also read the temp-dir registry earlier releases used
+  (`$TMPDIR/meshy-dcc-registry`) and never write to it: instances, launch
+  plans, `start-instance` records, stop markers and the gateway pidfile and
+  sentinel. The new registry's copy of an instance wins, and an unreadable
+  record in the old registry is skipped. The old registry is read only when it
+  belongs to the current user: on Unix the directory and each file read from
+  it must be owned by the current user and not writable by the group or
+  others; on Windows it must be under the user's profile. Otherwise it is
+  ignored with a warning. On Unix each file there is opened one directory at
+  a time without following symlinks below the registry, checked through the
+  open handle and read from it, so a launch plan is never checked at one path
+  and then opened again. `doctor` shows how many running instances still
+  register there, with a hint to update their connector.
+- When the CLI reuses a gateway an earlier release started, which reads only
+  the old registry, it leaves that gateway running and says that hosts started
+  now appear in `meshy-dcc list` only after `meshy-dcc gateway restart`. Its
+  JSON output includes `gateway_restart_pending` with reason
+  `legacy_registry_gateway`. Gateways of this release mark their sentinel with
+  `registry_transition_reads`, so one started with the old registry as its
+  own is not mistaken for an earlier one.
+- `acquire_dcc_instance` and `release_dcc_instance` answer
+  `instance_in_previous_registry` for an instance only the old registry
+  lists, which the gateway reads but does not lease.
 
 ### Changed
 
@@ -16,6 +40,19 @@ one version line.
 
 ### Fixed
 
+- The instance registry no longer lives in the temp directory, which differs
+  between an agent's shell and a desktop-launched app, so the CLI could miss a
+  running app. Without `MESHY_DCC_REGISTRY_DIR`, the CLI, gateway, server,
+  sidecar and Python runtime all use `$MESHY_DCC_DATA_DIR/registry`, else
+  `~/.meshy-dcc/registry`; a relative home or data root is refused with an
+  error that names `MESHY_DCC_REGISTRY_DIR`. `start-instance` passes its
+  registry to the host as `MESHY_DCC_REGISTRY_DIR`, so connectors built on
+  older releases register where the CLI waits.
+- `doctor` and the `gateway` commands use their `--registry-dir` (and the
+  gateway daemon `MESHY_DCC_REGISTRY_DIR`) even when the default registry
+  cannot be placed.
+- `gateway stop` and `restart` stop a gateway found through the old registry
+  only when its process listens on the gateway port.
 - Status and diagnostic commands leave staged updates in place, including
   when they start a CLI helper or gateway. A later command that needs the
   gateway can restart it to pick up the update when no hosts are live or

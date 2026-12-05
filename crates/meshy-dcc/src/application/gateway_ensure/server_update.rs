@@ -5,12 +5,20 @@
 //! first command that acts restarts it when it is idle, and the restart brings
 //! the update. A busy gateway is left alone and the command only says that an
 //! update is waiting.
+//!
+//! A gateway that a release before the user registry started reads only the
+//! previous registry, so a host registered in the user registry stays out of
+//! its list. It is left running too; the command says that such hosts appear
+//! once it restarts.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use meshy_dcc_transport::discovery::file_registry::{FileRegistry, probe_sentinel_lock};
+use meshy_dcc_lifecycle::application::local_instance::transition_snapshot;
+use meshy_dcc_transport::discovery::file_registry::{
+    FileRegistry, RegistrySnapshot, probe_sentinel_lock,
+};
 use meshy_dcc_transport::discovery::types::GATEWAY_SENTINEL_DCC_TYPE;
 use serde_json::{Value, json};
 
@@ -111,6 +119,73 @@ pub(super) async fn restart_left_behind_gateway(
     Ok(true)
 }
 
+/// Note the gateway at `args`' endpoint when a release before the user
+/// registry started it: its sentinel is only in the previous registry and does
+/// not say that it reads the user registry too, so hosts registered in
+/// `args.registry_dir` stay out of its list until it restarts. It keeps
+/// running; restarting it is the user's call.
+pub(super) fn note_previous_registry_gateway(args: &EnsureGatewayArgs) {
+    let Some(previous) = previous_registry(&args.registry_dir) else {
+        return;
+    };
+    let Some(pid) = previous_registry_gateway(args, &previous) else {
+        return;
+    };
+    let (notice, message) = previous_registry_notice(pid, &previous);
+    if NOTICE.set(notice).is_ok() {
+        eprintln!("info: {message}");
+    }
+}
+
+/// The legacy temp-dir registry read alongside `registry_dir`, when it is
+/// read (see [`meshy_dcc_paths::transition_registry_dir`]).
+fn previous_registry(registry_dir: &Path) -> Option<PathBuf> {
+    meshy_dcc_paths::transition_registry_dir(registry_dir)
+        .filter(|dir| *dir == meshy_dcc_paths::legacy_registry_dir())
+}
+
+/// The pid of the gateway at `args`' endpoint when only the `previous`
+/// registry holds its sentinel and the sentinel lacks the
+/// `registry_transition_reads` marker that gateways reading both registries
+/// set.
+fn previous_registry_gateway(args: &EnsureGatewayArgs, previous: &Path) -> Option<u32> {
+    let own = FileRegistry::read_snapshot(&args.registry_dir).ok()?;
+    if !sentinel_pids(&own, args).is_empty() {
+        return None;
+    }
+    let mut theirs = transition_snapshot(previous)?;
+    theirs.live.retain(|entry| {
+        entry
+            .metadata
+            .get("registry_transition_reads")
+            .is_none_or(|value| value != "1")
+    });
+    match sentinel_pids(&theirs, args).as_slice() {
+        [pid] => Some(*pid),
+        _ => None,
+    }
+}
+
+/// The `gateway_restart_pending` notice and the message for the gateway `pid`
+/// of the `previous` registry.
+fn previous_registry_notice(pid: u32, previous: &Path) -> (Value, String) {
+    let message = format!(
+        "the running gateway (pid {pid}) was started by an earlier release and reads only the \
+         previous registry {}. Hosts started now appear in `meshy-dcc list` only after it \
+         restarts; run `{RESTART_COMMAND}`",
+        previous.display()
+    );
+    let notice = json!({
+        "status": "pending_restart",
+        "reason": "legacy_registry_gateway",
+        "pid": pid,
+        "previous_registry": previous,
+        "restart_command": RESTART_COMMAND,
+        "message": message,
+    });
+    (notice, message)
+}
+
 fn waiting(binary: &str, reason: &str) -> bool {
     if NOTICE
         .set(json!({
@@ -130,17 +205,29 @@ fn waiting(binary: &str, reason: &str) -> bool {
 /// goes with the process, so a PID the system has since given to another
 /// program does not pass.
 fn holds_gateway_sentinel(args: &EnsureGatewayArgs, pid: u32) -> bool {
-    FileRegistry::read_snapshot(&args.registry_dir).is_ok_and(|snapshot| {
-        snapshot.live.iter().any(|entry| {
+    FileRegistry::read_snapshot(&args.registry_dir)
+        .is_ok_and(|snapshot| sentinel_pids(&snapshot, args).contains(&pid))
+}
+
+/// Pids of the live gateway sentinels in `snapshot` for `args`' endpoint
+/// whose lock is still held.
+fn sentinel_pids(snapshot: &RegistrySnapshot, args: &EnsureGatewayArgs) -> Vec<u32> {
+    let mut pids: Vec<u32> = snapshot
+        .live
+        .iter()
+        .filter(|entry| {
             entry.dcc_type == GATEWAY_SENTINEL_DCC_TYPE
                 && gateway_sentinel_targets(entry, &args.host, args.port)
-                && gateway_sentinel_pid(entry) == Some(pid)
                 && entry
                     .sentinel_path
                     .as_deref()
                     .is_some_and(|path| probe_sentinel_lock(path).is_ok_and(|held| held))
         })
-    })
+        .filter_map(gateway_sentinel_pid)
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
 }
 
 /// A restart of the gateway at `executable` runs this very CLI, and the
@@ -303,6 +390,205 @@ mod tests {
                 "registry_backend={registry_backend}, activity={activity_details}"
             );
         }
+    }
+
+    #[test]
+    fn the_previous_registry_notice_names_the_reason_and_the_restart() {
+        let (notice, message) = previous_registry_notice(42, Path::new("/tmp/meshy-dcc-registry"));
+        assert_eq!(notice["status"], "pending_restart");
+        assert_eq!(notice["reason"], "legacy_registry_gateway");
+        assert_eq!(notice["restart_command"], RESTART_COMMAND);
+        assert_eq!(notice["pid"], 42);
+        for part in ["meshy-dcc gateway restart", "meshy-dcc list", "pid 42"] {
+            assert!(message.contains(part), "{message}");
+        }
+    }
+
+    #[cfg(unix)]
+    fn sentinel_row(port: u16, pid: u32) -> meshy_dcc_transport::discovery::types::ServiceEntry {
+        let mut sentinel = meshy_dcc_transport::discovery::types::ServiceEntry::new(
+            GATEWAY_SENTINEL_DCC_TYPE,
+            "127.0.0.1",
+            port,
+        );
+        sentinel.metadata.insert(
+            "gateway_health_url".into(),
+            format!("http://127.0.0.1:{port}/health"),
+        );
+        sentinel
+            .metadata
+            .insert("gateway_process_pid".into(), pid.to_string());
+        sentinel
+    }
+
+    /// A gateway of this release started with the previous registry as its
+    /// own also reads the user registry: its sentinel says so, and it is not
+    /// taken for a gateway of an earlier release.
+    #[cfg(unix)]
+    #[test]
+    fn a_gateway_that_reads_both_registries_is_not_noted() {
+        let primary = tempfile::tempdir().unwrap();
+        let legacy = tempfile::tempdir().unwrap();
+        let port = 19_999;
+        let pid = std::process::id();
+        let args = EnsureGatewayArgs {
+            host: "127.0.0.1".into(),
+            port,
+            name: None,
+            registry_dir: primary.path().into(),
+            remote_host: "127.0.0.1".into(),
+            remote_port: 0,
+            gateway_idle_timeout_secs: 0,
+            gateway_bin: None,
+            wait_timeout_secs: 0,
+            allow_staged_restart: true,
+            pidfile: None,
+        };
+        let registry = FileRegistry::new(legacy.path()).unwrap();
+        let mut current = sentinel_row(port, pid);
+        current
+            .metadata
+            .insert("registry_transition_reads".into(), "1".into());
+        registry.register(current).unwrap();
+        assert_eq!(previous_registry_gateway(&args, legacy.path()), None);
+
+        // Without the marker it is a gateway of an earlier release.
+        let older = tempfile::tempdir().unwrap();
+        let older_registry = FileRegistry::new(older.path()).unwrap();
+        older_registry.register(sentinel_row(port, pid)).unwrap();
+        assert_eq!(previous_registry_gateway(&args, older.path()), Some(pid));
+    }
+
+    /// An idle or busy gateway of the previous registry keeps running when the
+    /// CLI ensures the gateway; the command only notes it. Runs in a child
+    /// process whose home and temp directory point into a sandbox, against a
+    /// stand-in gateway that a grandchild process serves.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_previous_registry_gateway_is_noted_and_left_running() {
+        const ROLE: &str = "MESHY_DCC_TEST_PREVIOUS_GATEWAY_ROLE";
+        const PORT_FILE: &str = "MESHY_DCC_TEST_PREVIOUS_GATEWAY_PORT_FILE";
+        const NAME: &str = "application::gateway_ensure::server_update::tests::a_previous_registry_gateway_is_noted_and_left_running";
+        let child = |role: &str| {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", NAME, "--nocapture"])
+                .env(ROLE, role);
+            command
+        };
+        match std::env::var(ROLE).as_deref() {
+            Ok("gateway") => {
+                use axum::{Json, Router, routing::get};
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let legacy =
+                    FileRegistry::new(std::env::temp_dir().join("meshy-dcc-registry")).unwrap();
+                legacy
+                    .register(sentinel_row(port, std::process::id()))
+                    .unwrap();
+                // An earlier release reports no pending_admin_writes.
+                let router = Router::new()
+                    .route("/health", get(|| async { "ok" }))
+                    .route(
+                        "/v1/instances",
+                        get(|| async { Json(json!({"total": 0, "instances": []})) }),
+                    )
+                    .route(
+                        "/v1/activity",
+                        get(|| async { Json(json!({"state": "idle"})) }),
+                    );
+                std::fs::write(std::env::var(PORT_FILE).unwrap(), port.to_string()).unwrap();
+                axum::serve(listener, router).await.unwrap();
+                drop(legacy);
+                return;
+            }
+            Ok("cli") => {
+                let port_file = std::env::temp_dir().join("gateway.port");
+                let mut gateway = child("gateway")
+                    .env(PORT_FILE, &port_file)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let deadline = Instant::now() + Duration::from_secs(60);
+                let port = loop {
+                    if let Some(port) = std::fs::read_to_string(&port_file)
+                        .ok()
+                        .and_then(|raw| raw.parse::<u16>().ok())
+                    {
+                        break port;
+                    }
+                    assert!(Instant::now() < deadline, "stand-in gateway did not start");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                };
+                let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+                let args = EnsureGatewayArgs {
+                    host: "127.0.0.1".into(),
+                    port,
+                    name: None,
+                    registry_dir: home.join(".meshy-dcc").join("registry"),
+                    remote_host: "127.0.0.1".into(),
+                    remote_port: 0,
+                    gateway_idle_timeout_secs: 0,
+                    // Nothing could replace the gateway.
+                    gateway_bin: Some(std::env::temp_dir().join("missing-meshy-dcc-server")),
+                    wait_timeout_secs: 1,
+                    allow_staged_restart: true,
+                    pidfile: None,
+                };
+                let legacy =
+                    FileRegistry::new(std::env::temp_dir().join("meshy-dcc-registry")).unwrap();
+                for busy in [false, true] {
+                    if busy {
+                        legacy
+                            .register(meshy_dcc_transport::discovery::types::ServiceEntry::new(
+                                "blender",
+                                "127.0.0.1",
+                                1,
+                            ))
+                            .unwrap();
+                    }
+                    let ensured = super::super::ensure_gateway_running(&args).await;
+                    let alive = gateway.try_wait().unwrap().is_none();
+                    let ensured = ensured.unwrap_or_else(|error| {
+                        panic!("busy={busy}: {error:#} (gateway alive: {alive})")
+                    });
+                    assert!(ensured.already_running, "busy={busy}");
+                    assert!(alive, "busy={busy}: the gateway was stopped");
+                    assert!(ensure::gateway_health_ok("127.0.0.1", port).await);
+                }
+                let notice = pending_server_update_notice().expect("a restart notice");
+                assert_eq!(notice["reason"], "legacy_registry_gateway", "{notice}");
+                assert_eq!(notice["restart_command"], RESTART_COMMAND, "{notice}");
+                let _ = gateway.kill();
+                let _ = gateway.wait();
+                return;
+            }
+            _ => {}
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let temp = root.path().join("tmp");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&temp).unwrap();
+        let output = child("cli")
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("TMPDIR", &temp)
+            .env("TMP", &temp)
+            .env("TEMP", &temp)
+            .env_remove("MESHY_DCC_REGISTRY_DIR")
+            .env_remove("MESHY_DCC_DATA_DIR")
+            .env_remove("MESHY_DCC_GATEWAY_BIN")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "child failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
