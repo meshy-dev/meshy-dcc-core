@@ -503,7 +503,7 @@ entries:
     dcc: ["openusd"]
     url: "https://www.meshy.ai"
     tags: ["adapter", "meshy", "openusd"]
-    version: "0.1.1"
+    version: "0.1.2"
     maintainer: "Meshy"
     policy:
       installation: available
@@ -511,13 +511,13 @@ entries:
       type: host-package
       platforms:
         macos-arm64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/openusd/v0-1-1/meshy-dcc-openusd-macos-arm64.zip"
-          sha256: "155734b9bf115a2900846f63ad03ac683136a4b0d11c5fba3a3f45f4b03c54a5"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/openusd/v0-1-1/meshy-dcc-openusd-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/openusd-v0.1.1/meshy-dcc-openusd-macos-arm64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/openusd/v0-1-2/meshy-dcc-openusd-macos-arm64.zip"
+          sha256: "b50a5efd4d4a9ca9e4fcfb0bf4ea66655c11e9ffad56da3cfbeee5f6ef4d81b8"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/openusd/v0-1-2/meshy-dcc-openusd-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/openusd-v0.1.2/meshy-dcc-openusd-macos-arm64.zip"]
         windows-x86_64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/openusd/v0-1-1/meshy-dcc-openusd-windows-x64.zip"
-          sha256: "b2536c41d5c82a599291dc8daa9797108166eb2a1d19dc9ac71d632ef8a60ec6"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/openusd/v0-1-1/meshy-dcc-openusd-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/openusd-v0.1.1/meshy-dcc-openusd-windows-x64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/openusd/v0-1-2/meshy-dcc-openusd-windows-x64.zip"
+          sha256: "ce1e814996034e8d5fcf05e3fbcb8a811edf22575c0d47a5b1bf5d34bc16726d"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/openusd/v0-1-2/meshy-dcc-openusd-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/openusd-v0.1.2/meshy-dcc-openusd-windows-x64.zip"]
           host:
             extract: true
             project_steps:
