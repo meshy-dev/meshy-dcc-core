@@ -27,7 +27,6 @@ meshy-dcc-skill-rest = { workspace = true }
 # feature gates below so the default wheel path pulls in neither the Vite
 # admin bundle nor the Prometheus exporter (issue #2182).
 meshy-dcc-gateway = { workspace = true, optional = true }
-meshy-dcc-webapp-bridge = { workspace = true, optional = true }
 meshy-dcc-models = { workspace = true }
 meshy-dcc-skills = { workspace = true }
 meshy-dcc-pybridge = { workspace = true, optional = true }
@@ -114,9 +113,6 @@ auto-gateway = ["dep:meshy-dcc-gateway"]
 # path does NOT enable this, so the Vite admin bundle stays out of the
 # default wheel.
 admin = ["meshy-dcc-gateway?/admin"]
-# Serve the Meshy website's Send To entry point (`/webapp/v1`) on a gateway
-# this server wins. Off by default and in the wheel.
-webapp-import = ["auto-gateway", "dep:meshy-dcc-webapp-bridge"]
 # Forward gateway SQLite persistence (bundled `rusqlite`) when the gateway
 # is present. Opt-in only (issue #2182).
 admin-persist-sqlite = ["meshy-dcc-gateway?/admin-persist-sqlite"]

@@ -3355,7 +3355,6 @@ dependencies = [
  "meshy-dcc-skills",
  "meshy-dcc-telemetry",
  "meshy-dcc-transport",
- "meshy-dcc-webapp-bridge",
  "meshy-dcc-workflow",
  "parking_lot",
  "pin-project-lite",

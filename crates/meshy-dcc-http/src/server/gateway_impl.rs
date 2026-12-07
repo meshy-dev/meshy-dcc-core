@@ -14,9 +14,6 @@ pub(crate) async fn start_gateway_runner(
     if config.gateway.gateway_port == 0 {
         return None;
     }
-    #[cfg(feature = "webapp-import")]
-    meshy_dcc_webapp_bridge::register();
-
     let gateway_config = GatewayConfig {
         host: config.server.host.to_string(),
         gateway_port: config.gateway.gateway_port,
