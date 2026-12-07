@@ -528,9 +528,11 @@ export async function resolveCloudDownload(body: {
   return postJson('/cloud/library/resolve-download', body, 30_000);
 }
 
-/// The gateway's import routes for this page (`/admin/api/imports/*`). They
-/// answer only this page on this computer and work whether or not imports from
-/// the Meshy website are turned on.
+/**
+ * The gateway's import routes for this page (`/admin/api/imports/*`). They
+ * answer only this page on this computer and work whether or not imports from
+ * the Meshy website are turned on.
+ */
 const IMPORTS_PATH = '/imports';
 
 export async function fetchImportTargets(): Promise<ImportTargetsResponse> {
