@@ -21,11 +21,13 @@ _SHARED_THIRD_PARTY = {
 }
 _DEFAULT_FEATURE_EXCEPTIONS = {
     ("meshy-dcc", "meshy-dcc-sidecar"),
+    ("meshy-dcc-gateway", "meshy-dcc-cloud"),
     ("meshy-dcc-gateway", "meshy-dcc-db"),
     ("meshy-dcc-gateway", "meshy-dcc-skills"),
     ("meshy-dcc-gateway-admin", "meshy-dcc-db"),
     ("meshy-dcc-server", "meshy-dcc-http"),
     ("meshy-dcc-server", "meshy-dcc-sidecar"),
+    ("meshy-dcc-webapp-bridge", "meshy-dcc-gateway"),
 }
 
 
