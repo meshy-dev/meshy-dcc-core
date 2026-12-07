@@ -31,8 +31,9 @@ meshy-dcc-telemetry = { workspace = true, optional = true }
 meshy-dcc-skill-rest = { workspace = true }
 meshy-dcc-skills = { path = "../meshy-dcc-skills", default-features = false }
 meshy-dcc-catalog = { workspace = true }
-# Asset download and archive staging come in only with the `import` feature.
-meshy-dcc-cloud = { path = "../meshy-dcc-cloud", default-features = false }
+# Only with the `import` feature, which `admin` turns on: asset download,
+# archive staging and the shared import parameter checks.
+meshy-dcc-cloud = { path = "../meshy-dcc-cloud", default-features = false, optional = true }
 meshy-dcc-marketplace = { workspace = true }
 meshy-dcc-updater = { workspace = true }
 meshy-dcc-workflow = { workspace = true }
@@ -93,7 +94,7 @@ default = []
 admin = ["meshy-dcc-gateway-admin/embed", "import"]
 # The import service (`gateway::import`): Meshy CDN download, archive staging
 # and import jobs on live DCC instances. The management API needs it.
-import = ["meshy-dcc-cloud/asset-transfer"]
+import = ["dep:meshy-dcc-cloud", "meshy-dcc-cloud/asset-transfer"]
 # Test helpers for other crates: the import routes' contract fixture.
 test-support = ["import", "meshy-dcc-cloud/test-support", "dep:zip"]
 admin-persist-sqlite = ["admin", "meshy-dcc-gateway-admin/persist-sqlite"]

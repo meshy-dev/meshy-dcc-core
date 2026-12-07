@@ -33,7 +33,7 @@ zip = { version = "9.5", default-features = false, features = ["deflate-flate2"]
 
 [features]
 # The gateway turns this off (`default-features = false`) and back on only with
-# its `import` feature, so an embedder without imports carries no zip support.
+# its `import` feature; without `asset-transfer` this crate adds no zip support.
 default = ["asset-transfer"]
 # Allowlisted CDN asset download, SHA-256 and safe archive staging (`asset`).
 asset-transfer = ["dep:futures-util", "dep:tempfile", "dep:zip", "tokio/fs"]
