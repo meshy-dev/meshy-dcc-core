@@ -100,7 +100,7 @@ pub fn build_gateway_router_with_admin(
                 .register_activity_probe(std::sync::Arc::new(move || pending.has_unconfirmed()));
             state
                 .ingress
-                .register_activity_probe(admin.imports.activity_probe());
+                .register_activity_probe(admin.imports().activity_probe());
         }
     }
     let ingress = state.ingress.clone();

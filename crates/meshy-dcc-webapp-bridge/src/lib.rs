@@ -32,7 +32,8 @@ use serde::{Deserialize, Serialize};
 use tower_http::limit::RequestBodyLimitLayer;
 
 use meshy_dcc_gateway::import::{
-    IMPORT_PROTOCOL_VERSION, ImportErrorResponse, ImportGate, ImportService, import_routes,
+    IMPORT_PROTOCOL_VERSION, ImportErrorResponse, ImportGate, ImportService, import_body_limit,
+    import_routes,
 };
 use meshy_dcc_gateway::{
     ExtensionContext, GatewayInfo, LoopbackExtension, register_loopback_extension,
@@ -55,9 +56,6 @@ pub const IMPORT_NOT_ENABLED_MESSAGE: &str = "Importing from the Meshy website i
 
 /// Default gateway port; serving on another one means the default was taken.
 const DEFAULT_GATEWAY_PORT: u16 = 19765;
-
-/// Largest JSON control payload accepted on `/webapp/v1/*` (1 MiB).
-const WEBAPP_JSON_BODY_LIMIT: usize = 1024 * 1024;
 
 /// Whether [`WEBAPP_IMPORT_ENV`] turns website imports on.
 #[must_use]
@@ -133,14 +131,13 @@ impl LoopbackExtension for WebappBridge {
             import_enabled: self.import_enabled,
             ui_url: service.ui_url(),
         };
-        let limit = context
-            .body_max_bytes()
-            .clamp(16 * 1024, WEBAPP_JSON_BODY_LIMIT);
         Router::new()
             .route("/status", routing::get(handle_status))
             .with_state(status)
             .merge(import_routes(service, WEBAPP_MOUNT_PREFIX, gate))
-            .layer(RequestBodyLimitLayer::new(limit))
+            .layer(RequestBodyLimitLayer::new(import_body_limit(
+                context.body_max_bytes(),
+            )))
             .layer(middleware::from_fn_with_state(
                 context.clone(),
                 cors::webapp_origin_cors_middleware,

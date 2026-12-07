@@ -8,6 +8,7 @@ use axum::http::Method;
 use axum::middleware::{self, Next, from_fn};
 use axum::response::Response;
 use axum::{Router, routing};
+use tower_http::limit::RequestBodyLimitLayer;
 
 use crate::gateway::http_limits::GatewayIngressState;
 
@@ -202,11 +203,16 @@ pub fn build_admin_router(state: AdminState) -> Router {
         .nest(
             "/api/imports",
             crate::gateway::import::import_routes(
-                state.imports.clone(),
+                state.imports().clone(),
                 ADMIN_IMPORTS_SURFACE,
                 None,
             )
-            .route_layer(from_fn(own_page_only)),
+            .route_layer(from_fn(own_page_only))
+            .layer(RequestBodyLimitLayer::new(
+                crate::gateway::import::import_body_limit(
+                    state.gateway.ingress.limits().body_max_bytes,
+                ),
+            )),
         )
         .route_layer(axum::middleware::from_fn(local_only));
     Router::new()

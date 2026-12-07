@@ -136,6 +136,33 @@ async fn webapp_v1_switch_and_status_match_the_golden_contract() {
 }
 
 #[tokio::test]
+async fn webapp_import_bodies_over_one_mebibyte_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let gs = gateway_state(dir.path());
+    let app = loopback_router(&gs, WebappBridge::new(true));
+    let limit = meshy_dcc_gateway::import::IMPORT_JSON_BODY_LIMIT;
+    for (size, expected) in [
+        (limit, StatusCode::BAD_REQUEST),
+        (limit + 1, StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        // `{"pad":"…"}`: valid JSON that fails validation before any download.
+        let body = format!(r#"{{"pad":"{}"}}"#, "x".repeat(size - 10));
+        assert_eq!(body.len(), size);
+        let mut request = browser(
+            Method::POST,
+            "/webapp/v1/import",
+            "https://www.meshy.ai",
+            &body,
+        );
+        request
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, size.into());
+        let (status, _, _) = read(&app, request).await;
+        assert_eq!(status, expected, "{size} bytes");
+    }
+}
+
+#[tokio::test]
 async fn webapp_routes_answer_only_on_the_loopback_listener() {
     let dir = tempfile::tempdir().unwrap();
     let gs = gateway_state(dir.path());

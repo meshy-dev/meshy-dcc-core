@@ -25,7 +25,7 @@ mod tests;
 pub mod types;
 
 pub use host::{GatewayImportHost, HostError, ImportHost, IndexedTool, InstalledHostsProvider};
-pub use http::{ImportGate, import_routes};
+pub use http::{IMPORT_JSON_BODY_LIMIT, ImportGate, import_body_limit, import_routes};
 pub use service::{ImportRejection, ImportService};
 pub use types::*;
 

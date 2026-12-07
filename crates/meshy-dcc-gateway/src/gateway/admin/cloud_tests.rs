@@ -150,7 +150,7 @@ mod tests {
         assert_eq!(body["error"], "local_only");
 
         let (status, body) = send_json(
-            router,
+            router.clone(),
             remote_peer(),
             Method::POST,
             "/api/pending-imports",
@@ -163,6 +163,14 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(body["error"], "local_only");
+
+        // A peer on the LAN listener cannot start or resolve an import.
+        for (method, uri, body) in import_routes() {
+            let (status, body) =
+                send_json(router.clone(), remote_peer(), method.clone(), uri, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+            assert_eq!(body["error"], "local_only", "{method} {uri}");
+        }
     }
 
     #[tokio::test]
@@ -300,6 +308,24 @@ mod tests {
                 Method::POST,
                 "/api/cloud/auth/login",
                 Some(json!({"region": "nowhere"})),
+            ),
+        ]
+        .into_iter()
+        .chain(import_routes())
+        .collect()
+    }
+
+    /// The import routes. An accepted request stops at validation or at the
+    /// unknown job, before any download.
+    fn import_routes() -> Vec<(Method, &'static str, Option<Value>)> {
+        vec![
+            (Method::GET, "/api/imports/targets", None),
+            (Method::POST, "/api/imports/import", Some(json!({}))),
+            (Method::GET, "/api/imports/jobs/job-1", None),
+            (
+                Method::POST,
+                "/api/imports/jobs/job-1/resolve",
+                Some(json!({"conflict_policy": "close_and_new"})),
             ),
         ]
     }

@@ -59,50 +59,126 @@ mod admin_surface {
         let dir = tempfile::tempdir().unwrap();
         let gs = gateway_state(dir.path());
         let app = build_gateway_router_with_admin(gs.clone(), Some(AdminState::new(gs)), "/admin");
-        let request = |peer: [u8; 4], headers: &[(&str, &str)]| {
-            let mut builder = Request::builder()
-                .uri("/admin/api/imports/targets")
-                .header(header::HOST, "127.0.0.1:19765");
+        // Requests that reach a handler stop at validation or the unknown job.
+        let routes = [
+            ("GET", "/admin/api/imports/targets", None),
+            ("POST", "/admin/api/imports/import", Some("{}")),
+            ("GET", "/admin/api/imports/jobs/job-1", None),
+            (
+                "POST",
+                "/admin/api/imports/jobs/job-1/resolve",
+                Some(r#"{"conflict_policy":"close_and_new"}"#),
+            ),
+        ];
+        let send = |route: (&str, &str, Option<&str>), peer: [u8; 4], headers: &[(&str, &str)]| {
+            let (method, uri, body) = route;
+            let mut builder = Request::builder().method(method).uri(uri);
+            if !headers.iter().any(|(name, _)| *name == "host") {
+                builder = builder.header(header::HOST, "127.0.0.1:19765");
+            }
             for (name, value) in headers {
                 builder = builder.header(*name, *value);
             }
-            let mut request = builder.body(Body::empty()).unwrap();
+            let body = match body {
+                Some(json) => {
+                    builder = builder.header(header::CONTENT_TYPE, "application/json");
+                    Body::from(json.to_owned())
+                }
+                None => Body::empty(),
+            };
+            let mut request = builder.body(body).unwrap();
             request
                 .extensions_mut()
                 .insert(ConnectInfo(SocketAddr::from((peer, 50_000))));
-            request
-        };
-        let status = |request: Request<Body>| {
             let app = app.clone();
-            async move { app.oneshot(request).await.unwrap().status() }
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                (
+                    status,
+                    body["error"].as_str().unwrap_or_default().to_string(),
+                )
+            }
         };
 
         // The CLI (no Origin, no Sec-Fetch-Site) and the page itself.
-        assert_eq!(status(request([127, 0, 0, 1], &[])).await, StatusCode::OK);
+        let targets = routes[0];
+        assert_eq!(send(targets, [127, 0, 0, 1], &[]).await.0, StatusCode::OK);
         assert_eq!(
-            status(request(
+            send(
+                targets,
                 [127, 0, 0, 1],
                 &[("sec-fetch-site", "same-origin")]
-            ))
-            .await,
+            )
+            .await
+            .0,
             StatusCode::OK
         );
-        // A peer on the network, the Meshy website, another local page.
-        assert_eq!(
-            status(request([192, 168, 1, 50], &[])).await,
-            StatusCode::FORBIDDEN
-        );
-        for origin in ["https://www.meshy.ai", "http://localhost:3000"] {
+
+        for route in routes {
+            let (method, uri, _) = route;
+            // A peer on the network, as the LAN listener sees it.
             assert_eq!(
-                status(request([127, 0, 0, 1], &[("origin", origin)])).await,
-                StatusCode::FORBIDDEN,
-                "{origin}"
+                send(route, [192, 168, 1, 50], &[]).await,
+                (StatusCode::FORBIDDEN, "local_only".to_string()),
+                "{method} {uri}"
             );
+            let refused: [&[(&str, &str)]; 5] = [
+                // The Meshy website and another local page.
+                &[("origin", "https://www.meshy.ai")],
+                &[("origin", "http://localhost:3000")],
+                &[("sec-fetch-site", "cross-site")],
+                // A name that reaches this gateway only by DNS rebinding.
+                &[
+                    ("host", "rebind.example:19765"),
+                    ("origin", "http://rebind.example:19765"),
+                ],
+                &[
+                    ("host", "rebind.example:19765"),
+                    ("sec-fetch-site", "same-origin"),
+                ],
+            ];
+            for headers in refused {
+                assert_eq!(
+                    send(route, [127, 0, 0, 1], headers).await,
+                    (StatusCode::FORBIDDEN, "origin_not_allowed".to_string()),
+                    "{method} {uri} {headers:?}"
+                );
+            }
         }
-        assert_eq!(
-            status(request([127, 0, 0, 1], &[("sec-fetch-site", "cross-site")])).await,
-            StatusCode::FORBIDDEN
-        );
+    }
+
+    /// The same body limit as the website's `/webapp/v1/import`, not the
+    /// framework's 2 MiB default.
+    #[tokio::test]
+    async fn admin_import_bodies_over_one_mebibyte_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let gs = gateway_state(dir.path());
+        let app = build_gateway_router_with_admin(gs.clone(), Some(AdminState::new(gs)), "/admin");
+        let limit = crate::gateway::import::IMPORT_JSON_BODY_LIMIT;
+        for (size, expected) in [
+            (limit, StatusCode::BAD_REQUEST),
+            (limit + 1, StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            // `{"pad":"…"}`: valid JSON that fails validation before any download.
+            let body = format!(r#"{{"pad":"{}"}}"#, "x".repeat(size - 10));
+            assert_eq!(body.len(), size);
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/admin/api/imports/import")
+                .header(header::HOST, "127.0.0.1:19765")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_LENGTH, size)
+                .body(Body::from(body))
+                .unwrap();
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50_000))));
+            let status = app.clone().oneshot(request).await.unwrap().status();
+            assert_eq!(status, expected, "{size} bytes");
+        }
     }
 
     #[tokio::test]
@@ -117,7 +193,7 @@ mod admin_surface {
         let dir = tempfile::tempdir().unwrap();
         let gs = gateway_state(dir.path());
         let admin = AdminState::new(gs.clone());
-        let jobs = admin.imports.jobs().clone();
+        let jobs = admin.imports().jobs().clone();
         let pending = admin.pending_imports.clone();
         let app = build_gateway_router_with_admin(gs, Some(admin), "/admin");
         assert_eq!(assert_activity_parity(&app, false).await["state"], "idle");

@@ -15,6 +15,17 @@ use serde_json::Value;
 use super::service::{ImportRejection, ImportService};
 use super::types::ResolveJobRequest;
 
+/// Largest JSON body the import routes accept (1 MiB).
+pub const IMPORT_JSON_BODY_LIMIT: usize = 1024 * 1024;
+
+/// The request body limit for the import routes on a gateway whose general
+/// limit is `body_max_bytes`: that limit, kept between 16 KiB and
+/// [`IMPORT_JSON_BODY_LIMIT`]. Every surface that mounts the routes applies it.
+#[must_use]
+pub fn import_body_limit(body_max_bytes: usize) -> usize {
+    body_max_bytes.clamp(16 * 1024, IMPORT_JSON_BODY_LIMIT)
+}
+
 /// Checked before an import or resolution starts, after its JSON body is
 /// read; `Some(response)` refuses the request with that response.
 pub type ImportGate = Arc<dyn Fn() -> Option<Response> + Send + Sync>;

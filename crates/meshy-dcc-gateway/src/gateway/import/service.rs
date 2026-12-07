@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use meshy_dcc_cloud::asset::AssetFetcher;
 use meshy_dcc_cloud::import_params::{
-    MAX_IDENTIFIER_LEN, MAX_TEXT_LEN, is_format, is_frame_rate, is_identifier, is_safe_name,
+    MAX_IDENTIFIER_LEN, is_format, is_frame_rate, is_identifier, is_printable_text, is_safe_name,
 };
 
 use crate::gateway::extension::ActivityProbe;
@@ -477,10 +477,7 @@ impl ImportService {
             None | Some(Value::Null) => Uuid::new_v4().to_string(),
             Some(Value::String(s)) => {
                 let trimmed = s.trim();
-                if trimmed.is_empty()
-                    || trimmed.len() > MAX_TEXT_LEN
-                    || trimmed.chars().any(char::is_control)
-                {
+                if trimmed.is_empty() || !is_printable_text(trimmed) {
                     return Err(bad_request(
                         "invalid_request_id",
                         "request_id must be 1..=128 printable characters",

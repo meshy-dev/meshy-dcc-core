@@ -51,9 +51,10 @@ pub struct AdminState {
     /// Optional cloud endpoint / store directory overrides (used in hermetic tests).
     #[cfg(feature = "admin")]
     pub cloud_overrides: super::application::cloud::CloudAdminOverrides,
-    /// Imports started from the management page (`/admin/api/imports/*`).
+    /// Imports started from the management page (`/admin/api/imports/*`),
+    /// built when the admin router first asks for it; see [`Self::imports`].
     #[cfg(feature = "admin")]
-    pub imports: crate::gateway::import::ImportService,
+    imports: Arc<std::sync::OnceLock<crate::gateway::import::ImportService>>,
 }
 
 impl AdminState {
@@ -80,7 +81,7 @@ impl AdminState {
             #[cfg(feature = "admin")]
             cloud_overrides: super::application::cloud::CloudAdminOverrides::default(),
             #[cfg(feature = "admin")]
-            imports: crate::gateway::import::ImportService::for_gateway(&gateway),
+            imports: Arc::default(),
             gateway,
         }
     }
@@ -90,8 +91,18 @@ impl AdminState {
     #[cfg(feature = "admin")]
     #[must_use]
     pub fn with_imports(mut self, imports: crate::gateway::import::ImportService) -> Self {
-        self.imports = imports;
+        self.imports = Arc::new(imports.into());
         self
+    }
+
+    /// The service behind `/admin/api/imports/*`, shared by every clone of
+    /// this state. Built on first use, so a state that never serves the admin
+    /// router (telemetry, resource reads) creates no import service.
+    #[cfg(feature = "admin")]
+    #[must_use]
+    pub fn imports(&self) -> &crate::gateway::import::ImportService {
+        self.imports
+            .get_or_init(|| crate::gateway::import::ImportService::for_gateway(&self.gateway))
     }
 
     /// Record the LAN listener address for the health summary.
