@@ -40,7 +40,7 @@ use super::legacy_bridge::{LegacyBridgeExecutor, LegacyPluginSlot};
 use super::traits::TargetSource;
 use super::types::{InstalledDccInfo, TargetTransport};
 
-fn make_gateway_state(registry_dir: &std::path::Path) -> GatewayState {
+pub(super) fn make_gateway_state(registry_dir: &std::path::Path) -> GatewayState {
     let registry = Arc::new(FileRegistry::new(registry_dir).unwrap());
     let (yield_tx, _) = watch::channel(false);
     let (events_tx, _) = broadcast::channel::<String>(8);

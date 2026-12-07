@@ -23,6 +23,8 @@ pub mod traits;
 pub mod types;
 
 #[cfg(test)]
+mod contract_tests;
+#[cfg(test)]
 mod tests;
 
 use axum::{Router, middleware, routing};
