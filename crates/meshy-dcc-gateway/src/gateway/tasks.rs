@@ -1106,10 +1106,11 @@ pub(crate) async fn start_gateway_tasks(
         gw_state.admin_sqlite_lane = sqlite_lane.clone();
     }
 
-    // Loopback extensions are nested into the loopback listener's router only.
-    let extension_state = gw_state.clone();
+    // Loopback extensions are nested into the loopback listener's router only,
+    // and see the gateway state that router serves: cloned once the admin setup
+    // below has finished the middleware chain.
     #[cfg(feature = "admin")]
-    let gw_router = {
+    let (gw_router, extension_state) = {
         let admin_state_opt = if admin_enabled {
             let durable_store = crate::gateway::admin::state::DurableAuditStore::from_env();
 
@@ -1210,10 +1211,15 @@ pub(crate) async fn start_gateway_tasks(
             );
             None
         };
-        build_gateway_router_with_admin(gw_state, admin_state_opt, &admin_path)
+        gw_state.debug_routes_enabled = admin_state_opt.is_some();
+        let extension_state = gw_state.clone();
+        (
+            build_gateway_router_with_admin(gw_state, admin_state_opt, &admin_path),
+            extension_state,
+        )
     };
     #[cfg(not(feature = "admin"))]
-    let gw_router = build_gateway_router(gw_state);
+    let (gw_router, extension_state) = (build_gateway_router(gw_state.clone()), gw_state);
 
     // The yield handler must only mark this listener's own registration.
     let gw_router = gw_router.layer(axum::Extension(sentinel_key));

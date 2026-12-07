@@ -97,9 +97,10 @@ impl ExtensionContext {
         super::import::ImportService::for_gateway(&self.state)
     }
 
-    #[cfg(feature = "import")]
-    pub(crate) fn state(&self) -> &GatewayState {
-        &self.state
+    /// The middleware chain of the gateway that mounts the extension.
+    #[cfg(test)]
+    pub(crate) fn middleware_chain(&self) -> &super::middleware::MiddlewareChain {
+        &self.state.middleware_chain
     }
 }
 

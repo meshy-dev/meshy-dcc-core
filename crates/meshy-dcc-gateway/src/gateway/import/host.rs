@@ -14,7 +14,6 @@ use meshy_dcc_transport::discovery::types::{ServiceEntry, instance_status_from_e
 
 use crate::gateway::backend_client::call_backend;
 use crate::gateway::capability_service::{call_service, safe_discovery_target};
-use crate::gateway::extension::ExtensionContext;
 use crate::gateway::http_registration::entry_mcp_url;
 use crate::gateway::state::GatewayState;
 use crate::gateway::tools::tool_load_skill;
@@ -109,12 +108,6 @@ impl GatewayImportHost {
         let installed: InstalledHostsProvider =
             Arc::new(move || discover_installed_dccs(&registry_dir));
         Self { gateway, installed }
-    }
-
-    /// The host of the gateway that mounts `context`.
-    #[must_use]
-    pub fn for_extension(context: &ExtensionContext) -> Self {
-        Self::new(context.state().clone())
     }
 
     /// Answer [`ImportHost::installed_hosts`] from `provider`.
