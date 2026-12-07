@@ -1,77 +1,22 @@
-//! Request and response contracts for the `/webapp/v1/*` gateway surface.
+//! Request and response types of the import routes.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Frozen protocol version for `/webapp/v1/*`.
-pub const WEBAPP_PROTOCOL_VERSION: u32 = 1;
+pub use meshy_dcc_cloud::import_params::ConflictPolicy;
 
-/// Default gateway port used to detect port-conflict fallback.
-pub const DEFAULT_GATEWAY_PORT: u16 = 19765;
+/// Version of the import routes' request and response shapes.
+pub const IMPORT_PROTOCOL_VERSION: u32 = 1;
 
 /// Default maximum asset file size in megabytes (1 GiB).
 pub const DEFAULT_MAX_FILE_SIZE_MB: u64 = 1024;
 
-/// How the gateway service is currently running.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ServiceMode {
-    Daemon,
-    Ephemeral,
-}
-
-/// Transport backing a discovered webapp import target.
+/// How an import target is reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetTransport {
+    /// A DCC instance connected to this gateway through its adapter.
     CoreAdapter,
-    LegacyPlugin,
-}
-
-/// Conflict resolution policy when a host already has an open project/scene.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConflictPolicy {
-    #[default]
-    Ask,
-    CloseAndNew,
-    ImportResource,
-}
-
-impl ConflictPolicy {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Ask => "ask",
-            Self::CloseAndNew => "close_and_new",
-            Self::ImportResource => "import_resource",
-        }
-    }
-
-    pub fn parse_str(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "ask" => Some(Self::Ask),
-            "close_and_new" => Some(Self::CloseAndNew),
-            "import_resource" => Some(Self::ImportResource),
-            _ => None,
-        }
-    }
-}
-
-/// Response for `GET /webapp/v1/status`.
-///
-/// Intentionally omits filesystem paths, OS usernames, and telemetry install IDs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StatusResponse {
-    pub protocol_version: u32,
-    pub core_version: String,
-    pub service_mode: ServiceMode,
-    pub legacy_bridge_compat: bool,
-    pub port_conflict_fallback: bool,
-    /// Whether `/webapp/v1/import` accepts imports; off by default.
-    pub import_enabled: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ui_url: Option<String>,
 }
 
 /// Capabilities advertised by an import target.
@@ -103,8 +48,6 @@ pub struct TargetExecutionMeta {
     pub skill: String,
     /// Backend tool name (default: `"meshy_import__import_asset"`).
     pub tool: String,
-    /// Optional legacy plugin loopback port (only for `TargetTransport::LegacyPlugin`).
-    pub legacy_port: Option<u16>,
     /// Optional staging strategy advertised by the adapter.
     pub staging: Option<String>,
 }
@@ -114,15 +57,14 @@ impl Default for TargetExecutionMeta {
         Self {
             skill: "meshy-import".to_string(),
             tool: "meshy_import__import_asset".to_string(),
-            legacy_port: None,
             staging: None,
         }
     }
 }
 
-/// Live import target returned by `GET /webapp/v1/targets`.
+/// Live import target returned by `GET <surface>/targets`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WebappTarget {
+pub struct ImportTarget {
     pub instance_id: String,
     pub instance_short: String,
     pub dcc_type: String,
@@ -148,11 +90,11 @@ pub struct InstalledDccInfo {
     pub installed: bool,
 }
 
-/// Response for `GET /webapp/v1/targets`.
+/// Response for `GET <surface>/targets`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetsResponse {
     pub protocol_version: u32,
-    pub instances: Vec<WebappTarget>,
+    pub instances: Vec<ImportTarget>,
     pub installed_dccs: Vec<InstalledDccInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ui_url: Option<String>,
@@ -169,8 +111,8 @@ pub struct CandidateInstance {
     pub transport: TargetTransport,
 }
 
-impl From<&WebappTarget> for CandidateInstance {
-    fn from(target: &WebappTarget) -> Self {
+impl From<&ImportTarget> for CandidateInstance {
+    fn from(target: &ImportTarget) -> Self {
         Self {
             instance_id: target.instance_id.clone(),
             instance_short: target.instance_short.clone(),
@@ -182,7 +124,7 @@ impl From<&WebappTarget> for CandidateInstance {
     }
 }
 
-/// Validated `POST /webapp/v1/import` request payload.
+/// Validated `POST <surface>/import` request payload.
 #[derive(Debug, Clone)]
 pub struct ValidatedImportRequest {
     pub request_id: String,
@@ -198,7 +140,7 @@ pub struct ValidatedImportRequest {
     pub auto_launch_confirmed: bool,
 }
 
-/// Response for `202 Accepted` on `POST /webapp/v1/import` and `POST /webapp/v1/jobs/{job_id}/resolve`.
+/// Response for `202 Accepted` on `POST <surface>/import` and `POST <surface>/jobs/{job_id}/resolve`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportAcceptedResponse {
     pub job_id: String,
@@ -207,7 +149,7 @@ pub struct ImportAcceptedResponse {
     pub stage: String,
 }
 
-/// Lifecycle state of an asynchronous webapp import job.
+/// Lifecycle state of an asynchronous import job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobStatus {
@@ -217,7 +159,7 @@ pub enum JobStatus {
     Error,
 }
 
-/// Response for `GET /webapp/v1/jobs/{job_id}`.
+/// Response for `GET <surface>/jobs/{job_id}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobStatusResponse {
     pub job_id: String,
@@ -241,16 +183,16 @@ pub struct JobStatusResponse {
     pub retryable: Option<bool>,
 }
 
-/// Payload for `POST /webapp/v1/jobs/{job_id}/resolve`.
+/// Payload for `POST <surface>/jobs/{job_id}/resolve`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResolveJobRequest {
     pub conflict_policy: String,
 }
 
-/// Structured error envelope for `/webapp/v1/*`.
+/// Structured error envelope of the import routes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WebappErrorResponse {
+pub struct ImportErrorResponse {
     pub status: &'static str,
     pub code: String,
     pub message: String,
@@ -262,7 +204,7 @@ pub struct WebappErrorResponse {
     pub per_project: Option<bool>,
 }
 
-impl WebappErrorResponse {
+impl ImportErrorResponse {
     #[must_use]
     pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {

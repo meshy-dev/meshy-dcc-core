@@ -278,7 +278,6 @@ mod tests {
             log.push(e);
         }
         GatewayState {
-            import_activity: Default::default(),
             ingress: std::sync::Arc::new(
                 crate::gateway::http_limits::GatewayIngressState::from_env(),
             ),

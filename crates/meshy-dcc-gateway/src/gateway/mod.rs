@@ -40,11 +40,15 @@ pub mod capability;
 #[allow(clippy::result_large_err)]
 // ServiceError carries disambiguation candidates (#1076 backend attachment)
 pub mod capability_service;
+pub mod discovery_file;
 pub mod event_log;
+pub mod extension;
 pub mod handlers;
 pub mod http_limits;
 pub mod http_registration;
 pub mod idle_timeout;
+#[cfg(feature = "import")]
+pub mod import;
 pub(crate) mod instance_context;
 pub mod instance_diagnostics;
 mod lease_guard;
@@ -71,9 +75,11 @@ pub mod telemetry;
 pub mod tools;
 pub mod traffic;
 pub(crate) mod update_manifest;
-pub mod webapp;
 
 pub use caller_attribution::ClientAttributionStore;
+pub use extension::{
+    ActivityProbe, ExtensionContext, GatewayInfo, LoopbackExtension, register_loopback_extension,
+};
 pub use meshy_dcc_gateway_core::policy::{
     GatewayPolicy, GatewayPolicyDenial, GatewayPolicyDenyReason, GatewayPolicyOperation,
 };

@@ -47,9 +47,13 @@ pub struct CliImportRequest {
     pub region: Option<Region>,
 }
 
-/// Parameters for submitting an async import job to local gateway `/webapp/v1/import`.
+/// The gateway's import routes for programs on this computer.
+const GATEWAY_IMPORTS_PATH: &str = "/admin/api/imports";
+
+/// Parameters for submitting an async import job to the local gateway's
+/// import routes (`/admin/api/imports/import`).
 #[derive(Debug, Clone)]
-pub struct GatewayWebappImportRequest {
+pub struct GatewayImportRequest {
     pub request_id: String,
     pub dcc_type: String,
     pub instance_id: Option<String>,
@@ -110,7 +114,7 @@ pub async fn run_cli_import(
 
             submit_and_poll_gateway_import(
                 base_url,
-                GatewayWebappImportRequest {
+                GatewayImportRequest {
                     request_id: uuid::Uuid::new_v4().to_string(),
                     dcc_type: instance.dcc_type,
                     instance_id: Some(instance.instance_id),
@@ -132,7 +136,7 @@ pub async fn run_cli_import(
 
             submit_and_poll_gateway_import(
                 base_url,
-                GatewayWebappImportRequest {
+                GatewayImportRequest {
                     request_id: uuid::Uuid::new_v4().to_string(),
                     dcc_type: instance.dcc_type,
                     instance_id: Some(instance.instance_id),
@@ -183,17 +187,19 @@ pub async fn resolve_task_download_url(
     Ok(validated.to_string())
 }
 
-/// Submit an import job to `POST <gateway>/webapp/v1/import` and poll
-/// `GET <gateway>/webapp/v1/jobs/{job_id}` until terminal or `needs_action`.
+/// Submit an import job to `POST <gateway>/admin/api/imports/import` and poll
+/// `GET <gateway>/admin/api/imports/jobs/{job_id}` until terminal or
+/// `needs_action`. These routes serve local programs on this computer and do
+/// not depend on website imports (`MESHY_DCC_WEBAPP_IMPORT`).
 pub async fn submit_and_poll_gateway_import(
     base_url: &str,
-    req: GatewayWebappImportRequest,
+    req: GatewayImportRequest,
 ) -> anyhow::Result<Value> {
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()?;
     let trimmed = base_url.trim_end_matches('/');
-    let import_url = format!("{trimmed}/webapp/v1/import");
+    let import_url = format!("{trimmed}{GATEWAY_IMPORTS_PATH}/import");
 
     let mut body = Map::new();
     body.insert("request_id".to_string(), json!(req.request_id));
@@ -248,9 +254,18 @@ pub async fn submit_and_poll_gateway_import(
     }
 
     if status == reqwest::StatusCode::NOT_FOUND {
-        let message = payload.get("message").and_then(Value::as_str).unwrap_or(
-            "local gateway does not expose /webapp/v1/import or target adapter is not installed",
-        );
+        // The import routes answer a missing target with a JSON message; a bare
+        // 404 means this gateway does not serve the routes at all.
+        let Some(message) = payload.get("message").and_then(Value::as_str) else {
+            return Err(Refusal::new(
+                RefusalKind::NotFound,
+                "import_unavailable",
+                format!(
+                    "the local gateway does not serve {GATEWAY_IMPORTS_PATH}: its management API is turned off or it is older than this CLI"
+                ),
+            )
+            .into());
+        };
         return Err(
             Refusal::new(RefusalKind::NotFound, "import_target_not_found", message)
                 .with_details(payload)
@@ -264,7 +279,7 @@ pub async fn submit_and_poll_gateway_import(
             .and_then(Value::as_str)
             .unwrap_or("gateway import request failed");
         anyhow::bail!(
-            "gateway /webapp/v1/import returned HTTP {}: {message}",
+            "gateway {GATEWAY_IMPORTS_PATH}/import returned HTTP {}: {message}",
             status.as_u16()
         );
     }
@@ -273,7 +288,7 @@ pub async fn submit_and_poll_gateway_import(
         return Ok(payload);
     };
 
-    let job_url = format!("{trimmed}/webapp/v1/jobs/{job_id}");
+    let job_url = format!("{trimmed}{GATEWAY_IMPORTS_PATH}/jobs/{job_id}");
     let deadline = Instant::now() + DEFAULT_IMPORT_POLL_TIMEOUT;
     loop {
         if Instant::now() >= deadline {
@@ -289,7 +304,7 @@ pub async fn submit_and_poll_gateway_import(
         let job: Value = poll.json().await.unwrap_or(Value::Null);
         if !poll_status.is_success() {
             anyhow::bail!(
-                "gateway /webapp/v1/jobs/{job_id} returned HTTP {}",
+                "gateway {GATEWAY_IMPORTS_PATH}/jobs/{job_id} returned HTTP {}",
                 poll_status.as_u16()
             );
         }
@@ -463,7 +478,7 @@ mod tests {
         let polls = Arc::new(AtomicUsize::new(0));
         let app = Router::new()
             .route(
-                "/webapp/v1/import",
+                "/admin/api/imports/import",
                 post(|Json(body): Json<Value>| async move {
                     assert_eq!(body["dcc_type"], "substance3d_painter");
                     assert_eq!(body["format"], "glb");
@@ -480,7 +495,7 @@ mod tests {
                 }),
             )
             .route(
-                "/webapp/v1/jobs/job-77",
+                "/admin/api/imports/jobs/job-77",
                 get(|State(polls): State<Arc<AtomicUsize>>| async move {
                     let n = polls.fetch_add(1, Ordering::SeqCst);
                     if n == 0 {
@@ -509,7 +524,7 @@ mod tests {
 
         let result = submit_and_poll_gateway_import(
             &format!("http://{addr}"),
-            GatewayWebappImportRequest {
+            GatewayImportRequest {
                 request_id: "req-77".to_string(),
                 dcc_type: "substance3d_painter".to_string(),
                 instance_id: Some("inst-1234".to_string()),
@@ -528,6 +543,119 @@ mod tests {
         assert_eq!(result["status"], "ok");
         assert_eq!(result["readback"]["mesh_imported"], true);
         assert_eq!(polls.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    /// A gateway started without `MESHY_DCC_WEBAPP_IMPORT` refuses website
+    /// imports; the CLI's own imports still go through.
+    #[tokio::test]
+    async fn imports_work_while_website_imports_are_off() {
+        let refused = || async {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "status": "error",
+                    "code": "import_not_enabled",
+                    "message": "Importing from the Meshy website is turned off."
+                })),
+            )
+        };
+        let app = Router::new()
+            .route("/webapp/v1/import", post(refused))
+            .route("/webapp/v1/jobs/{job_id}", get(refused))
+            .route(
+                "/admin/api/imports/import",
+                post(
+                    |headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+                        // A program, not a browser page.
+                        assert!(headers.get("origin").is_none());
+                        assert!(headers.get("sec-fetch-site").is_none());
+                        assert_eq!(body["instance_id"], "inst-1234");
+                        (
+                            StatusCode::ACCEPTED,
+                            Json(json!({
+                                "job_id": "job-1",
+                                "request_id": body["request_id"],
+                                "status": "running",
+                                "stage": "downloading"
+                            })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/admin/api/imports/jobs/job-1",
+                get(|| async {
+                    Json(json!({
+                        "job_id": "job-1",
+                        "status": "ok",
+                        "instance_id": "inst-1234",
+                        "readback": { "imported_objects": ["Hero"] }
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let result = submit_and_poll_gateway_import(
+            &format!("http://{addr}"),
+            GatewayImportRequest {
+                request_id: "req-1".to_string(),
+                dcc_type: "blender".to_string(),
+                instance_id: Some("inst-1234".to_string()),
+                url: "https://assets.meshy.ai/models/task-1/model.glb".to_string(),
+                format: "glb".to_string(),
+                name: Some("Hero".to_string()),
+                conflict_policy: Some("ask".to_string()),
+                animation: None,
+                frame_rate: None,
+                sim_ready: None,
+            },
+        )
+        .await
+        .expect("imports through the gateway's local import routes");
+        assert_eq!(result["status"], "ok");
+        assert_eq!(result["readback"]["imported_objects"][0], "Hero");
+        server.abort();
+    }
+
+    /// A gateway without the local import routes (management API off, or an
+    /// older gateway) is reported as such, not as a missing adapter.
+    #[tokio::test]
+    async fn a_gateway_without_local_import_routes_is_reported_as_such() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, Router::new()).await;
+        });
+
+        let error = submit_and_poll_gateway_import(
+            &format!("http://{addr}"),
+            GatewayImportRequest {
+                request_id: "req-1".to_string(),
+                dcc_type: "blender".to_string(),
+                instance_id: Some("inst-1234".to_string()),
+                url: "https://assets.meshy.ai/models/task-1/model.glb".to_string(),
+                format: "glb".to_string(),
+                name: None,
+                conflict_policy: None,
+                animation: None,
+                frame_rate: None,
+                sim_ready: None,
+            },
+        )
+        .await
+        .expect_err("no import routes");
+        let refusal = error.downcast_ref::<Refusal>().expect("a refusal");
+        assert_eq!(refusal.reason, "import_unavailable");
+        assert!(
+            refusal.message.contains("management API"),
+            "{}",
+            refusal.message
+        );
         server.abort();
     }
 }

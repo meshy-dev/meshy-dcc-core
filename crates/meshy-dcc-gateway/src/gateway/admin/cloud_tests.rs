@@ -20,7 +20,7 @@ mod tests {
     use tokio::sync::{RwLock, broadcast, watch};
     use tower::ServiceExt;
 
-    use crate::gateway::admin::application::cloud::{CloudAdminOverrides, PendingImportStore};
+    use crate::gateway::admin::application::cloud::CloudAdminOverrides;
     use crate::gateway::admin::application::router::build_admin_router;
     use crate::gateway::admin::state::AdminState;
     use crate::gateway::state::GatewayState;
@@ -31,7 +31,6 @@ mod tests {
         let (yield_tx, _) = watch::channel(false);
         let (events_tx, _) = broadcast::channel::<String>(8);
         GatewayState {
-            import_activity: Default::default(),
             ingress: Arc::new(crate::gateway::http_limits::GatewayIngressState::from_env()),
             resilience: Arc::new(Default::default()),
             registry,
@@ -266,13 +265,11 @@ mod tests {
     }
 
     fn enabled_admin_state(dir: &std::path::Path) -> AdminState {
-        let mut state = make_admin_state(CloudAdminOverrides {
+        make_admin_state(CloudAdminOverrides {
             token_store_dir: Some(dir.to_path_buf()),
             disable_env_api_key: true,
             ..Default::default()
-        });
-        state.pending_imports = Arc::new(PendingImportStore::with_import_enabled(true));
-        state
+        })
     }
 
     /// The routes only the gateway's own pages may call from a browser.
@@ -484,32 +481,45 @@ mod tests {
         }
     }
 
+    /// Link imports are local: they work whether or not website imports
+    /// (`MESHY_DCC_WEBAPP_IMPORT`, unset here) are on.
     #[tokio::test]
-    async fn link_imports_are_refused_while_website_imports_are_off() {
+    async fn link_imports_work_while_website_imports_are_off() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = make_admin_state(CloudAdminOverrides {
+        let router = build_admin_router(make_admin_state(CloudAdminOverrides {
             token_store_dir: Some(dir.path().to_path_buf()),
             disable_env_api_key: true,
             ..Default::default()
-        });
-        state.pending_imports = Arc::new(PendingImportStore::with_import_enabled(false));
-        let router = build_admin_router(state);
-        for (uri, body) in [
-            (
-                "/api/pending-imports",
-                Some(json!({
-                    "dcc_type": "blender",
-                    "format": "glb",
-                    "url": "https://assets.meshy.ai/models/task-7/hero.glb?sig=ok"
-                })),
-            ),
-            ("/api/pending-imports/pending-1/confirm", None),
-        ] {
-            let (status, body) =
-                send_json(router.clone(), local_peer(), Method::POST, uri, body).await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
-            assert_eq!(body["error"], "import_not_enabled", "{uri}");
-        }
+        }));
+        let (status, queued) = send_json(
+            router.clone(),
+            local_peer(),
+            Method::POST,
+            "/api/pending-imports",
+            Some(json!({
+                "dcc_type": "blender",
+                "format": "glb",
+                "url": "https://assets.meshy.ai/models/task-7/hero.glb?sig=ok"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{queued}");
+        let id = queued["item"]["id"].as_str().unwrap();
+
+        let (status, confirmed) = send_json(
+            router,
+            local_peer(),
+            Method::POST,
+            &format!("/api/pending-imports/{id}/confirm"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{confirmed}");
+        assert_eq!(confirmed["import_request"]["dcc_type"], "blender");
+        assert_eq!(
+            confirmed["import_request"]["url"],
+            "https://assets.meshy.ai/models/task-7/hero.glb?sig=ok"
+        );
     }
 
     #[tokio::test]
@@ -613,7 +623,7 @@ mod tests {
         assert_eq!(list["items"].as_array().unwrap().len(), 1);
         assert_eq!(list["items"][0]["id"], id);
 
-        // Confirm returns a clean /webapp/v1/import payload with overrides applied.
+        // Confirm returns a clean /admin/api/imports/import payload with overrides applied.
         let (status, confirmed) = send_json(
             router.clone(),
             local_peer(),

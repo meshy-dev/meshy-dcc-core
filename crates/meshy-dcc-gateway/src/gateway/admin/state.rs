@@ -51,6 +51,9 @@ pub struct AdminState {
     /// Optional cloud endpoint / store directory overrides (used in hermetic tests).
     #[cfg(feature = "admin")]
     pub cloud_overrides: super::application::cloud::CloudAdminOverrides,
+    /// Imports started from the management page (`/admin/api/imports/*`).
+    #[cfg(feature = "admin")]
+    pub imports: crate::gateway::import::ImportService,
 }
 
 impl AdminState {
@@ -59,7 +62,6 @@ impl AdminState {
     /// `with_*` builders before mounting the admin router.
     pub fn new(gateway: GatewayState) -> Self {
         Self {
-            gateway,
             audit_log: None,
             trace_log: None,
             stats: None,
@@ -77,7 +79,19 @@ impl AdminState {
             cloud_login: Arc::new(super::application::cloud::CloudLoginTracker::default()),
             #[cfg(feature = "admin")]
             cloud_overrides: super::application::cloud::CloudAdminOverrides::default(),
+            #[cfg(feature = "admin")]
+            imports: crate::gateway::import::ImportService::for_gateway(&gateway),
+            gateway,
         }
+    }
+
+    /// Serve `/admin/api/imports/*` from `imports` instead of a service for
+    /// this gateway.
+    #[cfg(feature = "admin")]
+    #[must_use]
+    pub fn with_imports(mut self, imports: crate::gateway::import::ImportService) -> Self {
+        self.imports = imports;
+        self
     }
 
     /// Record the LAN listener address for the health summary.

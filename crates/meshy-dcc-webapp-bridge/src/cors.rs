@@ -1,18 +1,18 @@
 //! Scoped Origin and CORS guard exclusively for `/webapp/v1/*`.
 //!
 //! Global gateway routes (`/mcp`, `/v1/*`, `/admin/*`, `/marketplace/ws`) stay
-//! strictly loopback-only under `origin_guard.rs`. Only `/webapp/v1/*` mounts
-//! this middleware, which accepts the exact built-in Meshy webapp origins,
-//! loopback origins, and exact opt-in dev/staging origins from
-//! `MESHY_DCC_WEBAPP_ALLOWED_ORIGINS` (never wildcards).
+//! strictly loopback-only under the gateway's own origin guard. Only
+//! `/webapp/v1/*` mounts this middleware, which accepts the exact built-in
+//! Meshy webapp origins, loopback origins, and exact opt-in dev/staging origins
+//! from `MESHY_DCC_WEBAPP_ALLOWED_ORIGINS` (never wildcards).
 
 use axum::body::Body;
+use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use meshy_dcc_gateway::ExtensionContext;
 use serde_json::json;
-
-use crate::gateway::origin_guard::host_allowed;
 
 /// Environment variable for opt-in exact webapp origins (comma-separated, no wildcards).
 pub const WEBAPP_ALLOWED_ORIGINS_ENV: &str = "MESHY_DCC_WEBAPP_ALLOWED_ORIGINS";
@@ -173,13 +173,20 @@ fn attach_cors_headers(headers: &mut HeaderMap, origin: Option<&str>, is_preflig
 }
 
 /// Scoped Origin + CORS + Private Network Access middleware for `/webapp/v1/*`.
-pub async fn webapp_origin_cors_middleware(req: Request<Body>, next: Next) -> Response {
+pub async fn webapp_origin_cors_middleware(
+    State(context): State<ExtensionContext>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
     let origin = header_str(req.headers(), header::ORIGIN).map(str::to_owned);
     let host = header_str(req.headers(), header::HOST).map(str::to_owned);
     let from_browser = origin.is_some() || req.headers().contains_key("sec-fetch-site");
 
     if from_browser {
-        if !host.as_deref().is_some_and(host_allowed) {
+        if !host
+            .as_deref()
+            .is_some_and(|host| context.host_allowed(host))
+        {
             return forbidden(
                 "host_not_allowed",
                 "this host header is not allowed from a browser; reach the gateway via localhost or a loopback IP"

@@ -13,6 +13,7 @@ axum = { workspace = true, features = ["http1", "tokio"] }
 base64.workspace = true
 dirs.workspace = true
 fs4 = "1.1.0"
+futures-util = { workspace = true, optional = true }
 http.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
@@ -23,10 +24,23 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+tempfile = { workspace = true, optional = true }
 url = "2.5.8"
 uuid.workspace = true
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
+# Deflate backend for zip: flate2's default (miniz_oxide).
+zip = { version = "9.5", default-features = false, features = ["deflate-flate2"], optional = true }
+
+[features]
+# The gateway turns this off (`default-features = false`) and back on only with
+# its `import` feature, so an embedder without imports carries no zip support.
+default = ["asset-transfer"]
+# Allowlisted CDN asset download, SHA-256 and safe archive staging (`asset`).
+asset-transfer = ["dep:futures-util", "dep:tempfile", "dep:zip", "tokio/fs"]
+# Test-only constructors for other crates' tests (loopback asset downloads).
+test-support = ["asset-transfer"]
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "fs"] }
+zip = { version = "9.5", default-features = false, features = ["deflate-flate2"] }

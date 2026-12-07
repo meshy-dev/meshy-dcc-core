@@ -1,8 +1,11 @@
-//! Controlled asset fetcher for `/webapp/v1/import`.
+//! Allowlisted Meshy CDN asset download, SHA-256 and safe archive staging.
+//!
+//! Shared by every import path of the gateway; the CDN host list is
+//! [`crate::CDN_ALLOWED_HOSTS`].
 //!
 //! Security properties:
-//! - Strict HTTPS allowlist (`assets.meshy.ai`, `cdn.meshy.ai`, `assets.meshy.cn`,
-//!   `cdn.meshy.cn`), with no wildcards and no userinfo.
+//! - Strict HTTPS allowlist ([`crate::CDN_ALLOWED_HOSTS`] plus exact hosts from
+//!   [`crate::profile::ENV_ALLOWED_ASSET_HOSTS`]), with no wildcards and no userinfo.
 //! - Custom redirect policy that rejects redirects to non-allowlisted hosts or
 //!   private/loopback/link-local IP addresses (SSRF protection).
 //! - DNS resolution pre-check rejecting private/loopback/link-local targets.
@@ -27,7 +30,7 @@ use tokio::io::AsyncWriteExt;
 use url::Url;
 use uuid::Uuid;
 
-use super::traits::StagedAsset;
+use crate::profile::{CDN_ALLOWED_HOSTS, ENV_ALLOWED_ASSET_HOSTS, extra_asset_hosts};
 
 /// Default maximum asset download size (1 GiB).
 pub const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
@@ -38,24 +41,31 @@ const MAX_REDIRECT_HOPS: usize = 5;
 /// Maximum files permitted inside a single zip archive.
 const MAX_ZIP_ENTRIES: usize = 1024;
 
-/// Environment variable specifying additional exact HTTPS asset hostnames
-/// (comma-separated, no wildcards, no IP literals) for local/development testing.
-pub const ALLOWED_ASSET_HOSTS_ENV: &str = "MESHY_DCC_ALLOWED_ASSET_HOSTS";
-
-/// Default allowlisted HTTPS CDN hosts for Meshy assets.
-pub const DEFAULT_ALLOWED_ASSET_HOSTS: &[&str] = &[
-    "assets.meshy.ai",
-    "cdn.meshy.ai",
-    "assets.meshy.cn",
-    "cdn.meshy.cn",
-];
-
 const MODEL_EXTENSIONS: &[&str] = &[
     "glb", "gltf", "fbx", "obj", "usdz", "usd", "stl", "ply", "3mf",
 ];
 const TEXTURE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "tga", "exr", "webp", "bmp", "tif", "tiff",
 ];
+
+/// Asset staged on disk by [`AssetFetcher`] with its verified SHA-256 digest.
+#[derive(Debug, Clone)]
+pub struct StagedAsset {
+    /// Directory containing the staged asset and `handoff-receipt.json`.
+    pub staging_dir: PathBuf,
+    /// Primary model file path passed to the adapter's import tool.
+    pub primary_file: PathBuf,
+    /// Optional directory containing extracted textures.
+    pub texture_dir: Option<PathBuf>,
+    /// Verified lowercase hex SHA-256 of the downloaded payload.
+    pub sha256: String,
+    /// Normalized format string (e.g. `"glb"`, `"fbx"`, `"obj"`).
+    pub format: String,
+    /// Total downloaded bytes.
+    pub bytes: u64,
+    /// Path to the written `handoff-receipt.json`.
+    pub receipt_path: PathBuf,
+}
 
 /// Structured error returned by [`AssetFetcher`].
 #[derive(Debug, thiserror::Error)]
@@ -124,10 +134,7 @@ pub struct AssetUrlPolicy {
 impl Default for AssetUrlPolicy {
     fn default() -> Self {
         Self {
-            allowed_hosts: DEFAULT_ALLOWED_ASSET_HOSTS
-                .iter()
-                .map(|h| (*h).to_string())
-                .collect(),
+            allowed_hosts: CDN_ALLOWED_HOSTS.iter().map(|h| (*h).to_string()).collect(),
             allow_http: false,
             allow_private_ips: false,
             allowed_ports: None,
@@ -137,12 +144,12 @@ impl Default for AssetUrlPolicy {
 
 impl AssetUrlPolicy {
     /// Construct the default policy, appending any exact validated hostnames
-    /// from [`ALLOWED_ASSET_HOSTS_ENV`].
+    /// from [`ENV_ALLOWED_ASSET_HOSTS`].
     #[must_use]
     pub fn from_env() -> Self {
         let mut policy = Self::default();
-        if let Ok(raw) = std::env::var(ALLOWED_ASSET_HOSTS_ENV) {
-            for host in parse_extra_asset_hosts(&raw) {
+        if let Ok(raw) = std::env::var(ENV_ALLOWED_ASSET_HOSTS) {
+            for host in extra_asset_hosts(&raw) {
                 if !policy
                     .allowed_hosts
                     .iter()
@@ -242,38 +249,6 @@ impl AssetUrlPolicy {
     }
 }
 
-fn parse_extra_asset_hosts(raw: &str) -> Vec<String> {
-    raw.split(',')
-        .filter_map(normalize_exact_asset_host)
-        .collect()
-}
-
-fn normalize_exact_asset_host(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
-    if trimmed.is_empty()
-        || trimmed.len() > 253
-        || trimmed.contains('*')
-        || trimmed.contains('/')
-        || trimmed.contains(':')
-        || trimmed.contains('@')
-        || trimmed.contains(char::is_whitespace)
-        || !trimmed.contains('.')
-        || trimmed.parse::<IpAddr>().is_ok()
-    {
-        return None;
-    }
-    let valid_labels = trimmed.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    });
-    if valid_labels { Some(trimmed) } else { None }
-}
-
 fn parse_host_ip(url: &Url) -> Option<IpAddr> {
     match url.host()? {
         url::Host::Ipv4(ip) => Some(IpAddr::V4(ip)),
@@ -285,7 +260,7 @@ fn parse_host_ip(url: &Url) -> Option<IpAddr> {
 /// True for loopback, private, link-local, unspecified, CGNAT, multicast, broadcast,
 /// or documentation IP ranges that must never be reached by SSRF.
 #[must_use]
-pub(crate) fn is_non_global_ip(ip: IpAddr) -> bool {
+fn is_non_global_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_non_global_ipv4(v4),
         IpAddr::V6(v6) => is_non_global_ipv6(v6),
@@ -324,7 +299,7 @@ fn is_non_global_ipv6(v6: Ipv6Addr) -> bool {
         || (seg0 & 0xffc0) == 0xfe80
 }
 
-/// Controlled downloader and safe archive stager for `/webapp/v1/import`.
+/// Controlled downloader and safe archive stager for asset imports.
 #[derive(Clone)]
 pub struct AssetFetcher {
     policy: Arc<AssetUrlPolicy>,
@@ -348,7 +323,7 @@ impl AssetFetcher {
     }
 
     /// Test-only constructor allowing loopback HTTP downloads to a controlled test server.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn for_loopback_test(
         allowed_hosts: Vec<String>,
@@ -626,15 +601,19 @@ impl Default for AssetFetcher {
     }
 }
 
+/// Directory name kept from earlier releases, so assets they staged stay in
+/// the directory this version uses.
+const STAGING_DIR_NAME: &str = "webapp-staging";
+
 fn default_staging_root() -> PathBuf {
     if let Some(root) = std::env::var_os("MESHY_DCC_DATA_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(root).join("webapp-staging");
+        return PathBuf::from(root).join(STAGING_DIR_NAME);
     }
     dirs::cache_dir()
         .or_else(dirs::data_local_dir)
         .unwrap_or_else(std::env::temp_dir)
         .join("meshy-dcc")
-        .join("webapp-staging")
+        .join(STAGING_DIR_NAME)
 }
 
 fn write_receipt_atomic(path: &Path, receipt: &HandoffReceipt) -> Result<(), AssetFetchError> {
@@ -856,7 +835,7 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), AssetFetchErr
     Ok(())
 }
 
-pub(crate) fn sanitize_filename_component(raw: &str, fallback: &str) -> String {
+fn sanitize_filename_component(raw: &str, fallback: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|ch| {
@@ -887,13 +866,271 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_extra_asset_hosts;
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[test]
-    fn extra_asset_hosts_accept_exact_dns_and_reject_wildcards_or_ips() {
-        let parsed = parse_extra_asset_hosts(
-            " assets.example.test , CDN.EXAMPLE.TEST. , *.example.test , 127.0.0.1 , https://bad.example.test , localhost , bad:443 , user@host.test ",
+    use axum::Router;
+    use axum::http::header;
+    use axum::response::Redirect;
+    use axum::routing::get;
+    use serde_json::Value;
+    use sha2::{Digest, Sha256};
+
+    use super::{AssetFetchError, AssetFetcher, extract_zip_safely};
+
+    async fn spawn_axum(router: Router) -> (u16, tokio::sync::oneshot::Sender<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        (port, tx)
+    }
+
+    #[tokio::test]
+    async fn asset_fetcher_rejects_disallowed_urls_ssrf_redirects_oversized_and_zip_slip() {
+        let prod_fetcher = AssetFetcher::new();
+
+        // Non-allowlisted hosts, http://, local paths, userinfo must be rejected.
+        for bad_url in [
+            "http://assets.meshy.ai/model.glb",
+            "https://evil.example/model.glb",
+            "https://assets.meshy.ai.evil.example/model.glb",
+            "https://127.0.0.1/model.glb",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://user:pass@assets.meshy.ai/model.glb",
+            "file:///etc/passwd",
+            "/etc/passwd",
+            "C:\\Windows\\System32\\cmd.exe",
+        ] {
+            assert!(
+                prod_fetcher.validate_url(bad_url).is_err(),
+                "expected prod AssetFetcher to reject {bad_url}"
+            );
+        }
+
+        // Valid Meshy CDN URLs are accepted by URL validation.
+        for good_url in [
+            "https://assets.meshy.ai/task/model.glb?Expires=9999",
+            "https://cdn.meshy.ai/models/hero.fbx",
+            "https://assets.meshy.cn/models/hero.glb",
+            "https://cdn.meshy.cn/models/hero.zip",
+        ] {
+            assert!(
+                prod_fetcher.validate_url(good_url).is_ok(),
+                "expected prod AssetFetcher to accept {good_url}"
+            );
+        }
+
+        // Mock CDN server on port A + forbidden internal target on port B.
+        let secret_hits = Arc::new(AtomicUsize::new(0));
+        let secret_hits_clone = secret_hits.clone();
+        let (forbidden_port, _stop_forbidden) = spawn_axum(Router::new().route(
+            "/secret",
+            get(move || {
+                let hits = secret_hits_clone.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    "secret-metadata"
+                }
+            }),
+        ))
+        .await;
+
+        let payload_bytes = b"glTF\x02\x00\x00\x00mock-glb-binary-payload".to_vec();
+        let expected_hash = {
+            let mut h = Sha256::new();
+            h.update(&payload_bytes);
+            h.finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let payload_for_route = payload_bytes.clone();
+        let oversized_payload = vec![b'X'; 4096];
+
+        let (cdn_port, _stop_cdn) = spawn_axum(
+            Router::new()
+                .route(
+                    "/good.glb",
+                    get(move |headers: axum::http::HeaderMap| {
+                        let data = payload_for_route.clone();
+                        async move {
+                            assert!(
+                                headers.get(header::AUTHORIZATION).is_none(),
+                                "AssetFetcher must never send Authorization header"
+                            );
+                            assert!(
+                                headers.get(header::COOKIE).is_none(),
+                                "AssetFetcher must never send Cookie header"
+                            );
+                            data
+                        }
+                    }),
+                )
+                .route(
+                    "/oversized.glb",
+                    get(move || {
+                        let data = oversized_payload.clone();
+                        async move { data }
+                    }),
+                )
+                .route(
+                    "/ssrf-redirect",
+                    get(move || async move {
+                        Redirect::temporary(&format!("http://127.0.0.1:{forbidden_port}/secret"))
+                    }),
+                )
+                .route(
+                    "/evil-host-redirect",
+                    get(|| async { Redirect::temporary("https://evil.example/payload.glb") }),
+                ),
+        )
+        .await;
+
+        let staging = tempfile::tempdir().unwrap();
+        // Allow ONLY `127.0.0.1` on `cdn_port`, with a 1024-byte cap so `/oversized.glb` trips the cap.
+        let fetcher = AssetFetcher::for_loopback_test(
+            vec!["127.0.0.1".to_string()],
+            Some(vec![cdn_port]),
+            staging.path().to_path_buf(),
+            1024,
+            2048,
         );
-        assert_eq!(parsed, vec!["assets.example.test", "cdn.example.test"]);
+
+        // Valid download streams, verifies SHA-256, and writes handoff-receipt.json.
+        let staged = fetcher
+            .fetch_and_stage(
+                &format!("http://127.0.0.1:{cdn_port}/good.glb"),
+                "req-hash-test",
+                "glb",
+                Some("hero_mesh"),
+                None,
+            )
+            .await
+            .expect("valid asset download should succeed");
+        assert_eq!(staged.sha256, expected_hash);
+        assert_eq!(staged.bytes, payload_bytes.len() as u64);
+        assert!(staged.primary_file.is_file());
+        assert!(staged.receipt_path.is_file());
+        let receipt: Value =
+            serde_json::from_slice(&std::fs::read(&staged.receipt_path).unwrap()).unwrap();
+        assert_eq!(receipt["sha256"], expected_hash);
+        assert_eq!(receipt["request_id"], "req-hash-test");
+        assert_eq!(receipt["format"], "glb");
+
+        // SSRF redirect to another localhost port MUST be blocked before connecting.
+        let ssrf_err = fetcher
+            .fetch_and_stage(
+                &format!("http://127.0.0.1:{cdn_port}/ssrf-redirect"),
+                "req-ssrf",
+                "glb",
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(ssrf_err, AssetFetchError::BlockedRedirect(_)),
+            "expected BlockedRedirect, got {ssrf_err:?}"
+        );
+        assert_eq!(secret_hits.load(Ordering::SeqCst), 0);
+
+        // Redirect to non-allowlisted external host MUST be blocked.
+        let ext_err = fetcher
+            .fetch_and_stage(
+                &format!("http://127.0.0.1:{cdn_port}/evil-host-redirect"),
+                "req-ext",
+                "glb",
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(ext_err, AssetFetchError::BlockedRedirect(_)),
+            "expected BlockedRedirect, got {ext_err:?}"
+        );
+
+        // Oversized asset MUST be rejected.
+        let size_err = fetcher
+            .fetch_and_stage(
+                &format!("http://127.0.0.1:{cdn_port}/oversized.glb"),
+                "req-big",
+                "glb",
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(size_err, AssetFetchError::FileTooLarge { .. }),
+            "expected FileTooLarge, got {size_err:?}"
+        );
+
+        // Zip-slip archive rejection (both `../escape` and symlink entry and decompression bomb).
+        let zip_dir = tempfile::tempdir().unwrap();
+
+        // Path traversal (`../evil.txt`)
+        let traversal_zip = zip_dir.path().join("traversal.zip");
+        {
+            let file = std::fs::File::create(&traversal_zip).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file("../escape.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"pwned").unwrap();
+            writer.finish().unwrap();
+        }
+        let err =
+            extract_zip_safely(&traversal_zip, &zip_dir.path().join("out1"), 4096, 64).unwrap_err();
+        assert!(
+            matches!(err, AssetFetchError::UnsafeArchive(_)),
+            "got {err:?}"
+        );
+
+        // Symlink entry
+        let symlink_zip = zip_dir.path().join("symlink.zip");
+        {
+            let file = std::fs::File::create(&symlink_zip).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .add_symlink(
+                    "link.glb",
+                    "/etc/passwd",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let err =
+            extract_zip_safely(&symlink_zip, &zip_dir.path().join("out2"), 4096, 64).unwrap_err();
+        assert!(
+            matches!(err, AssetFetchError::UnsafeArchive(_)),
+            "got {err:?}"
+        );
+
+        // Decompression size bomb (exceeds max_extracted_bytes)
+        let bomb_zip = zip_dir.path().join("bomb.zip");
+        {
+            let file = std::fs::File::create(&bomb_zip).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer.start_file("huge.glb", opts).unwrap();
+            writer.write_all(&vec![0u8; 8192]).unwrap();
+            writer.finish().unwrap();
+        }
+        let err = extract_zip_safely(&bomb_zip, &zip_dir.path().join("out3"), 512, 64).unwrap_err();
+        assert!(
+            matches!(err, AssetFetchError::DecompressionBomb { .. }),
+            "got {err:?}"
+        );
     }
 }

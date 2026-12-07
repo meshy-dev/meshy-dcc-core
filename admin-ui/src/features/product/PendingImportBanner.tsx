@@ -4,16 +4,16 @@ import type { Panel } from '../../admin-types';
 import { readPendingImportIdFromUrl } from '../../navigation';
 import {
   errorMessage,
-  pollWebappJobUntilSettled,
-  resolveWebappJob,
-  submitWebappImport,
+  pollImportJobUntilSettled,
+  resolveImportJob,
+  submitImport,
   useConfirmPendingImport,
   useDismissPendingImport,
   usePendingImportsQuery,
-  useWebappTargets,
+  useImportTargets,
   type PendingImportItem,
-  type WebappCandidateInstance,
-  type WebappJobStatus,
+  type ImportCandidateInstance,
+  type ImportJobStatus,
 } from './api';
 import { dccName } from './catalog';
 import { DccLogo, Tag, type T } from './ui';
@@ -21,7 +21,7 @@ import { DccLogo, Tag, type T } from './ui';
 type ImportPhase =
   | { kind: 'idle' }
   | { kind: 'running'; stage: string }
-  | { kind: 'ambiguous'; message: string; candidates: WebappCandidateInstance[] }
+  | { kind: 'ambiguous'; message: string; candidates: ImportCandidateInstance[] }
   | { kind: 'confirm_launch'; message: string }
   | { kind: 'needs_action'; jobId: string; message: string }
   | { kind: 'ok'; message: string }
@@ -34,7 +34,7 @@ function PendingImportCard(props: {
   onNavigate: (panel: Panel) => void;
 }) {
   const { t, item } = props;
-  const targetsQuery = useWebappTargets(true);
+  const targetsQuery = useImportTargets(true);
   const confirmMutation = useConfirmPendingImport();
   const dismissMutation = useDismissPendingImport();
 
@@ -80,7 +80,7 @@ function PendingImportCard(props: {
         auto_launch_confirmed: effectiveAutoLaunch,
       });
 
-      const submission = await submitWebappImport(confirmed.import_request);
+      const submission = await submitImport(confirmed.import_request);
       if ('conflict' in submission) {
         const { conflict } = submission;
         if (conflict.code === 'ambiguous_instance' && conflict.candidates && conflict.candidates.length > 0) {
@@ -100,7 +100,7 @@ function PendingImportCard(props: {
       }
 
       setPhase({ kind: 'running', stage: submission.accepted.stage || t('product.pendingImport.stage.importing') });
-      const finalJob: WebappJobStatus = await pollWebappJobUntilSettled(
+      const finalJob: ImportJobStatus = await pollImportJobUntilSettled(
         submission.accepted.job_id,
         (job) => {
           if (job.stage) setPhase({ kind: 'running', stage: job.stage });
@@ -137,8 +137,8 @@ function PendingImportCard(props: {
     const { jobId } = phase;
     setPhase({ kind: 'running', stage: t('product.pendingImport.stage.importing') });
     try {
-      await resolveWebappJob(jobId, policy);
-      const finalJob = await pollWebappJobUntilSettled(jobId, (job) => {
+      await resolveImportJob(jobId, policy);
+      const finalJob = await pollImportJobUntilSettled(jobId, (job) => {
         if (job.stage) setPhase({ kind: 'running', stage: job.stage });
       });
       if (finalJob.status === 'ok') {

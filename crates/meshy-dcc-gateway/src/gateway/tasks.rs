@@ -1011,7 +1011,6 @@ pub(crate) async fn start_gateway_tasks(
 
     #[cfg_attr(not(feature = "admin"), allow(unused_mut))]
     let mut gw_state = GatewayState {
-        import_activity: Default::default(),
         ingress,
         resilience,
         registry: registry.clone(),
@@ -1107,6 +1106,8 @@ pub(crate) async fn start_gateway_tasks(
         gw_state.admin_sqlite_lane = sqlite_lane.clone();
     }
 
+    // Loopback extensions are nested into the loopback listener's router only.
+    let extension_state = gw_state.clone();
     #[cfg(feature = "admin")]
     let gw_router = {
         let admin_state_opt = if admin_enabled {
@@ -1240,7 +1241,11 @@ pub(crate) async fn start_gateway_tasks(
     let connections = connections::Connections::new();
     let local_listener = connections.listener(listener);
     let local_yield_rx = yield_rx.clone();
-    let local_router = gw_router.clone();
+    let local_router = super::extension::mount_loopback_extensions(
+        gw_router.clone(),
+        &extension_state,
+        &super::extension::registered_loopback_extensions(),
+    );
     let gw_handle = tokio::spawn(async move {
         use std::net::SocketAddr;
 
@@ -1268,7 +1273,7 @@ pub(crate) async fn start_gateway_tasks(
         .map(|remote_listener| {
             let remote_listener = connections.listener(remote_listener);
             let mut remote_yield_rx = yield_rx.clone();
-            let remote_router = super::router::without_webapp_routes(gw_router.clone());
+            let remote_router = gw_router.clone();
             tokio::spawn(async move {
                 use std::net::SocketAddr;
 
@@ -1359,7 +1364,7 @@ pub(crate) async fn start_gateway_tasks(
     // `gateway.json` is published only once the self-probe below passes. The
     // supervisor holds this slot, so the record is removed when it ends.
     let discovery_slot: Arc<
-        std::sync::Mutex<Option<super::webapp::discovery_file::GatewayDiscoveryFileGuard>>,
+        std::sync::Mutex<Option<super::discovery_file::GatewayDiscoveryFileGuard>>,
     > = Arc::new(std::sync::Mutex::new(None));
     let supervisor_discovery = Arc::clone(&discovery_slot);
     let combined = tokio::spawn(async move {
@@ -1439,11 +1444,10 @@ pub(crate) async fn start_gateway_tasks(
     // Publish actual bound loopback address/port + PID to `gateway.json` now
     // that the listener is verified ready; the supervisor drops the guard on
     // exit, which cleans it up.
-    let discovery_guard =
-        super::webapp::discovery_file::GatewayDiscoveryFileGuard::publish_for_listener(
-            actual,
-            &discovery_version,
-        );
+    let discovery_guard = super::discovery_file::GatewayDiscoveryFileGuard::publish_for_listener(
+        actual,
+        &discovery_version,
+    );
     if let Ok(mut slot) = discovery_slot.lock() {
         *slot = discovery_guard;
     }

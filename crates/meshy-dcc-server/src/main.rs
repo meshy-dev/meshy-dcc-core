@@ -670,6 +670,9 @@ fn main() -> anyhow::Result<()> {
     // SAFETY: this is the first thing the process does, before the runtime
     // below or any other thread exists to read or write the environment.
     unsafe { meshy_dcc_updater::leave_staged::take_from_environment() };
+    // Before any gateway starts in this process.
+    #[cfg(feature = "webapp-import")]
+    meshy_dcc_webapp_bridge::register();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?

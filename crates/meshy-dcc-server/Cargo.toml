@@ -53,6 +53,7 @@ workspace-hack = { version = "0.1", path = "../workspace-hack" }
 # Optional — only linked when either `gateway-auto` (embedded election +
 # admin) or `gateway-daemon` (standalone daemon subcommand) is enabled.
 meshy-dcc-gateway = { workspace = true, optional = true }
+meshy-dcc-webapp-bridge = { workspace = true, optional = true }
 
 # Sentry error monitoring (backend). Controlled by MESHY_DCC_SENTRY_DSN
 # env var at startup; no-op when absent. Feature-gated so slim builds
@@ -69,7 +70,7 @@ sentry = { version = "0.39", default-features = false, features = [
 # Default matches today's binary: per-Meshy DCC server with embedded
 # first-wins gateway election, the local Admin UI, and Sentry
 # error monitoring (auto-disabled when MESHY_DCC_SENTRY_DSN is absent).
-default = ["server", "gateway-auto", "gateway-daemon", "admin", "sentry"]
+default = ["server", "gateway-auto", "gateway-daemon", "admin", "webapp-import", "sentry"]
 
 # Per-Meshy DCC HTTP server (mandatory for the default `meshy-dcc-server`
 # entry point). Currently a marker feature; opting it out leaves only
@@ -103,6 +104,10 @@ admin = [
     "meshy-dcc-gateway?/admin-persist-sqlite",
     "meshy-dcc-sidecar?/admin",
 ]
+
+# The Meshy website's Send To entry point (`/webapp/v1`) on the gateways this
+# binary runs.
+webapp-import = ["dep:meshy-dcc-webapp-bridge"]
 
 # Optional LAN-local mDNS/DNS-SD advertisement and gateway browsing.
 mdns = [

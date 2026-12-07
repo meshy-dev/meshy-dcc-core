@@ -1,0 +1,399 @@
+//! `/webapp/v1/*` through the gateway's loopback extension mount: the shared
+//! import contract, the switch, origin isolation, preflight, the loopback-only
+//! listener and activity reporting.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use axum::routing::{get, post};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use meshy_dcc_gateway::GatewayState;
+use meshy_dcc_gateway::build_gateway_router;
+use meshy_dcc_gateway::extension::mount_loopback_extensions;
+use meshy_dcc_gateway::import::testing::{
+    ContractFixture, IMPORT_CONTRACT_GOLDEN, Recorder, assert_golden, gateway_state,
+    run_shared_cases, spawn,
+};
+use meshy_dcc_gateway::import::{AssetFetcher, GatewayImportHost, ImportService};
+
+use super::{WebappBridge, import_enabled_from};
+
+const SWITCH_GOLDEN: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/webapp-v1-switch-contract.json"
+);
+
+/// The gateway's loopback router with `bridge` mounted.
+fn loopback_router(gs: &GatewayState, bridge: WebappBridge) -> Router {
+    mount_loopback_extensions(build_gateway_router(gs.clone()), gs, &[Arc::new(bridge)])
+}
+
+async fn read(app: &Router, request: Request<Body>) -> (StatusCode, HeaderMap, Value) {
+    let resp = app.clone().oneshot(request).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+    };
+    (status, headers, value)
+}
+
+fn browser(method: Method, uri: &str, origin: &str, body: &str) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, "127.0.0.1:19765")
+        .header(header::ORIGIN, origin)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+#[test]
+fn website_imports_are_off_unless_turned_on() {
+    for off in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("false"),
+        Some("no"),
+        Some("off"),
+        Some("2"),
+    ] {
+        assert!(!import_enabled_from(off), "{off:?}");
+    }
+    for on in ["1", "true", "TRUE", "yes", "on", " On "] {
+        assert!(import_enabled_from(Some(on)), "{on}");
+    }
+}
+
+#[tokio::test]
+async fn webapp_v1_import_routes_match_the_golden_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let gs = gateway_state(dir.path());
+    let fx = ContractFixture::start(&gs).await;
+    let app = loopback_router(
+        &gs,
+        WebappBridge::new(true).with_import_service(fx.import_service(&gs)),
+    );
+    let records = run_shared_cases(&app, "/webapp/v1", &fx).await;
+    assert_golden(IMPORT_CONTRACT_GOLDEN, &records);
+}
+
+#[tokio::test]
+async fn webapp_v1_switch_and_status_match_the_golden_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let gs = gateway_state(dir.path());
+    let fx = ContractFixture::start(&gs).await;
+    let mut records = Vec::new();
+    for enabled in [true, false] {
+        let app = loopback_router(
+            &gs,
+            WebappBridge::new(enabled).with_import_service(fx.import_service(&gs)),
+        );
+        let mut r = Recorder::new(&app, "/webapp/v1", &fx);
+        let tag = if enabled { "on" } else { "off" };
+        r.case(&format!("{tag}/status"), Method::GET, "/status", None)
+            .await;
+        if !enabled {
+            r.case(
+                "off/import",
+                Method::POST,
+                "/import",
+                Some(
+                    json!({"dcc_type": "blender", "url": fx.cdn_url("/hero.glb"), "format": "glb"}),
+                ),
+            )
+            .await;
+            r.case(
+                "off/resolve",
+                Method::POST,
+                "/jobs/job-unknown/resolve",
+                Some(json!({"conflict_policy": "close_and_new"})),
+            )
+            .await;
+            r.case("off/jobs", Method::GET, "/jobs/job-unknown", None)
+                .await;
+            r.case("off/targets-instance-count", Method::GET, "/targets", None)
+                .await;
+            // Keep only the count: the full targets body is in the shared golden file.
+            let last = r.records_mut().last_mut().unwrap();
+            let count = last["response"]["instances"].as_array().map_or(0, Vec::len);
+            last["response"] = json!({"instances": count});
+        }
+        records.extend(r.into_records());
+    }
+    assert_golden(SWITCH_GOLDEN, &Value::Array(records));
+}
+
+#[tokio::test]
+async fn webapp_routes_answer_only_on_the_loopback_listener() {
+    let dir = tempfile::tempdir().unwrap();
+    let gs = gateway_state(dir.path());
+    let local = loopback_router(&gs, WebappBridge::new(true));
+    // The LAN listener serves the gateway router without loopback extensions.
+    let remote = build_gateway_router(gs.clone());
+    let request = |method: Method, uri: &str| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, "192.168.1.50:29765")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(if uri.ends_with("/import") { "{}" } else { "" }))
+            .unwrap()
+    };
+
+    let (status, _, _) = read(&local, request(Method::GET, "/webapp/v1/status")).await;
+    assert_eq!(status, StatusCode::OK);
+    for (method, uri) in [
+        (Method::GET, "/webapp/v1/status"),
+        (Method::GET, "/webapp/v1/targets"),
+        (Method::POST, "/webapp/v1/import"),
+        (Method::GET, "/webapp/v1/jobs/job-1"),
+        (Method::POST, "/webapp/v1/jobs/job-1/resolve"),
+    ] {
+        let (status, _, _) = read(&remote, request(method.clone(), uri)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
+    }
+    // A website preflight on the LAN listener gets only the gateway's own
+    // CORS answer, which grants the website nothing.
+    let preflight = Request::builder()
+        .method(Method::OPTIONS)
+        .uri("/webapp/v1/import")
+        .header(header::HOST, "192.168.1.50:29765")
+        .header(header::ORIGIN, "https://www.meshy.ai")
+        .header("access-control-request-method", "POST")
+        .header("access-control-request-private-network", "true")
+        .body(Body::empty())
+        .unwrap();
+    let (_, headers, _) = read(&remote, preflight).await;
+    assert!(headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    assert!(
+        headers
+            .get("access-control-allow-private-network")
+            .is_none()
+    );
+    let (status, _, _) = read(&remote, request(Method::GET, "/health")).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn origin_isolation_blocks_meshy_origin_on_core_routes_and_allows_webapp_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let gs = gateway_state(dir.path());
+    let app = loopback_router(&gs, WebappBridge::new(false));
+
+    // The website's origin gets 403 on the gateway's own routes.
+    for (method, uri, body) in [
+        (
+            Method::POST,
+            "/v1/call",
+            r#"{"tool_slug":"blender.scene.list","arguments":{}}"#,
+        ),
+        (
+            Method::POST,
+            "/mcp",
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        ),
+        (Method::GET, "/health", ""),
+    ] {
+        let (status, _, _) = read(&app, browser(method, uri, "https://www.meshy.ai", body)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+    }
+
+    // ... and 200 with CORS and Private Network Access headers on `/webapp/v1`.
+    for uri in ["/webapp/v1/status", "/webapp/v1/targets"] {
+        let (status, headers, body) =
+            read(&app, browser(Method::GET, uri, "https://www.meshy.ai", "")).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert_eq!(
+            headers
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://www.meshy.ai")
+        );
+        assert_eq!(
+            headers
+                .get("access-control-allow-private-network")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        assert_eq!(body["protocol_version"], 1);
+    }
+
+    // Any other origin gets 403 everywhere and no CORS header.
+    for (method, uri) in [
+        (Method::POST, "/v1/call"),
+        (Method::POST, "/mcp"),
+        (Method::GET, "/webapp/v1/status"),
+        (Method::GET, "/webapp/v1/targets"),
+        (Method::OPTIONS, "/webapp/v1/import"),
+    ] {
+        let (status, headers, _) =
+            read(&app, browser(method, uri, "https://evil.example", "")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+        assert!(
+            headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+            "{uri}"
+        );
+    }
+
+    // DNS rebinding: a non-loopback Host is refused even with the website's origin.
+    let rebind = Request::builder()
+        .uri("/webapp/v1/status")
+        .header(header::HOST, "rebind.evil.example:19765")
+        .header(header::ORIGIN, "https://www.meshy.ai")
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, _) = read(&app, rebind).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn options_preflight_on_webapp_import_returns_cors_and_pna_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let gs = gateway_state(dir.path());
+    let app = loopback_router(&gs, WebappBridge::new(true));
+    let request = Request::builder()
+        .method(Method::OPTIONS)
+        .uri("/webapp/v1/import")
+        .header(header::HOST, "127.0.0.1:19765")
+        .header(header::ORIGIN, "https://www.meshy.ai")
+        .header("access-control-request-method", "POST")
+        .header(
+            "access-control-request-headers",
+            "Content-Type, X-Meshy-Request-Id",
+        )
+        .header("access-control-request-private-network", "true")
+        .body(Body::empty())
+        .unwrap();
+
+    let (status, headers, _) = read(&app, request).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    assert_eq!(
+        header("access-control-allow-origin"),
+        Some("https://www.meshy.ai")
+    );
+    assert_eq!(
+        header("access-control-allow-methods"),
+        Some("GET, POST, OPTIONS")
+    );
+    assert_eq!(
+        header("access-control-allow-headers"),
+        Some("Content-Type, Accept, X-Meshy-Request-Id")
+    );
+    assert_eq!(header("access-control-allow-private-network"), Some("true"));
+}
+
+/// While website imports are on, an unfinished website import keeps the
+/// gateway busy; while they are off, the bridge adds nothing to the check.
+#[tokio::test]
+async fn unfinished_website_imports_keep_the_gateway_busy() {
+    let activity = |app: Router| async move {
+        let request = Request::get("/v1/activity").body(Body::empty()).unwrap();
+        let (status, _, body) = read(&app, request).await;
+        assert_eq!(status, StatusCode::OK);
+        body["state"].as_str().unwrap().to_string()
+    };
+
+    // A CDN that answers after a while keeps the job in `downloading`.
+    let (cdn_port, _stop) = spawn(Router::new().route(
+        "/slow.glb",
+        get(|| async {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            b"glTF\x02\x00\x00\x00slow".to_vec()
+        }),
+    ))
+    .await;
+    // The adapter reports no work of its own, so the gateway's activity
+    // check reaches the import probe.
+    let health = json!({"activity": {"pending_jobs": 0, "running_jobs": 0}});
+    let (adapter_port, _stop_adapter) = spawn(Router::new().route("/health", get(move || async move { axum::Json(health) })).route(
+        "/mcp",
+        post(|axum::Json(rpc): axum::Json<Value>| async move {
+            let id = rpc.get("id").cloned().unwrap_or(json!(1));
+            let body = json!({"status": "ok", "readback": {"imported_objects": ["Slow"]}});
+            axum::Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {"content": [{"type": "text", "text": body.to_string()}], "isError": false}
+            }))
+        }),
+    ))
+    .await;
+
+    for enabled in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let gs = gateway_state(dir.path());
+        let mut entry = meshy_dcc_transport::discovery::types::ServiceEntry::new(
+            "blender",
+            "127.0.0.1",
+            adapter_port,
+        );
+        entry.metadata.insert(
+            "mcp_url".into(),
+            format!("http://127.0.0.1:{adapter_port}/mcp"),
+        );
+        gs.registry.register(entry).unwrap();
+        let service = ImportService::new(
+            Arc::new(GatewayImportHost::new(gs.clone()).with_installed_hosts(Arc::new(Vec::new))),
+            AssetFetcher::for_loopback_test(
+                vec!["127.0.0.1".to_string()],
+                Some(vec![cdn_port]),
+                staging.path().to_path_buf(),
+                1024 * 1024,
+                2 * 1024 * 1024,
+            ),
+        );
+        let app = loopback_router(
+            &gs,
+            WebappBridge::new(enabled).with_import_service(service.clone()),
+        );
+        assert_eq!(activity(app.clone()).await, "idle");
+
+        let body = json!({
+            "dcc_type": "blender",
+            "url": format!("http://127.0.0.1:{cdn_port}/slow.glb"),
+            "format": "glb"
+        });
+        // Started on the service directly: with imports off the route refuses it.
+        let accepted = service.submit(&body, "/webapp/v1").await.unwrap();
+        let busy = if enabled { "busy" } else { "idle" };
+        assert_eq!(activity(app.clone()).await, busy, "enabled={enabled}");
+
+        for _ in 0..250 {
+            let job = service.job(&accepted.job_id).unwrap();
+            if serde_json::to_value(job.status).unwrap() != "running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!service.is_busy());
+        assert_eq!(activity(app).await, "idle");
+    }
+}
+
+#[tokio::test]
+async fn dropping_the_router_releases_the_gateway_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let gs = gateway_state(dir.path());
+    let ingress = Arc::downgrade(&gs.ingress);
+    let app = loopback_router(&gs, WebappBridge::new(true));
+    drop(gs);
+    drop(app);
+    assert!(
+        ingress.upgrade().is_none(),
+        "an activity probe keeps the gateway state alive"
+    );
+}

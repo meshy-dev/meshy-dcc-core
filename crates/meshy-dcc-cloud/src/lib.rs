@@ -10,7 +10,12 @@
 //!   prevent concurrent refresh-token replay.
 //! - Redacted `Debug` implementations on all credential and token types so secrets
 //!   are never emitted to logs, telemetry, or bug reports.
+//! - With the `asset-transfer` feature, allowlisted Meshy CDN asset download with
+//!   SHA-256 and safe archive staging ([`asset`]), shared by every import path.
 
+#[cfg(feature = "asset-transfer")]
+pub mod asset;
+pub mod import_params;
 pub mod mcp;
 pub mod oauth;
 pub mod profile;

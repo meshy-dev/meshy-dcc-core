@@ -43,6 +43,9 @@ pub struct GatewayIngressState {
     limits: GatewayLimits,
     rate_window: Mutex<MinuteWindow>,
     pending_admin_writes: AtomicUsize,
+    /// Work accepted through routes other than tool calls (imports, say)
+    /// that keeps the gateway busy while it runs.
+    activity_probes: parking_lot::RwLock<Vec<super::extension::ActivityProbe>>,
 }
 
 impl GatewayIngressState {
@@ -53,6 +56,7 @@ impl GatewayIngressState {
             limits,
             rate_window: Mutex::new(MinuteWindow::new()),
             pending_admin_writes: AtomicUsize::new(0),
+            activity_probes: parking_lot::RwLock::new(Vec::new()),
         }
     }
 
@@ -76,6 +80,16 @@ impl GatewayIngressState {
 
     pub(crate) fn pending_admin_writes(&self) -> usize {
         self.pending_admin_writes.load(Ordering::Relaxed)
+    }
+
+    /// Count `probe` in this gateway's activity check.
+    pub fn register_activity_probe(&self, probe: super::extension::ActivityProbe) {
+        self.activity_probes.write().push(probe);
+    }
+
+    /// Whether any registered activity probe reports running work.
+    pub(crate) fn activity_probes_busy(&self) -> bool {
+        self.activity_probes.read().iter().any(|probe| probe())
     }
 
     fn allow_request(&self, client_ip: IpAddr) -> bool {

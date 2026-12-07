@@ -79,6 +79,9 @@ async fn track_admin_write(
     next.run(request).await
 }
 
+/// Where the management page's import routes are served.
+const ADMIN_IMPORTS_SURFACE: &str = "/admin/api/imports";
+
 /// Build the admin sub-router.
 ///
 /// Mount this under `admin_path` (default `"/admin"`) on the main gateway
@@ -108,6 +111,9 @@ async fn track_admin_write(
 /// - `GET  /api/connectors`, `POST /api/connectors/install`,
 ///   `GET  /api/agents`, `POST /api/agents/skill`, `POST /api/report`,
 ///   `GET|PUT /api/settings`, `GET /api/telemetry/preview` → see `product`
+/// - `GET /api/imports/targets`, `POST /api/imports/import`,
+///   `GET /api/imports/jobs/{job_id}`, `POST /api/imports/jobs/{job_id}/resolve`
+///   → the gateway's import service (`gateway::import`), for this page only
 pub fn build_admin_router(state: AdminState) -> Router {
     // Changes to this computer (installs, code the apps will run, config
     // files): loopback peers only. A remote viewer runs the CLI there instead.
@@ -192,6 +198,15 @@ pub fn build_admin_router(state: AdminState) -> Router {
         .route(
             "/api/pending-imports/{id}/dismiss",
             routing::post(handle_pending_imports_dismiss.layer(from_fn(own_page_only))),
+        )
+        .nest(
+            "/api/imports",
+            crate::gateway::import::import_routes(
+                state.imports.clone(),
+                ADMIN_IMPORTS_SURFACE,
+                None,
+            )
+            .route_layer(from_fn(own_page_only)),
         )
         .route_layer(axum::middleware::from_fn(local_only));
     Router::new()

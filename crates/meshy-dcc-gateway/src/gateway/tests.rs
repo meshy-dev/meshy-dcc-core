@@ -390,8 +390,41 @@ async fn wait_gateway_sentinel_version(runner: &GatewayRunner, expected: &str, t
     }
 }
 
+/// Answers `GET <prefix>/ping`; registered only by the listener test below.
+struct PingExtension;
+
+const PING_EXTENSION_PREFIX: &str = "/loopback-extension-test";
+
+/// Unregisters [`PingExtension`] when dropped, so other tests in this process
+/// start gateways without it.
+struct PingExtensionRegistration;
+
+impl PingExtensionRegistration {
+    fn register() -> Self {
+        crate::gateway::extension::register_loopback_extension(std::sync::Arc::new(PingExtension));
+        Self
+    }
+}
+
+impl Drop for PingExtensionRegistration {
+    fn drop(&mut self) {
+        crate::gateway::extension::unregister_loopback_extension(PING_EXTENSION_PREFIX);
+    }
+}
+
+impl crate::gateway::extension::LoopbackExtension for PingExtension {
+    fn mount_prefix(&self) -> &str {
+        PING_EXTENSION_PREFIX
+    }
+
+    fn router(&self, _context: &crate::gateway::extension::ExtensionContext) -> axum::Router {
+        axum::Router::new().route("/ping", axum::routing::get(|| async { "pong" }))
+    }
+}
+
 #[tokio::test]
 async fn test_gateway_winner_serves_optional_remote_listener() {
+    let _ping = PingExtensionRegistration::register();
     let dir = tempfile::tempdir().unwrap();
     let gw_port = ephemeral_port();
     let remote_port = ephemeral_port();
@@ -413,14 +446,19 @@ async fn test_gateway_winner_serves_optional_remote_listener() {
         .await
         .expect("remote gateway listener should accept connections");
     assert!(resp.status().is_success());
-    // The website routes are served on the local listener only.
-    let local = reqwest::get(format!("http://127.0.0.1:{gw_port}/webapp/v1/status"))
-        .await
-        .unwrap();
-    assert_ne!(local.status(), reqwest::StatusCode::NOT_FOUND);
-    let remote = reqwest::get(format!("http://127.0.0.1:{remote_port}/webapp/v1/status"))
-        .await
-        .unwrap();
+    // Loopback extensions are served on the local listener only.
+    let local = reqwest::get(format!(
+        "http://127.0.0.1:{gw_port}/loopback-extension-test/ping"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(local.status(), reqwest::StatusCode::OK);
+    assert_eq!(local.text().await.unwrap(), "pong");
+    let remote = reqwest::get(format!(
+        "http://127.0.0.1:{remote_port}/loopback-extension-test/ping"
+    ))
+    .await
+    .unwrap();
     assert_eq!(remote.status(), reqwest::StatusCode::NOT_FOUND);
 
     if let Some(abort) = outcome.gateway_abort {

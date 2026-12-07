@@ -6,19 +6,19 @@ import {
   errorCode,
   errorMessage,
   extractLibraryItems,
-  pollWebappJobUntilSettled,
+  pollImportJobUntilSettled,
   resolveCloudDownload,
-  resolveWebappJob,
-  submitWebappImport,
+  resolveImportJob,
+  submitImport,
   useCloudAuthStatus,
   useCloudLibraryQuery,
   useCloudLogin,
   useCloudLogout,
-  useWebappTargets,
+  useImportTargets,
   type CloudLibraryItem,
   type CloudRegion,
-  type WebappCandidateInstance,
-  type WebappTarget,
+  type ImportCandidateInstance,
+  type ImportTarget,
 } from './api';
 import { dccName } from './catalog';
 import { Command, DccLogo, ExternalLink, Icon, Tag, type T } from './ui';
@@ -26,7 +26,7 @@ import { Command, DccLogo, ExternalLink, Icon, Tag, type T } from './ui';
 type SendState =
   | { kind: 'idle' }
   | { kind: 'sending'; stage: string }
-  | { kind: 'ambiguous'; message: string; candidates: WebappCandidateInstance[]; format: string }
+  | { kind: 'ambiguous'; message: string; candidates: ImportCandidateInstance[]; format: string }
   | { kind: 'confirm_launch'; message: string; format: string }
   | { kind: 'needs_action'; jobId: string; message: string }
   | { kind: 'ok'; message: string }
@@ -44,7 +44,7 @@ type TargetOption = {
 };
 
 function buildTargetOptions(
-  instances: WebappTarget[],
+  instances: ImportTarget[],
   installed: Array<{ dcc_type: string; display_name: string; installed: boolean; can_auto_launch: boolean; per_project: boolean }>,
 ): TargetOption[] {
   const options: TargetOption[] = [];
@@ -100,7 +100,7 @@ export function LibraryPanel(props: {
   const authQuery = useCloudAuthStatus(local, Boolean(pendingAuthorizeUrl));
   const loginMutation = useCloudLogin();
   const logoutMutation = useCloudLogout();
-  const targetsQuery = useWebappTargets(local);
+  const targetsQuery = useImportTargets(local);
 
   const sessionUsable = cloudSessionUsable(authQuery.data);
   const libraryQuery = useCloudLibraryQuery(
@@ -167,7 +167,7 @@ export function LibraryPanel(props: {
       });
 
       setItemState(item.id, { kind: 'sending', stage: t('product.library.stage.sending') });
-      const submission = await submitWebappImport({
+      const submission = await submitImport({
         dcc_type: activeTarget.dccType,
         instance_id: overrides?.instanceId ?? activeTarget.instanceId,
         url: resolved.url,
@@ -201,7 +201,7 @@ export function LibraryPanel(props: {
       }
 
       setItemState(item.id, { kind: 'sending', stage: submission.accepted.stage || t('product.pendingImport.stage.importing') });
-      const finalJob = await pollWebappJobUntilSettled(submission.accepted.job_id, (job) => {
+      const finalJob = await pollImportJobUntilSettled(submission.accepted.job_id, (job) => {
         if (job.stage) setItemState(item.id, { kind: 'sending', stage: job.stage });
       });
 
@@ -232,8 +232,8 @@ export function LibraryPanel(props: {
   async function resolveItemConflict(taskId: string, jobId: string, policy: 'close_and_new' | 'import_resource') {
     setItemState(taskId, { kind: 'sending', stage: t('product.pendingImport.stage.importing') });
     try {
-      await resolveWebappJob(jobId, policy);
-      const finalJob = await pollWebappJobUntilSettled(jobId, (job) => {
+      await resolveImportJob(jobId, policy);
+      const finalJob = await pollImportJobUntilSettled(jobId, (job) => {
         if (job.stage) setItemState(taskId, { kind: 'sending', stage: job.stage });
       });
       if (finalJob.status === 'ok') {

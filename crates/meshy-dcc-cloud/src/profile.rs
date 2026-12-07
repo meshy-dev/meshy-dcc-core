@@ -158,8 +158,7 @@ pub fn validate_meshy_cdn_url(raw: &str) -> Result<Url, CloudError> {
     let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
     let extra_allowed = std::env::var(ENV_ALLOWED_ASSET_HOSTS)
         .ok()
-        .map(|raw| is_in_extra_asset_hosts(&raw, &host_lower))
-        .unwrap_or(false);
+        .is_some_and(|raw| extra_asset_hosts(&raw).contains(&host_lower));
     if !CDN_ALLOWED_HOSTS.contains(&host_lower.as_str()) && !extra_allowed {
         return Err(CloudError::DisallowedCdnUrl(host_lower));
     }
@@ -167,18 +166,39 @@ pub fn validate_meshy_cdn_url(raw: &str) -> Result<Url, CloudError> {
     Ok(parsed)
 }
 
-fn is_in_extra_asset_hosts(raw: &str, candidate: &str) -> bool {
-    raw.split(',').any(|entry| {
-        let trimmed = entry.trim().trim_end_matches('.').to_ascii_lowercase();
-        !trimmed.is_empty()
-            && !trimmed.contains('*')
-            && !trimmed.contains('/')
-            && !trimmed.contains(':')
-            && !trimmed.contains('@')
-            && trimmed.contains('.')
-            && trimmed.parse::<std::net::IpAddr>().is_err()
-            && trimmed == candidate
-    })
+/// Exact hostnames from a comma-separated [`ENV_ALLOWED_ASSET_HOSTS`] value:
+/// lowercase DNS names only, no wildcards, ports, paths, userinfo or IP
+/// literals. The one parser for both asset URL checks.
+pub(crate) fn extra_asset_hosts(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .filter_map(normalize_exact_asset_host)
+        .collect()
+}
+
+fn normalize_exact_asset_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed.len() > 253
+        || trimmed.contains('*')
+        || trimmed.contains('/')
+        || trimmed.contains(':')
+        || trimmed.contains('@')
+        || trimmed.contains(char::is_whitespace)
+        || !trimmed.contains('.')
+        || trimmed.parse::<std::net::IpAddr>().is_ok()
+    {
+        return None;
+    }
+    let valid_labels = trimmed.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    });
+    if valid_labels { Some(trimmed) } else { None }
 }
 
 /// Map a Core `dcc_type` identifier to the Hosted MCP `download_model` consumer tag.
@@ -243,6 +263,14 @@ mod tests {
                 "expected rejected URL: {rejected}"
             );
         }
+    }
+
+    #[test]
+    fn extra_asset_hosts_accept_exact_dns_and_reject_wildcards_or_ips() {
+        let parsed = extra_asset_hosts(
+            " assets.example.test , CDN.EXAMPLE.TEST. , *.example.test , 127.0.0.1 , https://bad.example.test , localhost , bad:443 , user@host.test ",
+        );
+        assert_eq!(parsed, vec!["assets.example.test", "cdn.example.test"]);
     }
 
     #[test]
