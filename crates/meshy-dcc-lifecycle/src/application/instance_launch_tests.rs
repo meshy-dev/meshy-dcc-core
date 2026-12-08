@@ -53,7 +53,7 @@ fn host_spawn_rebinds_ui_target_without_losing_launch_context() {
         let mut child = spawn_host(
             &plan,
             "custom-host",
-            &root,
+            Some(&root),
             "new-operation",
             Path::new("launch-registry"),
         )
@@ -1842,4 +1842,154 @@ fn launched_here_follows_the_operation_named_on_the_row() {
     assert!(!launched_here(&registry, &adopted));
     assert!(!launched_here(&registry, &unknown));
     assert!(!launched_here(&registry, &plain));
+}
+
+// ── Starting a host without a project ──────────────────────────────────────
+
+/// A registry launch plan for `dcc` that runs `script` with `/bin/sh -c`.
+#[cfg(unix)]
+fn host_plan(registry: &Path, dcc: &str, argv_tail: &[&str]) {
+    let plans = registry.join(LAUNCH_PLAN_DIR_NAME);
+    std::fs::create_dir_all(&plans).unwrap();
+    let mut argv = vec![PLACEHOLDER_EXECUTABLE.to_string(), "-c".to_string()];
+    argv.extend(argv_tail.iter().map(|token| (*token).to_string()));
+    std::fs::write(
+        plans.join(format!("{dcc}.json")),
+        json!({
+            "schema_version": 1,
+            "dcc_type": dcc,
+            "executable": "/bin/sh",
+            "argv": argv,
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+fn host_request(registry: &Path, timeout_ms: u64) -> StartHostRequest {
+    StartHostRequest {
+        dcc_type: "blender".to_string(),
+        registry_dir: registry.to_path_buf(),
+        timeout: Duration::from_millis(timeout_ms),
+        interval: Duration::from_millis(50),
+    }
+}
+
+/// The started host is recognized by its operation ID only: another
+/// instance of the same host that is already live is never taken for it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_host_starts_without_a_project_and_only_its_own_instance_is_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = dir.path().join("registry");
+    let marker = dir.path().join("started.txt");
+    let script = format!(
+        "echo \"$MESHY_DCC_START_OPERATION_ID\" > '{0}'; \
+         test -z \"${{MESHY_DCC_START_PROJECT+x}}\" || echo project >> '{0}'",
+        marker.display()
+    );
+    host_plan(&registry, "blender", &[&script]);
+    let port = spawn_host_fixture().await;
+    // The user's own Blender, already open and ready.
+    let other = register(&registry, "blender", port, &[]);
+
+    let watch_registry = registry.clone();
+    let watch_marker = marker.clone();
+    let started = tokio::spawn(async move {
+        for _ in 0..200 {
+            if let Ok(text) = std::fs::read_to_string(&watch_marker)
+                && let Some(operation) = text.lines().next().filter(|line| !line.is_empty())
+            {
+                return register(
+                    &watch_registry,
+                    "blender",
+                    port,
+                    &[("meshy_dcc_operation_id", operation)],
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the host was not started");
+    });
+
+    let value = start_host(host_request(&registry, 5_000)).await.unwrap();
+    let started = started.await.unwrap();
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["instance_id"], started.instance_id.to_string());
+    assert_ne!(value["instance_id"], other.instance_id.to_string());
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap().lines().count(),
+        1,
+        "the host was started with a project"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_host_that_never_registers_times_out_and_reports_its_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = dir.path().join("registry");
+    host_plan(&registry, "blender", &["exit 0"]);
+    let other = spawn_host_fixture().await;
+    register(&registry, "blender", other, &[]);
+
+    let value = start_host(host_request(&registry, 400)).await.unwrap();
+    assert_eq!(value["ok"], false, "{value}");
+    assert_eq!(value["blocking_state"], "timeout");
+    assert!(value["pid"].as_u64().is_some(), "{value}");
+    assert_eq!(value["instance_id"], Value::Null);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_host_without_a_project_free_plan_is_not_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = dir.path().join("registry");
+    let value = start_host(host_request(&registry, 400)).await.unwrap();
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["blocking_state"], "launch_plan_missing");
+
+    let marker = dir.path().join("started.txt");
+    let script = format!("touch '{}'", marker.display());
+    host_plan(&registry, "blender", &[&script, PLACEHOLDER_PROJECT]);
+    let value = start_host(host_request(&registry, 400)).await.unwrap();
+    assert_eq!(value["ok"], false, "{value}");
+    assert_eq!(value["blocking_state"], "invalid_launch_plan");
+    assert!(!marker.exists(), "a plan that needs a project was started");
+}
+
+/// A start that waits past its deadline for another start of the same host
+/// times out and starts nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_start_that_waits_out_its_deadline_on_the_host_lock_starts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = dir.path().join("registry");
+    let marker = dir.path().join("starts.txt");
+    let script = format!("echo started >> '{}'", marker.display());
+    host_plan(&registry, "blender", &[&script]);
+
+    // A start that holds the lock while it waits for its host to register.
+    let first = tokio::spawn(start_host(host_request(&registry, 1_500)));
+    for _ in 0..100 {
+        if marker.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(marker.exists(), "the first start did not start its host");
+
+    let second = start_host(host_request(&registry, 300)).await.unwrap();
+    assert_eq!(second["ok"], false, "{second}");
+    assert_eq!(second["blocking_state"], "timeout");
+    assert_eq!(second["pid"], Value::Null, "{second}");
+
+    let first = first.await.unwrap().unwrap();
+    assert_eq!(first["blocking_state"], "timeout", "{first}");
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap().lines().count(),
+        1,
+        "the second start started a host"
+    );
 }

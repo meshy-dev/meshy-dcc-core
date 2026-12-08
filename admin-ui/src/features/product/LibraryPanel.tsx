@@ -19,6 +19,8 @@ import {
   type CloudRegion,
   type ImportCandidateInstance,
   type ImportTarget,
+  type ResolvePolicy,
+  allowedResolvePolicies,
 } from './api';
 import { dccName } from './catalog';
 import { Command, DccLogo, ExternalLink, Icon, Tag, type T } from './ui';
@@ -28,7 +30,7 @@ type SendState =
   | { kind: 'sending'; stage: string }
   | { kind: 'ambiguous'; message: string; candidates: ImportCandidateInstance[]; format: string }
   | { kind: 'confirm_launch'; message: string; format: string }
-  | { kind: 'needs_action'; jobId: string; message: string }
+  | { kind: 'needs_action'; jobId: string; message: string; policies: ResolvePolicy[] }
   | { kind: 'ok'; message: string }
   | { kind: 'error'; message: string };
 
@@ -41,7 +43,15 @@ type TargetOption = {
   canAutoLaunch: boolean;
   supportsConflictPolicy: boolean;
   formats: string[];
+  /** Why a live instance cannot take imports now. */
+  unavailable?: 'update' | 'starting' | 'unsupported';
 };
+
+function unavailableReason(inst: ImportTarget): TargetOption['unavailable'] {
+  if (inst.import_supported) return undefined;
+  if (inst.unsupported_reason === null) return 'starting';
+  return inst.upgrade_command ? 'update' : 'unsupported';
+}
 
 function buildTargetOptions(
   instances: ImportTarget[],
@@ -59,9 +69,9 @@ function buildTargetOptions(
       label: `${dccName(inst.dcc_type)} · ${inst.display_name} (${inst.instance_short})`,
       online: true,
       canAutoLaunch: false,
-      supportsConflictPolicy:
-        inst.dcc_type === 'substance3d_painter' || inst.import_contract.supports_project_open_options,
-      formats: inst.import_contract.formats.length > 0 ? inst.import_contract.formats : ['glb', 'fbx', 'obj'],
+      supportsConflictPolicy: inst.import_contract?.supports_project_open_options ?? false,
+      formats: inst.import_contract?.formats ?? ['glb', 'fbx', 'obj'],
+      unavailable: unavailableReason(inst),
     });
   }
 
@@ -125,7 +135,7 @@ export function LibraryPanel(props: {
   useEffect(() => {
     if (targetOptions.length === 0) return;
     if (!selectedTargetKey || !targetOptions.some((opt) => opt.key === selectedTargetKey)) {
-      setSelectedTargetKey(targetOptions[0].key);
+      setSelectedTargetKey((targetOptions.find((opt) => !opt.unavailable) ?? targetOptions[0]).key);
     }
   }, [targetOptions, selectedTargetKey]);
 
@@ -210,6 +220,7 @@ export function LibraryPanel(props: {
           kind: 'needs_action',
           jobId: finalJob.job_id,
           message: finalJob.message || t('product.pendingImport.painterConflict'),
+          policies: allowedResolvePolicies(finalJob),
         });
         return;
       }
@@ -229,7 +240,16 @@ export function LibraryPanel(props: {
     }
   }
 
-  async function resolveItemConflict(taskId: string, jobId: string, policy: 'close_and_new' | 'import_resource') {
+  async function resolveItemConflict(taskId: string, jobId: string, policy: ResolvePolicy | 'cancel') {
+    if (policy === 'cancel') {
+      try {
+        await resolveImportJob(jobId, 'cancel');
+        setItemState(taskId, { kind: 'idle' });
+      } catch (err) {
+        setItemState(taskId, { kind: 'error', message: errorMessage(err) });
+      }
+      return;
+    }
     setItemState(taskId, { kind: 'sending', stage: t('product.pendingImport.stage.importing') });
     try {
       await resolveImportJob(jobId, policy);
@@ -398,9 +418,16 @@ export function LibraryPanel(props: {
                           onChange={(e) => setSelectedTargetKey(e.target.value)}
                         >
                           {targetOptions.map((opt) => (
-                            <option key={opt.key} value={opt.key}>
+                            <option key={opt.key} value={opt.key} disabled={Boolean(opt.unavailable)}>
                               {opt.online ? '● ' : '○ '}
                               {opt.label}
+                              {opt.unavailable === 'update'
+                                ? ` (${t('product.library.targetNeedsUpdate')})`
+                                : opt.unavailable === 'starting'
+                                  ? ` (${t('product.library.targetStarting')})`
+                                  : opt.unavailable
+                                    ? ` (${t('product.library.targetCannotImport')})`
+                                    : ''}
                             </option>
                           ))}
                         </select>
@@ -534,19 +561,30 @@ export function LibraryPanel(props: {
                               <div className="pd-pending-alert">
                                 <p className="pd-note">{state.message}</p>
                                 <div className="pd-pending-actions">
-                                  <button
-                                    type="button"
-                                    className="pd-btn sm primary"
-                                    onClick={() => void resolveItemConflict(item.id, state.jobId, 'close_and_new')}
-                                  >
-                                    {t('product.pendingImport.policy.closeAndNew')}
-                                  </button>
+                                  {state.policies.includes('close_and_new') ? (
+                                    <button
+                                      type="button"
+                                      className="pd-btn sm primary"
+                                      onClick={() => void resolveItemConflict(item.id, state.jobId, 'close_and_new')}
+                                    >
+                                      {t('product.pendingImport.policy.closeAndNew')}
+                                    </button>
+                                  ) : null}
+                                  {state.policies.includes('import_resource') ? (
+                                    <button
+                                      type="button"
+                                      className="pd-btn sm secondary"
+                                      onClick={() => void resolveItemConflict(item.id, state.jobId, 'import_resource')}
+                                    >
+                                      {t('product.pendingImport.policy.importResource')}
+                                    </button>
+                                  ) : null}
                                   <button
                                     type="button"
                                     className="pd-btn sm secondary"
-                                    onClick={() => void resolveItemConflict(item.id, state.jobId, 'import_resource')}
+                                    onClick={() => void resolveItemConflict(item.id, state.jobId, 'cancel')}
                                   >
-                                    {t('product.pendingImport.policy.importResource')}
+                                    {t('product.pendingImport.policy.cancel')}
                                   </button>
                                 </div>
                               </div>
@@ -559,7 +597,7 @@ export function LibraryPanel(props: {
                               <button
                                 type="button"
                                 className="pd-btn sm primary"
-                                disabled={!activeTarget || busy}
+                                disabled={!activeTarget || Boolean(activeTarget.unavailable) || busy}
                                 onClick={() => void sendItemToDcc(item)}
                               >
                                 {activeTarget ? (

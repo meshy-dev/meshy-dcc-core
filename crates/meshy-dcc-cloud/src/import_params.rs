@@ -1,11 +1,16 @@
-//! The rules for import parameters (DCC type, format, name, frame rate,
-//! conflict policy and request or task IDs).
+//! The rules for import parameters (DCC type, format, name, conflict policy
+//! and request or task IDs), how a connector's `scene_import` declaration is
+//! read, and the request its declared tool takes.
 //!
 //! The gateway's import routes, its pending-import queue and the CLI's
 //! `meshy-dcc://import` link parser check the same parameters; each keeps its
 //! own error codes and messages and applies the rules from here.
 
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 
 /// Longest accepted DCC type identifier.
 pub const MAX_IDENTIFIER_LEN: usize = 64;
@@ -15,9 +20,6 @@ pub const MAX_FORMAT_LEN: usize = 16;
 
 /// Longest accepted display name, request ID or task ID.
 pub const MAX_TEXT_LEN: usize = 128;
-
-/// Highest accepted frame rate.
-pub const MAX_FRAME_RATE: f64 = 240.0;
 
 /// What a host does when a project is already open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -90,12 +92,6 @@ pub fn is_printable_text(value: &str) -> bool {
     value.len() <= MAX_TEXT_LEN && !value.chars().any(char::is_control)
 }
 
-/// A finite frame rate in `(0, MAX_FRAME_RATE]`.
-#[must_use]
-pub fn is_frame_rate(value: f64) -> bool {
-    value.is_finite() && value > 0.0 && value <= MAX_FRAME_RATE
-}
-
 /// A display name that cannot be read as a path: at most [`MAX_TEXT_LEN`]
 /// bytes, without `/`, `\`, `..` or NUL. Expects the trimmed name.
 #[must_use]
@@ -105,6 +101,185 @@ pub fn is_safe_name(value: &str) -> bool {
         && !value.contains('\\')
         && !value.contains("..")
         && !value.contains('\0')
+}
+
+/// Newest `scene_import` declaration version this core reads.
+pub const SCENE_IMPORT_VERSION: u64 = 1;
+
+/// Largest asset a declaration may accept, in megabytes, and the default.
+pub const MAX_IMPORT_FILE_SIZE_MB: u64 = 1024;
+
+/// A connector's valid `capabilities.scene_import` declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SceneImport {
+    /// Skill loaded before the import tool is called.
+    pub skill: String,
+    /// Backend tool name, without an instance prefix.
+    pub tool: String,
+    /// Lowercase formats in the connector's order of preference.
+    pub formats: Vec<String>,
+    pub accepts_animation: bool,
+    pub max_file_size_mb: u64,
+    pub supports_project_open_options: bool,
+}
+
+/// Why a registry row does not declare a usable scene import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneImportRefusal {
+    /// No `scene_import` key: an older connector.
+    Missing,
+    /// `scene_import: false`: the host does not import models.
+    NotSupported,
+    /// The declaration is malformed.
+    Invalid,
+    /// The declaration's version is newer than [`SCENE_IMPORT_VERSION`].
+    NewerVersion,
+}
+
+/// The `scene_import` value in a row's `capabilities` extra, if any.
+#[must_use]
+pub fn scene_import_value(capabilities: Option<&Value>) -> Option<&Value> {
+    capabilities?.as_object()?.get("scene_import")
+}
+
+/// Read a `scene_import` declaration. Formats are trimmed, lowercased and
+/// deduplicated in order; each is 1..=16 letters or digits and not `zip`.
+/// Unknown keys are ignored.
+///
+/// # Errors
+///
+/// What makes the declaration unusable.
+pub fn parse_scene_import(value: Option<&Value>) -> Result<SceneImport, SceneImportRefusal> {
+    let value = value.ok_or(SceneImportRefusal::Missing)?;
+    if value == &Value::Bool(false) {
+        return Err(SceneImportRefusal::NotSupported);
+    }
+    let object = value.as_object().ok_or(SceneImportRefusal::Invalid)?;
+    if let Some(version) = object.get("version") {
+        match version.as_u64() {
+            Some(v) if v > SCENE_IMPORT_VERSION => return Err(SceneImportRefusal::NewerVersion),
+            Some(v) if v >= 1 => {}
+            _ => return Err(SceneImportRefusal::Invalid),
+        }
+    }
+    scene_import_v1(object).ok_or(SceneImportRefusal::Invalid)
+}
+
+fn scene_import_v1(object: &Map<String, Value>) -> Option<SceneImport> {
+    let text = |key: &str| {
+        object
+            .get(key)?
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let flag = |key: &str| match object.get(key) {
+        None => Some(false),
+        Some(value) => value.as_bool(),
+    };
+    let skill = text("skill")?;
+    let tool = text("tool")?;
+    let mut formats: Vec<String> = Vec::new();
+    for item in object.get("formats")?.as_array()? {
+        let format = item.as_str()?.trim().to_ascii_lowercase();
+        if !is_format(&format) || format == "zip" {
+            return None;
+        }
+        if !formats.contains(&format) {
+            formats.push(format);
+        }
+    }
+    if formats.is_empty() {
+        return None;
+    }
+    let max_file_size_mb = match object.get("max_file_size_mb") {
+        None => MAX_IMPORT_FILE_SIZE_MB,
+        Some(value) => value
+            .as_u64()
+            .filter(|mb| *mb > 0)?
+            .min(MAX_IMPORT_FILE_SIZE_MB),
+    };
+    Some(SceneImport {
+        skill,
+        tool,
+        formats,
+        accepts_animation: flag("accepts_animation")?,
+        max_file_size_mb,
+        supports_project_open_options: flag("supports_project_open_options")?,
+    })
+}
+
+/// One file to import, as a `meshy_dcc_core.asset_import` v1
+/// `ImportToSceneRequest` for a connector's declared tool.
+#[derive(Debug, Clone, Copy)]
+pub struct SceneImportRequest<'a> {
+    pub local_path: &'a Path,
+    pub format: &'a str,
+    /// Display name; the file stem names the asset otherwise.
+    pub name: Option<&'a str>,
+    /// Set only for a connector that accepts animation.
+    pub animation: Option<bool>,
+    /// Set only for a connector that supports project open options.
+    pub conflict_policy: Option<&'a str>,
+    /// Texture files by channel.
+    pub textures: &'a BTreeMap<String, PathBuf>,
+}
+
+impl SceneImportRequest<'_> {
+    /// The tool arguments. Host hints go in `extra`; there are no other
+    /// top-level keys.
+    #[must_use]
+    pub fn to_arguments(&self) -> Value {
+        let asset_id = self.name.map_or_else(
+            || {
+                self.local_path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .filter(|stem| !stem.is_empty())
+                    .unwrap_or("asset")
+                    .to_string()
+            },
+            str::to_string,
+        );
+        let mut descriptor_extra = Map::new();
+        if let Some(name) = self.name {
+            descriptor_extra.insert("display_name".into(), Value::String(name.to_string()));
+        }
+        if !self.textures.is_empty() {
+            let channels: Map<String, Value> = self
+                .textures
+                .iter()
+                .map(|(channel, path)| {
+                    (
+                        channel.clone(),
+                        Value::String(path.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect();
+            descriptor_extra.insert("textures".into(), Value::Object(channels));
+        }
+        let mut extra = Map::new();
+        if let Some(animation) = self.animation {
+            extra.insert("animation".into(), Value::Bool(animation));
+        }
+        if let Some(policy) = self.conflict_policy {
+            extra.insert("conflict_policy".into(), Value::String(policy.to_string()));
+        }
+        json!({
+            "descriptor": {
+                "asset_id": asset_id,
+                "variants": [{
+                    "local_path": self.local_path.to_string_lossy(),
+                    "format": self.format,
+                    "preferred": true,
+                }],
+                "extra": descriptor_extra,
+            },
+            "material_mode": "as_authored",
+            "extra": extra,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -125,7 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn formats_names_text_and_frame_rates() {
+    fn formats_names_and_text() {
         assert!(is_format("glb"));
         for bad in ["", "g.lb", "a b", &"a".repeat(17)] {
             assert!(!is_format(bad), "{bad}");
@@ -137,11 +312,6 @@ mod tests {
         assert!(is_printable_text("req-1"));
         assert!(!is_printable_text("a\nb"));
         assert!(!is_printable_text(&"r".repeat(129)));
-        assert!(is_frame_rate(30.0));
-        assert!(is_frame_rate(240.0));
-        for bad in [0.0, -1.0, 240.5, f64::NAN, f64::INFINITY] {
-            assert!(!is_frame_rate(bad), "{bad}");
-        }
     }
 
     #[test]
@@ -155,5 +325,61 @@ mod tests {
             Some(ConflictPolicy::CloseAndNew)
         );
         assert_eq!(ConflictPolicy::parse_str("maybe"), None);
+    }
+
+    #[test]
+    fn scene_import_declarations_are_read_as_documented() {
+        use serde_json::json;
+        let parse = |value: Value| parse_scene_import(Some(&value));
+        let base = json!({"skill": "s", "tool": "t", "formats": [" FBX", "glb", "fbx", "USDZ"]});
+        let declared = parse(base.clone()).unwrap();
+        assert_eq!(
+            declared.formats,
+            ["fbx", "glb", "usdz"],
+            "lowercased, deduped, in order"
+        );
+        assert!(!declared.accepts_animation);
+        assert!(!declared.supports_project_open_options);
+        assert_eq!(declared.max_file_size_mb, 1024);
+
+        let mut big = base.clone();
+        big["max_file_size_mb"] = json!(4096);
+        big["version"] = json!(1);
+        big["future_key"] = json!({"ignored": true});
+        assert_eq!(parse(big).unwrap().max_file_size_mb, 1024);
+
+        assert_eq!(parse_scene_import(None), Err(SceneImportRefusal::Missing));
+        assert_eq!(parse(json!(false)), Err(SceneImportRefusal::NotSupported));
+        let mut newer = base.clone();
+        newer["version"] = json!(2);
+        assert_eq!(parse(newer), Err(SceneImportRefusal::NewerVersion));
+        for invalid in [
+            json!(true),
+            json!(null),
+            json!("blender"),
+            json!({"skill": "", "tool": "t", "formats": ["glb"]}),
+            json!({"skill": "s", "tool": " ", "formats": ["glb"]}),
+            json!({"skill": "s", "tool": "t"}),
+            json!({"skill": "s", "tool": "t", "formats": []}),
+            json!({"skill": "s", "tool": "t", "formats": ["glb", "zip"]}),
+            json!({"skill": "s", "tool": "t", "formats": ["gl b"]}),
+            json!({"skill": "s", "tool": "t", "formats": ["abcdefghijklmnopq"]}),
+            json!({"skill": "s", "tool": "t", "formats": ["glb", 3]}),
+            json!({"skill": "s", "tool": "t", "formats": ["glb"], "version": 0}),
+            json!({"skill": "s", "tool": "t", "formats": ["glb"], "version": "1"}),
+            json!({"skill": "s", "tool": "t", "formats": ["glb"], "max_file_size_mb": 0}),
+            json!({"skill": "s", "tool": "t", "formats": ["glb"], "accepts_animation": "yes"}),
+        ] {
+            assert_eq!(
+                parse(invalid.clone()),
+                Err(SceneImportRefusal::Invalid),
+                "{invalid}"
+            );
+        }
+        assert_eq!(
+            scene_import_value(Some(&json!({"scene_import": false, "other": 1}))),
+            Some(&json!(false))
+        );
+        assert_eq!(scene_import_value(Some(&json!([1]))), None);
     }
 }

@@ -304,14 +304,16 @@ export type ImportTarget = {
   host_version?: string | null;
   adapter_version?: string | null;
   status: string;
-  transport: 'core_adapter';
+  import_supported: boolean;
+  unsupported_reason: string | null;
+  upgrade_command: string | null;
+  /** The connector's declared scene import; null when it cannot import. */
   import_contract: {
     formats: string[];
     accepts_animation: boolean;
     max_file_size_mb: number;
-    readback_guaranteed: boolean;
     supports_project_open_options: boolean;
-  };
+  } | null;
 };
 
 export type InstalledDccInfo = {
@@ -323,10 +325,17 @@ export type InstalledDccInfo = {
   installed: boolean;
 };
 
+export type InstallCommand = {
+  dcc_type: string;
+  per_project: boolean;
+  install_command: string;
+};
+
 export type ImportTargetsResponse = {
   protocol_version: number;
   instances: ImportTarget[];
   installed_dccs: InstalledDccInfo[];
+  install_commands: InstallCommand[];
 };
 
 export type ImportCandidateInstance = {
@@ -335,7 +344,11 @@ export type ImportCandidateInstance = {
   dcc_type: string;
   display_name: string;
   host_version?: string | null;
-  transport: string;
+  adapter_version?: string | null;
+  status: string;
+  import_supported: boolean;
+  unsupported_reason: string | null;
+  upgrade_command: string | null;
 };
 
 export type ImportPayload = {
@@ -347,8 +360,6 @@ export type ImportPayload = {
   name?: string;
   conflict_policy?: 'ask' | 'close_and_new' | 'import_resource' | string;
   animation?: boolean;
-  frame_rate?: number;
-  sim_ready?: boolean;
   auto_launch_confirmed?: boolean;
 };
 
@@ -363,23 +374,32 @@ export type ImportConflictError = {
   status: 'error';
   code: string;
   message: string;
+  retryable: boolean;
   candidates?: ImportCandidateInstance[];
   can_auto_launch?: boolean;
   per_project?: boolean;
+  command?: string;
+  supported_formats?: string[];
 };
 
 export type ImportJobStatus = {
   job_id: string;
   request_id: string;
   status: 'running' | 'needs_action' | 'ok' | 'error';
-  stage?: string;
+  stage: string;
   code?: string;
   message?: string;
   details?: Record<string, unknown>;
-  readback?: Record<string, unknown>;
+  readback?: {
+    imported_nodes: string[];
+    imported_count: number;
+    warnings: Array<{ code: string; message: string }>;
+  };
   instance_id?: string;
-  duration_ms?: number;
+  duration_ms: number;
   retryable?: boolean;
+  command?: string;
+  supported_formats?: string[];
 };
 
 export type PendingImportItem = {
@@ -394,8 +414,6 @@ export type PendingImportItem = {
   instance_id?: string | null;
   conflict_policy?: string | null;
   animation?: boolean | null;
-  frame_rate?: number | null;
-  sim_ready?: boolean | null;
   created_at_unix: number;
   expires_at_unix: number;
   status: 'pending' | 'confirmed' | 'dismissed';
@@ -577,9 +595,20 @@ export async function fetchImportJob(jobId: string): Promise<ImportJobStatus> {
   return adminJsonResponse<ImportJobStatus>(res, path);
 }
 
+/** A way to continue an import that waits for the user. */
+export type ResolvePolicy = 'close_and_new' | 'import_resource';
+
+/** The ways to continue `job` it offers (`details.allowed_policies`). */
+export function allowedResolvePolicies(job: ImportJobStatus): ResolvePolicy[] {
+  const offered = job.details?.allowed_policies;
+  const known: ResolvePolicy[] = ['close_and_new', 'import_resource'];
+  if (!Array.isArray(offered)) return known;
+  return known.filter((policy) => offered.includes(policy));
+}
+
 export async function resolveImportJob(
   jobId: string,
-  conflictPolicy: 'close_and_new' | 'import_resource',
+  conflictPolicy: ResolvePolicy | 'cancel',
 ): Promise<ImportAccepted> {
   const path = `${IMPORTS_PATH}/jobs/${encodeURIComponent(jobId)}/resolve`;
   const res = await fetch(`${API_BASE}${path}`, {
@@ -617,6 +646,18 @@ export function usePendingImportsQuery(enabled = true) {
   });
 }
 
+/** Whether `item` links a `.zip` without naming the model format inside it. */
+export function linkNeedsModelFormat(item: PendingImportItem): boolean {
+  const named = item.format?.trim().toLowerCase();
+  if (named && named !== 'zip') return false;
+  if (!item.url) return false;
+  try {
+    return new URL(item.url).pathname.toLowerCase().endsWith('.zip');
+  } catch {
+    return false;
+  }
+}
+
 export function useConfirmPendingImport() {
   return useMutation({
     mutationFn: (body: {
@@ -625,14 +666,19 @@ export function useConfirmPendingImport() {
       conflict_policy?: string;
       auto_launch_confirmed?: boolean;
       mark_confirmed?: boolean;
+      format?: string;
+      new_attempt?: boolean;
     }) =>
-      postJson<{ ok: boolean; id: string; import_request: ImportPayload }>(
+      // `job_id`: the job this link's current attempt already started.
+      postJson<{ ok: boolean; id: string; import_request: ImportPayload; job_id?: string }>(
         `/pending-imports/${encodeURIComponent(body.id)}/confirm`,
         {
           instance_id: body.instance_id,
           conflict_policy: body.conflict_policy,
           auto_launch_confirmed: body.auto_launch_confirmed,
           mark_confirmed: body.mark_confirmed,
+          format: body.format,
+          new_attempt: body.new_attempt || undefined,
         },
         30_000,
       ),

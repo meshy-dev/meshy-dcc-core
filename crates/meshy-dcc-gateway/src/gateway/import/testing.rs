@@ -161,8 +161,8 @@ fn zip_with_textures() -> Vec<u8> {
     buf.into_inner()
 }
 
-/// Adapter MCP endpoint: answers `load_skill`, and `meshy_import__import_asset`
-/// as a scene host (`painter == false`) or a single-project host.
+/// Adapter MCP endpoint: answers `load_skill`, and its declared scene import
+/// tool as a scene host (`painter == false`) or a single-project host.
 fn mock_adapter(
     label: &'static str,
     painter: bool,
@@ -188,42 +188,61 @@ fn mock_adapter(
                     let text = |body: Value| {
                         json!({"content": [{"type": "text", "text": body.to_string()}], "isError": false})
                     };
+                    let imported = |nodes: Value| {
+                        text(json!({
+                            "success": true,
+                            "message": "imported",
+                            "context": {
+                                "success": true,
+                                "imported_nodes": nodes,
+                                "warnings": [],
+                                "extra": {}
+                            }
+                        }))
+                    };
                     let result = match tool.as_str() {
                         "load_skill" => text(json!({"loaded": true})),
-                        "meshy_import__import_asset" => {
+                        name if name == scene_import_tool(label) => {
                             seen.lock()
                                 .push(json!({"adapter": label, "arguments": args.clone()}));
                             if painter {
-                                if args["conflict_policy"] == "ask" {
+                                if args["extra"]["conflict_policy"] == "ask" {
                                     text(json!({
-                                        "status": "needs_action",
-                                        "code": "project_already_open",
+                                        "success": false,
                                         "message": "A project is open with unsaved changes",
-                                        "dirty": true,
-                                        "allowed_policies": ["close_and_new", "import_resource"]
+                                        "context": {
+                                            "success": false,
+                                            "imported_nodes": [],
+                                            "error_message": "A project is open with unsaved changes",
+                                            "extra": {"needs_action": {
+                                                "code": "project_already_open",
+                                                "message": "A project is open with unsaved changes",
+                                                "details": {
+                                                    "dirty": false,
+                                                    "file_name": "hero.spp",
+                                                    "allowed_policies": ["close_and_new", "import_resource"]
+                                                }
+                                            }}
+                                        }
                                     }))
                                 } else {
-                                    text(json!({
-                                        "status": "ok",
-                                        "readback": {"texture_sets": ["Material_01"], "dirty": false}
-                                    }))
+                                    imported(json!(["Material_01"]))
                                 }
-                            } else if args["name"] == "Broken" {
+                            } else if args["descriptor"]["asset_id"] == "Broken" {
                                 json!({
                                     "content": [{"type": "text", "text": json!({
                                         "success": false,
-                                        "code": "import_failed_test",
-                                        "error": "mock adapter refused the asset",
-                                        "retryable": false
+                                        "message": "mock adapter refused the asset",
+                                        "context": {
+                                            "success": false,
+                                            "imported_nodes": [],
+                                            "error_message": "mock adapter refused the asset"
+                                        }
                                     }).to_string()}],
                                     "isError": true
                                 })
                             } else {
-                                text(json!({
-                                    "status": "ok",
-                                    "message": "imported",
-                                    "readback": {"imported_objects": [args["name"].clone()], "verified": true}
-                                }))
+                                imported(json!([args["descriptor"]["asset_id"].clone()]))
                             }
                         }
                         _ => text(json!({})),
@@ -234,8 +253,28 @@ fn mock_adapter(
         )
 }
 
+/// The scene import tool the mock adapter `label` declares.
+fn scene_import_tool(label: &str) -> String {
+    format!("{label}_import_to_scene__import_to_scene")
+}
+
+/// A `scene_import` declaration of the mock adapter `label`.
+fn scene_import(label: &str, formats: &[&str], animation: bool, project_options: bool) -> Value {
+    json!({"scene_import": {
+        "version": 1,
+        "skill": format!("{label}-import-to-scene"),
+        "tool": scene_import_tool(label),
+        "formats": formats,
+        "accepts_animation": animation,
+        "max_file_size_mb": 64,
+        "supports_project_open_options": project_options
+    }})
+}
+
 fn entry(dcc: &str, id: &str, port: u16, name: &str, capabilities: Option<Value>) -> ServiceEntry {
     let mut entry = ServiceEntry::new(dcc, "127.0.0.1", port);
+    // Registered long enough ago that a missing declaration is final.
+    entry.registered_at = std::time::SystemTime::now() - Duration::from_secs(120);
     entry.instance_id = Uuid::parse_str(id).expect("fixture instance id");
     entry.version = Some("1.0".into());
     entry.adapter_version = Some("0.1.0".into());
@@ -305,29 +344,16 @@ impl ContractFixture {
             BLENDER_ID,
             blender_port,
             "Blender-Main",
-            Some(json!({"meshy_import": {
-                "skill": "meshy-import",
-                "tool": "meshy_import__import_asset",
-                "formats": ["glb", "fbx"],
-                "accepts_animation": true,
-                "max_file_size_mb": 64,
-                "readback_guaranteed": true,
-                "supports_project_open_options": false
-            }})),
+            Some(scene_import("blender", &["glb", "fbx"], true, false)),
         ));
         register(entry(
             "substance3d-painter",
             PAINTER_ID,
             painter_port,
             "Painter-Hero",
-            Some(json!({"meshy_import": {
-                "skill": "meshy-import",
-                "tool": "meshy_import__import_asset",
-                "formats": ["glb", "fbx", "obj"],
-                "supports_project_open_options": true
-            }})),
+            Some(scene_import("painter", &["glb", "fbx", "obj"], false, true)),
         ));
-        // Two live Houdini instances without import metadata; never called.
+        // Two live Houdini instances without a declaration; never called.
         register(entry("houdini", HOUDINI_A_ID, 9, "Houdini-A", None));
         register(entry("houdini", HOUDINI_B_ID, 9, "Houdini-B", None));
 
@@ -339,6 +365,22 @@ impl ContractFixture {
             _stops: vec![cdn_stop, blender_stop, painter_stop],
             _dirs: vec![staging],
         }
+    }
+
+    /// Every import call the mock adapters received, with its arguments.
+    #[must_use]
+    pub fn adapter_calls(&self) -> Vec<Value> {
+        self.seen.lock().clone()
+    }
+
+    /// The directories under the staging root, sorted.
+    #[must_use]
+    pub fn staged_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir(&self.staging_root)
+            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default();
+        dirs.sort();
+        dirs
     }
 
     /// URL of `path` (e.g. `"/hero.glb"`) on the mock CDN.
@@ -367,30 +409,26 @@ impl ContractFixture {
     /// Replace every run-specific value in `value` with a stable placeholder.
     pub fn mask(&self, value: &mut Value) {
         match value {
-            Value::String(s) => *s = self.mask_str(s),
+            Value::String(s) => *s = self.mask_staged(s).unwrap_or_else(|| self.mask_str(s)),
             Value::Array(items) => items.iter_mut().for_each(|v| self.mask(v)),
             Value::Object(map) => {
                 map.remove("duration_ms");
-                for (key, v) in map.iter_mut() {
-                    if matches!(key.as_str(), "path" | "texture_dir")
-                        && let Value::String(s) = v
-                    {
-                        // Staged files live under a unique directory per job.
-                        let rel = Path::new(s.as_str())
-                            .strip_prefix(&self.staging_root)
-                            .ok()
-                            .map(|rel| rel.components().skip(1).collect::<PathBuf>());
-                        *s = match rel {
-                            Some(rel) => format!("<staging>/{}", rel.display()),
-                            None => self.mask_str(s),
-                        };
-                        continue;
-                    }
-                    self.mask(v);
+                // Connectors published for this system differ by system; the
+                // catalog's own tests check them.
+                if let Some(commands) = map.get_mut("install_commands") {
+                    *commands = json!("<connectors published for this system>");
                 }
+                map.values_mut().for_each(|v| self.mask(v));
             }
             _ => {}
         }
+    }
+
+    /// A staged file's path, without the unique directory of its job.
+    fn mask_staged(&self, raw: &str) -> Option<String> {
+        let rel = Path::new(raw).strip_prefix(&self.staging_root).ok()?;
+        let rel: PathBuf = rel.components().skip(1).collect();
+        Some(format!("<staging>/{}", rel.display()))
     }
 
     fn mask_str(&self, raw: &str) -> String {
@@ -618,15 +656,11 @@ pub async fn run_shared_cases(app: &Router, prefix: &str, fx: &ContractFixture) 
         ("import/traversal-name", base(json!({"name": "../x"}))),
         ("import/numeric-name", base(json!({"name": 5}))),
         ("import/bad-animation", base(json!({"animation": "yes"}))),
-        ("import/zero-frame-rate", base(json!({"frame_rate": 0}))),
-        ("import/text-frame-rate", base(json!({"frame_rate": "30"}))),
-        ("import/text-sim-ready", base(json!({"sim_ready": "x"}))),
-        (
-            "import/large-sim-ready",
-            base(json!({"sim_ready": (0..33)
-                .map(|i| (format!("k{i}"), json!(i)))
-                .collect::<Map<String, Value>>()})),
-        ),
+        // Removed fields are unknown.
+        ("import/frame-rate", base(json!({"frame_rate": 30}))),
+        ("import/sim-ready", base(json!({"sim_ready": true}))),
+        // An archive is not a model format.
+        ("import/zip-format", base(json!({"format": "zip"}))),
         (
             "import/bad-conflict-policy",
             base(json!({"conflict_policy": "maybe"})),
@@ -668,6 +702,16 @@ pub async fn run_shared_cases(app: &Router, prefix: &str, fx: &ContractFixture) 
             "import/adapter-not-installed",
             base(json!({"dcc_type": "cinema4d"})),
         ),
+        // Checks against the target's declaration.
+        ("import/unsupported-format", base(json!({"format": "obj"}))),
+        (
+            "import/animation-not-supported",
+            base(json!({"dcc_type": "substance3d-painter", "animation": true})),
+        ),
+        (
+            "import/adapter-upgrade-required",
+            base(json!({"dcc_type": "houdini", "instance_id": "33331111"})),
+        ),
     ] {
         r.case(name, post_import.clone(), "/import", Some(body))
             .await;
@@ -681,8 +725,6 @@ pub async fn run_shared_cases(app: &Router, prefix: &str, fx: &ContractFixture) 
                 "request_id": "req-ok",
                 "name": "Hero",
                 "animation": true,
-                "frame_rate": 30,
-                "sim_ready": {"mass": 1},
                 "conflict_policy": "import_resource"
             })),
         ),
@@ -728,6 +770,27 @@ pub async fn run_shared_cases(app: &Router, prefix: &str, fx: &ContractFixture) 
         r.settle(&format!("{name}-final"), &job_id).await;
     }
 
+    // A request ID names one request.
+    r.case(
+        "import/same-request-id",
+        Method::POST,
+        "/import",
+        Some(base(json!({
+            "request_id": "req-ok",
+            "name": "Hero",
+            "animation": true,
+            "conflict_policy": "import_resource"
+        }))),
+    )
+    .await;
+    r.case(
+        "import/request-id-conflict",
+        Method::POST,
+        "/import",
+        Some(base(json!({"request_id": "req-ok", "format": "fbx"}))),
+    )
+    .await;
+
     // Single-project host: needs_action, then resolve.
     let accepted = r
         .case(
@@ -771,6 +834,29 @@ pub async fn run_shared_cases(app: &Router, prefix: &str, fx: &ContractFixture) 
         Method::POST,
         &resolve,
         Some(json!({"conflict_policy": "import_resource"})),
+    )
+    .await;
+
+    // Cancel ends a waiting job.
+    let accepted = r
+        .case(
+            "import/cancel-accepted",
+            Method::POST,
+            "/import",
+            Some(base(json!({
+                "request_id": "req-painter-cancel",
+                "dcc_type": "substance3d-painter",
+                "name": "HeroPaint"
+            }))),
+        )
+        .await;
+    let job_id = accepted["job_id"].as_str().expect("job_id").to_string();
+    r.settle("import/cancel-needs-action", &job_id).await;
+    r.case(
+        "resolve/cancel",
+        Method::POST,
+        &format!("/jobs/{job_id}/resolve"),
+        Some(json!({"conflict_policy": "cancel"})),
     )
     .await;
 

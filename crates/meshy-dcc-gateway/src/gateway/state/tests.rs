@@ -1650,3 +1650,21 @@ async fn discovery_reads_the_transition_registry_without_writing_it() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn test_entry_json_carries_connector_capabilities() {
+    let mut entry = ServiceEntry::new("blender", "127.0.0.1", 28813);
+    let row = entry_to_json(&entry, Duration::from_secs(30), None);
+    assert_eq!(row["capabilities"], Value::Null);
+
+    let capabilities = serde_json::json!({"scene_import": {"version": 1, "formats": ["glb"]}});
+    entry
+        .extras
+        .insert("capabilities".into(), capabilities.clone());
+    entry
+        .extras
+        .insert("source_meta".into(), serde_json::json!({"kind": "file"}));
+    let row = entry_to_json(&entry, Duration::from_secs(30), None);
+    assert_eq!(row["capabilities"], capabilities);
+    assert!(row.get("extras").is_none(), "only capabilities are exposed");
+}

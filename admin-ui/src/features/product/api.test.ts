@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../../admin-ui-core';
 import { auditI18nNamespaces } from '../../i18n';
 import {
+  allowedResolvePolicies,
   cloudSessionUsable,
   extractLibraryItems,
   fetchImportJob,
@@ -96,7 +97,7 @@ describe('imports', () => {
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
       calls.push({ url, method: init?.method ?? 'GET' });
       const body = url.endsWith('/targets')
-        ? { protocol_version: 1, instances: [], installed_dccs: [] }
+        ? { protocol_version: 2, instances: [], installed_dccs: [], install_commands: [] }
         : { job_id: 'job-1', request_id: 'req-1', status: 'running', stage: 'downloading' };
       return new Response(JSON.stringify(body), {
         status: url.endsWith('/import') || url.endsWith('/resolve') ? 202 : 200,
@@ -116,5 +117,23 @@ describe('imports', () => {
       { url: `${API_BASE}/imports/jobs/job-1/resolve`, method: 'POST' },
     ]);
     expect(calls.some(({ url }) => url.includes('/webapp/'))).toBe(false);
+  });
+  it('offer only the ways to continue a waiting job allows', () => {
+    const job = (details?: Record<string, unknown>) => ({
+      job_id: 'job-1',
+      request_id: 'req-1',
+      status: 'needs_action' as const,
+      stage: 'awaiting_resolution',
+      duration_ms: 0,
+      details,
+    });
+    expect(allowedResolvePolicies(job({ dirty: true, allowed_policies: ['import_resource'] }))).toEqual([
+      'import_resource',
+    ]);
+    expect(allowedResolvePolicies(job({ allowed_policies: ['close_and_new', 'import_resource', 'other'] }))).toEqual([
+      'close_and_new',
+      'import_resource',
+    ]);
+    expect(allowedResolvePolicies(job())).toEqual(['close_and_new', 'import_resource']);
   });
 });

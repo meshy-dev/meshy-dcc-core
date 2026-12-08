@@ -9,8 +9,9 @@
 //! - the website Origin, CORS and Private Network Access rules (`cors`);
 //! - the switch that turns website imports on (`MESHY_DCC_WEBAPP_IMPORT`).
 //!
-//! The import itself (targets, validation, download, jobs, conflict
-//! resolution) is the gateway's import service, reached through
+//! The import itself (targets, validation, download, the texture channels of
+//! Meshy asset packages, jobs, conflict resolution) is the gateway's import
+//! service, shared with the local entry points and reached through
 //! [`ExtensionContext::import_service`]. The routes are served with the same
 //! request and response shapes as the management page's `/admin/api/imports`.
 //!
@@ -161,8 +162,6 @@ pub struct StatusResponse {
     pub protocol_version: u32,
     pub core_version: String,
     pub service_mode: ServiceMode,
-    /// Always `false`; kept so the response keeps its shape.
-    pub legacy_bridge_compat: bool,
     pub port_conflict_fallback: bool,
     /// Whether `/webapp/v1/import` accepts imports; off by default.
     pub import_enabled: bool,
@@ -188,7 +187,6 @@ async fn handle_status(State(state): State<StatusState>) -> Response {
         protocol_version: IMPORT_PROTOCOL_VERSION,
         core_version: gateway.version.clone(),
         service_mode,
-        legacy_bridge_compat: false,
         port_conflict_fallback: gateway.port != 0 && gateway.port != DEFAULT_GATEWAY_PORT,
         import_enabled: state.import_enabled,
         ui_url: state.ui_url.clone(),

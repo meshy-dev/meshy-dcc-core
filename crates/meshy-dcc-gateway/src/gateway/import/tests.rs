@@ -13,7 +13,7 @@ use meshy_dcc_transport::discovery::types::ServiceEntry;
 
 use super::AssetFetcher;
 use super::host::GatewayImportHost;
-use super::service::ImportService;
+use super::service::{ImportService, ResolveOutcome};
 use super::testing::{gateway_state, spawn};
 
 async fn settle(service: &ImportService, job_id: &str) -> Value {
@@ -183,10 +183,8 @@ mod admin_surface {
 
     #[tokio::test]
     async fn unfinished_admin_imports_and_pending_links_keep_the_gateway_busy() {
-        use std::time::Instant;
-
         use crate::gateway::admin::application::cloud::EnqueuePendingImportBody;
-        use crate::gateway::import::jobs::JobRecord;
+        use crate::gateway::import::jobs::{Admission, JobRecord};
         use crate::gateway::import::types::{JobStatus, ValidatedImportRequest};
         use crate::gateway::lifecycle::assert_activity_parity;
 
@@ -206,37 +204,16 @@ mod admin_surface {
             format: "glb".into(),
             name: None,
             animation: None,
-            frame_rate: None,
-            sim_ready: None,
             conflict_policy: Default::default(),
             auto_launch_confirmed: true,
         };
-        jobs.insert(JobRecord {
-            job_id: "job-fixture".into(),
-            request_id: "request-fixture".into(),
-            status: JobStatus::Running,
-            stage: Some("launching_host".into()),
-            code: None,
-            message: None,
-            details: None,
-            readback: None,
-            instance_id: None,
-            duration_ms: None,
-            retryable: None,
-            created_at: Instant::now(),
-            target: None,
-            request,
-            staged_asset: None,
-        });
+        let record = JobRecord::running(&request, "launching_host");
+        let job_id = record.job_id.clone();
+        assert!(matches!(jobs.admit(record), Admission::Inserted(_)));
         assert_eq!(assert_activity_parity(&app, false).await["state"], "busy");
         assert_eq!(assert_activity_parity(&app, true).await["state"], "idle");
-        for (status, expected) in [
-            (JobStatus::NeedsAction, "busy"),
-            (JobStatus::Ok, "idle"),
-            (JobStatus::Error, "idle"),
-        ] {
-            jobs.update("job-fixture", |job| job.status = status)
-                .unwrap();
+        for (status, expected) in [(JobStatus::NeedsAction, "busy"), (JobStatus::Ok, "idle")] {
+            jobs.update(&job_id, |job| job.status = status);
             assert_eq!(assert_activity_parity(&app, false).await["state"], expected);
         }
 
@@ -252,11 +229,160 @@ mod admin_surface {
                 instance_id: None,
                 conflict_policy: None,
                 animation: None,
-                frame_rate: None,
-                sim_ready: None,
             })
             .unwrap();
         assert_eq!(assert_activity_parity(&app, false).await["state"], "busy");
+    }
+
+    mod link_attempts {
+        use axum::Json;
+        use axum::extract::{Path, State};
+
+        use super::*;
+        use crate::gateway::admin::application::cloud::{
+            ConfirmPendingImportBody, EnqueuePendingImportBody, PendingImportStatus,
+            handle_pending_imports_confirm,
+        };
+        use crate::gateway::import::jobs::{Admission, JobRecord};
+        use crate::gateway::import::types::ValidatedImportRequest;
+
+        fn enqueue(admin: &AdminState, request_id: &str, url: &str) -> String {
+            admin
+                .pending_imports
+                .enqueue(EnqueuePendingImportBody {
+                    request_id: Some(request_id.into()),
+                    dcc_type: "blender".into(),
+                    format: None,
+                    url: Some(url.into()),
+                    task_id: None,
+                    name: None,
+                    instance_id: None,
+                    conflict_policy: None,
+                    animation: None,
+                })
+                .unwrap()
+                .id
+        }
+
+        async fn confirm(admin: &AdminState, id: &str, body: ConfirmPendingImportBody) -> Value {
+            let response = handle_pending_imports_confirm(
+                State(admin.clone()),
+                Path(id.into()),
+                Some(Json(body)),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+
+        /// Admit a job for a confirmation's import request, as submitting it would.
+        fn admit(admin: &AdminState, confirmed: &Value) -> String {
+            let submitted = &confirmed["import_request"];
+            let text = |key: &str| submitted[key].as_str().map(str::to_string);
+            let request = ValidatedImportRequest {
+                request_id: text("request_id").unwrap(),
+                dcc_type: "blender".into(),
+                instance_id: text("instance_id"),
+                url: text("url").unwrap(),
+                format: text("format").unwrap(),
+                name: None,
+                animation: None,
+                conflict_policy: Default::default(),
+                auto_launch_confirmed: false,
+            };
+            let record = JobRecord::running(&request, "downloading");
+            let job_id = record.job_id.clone();
+            assert!(matches!(
+                admin.imports().jobs().admit(record),
+                Admission::Inserted(_)
+            ));
+            job_id
+        }
+
+        fn body(
+            format: Option<&str>,
+            instance: Option<&str>,
+            new_attempt: bool,
+        ) -> ConfirmPendingImportBody {
+            ConfirmPendingImportBody {
+                format: format.map(Into::into),
+                instance_id: instance.map(Into::into),
+                new_attempt: Some(new_attempt),
+                ..Default::default()
+            }
+        }
+
+        /// A reloaded page shows the link's default choices again. Confirming
+        /// then names the job the card's current attempt started, instead of
+        /// a request with those choices that the job's request ID would refuse.
+        #[tokio::test]
+        async fn confirming_a_link_again_names_the_job_its_attempt_started() {
+            let dir = tempfile::tempdir().unwrap();
+            let admin = AdminState::new(gateway_state(dir.path()));
+            let id = enqueue(
+                &admin,
+                "send-42",
+                "https://assets.meshy.ai/models/1/crate.zip",
+            );
+
+            // The first attempt's GLB job failed; the user retries with FBX.
+            let first = confirm(&admin, &id, body(Some("glb"), None, false)).await;
+            assert!(first.get("job_id").is_none(), "{first}");
+            let retry = confirm(&admin, &id, body(Some("fbx"), None, true)).await;
+            assert!(retry.get("job_id").is_none(), "{retry}");
+            assert_eq!(retry["import_request"]["format"], "fbx");
+            let job_id = admit(&admin, &retry);
+
+            // The reloaded page confirms with its default GLB.
+            let reloaded = confirm(&admin, &id, body(Some("glb"), None, false)).await;
+            assert_eq!(reloaded["job_id"], job_id.as_str(), "{reloaded}");
+            assert_eq!(
+                reloaded["import_request"]["request_id"],
+                retry["import_request"]["request_id"]
+            );
+            let next = confirm(&admin, &id, body(Some("glb"), None, true)).await;
+            assert!(next.get("job_id").is_none(), "{next}");
+        }
+
+        /// Reopening a link whose card finished makes a new card with the
+        /// link's request ID. That card does not follow the finished card's
+        /// job: its request goes through submission, which refuses the ID for
+        /// another instance instead of reporting the earlier import.
+        #[tokio::test]
+        async fn a_reopened_link_does_not_follow_the_job_of_an_earlier_card() {
+            let dir = tempfile::tempdir().unwrap();
+            let admin = AdminState::new(gateway_state(dir.path()));
+            let url = "https://assets.meshy.ai/models/1/crate.glb";
+            let first_card = enqueue(&admin, "send-7", url);
+            let first = confirm(&admin, &first_card, body(None, Some("aaaa1111"), false)).await;
+            let job_id = admit(&admin, &first);
+            let again = confirm(&admin, &first_card, body(None, Some("aaaa1111"), false)).await;
+            assert_eq!(again["job_id"], job_id.as_str(), "{again}");
+            admin
+                .pending_imports
+                .set_status(&first_card, PendingImportStatus::Dismissed);
+
+            let second_card = enqueue(&admin, "send-7", url);
+            assert_ne!(second_card, first_card);
+            let reopened = confirm(&admin, &second_card, body(None, Some("bbbb2222"), false)).await;
+            assert!(reopened.get("job_id").is_none(), "{reopened}");
+            assert_eq!(reopened["import_request"]["request_id"], "send-7");
+            let refused = admin
+                .imports()
+                .submit(&reopened["import_request"], "/admin/api/imports")
+                .await
+                .unwrap_err();
+            assert_eq!(refused.body.code, "request_id_conflict");
+
+            // A new attempt of the second card has a fresh request ID, which
+            // that card owns.
+            let retry = confirm(&admin, &second_card, body(None, Some("bbbb2222"), true)).await;
+            assert_ne!(retry["import_request"]["request_id"], "send-7");
+            let retry_job = admit(&admin, &retry);
+            let followed = confirm(&admin, &second_card, body(None, None, false)).await;
+            assert_eq!(followed["job_id"], retry_job.as_str(), "{followed}");
+        }
     }
 
     #[tokio::test]
@@ -336,21 +462,33 @@ async fn resolving_a_conflict_reuses_the_downloaded_asset() {
                     .cloned()
                     .unwrap_or_default();
                 let body = match rpc.pointer("/params/name").and_then(Value::as_str) {
-                    Some("meshy_import__import_asset") => {
-                        let path = args["path"].as_str().unwrap_or("").to_string();
+                    Some("painter_import_to_scene__import_to_scene") => {
+                        let path = args
+                            .pointer("/descriptor/variants/0/local_path")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
                         assert!(std::path::Path::new(&path).is_file(), "{path}");
                         seen.lock().push(path);
-                        if args["conflict_policy"] == "ask" {
-                            json!({
-                                "status": "needs_action",
-                                "code": "project_already_open",
-                                "message": "A project is open with unsaved changes",
-                                "dirty": true,
-                                "allowed_policies": ["close_and_new", "import_resource"]
-                            })
+                        if args["extra"]["conflict_policy"] == "ask" {
+                            json!({"success": false, "message": "A project is open", "context": {
+                                "success": false,
+                                "imported_nodes": [],
+                                "error_message": "A project is open",
+                                "extra": {"needs_action": {
+                                    "code": "project_already_open",
+                                    "message": "A project is open",
+                                    "details": {"dirty": false, "allowed_policies": ["close_and_new", "import_resource"]}
+                                }}
+                            }})
                         } else {
-                            assert_eq!(args["conflict_policy"], "close_and_new");
-                            json!({"status": "ok", "readback": {"texture_sets": ["Material_01"], "layer_count": 2}})
+                            assert_eq!(args["extra"]["conflict_policy"], "close_and_new");
+                            json!({"success": true, "message": "Imported", "context": {
+                                "success": true,
+                                "imported_nodes": ["Material_01", "Material_02"],
+                                "warnings": [],
+                                "extra": {}
+                            }})
                         }
                     }
                     _ => json!({"loaded": true}),
@@ -373,7 +511,15 @@ async fn resolving_a_conflict_reuses_the_downloaded_asset() {
     );
     entry.extras.insert(
         "capabilities".into(),
-        json!({"meshy_import": {"formats": ["glb"], "supports_project_open_options": true}}),
+        json!({"scene_import": {
+            "version": 1,
+            "skill": "painter-import-to-scene",
+            "tool": "painter_import_to_scene__import_to_scene",
+            "formats": ["glb"],
+            "accepts_animation": false,
+            "max_file_size_mb": 64,
+            "supports_project_open_options": true
+        }}),
     );
     let instance_id = entry.instance_id.to_string();
     gs.registry.register(entry).unwrap();
@@ -410,17 +556,20 @@ async fn resolving_a_conflict_reuses_the_downloaded_asset() {
 
     let job = settle(&service, &accepted.job_id).await;
     assert_eq!(job["status"], "needs_action", "{job}");
-    assert_eq!(job["details"]["dirty"], true);
+    assert_eq!(job["details"]["dirty"], false);
     assert!(
         service.is_busy(),
         "a job waiting for the user is unfinished"
     );
 
     let resolved = service.resolve(&accepted.job_id, "close_and_new").unwrap();
+    let ResolveOutcome::Resumed(resolved) = resolved else {
+        panic!("close_and_new resumes the import");
+    };
     assert_eq!(resolved.stage, "importing");
     let job = settle(&service, &accepted.job_id).await;
     assert_eq!(job["status"], "ok", "{job}");
-    assert_eq!(job["readback"]["layer_count"], 2);
+    assert_eq!(job["readback"]["imported_count"], 2);
     assert!(!service.is_busy());
 
     assert_eq!(downloads.load(Ordering::SeqCst), 1);

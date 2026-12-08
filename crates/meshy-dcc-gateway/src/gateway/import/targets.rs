@@ -1,31 +1,90 @@
-//! Import targets: live instances and the import tool each one offers.
+//! Import targets: every live instance, and whether and how it imports.
 //!
-//! A target's contract and tool come from the adapter's
-//! `capabilities.meshy_import` metadata, then from the capability index, then
-//! from defaults that the import itself validates. No per-host branches.
+//! An instance imports through the `capabilities.scene_import` declaration
+//! its connector writes to the registry. Nothing else counts: no other key,
+//! no capability index lookup, no default formats. No per-host branches.
 
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
-use serde_json::{Map, Value};
-
+use meshy_dcc_cloud::import_params::{SceneImportRefusal, parse_scene_import, scene_import_value};
 use meshy_dcc_gateway_core::capability_naming::instance_short;
 use meshy_dcc_transport::discovery::types::ServiceEntry;
 
-use super::host::{ImportHost, IndexedTool};
+use super::catalog::{catalog_host, install_command};
+use super::host::ImportHost;
 use super::installed::normalize_dcc;
-use super::types::{
-    DEFAULT_MAX_FILE_SIZE_MB, ImportContract, ImportTarget, TargetExecutionMeta, TargetTransport,
-};
+use super::scrub::scrub_message;
+use super::types::{ImportContract, ImportTarget, SceneImportDeclaration, UnsupportedReason};
 
-const DEFAULT_IMPORT_SKILL: &str = "meshy-import";
-const DEFAULT_IMPORT_TOOL: &str = "meshy_import__import_asset";
+/// How long after registering a connector may still be about to declare:
+/// it writes `scene_import` on a heartbeat (every 5 seconds) after it
+/// starts, so two heartbeats.
+pub(crate) const DECLARATION_GRACE: Duration = Duration::from_secs(10);
+
+/// What an instance's registry row declares about scene import.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Declaration {
+    Supported(SceneImportDeclaration),
+    Unsupported(UnsupportedReason),
+    /// No `scene_import` key.
+    Missing,
+}
+
+/// Read the connector's `capabilities.scene_import` declaration from `entry`.
+pub(crate) fn read_declaration(entry: &ServiceEntry) -> Declaration {
+    let value = scene_import_value(entry.extras.get("capabilities"));
+    match parse_scene_import(value) {
+        Ok(declared) => Declaration::Supported(SceneImportDeclaration {
+            contract: ImportContract {
+                formats: declared.formats,
+                accepts_animation: declared.accepts_animation,
+                max_file_size_mb: declared.max_file_size_mb,
+                supports_project_open_options: declared.supports_project_open_options,
+            },
+            skill: declared.skill,
+            tool: declared.tool,
+        }),
+        Err(SceneImportRefusal::Missing) => Declaration::Missing,
+        Err(SceneImportRefusal::NotSupported) => {
+            Declaration::Unsupported(UnsupportedReason::ImportNotSupported)
+        }
+        Err(SceneImportRefusal::Invalid) => {
+            Declaration::Unsupported(UnsupportedReason::AdapterCapabilityInvalid)
+        }
+        Err(SceneImportRefusal::NewerVersion) => {
+            Declaration::Unsupported(UnsupportedReason::CoreUpgradeRequired)
+        }
+    }
+}
+
+/// Whether `entry` registered recently enough that a missing declaration may
+/// still arrive.
+pub(crate) fn in_declaration_grace(entry: &ServiceEntry, now: SystemTime) -> bool {
+    now.duration_since(entry.registered_at)
+        .map_or(true, |age| age < DECLARATION_GRACE)
+}
+
+/// Whether the `dcc_type` connector installs per project, from the bundled
+/// catalog, else from the installed hosts `host` reports.
+pub(crate) fn per_project(host: &dyn ImportHost, dcc_type: &str) -> bool {
+    catalog_host(dcc_type).map_or_else(
+        || {
+            host.installed_hosts()
+                .iter()
+                .any(|info| info.dcc_type == dcc_type && info.per_project)
+        },
+        |catalog| catalog.per_project,
+    )
+}
 
 /// Every live instance as an import target, sorted by DCC type and instance ID.
 pub(crate) async fn discover_targets(host: &dyn ImportHost) -> Vec<ImportTarget> {
     let live = host.live_instances().await;
+    let now = SystemTime::now();
     let mut targets: Vec<ImportTarget> = live
         .iter()
-        .filter_map(|entry| build_target(host, entry))
+        .map(|entry| build_target(host, entry, now))
         .collect();
     targets.sort_by(|a, b| {
         a.dcc_type
@@ -35,151 +94,54 @@ pub(crate) async fn discover_targets(host: &dyn ImportHost) -> Vec<ImportTarget>
     targets
 }
 
-fn build_target(host: &dyn ImportHost, entry: &ServiceEntry) -> Option<ImportTarget> {
-    let (import_contract, execution_meta) =
-        resolve_import_contract(entry, &host.indexed_tools(entry.instance_id))?;
-    Some(ImportTarget {
+/// One live instance as an import target.
+pub(crate) fn build_target(
+    host: &dyn ImportHost,
+    entry: &ServiceEntry,
+    now: SystemTime,
+) -> ImportTarget {
+    let dcc_type = normalize_dcc(&entry.dcc_type);
+    let mut target = ImportTarget {
         instance_id: entry.instance_id.to_string(),
         instance_short: instance_short(&entry.instance_id),
-        dcc_type: normalize_dcc(&entry.dcc_type),
         display_name: sanitized_display_name(entry),
         host_version: entry.version.clone(),
         adapter_version: entry.adapter_version.clone(),
         status: host.instance_status(entry),
-        transport: TargetTransport::CoreAdapter,
-        import_contract,
-        execution_meta,
-    })
+        import_supported: false,
+        unsupported_reason: None,
+        upgrade_command: None,
+        import_contract: None,
+        declaration: None,
+        awaiting_declaration: false,
+        reason: None,
+        dcc_type,
+    };
+    match read_declaration(entry) {
+        Declaration::Supported(declaration) => {
+            target.import_supported = true;
+            target.import_contract = Some(declaration.contract.clone());
+            target.declaration = Some(declaration);
+        }
+        Declaration::Missing if in_declaration_grace(entry, now) => {
+            // Still starting: not an old connector yet.
+            target.awaiting_declaration = true;
+            target.status = "booting".to_string();
+        }
+        Declaration::Missing => {
+            set_reason(host, &mut target, UnsupportedReason::AdapterUpgradeRequired)
+        }
+        Declaration::Unsupported(reason) => set_reason(host, &mut target, reason),
+    }
+    target
 }
 
-/// Parse `capabilities.meshy_import` from adapter metadata, falling back cleanly
-/// to discovering `meshy_import__import_asset` in the gateway capability index.
-fn resolve_import_contract(
-    entry: &ServiceEntry,
-    indexed: &[IndexedTool],
-) -> Option<(ImportContract, TargetExecutionMeta)> {
-    if let Some(cap_val) = extract_meshy_import_capability(entry) {
-        if cap_val.is_null() || cap_val.as_bool() == Some(false) {
-            return None;
-        }
-        if let Some(obj) = cap_val.as_object() {
-            let contract = parse_import_contract_object(obj);
-            let meta = parse_execution_meta_object(obj);
-            return Some((contract, meta));
-        }
-    }
-
-    // Fallback: inspect capability index for `meshy_import__import_asset` or `meshy-import`.
-    if let Some(record) = indexed.iter().find(|r| {
-        r.backend_tool == DEFAULT_IMPORT_TOOL
-            || r.callable_id == DEFAULT_IMPORT_TOOL
-            || r.skill_name
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case(DEFAULT_IMPORT_SKILL))
-    }) {
-        let mut meta = TargetExecutionMeta::default();
-        if let Some(ref skill) = record.skill_name
-            && !skill.is_empty()
-        {
-            meta.skill = skill.clone();
-        }
-        if !record.backend_tool.is_empty() {
-            meta.tool = record.backend_tool.clone();
-        }
-        return Some((ImportContract::default(), meta));
-    }
-
-    // Connected live adapter that hasn't published capabilities or synced its index yet:
-    // expose default contract; skill load + tool discovery validates support at import time.
-    Some((ImportContract::default(), TargetExecutionMeta::default()))
-}
-
-/// Extract `capabilities.meshy_import` from `ServiceEntry.extras` or `ServiceEntry.metadata`.
-fn extract_meshy_import_capability(entry: &ServiceEntry) -> Option<Value> {
-    if let Some(cap) = entry
-        .extras
-        .get("capabilities")
-        .and_then(|caps| caps.get("meshy_import"))
-    {
-        return Some(cap.clone());
-    }
-    if let Some(cap) = entry.extras.get("meshy_import") {
-        return Some(cap.clone());
-    }
-    if let Some(raw_caps) = entry.metadata.get("capabilities")
-        && let Ok(parsed) = serde_json::from_str::<Value>(raw_caps)
-        && let Some(cap) = parsed.get("meshy_import")
-    {
-        return Some(cap.clone());
-    }
-    if let Some(raw_import) = entry.metadata.get("meshy_import")
-        && let Ok(parsed) = serde_json::from_str::<Value>(raw_import)
-    {
-        return Some(parsed);
-    }
-    None
-}
-
-fn parse_import_contract_object(obj: &Map<String, Value>) -> ImportContract {
-    let mut contract = ImportContract::default();
-    if let Some(formats) = obj.get("formats").and_then(Value::as_array) {
-        let parsed: Vec<String> = formats
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !parsed.is_empty() {
-            contract.formats = parsed;
-        }
-    }
-    if let Some(v) = obj.get("accepts_animation").and_then(Value::as_bool) {
-        contract.accepts_animation = v;
-    }
-    if let Some(v) = obj.get("max_file_size_mb").and_then(Value::as_u64)
-        && v > 0
-    {
-        contract.max_file_size_mb = v.min(DEFAULT_MAX_FILE_SIZE_MB);
-    }
-    if let Some(v) = obj.get("readback_guaranteed").and_then(Value::as_bool) {
-        contract.readback_guaranteed = v;
-    }
-    if let Some(v) = obj
-        .get("supports_project_open_options")
-        .and_then(Value::as_bool)
-    {
-        contract.supports_project_open_options = v;
-    }
-    contract
-}
-
-fn parse_execution_meta_object(obj: &Map<String, Value>) -> TargetExecutionMeta {
-    let mut meta = TargetExecutionMeta::default();
-    if let Some(skill) = obj
-        .get("skill")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        meta.skill = skill.to_string();
-    }
-    if let Some(tool) = obj
-        .get("tool")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        meta.tool = tool.to_string();
-    }
-    if let Some(staging) = obj
-        .get("staging")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        meta.staging = Some(staging.to_string());
-    }
-    meta
+fn set_reason(host: &dyn ImportHost, target: &mut ImportTarget, reason: UnsupportedReason) {
+    target.reason = Some(reason);
+    target.unsupported_reason = Some(reason.as_str().to_string());
+    target.upgrade_command = reason
+        .needs_connector_upgrade()
+        .then(|| install_command(&target.dcc_type, per_project(host, &target.dcc_type)));
 }
 
 /// Produce a human-friendly display name for an instance without leaking absolute paths.
@@ -187,7 +149,8 @@ fn sanitized_display_name(entry: &ServiceEntry) -> String {
     if let Some(ref name) = entry.display_name {
         let trimmed = name.trim();
         if !trimmed.is_empty() && !looks_like_absolute_path(trimmed) {
-            return trimmed.to_string();
+            // A path inside the name (`Blender (/Users/a/city.blend)`) goes.
+            return scrub_message(trimmed);
         }
     }
     let dcc_label = meshy_dcc_models::DccName::parse(&entry.dcc_type)
@@ -208,4 +171,18 @@ fn looks_like_absolute_path(s: &str) -> bool {
         || (s.len() >= 3
             && s.as_bytes()[1] == b':'
             && (s.as_bytes()[2] == b'\\' || s.as_bytes()[2] == b'/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_names_lose_the_paths_inside_them() {
+        let mut entry = ServiceEntry::new("blender", "127.0.0.1", 9);
+        entry.display_name = Some("Blender (/Users/alice/work/city.blend)".into());
+        assert_eq!(sanitized_display_name(&entry), "Blender (<path>)");
+        entry.display_name = Some("Blender 4.2".into());
+        assert_eq!(sanitized_display_name(&entry), "Blender 4.2");
+    }
 }

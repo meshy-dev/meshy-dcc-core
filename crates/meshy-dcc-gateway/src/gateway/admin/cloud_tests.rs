@@ -595,6 +595,114 @@ mod tests {
         }
     }
 
+    /// A new attempt gives the link a new request ID, which later
+    /// confirmations (a reloaded page) return. Reopening the link still
+    /// finds its item by the link's own request ID.
+    #[tokio::test]
+    async fn a_new_attempt_keeps_its_request_id_for_later_confirmations() {
+        let dir = tempfile::tempdir().unwrap();
+        let router = build_admin_router(enabled_admin_state(dir.path()));
+        let link = json!({
+            "request_id": "link-1",
+            "dcc_type": "blender",
+            "format": "glb",
+            "url": "https://assets.meshy.ai/models/task-9/hero.glb",
+        });
+        let enqueue = || {
+            send_json(
+                router.clone(),
+                local_peer(),
+                Method::POST,
+                "/api/pending-imports",
+                Some(link.clone()),
+            )
+        };
+        let (status, created) = enqueue().await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let uri = format!(
+            "/api/pending-imports/{}/confirm",
+            created["item"]["id"].as_str().unwrap()
+        );
+        let confirm =
+            |body: Value| send_json(router.clone(), local_peer(), Method::POST, &uri, Some(body));
+        let request_id = |answer: &Value| {
+            answer["import_request"]["request_id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        let (_, first) = confirm(json!({})).await;
+        assert_eq!(request_id(&first), "link-1");
+        let (status, retried) = confirm(json!({"new_attempt": true})).await;
+        assert_eq!(status, StatusCode::OK, "{retried}");
+        let retry = request_id(&retried);
+        assert_ne!(retry, "link-1");
+        let (_, again) = confirm(json!({})).await;
+        assert_eq!(request_id(&again), retry, "a reloaded page finds the retry");
+
+        let (_, reopened) = enqueue().await;
+        assert_eq!(reopened["item"]["id"], created["item"]["id"], "{reopened}");
+        assert_eq!(reopened["item"]["request_id"], "link-1");
+        let (_, listed) = send_json(
+            router.clone(),
+            local_peer(),
+            Method::GET,
+            "/api/pending-imports",
+            None,
+        )
+        .await;
+        assert_eq!(listed["items"].as_array().unwrap().len(), 1, "{listed}");
+        let (_, after_reopen) = confirm(json!({})).await;
+        assert_eq!(request_id(&after_reopen), retry);
+        let (_, another) = confirm(json!({"new_attempt": true})).await;
+        assert_ne!(request_id(&another), retry);
+    }
+
+    /// A `.zip` holds one model and does not say which format: a link that
+    /// names none is confirmed with the format the user chose.
+    #[tokio::test]
+    async fn a_zip_link_without_a_format_is_confirmed_with_the_chosen_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let router = build_admin_router(enabled_admin_state(dir.path()));
+        let mut ids = Vec::new();
+        for format in [None, Some("zip")] {
+            let mut body = json!({
+                "dcc_type": "blender",
+                "url": "https://assets.meshy.ai/models/task-8/hero.zip?sig=ok",
+            });
+            if let Some(format) = format {
+                body["format"] = json!(format);
+            }
+            let (status, created) = send_json(
+                router.clone(),
+                local_peer(),
+                Method::POST,
+                "/api/pending-imports",
+                Some(body),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            ids.push(created["item"]["id"].as_str().unwrap().to_string());
+        }
+
+        for id in &ids {
+            let uri = format!("/api/pending-imports/{id}/confirm");
+            let confirm = |body: Value| {
+                send_json(router.clone(), local_peer(), Method::POST, &uri, Some(body))
+            };
+            let (status, error) = confirm(json!({})).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+            assert_eq!(error["error"], "missing_format");
+            let (status, error) = confirm(json!({"format": "zip"})).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+            assert_eq!(error["error"], "invalid_format");
+            let (status, confirmed) = confirm(json!({"format": "FBX"})).await;
+            assert_eq!(status, StatusCode::OK, "{confirmed}");
+            assert_eq!(confirmed["import_request"]["format"], "fbx");
+        }
+    }
+
     #[tokio::test]
     async fn pending_imports_enqueue_validates_cdn_and_supports_confirm_and_dismiss() {
         let dir = tempfile::tempdir().unwrap();

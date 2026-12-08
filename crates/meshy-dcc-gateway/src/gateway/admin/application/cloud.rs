@@ -25,8 +25,8 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use meshy_dcc_cloud::import_params::{
-    ALLOWED_CONFLICT_POLICIES, MAX_IDENTIFIER_LEN, is_format, is_frame_rate, is_identifier,
-    is_printable_text, is_safe_name,
+    ALLOWED_CONFLICT_POLICIES, MAX_IDENTIFIER_LEN, is_format, is_identifier, is_printable_text,
+    is_safe_name,
 };
 use meshy_dcc_cloud::{
     AuthManager, CloudError, CloudProfile, HostedMcpClient, Region, TokenStore,
@@ -145,7 +145,16 @@ pub enum PendingImportStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PendingImportItem {
     pub id: String,
+    /// The link's own request ID: reopening the link finds this item by it.
     pub request_id: String,
+    /// Request ID of the current import attempt, once a retry started one.
+    #[serde(skip)]
+    pub attempt_request_id: Option<String>,
+    /// Whether a job under the current attempt's request ID is this item's:
+    /// no job had that ID when the item first handed it out. An earlier card
+    /// of the same link may own the job of the link's own request ID.
+    #[serde(skip)]
+    pub owns_attempt_job: Option<bool>,
     pub dcc_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
@@ -163,10 +172,6 @@ pub struct PendingImportItem {
     pub conflict_policy: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub animation: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub frame_rate: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sim_ready: Option<bool>,
     pub created_at_unix: u64,
     pub expires_at_unix: u64,
     pub status: PendingImportStatus,
@@ -193,10 +198,6 @@ pub struct EnqueuePendingImportBody {
     pub conflict_policy: Option<String>,
     #[serde(default)]
     pub animation: Option<bool>,
-    #[serde(default)]
-    pub frame_rate: Option<f64>,
-    #[serde(default)]
-    pub sim_ready: Option<bool>,
 }
 
 /// Bounded in-memory queue for pending `meshy-dcc://import` confirmations.
@@ -306,15 +307,6 @@ impl PendingImportStore {
             None => None,
         };
 
-        if let Some(fps) = body.frame_rate
-            && !is_frame_rate(fps)
-        {
-            return Err((
-                "invalid_frame_rate".to_string(),
-                "frame_rate must be a finite number in (0, 240]".to_string(),
-            ));
-        }
-
         let name =
             validate_optional_name(body.name).map_err(|msg| ("invalid_name".to_string(), msg))?;
 
@@ -347,6 +339,8 @@ impl PendingImportStore {
         let item = PendingImportItem {
             id: Uuid::new_v4().to_string(),
             request_id,
+            attempt_request_id: None,
+            owns_attempt_job: None,
             dcc_type,
             format,
             url,
@@ -356,8 +350,6 @@ impl PendingImportStore {
             instance_id,
             conflict_policy,
             animation: body.animation,
-            frame_rate: body.frame_rate,
-            sim_ready: body.sim_ready,
             created_at_unix: now,
             expires_at_unix: now.saturating_add(PENDING_IMPORT_TTL_SECS),
             status: PendingImportStatus::Pending,
@@ -397,6 +389,31 @@ impl PendingImportStore {
         let item = guard.iter_mut().find(|item| item.id == id)?;
         item.status = status;
         Some(item.clone())
+    }
+
+    /// Give `id` a new request ID for a new import attempt. Later
+    /// confirmations return it, so a reloaded page finds that attempt's job.
+    /// The link keeps its own request ID, so reopening it finds this item.
+    pub(crate) fn start_new_attempt(&self, id: &str) -> Option<String> {
+        let mut guard = self.items.lock();
+        prune_expired(&mut guard, now_unix_secs());
+        let item = guard.iter_mut().find(|item| item.id == id)?;
+        let request_id = Uuid::new_v4().to_string();
+        item.attempt_request_id = Some(request_id.clone());
+        item.owns_attempt_job = Some(true);
+        Some(request_id)
+    }
+
+    /// Whether a job under `id`'s current attempt request ID is that item's.
+    /// The first call decides: the item owns the job only when `unused` (no
+    /// job had the ID when the item first handed it out).
+    pub(crate) fn owns_attempt_job(&self, id: &str, unused: bool) -> bool {
+        let mut guard = self.items.lock();
+        prune_expired(&mut guard, now_unix_secs());
+        guard
+            .iter_mut()
+            .find(|item| item.id == id)
+            .is_some_and(|item| *item.owns_attempt_job.get_or_insert(unused))
     }
 }
 
@@ -854,13 +871,22 @@ pub struct ConfirmPendingImportBody {
     pub auto_launch_confirmed: Option<bool>,
     #[serde(default)]
     pub mark_confirmed: Option<bool>,
+    /// Model format the user chose for a link that does not name one.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// Start a new import attempt: the link's last one ended without
+    /// importing, or the user checked that it did not.
+    #[serde(default)]
+    pub new_attempt: Option<bool>,
 }
 
 /// `POST /admin/api/pending-imports/{id}/confirm`
 ///
 /// Resolves a pending import's download URL (calling Hosted MCP `download_model`
 /// if only `task_id` was provided) and returns a ready-to-submit
-/// `/admin/api/imports/import` request body.
+/// `/admin/api/imports/import` request body. When the link's current attempt
+/// already started a job, `job_id` names it: follow that job instead of
+/// submitting.
 pub async fn handle_pending_imports_confirm(
     State(state): State<AdminState>,
     Path(id): Path<String>,
@@ -938,25 +964,66 @@ pub async fn handle_pending_imports_confirm(
         );
     };
 
-    let format = item
-        .format
-        .clone()
-        .or_else(|| {
-            url::Url::parse(&resolved_url).ok().and_then(|u| {
-                std::path::Path::new(u.path())
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|s| s.to_ascii_lowercase())
-                    .filter(|s| is_format(s))
-            })
-        })
-        .unwrap_or_else(|| "glb".to_string());
+    // The format names the model; a `.zip` holds one and does not say which.
+    let chosen = body.format.map(|f| f.trim().to_ascii_lowercase());
+    if let Some(ref f) = chosen
+        && (!is_format(f) || f == "zip")
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_format",
+            "format must name the model format (glb, fbx, obj, ...), not zip",
+        );
+    }
+    let named = chosen.or_else(|| item.format.clone().filter(|f| f != "zip"));
+    let from_url = url::Url::parse(&resolved_url).ok().and_then(|u| {
+        std::path::Path::new(u.path())
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|s| is_format(s))
+    });
+    let format = match (named, from_url) {
+        (Some(format), _) => format,
+        (None, Some(ext)) if ext == "zip" => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "missing_format",
+                "this link points to a .zip without naming the model format in it; choose the format",
+            );
+        }
+        (None, Some(ext)) => ext,
+        (None, None) => "glb".to_string(),
+    };
 
     let instance_id = body
         .instance_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or(item.instance_id.clone());
+
+    let request_id = if body.new_attempt.unwrap_or(false) {
+        let Some(request_id) = state.pending_imports.start_new_attempt(&id) else {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "pending_import_not_found",
+                format!("pending import '{id}' was not found or has expired"),
+            );
+        };
+        request_id
+    } else {
+        item.attempt_request_id
+            .clone()
+            .unwrap_or_else(|| item.request_id.clone())
+    };
+    // A job this item's attempt already started answers a later confirmation
+    // (a reloaded page), whose choices may no longer match that job's request.
+    // Another card's job goes through submission and its request ID check.
+    let job_id = state.imports().job_id_for_request(&request_id);
+    let owned = state
+        .pending_imports
+        .owns_attempt_job(&id, job_id.is_none());
+    let job_id = job_id.filter(|_| owned);
 
     if body.mark_confirmed.unwrap_or(false) {
         let _ = state
@@ -965,7 +1032,7 @@ pub async fn handle_pending_imports_confirm(
     }
 
     let mut import_request = serde_json::Map::new();
-    import_request.insert("request_id".into(), json!(item.request_id));
+    import_request.insert("request_id".into(), json!(request_id));
     import_request.insert("dcc_type".into(), json!(item.dcc_type));
     import_request.insert("url".into(), json!(resolved_url));
     import_request.insert("format".into(), json!(format));
@@ -979,22 +1046,19 @@ pub async fn handle_pending_imports_confirm(
     if let Some(animation) = item.animation {
         import_request.insert("animation".into(), json!(animation));
     }
-    if let Some(frame_rate) = item.frame_rate {
-        import_request.insert("frame_rate".into(), json!(frame_rate));
-    }
-    if let Some(sim_ready) = item.sim_ready {
-        import_request.insert("sim_ready".into(), json!(sim_ready));
-    }
     if let Some(auto_launch) = body.auto_launch_confirmed {
         import_request.insert("auto_launch_confirmed".into(), json!(auto_launch));
     }
 
-    Json(json!({
+    let mut answer = json!({
         "ok": true,
         "id": item.id,
         "import_request": Value::Object(import_request),
-    }))
-    .into_response()
+    });
+    if let Some(job_id) = job_id {
+        answer["job_id"] = json!(job_id);
+    }
+    Json(answer).into_response()
 }
 
 /// `POST /admin/api/pending-imports/{id}/dismiss`
