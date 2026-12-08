@@ -1,400 +1,934 @@
-//! Bounded in-memory async job store and execution orchestration for imports.
+//! Import jobs: a bounded in-memory store, and the background work of each
+//! job (launch, wait for the declaration, download, import, resolve).
+//!
+//! Every state change happens under the store's lock, so a request ID maps to
+//! one job however many requests carry it, and one resolution resumes a job
+//! however many arrive at once. Staged files are removed when a job ends,
+//! except after `outcome_unknown`: the connector may still be reading them,
+//! so they stay an hour.
 
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, SystemTime};
 
-use parking_lot::RwLock;
+use parking_lot::Mutex;
 use serde_json::Value;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use meshy_dcc_cloud::asset::{AssetFetcher, StagedAsset};
 
+use super::catalog::install_command;
 use super::executor::{ImportOutcome, execute_import};
-use super::host::ImportHost;
-use super::installed::normalize_dcc;
-use super::targets::discover_targets;
+use super::host::{HostError, ImportHost};
+use super::scrub::scrub_message;
+use super::targets::{
+    Declaration, build_target, in_declaration_grace, per_project, read_declaration,
+};
 use super::types::{
-    ConflictPolicy, ImportTarget, JobStatus, JobStatusResponse, ValidatedImportRequest,
+    ConflictPolicy, ImportAcceptedResponse, ImportTarget, JobStatus, JobStatusResponse,
+    UnsupportedReason, ValidatedImportRequest, retryable_code,
 };
 
-/// Maximum completed/active jobs retained in memory.
+/// Most jobs kept in memory.
 const MAX_JOBS: usize = 256;
 
-/// Completed jobs older than this are pruned when inserting new jobs.
-const JOB_RETENTION: Duration = Duration::from_secs(3600);
+/// How long a finished job is kept (and found again by its request ID).
+pub(crate) const JOB_RETENTION: Duration = Duration::from_secs(3600);
 
-/// How long an auto-launched host has to connect to the gateway.
-const LAUNCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long staged files of an `outcome_unknown` job are kept.
+pub(crate) const UNKNOWN_OUTCOME_STAGING: Duration = Duration::from_secs(3600);
 
-/// Internal state of one tracked import job.
+/// How long a job waits for the user to resolve `needs_action`.
+pub(crate) const ACTION_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How long starting a host and waiting for it to be ready may take.
+pub(crate) const LAUNCH_START_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// How long a started host may take to connect and declare its import.
+pub(crate) const LAUNCH_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// How often a job looks for an instance or its declaration.
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Turns an asset's model and texture files into material channels
+/// (`base_color`, `normal`, ...) for `descriptor.extra.textures`.
+pub type TextureChannels =
+    Arc<dyn Fn(&Path, &[PathBuf]) -> BTreeMap<String, PathBuf> + Send + Sync>;
+
+/// What makes two requests with one request ID the same request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Fingerprint {
+    dcc_type: String,
+    instance_id: Option<String>,
+    url: String,
+    format: String,
+}
+
+impl Fingerprint {
+    pub(crate) fn of(request: &ValidatedImportRequest) -> Self {
+        Self {
+            dcc_type: request.dcc_type.clone(),
+            instance_id: request.instance_id.clone(),
+            url: request.url.clone(),
+            format: request.format.clone(),
+        }
+    }
+}
+
+/// One tracked import job.
 #[derive(Debug, Clone)]
-pub struct JobRecord {
+pub(crate) struct JobRecord {
     pub job_id: String,
     pub request_id: String,
     pub status: JobStatus,
-    pub stage: Option<String>,
+    pub stage: String,
     pub code: Option<String>,
     pub message: Option<String>,
     pub details: Option<Value>,
     pub readback: Option<Value>,
     pub instance_id: Option<String>,
-    pub duration_ms: Option<u64>,
     pub retryable: Option<bool>,
+    pub command: Option<String>,
+    pub supported_formats: Option<Vec<String>>,
     pub created_at: Instant,
-    /// Original target + request + staged asset retained so `/resolve` can resume
-    /// without re-downloading.
+    pub finished_at: Option<Instant>,
+    /// When a `needs_action` job expires.
+    pub action_deadline: Option<Instant>,
     pub target: Option<ImportTarget>,
     pub request: ValidatedImportRequest,
-    pub staged_asset: Option<StagedAsset>,
+    pub staged: Option<StagedAsset>,
+    fingerprint: Fingerprint,
 }
 
 impl JobRecord {
-    #[must_use]
-    pub fn to_response(&self) -> JobStatusResponse {
-        let duration_ms = self
-            .duration_ms
-            .or_else(|| Some(elapsed_ms(self.created_at)));
-        JobStatusResponse {
-            job_id: self.job_id.clone(),
-            request_id: self.request_id.clone(),
-            status: self.status,
-            stage: self.stage.clone(),
-            code: self.code.clone(),
-            message: self.message.clone(),
-            details: self.details.clone(),
-            readback: self.readback.clone(),
-            instance_id: self.instance_id.clone(),
-            duration_ms,
-            retryable: self.retryable,
-        }
-    }
-
-    fn running(job_id: &str, request: &ValidatedImportRequest, stage: &str) -> Self {
+    pub(crate) fn running(request: &ValidatedImportRequest, stage: &str) -> Self {
         Self {
-            job_id: job_id.to_string(),
+            job_id: format!("job-{}", Uuid::new_v4().simple()),
             request_id: request.request_id.clone(),
             status: JobStatus::Running,
-            stage: Some(stage.to_string()),
+            stage: stage.to_string(),
             code: None,
             message: None,
             details: None,
             readback: None,
             instance_id: None,
-            duration_ms: None,
             retryable: None,
+            command: None,
+            supported_formats: None,
             created_at: Instant::now(),
+            finished_at: None,
+            action_deadline: None,
             target: None,
             request: request.clone(),
-            staged_asset: None,
+            staged: None,
+            fingerprint: Fingerprint::of(request),
         }
+    }
+
+    #[must_use]
+    pub(crate) fn to_response(&self) -> JobStatusResponse {
+        let end = self.finished_at.unwrap_or_else(Instant::now);
+        JobStatusResponse {
+            job_id: self.job_id.clone(),
+            request_id: self.request_id.clone(),
+            status: self.status,
+            stage: self.stage.clone(),
+            duration_ms: millis(end.saturating_duration_since(self.created_at)),
+            instance_id: self.instance_id.clone(),
+            code: self.code.clone(),
+            message: self.message.clone(),
+            retryable: self.retryable,
+            details: self.details.clone(),
+            readback: self.readback.clone(),
+            command: self.command.clone(),
+            supported_formats: self.supported_formats.clone(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn accepted(&self) -> ImportAcceptedResponse {
+        ImportAcceptedResponse {
+            job_id: self.job_id.clone(),
+            request_id: self.request_id.clone(),
+            status: self.status,
+            stage: self.stage.clone(),
+        }
+    }
+
+    fn unfinished(&self) -> bool {
+        matches!(self.status, JobStatus::Running | JobStatus::NeedsAction)
+    }
+
+    /// End the job with an error. Returns the staged directory to remove now.
+    fn fail(&mut self, failure: JobFailure) -> Option<PathBuf> {
+        self.status = JobStatus::Error;
+        self.retryable = Some(
+            failure
+                .retryable
+                .unwrap_or_else(|| retryable_code(&failure.code)),
+        );
+        self.code = Some(failure.code);
+        self.message = Some(scrub_message(&failure.message));
+        self.details = None;
+        self.readback = None;
+        self.command = failure.command;
+        self.supported_formats = failure.supported_formats;
+        if let Some(stage) = failure.stage {
+            self.stage = stage.to_string();
+        }
+        self.finish()
+    }
+
+    /// Mark the job ended. Returns its staged directory when it is to be
+    /// removed now.
+    fn finish(&mut self) -> Option<PathBuf> {
+        self.finished_at = Some(Instant::now());
+        self.action_deadline = None;
+        if self.code.as_deref() == Some("outcome_unknown") {
+            return None;
+        }
+        self.staged.take().map(|staged| staged.staging_dir)
     }
 }
 
-fn elapsed_ms(since: Instant) -> u64 {
-    since.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-fn new_job_id() -> String {
-    format!("job-{}", Uuid::new_v4().simple())
+/// How a job ends with an error.
+#[derive(Debug, Clone)]
+pub(crate) struct JobFailure {
+    pub code: String,
+    pub message: String,
+    pub retryable: Option<bool>,
+    pub stage: Option<&'static str>,
+    pub command: Option<String>,
+    pub supported_formats: Option<Vec<String>>,
 }
 
-/// Thread-safe bounded job registry.
+impl JobFailure {
+    pub(crate) fn new(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.to_string(),
+            message: message.into(),
+            retryable: None,
+            stage: None,
+            command: None,
+            supported_formats: None,
+        }
+    }
+
+    fn at(mut self, stage: &'static str) -> Self {
+        self.stage = Some(stage);
+        self
+    }
+}
+
+/// Outcome of offering a new job for a request ID.
+pub(crate) enum Admission {
+    /// The job is new; start its work.
+    Inserted(JobRecord),
+    /// A job for this request already exists.
+    Existing(JobRecord),
+    /// The request ID belongs to a different request.
+    Conflict,
+}
+
+/// Outcome of a resolution.
+pub(crate) enum Resolution {
+    /// Resume the import with the staged files.
+    Resume {
+        record: JobRecord,
+        target: ImportTarget,
+        staged: StagedAsset,
+    },
+    /// The job was cancelled; its response.
+    Cancelled(JobStatusResponse),
+}
+
+/// Why a resolution was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolveRefusal {
+    NotFound,
+    NotAwaitingAction,
+    PolicyNotAllowed,
+    StagedAssetUnavailable,
+}
+
+#[derive(Default)]
+pub(crate) struct Jobs {
+    jobs: HashMap<String, JobRecord>,
+    by_request: HashMap<String, String>,
+}
+
+impl Jobs {
+    /// End every `needs_action` job past its deadline. Returns staged
+    /// directories to remove.
+    fn expire(&mut self, now: Instant) -> Vec<PathBuf> {
+        let mut removed = Vec::new();
+        for job in self.jobs.values_mut() {
+            if job.status == JobStatus::NeedsAction
+                && job.action_deadline.is_some_and(|deadline| deadline <= now)
+            {
+                removed.extend(
+                    job.fail(
+                        JobFailure::new(
+                            "action_expired",
+                            "No choice was made within 10 minutes; send the asset again",
+                        )
+                        .at("awaiting_resolution"),
+                    ),
+                );
+            }
+        }
+        removed
+    }
+
+    /// Drop finished jobs past their retention, then the oldest finished jobs
+    /// over the limit. Returns staged directories to remove.
+    fn prune(&mut self, now: Instant) -> Vec<PathBuf> {
+        let mut removed = Vec::new();
+        let expired: Vec<String> = self
+            .jobs
+            .values()
+            .filter(|job| {
+                job.finished_at.is_some_and(|finished| {
+                    now.saturating_duration_since(finished) >= JOB_RETENTION
+                })
+            })
+            .map(|job| job.job_id.clone())
+            .collect();
+        for job_id in expired {
+            removed.extend(self.remove(&job_id));
+        }
+        if self.jobs.len() >= MAX_JOBS {
+            let mut finished: Vec<(Instant, String)> = self
+                .jobs
+                .values()
+                .filter_map(|job| job.finished_at.map(|at| (at, job.job_id.clone())))
+                .collect();
+            finished.sort();
+            let excess = self.jobs.len() + 1 - MAX_JOBS;
+            for (_, job_id) in finished.into_iter().take(excess) {
+                removed.extend(self.remove(&job_id));
+            }
+        }
+        removed
+    }
+
+    fn remove(&mut self, job_id: &str) -> Option<PathBuf> {
+        let job = self.jobs.remove(job_id)?;
+        if self.by_request.get(&job.request_id) == Some(&job.job_id) {
+            self.by_request.remove(&job.request_id);
+        }
+        job.staged.map(|staged| staged.staging_dir)
+    }
+
+    fn tidy(&mut self) -> Vec<PathBuf> {
+        let now = Instant::now();
+        let mut removed = self.expire(now);
+        removed.extend(self.prune(now));
+        removed
+    }
+}
+
+/// The jobs of one import service. Clones share the same jobs.
 #[derive(Clone, Default)]
-pub struct ImportJobStore {
-    jobs: Arc<RwLock<HashMap<String, JobRecord>>>,
+pub(crate) struct ImportJobStore {
+    inner: Arc<Mutex<Jobs>>,
 }
 
 impl ImportJobStore {
     #[must_use]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    pub fn insert(&self, record: JobRecord) {
-        let mut guard = self.jobs.write();
-        prune_jobs(&mut guard);
-        guard.insert(record.job_id.clone(), record);
+    /// Run `f` on the jobs after expiring and pruning them, then remove the
+    /// staged directories that were let go.
+    fn with<R>(&self, f: impl FnOnce(&mut Jobs, &mut Vec<PathBuf>) -> R) -> R {
+        let mut removed = Vec::new();
+        let result = {
+            let mut jobs = self.inner.lock();
+            removed.extend(jobs.tidy());
+            f(&mut jobs, &mut removed)
+        };
+        remove_dirs(&removed);
+        result
+    }
+
+    /// The job of `request_id`, if any.
+    pub(crate) fn by_request(&self, request_id: &str) -> Option<JobRecord> {
+        self.with(|jobs, _| {
+            let job_id = jobs.by_request.get(request_id)?;
+            jobs.jobs.get(job_id).cloned()
+        })
+    }
+
+    /// Whether `record`'s request ID already names a different request.
+    pub(crate) fn conflicts(record: &JobRecord, existing: &JobRecord) -> bool {
+        record.fingerprint != existing.fingerprint
+    }
+
+    /// Add `record` unless its request ID already has a job.
+    pub(crate) fn admit(&self, record: JobRecord) -> Admission {
+        self.with(|jobs, _| {
+            if let Some(existing) = jobs
+                .by_request
+                .get(&record.request_id)
+                .and_then(|job_id| jobs.jobs.get(job_id))
+            {
+                return if Self::conflicts(&record, existing) {
+                    Admission::Conflict
+                } else {
+                    Admission::Existing(existing.clone())
+                };
+            }
+            jobs.by_request
+                .insert(record.request_id.clone(), record.job_id.clone());
+            jobs.jobs.insert(record.job_id.clone(), record.clone());
+            Admission::Inserted(record)
+        })
     }
 
     #[must_use]
-    pub fn get(&self, job_id: &str) -> Option<JobRecord> {
-        self.jobs.read().get(job_id).cloned()
+    pub(crate) fn get(&self, job_id: &str) -> Option<JobRecord> {
+        self.with(|jobs, _| jobs.jobs.get(job_id).cloned())
     }
 
     /// Whether any job is still running or waiting for the user.
     #[must_use]
-    pub fn has_unfinished(&self) -> bool {
-        self.jobs
-            .read()
-            .values()
-            .any(|job| matches!(job.status, JobStatus::Running | JobStatus::NeedsAction))
+    pub(crate) fn has_unfinished(&self) -> bool {
+        self.with(|jobs, _| jobs.jobs.values().any(JobRecord::unfinished))
     }
 
-    pub fn update<F>(&self, job_id: &str, f: F) -> Option<JobRecord>
-    where
-        F: FnOnce(&mut JobRecord),
-    {
-        let mut guard = self.jobs.write();
-        let entry = guard.get_mut(job_id)?;
-        f(entry);
-        Some(entry.clone())
+    /// Change a running job. Does nothing to a job that has ended.
+    pub(crate) fn update(&self, job_id: &str, f: impl FnOnce(&mut JobRecord)) {
+        self.with(|jobs, _| {
+            if let Some(job) = jobs.jobs.get_mut(job_id).filter(|job| job.unfinished()) {
+                f(job);
+            }
+        });
+    }
+
+    /// End a running job with `failure`.
+    pub(crate) fn fail(&self, job_id: &str, failure: JobFailure) {
+        self.with(|jobs, removed| {
+            if let Some(job) = jobs
+                .jobs
+                .get_mut(job_id)
+                .filter(|job| job.status == JobStatus::Running)
+            {
+                removed.extend(job.fail(failure));
+            }
+        });
+    }
+
+    /// Record the outcome of an import call on a running job.
+    fn apply(&self, job_id: &str, outcome: ImportOutcome) -> Option<Instant> {
+        self.with(|jobs, removed| {
+            let job = jobs
+                .jobs
+                .get_mut(job_id)
+                .filter(|job| job.status == JobStatus::Running)?;
+            match outcome {
+                ImportOutcome::Ok { readback, message } => {
+                    job.status = JobStatus::Ok;
+                    job.stage = "completed".to_string();
+                    job.code = None;
+                    job.message = message.map(|m| scrub_message(&m));
+                    job.details = None;
+                    job.readback = Some(readback);
+                    job.retryable = None;
+                    removed.extend(job.finish());
+                    None
+                }
+                ImportOutcome::NeedsAction {
+                    code,
+                    message,
+                    details,
+                } => {
+                    let deadline = Instant::now() + ACTION_TIMEOUT;
+                    job.status = JobStatus::NeedsAction;
+                    job.stage = "awaiting_resolution".to_string();
+                    job.code = Some(code);
+                    job.message = Some(scrub_message(&message));
+                    job.details = Some(details);
+                    job.retryable = None;
+                    job.action_deadline = Some(deadline);
+                    Some(deadline)
+                }
+                ImportOutcome::Error { code, message } => {
+                    removed.extend(job.fail(JobFailure::new(&code, message).at("importing")));
+                    None
+                }
+            }
+        })
+    }
+
+    /// Resolve a `needs_action` job with `policy`, atomically: of several
+    /// resolutions, one wins and the others find the job no longer waiting.
+    pub(crate) fn resolve(
+        &self,
+        job_id: &str,
+        policy: ConflictPolicy,
+        cancel: bool,
+    ) -> Result<Resolution, ResolveRefusal> {
+        self.with(|jobs, removed| {
+            let job = jobs.jobs.get_mut(job_id).ok_or(ResolveRefusal::NotFound)?;
+            if job.status != JobStatus::NeedsAction {
+                return Err(ResolveRefusal::NotAwaitingAction);
+            }
+            if cancel {
+                removed.extend(job.fail(
+                    JobFailure::new("cancelled", "Cancelled by the user").at("awaiting_resolution"),
+                ));
+                return Ok(Resolution::Cancelled(job.to_response()));
+            }
+            let details = job.details.clone().unwrap_or(Value::Null);
+            let allowed = details
+                .get("allowed_policies")
+                .and_then(Value::as_array)
+                .is_some_and(|list| list.iter().any(|p| p.as_str() == Some(policy.as_str())));
+            let dirty = details.get("dirty").and_then(Value::as_bool) == Some(true);
+            if !allowed || (dirty && policy == ConflictPolicy::CloseAndNew) {
+                return Err(ResolveRefusal::PolicyNotAllowed);
+            }
+            let (Some(target), Some(staged)) = (job.target.clone(), job.staged.clone()) else {
+                return Err(ResolveRefusal::StagedAssetUnavailable);
+            };
+            if !staged.primary_file.is_file() {
+                return Err(ResolveRefusal::StagedAssetUnavailable);
+            }
+            job.status = JobStatus::Running;
+            job.stage = "importing".to_string();
+            job.code = None;
+            job.message = None;
+            job.details = None;
+            job.retryable = None;
+            job.action_deadline = None;
+            job.request.conflict_policy = policy;
+            Ok(Resolution::Resume {
+                record: job.clone(),
+                target,
+                staged,
+            })
+        })
+    }
+
+    /// Forget an `outcome_unknown` job's staged files and remove them.
+    fn release_staging(&self, job_id: &str) {
+        self.with(|jobs, removed| {
+            if let Some(job) = jobs.jobs.get_mut(job_id)
+                && job.finished_at.is_some()
+            {
+                removed.extend(job.staged.take().map(|staged| staged.staging_dir));
+            }
+        });
+    }
+
+    /// Staged directories this store still refers to.
+    pub(crate) fn staged_dirs(&self) -> Vec<PathBuf> {
+        self.with(|jobs, _| {
+            jobs.jobs
+                .values()
+                .filter_map(|job| job.staged.as_ref().map(|s| s.staging_dir.clone()))
+                .collect()
+        })
+    }
+
+    pub(crate) fn downgrade(&self) -> Weak<Mutex<Jobs>> {
+        Arc::downgrade(&self.inner)
+    }
+
+    pub(crate) fn upgrade(weak: &Weak<Mutex<Jobs>>) -> Option<Self> {
+        weak.upgrade().map(|inner| Self { inner })
     }
 }
 
-fn prune_jobs(jobs: &mut HashMap<String, JobRecord>) {
-    let now = Instant::now();
-    jobs.retain(|_, job| {
-        job.status == JobStatus::Running
-            || job.status == JobStatus::NeedsAction
-            || now.duration_since(job.created_at) < JOB_RETENTION
-    });
-    if jobs.len() >= MAX_JOBS {
-        let mut finished: Vec<(String, Instant)> = jobs
-            .iter()
-            .filter(|(_, j)| j.status == JobStatus::Ok || j.status == JobStatus::Error)
-            .map(|(k, j)| (k.clone(), j.created_at))
-            .collect();
-        finished.sort_by_key(|(_, created)| *created);
-        let to_remove = jobs.len().saturating_sub(MAX_JOBS - 1);
-        for (id, _) in finished.into_iter().take(to_remove) {
-            jobs.remove(&id);
+fn remove_dirs(dirs: &[PathBuf]) {
+    for dir in dirs {
+        if let Err(error) = std::fs::remove_dir_all(dir)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(error = %error, "could not remove staged import files");
         }
     }
 }
 
-/// Allocate a new job record for an already-resolved live target and spawn its
-/// background execution task.
-pub(crate) fn spawn_import_job(
-    jobs: ImportJobStore,
-    fetcher: AssetFetcher,
-    host: Arc<dyn ImportHost>,
-    target: ImportTarget,
-    request: ValidatedImportRequest,
-) -> (String, String) {
-    let job_id = new_job_id();
-    let initial_stage = "downloading";
+/// Shared launches: concurrent jobs that start the same host share one start.
+pub(crate) type LaunchResult = Result<Option<String>, HostError>;
+type LaunchCell = Arc<tokio::sync::OnceCell<LaunchResult>>;
 
-    let mut record = JobRecord::running(&job_id, &request, initial_stage);
-    record.instance_id = Some(target.instance_id.clone());
-    record.target = Some(target.clone());
-    jobs.insert(record);
+#[derive(Clone, Default)]
+pub(crate) struct Launches {
+    inner: Arc<Mutex<HashMap<String, LaunchCell>>>,
+}
 
-    let spawned_job_id = job_id.clone();
-    tokio::spawn(async move {
-        let Some(staged) = download(&jobs, &spawned_job_id, &fetcher, &target, &request).await
-        else {
+impl Launches {
+    /// The start of `dcc_type` under way, or a new one. A job takes it when
+    /// it is admitted, so jobs admitted while a start runs share that start
+    /// even when their work begins after it ended.
+    fn join(&self, dcc_type: &str) -> LaunchCell {
+        self.inner
+            .lock()
+            .entry(dcc_type.to_string())
+            .or_default()
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Run the start `cell` stands for through `host`, once.
+    async fn launch(
+        &self,
+        cell: LaunchCell,
+        host: &dyn ImportHost,
+        dcc_type: &str,
+    ) -> LaunchResult {
+        let result = cell
+            .get_or_init(|| async {
+                match tokio::time::timeout(LAUNCH_START_TIMEOUT, host.launch_host(dcc_type)).await {
+                    Ok(result) => result,
+                    Err(_) => Err(HostError::new(
+                        "launch_timeout",
+                        format!("{dcc_type} did not start within {LAUNCH_START_TIMEOUT:?}"),
+                        false,
+                    )),
+                }
+            })
+            .await
+            .clone();
+        let mut map = self.inner.lock();
+        if map
+            .get(dcc_type)
+            .is_some_and(|current| Arc::ptr_eq(current, &cell))
+        {
+            map.remove(dcc_type);
+        }
+        result
+    }
+}
+
+/// What a job's background work needs.
+#[derive(Clone)]
+pub(crate) struct JobContext {
+    pub jobs: ImportJobStore,
+    pub fetcher: AssetFetcher,
+    pub host: Arc<dyn ImportHost>,
+    pub textures: Option<TextureChannels>,
+    pub launches: Launches,
+}
+
+impl JobContext {
+    /// Import into `target`, a live instance picked by the request. A target
+    /// that has not declared yet is waited for first.
+    pub(crate) fn spawn_import(&self, job_id: String, target: ImportTarget) {
+        let ctx = self.clone();
+        tokio::spawn(async move {
+            let Some(job) = ctx.jobs.get(&job_id) else {
+                return;
+            };
+            let target = if target.awaiting_declaration {
+                match ctx
+                    .await_declaration(&job_id, &job.request, &target.instance_id, true)
+                    .await
+                {
+                    Some(target) => target,
+                    None => return,
+                }
+            } else {
+                target
+            };
+            ctx.download_and_import(&job_id, job.request, target).await;
+        });
+    }
+
+    /// Start the host, wait for the instance it started to connect and
+    /// declare, then import into that instance only.
+    pub(crate) fn spawn_auto_launch(&self, job_id: String) {
+        let Some(job) = self.jobs.get(&job_id) else {
             return;
         };
-        let outcome = execute_import(host.as_ref(), &target, &request, &staged).await;
-        apply_execution_outcome(&jobs, &spawned_job_id, outcome);
-    });
-
-    (job_id, initial_stage.to_string())
-}
-
-/// Spawn a background job that first auto-launches a global installed host
-/// (only after `auto_launch_confirmed == true`) and then downloads and imports.
-pub(crate) fn spawn_auto_launch_import_job(
-    jobs: ImportJobStore,
-    fetcher: AssetFetcher,
-    host: Arc<dyn ImportHost>,
-    request: ValidatedImportRequest,
-) -> (String, String) {
-    let job_id = new_job_id();
-    let initial_stage = "launching_host".to_string();
-    jobs.insert(JobRecord::running(&job_id, &request, &initial_stage));
-
-    let spawned_job_id = job_id.clone();
-    tokio::spawn(async move {
-        let launched_instance_id = match host.launch_host(&request.dcc_type).await {
-            Ok(instance_id) => instance_id,
-            Err(err) => {
-                fail_launch_job(
-                    &jobs,
-                    &spawned_job_id,
-                    &err.code,
-                    err.message,
-                    err.retryable,
-                );
-                return;
-            }
-        };
-
-        // Wait for the launched host to register with the gateway.
-        let deadline = Instant::now() + LAUNCH_CONNECT_TIMEOUT;
-        let dcc_key = normalize_dcc(&request.dcc_type);
-        let mut target: Option<ImportTarget> = None;
-        while Instant::now() < deadline {
-            let live = discover_targets(host.as_ref()).await;
-            if let Some(ref expected_id) = launched_instance_id
-                && let Some(found) = live.iter().find(|t| &t.instance_id == expected_id).cloned()
+        let request = job.request;
+        let launch = self.launches.join(&request.dcc_type);
+        let ctx = self.clone();
+        tokio::spawn(async move {
+            let instance_id = match ctx
+                .launches
+                .launch(launch, ctx.host.as_ref(), &request.dcc_type)
+                .await
             {
-                target = Some(found);
-                break;
-            }
-            if let Some(found) = live.into_iter().find(|t| t.dcc_type == dcc_key) {
-                target = Some(found);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
+                Ok(Some(instance_id)) => instance_id,
+                Ok(None) => {
+                    ctx.jobs.fail(
+                        &job_id,
+                        JobFailure::new(
+                            "launch_failed",
+                            format!(
+                                "{} started but did not report its instance; open it and send again",
+                                request.dcc_type
+                            ),
+                        )
+                        .at("launching_host"),
+                    );
+                    return;
+                }
+                Err(error) => {
+                    let code = if error.code == "launch_timeout" {
+                        "launch_timeout"
+                    } else {
+                        "launch_failed"
+                    };
+                    ctx.jobs.fail(
+                        &job_id,
+                        JobFailure::new(code, error.message).at("launching_host"),
+                    );
+                    return;
+                }
+            };
+            ctx.jobs.update(&job_id, |job| {
+                job.instance_id = Some(instance_id.clone());
+            });
+            let Some(target) = ctx
+                .await_declaration(&job_id, &request, &instance_id, false)
+                .await
+            else {
+                return;
+            };
+            ctx.download_and_import(&job_id, request, target).await;
+        });
+    }
 
-        let Some(target) = target else {
-            fail_launch_job(
-                &jobs,
-                &spawned_job_id,
-                "launch_timeout",
-                format!(
-                    "launched {} did not connect to gateway within timeout",
-                    request.dcc_type
-                ),
-                true,
+    /// Wait (in the `launching_host` stage) until the instance `instance_id`
+    /// is live and has declared, then check the request against the
+    /// declaration. Ends the job and returns `None` when it cannot import.
+    /// `live` says the instance was already live, so its closing ends the
+    /// wait at once.
+    async fn await_declaration(
+        &self,
+        job_id: &str,
+        request: &ValidatedImportRequest,
+        instance_id: &str,
+        live: bool,
+    ) -> Option<ImportTarget> {
+        let fail = |failure: JobFailure| {
+            self.jobs.fail(job_id, failure.at("launching_host"));
+            None
+        };
+        let Ok(uuid) = Uuid::parse_str(instance_id) else {
+            return fail(JobFailure::new(
+                "launch_failed",
+                "the started host reported an invalid instance ID",
+            ));
+        };
+        let deadline = Instant::now() + LAUNCH_REGISTRATION_TIMEOUT;
+        let mut seen = live;
+        loop {
+            let live = self.host.live_instances().await;
+            if let Some(entry) = live.iter().find(|entry| entry.instance_id == uuid) {
+                seen = true;
+                let now = SystemTime::now();
+                match read_declaration(entry) {
+                    Declaration::Missing if in_declaration_grace(entry, now) => {}
+                    _ => {
+                        let target = build_target(self.host.as_ref(), entry, now);
+                        if let Err(failure) = check_request(self.host.as_ref(), &target, request) {
+                            return fail(failure);
+                        }
+                        self.jobs.update(job_id, |job| {
+                            job.instance_id = Some(target.instance_id.clone());
+                            job.target = Some(target.clone());
+                        });
+                        return Some(target);
+                    }
+                }
+            } else if seen {
+                return fail(JobFailure::new(
+                    "instance_offline",
+                    format!("the {} instance closed before the import", request.dcc_type),
+                ));
+            }
+            if Instant::now() >= deadline {
+                return fail(JobFailure::new(
+                    "launch_timeout",
+                    format!(
+                        "{} did not connect within {LAUNCH_REGISTRATION_TIMEOUT:?}",
+                        request.dcc_type
+                    ),
+                ));
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    async fn download_and_import(
+        &self,
+        job_id: &str,
+        request: ValidatedImportRequest,
+        target: ImportTarget,
+    ) {
+        let Some(contract) = target.import_contract.clone() else {
+            self.jobs.fail(
+                job_id,
+                JobFailure::new("internal_error", "the target has no import contract"),
             );
             return;
         };
-
-        jobs.update(&spawned_job_id, |job| {
-            job.stage = Some("downloading".to_string());
+        self.jobs.update(job_id, |job| {
+            job.stage = "downloading".to_string();
             job.instance_id = Some(target.instance_id.clone());
             job.target = Some(target.clone());
         });
-
-        let Some(staged) = download(&jobs, &spawned_job_id, &fetcher, &target, &request).await
-        else {
-            return;
+        let staged = match self
+            .fetcher
+            .fetch_and_stage(
+                &request.url,
+                &request.request_id,
+                &request.format,
+                request.name.as_deref(),
+                Some(contract.max_file_size_mb),
+            )
+            .await
+        {
+            Ok(staged) => staged,
+            Err(error) => {
+                let mut failure =
+                    JobFailure::new(error.error_code(), error.to_string()).at("downloading");
+                failure.retryable = Some(error.is_retryable());
+                self.jobs.fail(job_id, failure);
+                return;
+            }
         };
-        let outcome = execute_import(host.as_ref(), &target, &request, &staged).await;
-        apply_execution_outcome(&jobs, &spawned_job_id, outcome);
-    });
-
-    (job_id, initial_stage)
-}
-
-/// Resume a `needs_action` job using its already-staged asset (no re-download!).
-pub(crate) fn spawn_resolve_job(
-    jobs: ImportJobStore,
-    host: Arc<dyn ImportHost>,
-    job_id: String,
-    target: ImportTarget,
-    mut request: ValidatedImportRequest,
-    staged_asset: StagedAsset,
-    conflict_policy: ConflictPolicy,
-) {
-    jobs.update(&job_id, |job| {
-        job.status = JobStatus::Running;
-        job.stage = Some("importing".to_string());
-        job.code = None;
-        job.message = None;
-        job.details = None;
-        job.retryable = None;
-        job.request.conflict_policy = conflict_policy;
-    });
-
-    request.conflict_policy = conflict_policy;
-    tokio::spawn(async move {
-        let outcome = execute_import(host.as_ref(), &target, &request, &staged_asset).await;
-        apply_execution_outcome(&jobs, &job_id, outcome);
-    });
-}
-
-/// Download and stage the asset for `target`. On failure, record the error on
-/// the job and return `None`.
-async fn download(
-    jobs: &ImportJobStore,
-    job_id: &str,
-    fetcher: &AssetFetcher,
-    target: &ImportTarget,
-    request: &ValidatedImportRequest,
-) -> Option<StagedAsset> {
-    match fetcher
-        .fetch_and_stage(
-            &request.url,
-            &request.request_id,
-            &request.format,
-            request.name.as_deref(),
-            Some(target.import_contract.max_file_size_mb),
-        )
-        .await
-    {
-        Ok(staged) => {
-            jobs.update(job_id, |job| {
-                job.stage = Some("importing".to_string());
-                job.staged_asset = Some(staged.clone());
-            });
-            Some(staged)
+        let mut kept = false;
+        self.jobs.update(job_id, |job| {
+            job.stage = "importing".to_string();
+            job.staged = Some(staged.clone());
+            kept = true;
+        });
+        if !kept {
+            remove_dirs(&[staged.staging_dir]);
+            return;
         }
-        Err(err) => {
-            jobs.update(job_id, |job| {
-                job.status = JobStatus::Error;
-                job.stage = Some("downloading".to_string());
-                job.code = Some(err.error_code().to_string());
-                job.message = Some(err.to_string());
-                job.retryable = Some(err.is_retryable());
-                job.duration_ms = Some(elapsed_ms(job.created_at));
-            });
-            None
+        self.import(job_id, &target, &request, &staged).await;
+    }
+
+    /// Resume a resolved job with its staged files.
+    pub(crate) fn spawn_resume(
+        &self,
+        job_id: String,
+        target: ImportTarget,
+        request: ValidatedImportRequest,
+        staged: StagedAsset,
+    ) {
+        let ctx = self.clone();
+        tokio::spawn(async move {
+            ctx.import(&job_id, &target, &request, &staged).await;
+        });
+    }
+
+    async fn import(
+        &self,
+        job_id: &str,
+        target: &ImportTarget,
+        request: &ValidatedImportRequest,
+        staged: &StagedAsset,
+    ) {
+        let textures = self
+            .textures
+            .as_ref()
+            .map(|channels| channels(&staged.primary_file, &staged.texture_files))
+            .unwrap_or_default();
+        let outcome = execute_import(self.host.as_ref(), target, request, staged, &textures).await;
+        let unknown =
+            matches!(&outcome, ImportOutcome::Error { code, .. } if code == "outcome_unknown");
+        if let Some(deadline) = self.jobs.apply(job_id, outcome) {
+            self.expire_at(deadline);
         }
+        if unknown {
+            self.release_staging_after(job_id.to_string(), UNKNOWN_OUTCOME_STAGING);
+        }
+    }
+
+    /// Expire `needs_action` jobs at `deadline`, also when nobody asks.
+    fn expire_at(&self, deadline: Instant) {
+        let weak = self.jobs.downgrade();
+        tokio::spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+            if let Some(jobs) = ImportJobStore::upgrade(&weak) {
+                // Reading the store expires what is due.
+                let _ = jobs.has_unfinished();
+            }
+        });
+    }
+
+    fn release_staging_after(&self, job_id: String, after: Duration) {
+        let weak = self.jobs.downgrade();
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            if let Some(jobs) = ImportJobStore::upgrade(&weak) {
+                jobs.release_staging(&job_id);
+            }
+        });
     }
 }
 
-fn apply_execution_outcome(jobs: &ImportJobStore, job_id: &str, outcome: ImportOutcome) {
-    jobs.update(job_id, |job| {
-        let elapsed = elapsed_ms(job.created_at);
-        match outcome {
-            ImportOutcome::Ok { readback, message } => {
-                job.status = JobStatus::Ok;
-                job.stage = Some("completed".to_string());
-                job.code = None;
-                job.message = message;
-                job.details = None;
-                job.readback = readback;
-                job.retryable = None;
-                job.duration_ms = Some(elapsed);
-            }
-            ImportOutcome::NeedsAction {
-                code,
-                message,
-                details,
-            } => {
-                job.status = JobStatus::NeedsAction;
-                job.stage = Some("awaiting_resolution".to_string());
-                job.code = Some(code);
-                job.message = Some(message);
-                job.details = Some(details);
-                job.retryable = None;
-                job.duration_ms = Some(elapsed);
-            }
-            ImportOutcome::Error {
-                code,
-                message,
-                details,
-                retryable,
-            } => {
-                job.status = JobStatus::Error;
-                job.code = Some(code);
-                job.message = Some(message);
-                job.details = details;
-                job.retryable = Some(retryable);
-                job.duration_ms = Some(elapsed);
-            }
-        }
-    });
+/// Check `request` against what `target` declared. The failure carries the
+/// code, and the command or formats the user needs.
+pub(crate) fn check_request(
+    host: &dyn ImportHost,
+    target: &ImportTarget,
+    request: &ValidatedImportRequest,
+) -> Result<(), JobFailure> {
+    let Some(contract) = target.import_contract.as_ref() else {
+        let reason = target
+            .reason
+            .unwrap_or(UnsupportedReason::AdapterUpgradeRequired);
+        let mut failure = JobFailure::new(reason.as_str(), unsupported_message(target, reason));
+        failure.command = reason
+            .needs_connector_upgrade()
+            .then(|| install_command(&target.dcc_type, per_project(host, &target.dcc_type)));
+        return Err(failure);
+    };
+    if !contract.formats.contains(&request.format) {
+        let mut failure = JobFailure::new(
+            "unsupported_format",
+            format!(
+                "{} imports {}, not {}",
+                target.display_name,
+                contract.formats.join(", "),
+                request.format
+            ),
+        );
+        failure.supported_formats = Some(contract.formats.clone());
+        return Err(failure);
+    }
+    if request.animation == Some(true) && !contract.accepts_animation {
+        return Err(JobFailure::new(
+            "animation_not_supported",
+            format!("{} does not import animation", target.display_name),
+        ));
+    }
+    Ok(())
 }
 
-fn fail_launch_job(
-    jobs: &ImportJobStore,
-    job_id: &str,
-    code: &str,
-    message: String,
-    retryable: bool,
-) {
-    jobs.update(job_id, |job| {
-        job.status = JobStatus::Error;
-        job.stage = Some("launching_host".to_string());
-        job.code = Some(code.to_string());
-        job.message = Some(message);
-        job.retryable = Some(retryable);
-        job.duration_ms = Some(elapsed_ms(job.created_at));
-    });
+pub(crate) fn unsupported_message(target: &ImportTarget, reason: UnsupportedReason) -> String {
+    let name = &target.display_name;
+    match reason {
+        UnsupportedReason::AdapterUpgradeRequired => format!(
+            "the {name} connector does not declare scene import; upgrade it and restart {name}"
+        ),
+        UnsupportedReason::AdapterCapabilityInvalid => format!(
+            "the {name} connector's scene import declaration is invalid; upgrade it and restart {name}"
+        ),
+        UnsupportedReason::ImportNotSupported => format!("{name} does not import models"),
+        UnsupportedReason::CoreUpgradeRequired => {
+            format!("the {name} connector is newer than this Meshy DCC; upgrade Meshy DCC")
+        }
+    }
 }

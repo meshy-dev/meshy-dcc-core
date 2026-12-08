@@ -37,10 +37,12 @@ use crate::domain::start_instance::{
     classify_blocking_state,
 };
 
+mod host_start;
 mod ownership;
 pub mod plan;
 mod store;
 
+pub use host_start::{StartHostRequest, start_host};
 pub use ownership::project_list_launch_ownership;
 pub use plan::{PlanResolution, missing_project_marker};
 pub use store::LifecycleStore;
@@ -354,7 +356,7 @@ async fn run_start_instance(
             let child = match spawn_host(
                 &plan,
                 &dcc_type,
-                &project,
+                Some(&project),
                 &operation_id,
                 &request.registry_dir,
             ) {
@@ -895,10 +897,13 @@ fn neighbour(entry: &ServiceEntry, project: Option<String>) -> Value {
 
 // ── Process launch ─────────────────────────────────────────────────────────
 
+/// Spawn the host of `plan`, bound to `project` when there is one. A host
+/// started without a project runs in the plan's directory, else the home
+/// directory.
 fn spawn_host(
     plan: &LaunchPlan,
     dcc_type: &str,
-    project: &Path,
+    project: Option<&Path>,
     operation_id: &str,
     registry_dir: &Path,
 ) -> std::io::Result<std::process::Child> {
@@ -908,16 +913,23 @@ fn spawn_host(
     // staged-update request from its environment at start-up.
     meshy_dcc_gateway_ensure::remove_inherited_staged_update_request(&mut command);
     command.args(plan.argv.iter().skip(1));
+    let home = dirs::home_dir();
     let cwd = plan
         .cwd
         .as_deref()
         .filter(|path| path.is_dir())
-        .unwrap_or(project);
-    command.current_dir(cwd);
+        .or(project)
+        .or(home.as_deref().filter(|path| path.is_dir()));
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
     // One operation ID spans launch → registration → bootstrap → readiness, so
     // the adapter can stamp it into its registry row.
     command.env(OPERATION_ID_ENV, operation_id);
-    command.env(PROJECT_ENV, project.display().to_string());
+    match project {
+        Some(project) => command.env(PROJECT_ENV, project.display().to_string()),
+        None => command.env_remove(PROJECT_ENV),
+    };
     command.env(DCC_TYPE_ENV, dcc_type);
     // Register in the registry this launch waits on. Connectors built before
     // the user registry fall back to the temp-dir registry, which another

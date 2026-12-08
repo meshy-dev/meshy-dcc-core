@@ -17,7 +17,7 @@ use meshy_dcc_gateway::build_gateway_router;
 use meshy_dcc_gateway::extension::mount_loopback_extensions;
 use meshy_dcc_gateway::import::testing::{
     ContractFixture, IMPORT_CONTRACT_GOLDEN, Recorder, assert_golden, gateway_state,
-    run_shared_cases, spawn,
+    run_shared_cases, send, spawn,
 };
 use meshy_dcc_gateway::import::{AssetFetcher, GatewayImportHost, ImportService};
 
@@ -254,7 +254,7 @@ async fn origin_isolation_blocks_meshy_origin_on_core_routes_and_allows_webapp_r
                 .and_then(|v| v.to_str().ok()),
             Some("true")
         );
-        assert_eq!(body["protocol_version"], 1);
+        assert_eq!(body["protocol_version"], 2);
     }
 
     // Any other origin gets 403 everywhere and no CORS header.
@@ -265,13 +265,16 @@ async fn origin_isolation_blocks_meshy_origin_on_core_routes_and_allows_webapp_r
         (Method::GET, "/webapp/v1/targets"),
         (Method::OPTIONS, "/webapp/v1/import"),
     ] {
-        let (status, headers, _) =
+        let (status, headers, body) =
             read(&app, browser(method, uri, "https://evil.example", "")).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
         assert!(
             headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
             "{uri}"
         );
+        if uri.starts_with("/webapp/") {
+            assert_eq!(body["retryable"], false, "{uri}: {body}");
+        }
     }
 
     // DNS rebinding: a non-loopback Host is refused even with the website's origin.
@@ -349,7 +352,10 @@ async fn unfinished_website_imports_keep_the_gateway_busy() {
         "/mcp",
         post(|axum::Json(rpc): axum::Json<Value>| async move {
             let id = rpc.get("id").cloned().unwrap_or(json!(1));
-            let body = json!({"status": "ok", "readback": {"imported_objects": ["Slow"]}});
+            let body = json!({
+                "success": true,
+                "context": {"success": true, "imported_nodes": ["Slow"], "warnings": []}
+            });
             axum::Json(json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -371,6 +377,15 @@ async fn unfinished_website_imports_keep_the_gateway_busy() {
         entry.metadata.insert(
             "mcp_url".into(),
             format!("http://127.0.0.1:{adapter_port}/mcp"),
+        );
+        entry.extras.insert(
+            "capabilities".into(),
+            json!({"scene_import": {
+                "version": 1,
+                "skill": "blender-import-to-scene",
+                "tool": "blender_import_to_scene__import_to_scene",
+                "formats": ["glb"]
+            }}),
         );
         gs.registry.register(entry).unwrap();
         let service = ImportService::new(
@@ -423,4 +438,123 @@ async fn dropping_the_router_releases_the_gateway_state() {
         ingress.upgrade().is_none(),
         "an activity probe keeps the gateway state alive"
     );
+}
+
+/// Wait until the job leaves `running`.
+async fn settled(app: &Router, job_id: &str) -> Value {
+    for _ in 0..250 {
+        let (_, job) = send(app, Method::GET, &format!("/webapp/v1/jobs/{job_id}"), None).await;
+        if job["status"] != "running" {
+            return job;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("job {job_id} did not settle");
+}
+
+/// A resolve the bridge refuses (website imports off, or a foreign origin)
+/// leaves the waiting job as it was.
+#[tokio::test]
+async fn a_refused_resolve_leaves_the_job_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let gs = gateway_state(dir.path());
+    let fx = ContractFixture::start(&gs).await;
+    let service = fx.import_service(&gs);
+    let on = loopback_router(
+        &gs,
+        WebappBridge::new(true).with_import_service(service.clone()),
+    );
+    let off = loopback_router(&gs, WebappBridge::new(false).with_import_service(service));
+
+    let (status, accepted) = send(
+        &on,
+        Method::POST,
+        "/webapp/v1/import",
+        Some(&json!({
+            "dcc_type": "substance3d-painter", "url": fx.cdn_url("/hero.glb"), "format": "glb"
+        })),
+    )
+    .await;
+    assert_eq!(status, 202, "{accepted}");
+    let job_id = accepted["job_id"].as_str().unwrap().to_string();
+    let waiting = settled(&on, &job_id).await;
+    assert_eq!(waiting["status"], "needs_action", "{waiting}");
+    let resolve = format!("/webapp/v1/jobs/{job_id}/resolve");
+
+    let (status, error) = send(
+        &off,
+        Method::POST,
+        &resolve,
+        Some(&json!({"conflict_policy": "import_resource"})),
+    )
+    .await;
+    assert_eq!(status, 403, "{error}");
+    assert_eq!(error["code"], "import_not_enabled");
+    assert_eq!(error["retryable"], false);
+    let (status, _, body) = read(
+        &on,
+        browser(
+            Method::POST,
+            &resolve,
+            "https://evil.example",
+            r#"{"conflict_policy":"cancel"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let (_, job) = send(&on, Method::GET, &format!("/webapp/v1/jobs/{job_id}"), None).await;
+    assert_eq!(job["status"], "needs_action", "{job}");
+    assert_eq!(job["details"], waiting["details"]);
+    assert_eq!(fx.adapter_calls().len(), 1, "nothing was imported");
+
+    let (status, job) = send(
+        &on,
+        Method::POST,
+        &resolve,
+        Some(&json!({"conflict_policy": "cancel"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{job}");
+    assert_eq!(job["code"], "cancelled");
+}
+
+/// Website imports name a Meshy archive's textures by channel for the
+/// connector.
+#[tokio::test]
+async fn website_imports_pass_archive_textures_by_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let gs = gateway_state(dir.path());
+    let fx = ContractFixture::start(&gs).await;
+    let app = loopback_router(
+        &gs,
+        WebappBridge::new(true).with_import_service(fx.import_service(&gs)),
+    );
+    let (status, accepted) = send(
+        &app,
+        Method::POST,
+        "/webapp/v1/import",
+        Some(&json!({
+            "dcc_type": "blender", "url": fx.cdn_url("/bundle.zip"), "format": "fbx"
+        })),
+    )
+    .await;
+    assert_eq!(status, 202, "{accepted}");
+    let job = settled(&app, accepted["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "ok", "{job}");
+    let calls = fx.adapter_calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let descriptor = &calls[0]["arguments"]["descriptor"];
+    let model = descriptor["variants"][0]["local_path"].as_str().unwrap();
+    assert!(model.ends_with("model.fbx"), "{model}");
+    let textures = descriptor["extra"]["textures"]
+        .as_object()
+        .expect("textures");
+    assert_eq!(textures.len(), 1, "{textures:?}");
+    let base_color = std::path::Path::new(textures["base_color"].as_str().unwrap());
+    assert!(
+        base_color.ends_with("textures/base_color.png"),
+        "{base_color:?}"
+    );
+    assert!(base_color.is_absolute());
 }

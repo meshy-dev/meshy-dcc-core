@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use meshy_dcc_cloud::import_params::{
-    ALLOWED_CONFLICT_POLICIES, MAX_IDENTIFIER_LEN, is_format, is_frame_rate, is_printable_text,
-    is_safe_name, is_slug_chars,
+    ALLOWED_CONFLICT_POLICIES, MAX_IDENTIFIER_LEN, is_format, is_printable_text, is_safe_name,
+    is_slug_chars,
 };
 use meshy_dcc_cloud::validate_meshy_cdn_url;
 use serde::{Deserialize, Serialize};
@@ -42,10 +42,6 @@ pub struct ImportUriPayload {
     pub conflict_policy: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub animation: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub frame_rate: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sim_ready: Option<bool>,
 }
 
 /// Validated `meshy-dcc://open?...` payload.
@@ -182,27 +178,9 @@ fn parse_import_params(params: &BTreeMap<String, String>) -> anyhow::Result<Impo
         ));
     }
 
+    // Other parameters, such as the retired `frame_rate` and `sim_ready`,
+    // are ignored.
     let animation = parse_optional_bool(params.get("animation"), "animation")?;
-    let sim_ready = parse_optional_bool(params.get("sim_ready"), "sim_ready")?;
-    let frame_rate = match params
-        .get("frame_rate")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => {
-            let parsed = raw.parse::<f64>().map_err(|_| {
-                invalid_uri("invalid_frame_rate", format!("invalid frame_rate '{raw}'"))
-            })?;
-            if !is_frame_rate(parsed) {
-                return Err(invalid_uri(
-                    "invalid_frame_rate",
-                    "frame_rate must be a finite number in (0, 240]",
-                ));
-            }
-            Some(parsed)
-        }
-        None => None,
-    };
 
     let request_id = params
         .get("request_id")
@@ -241,8 +219,6 @@ fn parse_import_params(params: &BTreeMap<String, String>) -> anyhow::Result<Impo
         instance_id,
         conflict_policy,
         animation,
-        frame_rate,
-        sim_ready,
     })
 }
 
@@ -473,8 +449,6 @@ pub async fn enqueue_pending_import(
         "instance_id": payload.instance_id,
         "conflict_policy": payload.conflict_policy,
         "animation": payload.animation,
-        "frame_rate": payload.frame_rate,
-        "sim_ready": payload.sim_ready,
     });
     let resp = http
         .post(&endpoint)
@@ -592,13 +566,26 @@ mod tests {
     }
 
     #[test]
+    fn retired_import_parameters_are_ignored() {
+        let parsed = parse_meshy_dcc_url(
+            "meshy-dcc://import?v=1&dcc=blender&format=glb&url=https%3A%2F%2Fassets.meshy.ai%2Fm.glb&frame_rate=300&sim_ready=x",
+        )
+        .expect("frame_rate and sim_ready do not refuse a link");
+        let HandledUrl::Import(payload) = parsed else {
+            panic!("an import link");
+        };
+        let body = serde_json::to_value(&payload).unwrap();
+        assert!(body.get("frame_rate").is_none(), "{body}");
+        assert!(body.get("sim_ready").is_none(), "{body}");
+    }
+
+    #[test]
     fn link_parameters_follow_the_gateway_rules() {
         let base = "meshy-dcc://import?v=1&format=glb&url=https%3A%2F%2Fassets.meshy.ai%2Fm.glb";
         for (extra, reason) in [
             ("&dcc=blender&name=..%2Fevil", "invalid_name"),
             ("&dcc=blender&name=a%5Cb", "invalid_name"),
             ("&dcc=_blender", "invalid_parameter"),
-            ("&dcc=blender&frame_rate=300", "invalid_frame_rate"),
             ("&dcc=blender&request_id=a%01b", "invalid_parameter"),
         ] {
             let err = parse_meshy_dcc_url(&format!("{base}{extra}"))

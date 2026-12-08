@@ -7,13 +7,14 @@
 
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing};
 use serde_json::Value;
 
-use super::service::{ImportRejection, ImportService};
-use super::types::ResolveJobRequest;
+use super::service::{ImportRejection, ImportService, ResolveOutcome};
 
 /// Largest JSON body the import routes accept (1 MiB).
 pub const IMPORT_JSON_BODY_LIMIT: usize = 1024 * 1024;
@@ -26,8 +27,8 @@ pub fn import_body_limit(body_max_bytes: usize) -> usize {
     body_max_bytes.clamp(16 * 1024, IMPORT_JSON_BODY_LIMIT)
 }
 
-/// Checked before an import or resolution starts, after its JSON body is
-/// read; `Some(response)` refuses the request with that response.
+/// Checked before an import or resolution is read; `Some(response)` refuses
+/// the request with that response.
 pub type ImportGate = Arc<dyn Fn() -> Option<Response> + Send + Sync>;
 
 #[derive(Clone)]
@@ -69,16 +70,52 @@ fn rejection(err: ImportRejection) -> Response {
     (err.status, Json(err.body)).into_response()
 }
 
+/// The JSON object in a request body, or a `400 invalid_payload`.
+fn json_object(
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Result<serde_json::Map<String, Value>, Response> {
+    let json_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|mime| {
+            let mime = mime.trim().to_ascii_lowercase();
+            mime == "application/json"
+                || (mime.starts_with("application/") && mime.ends_with("+json"))
+        });
+    let invalid =
+        |message: &str| rejection(ImportRejection::bad_request("invalid_payload", message));
+    if !json_type {
+        return Err(invalid(
+            "the body must be sent as Content-Type: application/json",
+        ));
+    }
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(object)) => Ok(object),
+        Ok(_) => Err(invalid("the body must be a JSON object")),
+        Err(_) => Err(invalid("the body is not valid JSON")),
+    }
+}
+
 async fn handle_targets(State(state): State<RouteState>) -> Response {
     Json(state.service.targets().await).into_response()
 }
 
-async fn handle_import(State(state): State<RouteState>, Json(raw): Json<Value>) -> Response {
+async fn handle_import(
+    State(state): State<RouteState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if let Some(refused) = state.gate() {
         return refused;
     }
+    let raw = match json_object(&headers, &body) {
+        Ok(object) => Value::Object(object),
+        Err(response) => return response,
+    };
     match state.service.submit(&raw, &state.surface).await {
-        Ok(accepted) => (axum::http::StatusCode::ACCEPTED, Json(accepted)).into_response(),
+        Ok(accepted) => (StatusCode::ACCEPTED, Json(accepted)).into_response(),
         Err(err) => rejection(err),
     }
 }
@@ -93,13 +130,35 @@ async fn handle_get_job(State(state): State<RouteState>, Path(job_id): Path<Stri
 async fn handle_resolve_job(
     State(state): State<RouteState>,
     Path(job_id): Path<String>,
-    Json(body): Json<ResolveJobRequest>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Response {
+    // Refused before the job is looked up: the job is left as it is.
     if let Some(refused) = state.gate() {
         return refused;
     }
-    match state.service.resolve(&job_id, &body.conflict_policy) {
-        Ok(accepted) => (axum::http::StatusCode::ACCEPTED, Json(accepted)).into_response(),
+    let object = match json_object(&headers, &body) {
+        Ok(object) => object,
+        Err(response) => return response,
+    };
+    if let Some(key) = object.keys().find(|key| key.as_str() != "conflict_policy") {
+        let shown: String = key.chars().take(64).collect();
+        return rejection(ImportRejection::bad_request(
+            "unknown_field",
+            format!("unknown field '{shown}'"),
+        ));
+    }
+    let Some(policy) = object.get("conflict_policy").and_then(Value::as_str) else {
+        return rejection(ImportRejection::bad_request(
+            "invalid_conflict_policy",
+            "conflict_policy is required",
+        ));
+    };
+    match state.service.resolve(&job_id, policy) {
+        Ok(ResolveOutcome::Resumed(accepted)) => {
+            (StatusCode::ACCEPTED, Json(accepted)).into_response()
+        }
+        Ok(ResolveOutcome::Cancelled(job)) => (StatusCode::OK, Json(job)).into_response(),
         Err(err) => rejection(err),
     }
 }

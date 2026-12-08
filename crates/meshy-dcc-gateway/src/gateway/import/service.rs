@@ -1,6 +1,10 @@
 //! The import service: request validation, exact-instance selection and jobs.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use parking_lot::Mutex;
 
 use axum::http::StatusCode;
 use serde_json::Value;
@@ -8,22 +12,25 @@ use uuid::Uuid;
 
 use meshy_dcc_cloud::asset::AssetFetcher;
 use meshy_dcc_cloud::import_params::{
-    MAX_IDENTIFIER_LEN, is_format, is_frame_rate, is_identifier, is_printable_text, is_safe_name,
+    MAX_IDENTIFIER_LEN, is_format, is_identifier, is_printable_text, is_safe_name,
 };
 
 use crate::gateway::extension::ActivityProbe;
 use crate::gateway::state::GatewayState;
 
+use super::catalog::{catalog_host, install_command, install_commands};
 use super::host::{GatewayImportHost, ImportHost};
 use super::installed::normalize_dcc;
 use super::jobs::{
-    ImportJobStore, spawn_auto_launch_import_job, spawn_import_job, spawn_resolve_job,
+    Admission, ImportJobStore, JobContext, JobRecord, Launches, Resolution, ResolveRefusal,
+    TextureChannels, check_request,
 };
+use super::scrub::scrub_message;
+use super::staging::spawn_staging_sweeper;
 use super::targets::discover_targets;
 use super::types::{
     CandidateInstance, ConflictPolicy, IMPORT_PROTOCOL_VERSION, ImportAcceptedResponse,
-    ImportErrorResponse, ImportTarget, JobStatus, JobStatusResponse, TargetsResponse,
-    ValidatedImportRequest,
+    ImportErrorResponse, ImportTarget, JobStatusResponse, TargetsResponse, ValidatedImportRequest,
 };
 
 const ALLOWED_IMPORT_KEYS: &[&str] = &[
@@ -34,8 +41,6 @@ const ALLOWED_IMPORT_KEYS: &[&str] = &[
     "format",
     "name",
     "animation",
-    "frame_rate",
-    "sim_ready",
     "conflict_policy",
     "auto_launch_confirmed",
 ];
@@ -60,11 +65,14 @@ pub struct ImportRejection {
 }
 
 impl ImportRejection {
-    fn new(status: StatusCode, body: ImportErrorResponse) -> Self {
+    #[must_use]
+    pub fn new(status: StatusCode, body: ImportErrorResponse) -> Self {
         Self { status, body }
     }
 
-    fn bad_request(code: &str, message: impl Into<String>) -> Self {
+    /// `400` with `code`.
+    #[must_use]
+    pub fn bad_request(code: &str, message: impl Into<String>) -> Self {
         Self::new(
             StatusCode::BAD_REQUEST,
             ImportErrorResponse::new(code, message),
@@ -74,9 +82,34 @@ impl ImportRejection {
     fn job_not_found(job_id: &str) -> Self {
         Self::new(
             StatusCode::NOT_FOUND,
-            ImportErrorResponse::new("job_not_found", format!("job '{job_id}' was not found")),
+            ImportErrorResponse::new("job_not_found", "the job does not exist or has expired"),
+        )
+        .named_job(job_id)
+    }
+
+    fn named_job(mut self, job_id: &str) -> Self {
+        // Job IDs are generated; anything else is not echoed back.
+        if job_id.starts_with("job-") && job_id.len() <= 40 && job_id.is_ascii() {
+            self.body.message = format!("job '{job_id}': {}", self.body.message);
+        }
+        self
+    }
+
+    fn conflict(code: &str, message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            ImportErrorResponse::new(code, message),
         )
     }
+}
+
+/// Outcome of a resolution.
+#[derive(Debug, Clone)]
+pub enum ResolveOutcome {
+    /// The import resumed (`202`).
+    Resumed(ImportAcceptedResponse),
+    /// The job was cancelled (`200` with the job).
+    Cancelled(JobStatusResponse),
 }
 
 /// Imports a Meshy CDN asset into one exact live DCC instance, as a tracked
@@ -86,35 +119,66 @@ pub struct ImportService {
     host: Arc<dyn ImportHost>,
     fetcher: AssetFetcher,
     jobs: ImportJobStore,
+    launches: Launches,
+    textures: Option<TextureChannels>,
     ui_url: Option<String>,
 }
 
+/// The launches shared by the import services of the gateway whose registry
+/// is `registry_dir`.
+fn gateway_launches(registry_dir: &Path) -> Launches {
+    static LAUNCHES: OnceLock<Mutex<HashMap<PathBuf, Launches>>> = OnceLock::new();
+    LAUNCHES
+        .get_or_init(Mutex::default)
+        .lock()
+        .entry(registry_dir.to_path_buf())
+        .or_default()
+        .clone()
+}
+
 impl ImportService {
-    /// A service with its own job store.
+    /// A service with its own job store. Within a Tokio runtime it also
+    /// starts removing staging directories left behind by earlier runs.
     #[must_use]
     pub fn new(host: Arc<dyn ImportHost>, fetcher: AssetFetcher) -> Self {
+        let jobs = ImportJobStore::new();
+        spawn_staging_sweeper(&jobs, fetcher.staging_root());
         Self {
             host,
             fetcher,
-            jobs: ImportJobStore::new(),
+            jobs,
+            launches: Launches::default(),
+            textures: None,
             ui_url: None,
         }
     }
 
     /// A service for the gateway `state`, downloading only from the Meshy CDN.
+    /// The gateway's services share their host launches, so imports from
+    /// the management API and from an extension start a host once.
     #[must_use]
     pub fn for_gateway(state: &GatewayState) -> Self {
-        Self::new(
+        let mut service = Self::new(
             Arc::new(GatewayImportHost::new(state.clone())),
             AssetFetcher::new(),
         )
-        .with_ui_url(gateway_ui_url(state.own_port))
+        .with_ui_url(gateway_ui_url(state.own_port));
+        service.launches = gateway_launches(state.registry.registry_dir());
+        service
     }
 
     /// Report `ui_url` (the gateway's management page) on `targets`.
     #[must_use]
     pub fn with_ui_url(mut self, ui_url: Option<String>) -> Self {
         self.ui_url = ui_url;
+        self
+    }
+
+    /// Fill `descriptor.extra.textures` with `channels`, which recognizes the
+    /// texture files of a downloaded asset. Without it no textures are named.
+    #[must_use]
+    pub fn with_texture_channels(mut self, channels: TextureChannels) -> Self {
+        self.textures = Some(channels);
         self
     }
 
@@ -143,33 +207,53 @@ impl ImportService {
         Arc::new(move || jobs.has_unfinished())
     }
 
-    /// Live targets and installed hosts.
+    fn context(&self) -> JobContext {
+        JobContext {
+            jobs: self.jobs.clone(),
+            fetcher: self.fetcher.clone(),
+            host: self.host.clone(),
+            textures: self.textures.clone(),
+            launches: self.launches.clone(),
+        }
+    }
+
+    /// Live instances, installed hosts and the connectors this system can install.
     pub async fn targets(&self) -> TargetsResponse {
         TargetsResponse {
             protocol_version: IMPORT_PROTOCOL_VERSION,
             instances: discover_targets(self.host.as_ref()).await,
             installed_dccs: self.host.installed_hosts(),
+            install_commands: install_commands(),
             ui_url: self.ui_url(),
         }
     }
 
     /// Validate `raw`, pick its target instance and start the import job.
     /// `surface` is the route prefix the request came through, used only in
-    /// error messages.
+    /// error messages. A request ID that already has a job returns that job.
     ///
     /// # Errors
     ///
-    /// The request is invalid, names no single live instance, or needs the
-    /// user to start or confirm the host first.
+    /// The request is invalid, reuses a request ID for another request, names
+    /// no single live instance that can import it, or needs the user to start
+    /// or confirm the host first.
     pub async fn submit(
         &self,
         raw: &Value,
         surface: &str,
     ) -> Result<ImportAcceptedResponse, ImportRejection> {
-        let validated = self.validate_import_payload(raw, surface)?;
+        let (validated, client_request_id) = self.validate_import_payload(raw, surface)?;
+
+        if client_request_id && let Some(existing) = self.jobs.by_request(&validated.request_id) {
+            let candidate = JobRecord::running(&validated, "downloading");
+            if ImportJobStore::conflicts(&candidate, &existing) {
+                return Err(request_id_conflict());
+            }
+            return Ok(existing.accepted());
+        }
 
         let targets = discover_targets(self.host.as_ref()).await;
-        let matching: Vec<ImportTarget> = targets
+        let mut matching: Vec<ImportTarget> = targets
             .into_iter()
             .filter(|t| t.dcc_type == validated.dcc_type)
             .collect();
@@ -182,49 +266,34 @@ impl ImportService {
                     "instance_id must be at least 4 characters",
                 ));
             }
-            let mut narrowed: Vec<ImportTarget> = matching
-                .into_iter()
-                .filter(|t| {
-                    let id_lc = t.instance_id.to_ascii_lowercase();
-                    let short_lc = t.instance_short.to_ascii_lowercase();
-                    id_lc == needle || short_lc == needle || id_lc.starts_with(&needle)
-                })
-                .collect();
-            return match narrowed.len() {
-                0 => Err(ImportRejection::new(
+            matching.retain(|t| {
+                let id = t.instance_id.to_ascii_lowercase();
+                id == needle
+                    || t.instance_short.to_ascii_lowercase() == needle
+                    || id.starts_with(&needle)
+            });
+            if matching.is_empty() {
+                return Err(ImportRejection::new(
                     StatusCode::NOT_FOUND,
                     ImportErrorResponse::new(
                         "instance_not_found",
                         format!(
-                            "no live {} instance matches instance_id '{requested_id}'",
+                            "no live {} instance matches the requested instance_id",
                             validated.dcc_type
                         ),
                     ),
-                )),
-                1 => Ok(self.admit_target_import(narrowed.remove(0), validated)),
-                _ => {
-                    let mut err = ImportErrorResponse::new(
-                        "ambiguous_instance",
-                        format!(
-                            "multiple {} instances match instance_id prefix '{requested_id}'; specify a full instance_id",
-                            validated.dcc_type
-                        ),
-                    );
-                    err.candidates = Some(narrowed.iter().map(CandidateInstance::from).collect());
-                    Err(ImportRejection::new(StatusCode::CONFLICT, err))
-                }
-            };
+                ));
+            }
         }
 
-        let mut matching = matching;
         match matching.len() {
             0 => self.handle_no_live_instance(validated),
-            1 => Ok(self.admit_target_import(matching.remove(0), validated)),
+            1 => self.admit_target_import(matching.remove(0), validated),
             _ => {
                 let mut err = ImportErrorResponse::new(
                     "ambiguous_instance",
                     format!(
-                        "multiple {} instances are connected; select an explicit instance_id",
+                        "several {} instances match; send the instance_id of one",
                         validated.dcc_type
                     ),
                 );
@@ -246,79 +315,80 @@ impl ImportService {
             .ok_or_else(|| ImportRejection::job_not_found(job_id))
     }
 
-    /// Resume a job waiting for the user (`needs_action`) with
-    /// `conflict_policy`, reusing its downloaded asset.
+    /// Resolve a job waiting for the user (`needs_action`): resume it with
+    /// `close_and_new` or `import_resource`, reusing its downloaded asset, or
+    /// end it with `cancel`. Of concurrent resolutions exactly one applies.
     ///
     /// # Errors
     ///
-    /// The policy is not a resolution, the job is unknown or not waiting, or
-    /// its downloaded asset is gone.
+    /// The policy is unknown, the job is unknown or not waiting, the policy
+    /// was not offered, or the downloaded asset is gone.
     pub fn resolve(
         &self,
         job_id: &str,
         conflict_policy: &str,
-    ) -> Result<ImportAcceptedResponse, ImportRejection> {
-        let policy = match ConflictPolicy::parse_str(conflict_policy) {
-            Some(p @ (ConflictPolicy::CloseAndNew | ConflictPolicy::ImportResource)) => p,
-            _ => {
-                return Err(ImportRejection::bad_request(
-                    "invalid_conflict_policy",
-                    "conflict_policy must be 'close_and_new' or 'import_resource'",
-                ));
+    ) -> Result<ResolveOutcome, ImportRejection> {
+        let (policy, cancel) = match conflict_policy {
+            "cancel" => (ConflictPolicy::Ask, true),
+            other => match ConflictPolicy::parse_str(other) {
+                Some(p @ (ConflictPolicy::CloseAndNew | ConflictPolicy::ImportResource)) => {
+                    (p, false)
+                }
+                _ => {
+                    return Err(ImportRejection::bad_request(
+                        "invalid_conflict_policy",
+                        "conflict_policy must be 'close_and_new', 'import_resource' or 'cancel'",
+                    ));
+                }
+            },
+        };
+        match self.jobs.resolve(job_id, policy, cancel) {
+            Ok(Resolution::Cancelled(job)) => Ok(ResolveOutcome::Cancelled(job)),
+            Ok(Resolution::Resume {
+                record,
+                target,
+                staged,
+            }) => {
+                let accepted = record.accepted();
+                self.context()
+                    .spawn_resume(record.job_id, target, record.request, staged);
+                Ok(ResolveOutcome::Resumed(accepted))
             }
-        };
-
-        let Some(job) = self.jobs.get(job_id) else {
-            return Err(ImportRejection::job_not_found(job_id));
-        };
-
-        if job.status != JobStatus::NeedsAction {
-            return Err(ImportRejection::new(
-                StatusCode::CONFLICT,
-                ImportErrorResponse::new(
-                    "job_not_awaiting_action",
-                    format!("job '{job_id}' is not awaiting conflict resolution"),
-                ),
-            ));
+            Err(ResolveRefusal::NotFound) => Err(ImportRejection::job_not_found(job_id)),
+            Err(ResolveRefusal::NotAwaitingAction) => Err(ImportRejection::conflict(
+                "job_not_awaiting_action",
+                "the job is not waiting for a decision",
+            )
+            .named_job(job_id)),
+            Err(ResolveRefusal::PolicyNotAllowed) => Err(ImportRejection::conflict(
+                "policy_not_allowed",
+                "the job did not offer that choice",
+            )
+            .named_job(job_id)),
+            Err(ResolveRefusal::StagedAssetUnavailable) => Err(ImportRejection::conflict(
+                "staged_asset_unavailable",
+                "the downloaded asset is gone; send the import again",
+            )
+            .named_job(job_id)),
         }
+    }
 
-        let (Some(target), Some(staged)) = (job.target.clone(), job.staged_asset.clone()) else {
-            return Err(ImportRejection::new(
-                StatusCode::CONFLICT,
-                ImportErrorResponse::new(
-                    "staged_asset_unavailable",
-                    "job cannot be resumed because its staged asset is no longer available",
-                ),
-            ));
-        };
-
-        if !staged.primary_file.is_file() {
-            return Err(ImportRejection::new(
-                StatusCode::CONFLICT,
-                ImportErrorResponse::new(
-                    "staged_asset_missing",
-                    "staged asset file is no longer present on disk",
-                ),
-            ));
+    /// Add `record` as a new job and start `start` on it, or return the job
+    /// its request ID already has.
+    fn admit(
+        &self,
+        record: JobRecord,
+        start: impl FnOnce(JobContext, String),
+    ) -> Result<ImportAcceptedResponse, ImportRejection> {
+        match self.jobs.admit(record) {
+            Admission::Inserted(record) => {
+                let accepted = record.accepted();
+                start(self.context(), record.job_id);
+                Ok(accepted)
+            }
+            Admission::Existing(existing) => Ok(existing.accepted()),
+            Admission::Conflict => Err(request_id_conflict()),
         }
-
-        let request_id = job.request_id.clone();
-        spawn_resolve_job(
-            self.jobs.clone(),
-            self.host.clone(),
-            job_id.to_string(),
-            target,
-            job.request,
-            staged,
-            policy,
-        );
-
-        Ok(ImportAcceptedResponse {
-            job_id: job_id.to_string(),
-            request_id,
-            status: JobStatus::Running,
-            stage: "importing".to_string(),
-        })
     }
 
     fn handle_no_live_instance(
@@ -330,92 +400,84 @@ impl ImportService {
             .into_iter()
             .find(|dcc| dcc.dcc_type == validated.dcc_type && dcc.installed)
         else {
-            return Err(ImportRejection::new(
-                StatusCode::NOT_FOUND,
-                ImportErrorResponse::new(
-                    "adapter_not_installed",
-                    format!("no {} adapter is installed or running", validated.dcc_type),
-                ),
-            ));
+            let mut err = ImportErrorResponse::new(
+                "adapter_not_installed",
+                format!("no {} connector is installed", validated.dcc_type),
+            );
+            err.command = catalog_host(&validated.dcc_type)
+                .filter(|host| host.available_here)
+                .map(|host| install_command(&validated.dcc_type, host.per_project));
+            return Err(ImportRejection::new(StatusCode::NOT_FOUND, err));
         };
 
         if info.per_project {
             let mut err = ImportErrorResponse::new(
                 "project_host_not_running",
                 format!(
-                    "{} is a per-project host and is not currently running; open the target project first",
+                    "{} is not running; open the project that has the connector installed",
                     info.display_name
                 ),
             );
             err.per_project = Some(true);
-            return Err(ImportRejection::new(StatusCode::CONFLICT, err));
+            return Err(ImportRejection::conflict_with(err));
         }
 
-        if info.can_auto_launch {
-            if !validated.auto_launch_confirmed {
-                let mut err = ImportErrorResponse::new(
-                    "host_not_running",
-                    format!(
-                        "{} is installed but not running; confirm auto-launch to start it",
-                        info.display_name
-                    ),
-                );
-                err.can_auto_launch = Some(true);
-                return Err(ImportRejection::new(StatusCode::CONFLICT, err));
-            }
-
-            let request_id = validated.request_id.clone();
-            let (job_id, stage) = spawn_auto_launch_import_job(
-                self.jobs.clone(),
-                self.fetcher.clone(),
-                self.host.clone(),
-                validated,
-            );
-            return Ok(ImportAcceptedResponse {
-                job_id,
-                request_id,
-                status: JobStatus::Running,
-                stage,
-            });
+        if info.can_auto_launch && validated.auto_launch_confirmed {
+            let record = JobRecord::running(&validated, "launching_host");
+            return self.admit(record, |ctx, job_id| ctx.spawn_auto_launch(job_id));
         }
 
         let mut err = ImportErrorResponse::new(
             "host_not_running",
-            format!(
-                "{} is installed but not currently running; open it and retry",
-                info.display_name
-            ),
+            if info.can_auto_launch {
+                format!("{} is not running; confirm to start it", info.display_name)
+            } else {
+                format!(
+                    "{} is not running; open it and send again",
+                    info.display_name
+                )
+            },
         );
-        err.can_auto_launch = Some(false);
-        Err(ImportRejection::new(StatusCode::CONFLICT, err))
+        err.can_auto_launch = Some(info.can_auto_launch);
+        err.retryable = info.can_auto_launch;
+        Err(ImportRejection::conflict_with(err))
     }
 
     fn admit_target_import(
         &self,
         target: ImportTarget,
         validated: ValidatedImportRequest,
-    ) -> ImportAcceptedResponse {
-        let request_id = validated.request_id.clone();
-        let (job_id, stage) = spawn_import_job(
-            self.jobs.clone(),
-            self.fetcher.clone(),
-            self.host.clone(),
-            target,
-            validated,
-        );
-        ImportAcceptedResponse {
-            job_id,
-            request_id,
-            status: JobStatus::Running,
-            stage,
+    ) -> Result<ImportAcceptedResponse, ImportRejection> {
+        if target.awaiting_declaration {
+            // Registered moments ago: wait for its declaration in the job.
+            let record = JobRecord::running(&validated, "launching_host");
+            return self.admit(record, move |ctx, job_id| ctx.spawn_import(job_id, target));
         }
+        if let Err(failure) = check_request(self.host.as_ref(), &target, &validated) {
+            let status = match failure.code.as_str() {
+                "unsupported_format" | "animation_not_supported" => {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                }
+                _ => StatusCode::CONFLICT,
+            };
+            let mut err = ImportErrorResponse::new(failure.code, scrub_message(&failure.message));
+            err.command = failure.command;
+            err.supported_formats = failure.supported_formats;
+            return Err(ImportRejection::new(status, err));
+        }
+        let mut record = JobRecord::running(&validated, "downloading");
+        record.instance_id = Some(target.instance_id.clone());
+        record.target = Some(target.clone());
+        self.admit(record, move |ctx, job_id| ctx.spawn_import(job_id, target))
     }
 
+    /// Check the body of an import request. Also returns whether the client
+    /// sent the request ID (else one was generated).
     fn validate_import_payload(
         &self,
         raw: &Value,
         surface: &str,
-    ) -> Result<ValidatedImportRequest, ImportRejection> {
+    ) -> Result<(ValidatedImportRequest, bool), ImportRejection> {
         let Some(obj) = raw.as_object() else {
             return Err(bad_request(
                 "invalid_payload",
@@ -431,9 +493,10 @@ impl ImportService {
                 ));
             }
             if !ALLOWED_IMPORT_KEYS.contains(&key.as_str()) {
+                let shown: String = key.chars().take(64).collect();
                 return Err(bad_request(
                     "unknown_field",
-                    format!("unknown field '{key}'"),
+                    format!("unknown field '{}'", scrub_message(&shown)),
                 ));
             }
         }
@@ -454,11 +517,11 @@ impl ImportService {
             .get("format")
             .and_then(Value::as_str)
             .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| is_format(s))
+            .filter(|s| is_format(s) && s != "zip")
             .ok_or_else(|| {
                 bad_request(
                     "invalid_format",
-                    "format is required and must be a valid asset format",
+                    "format is required and names the model format (not zip)",
                 )
             })?;
 
@@ -470,11 +533,14 @@ impl ImportService {
             .ok_or_else(|| bad_request("missing_url", "url is required"))?;
 
         if let Err(err) = self.fetcher.validate_url(url_raw) {
-            return Err(bad_request(err.error_code(), err.to_string()));
+            return Err(bad_request(
+                err.error_code(),
+                scrub_message(&err.to_string()),
+            ));
         }
 
-        let request_id = match obj.get("request_id") {
-            None | Some(Value::Null) => Uuid::new_v4().to_string(),
+        let (request_id, client_request_id) = match obj.get("request_id") {
+            None | Some(Value::Null) => (Uuid::new_v4().to_string(), false),
             Some(Value::String(s)) => {
                 let trimmed = s.trim();
                 if trimmed.is_empty() || !is_printable_text(trimmed) {
@@ -483,7 +549,7 @@ impl ImportService {
                         "request_id must be 1..=128 printable characters",
                     ));
                 }
-                trimmed.to_string()
+                (trimmed.to_string(), true)
             }
             Some(_) => {
                 return Err(bad_request(
@@ -534,49 +600,6 @@ impl ImportService {
             }
         };
 
-        let frame_rate = match obj.get("frame_rate") {
-            None | Some(Value::Null) => None,
-            Some(Value::Number(n)) => match n.as_f64().filter(|f| is_frame_rate(*f)) {
-                Some(v) => Some(v),
-                None => {
-                    return Err(bad_request(
-                        "invalid_frame_rate",
-                        "frame_rate must be a finite number in (0, 240]",
-                    ));
-                }
-            },
-            Some(_) => {
-                return Err(bad_request(
-                    "invalid_frame_rate",
-                    "frame_rate must be a number",
-                ));
-            }
-        };
-
-        let sim_ready = match obj.get("sim_ready") {
-            None | Some(Value::Null) => None,
-            Some(Value::Bool(b)) => Some(Value::Bool(*b)),
-            Some(Value::Object(map)) => {
-                if map.len() > 32
-                    || serde_json::to_string(map)
-                        .map(|s| s.len() > 4096)
-                        .unwrap_or(true)
-                {
-                    return Err(bad_request(
-                        "invalid_sim_ready",
-                        "sim_ready object exceeds maximum allowed size",
-                    ));
-                }
-                Some(Value::Object(map.clone()))
-            }
-            Some(_) => {
-                return Err(bad_request(
-                    "invalid_sim_ready",
-                    "sim_ready must be a boolean or object",
-                ));
-            }
-        };
-
         let conflict_policy = match obj.get("conflict_policy") {
             None | Some(Value::Null) => ConflictPolicy::Ask,
             Some(Value::String(s)) => ConflictPolicy::parse_str(s).ok_or_else(|| {
@@ -604,20 +627,34 @@ impl ImportService {
             }
         };
 
-        Ok(ValidatedImportRequest {
-            request_id,
-            dcc_type,
-            instance_id,
-            url: url_raw.to_string(),
-            format,
-            name,
-            animation,
-            frame_rate,
-            sim_ready,
-            conflict_policy,
-            auto_launch_confirmed,
-        })
+        Ok((
+            ValidatedImportRequest {
+                request_id,
+                dcc_type,
+                instance_id,
+                url: url_raw.to_string(),
+                format,
+                name,
+                animation,
+                conflict_policy,
+                auto_launch_confirmed,
+            },
+            client_request_id,
+        ))
     }
+}
+
+impl ImportRejection {
+    fn conflict_with(body: ImportErrorResponse) -> Self {
+        Self::new(StatusCode::CONFLICT, body)
+    }
+}
+
+fn request_id_conflict() -> ImportRejection {
+    ImportRejection::conflict(
+        "request_id_conflict",
+        "this request_id was already used for a different import",
+    )
 }
 
 fn bad_request(code: &str, message: impl Into<String>) -> ImportRejection {
@@ -626,4 +663,23 @@ fn bad_request(code: &str, message: impl Into<String>) -> ImportRejection {
 
 fn gateway_ui_url(port: u16) -> Option<String> {
     (port != 0).then(|| format!("http://127.0.0.1:{port}/admin"))
+}
+
+#[cfg(test)]
+mod launch_sharing_tests {
+    use super::*;
+
+    #[test]
+    fn a_gateways_import_services_share_their_launches() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let gs = crate::gateway::import::testing::gateway_state(dir.path());
+        let admin = ImportService::for_gateway(&gs);
+        let website = ImportService::for_gateway(&gs);
+        assert!(admin.launches.shares_with(&website.launches));
+        let elsewhere = ImportService::for_gateway(
+            &crate::gateway::import::testing::gateway_state(other.path()),
+        );
+        assert!(!admin.launches.shares_with(&elsewhere.launches));
+    }
 }

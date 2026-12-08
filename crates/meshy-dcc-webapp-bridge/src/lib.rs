@@ -7,7 +7,8 @@
 //!
 //! - the routes under `/webapp/v1` and `GET /webapp/v1/status`;
 //! - the website Origin, CORS and Private Network Access rules (`cors`);
-//! - the switch that turns website imports on (`MESHY_DCC_WEBAPP_IMPORT`).
+//! - the switch that turns website imports on (`MESHY_DCC_WEBAPP_IMPORT`);
+//! - recognizing the texture images of Meshy asset packages (`textures`).
 //!
 //! The import itself (targets, validation, download, jobs, conflict
 //! resolution) is the gateway's import service, reached through
@@ -18,6 +19,7 @@
 //! before it starts a gateway.
 
 mod cors;
+mod textures;
 
 #[cfg(test)]
 mod tests;
@@ -40,6 +42,7 @@ use meshy_dcc_gateway::{
 };
 
 pub use cors::{BUILTIN_WEBAPP_ORIGINS, WEBAPP_ALLOWED_ORIGINS_ENV, webapp_origin_allowed};
+pub use textures::meshy_texture_channels;
 
 /// Where the routes are nested on the gateway.
 pub const WEBAPP_MOUNT_PREFIX: &str = "/webapp/v1";
@@ -119,7 +122,8 @@ impl LoopbackExtension for WebappBridge {
         let service = self
             .import_service
             .clone()
-            .unwrap_or_else(|| context.import_service());
+            .unwrap_or_else(|| context.import_service())
+            .with_texture_channels(Arc::new(meshy_texture_channels));
         let gate: Option<ImportGate> = if self.import_enabled {
             context.register_activity_probe(service.activity_probe());
             None
@@ -161,8 +165,6 @@ pub struct StatusResponse {
     pub protocol_version: u32,
     pub core_version: String,
     pub service_mode: ServiceMode,
-    /// Always `false`; kept so the response keeps its shape.
-    pub legacy_bridge_compat: bool,
     pub port_conflict_fallback: bool,
     /// Whether `/webapp/v1/import` accepts imports; off by default.
     pub import_enabled: bool,
@@ -188,7 +190,6 @@ async fn handle_status(State(state): State<StatusState>) -> Response {
         protocol_version: IMPORT_PROTOCOL_VERSION,
         core_version: gateway.version.clone(),
         service_mode,
-        legacy_bridge_compat: false,
         port_conflict_fallback: gateway.port != 0 && gateway.port != DEFAULT_GATEWAY_PORT,
         import_enabled: state.import_enabled,
         ui_url: state.ui_url.clone(),

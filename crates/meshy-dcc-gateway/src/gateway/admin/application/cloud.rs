@@ -25,8 +25,8 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use meshy_dcc_cloud::import_params::{
-    ALLOWED_CONFLICT_POLICIES, MAX_IDENTIFIER_LEN, is_format, is_frame_rate, is_identifier,
-    is_printable_text, is_safe_name,
+    ALLOWED_CONFLICT_POLICIES, MAX_IDENTIFIER_LEN, is_format, is_identifier, is_printable_text,
+    is_safe_name,
 };
 use meshy_dcc_cloud::{
     AuthManager, CloudError, CloudProfile, HostedMcpClient, Region, TokenStore,
@@ -163,10 +163,6 @@ pub struct PendingImportItem {
     pub conflict_policy: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub animation: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub frame_rate: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sim_ready: Option<bool>,
     pub created_at_unix: u64,
     pub expires_at_unix: u64,
     pub status: PendingImportStatus,
@@ -193,10 +189,6 @@ pub struct EnqueuePendingImportBody {
     pub conflict_policy: Option<String>,
     #[serde(default)]
     pub animation: Option<bool>,
-    #[serde(default)]
-    pub frame_rate: Option<f64>,
-    #[serde(default)]
-    pub sim_ready: Option<bool>,
 }
 
 /// Bounded in-memory queue for pending `meshy-dcc://import` confirmations.
@@ -306,15 +298,6 @@ impl PendingImportStore {
             None => None,
         };
 
-        if let Some(fps) = body.frame_rate
-            && !is_frame_rate(fps)
-        {
-            return Err((
-                "invalid_frame_rate".to_string(),
-                "frame_rate must be a finite number in (0, 240]".to_string(),
-            ));
-        }
-
         let name =
             validate_optional_name(body.name).map_err(|msg| ("invalid_name".to_string(), msg))?;
 
@@ -356,8 +339,6 @@ impl PendingImportStore {
             instance_id,
             conflict_policy,
             animation: body.animation,
-            frame_rate: body.frame_rate,
-            sim_ready: body.sim_ready,
             created_at_unix: now,
             expires_at_unix: now.saturating_add(PENDING_IMPORT_TTL_SECS),
             status: PendingImportStatus::Pending,
@@ -978,12 +959,6 @@ pub async fn handle_pending_imports_confirm(
     }
     if let Some(animation) = item.animation {
         import_request.insert("animation".into(), json!(animation));
-    }
-    if let Some(frame_rate) = item.frame_rate {
-        import_request.insert("frame_rate".into(), json!(frame_rate));
-    }
-    if let Some(sim_ready) = item.sim_ready {
-        import_request.insert("sim_ready".into(), json!(sim_ready));
     }
     if let Some(auto_launch) = body.auto_launch_confirmed {
         import_request.insert("auto_launch_confirmed".into(), json!(auto_launch));

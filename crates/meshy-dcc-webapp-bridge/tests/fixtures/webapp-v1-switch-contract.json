@@ -5,10 +5,9 @@
     "path": "/status",
     "status": 200,
     "response": {
-      "protocol_version": 1,
+      "protocol_version": 2,
       "core_version": "0.2.4",
       "service_mode": "daemon",
-      "legacy_bridge_compat": false,
       "port_conflict_fallback": false,
       "import_enabled": true,
       "ui_url": "http://127.0.0.1:19765/admin"
@@ -20,10 +19,9 @@
     "path": "/status",
     "status": 200,
     "response": {
-      "protocol_version": 1,
+      "protocol_version": 2,
       "core_version": "0.2.4",
       "service_mode": "daemon",
-      "legacy_bridge_compat": false,
       "port_conflict_fallback": false,
       "import_enabled": false,
       "ui_url": "http://127.0.0.1:19765/admin"
@@ -42,7 +40,8 @@
     "response": {
       "status": "error",
       "code": "import_not_enabled",
-      "message": "Importing from the Meshy website is turned off in this version of Meshy DCC. To turn it on, start the gateway with MESHY_DCC_WEBAPP_IMPORT=1."
+      "message": "Importing from the Meshy website is turned off in this version of Meshy DCC. To turn it on, start the gateway with MESHY_DCC_WEBAPP_IMPORT=1.",
+      "retryable": false
     }
   },
   {
@@ -56,7 +55,8 @@
     "response": {
       "status": "error",
       "code": "import_not_enabled",
-      "message": "Importing from the Meshy website is turned off in this version of Meshy DCC. To turn it on, start the gateway with MESHY_DCC_WEBAPP_IMPORT=1."
+      "message": "Importing from the Meshy website is turned off in this version of Meshy DCC. To turn it on, start the gateway with MESHY_DCC_WEBAPP_IMPORT=1.",
+      "retryable": false
     }
   },
   {
@@ -67,7 +67,8 @@
     "response": {
       "status": "error",
       "code": "job_not_found",
-      "message": "job 'job-unknown' was not found"
+      "message": "job 'job-unknown': the job does not exist or has expired",
+      "retryable": false
     }
   },
   {

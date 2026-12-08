@@ -431,7 +431,9 @@ impl GatewayState {
     /// Probe Booting rows now rather than at the next health tick (up to 5 s
     /// away), so a call made as soon as `start-instance` reports ready is
     /// routed instead of refused. Same rule as the health task: ready means
-    /// Available.
+    /// Available. The probes together take at most
+    /// [`BOOTING_PROBE_BUDGET`]; a row that has not answered by then stays
+    /// Booting for this request and is left to the health task.
     async fn promote_ready_booting(&self) {
         let booting = self
             .registry
@@ -445,7 +447,7 @@ impl GatewayState {
                     && !e.is_stale(self.stale_timeout)
                     && !crate::gateway::is_own_instance(e, &self.own_host, self.own_port)
             });
-        futures::future::join_all(booting.map(|entry| async move {
+        let probes = futures::future::join_all(booting.map(|entry| async move {
             let url = crate::gateway::backend_client::readiness_probe_url(&entry);
             let (report, outcome, failure) =
                 crate::gateway::backend_client::probe_mcp_readiness_with_reason(
@@ -469,8 +471,8 @@ impl GatewayState {
                     "Readiness probe green on request — marked Available"
                 );
             }
-        }))
-        .await;
+        }));
+        let _ = tokio::time::timeout(BOOTING_PROBE_BUDGET, probes).await;
     }
 
     /// Return every parseable registry row that an operator-facing tool
@@ -868,6 +870,9 @@ fn ui_control_diagnostics(
     })
 }
 
+/// Longest a request waits for the readiness probes of Booting instances.
+pub const BOOTING_PROBE_BUDGET: Duration = Duration::from_secs(2);
+
 /// Serialize a `ServiceEntry` to a JSON `Value` suitable for gateway responses.
 ///
 /// The returned object always contains every field so that MCP clients can
@@ -941,6 +946,8 @@ pub fn entry_to_json(
         "instance_status": instance_status_json(e, stale),
         "dispatch":        dispatch_json(e, stale),
         "metadata":        e.metadata,
+        // Connector capabilities, such as its `scene_import` declaration.
+        "capabilities":    e.extras.get("capabilities").cloned().unwrap_or(Value::Null),
         "pool": {
             "capacity": e.capacity,
             "lease_owner": e.lease_owner,

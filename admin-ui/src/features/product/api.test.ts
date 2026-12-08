@@ -96,7 +96,7 @@ describe('imports', () => {
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
       calls.push({ url, method: init?.method ?? 'GET' });
       const body = url.endsWith('/targets')
-        ? { protocol_version: 1, instances: [], installed_dccs: [] }
+        ? { protocol_version: 2, instances: [], installed_dccs: [], install_commands: [] }
         : { job_id: 'job-1', request_id: 'req-1', status: 'running', stage: 'downloading' };
       return new Response(JSON.stringify(body), {
         status: url.endsWith('/import') || url.endsWith('/resolve') ? 202 : 200,

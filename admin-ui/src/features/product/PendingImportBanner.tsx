@@ -60,7 +60,7 @@ function PendingImportCard(props: {
 
   const showConflictPolicy =
     item.dcc_type === 'substance3d_painter' ||
-    matchingInstances.some((inst) => inst.import_contract.supports_project_open_options) ||
+    matchingInstances.some((inst) => inst.import_contract?.supports_project_open_options) ||
     Boolean(item.conflict_policy);
 
   const dccLabel = dccName(item.dcc_type);

@@ -1,14 +1,21 @@
 //! Cloud-assisted and local asset import execution (`meshy-dcc import` and
 //! `meshy-dcc handle-url`).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
+use meshy_dcc_cloud::import_params::{
+    SceneImport, SceneImportRefusal, SceneImportRequest, parse_scene_import, scene_import_value,
+};
 use meshy_dcc_cloud::{
     AuthManager, CloudProfile, HostedMcpClient, Region, TokenStore, dcc_type_to_consumer,
     validate_meshy_cdn_url,
+};
+use meshy_dcc_gateway::gateway::import::{
+    ImportOutcome, connector_install_command, parse_import_result,
 };
 use serde_json::{Map, Value, json};
 
@@ -62,8 +69,6 @@ pub struct GatewayImportRequest {
     pub name: Option<String>,
     pub conflict_policy: Option<String>,
     pub animation: Option<bool>,
-    pub frame_rate: Option<f64>,
-    pub sim_ready: Option<bool>,
 }
 
 /// Resolved live instance routing coordinates.
@@ -72,6 +77,9 @@ struct ResolvedInstance {
     instance_id: String,
     instance_short: String,
     dcc_type: String,
+    /// The connector's `capabilities` (`extras.capabilities` in a local
+    /// registry row).
+    capabilities: Option<Value>,
 }
 
 /// Execute `meshy-dcc import`.
@@ -123,8 +131,6 @@ pub async fn run_cli_import(
                     name: req.name,
                     conflict_policy: Some(req.conflict_policy),
                     animation: None,
-                    frame_rate: None,
-                    sim_ready: None,
                 },
             )
             .await
@@ -145,8 +151,6 @@ pub async fn run_cli_import(
                     name: req.name,
                     conflict_policy: Some(req.conflict_policy),
                     animation: None,
-                    frame_rate: None,
-                    sim_ready: None,
                 },
             )
             .await
@@ -218,12 +222,6 @@ pub async fn submit_and_poll_gateway_import(
     if let Some(animation) = req.animation {
         body.insert("animation".to_string(), json!(animation));
     }
-    if let Some(frame_rate) = req.frame_rate {
-        body.insert("frame_rate".to_string(), json!(frame_rate));
-    }
-    if let Some(sim_ready) = req.sim_ready {
-        body.insert("sim_ready".to_string(), json!(sim_ready));
-    }
 
     let response = http
         .post(&import_url)
@@ -274,13 +272,10 @@ pub async fn submit_and_poll_gateway_import(
     }
 
     if !status.is_success() {
-        let message = payload
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("gateway import request failed");
         anyhow::bail!(
-            "gateway {GATEWAY_IMPORTS_PATH}/import returned HTTP {}: {message}",
-            status.as_u16()
+            "gateway {GATEWAY_IMPORTS_PATH}/import returned HTTP {}: {}",
+            status.as_u16(),
+            failure_text(&payload, "gateway import request failed")
         );
     }
 
@@ -314,18 +309,36 @@ pub async fn submit_and_poll_gateway_import(
                 tokio::time::sleep(IMPORT_POLL_INTERVAL).await;
             }
             Some("ok") | Some("needs_action") => return Ok(job),
-            Some("error") => {
-                let message = job
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("import job failed");
-                return Err(anyhow!("{message}"));
-            }
+            Some("error") => return Err(anyhow!("{}", failure_text(&job, "import job failed"))),
             _ => return Ok(job),
         }
     }
 }
 
+/// An import failure as one line: its message, code, the formats the target
+/// takes and the command that fixes it, when the gateway sent them.
+fn failure_text(body: &Value, fallback: &str) -> String {
+    let mut text = body
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or(fallback)
+        .to_string();
+    if let Some(code) = body.get("code").and_then(Value::as_str) {
+        text.push_str(&format!(" ({code})"));
+    }
+    if let Some(formats) = body.get("supported_formats").and_then(Value::as_array) {
+        let formats: Vec<&str> = formats.iter().filter_map(Value::as_str).collect();
+        text.push_str(&format!("; supported formats: {}", formats.join(", ")));
+    }
+    if let Some(command) = body.get("command").and_then(Value::as_str) {
+        text.push_str(&format!("; run `{command}`"));
+    }
+    text
+}
+
+/// Import a file on this computer into `instance` through the scene import
+/// tool its connector declared (`capabilities.scene_import`), and judge the
+/// answer as the gateway's import service does.
 async fn import_local_path(
     control: &DccControlPlane,
     instance: &ResolvedInstance,
@@ -347,45 +360,136 @@ async fn import_local_path(
     }
     let canonical = std::fs::canonicalize(path)
         .with_context(|| format!("canonicalizing local asset path {}", path.display()))?;
+    let declared = declared_scene_import(instance)?;
+    let format = format
+        .map(|f| f.trim().to_ascii_lowercase())
+        .or_else(|| infer_format_from_path(&canonical))
+        .ok_or_else(|| {
+            Refusal::new(
+                RefusalKind::InvalidInput,
+                "missing_format",
+                "could not infer the asset format from the file name; pass --format <glb|fbx|obj|...>",
+            )
+        })?;
+    if !declared.formats.contains(&format) {
+        return Err(Refusal::new(
+            RefusalKind::InvalidInput,
+            "unsupported_format",
+            format!(
+                "{} imports {}, not {format}",
+                instance.dcc_type,
+                declared.formats.join(", ")
+            ),
+        )
+        .with_details(json!({"supported_formats": declared.formats}))
+        .into());
+    }
 
-    // Best-effort load of the standardized `meshy-import` skill on the target instance.
+    // As in the gateway's import: the tool call below reports a skill that is
+    // really missing.
     let _ = control
         .load_skill(LoadSkillRequest {
             body: json!({
-                "skill_name": "meshy-import",
+                "skill_name": declared.skill,
                 "dcc_type": instance.dcc_type,
                 "instance_id": instance.instance_id,
             }),
         })
         .await;
 
-    let mut args = Map::new();
-    args.insert("path".to_string(), json!(canonical.display().to_string()));
-    if let Some(fmt) = format
-        .map(str::to_string)
-        .or_else(|| infer_format_from_path(&canonical))
-    {
-        args.insert("format".to_string(), json!(fmt));
+    let no_textures = BTreeMap::new();
+    let arguments = SceneImportRequest {
+        local_path: &canonical,
+        format: &format,
+        name,
+        animation: None,
+        conflict_policy: declared
+            .supports_project_open_options
+            .then_some(conflict_policy),
+        textures: &no_textures,
     }
-    if let Some(name) = name {
-        args.insert("name".to_string(), json!(name));
-    }
-    args.insert("conflict_policy".to_string(), json!(conflict_policy));
-
-    let slug = format!(
-        "{}.{}.meshy_import__import_asset",
-        instance.dcc_type, instance.instance_short
-    );
-    control
+    .to_arguments();
+    // The bare declared tool on the exact instance; the gateway adds the
+    // instance prefix.
+    let answer = control
         .call(
-            slug,
+            declared.tool.clone(),
             Some(instance.dcc_type.clone()),
             Some(instance.instance_id.clone()),
-            Value::Object(args),
+            arguments,
             None,
             LOCAL_IMPORT_TOOL_TIMEOUT,
         )
-        .await
+        .await?;
+    let result = answer
+        .get("result")
+        .filter(|inner| inner.get("content").is_some() || inner.get("structuredContent").is_some())
+        .unwrap_or(&answer);
+    match parse_import_result(result, declared.supports_project_open_options) {
+        ImportOutcome::Ok { readback, message } => Ok(json!({
+            "status": "ok",
+            "instance_id": instance.instance_id,
+            "dcc_type": instance.dcc_type,
+            "message": message,
+            "readback": readback,
+        })),
+        ImportOutcome::NeedsAction {
+            code,
+            message,
+            details,
+        } => Err(Refusal::new(
+            RefusalKind::Conflict,
+            "needs_action",
+            format!("{message}; choose with --conflict-policy"),
+        )
+        .with_details(json!({"code": code, "details": details}))
+        .into()),
+        ImportOutcome::Error { code, message } => {
+            Err(
+                Refusal::new(RefusalKind::Conflict, "import_failed", message)
+                    .with_details(json!({"code": code}))
+                    .into(),
+            )
+        }
+    }
+}
+
+/// The instance's valid `scene_import` declaration, or why it cannot import.
+fn declared_scene_import(instance: &ResolvedInstance) -> anyhow::Result<SceneImport> {
+    parse_scene_import(scene_import_value(instance.capabilities.as_ref())).map_err(|refusal| {
+        let (reason, message, command) = match refusal {
+            SceneImportRefusal::Missing => (
+                "adapter_upgrade_required",
+                "its connector predates the standard scene import; update the connector",
+                Some(connector_install_command(&instance.dcc_type)),
+            ),
+            SceneImportRefusal::Invalid => (
+                "adapter_capability_invalid",
+                "its connector's scene import declaration is not valid; update the connector",
+                Some(connector_install_command(&instance.dcc_type)),
+            ),
+            SceneImportRefusal::NotSupported => (
+                "import_not_supported",
+                "this application does not import models",
+                None,
+            ),
+            SceneImportRefusal::NewerVersion => (
+                "core_upgrade_required",
+                "its connector is newer than this meshy-dcc; update meshy-dcc",
+                None,
+            ),
+        };
+        Refusal::new(
+            RefusalKind::Conflict,
+            reason,
+            format!(
+                "{} ({}) cannot import: {message}",
+                instance.dcc_type, instance.instance_short
+            ),
+        )
+        .with_details(json!({"code": reason, "command": command}))
+        .into()
+    })
 }
 
 async fn resolve_live_instance(
@@ -420,10 +524,16 @@ async fn resolve_live_instance(
                 .unwrap_or_else(|| id.chars().take(8).collect());
             let dcc_type = item.get("dcc_type").and_then(Value::as_str)?.to_string();
             if id == target || short == target || id.starts_with(target) {
+                let capabilities = item
+                    .get("capabilities")
+                    .filter(|value| value.is_object())
+                    .or_else(|| item.pointer("/extras/capabilities"))
+                    .cloned();
                 Some(ResolvedInstance {
                     instance_id: id,
                     instance_short: short,
                     dcc_type,
+                    capabilities,
                 })
             } else {
                 None
@@ -533,8 +643,6 @@ mod tests {
                 name: Some("Hero".to_string()),
                 conflict_policy: Some("ask".to_string()),
                 animation: None,
-                frame_rate: None,
-                sim_ready: None,
             },
         )
         .await
@@ -611,8 +719,6 @@ mod tests {
                 name: Some("Hero".to_string()),
                 conflict_policy: Some("ask".to_string()),
                 animation: None,
-                frame_rate: None,
-                sim_ready: None,
             },
         )
         .await
@@ -643,8 +749,6 @@ mod tests {
                 name: None,
                 conflict_policy: None,
                 animation: None,
-                frame_rate: None,
-                sim_ready: None,
             },
         )
         .await
@@ -655,6 +759,76 @@ mod tests {
             refusal.message.contains("management API"),
             "{}",
             refusal.message
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn failures_name_their_code_formats_and_fix() {
+        let app = Router::new()
+            .route(
+                "/admin/api/imports/import",
+                post(|Json(body): Json<Value>| async move {
+                    if body["format"] == "obj" {
+                        return (
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            Json(json!({
+                                "status": "error", "code": "unsupported_format",
+                                "message": "Blender imports glb, fbx, not obj",
+                                "retryable": true, "supported_formats": ["glb", "fbx"]
+                            })),
+                        );
+                    }
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(json!({"job_id": "job-1", "request_id": "r", "status": "running", "stage": "launching_host"})),
+                    )
+                }),
+            )
+            .route(
+                "/admin/api/imports/jobs/job-1",
+                get(|| async {
+                    Json(json!({
+                        "job_id": "job-1", "request_id": "r", "status": "error",
+                        "stage": "launching_host", "duration_ms": 1,
+                        "code": "adapter_upgrade_required",
+                        "message": "the Blender connector does not declare scene import",
+                        "retryable": false,
+                        "command": "meshy-dcc install --dcc-type blender --execute"
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let request = |format: &str| GatewayImportRequest {
+            request_id: "r".to_string(),
+            dcc_type: "blender".to_string(),
+            instance_id: None,
+            url: "https://assets.meshy.ai/models/task-1/model.glb".to_string(),
+            format: format.to_string(),
+            name: None,
+            conflict_policy: None,
+            animation: None,
+        };
+
+        let error = submit_and_poll_gateway_import(&format!("http://{addr}"), request("obj"))
+            .await
+            .expect_err("unsupported format");
+        let text = error.to_string();
+        assert!(text.contains("(unsupported_format)"), "{text}");
+        assert!(text.contains("supported formats: glb, fbx"), "{text}");
+
+        let error = submit_and_poll_gateway_import(&format!("http://{addr}"), request("glb"))
+            .await
+            .expect_err("connector too old");
+        let text = error.to_string();
+        assert!(text.contains("(adapter_upgrade_required)"), "{text}");
+        assert!(
+            text.contains("run `meshy-dcc install --dcc-type blender --execute`"),
+            "{text}"
         );
         server.abort();
     }

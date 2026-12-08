@@ -41,7 +41,15 @@ type TargetOption = {
   canAutoLaunch: boolean;
   supportsConflictPolicy: boolean;
   formats: string[];
+  /** Why a live instance cannot take imports now. */
+  unavailable?: 'update' | 'starting' | 'unsupported';
 };
+
+function unavailableReason(inst: ImportTarget): TargetOption['unavailable'] {
+  if (inst.import_supported) return undefined;
+  if (inst.unsupported_reason === null) return 'starting';
+  return inst.upgrade_command ? 'update' : 'unsupported';
+}
 
 function buildTargetOptions(
   instances: ImportTarget[],
@@ -59,9 +67,9 @@ function buildTargetOptions(
       label: `${dccName(inst.dcc_type)} · ${inst.display_name} (${inst.instance_short})`,
       online: true,
       canAutoLaunch: false,
-      supportsConflictPolicy:
-        inst.dcc_type === 'substance3d_painter' || inst.import_contract.supports_project_open_options,
-      formats: inst.import_contract.formats.length > 0 ? inst.import_contract.formats : ['glb', 'fbx', 'obj'],
+      supportsConflictPolicy: inst.import_contract?.supports_project_open_options ?? false,
+      formats: inst.import_contract?.formats ?? ['glb', 'fbx', 'obj'],
+      unavailable: unavailableReason(inst),
     });
   }
 
@@ -125,7 +133,7 @@ export function LibraryPanel(props: {
   useEffect(() => {
     if (targetOptions.length === 0) return;
     if (!selectedTargetKey || !targetOptions.some((opt) => opt.key === selectedTargetKey)) {
-      setSelectedTargetKey(targetOptions[0].key);
+      setSelectedTargetKey((targetOptions.find((opt) => !opt.unavailable) ?? targetOptions[0]).key);
     }
   }, [targetOptions, selectedTargetKey]);
 
@@ -398,9 +406,16 @@ export function LibraryPanel(props: {
                           onChange={(e) => setSelectedTargetKey(e.target.value)}
                         >
                           {targetOptions.map((opt) => (
-                            <option key={opt.key} value={opt.key}>
+                            <option key={opt.key} value={opt.key} disabled={Boolean(opt.unavailable)}>
                               {opt.online ? '● ' : '○ '}
                               {opt.label}
+                              {opt.unavailable === 'update'
+                                ? ` (${t('product.library.targetNeedsUpdate')})`
+                                : opt.unavailable === 'starting'
+                                  ? ` (${t('product.library.targetStarting')})`
+                                  : opt.unavailable
+                                    ? ` (${t('product.library.targetCannotImport')})`
+                                    : ''}
                             </option>
                           ))}
                         </select>

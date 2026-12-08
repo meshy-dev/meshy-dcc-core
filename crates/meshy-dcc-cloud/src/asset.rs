@@ -35,15 +35,19 @@ use crate::profile::{CDN_ALLOWED_HOSTS, ENV_ALLOWED_ASSET_HOSTS, extra_asset_hos
 /// Default maximum asset download size (1 GiB).
 pub const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// Empty file that marks a staging directory this version created, so the
+/// cleanup of leftover directories never removes one an earlier release
+/// left for a scene that may still refer to it.
+pub const STAGING_MARKER: &str = ".import-staging";
+
 /// Maximum redirect hops permitted during an asset download.
 const MAX_REDIRECT_HOPS: usize = 5;
 
 /// Maximum files permitted inside a single zip archive.
 const MAX_ZIP_ENTRIES: usize = 1024;
 
-const MODEL_EXTENSIONS: &[&str] = &[
-    "glb", "gltf", "fbx", "obj", "usdz", "usd", "stl", "ply", "3mf",
-];
+/// Formats whose files are zip archives themselves.
+const ZIP_CONTAINER_FORMATS: &[&str] = &["usdz", "3mf"];
 const TEXTURE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "tga", "exr", "webp", "bmp", "tif", "tiff",
 ];
@@ -57,6 +61,8 @@ pub struct StagedAsset {
     pub primary_file: PathBuf,
     /// Optional directory containing extracted textures.
     pub texture_dir: Option<PathBuf>,
+    /// Texture images extracted next to the model, sorted.
+    pub texture_files: Vec<PathBuf>,
     /// Verified lowercase hex SHA-256 of the downloaded payload.
     pub sha256: String,
     /// Normalized format string (e.g. `"glb"`, `"fbx"`, `"obj"`).
@@ -86,6 +92,8 @@ pub enum AssetFetchError {
     DecompressionBomb { limit_bytes: u64 },
     #[error("staging I/O failed: {0}")]
     Io(String),
+    #[error("archive does not hold exactly one model of the requested format: {0}")]
+    AssetFormatMismatch(String),
 }
 
 impl AssetFetchError {
@@ -99,6 +107,7 @@ impl AssetFetchError {
             Self::UnsafeArchive(_) => "unsafe_archive",
             Self::DecompressionBomb { .. } => "decompression_bomb",
             Self::Io(_) => "staging_io_error",
+            Self::AssetFormatMismatch(_) => "asset_format_mismatch",
         }
     }
 
@@ -385,6 +394,12 @@ impl AssetFetcher {
         }
     }
 
+    /// Directory under which each download gets its own staging directory.
+    #[must_use]
+    pub fn staging_root(&self) -> &Path {
+        &self.staging_root
+    }
+
     /// Validate `raw_url` synchronously before admitting an async job.
     pub fn validate_url(&self, raw_url: &str) -> Result<Url, AssetFetchError> {
         self.policy.validate_url_str(raw_url)
@@ -448,6 +463,8 @@ impl AssetFetcher {
             .join(format!("{safe_req}-{}", Uuid::new_v4().simple()));
         fs::create_dir_all(&staging_dir)
             .map_err(|err| AssetFetchError::Io(format!("create staging dir: {err}")))?;
+        fs::write(staging_dir.join(STAGING_MARKER), b"")
+            .map_err(|err| AssetFetchError::Io(format!("mark staging dir: {err}")))?;
 
         let temp_path = staging_dir.join("download.part");
         let mut out_file = tokio::fs::File::create(&temp_path)
@@ -495,11 +512,14 @@ impl AssetFetcher {
 
         let sha256 = hex_encode(&hasher.finalize());
         let normalized_format = format.trim().to_ascii_lowercase();
-        let is_zip = normalized_format == "zip"
-            || url.path().to_ascii_lowercase().ends_with(".zip")
-            || magic_prefix.as_slice() == b"PK\x03\x04";
+        // USDZ and 3MF files are zip containers themselves: only a URL that
+        // names a `.zip` is unpacked for them.
+        let url_names_zip = url.path().to_ascii_lowercase().ends_with(".zip");
+        let is_zip = url_names_zip
+            || (!ZIP_CONTAINER_FORMATS.contains(&normalized_format.as_str())
+                && magic_prefix.as_slice() == b"PK\x03\x04");
 
-        let (primary_file, texture_dir, effective_format) = if is_zip {
+        let (primary_file, texture_files, effective_format) = if is_zip {
             let extracted_dir = staging_dir.join("extracted");
             let max_uncompressed = self
                 .max_extracted_bytes
@@ -537,8 +557,11 @@ impl AssetFetcher {
             let final_path = staging_dir.join(format!("{stem}.{ext}"));
             fs::rename(&temp_path, &final_path)
                 .map_err(|err| AssetFetchError::Io(format!("finalize staged file: {err}")))?;
-            (final_path, None, ext)
+            (final_path, Vec::new(), ext)
         };
+        let texture_dir = texture_files
+            .first()
+            .and_then(|path| path.parent().map(Path::to_path_buf));
 
         let receipt_path = staging_dir.join("handoff-receipt.json");
         let receipt = HandoffReceipt {
@@ -561,6 +584,7 @@ impl AssetFetcher {
             staging_dir,
             primary_file,
             texture_dir,
+            texture_files,
             sha256,
             format: effective_format,
             bytes: total_bytes,
@@ -748,69 +772,36 @@ pub fn extract_zip_safely(
     Ok(())
 }
 
+/// The one model file of `format` in `extracted_dir`, and the texture images
+/// beside it. Core does not pick a main file among several models.
 fn locate_extracted_assets(
     extracted_dir: &Path,
-    requested_format: &str,
-) -> Result<(PathBuf, Option<PathBuf>, String), AssetFetchError> {
+    format: &str,
+) -> Result<(PathBuf, Vec<PathBuf>, String), AssetFetchError> {
     let mut files = Vec::new();
     collect_files(extracted_dir, &mut files)?;
     files.sort();
-
-    let preferred_ext = if requested_format != "zip" && !requested_format.is_empty() {
-        Some(requested_format.to_ascii_lowercase())
-    } else {
-        None
+    let has_extension = |path: &Path, extensions: &[&str]| {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| extensions.iter().any(|want| want.eq_ignore_ascii_case(ext)))
     };
-
-    let mut primary: Option<(PathBuf, String)> = None;
-    if let Some(ref ext) = preferred_ext {
-        for path in &files {
-            if path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case(ext))
-            {
-                primary = Some((path.clone(), ext.clone()));
-                break;
-            }
-        }
-    }
-
-    if primary.is_none() {
-        'outer: for candidate_ext in MODEL_EXTENSIONS {
-            for path in &files {
-                if path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case(candidate_ext))
-                {
-                    primary = Some((path.clone(), (*candidate_ext).to_string()));
-                    break 'outer;
-                }
-            }
-        }
-    }
-
-    let Some((primary_file, effective_format)) = primary else {
-        return Err(AssetFetchError::UnsafeArchive(
-            "archive did not contain a supported 3D model file".to_string(),
-        ));
-    };
-
-    let texture_dir = files
+    let models: Vec<&PathBuf> = files
         .iter()
-        .find(|path| {
-            path.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|ext| {
-                    TEXTURE_EXTENSIONS
-                        .iter()
-                        .any(|tex| tex.eq_ignore_ascii_case(ext))
-                })
-        })
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-
-    Ok((primary_file, texture_dir, effective_format))
+        .filter(|path| has_extension(path, &[format]))
+        .collect();
+    let [primary] = models.as_slice() else {
+        return Err(AssetFetchError::AssetFormatMismatch(format!(
+            "the archive holds {} .{format} files",
+            models.len()
+        )));
+    };
+    let textures = files
+        .iter()
+        .filter(|path| has_extension(path, TEXTURE_EXTENSIONS))
+        .cloned()
+        .collect();
+    Ok(((*primary).clone(), textures, format.to_string()))
 }
 
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), AssetFetchError> {

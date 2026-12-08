@@ -13,7 +13,7 @@ use meshy_dcc_transport::discovery::types::ServiceEntry;
 
 use super::AssetFetcher;
 use super::host::GatewayImportHost;
-use super::service::ImportService;
+use super::service::{ImportService, ResolveOutcome};
 use super::testing::{gateway_state, spawn};
 
 async fn settle(service: &ImportService, job_id: &str) -> Value {
@@ -183,10 +183,8 @@ mod admin_surface {
 
     #[tokio::test]
     async fn unfinished_admin_imports_and_pending_links_keep_the_gateway_busy() {
-        use std::time::Instant;
-
         use crate::gateway::admin::application::cloud::EnqueuePendingImportBody;
-        use crate::gateway::import::jobs::JobRecord;
+        use crate::gateway::import::jobs::{Admission, JobRecord};
         use crate::gateway::import::types::{JobStatus, ValidatedImportRequest};
         use crate::gateway::lifecycle::assert_activity_parity;
 
@@ -206,37 +204,16 @@ mod admin_surface {
             format: "glb".into(),
             name: None,
             animation: None,
-            frame_rate: None,
-            sim_ready: None,
             conflict_policy: Default::default(),
             auto_launch_confirmed: true,
         };
-        jobs.insert(JobRecord {
-            job_id: "job-fixture".into(),
-            request_id: "request-fixture".into(),
-            status: JobStatus::Running,
-            stage: Some("launching_host".into()),
-            code: None,
-            message: None,
-            details: None,
-            readback: None,
-            instance_id: None,
-            duration_ms: None,
-            retryable: None,
-            created_at: Instant::now(),
-            target: None,
-            request,
-            staged_asset: None,
-        });
+        let record = JobRecord::running(&request, "launching_host");
+        let job_id = record.job_id.clone();
+        assert!(matches!(jobs.admit(record), Admission::Inserted(_)));
         assert_eq!(assert_activity_parity(&app, false).await["state"], "busy");
         assert_eq!(assert_activity_parity(&app, true).await["state"], "idle");
-        for (status, expected) in [
-            (JobStatus::NeedsAction, "busy"),
-            (JobStatus::Ok, "idle"),
-            (JobStatus::Error, "idle"),
-        ] {
-            jobs.update("job-fixture", |job| job.status = status)
-                .unwrap();
+        for (status, expected) in [(JobStatus::NeedsAction, "busy"), (JobStatus::Ok, "idle")] {
+            jobs.update(&job_id, |job| job.status = status);
             assert_eq!(assert_activity_parity(&app, false).await["state"], expected);
         }
 
@@ -252,8 +229,6 @@ mod admin_surface {
                 instance_id: None,
                 conflict_policy: None,
                 animation: None,
-                frame_rate: None,
-                sim_ready: None,
             })
             .unwrap();
         assert_eq!(assert_activity_parity(&app, false).await["state"], "busy");
@@ -336,21 +311,33 @@ async fn resolving_a_conflict_reuses_the_downloaded_asset() {
                     .cloned()
                     .unwrap_or_default();
                 let body = match rpc.pointer("/params/name").and_then(Value::as_str) {
-                    Some("meshy_import__import_asset") => {
-                        let path = args["path"].as_str().unwrap_or("").to_string();
+                    Some("painter_import_to_scene__import_to_scene") => {
+                        let path = args
+                            .pointer("/descriptor/variants/0/local_path")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
                         assert!(std::path::Path::new(&path).is_file(), "{path}");
                         seen.lock().push(path);
-                        if args["conflict_policy"] == "ask" {
-                            json!({
-                                "status": "needs_action",
-                                "code": "project_already_open",
-                                "message": "A project is open with unsaved changes",
-                                "dirty": true,
-                                "allowed_policies": ["close_and_new", "import_resource"]
-                            })
+                        if args["extra"]["conflict_policy"] == "ask" {
+                            json!({"success": false, "message": "A project is open", "context": {
+                                "success": false,
+                                "imported_nodes": [],
+                                "error_message": "A project is open",
+                                "extra": {"needs_action": {
+                                    "code": "project_already_open",
+                                    "message": "A project is open",
+                                    "details": {"dirty": false, "allowed_policies": ["close_and_new", "import_resource"]}
+                                }}
+                            }})
                         } else {
-                            assert_eq!(args["conflict_policy"], "close_and_new");
-                            json!({"status": "ok", "readback": {"texture_sets": ["Material_01"], "layer_count": 2}})
+                            assert_eq!(args["extra"]["conflict_policy"], "close_and_new");
+                            json!({"success": true, "message": "Imported", "context": {
+                                "success": true,
+                                "imported_nodes": ["Material_01", "Material_02"],
+                                "warnings": [],
+                                "extra": {}
+                            }})
                         }
                     }
                     _ => json!({"loaded": true}),
@@ -373,7 +360,15 @@ async fn resolving_a_conflict_reuses_the_downloaded_asset() {
     );
     entry.extras.insert(
         "capabilities".into(),
-        json!({"meshy_import": {"formats": ["glb"], "supports_project_open_options": true}}),
+        json!({"scene_import": {
+            "version": 1,
+            "skill": "painter-import-to-scene",
+            "tool": "painter_import_to_scene__import_to_scene",
+            "formats": ["glb"],
+            "accepts_animation": false,
+            "max_file_size_mb": 64,
+            "supports_project_open_options": true
+        }}),
     );
     let instance_id = entry.instance_id.to_string();
     gs.registry.register(entry).unwrap();
@@ -410,17 +405,20 @@ async fn resolving_a_conflict_reuses_the_downloaded_asset() {
 
     let job = settle(&service, &accepted.job_id).await;
     assert_eq!(job["status"], "needs_action", "{job}");
-    assert_eq!(job["details"]["dirty"], true);
+    assert_eq!(job["details"]["dirty"], false);
     assert!(
         service.is_busy(),
         "a job waiting for the user is unfinished"
     );
 
     let resolved = service.resolve(&accepted.job_id, "close_and_new").unwrap();
+    let ResolveOutcome::Resumed(resolved) = resolved else {
+        panic!("close_and_new resumes the import");
+    };
     assert_eq!(resolved.stage, "importing");
     let job = settle(&service, &accepted.job_id).await;
     assert_eq!(job["status"], "ok", "{job}");
-    assert_eq!(job["readback"]["layer_count"], 2);
+    assert_eq!(job["readback"]["imported_count"], 2);
     assert!(!service.is_busy());
 
     assert_eq!(downloads.load(Ordering::SeqCst), 1);

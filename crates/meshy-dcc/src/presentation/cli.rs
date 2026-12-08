@@ -1549,8 +1549,6 @@ async fn run_handle_url(
                     name: payload.name,
                     conflict_policy: payload.conflict_policy,
                     animation: payload.animation,
-                    frame_rate: payload.frame_rate,
-                    sim_ready: payload.sim_ready,
                 },
             )
             .await

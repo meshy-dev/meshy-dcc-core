@@ -69,8 +69,9 @@ pub trait ImportHost: Send + Sync {
     /// Installed DCC adapters, without any filesystem path.
     fn installed_hosts(&self) -> Vec<InstalledDccInfo>;
 
-    /// Start an installed host that runs without a project. Returns the new
-    /// instance's ID when the launch reports one.
+    /// Start an installed host that runs without a project, through the
+    /// standard lifecycle start, and wait until it is ready. Returns the ID
+    /// of the instance this start created.
     async fn launch_host(&self, dcc_type: &str) -> Result<Option<String>, HostError>;
 
     /// Load `skill` on the instance `instance_id` of type `dcc_type`.
@@ -81,7 +82,9 @@ pub trait ImportHost: Send + Sync {
         skill: &str,
     ) -> Result<(), String>;
 
-    /// Call the backend tool `tool` on exactly the instance `entry`.
+    /// Call the backend tool `tool` on exactly the instance `entry`. A failed
+    /// call's code is `instance_offline` (not sent), `import_failed` (the
+    /// connector refused it) or `outcome_unknown`.
     async fn call_tool(
         &self,
         entry: &ServiceEntry,
@@ -89,6 +92,45 @@ pub trait ImportHost: Send + Sync {
         arguments: Value,
         request_id: &str,
     ) -> Result<Value, HostError>;
+}
+
+/// The import job code of a failed tool call (`call_backend`'s message):
+/// `instance_offline` when the call was not sent because the instance is not
+/// serving, `import_failed` when the connector answered with an error, and
+/// `outcome_unknown` otherwise: the call may have reached the scene.
+fn call_error_code(message: &str) -> &'static str {
+    if message.contains(": backend not ready")
+        || message.contains(": not a Meshy DCC HTTP endpoint")
+    {
+        "instance_offline"
+    } else if message.contains(": backend error ") {
+        "import_failed"
+    } else {
+        "outcome_unknown"
+    }
+}
+
+/// The import job code of a failed indexed call (`call_service`'s error
+/// kind): `instance_offline` when the call was not sent to a serving
+/// instance, `import_failed` when the gateway or the host refused it, and
+/// `outcome_unknown` otherwise.
+fn service_error_code(kind: &str) -> &'static str {
+    match kind {
+        "instance-offline" | "not-ready" | "not-applied" | "host-busy" | "not-found"
+        | "unknown-slug" => "instance_offline",
+        "policy-denied"
+        | "unauthorized"
+        | "instance-leased"
+        | "lease-owner-mismatch"
+        | "invalid-params"
+        | "bad-request"
+        | "skill-not-loaded"
+        | "ambiguous"
+        | "affinity-violation"
+        | "thread-affinity-violation"
+        | "backend-error" => "import_failed",
+        _ => "outcome_unknown",
+    }
 }
 
 /// Installed-host lookup; replaceable so tests do not read install receipts.
@@ -115,13 +157,6 @@ impl GatewayImportHost {
     pub fn with_installed_hosts(mut self, provider: InstalledHostsProvider) -> Self {
         self.installed = provider;
         self
-    }
-
-    fn loaded_slug(&self, instance_id: Uuid, tool: &str) -> Option<String> {
-        self.indexed_tools(instance_id)
-            .into_iter()
-            .find(|row| row.loaded && (row.backend_tool == tool || row.callable_id == tool))
-            .map(|row| row.tool_slug)
     }
 }
 
@@ -165,9 +200,7 @@ impl ImportHost for GatewayImportHost {
     }
 
     async fn launch_host(&self, dcc_type: &str) -> Result<Option<String>, HostError> {
-        super::launch::launch_host(self.gateway.registry.registry_dir(), dcc_type)
-            .await
-            .map_err(|(code, message, retryable)| HostError::new(code, message, retryable))
+        super::launch::launch_host(self.gateway.registry.registry_dir(), dcc_type).await
     }
 
     async fn load_skill(
@@ -192,13 +225,26 @@ impl ImportHost for GatewayImportHost {
         arguments: Value,
         request_id: &str,
     ) -> Result<Value, HostError> {
-        if let Some(slug) = self.loaded_slug(entry.instance_id, tool) {
-            return call_service(&self.gateway, &slug, arguments, None, None, None)
+        // An indexed, loaded tool goes through the gateway's call path, with
+        // its tool policy and instance lease checks.
+        let indexed = self
+            .indexed_tools(entry.instance_id)
+            .into_iter()
+            .find(|row| row.loaded && (row.backend_tool == tool || row.callable_id == tool));
+        if let Some(row) = indexed {
+            return call_service(&self.gateway, &row.tool_slug, arguments, None, None, None)
                 .await
-                .map_err(|err| {
-                    HostError::new(err.kind, err.message, err.retryable.unwrap_or(false))
+                .map_err(|error| {
+                    HostError::new(service_error_code(&error.kind), error.message, false)
                 });
         }
+        crate::gateway::lease_guard::check_call_owner(entry, None).map_err(|error| {
+            HostError::new(
+                "import_failed",
+                format!("{error}; the instance is in use"),
+                false,
+            )
+        })?;
         let url = entry_mcp_url(entry);
         let params = json!({
             "name": tool,
@@ -214,6 +260,6 @@ impl ImportHost for GatewayImportHost {
             self.gateway.backend_timeout,
         )
         .await
-        .map_err(|err| HostError::new("backend_call_failed", err, true))
+        .map_err(|error| HostError::new(call_error_code(&error), error, false))
     }
 }
