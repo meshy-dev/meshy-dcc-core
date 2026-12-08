@@ -7,11 +7,11 @@
 //!
 //! - the routes under `/webapp/v1` and `GET /webapp/v1/status`;
 //! - the website Origin, CORS and Private Network Access rules (`cors`);
-//! - the switch that turns website imports on (`MESHY_DCC_WEBAPP_IMPORT`);
-//! - recognizing the texture images of Meshy asset packages (`textures`).
+//! - the switch that turns website imports on (`MESHY_DCC_WEBAPP_IMPORT`).
 //!
-//! The import itself (targets, validation, download, jobs, conflict
-//! resolution) is the gateway's import service, reached through
+//! The import itself (targets, validation, download, the texture channels of
+//! Meshy asset packages, jobs, conflict resolution) is the gateway's import
+//! service, shared with the local entry points and reached through
 //! [`ExtensionContext::import_service`]. The routes are served with the same
 //! request and response shapes as the management page's `/admin/api/imports`.
 //!
