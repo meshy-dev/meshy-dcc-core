@@ -172,11 +172,16 @@ fn with_env_proxies(
         Some(list) if !list.trim().is_empty() => format!("{list},{THIS_COMPUTER}"),
         _ => THIS_COMPUTER.to_string(),
     };
-    let proxies = [
-        first(["HTTP_PROXY", "http_proxy"]).and_then(|url| reqwest::Proxy::http(url).ok()),
-        first(["HTTPS_PROXY", "https_proxy"]).and_then(|url| reqwest::Proxy::https(url).ok()),
-        first(["ALL_PROXY", "all_proxy"]).and_then(|url| reqwest::Proxy::all(url).ok()),
-    ];
+    // One proxy per scheme. Overlapping ones would let reqwest send the
+    // credentials of a later proxy to the first one it connects to.
+    let all = first(["ALL_PROXY", "all_proxy"]);
+    let http = first(["HTTP_PROXY", "http_proxy"])
+        .and_then(|url| reqwest::Proxy::http(url).ok())
+        .or_else(|| all.clone().and_then(|url| reqwest::Proxy::http(url).ok()));
+    let https = first(["HTTPS_PROXY", "https_proxy"])
+        .and_then(|url| reqwest::Proxy::https(url).ok())
+        .or_else(|| all.and_then(|url| reqwest::Proxy::https(url).ok()));
+    let proxies = [http, https];
     proxies
         .into_iter()
         .flatten()
@@ -877,7 +882,8 @@ mod tests {
 
     // ── Clients for this computer ──────────────────────────────────────
 
-    /// A server answering every request with `body`, recording request lines.
+    /// A server answering every request with `body`, recording request lines
+    /// and any `Proxy-Authorization` sent with them.
     fn answering(body: &'static str) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -889,11 +895,17 @@ mod tests {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
                 let _ = reader.read_line(&mut line);
+                let mut record = line.trim_end().to_string();
                 let mut header = String::new();
                 while reader.read_line(&mut header).unwrap_or(0) > 2 {
+                    if let Some((name, value)) = header.split_once(':')
+                        && name.eq_ignore_ascii_case("proxy-authorization")
+                    {
+                        record = format!("{record} with {}", value.trim());
+                    }
                     header.clear();
                 }
-                log.lock().unwrap().push(line.trim_end().to_string());
+                log.lock().unwrap().push(record);
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -954,6 +966,33 @@ mod tests {
                 format!("GET {there} HTTP/1.1")
             ]
         );
+    }
+
+    /// Each scheme gets one proxy, so the credentials of `ALL_PROXY` never go
+    /// to the proxy of `HTTP_PROXY`; a proxy's own credentials still go to it.
+    #[tokio::test]
+    async fn a_proxy_gets_only_its_own_credentials() {
+        let (proxy, proxied) = answering("proxy");
+        let (fallback, fallback_seen) = answering("fallback");
+        let there = "http://gateway.example.invalid/v1/readyz";
+        let (http, all) = (
+            format!("http://{proxy}"),
+            format!("http://user:pass@{fallback}"),
+        );
+
+        let both = [("HTTP_PROXY", http.as_str()), ("ALL_PROXY", all.as_str())];
+        assert_eq!(get_with(&both, there).await, "proxy");
+        let own = format!("http://user:pass@{proxy}");
+        assert_eq!(get_with(&[("HTTP_PROXY", &own)], there).await, "proxy");
+
+        assert_eq!(
+            *proxied.lock().unwrap(),
+            [
+                format!("GET {there} HTTP/1.1"),
+                format!("GET {there} HTTP/1.1 with Basic dXNlcjpwYXNz"),
+            ]
+        );
+        assert!(fallback_seen.lock().unwrap().is_empty());
     }
 
     // ── PID file tests ─────────────────────────────────────────────────
