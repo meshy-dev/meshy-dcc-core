@@ -19,7 +19,7 @@ url = "2.5"
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
 
 [dev-dependencies]
-meshy-dcc-cloud = { path = "../meshy-dcc-cloud", default-features = false }
+meshy-dcc-cloud.workspace = true
 meshy-dcc-gateway = { workspace = true, features = ["test-support"] }
 meshy-dcc-transport = { workspace = true }
 tempfile.workspace = true
