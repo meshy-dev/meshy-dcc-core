@@ -174,20 +174,36 @@ fn with_env_proxies(
     };
     // One proxy per scheme. Overlapping ones would let reqwest send the
     // credentials of a later proxy to the first one it connects to.
-    let all = first(["ALL_PROXY", "all_proxy"]);
-    let http = first(["HTTP_PROXY", "http_proxy"])
-        .and_then(|url| reqwest::Proxy::http(url).ok())
-        .or_else(|| all.clone().and_then(|url| reqwest::Proxy::http(url).ok()));
-    let https = first(["HTTPS_PROXY", "https_proxy"])
-        .and_then(|url| reqwest::Proxy::https(url).ok())
-        .or_else(|| all.and_then(|url| reqwest::Proxy::https(url).ok()));
-    let proxies = [http, https];
+    let all = first(["ALL_PROXY", "all_proxy"]).filter(|url| usable_proxy(url));
+    let pick = |names| first(names).filter(|url| usable_proxy(url)).or(all.clone());
+    let proxies = [
+        pick(["HTTP_PROXY", "http_proxy"]).and_then(|url| reqwest::Proxy::http(url).ok()),
+        pick(["HTTPS_PROXY", "https_proxy"]).and_then(|url| reqwest::Proxy::https(url).ok()),
+    ];
     proxies
         .into_iter()
         .flatten()
         .fold(builder, |builder, proxy| {
             builder.proxy(proxy.no_proxy(reqwest::NoProxy::from_string(&bypass)))
         })
+}
+
+/// Whether reqwest's default would use `raw` as a proxy: an HTTP, HTTPS or
+/// SOCKS URL with a host, `http://` when it names no scheme. Anything else
+/// leaves the scheme to `ALL_PROXY`.
+fn usable_proxy(raw: &str) -> bool {
+    let url = if raw.contains("://") {
+        reqwest::Url::parse(raw)
+    } else {
+        reqwest::Url::parse(&format!("http://{raw}"))
+    };
+    url.is_ok_and(|url| {
+        url.host_str().is_some_and(|host| !host.is_empty())
+            && matches!(
+                url.scheme(),
+                "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
+            )
+    })
 }
 
 /// [`local_client_builder`] with reqwest's defaults otherwise.
@@ -966,6 +982,22 @@ mod tests {
                 format!("GET {there} HTTP/1.1")
             ]
         );
+    }
+
+    /// A scheme's variable naming a proxy reqwest cannot use falls back to
+    /// `ALL_PROXY`, as reqwest's default does.
+    #[tokio::test]
+    async fn an_unusable_proxy_falls_back_to_all_proxy() {
+        let (proxy, proxied) = answering("proxy");
+        let there = "http://gateway.example.invalid/v1/readyz";
+        let all = format!("http://{proxy}");
+        for unusable in ["ftp://127.0.0.1:2121", "", "http://"] {
+            let vars = [("HTTP_PROXY", unusable), ("ALL_PROXY", all.as_str())];
+            assert_eq!(get_with(&vars, there).await, "proxy", "{unusable:?}");
+        }
+        // Without a scheme, `http://` is meant.
+        assert_eq!(get_with(&[("HTTP_PROXY", &proxy)], there).await, "proxy");
+        assert_eq!(proxied.lock().unwrap().len(), 4);
     }
 
     /// Each scheme gets one proxy, so the credentials of `ALL_PROXY` never go
