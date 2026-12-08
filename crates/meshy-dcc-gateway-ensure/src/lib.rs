@@ -142,14 +142,47 @@ pub struct GatewayReadyDiagnostics<'a> {
 
 // ── Clients for this computer ──────────────────────────────────────────────
 
-/// A builder for HTTP clients whose requests stay on this computer: the
-/// gateway, DCC instances and their health endpoints. It never uses a proxy,
-/// which `HTTP_PROXY` and `HTTPS_PROXY` would otherwise apply to `127.0.0.1`
-/// too when `NO_PROXY` does not list it. Clients for remote services keep
-/// their own proxy settings.
+/// Addresses of this computer, which never go through a proxy.
+const THIS_COMPUTER: &str = "127.0.0.0/8,::1,localhost";
+
+/// A builder for HTTP clients for the gateway, DCC instances and their
+/// health endpoints. A request for this computer never goes through a proxy,
+/// which `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` would otherwise apply to
+/// `127.0.0.1` too when `NO_PROXY` does not list it. A request for another
+/// host, such as a gateway profile on another machine, uses the proxy those
+/// variables give it, as reqwest's default does.
 #[must_use]
 pub fn local_client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder().no_proxy()
+    with_env_proxies(reqwest::Client::builder(), |name| std::env::var(name).ok())
+}
+
+/// The proxies reqwest would read from `var`, with this computer added to
+/// their `NO_PROXY` list: none in a CGI script, else the scheme's own
+/// variable, then `ALL_PROXY`.
+fn with_env_proxies(
+    builder: reqwest::ClientBuilder,
+    var: impl Fn(&str) -> Option<String>,
+) -> reqwest::ClientBuilder {
+    let builder = builder.no_proxy();
+    if var("REQUEST_METHOD").is_some() {
+        return builder;
+    }
+    let first = |names: [&str; 2]| names.into_iter().find_map(&var);
+    let bypass = match first(["NO_PROXY", "no_proxy"]) {
+        Some(list) if !list.trim().is_empty() => format!("{list},{THIS_COMPUTER}"),
+        _ => THIS_COMPUTER.to_string(),
+    };
+    let proxies = [
+        first(["HTTP_PROXY", "http_proxy"]).and_then(|url| reqwest::Proxy::http(url).ok()),
+        first(["HTTPS_PROXY", "https_proxy"]).and_then(|url| reqwest::Proxy::https(url).ok()),
+        first(["ALL_PROXY", "all_proxy"]).and_then(|url| reqwest::Proxy::all(url).ok()),
+    ];
+    proxies
+        .into_iter()
+        .flatten()
+        .fold(builder, |builder, proxy| {
+            builder.proxy(proxy.no_proxy(reqwest::NoProxy::from_string(&bypass)))
+        })
 }
 
 /// [`local_client_builder`] with reqwest's defaults otherwise.
@@ -841,6 +874,87 @@ mod tests {
     use super::*;
     use meshy_dcc_test_utils::EnvVarGuard;
     use tempfile::TempDir;
+
+    // ── Clients for this computer ──────────────────────────────────────
+
+    /// A server answering every request with `body`, recording request lines.
+    fn answering(body: &'static str) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                let mut header = String::new();
+                while reader.read_line(&mut header).unwrap_or(0) > 2 {
+                    header.clear();
+                }
+                log.lock().unwrap().push(line.trim_end().to_string());
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (addr, seen)
+    }
+
+    async fn get_with(vars: &[(&str, &str)], url: &str) -> String {
+        let vars: Vec<(String, String)> = vars
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+            .collect();
+        let client = with_env_proxies(reqwest::Client::builder(), move |name| {
+            vars.iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        })
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+        match client.get(url).send().await {
+            Ok(response) => response.text().await.unwrap(),
+            Err(_) => "unreachable".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_for_this_computer_skip_the_proxy_and_others_keep_it() {
+        let (proxy, proxied) = answering("proxy");
+        let (direct, _) = answering("direct");
+        let proxy = format!("http://{proxy}");
+        let here = format!("http://{direct}/v1/readyz");
+        let there = "http://gateway.example.invalid/v1/readyz";
+
+        // This computer: straight to the server, whichever variable is set.
+        for name in ["HTTP_PROXY", "http_proxy", "ALL_PROXY"] {
+            assert_eq!(get_with(&[(name, &proxy)], &here).await, "direct", "{name}");
+        }
+        // Another host: through the proxy, as reqwest's default would.
+        assert_eq!(get_with(&[("HTTP_PROXY", &proxy)], there).await, "proxy");
+        assert_eq!(get_with(&[("ALL_PROXY", &proxy)], there).await, "proxy");
+        // `NO_PROXY` still applies, and a CGI script uses no proxy.
+        let listed = [
+            ("HTTP_PROXY", proxy.as_str()),
+            ("NO_PROXY", "example.invalid"),
+        ];
+        assert_eq!(get_with(&listed, there).await, "unreachable");
+        let cgi = [("HTTP_PROXY", proxy.as_str()), ("REQUEST_METHOD", "GET")];
+        assert_eq!(get_with(&cgi, there).await, "unreachable");
+
+        assert_eq!(
+            *proxied.lock().unwrap(),
+            [
+                format!("GET {there} HTTP/1.1"),
+                format!("GET {there} HTTP/1.1")
+            ]
+        );
+    }
 
     // ── PID file tests ─────────────────────────────────────────────────
 

@@ -597,6 +597,21 @@ impl AuthManager {
         self
     }
 
+    /// Sign with the stored Meshy sign-in when there is one, and with
+    /// `MESHY_API_KEY` only without one. Other callers keep the key first.
+    #[must_use]
+    pub fn preferring_sign_in(self) -> Self {
+        if self
+            .store
+            .status(false)
+            .is_ok_and(|status| status.signed_in)
+        {
+            self.without_env_api_key()
+        } else {
+            self
+        }
+    }
+
     #[must_use]
     pub fn with_auth_timeout(mut self, timeout: Duration) -> Self {
         self.auth_timeout = timeout;

@@ -1,7 +1,8 @@
 //! Requests to this computer never go through a proxy, even with
 //! `HTTP_PROXY` and `HTTPS_PROXY` set and no `NO_PROXY`: the CLI's check that
 //! the gateway runs (`handle-url` makes it first), and the gateway's calls and
-//! health probes to a DCC instance. A test binary of its own, as it sets those
+//! health probes to a DCC instance. A gateway on another machine is still
+//! reached through the proxy. A test binary of its own, as it sets those
 //! variables.
 
 use std::collections::HashMap;
@@ -182,6 +183,20 @@ fn requests_to_this_computer_skip_the_proxy() {
                 );
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+
+            // A gateway profile on another machine still goes through the proxy.
+            let remote = "http://gateway.example.invalid/v1/readyz";
+            let refused = meshy_dcc_lifecycle::infra::http::HttpGateway::default()
+                .get_json(remote)
+                .await;
+            assert!(
+                matches!(refused, Err(meshy_dcc_lifecycle::infra::http::HttpError::Status { status, .. }) if status == 502),
+                "{refused:?}"
+            );
+            assert!(
+                seen.lock().unwrap().contains(&format!("GET {remote} HTTP/1.1")),
+                "the remote gateway was not reached through the proxy"
+            );
 
             let local: Vec<String> = seen
                 .lock()

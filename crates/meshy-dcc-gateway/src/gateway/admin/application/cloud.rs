@@ -443,7 +443,9 @@ fn build_mcp_client(
             format!("failed to initialize Meshy cloud client: {err}"),
         )
     })?;
-    Ok(HostedMcpClient::new(Arc::new(auth)))
+    // The library shows the account `/auth/status` reports: the Meshy sign-in
+    // when there is one, `MESHY_API_KEY` only without one.
+    Ok(HostedMcpClient::new(Arc::new(auth.preferring_sign_in())))
 }
 
 fn map_cloud_error(err: CloudError) -> Response {

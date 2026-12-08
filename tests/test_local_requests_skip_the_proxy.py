@@ -1,4 +1,7 @@
-"""Requests to this computer skip `HTTP_PROXY`, even when `NO_PROXY` is unset."""
+"""Requests to this computer skip `HTTP_PROXY`, even when `NO_PROXY` is unset.
+
+Requests for another host keep the proxy.
+"""
 
 from __future__ import annotations
 
@@ -11,6 +14,7 @@ import urllib.request
 
 import pytest
 
+from meshy_dcc_core._runtime.local_http import is_this_computer
 from meshy_dcc_core._runtime.local_http import urlopen_local
 from meshy_dcc_core.gateway_election import DccGatewayElection
 
@@ -57,6 +61,8 @@ def proxied(monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setenv(name.lower(), proxy_url)
     monkeypatch.delenv("NO_PROXY", raising=False)
     monkeypatch.delenv("no_proxy", raising=False)
+    # ``urlopen`` keeps the proxies it read on first use; read them again.
+    monkeypatch.setattr(urllib.request, "_opener", None)
     yield proxy, gateway
     for server in (proxy, gateway):
         server.shutdown()
@@ -68,9 +74,8 @@ def test_requests_to_this_computer_skip_the_proxy(proxied) -> None:
     url = f"http://127.0.0.1:{gateway.server_port}/v1/readyz"
 
     # The environment does send plain urllib requests for 127.0.0.1 to the proxy.
-    # (A fresh opener: ``urlopen`` keeps the proxies it read on first use.)
     with pytest.raises(urllib.error.HTTPError):
-        urllib.request.build_opener().open(url, timeout=5)
+        urllib.request.urlopen(url, timeout=5)
     assert len(proxy.seen) == 1
 
     with urlopen_local(url, timeout=5) as response:
@@ -80,3 +85,31 @@ def test_requests_to_this_computer_skip_the_proxy(proxied) -> None:
 
     assert len(proxy.seen) == 1
     assert gateway.seen == ["/v1/readyz", "/v1/readyz"]
+
+
+def test_requests_for_another_host_keep_the_proxy(proxied) -> None:
+    proxy, _gateway = proxied
+    remote = "http://gateway.example.invalid/v1/readyz"
+
+    with pytest.raises(urllib.error.HTTPError) as refused:
+        urlopen_local(remote, timeout=5)
+    assert refused.value.code == 502
+    assert proxy.seen == [f"GET {remote} HTTP/1.1"]
+
+
+@pytest.mark.parametrize(
+    ("url", "here"),
+    [
+        ("http://127.0.0.1:1/", True),
+        ("http://127.8.0.1/", True),
+        ("http://[::1]:1/", True),
+        ("http://localhost:1/", True),
+        ("http://LOCALHOST./", True),
+        ("http://gateway.localhost/", True),
+        ("http://10.0.0.5/", False),
+        ("http://gateway.example.invalid/", False),
+        ("http://localhost.example.invalid/", False),
+    ],
+)
+def test_this_computer_is_loopback_or_localhost(url: str, here: bool) -> None:
+    assert is_this_computer(url) is here

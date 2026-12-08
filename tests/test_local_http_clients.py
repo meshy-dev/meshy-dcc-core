@@ -4,7 +4,8 @@
 opt out, `127.0.0.1` included when `NO_PROXY` does not list it. Requests to
 the gateway, DCC instances and their health endpoints therefore use
 `meshy_dcc_gateway_ensure::local_client_builder()` (or `local_client()`),
-which never uses a proxy. Only clients for remote services build their own.
+which never sends a request for this computer to a proxy. Only clients for
+remote services build their own.
 The Python package does the same with `meshy_dcc_core._runtime.local_http.urlopen_local`.
 """
 
@@ -77,20 +78,19 @@ def test_only_remote_clients_are_built_without_the_local_builder() -> None:
     )
 
 
-def test_the_local_builder_never_uses_a_proxy() -> None:
+def test_the_local_builder_never_proxies_this_computer() -> None:
+    # The behavior is tested in the crate: requests_for_this_computer_skip_the_proxy_and_others_keep_it.
     source = (_ROOT / "crates/meshy-dcc-gateway-ensure/src/lib.rs").read_text(encoding="utf-8")
-    assert (
-        "pub fn local_client_builder() -> reqwest::ClientBuilder {\n    reqwest::Client::builder().no_proxy()\n}"
-        in source
-    )
+    assert 'const THIS_COMPUTER: &str = "127.0.0.0/8,::1,localhost";' in source
+    assert "fn requests_for_this_computer_skip_the_proxy_and_others_keep_it()" in source
 
 
 _PY_OPEN = re.compile(r"\burlopen\(|\bbuild_opener\(|\bOpenerDirector\(")
 _PY_DIRECT_OPENER = re.compile(r"\bbuild_opener\((?:urllib\.request\.)?ProxyHandler\(\{\}\)\)")
 # Python files that open URLs without ``urlopen_local``, and how many times.
 _PY_OWN_OPENERS = {
-    # The proxy-less opener behind ``urlopen_local``.
-    "python/meshy_dcc_core/_runtime/local_http.py": 1,
+    # ``urlopen_local``: a proxy-less opener for this computer, ``urlopen`` for other hosts.
+    "python/meshy_dcc_core/_runtime/local_http.py": 2,
     # Released artifacts are downloaded with the user's proxy settings.
     "python/meshy_dcc_core/verification/acceptance.py": 1,
     # The Poly Haven API and CDN, with the user's proxy settings.

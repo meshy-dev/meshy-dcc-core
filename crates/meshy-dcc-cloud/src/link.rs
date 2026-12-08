@@ -119,10 +119,13 @@ impl fmt::Debug for LinkOutcome {
 
 /// A sign-in waiting for the browser. Dropping it ends the session
 /// ([`LinkOutcome::Cancelled`] unless it already ended) and closes the
-/// listener.
+/// listener. A callback still exchanging its code then stores nothing, also
+/// one that arrived just before the session expired.
 pub struct LinkSession {
     params: LinkParams,
     expires_at: Instant,
+    /// Set at once on drop, whatever the listener is waiting for.
+    cancelled: Arc<AtomicBool>,
     cancel: Option<oneshot::Sender<()>>,
 }
 
@@ -156,6 +159,7 @@ impl fmt::Debug for LinkSession {
 
 impl Drop for LinkSession {
     fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::SeqCst);
         if let Some(cancel) = self.cancel.take() {
             let _ = cancel.send(());
         }
@@ -171,7 +175,8 @@ struct Shared {
     /// Taken by the one callback that gets to exchange its code.
     verifier: Mutex<Option<String>>,
     finish: Mutex<Option<FinishFn>>,
-    cancelled: AtomicBool,
+    /// Shared with the [`LinkSession`], which sets it when dropped.
+    cancelled: Arc<AtomicBool>,
     done: watch::Sender<bool>,
 }
 
@@ -208,20 +213,22 @@ impl AuthManager {
             redirect_uri: format!("http://127.0.0.1:{port}/callback"),
         };
         let (done, _) = watch::channel(false);
+        let cancelled = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Shared {
             manager: self.clone(),
             metadata,
             params: params.clone(),
             verifier: Mutex::new(Some(pkce.verifier)),
             finish: Mutex::new(Some(Box::new(on_finish))),
-            cancelled: AtomicBool::new(false),
+            cancelled: cancelled.clone(),
             done,
         });
-        let (cancel, cancelled) = oneshot::channel();
-        tokio::spawn(serve(listener, shared, cancelled, ttl));
+        let (cancel, cancel_received) = oneshot::channel();
+        tokio::spawn(serve(listener, shared, cancel_received, ttl));
         Ok(LinkSession {
             params,
             expires_at: Instant::now() + ttl,
+            cancelled,
             cancel: Some(cancel),
         })
     }
@@ -260,7 +267,8 @@ async fn serve(
         let exchanging = shared.verifier.lock().take().is_none();
         if exchanging && !shared.cancelled.load(Ordering::SeqCst) {
             // A callback took the verifier just before the TTL ran out: let
-            // its exchange and save finish (both are bounded).
+            // its exchange and save finish (both are bounded) unless the
+            // session is dropped meanwhile, which sets `cancelled` directly.
             let wait = EXCHANGE_TIMEOUT + SAVE_TIMEOUT + CLOSE_GRACE;
             let _ = tokio::time::timeout(wait, done.wait_for(|done| *done)).await;
         }
@@ -886,6 +894,45 @@ mod tests {
         drop(refresh);
         // The lock is fair: once it is ours again, the save has run.
         let _again = store.acquire_refresh_lock().await.unwrap();
+        assert!(store.load_credentials().unwrap().is_none());
+    }
+
+    /// A callback that arrives just before the sign-in expires and whose save
+    /// waits past expiry writes nothing once the session is replaced.
+    #[tokio::test]
+    async fn a_sign_in_replaced_after_it_expired_writes_nothing() {
+        let issuer = issuer_signing_in().await;
+        let temp = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(temp.path());
+        let ttl = Duration::from_millis(500);
+        let (session, mut rx) = start(&store, &issuer.url, ttl).await;
+        let refresh = store.acquire_refresh_lock().await.unwrap();
+
+        let mut url = url::Url::parse(&session.params().redirect_uri).unwrap();
+        url.query_pairs_mut()
+            .append_pair("code", "c")
+            .append_pair("state", &session.params().state)
+            .append_pair("iss", &issuer.url);
+        let _ = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(200))
+            .build()
+            .unwrap()
+            .get(url)
+            .send()
+            .await;
+        assert_eq!(issuer.token_calls.load(Ordering::SeqCst), 1);
+
+        // The sign-in expires while its save waits; then a new one replaces it.
+        tokio::time::sleep(ttl * 2).await;
+        assert!(session.remaining().is_zero());
+        assert!(rx.try_recv().is_err(), "ended before its save ran");
+        drop(session);
+        drop(refresh);
+
+        let (outcome, stored) = rx.recv().await.unwrap();
+        assert!(matches!(outcome, LinkOutcome::Cancelled), "{outcome:?}");
+        assert!(!stored);
         assert!(store.load_credentials().unwrap().is_none());
     }
 
