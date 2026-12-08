@@ -192,7 +192,9 @@ async fn scoped_activity(gs: &GatewayState, scope: &meshy_dcc_models::CallerFilt
     if !scope.is_scoped() {
         let pending_admin_writes = gs.ingress.pending_admin_writes();
         result["pending_admin_writes"] = json!(pending_admin_writes);
-        if pending_admin_writes > 0 || (result["state"] == "idle" && gs.import_activity.is_busy()) {
+        if pending_admin_writes > 0
+            || (result["state"] == "idle" && gs.ingress.activity_probes_busy())
+        {
             result["state"] = json!("busy");
         }
     }

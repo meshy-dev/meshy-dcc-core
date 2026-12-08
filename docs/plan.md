@@ -100,7 +100,7 @@ Agent → skills/meshy-dcc (SKILL.md，编进 CLI，`agent-skill` 写入各 agen
 ```
 
 计划过、目前**不存在**的命令：`uninstall`（卸载由 agent 照 Skill 的 `references/connectors.md`
-删确切路径）。资产导入现由 `meshy-dcc import`（对接本地 gateway `/webapp/v1/import` 与宿主
+删确切路径）。资产导入现由 `meshy-dcc import`（对接本地 gateway `/admin/api/imports/import` 与宿主
 `meshy-import` 能力）和各宿主导入工具共同支持，导入后仍需读回验证。
 
 工作流层面的 Meshy 能力放在 skill 包里。adapter 缺少的基础能力在 adapter 里补，例如 Unity 的

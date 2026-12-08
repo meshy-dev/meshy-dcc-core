@@ -48,6 +48,7 @@ members = [
     "crates/meshy-dcc-marketplace",
     "crates/meshy-dcc-catalog",
     "crates/meshy-dcc-cloud",
+    "crates/meshy-dcc-webapp-bridge",
     "crates/meshy-dcc-launcher",
     "crates/meshy-dcc-db",
     "crates/meshy-dcc-semantic",
@@ -108,6 +109,7 @@ meshy-dcc-tunnel-agent = { path = "crates/meshy-dcc-tunnel-agent" }
 meshy-dcc-marketplace = { path = "crates/meshy-dcc-marketplace" }
 meshy-dcc-catalog = { path = "crates/meshy-dcc-catalog" }
 meshy-dcc-cloud = { path = "crates/meshy-dcc-cloud" }
+meshy-dcc-webapp-bridge = { path = "crates/meshy-dcc-webapp-bridge" }
 meshy-dcc-launcher = { path = "crates/meshy-dcc-launcher" }
 meshy-dcc-db = { path = "crates/meshy-dcc-db" }
 meshy-dcc-gateway = { path = "crates/meshy-dcc-gateway" }

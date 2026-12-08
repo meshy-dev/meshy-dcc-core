@@ -24,6 +24,10 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use meshy_dcc_cloud::import_params::{
+    ALLOWED_CONFLICT_POLICIES, MAX_IDENTIFIER_LEN, is_format, is_frame_rate, is_identifier,
+    is_printable_text, is_safe_name,
+};
 use meshy_dcc_cloud::{
     AuthManager, CloudError, CloudProfile, HostedMcpClient, Region, TokenStore,
     dcc_type_to_consumer, validate_meshy_cdn_url,
@@ -36,16 +40,12 @@ use uuid::Uuid;
 
 use crate::gateway::admin::state::AdminState;
 use crate::gateway::origin_guard::is_loopback_authority;
-use crate::gateway::webapp::{IMPORT_NOT_ENABLED, IMPORT_NOT_ENABLED_MESSAGE};
 
 /// Maximum number of pending `meshy-dcc://import` items retained in memory.
 const MAX_PENDING_IMPORTS: usize = 32;
 
 /// Expiration window for unconfirmed pending imports (15 minutes).
 const PENDING_IMPORT_TTL_SECS: u64 = 15 * 60;
-
-/// Allowed conflict policies for `meshy-dcc://import` payloads.
-const ALLOWED_CONFLICT_POLICIES: &[&str] = &["ask", "close_and_new", "import_resource"];
 
 /// Maximum time to wait for the loopback OAuth callback server to bind and emit its authorize URL.
 const LOGIN_START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -118,22 +118,6 @@ pub(crate) fn from_own_page(headers: &HeaderMap) -> bool {
     }
 }
 
-fn valid_slug(value: &str, max_len: usize) -> bool {
-    !value.is_empty()
-        && value.len() <= max_len
-        && value
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphanumeric())
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-fn valid_format(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 16 && value.bytes().all(|b| b.is_ascii_alphanumeric())
-}
-
 fn validate_optional_name(name: Option<String>) -> Result<Option<String>, String> {
     let Some(raw) = name else {
         return Ok(None);
@@ -142,12 +126,7 @@ fn validate_optional_name(name: Option<String>) -> Result<Option<String>, String
     if trimmed.is_empty() {
         return Ok(None);
     }
-    if trimmed.len() > 128
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains("..")
-        || trimmed.contains('\0')
-    {
+    if !is_safe_name(trimmed) {
         return Err("name must not contain path separators or traversal sequences".to_string());
     }
     Ok(Some(trimmed.to_string()))
@@ -224,36 +203,20 @@ pub struct EnqueuePendingImportBody {
 #[derive(Debug, Default)]
 pub struct PendingImportStore {
     items: Mutex<VecDeque<PendingImportItem>>,
-    /// Imports from the website, `meshy-dcc://` links included
-    /// (`MESHY_DCC_WEBAPP_IMPORT`); off by default.
-    import_enabled: bool,
 }
 
 impl PendingImportStore {
     #[must_use]
     pub fn new() -> Self {
-        Self::with_import_enabled(crate::gateway::webapp::webapp_import_enabled_from_env())
-    }
-
-    #[must_use]
-    pub fn with_import_enabled(import_enabled: bool) -> Self {
-        Self {
-            items: Mutex::default(),
-            import_enabled,
-        }
-    }
-
-    #[must_use]
-    pub fn import_enabled(&self) -> bool {
-        self.import_enabled
+        Self::default()
     }
 
     pub(crate) fn has_unconfirmed(&self) -> bool {
         let now = now_unix_secs();
-        self.import_enabled
-            && self.items.lock().iter().any(|item| {
-                item.expires_at_unix > now && item.status == PendingImportStatus::Pending
-            })
+        self.items
+            .lock()
+            .iter()
+            .any(|item| item.expires_at_unix > now && item.status == PendingImportStatus::Pending)
     }
 
     /// Validate and enqueue a `meshy-dcc://import` payload.
@@ -262,7 +225,7 @@ impl PendingImportStore {
         body: EnqueuePendingImportBody,
     ) -> Result<PendingImportItem, (String, String)> {
         let dcc_type = body.dcc_type.trim().to_ascii_lowercase();
-        if !valid_slug(&dcc_type, 64) {
+        if !is_identifier(&dcc_type, MAX_IDENTIFIER_LEN) {
             return Err((
                 "invalid_dcc_type".to_string(),
                 "dcc_type is required and must be a valid identifier".to_string(),
@@ -289,7 +252,7 @@ impl PendingImportStore {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         if let Some(ref tid) = task_id
-            && (tid.len() > 128 || tid.chars().any(|c| c.is_control()))
+            && !is_printable_text(tid)
         {
             return Err((
                 "invalid_task_id".to_string(),
@@ -311,7 +274,7 @@ impl PendingImportStore {
             .filter(|s| !s.is_empty())
         {
             Some(fmt) => {
-                if !valid_format(&fmt) {
+                if !is_format(&fmt) {
                     return Err((
                         "invalid_format".to_string(),
                         "format must be an alphanumeric extension".to_string(),
@@ -344,7 +307,7 @@ impl PendingImportStore {
         };
 
         if let Some(fps) = body.frame_rate
-            && (!fps.is_finite() || fps <= 0.0 || fps > 240.0)
+            && !is_frame_rate(fps)
         {
             return Err((
                 "invalid_frame_rate".to_string(),
@@ -363,7 +326,7 @@ impl PendingImportStore {
         let request_id = body
             .request_id
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(|c| c.is_control()))
+            .filter(|s| !s.is_empty() && is_printable_text(s))
             .unwrap_or_else(|| Uuid::new_v4().to_string());
 
         let now = now_unix_secs();
@@ -786,13 +749,13 @@ fn default_glb() -> String {
 /// `POST /admin/api/cloud/library/resolve-download`
 ///
 /// Calls Hosted MCP `download_model` and returns an allowlist-verified signed CDN URL
-/// ready for `POST /webapp/v1/import`.
+/// ready for `POST /admin/api/imports/import`.
 pub async fn handle_cloud_resolve_download(
     State(state): State<AdminState>,
     Json(body): Json<ResolveDownloadBody>,
 ) -> Response {
     let task_id = body.task_id.trim();
-    if task_id.is_empty() || task_id.len() > 128 || task_id.chars().any(|c| c.is_control()) {
+    if task_id.is_empty() || !is_printable_text(task_id) {
         return error_response(
             StatusCode::BAD_REQUEST,
             "invalid_task_id",
@@ -800,7 +763,7 @@ pub async fn handle_cloud_resolve_download(
         );
     }
     let format = body.format.trim().to_ascii_lowercase();
-    if !valid_format(&format) {
+    if !is_format(&format) {
         return error_response(
             StatusCode::BAD_REQUEST,
             "invalid_format",
@@ -808,7 +771,7 @@ pub async fn handle_cloud_resolve_download(
         );
     }
     let dcc_type = body.dcc_type.trim().to_ascii_lowercase();
-    if !valid_slug(&dcc_type, 64) {
+    if !is_identifier(&dcc_type, MAX_IDENTIFIER_LEN) {
         return error_response(
             StatusCode::BAD_REQUEST,
             "invalid_dcc_type",
@@ -868,9 +831,6 @@ pub async fn handle_pending_imports_enqueue(
     State(state): State<AdminState>,
     Json(body): Json<EnqueuePendingImportBody>,
 ) -> Response {
-    if !state.pending_imports.import_enabled() {
-        return import_not_enabled();
-    }
     match state.pending_imports.enqueue(body) {
         Ok(item) => (
             StatusCode::CREATED,
@@ -899,16 +859,13 @@ pub struct ConfirmPendingImportBody {
 /// `POST /admin/api/pending-imports/{id}/confirm`
 ///
 /// Resolves a pending import's download URL (calling Hosted MCP `download_model`
-/// if only `task_id` was provided) and returns a ready-to-submit `/webapp/v1/import`
-/// request body.
+/// if only `task_id` was provided) and returns a ready-to-submit
+/// `/admin/api/imports/import` request body.
 pub async fn handle_pending_imports_confirm(
     State(state): State<AdminState>,
     Path(id): Path<String>,
     body: Option<Json<ConfirmPendingImportBody>>,
 ) -> Response {
-    if !state.pending_imports.import_enabled() {
-        return import_not_enabled();
-    }
     let body = body.map(|Json(b)| b).unwrap_or_default();
     let Some(item) = state.pending_imports.get(&id) else {
         return error_response(
@@ -990,7 +947,7 @@ pub async fn handle_pending_imports_confirm(
                     .extension()
                     .and_then(|e| e.to_str())
                     .map(|s| s.to_ascii_lowercase())
-                    .filter(|s| valid_format(s))
+                    .filter(|s| is_format(s))
             })
         })
         .unwrap_or_else(|| "glb".to_string());
@@ -1038,15 +995,6 @@ pub async fn handle_pending_imports_confirm(
         "import_request": Value::Object(import_request),
     }))
     .into_response()
-}
-
-/// The response while website imports, links included, are off.
-fn import_not_enabled() -> Response {
-    error_response(
-        StatusCode::FORBIDDEN,
-        IMPORT_NOT_ENABLED,
-        IMPORT_NOT_ENABLED_MESSAGE,
-    )
 }
 
 /// `POST /admin/api/pending-imports/{id}/dismiss`

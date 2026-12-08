@@ -44,7 +44,7 @@ jobs:
           key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
       - name: Test CLI, shared lifecycle, job attribution, Meshy sign-in and the Windows launcher
-        run: cargo test -p meshy-dcc -p meshy-dcc-updater -p meshy-dcc-lifecycle -p meshy-dcc-http-server -p meshy-dcc-job -p meshy-dcc-cloud -p meshy-dcc-launcher --features meshy-dcc-job/job-persist-sqlite
+        run: cargo test -p meshy-dcc -p meshy-dcc-updater -p meshy-dcc-lifecycle -p meshy-dcc-http-server -p meshy-dcc-job -p meshy-dcc-cloud -p meshy-dcc-launcher -p meshy-dcc-webapp-bridge --features meshy-dcc-job/job-persist-sqlite
       - name: cargo test -p meshy-dcc-gateway --features admin
         run: cargo test -p meshy-dcc-gateway --features admin
 

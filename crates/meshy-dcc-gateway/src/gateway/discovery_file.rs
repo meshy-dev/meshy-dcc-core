@@ -12,7 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use super::types::DEFAULT_GATEWAY_PORT;
+/// The gateway's default port; any other port is a port-conflict fallback.
+const DEFAULT_GATEWAY_PORT: u16 = 19765;
 
 /// Environment variable overriding the root directory for `gateway.json`.
 pub const DATA_DIR_ENV: &str = "MESHY_DCC_DATA_DIR";
@@ -169,5 +170,56 @@ impl Drop for GatewayDiscoveryFileGuard {
             return;
         }
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use super::{
+        GatewayDiscoveryFileGuard, GatewayDiscoveryRecord, gateway_discovery_path_with,
+        read_discovery_record,
+    };
+
+    #[test]
+    fn gateway_discovery_file_writes_atomically_cleans_up_and_preserves_successor() {
+        let dir = tempfile::tempdir().unwrap();
+        let custom_path = gateway_discovery_path_with(Some(dir.path().to_path_buf()), None);
+        assert_eq!(custom_path, dir.path().join("gateway.json"));
+
+        let default_path = gateway_discovery_path_with(None, Some(dir.path().to_path_buf()));
+        assert_eq!(
+            default_path,
+            dir.path().join(".meshy-dcc").join("gateway.json")
+        );
+
+        let addr: SocketAddr = "127.0.0.1:29765".parse().unwrap();
+        let record = GatewayDiscoveryRecord::from_addr(addr, "0.2.4");
+        assert!(record.port_conflict_fallback);
+        assert_eq!(record.url, "http://127.0.0.1:29765");
+
+        {
+            let _guard =
+                GatewayDiscoveryFileGuard::create_at(custom_path.clone(), &record).unwrap();
+            let read_back = read_discovery_record(&custom_path).unwrap();
+            assert_eq!(read_back.port, 29765);
+            assert_eq!(read_back.pid, std::process::id());
+        }
+        assert!(
+            !custom_path.exists(),
+            "gateway.json must be cleaned up on graceful exit"
+        );
+
+        // If a successor overwrites gateway.json with a new port, dropping the old guard preserves it.
+        let old_guard = GatewayDiscoveryFileGuard::create_at(custom_path.clone(), &record).unwrap();
+        let successor =
+            GatewayDiscoveryRecord::from_addr("127.0.0.1:19765".parse().unwrap(), "0.2.4");
+        assert!(!successor.port_conflict_fallback);
+        let _new_guard =
+            GatewayDiscoveryFileGuard::create_at(custom_path.clone(), &successor).unwrap();
+        drop(old_guard);
+        let still_present = read_discovery_record(&custom_path).unwrap();
+        assert_eq!(still_present.port, 19765);
     }
 }

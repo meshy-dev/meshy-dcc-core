@@ -4,14 +4,15 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use meshy_dcc_cloud::import_params::{
+    ALLOWED_CONFLICT_POLICIES, MAX_IDENTIFIER_LEN, is_format, is_frame_rate, is_printable_text,
+    is_safe_name, is_slug_chars,
+};
 use meshy_dcc_cloud::validate_meshy_cdn_url;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::domain::refusal::{Refusal, RefusalKind};
-
-/// Allowed conflict policies for `import` requests.
-pub const ALLOWED_CONFLICT_POLICIES: &[&str] = &["ask", "close_and_new", "import_resource"];
 
 /// Parsed `meshy-dcc://` URI payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -157,7 +158,7 @@ fn parse_import_params(params: &BTreeMap<String, String>) -> anyhow::Result<Impo
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
     if let Some(ref fmt) = format
-        && (fmt.len() > 16 || !fmt.bytes().all(|b| b.is_ascii_alphanumeric()))
+        && !is_format(fmt)
     {
         return Err(invalid_uri(
             "invalid_parameter",
@@ -192,7 +193,7 @@ fn parse_import_params(params: &BTreeMap<String, String>) -> anyhow::Result<Impo
             let parsed = raw.parse::<f64>().map_err(|_| {
                 invalid_uri("invalid_frame_rate", format!("invalid frame_rate '{raw}'"))
             })?;
-            if !parsed.is_finite() || parsed <= 0.0 || parsed > 240.0 {
+            if !is_frame_rate(parsed) {
                 return Err(invalid_uri(
                     "invalid_frame_rate",
                     "frame_rate must be a finite number in (0, 240]",
@@ -217,11 +218,7 @@ fn parse_import_params(params: &BTreeMap<String, String>) -> anyhow::Result<Impo
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     if let Some(ref name) = name
-        && (name.len() > 128
-            || name.contains('/')
-            || name.contains('\\')
-            || name.contains("..")
-            || name.contains('\0'))
+        && !is_safe_name(name)
     {
         return Err(invalid_uri(
             "invalid_name",
@@ -270,11 +267,7 @@ fn parse_open_params(params: &BTreeMap<String, String>) -> anyhow::Result<OpenUr
 }
 
 fn validate_slug(field: &str, value: &str) -> anyhow::Result<()> {
-    if value.len() > 64
-        || !value
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
-    {
+    if !is_slug_chars(value, MAX_IDENTIFIER_LEN) {
         return Err(invalid_uri(
             "invalid_parameter",
             format!("parameter '{field}' contains unsupported characters"),
@@ -301,7 +294,7 @@ fn validate_identifier(field: &str, value: &str) -> anyhow::Result<()> {
 
 /// At most 128 characters, none of them control characters.
 fn validate_printable(field: &str, value: &str) -> anyhow::Result<()> {
-    if value.len() > 128 || value.chars().any(char::is_control) {
+    if !is_printable_text(value) {
         return Err(invalid_uri(
             "invalid_parameter",
             format!("parameter '{field}' must be 1 to 128 printable characters"),

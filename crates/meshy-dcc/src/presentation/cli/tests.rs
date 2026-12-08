@@ -261,7 +261,7 @@ fn imported(seen: &std::sync::Mutex<Vec<(String, Value)>>) -> bool {
     seen.lock()
         .unwrap()
         .iter()
-        .any(|(request, _)| request == "POST /webapp/v1/import")
+        .any(|(request, _)| request == "POST /admin/api/imports/import")
 }
 
 #[tokio::test]

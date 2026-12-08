@@ -2988,6 +2988,7 @@ dependencies = [
  "meshy-dcc-skills",
  "meshy-dcc-transport",
  "meshy-dcc-updater",
+ "meshy-dcc-webapp-bridge",
  "reqwest 0.13.4",
  "semver",
  "serde",
@@ -3096,6 +3097,7 @@ dependencies = [
  "base64 0.22.1",
  "dirs",
  "fs4",
+ "futures-util",
  "http",
  "parking_lot",
  "rand 0.10.1",
@@ -3110,6 +3112,7 @@ dependencies = [
  "url",
  "uuid",
  "workspace-hack",
+ "zip",
 ]
 
 [[package]]
@@ -3754,6 +3757,7 @@ dependencies = [
  "meshy-dcc-test-utils",
  "meshy-dcc-transport",
  "meshy-dcc-updater",
+ "meshy-dcc-webapp-bridge",
  "reqwest 0.13.4",
  "rusqlite",
  "sentry",
@@ -4042,6 +4046,23 @@ dependencies = [
  "thiserror",
  "tracing",
  "uuid",
+ "workspace-hack",
+]
+
+[[package]]
+name = "meshy-dcc-webapp-bridge"
+version = "0.3.0"
+dependencies = [
+ "axum",
+ "meshy-dcc-gateway",
+ "meshy-dcc-transport",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tower",
+ "tower-http",
+ "url",
  "workspace-hack",
 ]
 

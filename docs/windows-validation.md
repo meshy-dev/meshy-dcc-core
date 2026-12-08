@@ -210,7 +210,7 @@ python -m http.server 8765 --bind 127.0.0.1 --directory <builds>     # 另一个
   - 在确认卡中测试 **Cancel**（确认未发起导入且队列清空），再次触发后测试 **Confirm & Import**（验证实例选择、自动启动确认、冲突策略与导入读回）；
   - 安全拒绝：`meshy-dcc handle-url "meshy-dcc://import?v=1&dcc=blender&format=glb&url=https%3A%2F%2Fevil.example%2Fbad.glb"` 与 `javascript:alert(1)` 均在启动网关前即被拒绝并返回非零退出码。
   - 参数注入：`meshy-dcc-launcher.exe handle-url -- "<合法 import 链接>" --yes` 与 `meshy-dcc-launcher.exe handle-url "<合法 import 链接>" --yes` 都弹出错误框、退出码 2，不导入也不排队；`meshy-dcc.exe handle-url -- "<合法 import 链接>" --yes` 被参数解析拒绝。
-  - 网站导入默认关闭：不设 `MESHY_DCC_WEBAPP_IMPORT` 时，import 链接报 `import_not_enabled`（launcher 弹错误框），不出现确认卡；gateway 以 `MESHY_DCC_WEBAPP_IMPORT=1` 启动后才走上面的确认流程。
+  - 网站导入开关只管网站：不设 `MESHY_DCC_WEBAPP_IMPORT` 时，`/webapp/v1/import` 报 `import_not_enabled`；import 链接不受这个开关影响，照常出现确认卡，确认后经 `/admin/api/imports/import` 导入。
 - [ ] `meshy-dcc service uninstall` 与 `service status`：
   - 确认 `HKCU\Software\Classes\meshy-dcc` 与 `Run\MeshyDccGateway` 已干净移除，`installed == false`。
 
@@ -218,11 +218,13 @@ python -m http.server 8765 --bind 127.0.0.1 --directory <builds>     # 另一个
 
 - [ ] 打开 `meshy-dcc ui`（`http://127.0.0.1:<端口>/admin`），在 **Settings** 与 **Meshy Library** 页确认未登录状态正常显示，且四种语言（`en` / `zh-CN` / `ja` / `ko`）无截断、无缺失文案。
 - [ ] 网络响应审查：`GET /admin/api/cloud/auth/status`、`GET /admin/api/pending-imports` 在本机返回 200，**不包含** `access_token`、`refresh_token`、`MESHY_API_KEY` 或 `store_path`；从非回环地址访问返回 `403 local_only`。
-- [ ] 若用户允许登录测试账号：点击 **Sign in with Meshy**（PKCE 回环）或运行 `meshy-dcc auth login`，确认页面自动刷新为 **Signed in**，**Meshy Library** 列出云端任务，选择已连接 DCC 实例点击 **Send to <DCC>** 走 `/webapp/v1/import` 完成导入与读回，随后点击 **Sign out** 确认凭据清除。
+- [ ] 若用户允许登录测试账号：点击 **Sign in with Meshy**（PKCE 回环）或运行 `meshy-dcc auth login`，确认页面自动刷新为 **Signed in**，**Meshy Library** 列出云端任务，选择已连接 DCC 实例点击 **Send to <DCC>** 走 `/admin/api/imports/import` 完成导入与读回，随后点击 **Sign out** 确认凭据清除。
 
 ### C. 多宿主 `meshy-import` 与 `/webapp/v1/import` Windows 真机检查表
 
 除继续走第 5 节的 6 步基本验收外，对以下 8 个宿主逐一验证 `capabilities.meshy_import` 声明、`GET /webapp/v1/targets` 发现结果与 `POST /webapp/v1/import`（含 Unicode 文件名与导入读回）：
+
+`/webapp/v1/*` 只由 `meshy-dcc` 或 `meshy-dcc-server` 运行的 gateway 提供；DCC 里由 Python wheel 启动的 gateway 不提供，请求返回 404。检查前先用 `meshy-dcc gateway status` 确认当前 gateway 是常驻 gateway。
 
 | 宿主 | `GET /webapp/v1/targets` 与 `meshy-import` 重点检查项 | 专项回归点 |
 |---|---|---|

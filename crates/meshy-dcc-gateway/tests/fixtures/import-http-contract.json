@@ -1,0 +1,1145 @@
+[
+  {
+    "case": "targets",
+    "method": "GET",
+    "path": "/targets",
+    "status": 200,
+    "response": {
+      "protocol_version": 1,
+      "instances": [
+        {
+          "instance_id": "11111111-1111-4111-8111-111111111111",
+          "instance_short": "11111111",
+          "dcc_type": "blender",
+          "display_name": "Blender-Main",
+          "host_version": "1.0",
+          "adapter_version": "0.1.0",
+          "status": "available",
+          "transport": "core_adapter",
+          "import_contract": {
+            "formats": [
+              "glb",
+              "fbx"
+            ],
+            "accepts_animation": true,
+            "max_file_size_mb": 64,
+            "readback_guaranteed": true,
+            "supports_project_open_options": false
+          }
+        },
+        {
+          "instance_id": "33330000-0000-4000-8000-000000000001",
+          "instance_short": "33330000",
+          "dcc_type": "houdini",
+          "display_name": "Houdini-A",
+          "host_version": "1.0",
+          "adapter_version": "0.1.0",
+          "status": "available",
+          "transport": "core_adapter",
+          "import_contract": {
+            "formats": [
+              "glb",
+              "fbx",
+              "obj"
+            ],
+            "accepts_animation": false,
+            "max_file_size_mb": 1024,
+            "readback_guaranteed": true,
+            "supports_project_open_options": false
+          }
+        },
+        {
+          "instance_id": "33331111-0000-4000-8000-000000000002",
+          "instance_short": "33331111",
+          "dcc_type": "houdini",
+          "display_name": "Houdini-B",
+          "host_version": "1.0",
+          "adapter_version": "0.1.0",
+          "status": "available",
+          "transport": "core_adapter",
+          "import_contract": {
+            "formats": [
+              "glb",
+              "fbx",
+              "obj"
+            ],
+            "accepts_animation": false,
+            "max_file_size_mb": 1024,
+            "readback_guaranteed": true,
+            "supports_project_open_options": false
+          }
+        },
+        {
+          "instance_id": "22222222-2222-4222-8222-222222222222",
+          "instance_short": "22222222",
+          "dcc_type": "substance3d-painter",
+          "display_name": "Painter-Hero",
+          "host_version": "1.0",
+          "adapter_version": "0.1.0",
+          "status": "available",
+          "transport": "core_adapter",
+          "import_contract": {
+            "formats": [
+              "glb",
+              "fbx",
+              "obj"
+            ],
+            "accepts_animation": false,
+            "max_file_size_mb": 1024,
+            "readback_guaranteed": true,
+            "supports_project_open_options": true
+          }
+        }
+      ],
+      "installed_dccs": [
+        {
+          "dcc_type": "maya",
+          "display_name": "Maya",
+          "adapter_version": "0.1.0",
+          "per_project": false,
+          "can_auto_launch": true,
+          "installed": true
+        },
+        {
+          "dcc_type": "unity",
+          "display_name": "Unity",
+          "adapter_version": "0.1.0",
+          "per_project": true,
+          "can_auto_launch": false,
+          "installed": true
+        },
+        {
+          "dcc_type": "zbrush",
+          "display_name": "ZBrush",
+          "adapter_version": "0.1.0",
+          "per_project": false,
+          "can_auto_launch": false,
+          "installed": true
+        },
+        {
+          "dcc_type": "testhost",
+          "display_name": "Test Host",
+          "adapter_version": "0.1.0",
+          "per_project": false,
+          "can_auto_launch": true,
+          "installed": true
+        }
+      ],
+      "ui_url": "http://127.0.0.1:19765/admin"
+    }
+  },
+  {
+    "case": "import/not-an-object",
+    "method": "POST",
+    "path": "/import",
+    "request": [],
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "invalid_payload",
+      "message": "request body must be a JSON object"
+    }
+  },
+  {
+    "case": "import/not-json",
+    "method": "POST",
+    "path": "/import",
+    "request": "not json",
+    "status": 400,
+    "response": "Failed to parse the request body as JSON: expected ident at line 1 column 2"
+  },
+  {
+    "case": "import/forbidden-field",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb",
+      "tool_slug": "blender.exec"
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "forbidden_field",
+      "message": "field 'tool_slug' is not permitted on <surface>/import"
+    }
+  },
+  {
+    "case": "import/forbidden-path",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb",
+      "path": "/tmp/a.glb"
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "forbidden_field",
+      "message": "field 'path' is not permitted on <surface>/import"
+    }
+  },
+  {
+    "case": "import/unknown-field",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb",
+      "extra": 1
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "unknown_field",
+      "message": "unknown field 'extra'"
+    }
+  },
+  {
+    "case": "import/missing-dcc",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "format": "glb",
+      "url": "http://127.0.0.1:<cdn>/hero.glb"
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "invalid_dcc_type",
+      "message": "dcc_type is required and must be a valid identifier"
+    }
+  },
+  {
+    "case": "import/bad-dcc",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "Bad Type!",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb"
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "invalid_dcc_type",
+      "message": "dcc_type is required and must be a valid identifier"
+    }
+  },
+  {
+    "case": "import/missing-format",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "http://127.0.0.1:<cdn>/hero.glb"
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "invalid_format",
+      "message": "format is required and must be a valid asset format"
+    }
+  },
+  {
+    "case": "import/bad-format",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "g.lb"
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "invalid_format",
+      "message": "format is required and must be a valid asset format"
+    }
+  },
+  {
+    "case": "import/missing-url",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "format": "glb"
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "missing_url",
+      "message": "url is required"
+    }
+  },
+  {
+    "case": "import/local-path-url",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "/etc/passwd",
+      "format": "glb"
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "invalid_url",
+      "message": "asset URL host or scheme is not allowlisted: local filesystem paths are not accepted"
+    }
+  },
+  {
+    "case": "import/foreign-host",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "https://evil.example/a.glb",
+      "format": "glb"
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "invalid_url",
+      "message": "asset URL host or scheme is not allowlisted: host 'evil.example' is not in the asset allowlist"
+    }
+  },
+  {
+    "case": "import/unparsable-url",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "not a url",
+      "format": "glb"
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "invalid_url",
+      "message": "invalid asset URL: relative URL without a base"
+    }
+  },
+  {
+    "case": "import/long-request-id",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb",
+      "request_id": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "invalid_request_id",
+      "message": "request_id must be 1..=128 printable characters"
+    }
+  },
+  {
+    "case": "import/numeric-request-id",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb",
+      "request_id": 5
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "invalid_request_id",
+      "message": "request_id must be a string"
+    }
+  },
+  {
+    "case": "import/numeric-instance-id",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb",
+      "instance_id": 7
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "invalid_instance_id",
+      "message": "instance_id must be a string"
+    }
+  },
+  {
+    "case": "import/short-instance-id",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb",
+      "instance_id": "abc"
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "invalid_instance_id",
+      "message": "instance_id must be at least 4 characters"
+    }
+  },
+  {
+    "case": "import/traversal-name",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb",
+      "name": "../x"
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "invalid_name",
+      "message": "name must not contain path separators or traversal sequences"
+    }
+  },
+  {
+    "case": "import/numeric-name",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb",
+      "name": 5
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "invalid_name",
+      "message": "name must be a string"
+    }
+  },
+  {
+    "case": "import/bad-animation",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb",
+      "animation": "yes"
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "invalid_animation",
+      "message": "animation must be a boolean"
+    }
+  },
+  {
+    "case": "import/zero-frame-rate",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb",
+      "frame_rate": 0
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "invalid_frame_rate",
+      "message": "frame_rate must be a finite number in (0, 240]"
+    }
+  },
+  {
+    "case": "import/text-frame-rate",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb",
+      "frame_rate": "30"
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "invalid_frame_rate",
+      "message": "frame_rate must be a number"
+    }
+  },
+  {
+    "case": "import/text-sim-ready",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb",
+      "sim_ready": "x"
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "invalid_sim_ready",
+      "message": "sim_ready must be a boolean or object"
+    }
+  },
+  {
+    "case": "import/large-sim-ready",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb",
+      "sim_ready": {
+        "k0": 0,
+        "k1": 1,
+        "k2": 2,
+        "k3": 3,
+        "k4": 4,
+        "k5": 5,
+        "k6": 6,
+        "k7": 7,
+        "k8": 8,
+        "k9": 9,
+        "k10": 10,
+        "k11": 11,
+        "k12": 12,
+        "k13": 13,
+        "k14": 14,
+        "k15": 15,
+        "k16": 16,
+        "k17": 17,
+        "k18": 18,
+        "k19": 19,
+        "k20": 20,
+        "k21": 21,
+        "k22": 22,
+        "k23": 23,
+        "k24": 24,
+        "k25": 25,
+        "k26": 26,
+        "k27": 27,
+        "k28": 28,
+        "k29": 29,
+        "k30": 30,
+        "k31": 31,
+        "k32": 32
+      }
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "invalid_sim_ready",
+      "message": "sim_ready object exceeds maximum allowed size"
+    }
+  },
+  {
+    "case": "import/bad-conflict-policy",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb",
+      "conflict_policy": "maybe"
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "invalid_conflict_policy",
+      "message": "conflict_policy must be 'ask', 'close_and_new', or 'import_resource'"
+    }
+  },
+  {
+    "case": "import/numeric-conflict-policy",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb",
+      "conflict_policy": 1
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "invalid_conflict_policy",
+      "message": "conflict_policy must be a string"
+    }
+  },
+  {
+    "case": "import/bad-auto-launch",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb",
+      "auto_launch_confirmed": "yes"
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "invalid_auto_launch_confirmed",
+      "message": "auto_launch_confirmed must be a boolean"
+    }
+  },
+  {
+    "case": "import/instance-not-found",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb",
+      "instance_id": "ffffffff"
+    },
+    "status": 404,
+    "response": {
+      "status": "error",
+      "code": "instance_not_found",
+      "message": "no live blender instance matches instance_id 'ffffffff'"
+    }
+  },
+  {
+    "case": "import/ambiguous-type",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "houdini",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb"
+    },
+    "status": 409,
+    "response": {
+      "status": "error",
+      "code": "ambiguous_instance",
+      "message": "multiple houdini instances are connected; select an explicit instance_id",
+      "candidates": [
+        {
+          "instance_id": "33330000-0000-4000-8000-000000000001",
+          "instance_short": "33330000",
+          "dcc_type": "houdini",
+          "display_name": "Houdini-A",
+          "host_version": "1.0",
+          "transport": "core_adapter"
+        },
+        {
+          "instance_id": "33331111-0000-4000-8000-000000000002",
+          "instance_short": "33331111",
+          "dcc_type": "houdini",
+          "display_name": "Houdini-B",
+          "host_version": "1.0",
+          "transport": "core_adapter"
+        }
+      ]
+    }
+  },
+  {
+    "case": "import/ambiguous-prefix",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "houdini",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb",
+      "instance_id": "3333"
+    },
+    "status": 409,
+    "response": {
+      "status": "error",
+      "code": "ambiguous_instance",
+      "message": "multiple houdini instances match instance_id prefix '3333'; specify a full instance_id",
+      "candidates": [
+        {
+          "instance_id": "33330000-0000-4000-8000-000000000001",
+          "instance_short": "33330000",
+          "dcc_type": "houdini",
+          "display_name": "Houdini-A",
+          "host_version": "1.0",
+          "transport": "core_adapter"
+        },
+        {
+          "instance_id": "33331111-0000-4000-8000-000000000002",
+          "instance_short": "33331111",
+          "dcc_type": "houdini",
+          "display_name": "Houdini-B",
+          "host_version": "1.0",
+          "transport": "core_adapter"
+        }
+      ]
+    }
+  },
+  {
+    "case": "import/global-host-not-running",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "maya",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "fbx"
+    },
+    "status": 409,
+    "response": {
+      "status": "error",
+      "code": "host_not_running",
+      "message": "Maya is installed but not running; confirm auto-launch to start it",
+      "can_auto_launch": true
+    }
+  },
+  {
+    "case": "import/project-host-not-running",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "unity",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb"
+    },
+    "status": 409,
+    "response": {
+      "status": "error",
+      "code": "project_host_not_running",
+      "message": "Unity is a per-project host and is not currently running; open the target project first",
+      "per_project": true
+    }
+  },
+  {
+    "case": "import/host-not-launchable",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "zbrush",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb"
+    },
+    "status": 409,
+    "response": {
+      "status": "error",
+      "code": "host_not_running",
+      "message": "ZBrush is installed but not currently running; open it and retry",
+      "can_auto_launch": false
+    }
+  },
+  {
+    "case": "import/adapter-not-installed",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "cinema4d",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb"
+    },
+    "status": 404,
+    "response": {
+      "status": "error",
+      "code": "adapter_not_installed",
+      "message": "no cinema4d adapter is installed or running"
+    }
+  },
+  {
+    "case": "import/ok-accepted",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb",
+      "request_id": "req-ok",
+      "name": "Hero",
+      "animation": true,
+      "frame_rate": 30,
+      "sim_ready": {
+        "mass": 1
+      },
+      "conflict_policy": "import_resource"
+    },
+    "status": 202,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "req-ok",
+      "status": "running",
+      "stage": "downloading"
+    }
+  },
+  {
+    "case": "import/ok-final",
+    "method": "GET",
+    "path": "/jobs/<job>",
+    "status": 200,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "req-ok",
+      "status": "ok",
+      "stage": "completed",
+      "message": "imported",
+      "readback": {
+        "imported_objects": [
+          "Hero"
+        ],
+        "verified": true
+      },
+      "instance_id": "11111111-1111-4111-8111-111111111111",
+      "_adapter_calls": [
+        {
+          "adapter": "blender",
+          "arguments": {
+            "path": "<staging>/Hero.glb",
+            "format": "glb",
+            "name": "Hero",
+            "animation": true,
+            "frame_rate": 30.0,
+            "sim_ready": {
+              "mass": 1
+            },
+            "conflict_policy": "import_resource"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "case": "import/zip-accepted",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "http://127.0.0.1:<cdn>/bundle.zip",
+      "format": "fbx",
+      "request_id": "req-zip",
+      "instance_id": "11111111",
+      "name": "Bundle"
+    },
+    "status": 202,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "req-zip",
+      "status": "running",
+      "stage": "downloading"
+    }
+  },
+  {
+    "case": "import/zip-final",
+    "method": "GET",
+    "path": "/jobs/<job>",
+    "status": 200,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "req-zip",
+      "status": "ok",
+      "stage": "completed",
+      "message": "imported",
+      "readback": {
+        "imported_objects": [
+          "Bundle"
+        ],
+        "verified": true
+      },
+      "instance_id": "11111111-1111-4111-8111-111111111111",
+      "_adapter_calls": [
+        {
+          "adapter": "blender",
+          "arguments": {
+            "path": "<staging>/extracted/model.fbx",
+            "format": "fbx",
+            "name": "Bundle",
+            "texture_dir": "<staging>/extracted/textures",
+            "conflict_policy": "ask"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "case": "import/adapter-error-accepted",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb",
+      "request_id": "req-broken",
+      "name": "Broken"
+    },
+    "status": 202,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "req-broken",
+      "status": "running",
+      "stage": "downloading"
+    }
+  },
+  {
+    "case": "import/adapter-error-final",
+    "method": "GET",
+    "path": "/jobs/<job>",
+    "status": 200,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "req-broken",
+      "status": "error",
+      "stage": "importing",
+      "code": "import_failed_test",
+      "message": "mock adapter refused the asset",
+      "instance_id": "11111111-1111-4111-8111-111111111111",
+      "_adapter_calls": [
+        {
+          "adapter": "blender",
+          "arguments": {
+            "path": "<staging>/Broken.glb",
+            "format": "glb",
+            "name": "Broken",
+            "conflict_policy": "ask"
+          }
+        }
+      ],
+      "retryable": false
+    }
+  },
+  {
+    "case": "import/download-error-accepted",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "http://127.0.0.1:<cdn>/missing.glb",
+      "format": "glb",
+      "request_id": "req-missing"
+    },
+    "status": 202,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "req-missing",
+      "status": "running",
+      "stage": "downloading"
+    }
+  },
+  {
+    "case": "import/download-error-final",
+    "method": "GET",
+    "path": "/jobs/<job>",
+    "status": 200,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "req-missing",
+      "status": "error",
+      "stage": "downloading",
+      "code": "download_failed",
+      "message": "asset download failed: CDN returned HTTP 404 Not Found",
+      "instance_id": "11111111-1111-4111-8111-111111111111",
+      "_adapter_calls": [],
+      "retryable": true
+    }
+  },
+  {
+    "case": "import/launch-accepted",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "testhost",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb",
+      "request_id": "req-launch",
+      "auto_launch_confirmed": true
+    },
+    "status": 202,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "req-launch",
+      "status": "running",
+      "stage": "launching_host"
+    }
+  },
+  {
+    "case": "import/launch-final",
+    "method": "GET",
+    "path": "/jobs/<job>",
+    "status": 200,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "req-launch",
+      "status": "error",
+      "stage": "launching_host",
+      "code": "launch_failed",
+      "message": "no auto-launch template is declared in the catalog for 'testhost'",
+      "_adapter_calls": [],
+      "retryable": false
+    }
+  },
+  {
+    "case": "import/needs-action-accepted",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "substance3d-painter",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb",
+      "request_id": "req-painter",
+      "name": "HeroPaint"
+    },
+    "status": 202,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "req-painter",
+      "status": "running",
+      "stage": "downloading"
+    }
+  },
+  {
+    "case": "import/needs-action-final",
+    "method": "GET",
+    "path": "/jobs/<job>",
+    "status": 200,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "req-painter",
+      "status": "needs_action",
+      "stage": "awaiting_resolution",
+      "code": "project_already_open",
+      "message": "A project is open with unsaved changes",
+      "details": {
+        "status": "needs_action",
+        "code": "project_already_open",
+        "message": "A project is open with unsaved changes",
+        "dirty": true,
+        "allowed_policies": [
+          "close_and_new",
+          "import_resource"
+        ]
+      },
+      "instance_id": "22222222-2222-4222-8222-222222222222",
+      "_adapter_calls": [
+        {
+          "adapter": "painter",
+          "arguments": {
+            "path": "<staging>/HeroPaint.glb",
+            "format": "glb",
+            "name": "HeroPaint",
+            "conflict_policy": "ask"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "case": "resolve/ask-policy",
+    "method": "POST",
+    "path": "/jobs/<job>/resolve",
+    "request": {
+      "conflict_policy": "ask"
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "invalid_conflict_policy",
+      "message": "conflict_policy must be 'close_and_new' or 'import_resource'"
+    }
+  },
+  {
+    "case": "resolve/unknown-field",
+    "method": "POST",
+    "path": "/jobs/<job>/resolve",
+    "request": {
+      "conflict_policy": "close_and_new",
+      "x": 1
+    },
+    "status": 422,
+    "response": "Failed to deserialize the JSON body into the target type: x: unknown field `x`, expected `conflict_policy` at line 1 column 38"
+  },
+  {
+    "case": "resolve/accepted",
+    "method": "POST",
+    "path": "/jobs/<job>/resolve",
+    "request": {
+      "conflict_policy": "close_and_new"
+    },
+    "status": 202,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "req-painter",
+      "status": "running",
+      "stage": "importing"
+    }
+  },
+  {
+    "case": "resolve/final",
+    "method": "GET",
+    "path": "/jobs/<job>",
+    "status": 200,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "req-painter",
+      "status": "ok",
+      "stage": "completed",
+      "readback": {
+        "texture_sets": [
+          "Material_01"
+        ],
+        "dirty": false
+      },
+      "instance_id": "22222222-2222-4222-8222-222222222222",
+      "_adapter_calls": [
+        {
+          "adapter": "painter",
+          "arguments": {
+            "path": "<staging>/HeroPaint.glb",
+            "format": "glb",
+            "name": "HeroPaint",
+            "conflict_policy": "close_and_new"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "case": "resolve/not-awaiting",
+    "method": "POST",
+    "path": "/jobs/<job>/resolve",
+    "request": {
+      "conflict_policy": "import_resource"
+    },
+    "status": 409,
+    "response": {
+      "status": "error",
+      "code": "job_not_awaiting_action",
+      "message": "job '<job>' is not awaiting conflict resolution"
+    }
+  },
+  {
+    "case": "jobs/unknown",
+    "method": "GET",
+    "path": "/jobs/job-unknown",
+    "status": 404,
+    "response": {
+      "status": "error",
+      "code": "job_not_found",
+      "message": "job 'job-unknown' was not found"
+    }
+  },
+  {
+    "case": "resolve/unknown-job",
+    "method": "POST",
+    "path": "/jobs/job-unknown/resolve",
+    "request": {
+      "conflict_policy": "close_and_new"
+    },
+    "status": 404,
+    "response": {
+      "status": "error",
+      "code": "job_not_found",
+      "message": "job 'job-unknown' was not found"
+    }
+  }
+]

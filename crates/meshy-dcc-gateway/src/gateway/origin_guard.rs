@@ -62,7 +62,9 @@ pub(crate) fn is_loopback_authority(authority: &str) -> bool {
     is_loopback_name(&host_name(authority))
 }
 
-pub(crate) fn host_allowed(authority: &str) -> bool {
+/// Whether `authority` (`host[:port]`) may name this gateway: an IP literal, a
+/// loopback name, or a host listed in `MESHY_DCC_GATEWAY_ALLOWED_HOSTS`.
+pub fn host_allowed(authority: &str) -> bool {
     let host = host_name(authority);
     host.parse::<IpAddr>().is_ok() || is_loopback_name(&host) || listed(ALLOWED_HOSTS_ENV, &host)
 }

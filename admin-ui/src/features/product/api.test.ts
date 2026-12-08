@@ -1,7 +1,16 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { API_BASE } from '../../admin-ui-core';
 import { auditI18nNamespaces } from '../../i18n';
-import { cloudSessionUsable, extractLibraryItems, waitForVersion } from './api';
+import {
+  cloudSessionUsable,
+  extractLibraryItems,
+  fetchImportJob,
+  fetchImportTargets,
+  resolveImportJob,
+  submitImport,
+  waitForVersion,
+} from './api';
 
 describe('waitForVersion', () => {
   it('keeps polling through a restart until the new version answers', async () => {
@@ -76,5 +85,36 @@ describe('cloudSessionUsable', () => {
     expect(cloudSessionUsable(undefined)).toBe(false);
     expect(cloudSessionUsable({ signed_in: false, expired: false, has_refresh_token: false })).toBe(false);
     expect(cloudSessionUsable({ signed_in: true, expired: true, has_refresh_token: false })).toBe(false);
+  });
+});
+
+describe('imports', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("go through the gateway's own import routes, not the website's", async () => {
+    const calls: Array<{ url: string; method: string }> = [];
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      calls.push({ url, method: init?.method ?? 'GET' });
+      const body = url.endsWith('/targets')
+        ? { protocol_version: 1, instances: [], installed_dccs: [] }
+        : { job_id: 'job-1', request_id: 'req-1', status: 'running', stage: 'downloading' };
+      return new Response(JSON.stringify(body), {
+        status: url.endsWith('/import') || url.endsWith('/resolve') ? 202 : 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    await fetchImportTargets();
+    await submitImport({ dcc_type: 'blender', url: 'https://assets.meshy.ai/models/1/a.glb', format: 'glb' });
+    await fetchImportJob('job-1');
+    await resolveImportJob('job-1', 'close_and_new');
+
+    expect(calls).toEqual([
+      { url: `${API_BASE}/imports/targets`, method: 'GET' },
+      { url: `${API_BASE}/imports/import`, method: 'POST' },
+      { url: `${API_BASE}/imports/jobs/job-1`, method: 'GET' },
+      { url: `${API_BASE}/imports/jobs/job-1/resolve`, method: 'POST' },
+    ]);
+    expect(calls.some(({ url }) => url.includes('/webapp/'))).toBe(false);
   });
 });

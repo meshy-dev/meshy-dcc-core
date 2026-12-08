@@ -31,7 +31,9 @@ meshy-dcc-telemetry = { workspace = true, optional = true }
 meshy-dcc-skill-rest = { workspace = true }
 meshy-dcc-skills = { path = "../meshy-dcc-skills", default-features = false }
 meshy-dcc-catalog = { workspace = true }
-meshy-dcc-cloud = { workspace = true }
+# Only with the `import` feature, which `admin` turns on: asset download,
+# archive staging and the shared import parameter checks.
+meshy-dcc-cloud = { path = "../meshy-dcc-cloud", default-features = false, optional = true }
 meshy-dcc-marketplace = { workspace = true }
 meshy-dcc-updater = { workspace = true }
 meshy-dcc-workflow = { workspace = true }
@@ -47,8 +49,8 @@ base64 = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 url = "2.5"
-# Deflate backend for zip: flate2's default (miniz_oxide).
-zip = { version = "9.5", default-features = false, features = ["deflate-flate2"] }
+# Builds the zip archive of the import contract fixture (`test-support`).
+zip = { version = "9.5", default-features = false, features = ["deflate-flate2"], optional = true }
 toon-format = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
@@ -89,7 +91,12 @@ workspace-hack = { version = "0.1", path = "../workspace-hack" }
 # (opentelemetry / opentelemetry_sdk / opentelemetry-stdout) still compiles via
 # `meshy-dcc-telemetry`; opt-in gating of the OTel stack is a separate follow-up.
 default = []
-admin = ["meshy-dcc-gateway-admin/embed"]
+admin = ["meshy-dcc-gateway-admin/embed", "import"]
+# The import service (`gateway::import`): Meshy CDN download, archive staging
+# and import jobs on live DCC instances. The management API needs it.
+import = ["dep:meshy-dcc-cloud", "meshy-dcc-cloud/asset-transfer"]
+# Test helpers for other crates: the import routes' contract fixture.
+test-support = ["import", "meshy-dcc-cloud/test-support", "dep:zip"]
 admin-persist-sqlite = ["admin", "meshy-dcc-gateway-admin/persist-sqlite"]
 telemetry = ["dep:meshy-dcc-telemetry", "dep:opentelemetry"]
 prometheus = ["telemetry", "meshy-dcc-telemetry/prometheus", "dep:prometheus"]
@@ -105,6 +112,8 @@ criterion = { version = "0.8", features = ["html_reports"] }
 tower = { workspace = true, features = ["util"] }
 proptest = "1.5"
 meshy-dcc-test-utils = { workspace = true }
+meshy-dcc-cloud = { path = "../meshy-dcc-cloud", default-features = false, features = ["test-support"] }
+zip = { version = "9.5", default-features = false, features = ["deflate-flate2"] }
 
 [[bench]]
 name = "search_bench"

@@ -14,7 +14,7 @@ const keys = {
   cloudAuth: ['product', 'cloud', 'auth'] as const,
   cloudLibrary: (kind: string, filter: string, page: number) =>
     ['product', 'cloud', 'library', kind, filter, page] as const,
-  webappTargets: ['product', 'webapp', 'targets'] as const,
+  importTargets: ['product', 'imports', 'targets'] as const,
   pendingImports: ['product', 'pending-imports'] as const,
 };
 
@@ -296,7 +296,7 @@ export type CloudLibraryItem = {
   formats: string[];
 };
 
-export type WebappTarget = {
+export type ImportTarget = {
   instance_id: string;
   instance_short: string;
   dcc_type: string;
@@ -304,7 +304,7 @@ export type WebappTarget = {
   host_version?: string | null;
   adapter_version?: string | null;
   status: string;
-  transport: 'core_adapter' | 'legacy_plugin';
+  transport: 'core_adapter';
   import_contract: {
     formats: string[];
     accepts_animation: boolean;
@@ -323,13 +323,13 @@ export type InstalledDccInfo = {
   installed: boolean;
 };
 
-export type WebappTargetsResponse = {
+export type ImportTargetsResponse = {
   protocol_version: number;
-  instances: WebappTarget[];
+  instances: ImportTarget[];
   installed_dccs: InstalledDccInfo[];
 };
 
-export type WebappCandidateInstance = {
+export type ImportCandidateInstance = {
   instance_id: string;
   instance_short: string;
   dcc_type: string;
@@ -338,7 +338,7 @@ export type WebappCandidateInstance = {
   transport: string;
 };
 
-export type WebappImportPayload = {
+export type ImportPayload = {
   request_id?: string;
   dcc_type: string;
   instance_id?: string;
@@ -352,23 +352,23 @@ export type WebappImportPayload = {
   auto_launch_confirmed?: boolean;
 };
 
-export type WebappImportAccepted = {
+export type ImportAccepted = {
   job_id: string;
   request_id: string;
   status: 'running' | 'needs_action' | 'ok' | 'error';
   stage: string;
 };
 
-export type WebappConflictError = {
+export type ImportConflictError = {
   status: 'error';
   code: string;
   message: string;
-  candidates?: WebappCandidateInstance[];
+  candidates?: ImportCandidateInstance[];
   can_auto_launch?: boolean;
   per_project?: boolean;
 };
 
-export type WebappJobStatus = {
+export type ImportJobStatus = {
   job_id: string;
   request_id: string;
   status: 'running' | 'needs_action' | 'ok' | 'error';
@@ -528,68 +528,77 @@ export async function resolveCloudDownload(body: {
   return postJson('/cloud/library/resolve-download', body, 30_000);
 }
 
-export function useWebappTargets(enabled = true) {
+/**
+ * The gateway's import routes for this page (`/admin/api/imports/*`). They
+ * answer only this page on this computer and work whether or not imports from
+ * the Meshy website are turned on.
+ */
+const IMPORTS_PATH = '/imports';
+
+export async function fetchImportTargets(): Promise<ImportTargetsResponse> {
+  const path = `${IMPORTS_PATH}/targets`;
+  const res = await fetch(`${API_BASE}${path}`, { signal: AbortSignal.timeout(10_000) });
+  return adminJsonResponse<ImportTargetsResponse>(res, path);
+}
+
+export function useImportTargets(enabled = true) {
   return useQuery({
-    queryKey: keys.webappTargets,
-    queryFn: async () => {
-      const path = '/webapp/v1/targets';
-      const res = await fetch(gatewayRootUrl(path), { signal: AbortSignal.timeout(10_000) });
-      return adminJsonResponse<WebappTargetsResponse>(res, path);
-    },
+    queryKey: keys.importTargets,
+    queryFn: fetchImportTargets,
     enabled,
     refetchInterval: enabled ? 5_000 : false,
   });
 }
 
-export async function submitWebappImport(
-  payload: WebappImportPayload,
-): Promise<{ accepted: WebappImportAccepted } | { conflict: WebappConflictError }> {
-  const path = '/webapp/v1/import';
-  const res = await fetch(gatewayRootUrl(path), {
+export async function submitImport(
+  payload: ImportPayload,
+): Promise<{ accepted: ImportAccepted } | { conflict: ImportConflictError }> {
+  const path = `${IMPORTS_PATH}/import`;
+  const res = await fetch(`${API_BASE}${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(30_000),
   });
   if (res.status === 409) {
-    const conflict = (await res.json()) as WebappConflictError;
+    const conflict = (await res.json()) as ImportConflictError;
     return { conflict };
   }
-  const accepted = await adminJsonResponse<WebappImportAccepted>(res, path);
+  const accepted = await adminJsonResponse<ImportAccepted>(res, path);
   return { accepted };
 }
 
-export async function fetchWebappJob(jobId: string): Promise<WebappJobStatus> {
-  const path = `/webapp/v1/jobs/${encodeURIComponent(jobId)}`;
-  const res = await fetch(gatewayRootUrl(path), {
+export async function fetchImportJob(jobId: string): Promise<ImportJobStatus> {
+  const path = `${IMPORTS_PATH}/jobs/${encodeURIComponent(jobId)}`;
+  const res = await fetch(`${API_BASE}${path}`, {
     headers: { Accept: 'application/json' },
     signal: AbortSignal.timeout(15_000),
   });
-  return adminJsonResponse<WebappJobStatus>(res, path);
+  return adminJsonResponse<ImportJobStatus>(res, path);
 }
 
-export async function resolveWebappJob(
+export async function resolveImportJob(
   jobId: string,
   conflictPolicy: 'close_and_new' | 'import_resource',
-): Promise<WebappImportAccepted> {
-  const path = `/webapp/v1/jobs/${encodeURIComponent(jobId)}/resolve`;
-  const res = await fetch(gatewayRootUrl(path), {
+): Promise<ImportAccepted> {
+  const path = `${IMPORTS_PATH}/jobs/${encodeURIComponent(jobId)}/resolve`;
+  const res = await fetch(`${API_BASE}${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify({ conflict_policy: conflictPolicy }),
     signal: AbortSignal.timeout(30_000),
   });
-  return adminJsonResponse<WebappImportAccepted>(res, path);
+  return adminJsonResponse<ImportAccepted>(res, path);
 }
 
-export async function pollWebappJobUntilSettled(
+export async function pollImportJobUntilSettled(
   jobId: string,
-  onProgress?: (job: WebappJobStatus) => void,
+  onProgress?: (job: ImportJobStatus) => void,
   timeoutMs = 180_000,
-): Promise<WebappJobStatus> {
+): Promise<ImportJobStatus> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const job = await fetchWebappJob(jobId);
+    const job = await fetchImportJob(jobId);
     onProgress?.(job);
     if (job.status !== 'running') {
       return job;
@@ -617,7 +626,7 @@ export function useConfirmPendingImport() {
       auto_launch_confirmed?: boolean;
       mark_confirmed?: boolean;
     }) =>
-      postJson<{ ok: boolean; id: string; import_request: WebappImportPayload }>(
+      postJson<{ ok: boolean; id: string; import_request: ImportPayload }>(
         `/pending-imports/${encodeURIComponent(body.id)}/confirm`,
         {
           instance_id: body.instance_id,

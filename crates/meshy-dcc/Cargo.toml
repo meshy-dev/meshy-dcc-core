@@ -22,6 +22,7 @@ meshy-dcc-cloud.workspace = true
 meshy-dcc-attestation.workspace = true
 meshy-dcc-gateway.workspace = true
 meshy-dcc-gateway-ensure.workspace = true
+meshy-dcc-webapp-bridge = { workspace = true, optional = true }
 meshy-dcc-paths.workspace = true
 meshy-dcc-jsonrpc.workspace = true
 meshy-dcc-logging.workspace = true
@@ -51,6 +52,12 @@ url = "2.5.8"
 uuid.workspace = true
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
 zip = { version = "9.5", default-features = false, features = ["deflate-flate2"] }
+
+[features]
+default = ["webapp-import"]
+# Serve the Meshy website's Send To entry point (`/webapp/v1`) on the
+# gateways this CLI runs.
+webapp-import = ["dep:meshy-dcc-webapp-bridge"]
 
 [dev-dependencies]
 axum = { workspace = true, features = ["http1", "tokio"] }

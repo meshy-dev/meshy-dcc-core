@@ -1,0 +1,82 @@
+[
+  {
+    "case": "on/status",
+    "method": "GET",
+    "path": "/status",
+    "status": 200,
+    "response": {
+      "protocol_version": 1,
+      "core_version": "0.2.4",
+      "service_mode": "daemon",
+      "legacy_bridge_compat": false,
+      "port_conflict_fallback": false,
+      "import_enabled": true,
+      "ui_url": "http://127.0.0.1:19765/admin"
+    }
+  },
+  {
+    "case": "off/status",
+    "method": "GET",
+    "path": "/status",
+    "status": 200,
+    "response": {
+      "protocol_version": 1,
+      "core_version": "0.2.4",
+      "service_mode": "daemon",
+      "legacy_bridge_compat": false,
+      "port_conflict_fallback": false,
+      "import_enabled": false,
+      "ui_url": "http://127.0.0.1:19765/admin"
+    }
+  },
+  {
+    "case": "off/import",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "http://127.0.0.1:<cdn>/hero.glb",
+      "format": "glb"
+    },
+    "status": 403,
+    "response": {
+      "status": "error",
+      "code": "import_not_enabled",
+      "message": "Importing from the Meshy website is turned off in this version of Meshy DCC. To turn it on, start the gateway with MESHY_DCC_WEBAPP_IMPORT=1."
+    }
+  },
+  {
+    "case": "off/resolve",
+    "method": "POST",
+    "path": "/jobs/job-unknown/resolve",
+    "request": {
+      "conflict_policy": "close_and_new"
+    },
+    "status": 403,
+    "response": {
+      "status": "error",
+      "code": "import_not_enabled",
+      "message": "Importing from the Meshy website is turned off in this version of Meshy DCC. To turn it on, start the gateway with MESHY_DCC_WEBAPP_IMPORT=1."
+    }
+  },
+  {
+    "case": "off/jobs",
+    "method": "GET",
+    "path": "/jobs/job-unknown",
+    "status": 404,
+    "response": {
+      "status": "error",
+      "code": "job_not_found",
+      "message": "job 'job-unknown' was not found"
+    }
+  },
+  {
+    "case": "off/targets-instance-count",
+    "method": "GET",
+    "path": "/targets",
+    "status": 200,
+    "response": {
+      "instances": 4
+    }
+  }
+]

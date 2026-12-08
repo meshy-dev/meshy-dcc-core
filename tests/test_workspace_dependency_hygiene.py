@@ -21,12 +21,25 @@ _SHARED_THIRD_PARTY = {
 }
 _DEFAULT_FEATURE_EXCEPTIONS = {
     ("meshy-dcc", "meshy-dcc-sidecar"),
+    ("meshy-dcc-gateway", "meshy-dcc-cloud"),
     ("meshy-dcc-gateway", "meshy-dcc-db"),
     ("meshy-dcc-gateway", "meshy-dcc-skills"),
     ("meshy-dcc-gateway-admin", "meshy-dcc-db"),
     ("meshy-dcc-server", "meshy-dcc-http"),
     ("meshy-dcc-server", "meshy-dcc-sidecar"),
 }
+_WEBAPP_BRIDGE = "meshy-dcc-webapp-bridge"
+# Only the CLI and the server binary serve the Meshy website's `/webapp/v1`
+# entry point; each registers it once at startup. Libraries, the Python wheel
+# included, never depend on it.
+_WEBAPP_BRIDGE_USERS = {"meshy-dcc", "meshy-dcc-server"}
+_WEBAPP_BRIDGE_REGISTRATIONS = {"crates/meshy-dcc/src/main.rs", "crates/meshy-dcc-server/src/main.rs"}
+# A dependency line, a renamed dependency, or a `[dependencies.<name>]` table.
+_WEBAPP_BRIDGE_DEPENDENCY = re.compile(
+    rf"^(?:{_WEBAPP_BRIDGE}\s*=|[a-z0-9_-]+\s*=\s*\{{[^\n]*package\s*=\s*\"{_WEBAPP_BRIDGE}\""
+    rf"|\[(?:target\.[^\]]+\.)?(?:dev-|build-)?dependencies\.{_WEBAPP_BRIDGE}\])",
+    re.MULTILINE,
+)
 
 
 def _workspace_dependency_names() -> set[str]:
@@ -77,3 +90,25 @@ def test_removed_manifest_noops_do_not_return() -> None:
 
     server_manifest = (_ROOT / "crates/meshy-dcc-server/Cargo.toml").read_text(encoding="utf-8")
     assert not re.search(r"^tunnel-agent\s*=", server_manifest, re.MULTILINE)
+
+
+def test_only_the_binaries_depend_on_the_webapp_bridge() -> None:
+    root_manifest = _ROOT / "Cargo.toml"
+    users = set()
+    for manifest in [root_manifest, *(_ROOT / "crates").glob("meshy-dcc*/Cargo.toml")]:
+        text = manifest.read_text(encoding="utf-8")
+        if manifest == root_manifest:
+            # The workspace dependency table declares the crate for members to use.
+            table = text.split("[workspace.dependencies]", 1)[1].split("[workspace.lints", 1)[0]
+            text = text.replace(table, "")
+        if _WEBAPP_BRIDGE_DEPENDENCY.search(text):
+            users.add(_INTERNAL_NAME.search(text).group(1))
+    assert users == _WEBAPP_BRIDGE_USERS
+
+    bridge_dir = _ROOT / "crates" / _WEBAPP_BRIDGE
+    referencing = {
+        source.relative_to(_ROOT).as_posix()
+        for source in (_ROOT / "crates").glob("*/src/**/*.rs")
+        if bridge_dir not in source.parents and "meshy_dcc_webapp_bridge" in source.read_text(encoding="utf-8")
+    }
+    assert referencing == _WEBAPP_BRIDGE_REGISTRATIONS

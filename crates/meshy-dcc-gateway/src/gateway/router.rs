@@ -57,20 +57,6 @@ use super::state::GatewayState;
 /// - `GET  /admin/api/*`        — JSON API endpoints
 pub fn build_gateway_router(mut state: GatewayState) -> Router {
     state.debug_routes_enabled = false;
-    let webapp_state = super::webapp::WebappState::from_gateway(state.clone());
-    build_gateway_router_with_webapp(state, webapp_state)
-}
-
-/// Build the gateway router with an explicit [`super::webapp::WebappState`]
-/// while preserving strict origin isolation between core routes and `/webapp/v1/*`.
-pub fn build_gateway_router_with_webapp(
-    mut state: GatewayState,
-    webapp_state: super::webapp::WebappState,
-) -> Router {
-    state.debug_routes_enabled = false;
-    state.import_activity.jobs = webapp_state
-        .import_enabled
-        .then(|| webapp_state.jobs.clone());
     let ingress = state.ingress.clone();
     let body_max_bytes = ingress.limits().body_max_bytes;
     let rate_limit_enabled = ingress.limits().rate_limit_per_minute_per_ip > 0;
@@ -86,20 +72,8 @@ pub fn build_gateway_router_with_webapp(
             rate_limit_middleware,
         ));
     }
-    let core_router = r
-        .layer(middleware::from_fn(origin_guard))
-        .layer(cors_layer());
-
-    let mut webapp_router = super::webapp::build_webapp_subrouter(webapp_state, body_max_bytes);
-    if rate_limit_enabled {
-        webapp_router = webapp_router.layer(middleware::from_fn_with_state(
-            ingress,
-            rate_limit_middleware,
-        ));
-    }
-
-    core_router
-        .nest("/webapp/v1", webapp_router)
+    r.layer(middleware::from_fn(origin_guard))
+        .layer(cors_layer())
         .layer(TraceLayer::new_for_http())
 }
 
@@ -107,24 +81,28 @@ pub fn build_gateway_router_with_webapp(
 ///
 /// When `admin_state` is `Some`, the admin routes are mounted at `admin_path`.
 /// This is called from `start_gateway_tasks` when `admin_enabled = true` and
-/// the `admin` feature is compiled in.
+/// the `admin` feature is compiled in. Loopback extensions are not part of
+/// this router; see [`super::extension::mount_loopback_extensions`].
 pub fn build_gateway_router_with_admin(
     state: GatewayState,
     #[cfg(feature = "admin")] admin_state: Option<super::admin::state::AdminState>,
     #[cfg(feature = "admin")] admin_path: &str,
 ) -> Router {
+    #[cfg_attr(not(feature = "admin"), allow(unused_mut))]
     let mut state = state;
     #[cfg(feature = "admin")]
     {
         state.debug_routes_enabled = admin_state.is_some();
-        state.import_activity.pending = admin_state
-            .as_ref()
-            .map(|admin| admin.pending_imports.clone());
+        if let Some(admin) = admin_state.as_ref() {
+            let pending = admin.pending_imports.clone();
+            state
+                .ingress
+                .register_activity_probe(std::sync::Arc::new(move || pending.has_unconfirmed()));
+            state
+                .ingress
+                .register_activity_probe(admin.imports().activity_probe());
+        }
     }
-    let webapp_state = super::webapp::WebappState::from_gateway(state.clone());
-    state.import_activity.jobs = webapp_state
-        .import_enabled
-        .then(|| webapp_state.jobs.clone());
     let ingress = state.ingress.clone();
     let body_max_bytes = ingress.limits().body_max_bytes;
     let rate_limit_enabled = ingress.limits().rate_limit_per_minute_per_ip > 0;
@@ -173,45 +151,10 @@ pub fn build_gateway_router_with_admin(
         router
     };
 
-    let core_router = router
+    router
         .layer(middleware::from_fn(origin_guard))
-        .layer(cors_layer());
-
-    let mut webapp_router = super::webapp::build_webapp_subrouter(webapp_state, body_max_bytes);
-    if rate_limit_enabled {
-        webapp_router = webapp_router.layer(middleware::from_fn_with_state(
-            ingress,
-            rate_limit_middleware,
-        ));
-    }
-
-    core_router
-        .nest("/webapp/v1", webapp_router)
+        .layer(cors_layer())
         .layer(TraceLayer::new_for_http())
-}
-
-/// The router for the remote (LAN) listener: everything but `/webapp/v1`.
-///
-/// The website Send To surface is for the Meshy website in the browser on this
-/// computer. It answers only on the loopback listener, so a LAN listener never
-/// lets another device download into or launch apps on this one.
-pub fn without_webapp_routes(router: Router) -> Router {
-    router.layer(middleware::from_fn(hide_webapp_routes))
-}
-
-async fn hide_webapp_routes(
-    req: axum::extract::Request,
-    next: middleware::Next,
-) -> axum::response::Response {
-    let is_webapp = |path: &str| path == "/webapp/v1" || path.starts_with("/webapp/v1/");
-    let matched = req
-        .extensions()
-        .get::<axum::extract::MatchedPath>()
-        .is_some_and(|matched| is_webapp(matched.as_str()));
-    if matched || is_webapp(req.uri().path()) {
-        return axum::response::IntoResponse::into_response(axum::http::StatusCode::NOT_FOUND);
-    }
-    next.run(req).await
 }
 
 fn build_base_router(state: GatewayState) -> Router {

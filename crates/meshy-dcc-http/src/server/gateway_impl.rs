@@ -14,7 +14,6 @@ pub(crate) async fn start_gateway_runner(
     if config.gateway.gateway_port == 0 {
         return None;
     }
-
     let gateway_config = GatewayConfig {
         host: config.server.host.to_string(),
         gateway_port: config.gateway.gateway_port,

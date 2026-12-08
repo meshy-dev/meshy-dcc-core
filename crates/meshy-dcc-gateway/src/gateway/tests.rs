@@ -390,8 +390,43 @@ async fn wait_gateway_sentinel_version(runner: &GatewayRunner, expected: &str, t
     }
 }
 
+/// Answers `GET <prefix>/ping`; registered only by the listener test below.
+struct PingExtension;
+
+const PING_EXTENSION_PREFIX: &str = "/loopback-extension-test";
+
+/// Registers a test extension and unregisters it when dropped, so other tests
+/// in this process start gateways without it. Each test extension has its own
+/// prefix.
+struct ExtensionRegistration(String);
+
+impl ExtensionRegistration {
+    fn register(extension: impl crate::gateway::extension::LoopbackExtension + 'static) -> Self {
+        let prefix = extension.mount_prefix().to_string();
+        crate::gateway::extension::register_loopback_extension(std::sync::Arc::new(extension));
+        Self(prefix)
+    }
+}
+
+impl Drop for ExtensionRegistration {
+    fn drop(&mut self) {
+        crate::gateway::extension::unregister_loopback_extension(&self.0);
+    }
+}
+
+impl crate::gateway::extension::LoopbackExtension for PingExtension {
+    fn mount_prefix(&self) -> &str {
+        PING_EXTENSION_PREFIX
+    }
+
+    fn router(&self, _context: &crate::gateway::extension::ExtensionContext) -> axum::Router {
+        axum::Router::new().route("/ping", axum::routing::get(|| async { "pong" }))
+    }
+}
+
 #[tokio::test]
 async fn test_gateway_winner_serves_optional_remote_listener() {
+    let _ping = ExtensionRegistration::register(PingExtension);
     let dir = tempfile::tempdir().unwrap();
     let gw_port = ephemeral_port();
     let remote_port = ephemeral_port();
@@ -413,19 +448,96 @@ async fn test_gateway_winner_serves_optional_remote_listener() {
         .await
         .expect("remote gateway listener should accept connections");
     assert!(resp.status().is_success());
-    // The website routes are served on the local listener only.
-    let local = reqwest::get(format!("http://127.0.0.1:{gw_port}/webapp/v1/status"))
-        .await
-        .unwrap();
-    assert_ne!(local.status(), reqwest::StatusCode::NOT_FOUND);
-    let remote = reqwest::get(format!("http://127.0.0.1:{remote_port}/webapp/v1/status"))
-        .await
-        .unwrap();
+    // Loopback extensions are served on the local listener only.
+    let local = reqwest::get(format!(
+        "http://127.0.0.1:{gw_port}/loopback-extension-test/ping"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(local.status(), reqwest::StatusCode::OK);
+    assert_eq!(local.text().await.unwrap(), "pong");
+    let remote = reqwest::get(format!(
+        "http://127.0.0.1:{remote_port}/loopback-extension-test/ping"
+    ))
+    .await
+    .unwrap();
     assert_eq!(remote.status(), reqwest::StatusCode::NOT_FOUND);
 
     if let Some(abort) = outcome.gateway_abort {
         abort.abort();
     }
+}
+
+/// Answers `GET <prefix>/middleware` with the middleware chain of the gateway
+/// state it was mounted with; registered only by the test below.
+#[cfg(feature = "admin")]
+struct MiddlewareExtension;
+
+#[cfg(feature = "admin")]
+const MIDDLEWARE_EXTENSION_PREFIX: &str = "/loopback-extension-middleware-test";
+
+#[cfg(feature = "admin")]
+impl crate::gateway::extension::LoopbackExtension for MiddlewareExtension {
+    fn mount_prefix(&self) -> &str {
+        MIDDLEWARE_EXTENSION_PREFIX
+    }
+
+    fn router(&self, context: &crate::gateway::extension::ExtensionContext) -> axum::Router {
+        let snapshot = serde_json::to_value(context.middleware_chain().governance_snapshot())
+            .expect("middleware snapshot serializes");
+        axum::Router::new().route(
+            "/middleware",
+            axum::routing::get(move || async move { axum::Json(snapshot) }),
+        )
+    }
+}
+
+/// Extensions get the gateway state the admin UI's router serves, with the
+/// admin call-history middleware (`AuditMiddleware`) already in its chain,
+/// not a copy taken before it was added.
+#[cfg(feature = "admin")]
+#[tokio::test]
+async fn test_loopback_extensions_share_the_gateway_middleware_chain() {
+    let _extension = ExtensionRegistration::register(MiddlewareExtension);
+    let dir = tempfile::tempdir().unwrap();
+    let gw_port = ephemeral_port();
+    let cfg = GatewayConfig {
+        host: "127.0.0.1".to_string(),
+        gateway_port: gw_port,
+        heartbeat_secs: 0,
+        registry_dir: Some(dir.path().to_path_buf()),
+        admin_enabled: true,
+        ..GatewayConfig::default()
+    };
+    let runner = GatewayRunner::new(cfg).unwrap();
+    let outcome = runner.run_election().await.unwrap();
+    assert!(outcome.is_gateway, "free local port must win election");
+
+    let get = |path: String| async move {
+        let response = reqwest::get(format!("http://127.0.0.1:{gw_port}{path}"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK, "{path}");
+        response.json::<serde_json::Value>().await.unwrap()
+    };
+    let seen_by_extension = get(format!("{MIDDLEWARE_EXTENSION_PREFIX}/middleware")).await;
+    let governance = get("/admin/api/governance".to_string()).await;
+
+    if let Some(abort) = outcome.gateway_abort {
+        abort.abort();
+    }
+    let kinds: Vec<&str> = seen_by_extension["controls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|control| control["kind"].as_str())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["audit", "audit"],
+        "the call-history middleware runs before and after each call: {seen_by_extension}"
+    );
+    assert_eq!(seen_by_extension, governance["middleware"]);
 }
 
 #[tokio::test]

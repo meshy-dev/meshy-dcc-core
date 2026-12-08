@@ -1387,7 +1387,7 @@ async fn run_handle_url(
     use std::io::{IsTerminal, Write};
 
     use crate::application::cloud_import::{
-        GatewayWebappImportRequest, resolve_task_download_url, submit_and_poll_gateway_import,
+        GatewayImportRequest, resolve_task_download_url, submit_and_poll_gateway_import,
     };
     use crate::application::gateway_ctrl;
     use crate::application::handle_url::{
@@ -1540,7 +1540,7 @@ async fn run_handle_url(
 
             submit_and_poll_gateway_import(
                 resolved_base_url,
-                GatewayWebappImportRequest {
+                GatewayImportRequest {
                     request_id: payload.request_id,
                     dcc_type: payload.dcc,
                     instance_id: payload.instance_id,
