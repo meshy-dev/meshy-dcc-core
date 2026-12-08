@@ -29,8 +29,8 @@ use tokio::sync::{oneshot, watch};
 
 use crate::CloudError;
 use crate::oauth::{
-    AuthManager, CallbackParams, OAuthMetadata, PkceChallenge, generate_state, state_matches,
-    validate_callback_query,
+    AuthManager, CallbackParams, DEFAULT_HTTP_TIMEOUT, OAuthMetadata, PkceChallenge,
+    generate_state, state_matches, validate_callback_query,
 };
 use crate::token_store::StoredCredentials;
 
@@ -40,8 +40,9 @@ pub const LINK_TTL: Duration = Duration::from_secs(600);
 /// How long the code exchange may take once the browser is back.
 pub const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long storing the tokens may wait for a refresh in flight.
-const SAVE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long storing the tokens may wait for a refresh in flight: past that
+/// refresh's own HTTP timeout, with room to write.
+const SAVE_TIMEOUT: Duration = Duration::from_secs(DEFAULT_HTTP_TIMEOUT.as_secs() + 15);
 
 /// How long the listener may take to close once the session ended.
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
@@ -369,18 +370,20 @@ async fn exchange_and_save(shared: &Shared, params: CallbackParams, verifier: St
             return Page::TimedOut;
         }
     };
-    // Replaced by a newer sign-in while exchanging: that one wins.
-    if shared.cancelled.load(Ordering::SeqCst) {
-        shared.finish(LinkOutcome::Cancelled);
-        return Page::NoLongerWaiting;
-    }
-    // A timeout can only stop the save while it waits for the lock, before
-    // anything is written.
-    let saved = tokio::time::timeout(SAVE_TIMEOUT, manager.save_sign_in(metadata.clone(), tokens));
-    match saved.await {
-        Ok(Ok(creds)) => {
+    // Replaced by a newer sign-in while exchanging or waiting for the lock:
+    // that one wins, and this one writes nothing. A timeout can only stop
+    // the save while it waits for the lock, before anything is written.
+    let save = manager.save_sign_in_unless(metadata.clone(), tokens, || {
+        shared.cancelled.load(Ordering::SeqCst)
+    });
+    match tokio::time::timeout(SAVE_TIMEOUT, save).await {
+        Ok(Ok(Some(creds))) => {
             shared.finish(LinkOutcome::SignedIn(Box::new(creds)));
             Page::Connected
+        }
+        Ok(Ok(None)) => {
+            shared.finish(LinkOutcome::Cancelled);
+            Page::NoLongerWaiting
         }
         Ok(Err(err)) => {
             shared.finish(LinkOutcome::ExchangeFailed(err));
@@ -847,6 +850,43 @@ mod tests {
             rx.recv().await.unwrap().0.link_error(),
             Some("exchange_failed")
         );
+    }
+
+    /// A sign-in replaced while its save waits for a refresh writes nothing
+    /// once the lock is free: the newer sign-in's credentials stay.
+    #[tokio::test]
+    async fn a_sign_in_replaced_while_waiting_to_save_writes_nothing() {
+        let issuer = issuer_signing_in().await;
+        let temp = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(temp.path());
+        let (session, mut rx) = start(&store, &issuer.url, LINK_TTL).await;
+        let refresh = store.acquire_refresh_lock().await.unwrap();
+
+        // The browser comes back and leaves; the exchange runs on, and its
+        // save waits for the lock.
+        let mut url = url::Url::parse(&session.params().redirect_uri).unwrap();
+        url.query_pairs_mut()
+            .append_pair("code", "c")
+            .append_pair("state", &session.params().state)
+            .append_pair("iss", &issuer.url);
+        let _ = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(300))
+            .build()
+            .unwrap()
+            .get(url)
+            .send()
+            .await;
+        assert_eq!(issuer.token_calls.load(Ordering::SeqCst), 1);
+
+        drop(session);
+        let (outcome, stored) = rx.recv().await.unwrap();
+        assert!(matches!(outcome, LinkOutcome::Cancelled), "{outcome:?}");
+        assert!(!stored);
+        drop(refresh);
+        // The lock is fair: once it is ours again, the save has run.
+        let _again = store.acquire_refresh_lock().await.unwrap();
+        assert!(store.load_credentials().unwrap().is_none());
     }
 
     #[tokio::test]

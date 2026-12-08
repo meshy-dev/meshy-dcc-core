@@ -32,7 +32,7 @@ use crate::{CloudError, ENV_MESHY_API_KEY, OAUTH_CLIENT_ID};
 /// How long `meshy-dcc auth login` waits for the browser (as long as any
 /// sign-in waits, [`crate::link::LINK_TTL`]).
 const DEFAULT_AUTH_TIMEOUT: Duration = crate::link::LINK_TTL;
-const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const DEVICE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
 /// PKCE `S256` verifier + challenge pair.
@@ -983,6 +983,31 @@ impl AuthManager {
         token_resp: TokenEndpointResponse,
     ) -> Result<StoredCredentials, CloudError> {
         let _lock = self.store.acquire_refresh_lock().await?;
+        self.write_sign_in(metadata, token_resp)
+    }
+
+    /// [`Self::save_sign_in`], unless `superseded` says once the lock is held
+    /// that a newer sign-in replaced this one: then nothing is written and
+    /// the answer is `None`.
+    pub(crate) async fn save_sign_in_unless(
+        &self,
+        metadata: OAuthMetadata,
+        token_resp: TokenEndpointResponse,
+        superseded: impl FnOnce() -> bool,
+    ) -> Result<Option<StoredCredentials>, CloudError> {
+        let _lock = self.store.acquire_refresh_lock().await?;
+        if superseded() {
+            return Ok(None);
+        }
+        self.write_sign_in(metadata, token_resp).map(Some)
+    }
+
+    /// Write a completed sign-in. The caller holds the refresh lock.
+    fn write_sign_in(
+        &self,
+        metadata: OAuthMetadata,
+        token_resp: TokenEndpointResponse,
+    ) -> Result<StoredCredentials, CloudError> {
         let now = now_unix_secs();
         // Credentials or the reauth marker: either way the generation only
         // ever grows.

@@ -133,6 +133,7 @@ pub struct ImportService {
     ui_url: Option<String>,
     redeemer: Option<Arc<dyn TicketRedeemer>>,
     accept_urls: bool,
+    expect_tickets: bool,
 }
 
 /// The launches shared by the import services of the gateway whose registry
@@ -162,6 +163,7 @@ impl ImportService {
             ui_url: None,
             redeemer: None,
             accept_urls: true,
+            expect_tickets: false,
         }
     }
 
@@ -195,6 +197,15 @@ impl ImportService {
     #[must_use]
     pub fn accepting_urls(mut self, accept: bool) -> Self {
         self.accept_urls = accept;
+        self
+    }
+
+    /// Report a request without a source as `missing_ticket` even where URLs
+    /// are accepted, for routes whose source is a ticket and where `url` is
+    /// only a development exception.
+    #[must_use]
+    pub fn expecting_tickets(mut self) -> Self {
+        self.expect_tickets = true;
         self
     }
 
@@ -583,7 +594,7 @@ impl ImportService {
                     "send either ticket or url, not both",
                 ));
             }
-            (None, None) if self.accept_urls => {
+            (None, None) if self.accept_urls && !self.expect_tickets => {
                 return Err(bad_request("missing_source", "ticket or url is required"));
             }
             (None, None) => return Err(bad_request("missing_ticket", "ticket is required")),

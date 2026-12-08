@@ -89,7 +89,21 @@ async fn webapp_v1_import_routes_match_the_golden_contract() {
             .allowing_urls(true)
             .with_import_service(fx.import_service(&gs)),
     );
-    let records = run_shared_cases(&app, "/webapp/v1", &fx).await;
+    let mut records = run_shared_cases(&app, "/webapp/v1", &fx).await;
+    // The one difference from the local routes: a website import's source is
+    // a ticket, so a request without a source is missing its ticket.
+    let missing = records
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|record| record["case"] == "import/missing-source")
+        .unwrap();
+    assert_eq!(
+        missing["response"],
+        json!({"status": "error", "code": "missing_ticket", "message": "ticket is required", "retryable": false})
+    );
+    missing["response"]["code"] = json!("missing_source");
+    missing["response"]["message"] = json!("ticket or url is required");
     assert_golden(IMPORT_CONTRACT_GOLDEN, &records);
 }
 
@@ -651,6 +665,85 @@ async fn status_reports_the_local_account() {
     assert!(!body.to_string().contains(USER));
 }
 
+/// `/status` also reports a refused renewal, and why the last sign-in ended.
+#[tokio::test]
+async fn status_reports_a_refused_renewal_and_a_declined_sign_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let gs = gateway_state(dir.path());
+    let creds = tempfile::tempdir().unwrap();
+    let account = signed_out_account(creds.path());
+    let app = loopback_router(&gs, WebappBridge::new(true).with_account(account.clone()));
+
+    let marker = meshy_dcc_cloud::ReauthMarker {
+        reauth_required: true,
+        region: meshy_dcc_gateway::account::Region::Global,
+        user_id: Some(USER.to_string()),
+        generation: 2,
+    };
+    std::fs::write(
+        account.token_store().auth_path(),
+        serde_json::to_vec(&marker).unwrap(),
+    )
+    .unwrap();
+    let (_, body) = send(&app, Method::GET, "/webapp/v1/status", None).await;
+    assert_eq!(
+        body["account"],
+        json!({"state": "reauth_required", "region": "global", "link_pending": false})
+    );
+    assert!(!body.to_string().contains(USER));
+
+    // Declined on the authorization page.
+    let (status, link) = send(
+        &app,
+        Method::POST,
+        "/webapp/v1/account/link",
+        Some(&json!({"region": "global"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{link}");
+    let address = link["redirect_uri"]
+        .as_str()
+        .and_then(|uri| uri.strip_prefix("http://"))
+        .and_then(|rest| rest.strip_suffix("/callback"))
+        .unwrap()
+        .to_string();
+    let query = format!(
+        "error=access_denied&state={}&iss=https%3A%2F%2Fapi.meshy.ai",
+        link["state"].as_str().unwrap()
+    );
+    tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "GET /callback?{query} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut page = String::new();
+        stream.read_to_string(&mut page).unwrap();
+    })
+    .await
+    .unwrap();
+    let mut reported = Value::Null;
+    for _ in 0..100 {
+        let (_, body) = send(&app, Method::GET, "/webapp/v1/status", None).await;
+        reported = body["account"].clone();
+        if reported["link_pending"] == false {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        reported,
+        json!({
+            "state": "reauth_required",
+            "region": "global",
+            "link_pending": false,
+            "link_error": "access_denied"
+        })
+    );
+}
+
 /// `/webapp/v1/import` takes a ticket and needs a connected account; a
 /// download URL only under the development exception, without the account.
 #[tokio::test]
@@ -706,6 +799,37 @@ async fn website_imports_take_tickets_and_refuse_urls() {
     let (status, error) = send(&dev, Method::POST, "/webapp/v1/import", Some(&both)).await;
     assert_eq!(status, 400);
     assert_eq!(error["code"], "invalid_payload");
+}
+
+/// A website import without a source is missing its ticket, also under the
+/// development exception that accepts URLs.
+#[tokio::test]
+async fn a_website_import_without_a_source_misses_its_ticket() {
+    let dir = tempfile::tempdir().unwrap();
+    let gs = gateway_state(dir.path());
+    let fx = ContractFixture::start(&gs).await;
+    let service = fx
+        .import_service(&gs)
+        .with_ticket_redeemer(MockRedeemer::signed_in());
+    for allow_url in [false, true] {
+        let app = loopback_router(
+            &gs,
+            WebappBridge::new(true)
+                .allowing_urls(allow_url)
+                .with_import_service(service.clone()),
+        );
+        for body in [
+            json!({"dcc_type": "blender", "format": "glb"}),
+            json!({"dcc_type": "blender", "format": "glb", "ticket": null}),
+        ] {
+            let (status, error) = send(&app, Method::POST, "/webapp/v1/import", Some(&body)).await;
+            assert_eq!(status, 400, "allow_url={allow_url} {body}");
+            assert_eq!(
+                error["code"], "missing_ticket",
+                "allow_url={allow_url} {body}"
+            );
+        }
+    }
 }
 
 fn meshy_dcc_cloud_local_signed_out() -> meshy_dcc_cloud::LocalAccount {

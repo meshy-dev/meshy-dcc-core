@@ -29,6 +29,10 @@ pub const REDEEM_PATH: &str = "/openapi/dcc/v1/import-tickets/redeem";
 /// The longest `Retry-After` a rate-limited redeem waits for, once.
 const MAX_RETRY_AFTER_SECS: u64 = 10;
 
+/// The most an answer may hold. The agreed ones are a few hundred bytes; a
+/// larger one is something else in the way and is not read.
+const MAX_ANSWER_BYTES: usize = 64 * 1024;
+
 /// What a redeemed ticket points at.
 ///
 /// The custom [`fmt::Debug`] implementation redacts `url`.
@@ -176,7 +180,7 @@ impl MeshyTicketRedeemer {
                 .map_err(|_| RedeemFailure::Unavailable)?;
             let status = resp.status();
             if status.is_success() {
-                let body = resp.bytes().await.map_err(|_| RedeemFailure::Unavailable)?;
+                let body = read_answer(resp).await.ok_or(RedeemFailure::Unavailable)?;
                 return serde_json::from_slice::<RedeemedAsset>(&body)
                     .map_err(|_| RedeemFailure::Unavailable);
             }
@@ -212,10 +216,8 @@ impl MeshyTicketRedeemer {
                     }
                 }
                 400 | 403 | 404 => {
-                    let code = resp
-                        .bytes()
+                    let code = read_answer(resp)
                         .await
-                        .ok()
                         .and_then(|body| serde_json::from_slice::<ErrorBody>(&body).ok())
                         .and_then(|body| body.code);
                     return Err(match (status.as_u16(), code.as_deref()) {
@@ -271,10 +273,34 @@ fn redeem_endpoint(credential: &ResolvedCredential) -> Result<String, RedeemFail
         "http" => is_loopback_url(issuer),
         _ => false,
     };
-    if !allowed || !url.username().is_empty() || url.password().is_some() {
+    if !allowed
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
         return Err(RedeemFailure::Internal);
     }
     Ok(format!("{issuer}{REDEEM_PATH}"))
+}
+
+/// The body of `resp`, or `None` when it is larger than [`MAX_ANSWER_BYTES`]
+/// or cannot be read.
+async fn read_answer(mut resp: reqwest::Response) -> Option<Vec<u8>> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_ANSWER_BYTES as u64)
+    {
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if body.len() + chunk.len() > MAX_ANSWER_BYTES {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(body)
 }
 
 /// `Retry-After` as whole seconds from 1 to 10; anything else (a date, a

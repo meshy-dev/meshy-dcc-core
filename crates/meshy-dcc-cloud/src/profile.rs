@@ -105,7 +105,7 @@ impl CloudProfile {
 
     /// Resolve a profile for `region`, applying the `MESHY_DCC_MCP_URL`,
     /// `MESHY_DCC_OAUTH_ISSUER` and `MESHY_DCC_WEB_ORIGIN` overrides when set.
-    /// A web origin that is not an HTTPS (or loopback) origin is ignored.
+    /// An issuer or web origin that is not HTTPS (or loopback) is ignored.
     #[must_use]
     pub fn from_env(region: Region) -> Self {
         let mut profile = Self::for_region(region);
@@ -115,11 +115,11 @@ impl CloudProfile {
                 profile.mcp_resource = trimmed.to_string();
             }
         }
-        if let Ok(issuer) = std::env::var(ENV_OAUTH_ISSUER) {
-            let trimmed = issuer.trim();
-            if !trimmed.is_empty() {
-                profile.oauth_issuer = trimmed.trim_end_matches('/').to_string();
-            }
+        if let Some(issuer) = std::env::var(ENV_OAUTH_ISSUER)
+            .ok()
+            .and_then(|raw| issuer_from(&raw))
+        {
+            profile.oauth_issuer = issuer;
         }
         if let Some(origin) = std::env::var(ENV_WEB_ORIGIN)
             .ok()
@@ -147,6 +147,27 @@ pub fn is_loopback_url(raw: &str) -> bool {
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
         None => false,
     }
+}
+
+/// `raw` as an OAuth issuer: an HTTPS URL, or plain HTTP on this computer for
+/// tests, without userinfo, query or fragment. The trailing `/` is dropped.
+#[must_use]
+pub fn issuer_from(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = Url::parse(trimmed).ok()?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let allowed = match parsed.scheme() {
+        "https" => parsed.host().is_some(),
+        "http" => is_loopback_url(trimmed),
+        _ => false,
+    };
+    allowed.then(|| trimmed.to_string())
 }
 
 /// `raw` as a website origin (`scheme://host[:port]`): HTTPS, or plain HTTP
@@ -336,6 +357,33 @@ mod tests {
             "not a url",
         ] {
             assert_eq!(web_origin_from(rejected), None, "{rejected}");
+        }
+    }
+
+    #[test]
+    fn issuer_overrides_are_https_or_loopback() {
+        for (raw, issuer) in [
+            ("https://api.example.test/", "https://api.example.test"),
+            (
+                " https://api.example.test/oauth ",
+                "https://api.example.test/oauth",
+            ),
+            ("http://127.0.0.1:3700", "http://127.0.0.1:3700"),
+            ("http://localhost:3700/", "http://localhost:3700"),
+        ] {
+            assert_eq!(issuer_from(raw).as_deref(), Some(issuer), "{raw}");
+        }
+        for rejected in [
+            "",
+            "http://api.example.test",
+            "http://192.168.1.2:3700",
+            "https://user@api.example.test",
+            "https://api.example.test/?x=1",
+            "https://api.example.test/#x",
+            "ftp://api.example.test",
+            "not a url",
+        ] {
+            assert_eq!(issuer_from(rejected), None, "{rejected}");
         }
     }
 

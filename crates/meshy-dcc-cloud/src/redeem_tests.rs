@@ -448,6 +448,42 @@ async fn a_401_refreshes_once_then_redeems_with_the_new_token() {
     assert_eq!(stored.generation, 2);
 }
 
+/// A 401 whose refresh finds a newer sign-in (another account or region)
+/// redeems at that sign-in's issuer, with its token.
+#[tokio::test]
+async fn a_401_after_a_new_sign_in_redeems_at_its_issuer() {
+    let first = MockMeshy::start().await;
+    let second = MockMeshy::start().await;
+    first.sign_in(3600);
+    first.redeem_answers([invalid_token()]);
+    second.redeem_answers([redeemed()]);
+
+    // The refresh waits while the new sign-in is stored.
+    let lock = first.store.acquire_refresh_lock().await.unwrap();
+    let redeemer = MeshyTicketRedeemer::new(first.store.clone());
+    let redeem = tokio::spawn(async move { redeemer.redeem(TICKET).await });
+    while first.redeem_calls().is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut signed_in_again = first.store.load_credentials().unwrap().unwrap();
+    signed_in_again.issuer = second.base.clone();
+    signed_in_again.mcp_resource = format!("{}/mcp", second.base);
+    signed_in_again.access_token = "access-other".to_string();
+    signed_in_again.generation = 2;
+    first.store.save(&signed_in_again).unwrap();
+    drop(lock);
+
+    assert_eq!(redeem.await.unwrap().unwrap().url, CDN_URL);
+    assert_eq!(first.redeem_calls().len(), 1);
+    let calls = second.redeem_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].authorization.as_deref(),
+        Some("Bearer access-other")
+    );
+    assert_eq!(first.token_calls() + second.token_calls(), 0);
+}
+
 #[tokio::test]
 async fn still_401_after_the_refresh_needs_a_new_sign_in() {
     let meshy = MockMeshy::start().await;
@@ -626,6 +662,45 @@ async fn no_usable_sign_in_never_sends_the_ticket() {
 async fn the_issuer_must_be_https() {
     let meshy = MockMeshy::start().await;
     meshy.sign_in_at("http://example.com", 3600, Some("refresh-1"));
+    assert_eq!(meshy.redeem().await, Err(RedeemFailure::Internal));
+    // Nor may it carry a query or fragment.
+    for suffix in ["?x=1", "#x"] {
+        let meshy = MockMeshy::start().await;
+        meshy.sign_in_at(&format!("{}{suffix}", meshy.base), 3600, Some("refresh-1"));
+        meshy.redeem_answers([redeemed()]);
+        assert_eq!(
+            meshy.redeem().await,
+            Err(RedeemFailure::Internal),
+            "{suffix}"
+        );
+        assert!(meshy.redeem_calls().is_empty(), "{suffix}");
+    }
+}
+
+/// An answer larger than any agreed one is not read: a success is a service
+/// in the way, and a refusal's code is not taken from it.
+#[tokio::test]
+async fn an_oversized_answer_is_not_read() {
+    let padding = "x".repeat(70 * 1024);
+    let meshy = MockMeshy::start().await;
+    meshy.sign_in(3600);
+    meshy.redeem_answers([
+        json_answer(
+            200,
+            json!({
+                "url": CDN_URL,
+                "format": "glb",
+                "file_name": "model.glb",
+                "url_expires_at": "2026-12-08T12:00:00Z",
+                "padding": padding,
+            }),
+        ),
+        json_answer(
+            403,
+            json!({"code": "ticket_account_mismatch", "padding": padding}),
+        ),
+    ]);
+    assert_eq!(meshy.redeem().await, Err(RedeemFailure::Unavailable));
     assert_eq!(meshy.redeem().await, Err(RedeemFailure::Internal));
 }
 

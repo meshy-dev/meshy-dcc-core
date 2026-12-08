@@ -940,6 +940,79 @@ test.describe('meshy-dcc ui', () => {
       expect(calls.dismissed).toBe(1);
     });
 
+    test('connecting another account that ends without signing in stops the wait', async ({ page }) => {
+      // The computer stays signed in to the first account the whole time.
+      let auth: Record<string, unknown> = signedIn('global', 1);
+      const calls = await linkWaiting(page, {
+        auth: () => auth,
+        jobs: [{ status: 'error', code: 'account_mismatch', message: 'The model belongs to another Meshy account.' }],
+      });
+      await open(page, 'home');
+      const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+      await card.getByRole('button', { name: 'Confirm & Import' }).click();
+      await expect(card).toContainText('This model belongs to another Meshy account.');
+
+      for (const linkError of ['access_denied', 'exchange_failed', 'expired']) {
+        auth = { ...signedIn('global', 1), link_pending: true };
+        await card.getByRole('button', { name: 'Connect account' }).click();
+        await expect(card).toContainText('Finish signing in in your browser.');
+        await expect(card).not.toContainText('The sign-in did not finish.');
+
+        auth = { ...signedIn('global', 1), link_pending: false, link_error: linkError };
+        await expect(card).toContainText('The sign-in did not finish. Connect again to continue.');
+        await expect(card).not.toContainText('Finish signing in in your browser.');
+        await expect(card.getByRole('button', { name: 'Connect account' })).toBeEnabled();
+      }
+      expect(calls.login).toHaveLength(3);
+    });
+
+    test('an account read sent before the sign-in started does not end the wait', async ({ page }) => {
+      let auth: Record<string, unknown> = { ...signedIn('global', 1), link_pending: false };
+      const calls = await linkWaiting(page, {
+        auth: () => auth,
+        jobs: [{ status: 'error', code: 'account_mismatch', message: 'The model belongs to another Meshy account.' }],
+      });
+      // Hold the read the refused import makes, and answer it with what it
+      // read (no sign-in running) only after the sign-in has started.
+      let holding = false;
+      let held = 0;
+      let release = () => {};
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      let reads = 0;
+      await page.route('**/admin/api/cloud/auth/status', async (route) => {
+        if (holding) {
+          holding = false;
+          held += 1;
+          const stale = auth;
+          await released;
+          await route.fulfill({ json: stale }).catch(() => {});
+          return;
+        }
+        reads += 1;
+        await route.fulfill({ json: auth });
+      });
+      await open(page, 'home');
+      const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+      await expect.poll(() => reads).toBeGreaterThan(0);
+      holding = true;
+      await card.getByRole('button', { name: 'Confirm & Import' }).click();
+      await expect(card).toContainText('This model belongs to another Meshy account.');
+      await expect.poll(() => held).toBe(1);
+
+      auth = { ...signedIn('global', 1), link_pending: true };
+      await card.getByRole('button', { name: 'Connect account' }).click();
+      await expect(card).toContainText('Finish signing in in your browser.');
+      release();
+      // Two polls after the late answer: the card has seen all of them.
+      const readsAtRelease = reads;
+      await expect.poll(() => reads - readsAtRelease, { timeout: 10_000 }).toBeGreaterThan(1);
+      await expect(card).toContainText('Finish signing in in your browser.');
+      await expect(card).not.toContainText('The sign-in did not finish.');
+
+      auth = { ...signedIn('global', 1), link_pending: false, link_error: 'access_denied' };
+      await expect(card).toContainText('The sign-in did not finish. Connect again to continue.');
+    });
+
     test('an expired ticket sends the user back to the website', async ({ page }) => {
       const calls = await linkWaiting(page, {
         auth: () => signedIn('global'),

@@ -198,7 +198,10 @@ impl Bypass {
             self.simple_hostnames = true;
             return;
         }
-        if let Some(network) = parse_network(&entry).or_else(|| parse_ipv4_wildcard(&entry)) {
+        // An address with a port bypasses on every port, like a domain with
+        // one. A bare IPv6 address parses before any port is taken off.
+        let network = |entry: &str| parse_network(entry).or_else(|| parse_ipv4_wildcard(entry));
+        if let Some(network) = network(&entry).or_else(|| network(strip_port(&entry))) {
             self.networks.push(network);
             return;
         }
@@ -341,10 +344,13 @@ fn from_system() -> Option<ProxySettings> {
         } else {
             host
         };
-        Some(match number(port) {
-            Some(port) => format!("{host}:{port}"),
-            None => host,
-        })
+        // A port out of range counts as none.
+        Some(
+            match number(port).filter(|port| (1..=65_535).contains(port)) {
+                Some(port) => format!("{host}:{port}"),
+                None => host,
+            },
+        )
     };
 
     let http = proxy("HTTPEnable", "HTTPProxy", "HTTPPort");
@@ -361,8 +367,12 @@ fn from_system() -> Option<ProxySettings> {
     settings.bypass.simple_hostnames = number("ExcludeSimpleHostnames") == Some(1);
     if let Some(list) = get("ExceptionsList").and_then(|value| value.downcast::<CFArray>()) {
         for item in list.iter() {
-            // SAFETY: the array holds Core Foundation objects for as long as
-            // `list` lives; the get rule retains each one for its wrapper.
+            if item.is_null() {
+                continue;
+            }
+            // SAFETY: the pointer is not null, and the array holds Core
+            // Foundation objects for as long as `list` lives; the get rule
+            // retains each one for its wrapper.
             let item = unsafe { CFType::wrap_under_get_rule(*item) };
             if let Some(entry) = item.downcast::<CFString>() {
                 settings.bypass.add(&entry.to_string());

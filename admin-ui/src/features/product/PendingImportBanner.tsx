@@ -115,20 +115,22 @@ function PendingImportCard(props: {
   // lets a refused confirmation be tried again.
   const generation = authQuery.data?.generation ?? null;
   const [linkGeneration, setLinkGeneration] = useState<number | null>(null);
+  const linkSucceeded = generation !== linkGeneration && account.kind === 'ready';
   useEffect(() => {
-    if (authorizeUrl === null || generation === linkGeneration || account.kind !== 'ready') return;
+    if (authorizeUrl === null || !linkSucceeded) return;
     setAuthorizeUrl(null);
     setPhase((current) => (current.kind === 'relink' ? { kind: 'idle' } : current));
-  }, [authorizeUrl, generation, linkGeneration, account.kind]);
+  }, [authorizeUrl, linkSucceeded]);
   // A sign-in that ended without signing in (declined, failed or timed out)
-  // ends the wait too; only a status read after it started counts.
+  // ends the wait too, also while another account stays signed in. Only a
+  // status read after it started counts (useCloudLogin drops older reads).
   const [linkStartedAt, setLinkStartedAt] = useState(0);
   const [linkFailed, setLinkFailed] = useState(false);
   const linkEnded =
     authorizeUrl !== null &&
     authQuery.dataUpdatedAt > linkStartedAt &&
     authQuery.data?.link_pending === false &&
-    account.kind !== 'ready';
+    !linkSucceeded;
   useEffect(() => {
     if (!linkEnded) return;
     setAuthorizeUrl(null);

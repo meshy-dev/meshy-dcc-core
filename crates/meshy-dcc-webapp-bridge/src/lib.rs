@@ -164,7 +164,8 @@ impl LoopbackExtension for WebappBridge {
                 .with_ticket_redeemer(Arc::new(account.clone())),
             (None, None) => context.import_service(),
         }
-        .accepting_urls(self.allow_url);
+        .accepting_urls(self.allow_url)
+        .expecting_tickets();
         let account = self.account.clone().unwrap_or_else(|| context.account());
         let gate: Option<ImportGate> = if self.import_enabled {
             context.register_activity_probe(service.activity_probe());

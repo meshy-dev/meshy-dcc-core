@@ -500,6 +500,8 @@ export function useCloudLogin() {
   return useMutation({
     mutationFn: (region: CloudRegion) =>
       postJson<CloudLoginStartResult>('/cloud/auth/login', { region }, 15_000),
+    // The refetch also drops a status read still in flight, so a read sent
+    // before the sign-in started never lands after it.
     onSuccess: () => void client.invalidateQueries({ queryKey: keys.cloudAuth }),
   });
 }

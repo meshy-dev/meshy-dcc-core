@@ -207,7 +207,9 @@ fn replace_secrets(message: &str) -> String {
             if token.eq_ignore_ascii_case("bearer") {
                 let after = &rest[token_len..];
                 let gap = after.len() - after.trim_start_matches([' ', '\t']).len();
-                let credential = &after[gap..];
+                // The credential may be quoted.
+                let lead = gap + usize::from(after[gap..].starts_with(['"', '\'']));
+                let credential = &after[lead..];
                 // A token68 credential (RFC 7235), long enough not to be a word.
                 let credential_len = credential
                     .find(|c: char| {
@@ -217,7 +219,7 @@ fn replace_secrets(message: &str) -> String {
                     .unwrap_or(credential.len());
                 if gap > 0 && credential_len >= 16 {
                     out.push_str(token);
-                    out.push_str(&after[..gap]);
+                    out.push_str(&after[..lead]);
                     out.push_str(REDACTED);
                     previous = credential[..credential_len].chars().last();
                     rest = &credential[credential_len..];
@@ -365,6 +367,14 @@ mod tests {
             (
                 "authorization: bearer opaque+token/value==".to_string(),
                 "authorization: bearer <redacted>".to_string(),
+            ),
+            (
+                "Authorization: Bearer \"opaque_1234567890123456\" refused".to_string(),
+                "Authorization: Bearer \"<redacted>\" refused".to_string(),
+            ),
+            (
+                "bearer 'opaque+token/value==' refused".to_string(),
+                "bearer '<redacted>' refused".to_string(),
             ),
             (format!("token={jwt}"), "token=<redacted>".to_string()),
             (format!("bad {jwt}."), "bad <redacted>".to_string()),

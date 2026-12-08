@@ -156,11 +156,6 @@ pub struct PendingImportItem {
     /// started one.
     #[serde(skip)]
     pub attempt_request_id: Option<String>,
-    /// Whether a job under the current attempt's request ID is this item's:
-    /// no job had that ID when the item first handed it out. An earlier card
-    /// of the same link may own the job of the link's own request ID.
-    #[serde(skip)]
-    pub owns_attempt_job: Option<bool>,
     pub dcc_type: String,
     #[serde(skip)]
     ticket: String,
@@ -358,7 +353,6 @@ impl PendingImportStore {
             id: Uuid::new_v4().to_string(),
             request_id,
             attempt_request_id: None,
-            owns_attempt_job: None,
             dcc_type,
             ticket,
             region,
@@ -417,20 +411,7 @@ impl PendingImportStore {
         let item = guard.iter_mut().find(|item| item.id == id)?;
         let request_id = Uuid::new_v4().to_string();
         item.attempt_request_id = Some(request_id.clone());
-        item.owns_attempt_job = Some(true);
         Some(request_id)
-    }
-
-    /// Whether a job under `id`'s current attempt request ID is that item's.
-    /// The first call decides: the item owns the job only when `unused` (no
-    /// job had the ID when the item first handed it out).
-    pub(crate) fn owns_attempt_job(&self, id: &str, unused: bool) -> bool {
-        let mut guard = self.items.lock();
-        prune_expired(&mut guard, now_unix_secs());
-        guard
-            .iter_mut()
-            .find(|item| item.id == id)
-            .is_some_and(|item| *item.owns_attempt_job.get_or_insert(unused))
     }
 }
 
@@ -873,12 +854,8 @@ pub async fn handle_pending_imports_confirm(
     };
     // A job this item's attempt already started answers a later confirmation
     // (a reloaded page), whose choices may no longer match that job's request.
-    // Another card's job goes through submission and its request ID check.
+    // The attempt's request ID is new, so no other import has used it.
     let job_id = state.imports().job_id_for_request(&request_id);
-    let owned = state
-        .pending_imports
-        .owns_attempt_job(&id, job_id.is_none());
-    let job_id = job_id.filter(|_| owned);
 
     if body.mark_confirmed.unwrap_or(false) {
         let _ = state

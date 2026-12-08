@@ -120,6 +120,8 @@ fn bypass_lists_cover_domains_networks_and_simple_names() {
         "fe80::/10",
         "intranet.test:8443",
         "192.0.2.7",
+        "198.51.100.7:8080",
+        "[2001:db8::5]:8443",
         "",
         "ex*ample.org",
     ]);
@@ -134,6 +136,8 @@ fn bypass_lists_cover_domains_networks_and_simple_names() {
         "http://[fe80::1]/",
         "https://intranet.test/",
         "http://192.0.2.7:81/",
+        "https://198.51.100.7/",
+        "https://[2001:db8::5]/",
     ] {
         assert_eq!(via(&settings, direct), None, "{direct}");
     }
@@ -143,6 +147,8 @@ fn bypass_lists_cover_domains_networks_and_simple_names() {
         "https://example.com.evil.test/",
         "https://11.0.0.1/",
         "https://192.0.2.8/",
+        "https://198.51.100.8/",
+        "https://[2001:db8::6]/",
         "https://ex-ample.org/",
         "https://intranet/",
     ] {
