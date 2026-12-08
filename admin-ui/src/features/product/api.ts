@@ -646,6 +646,18 @@ export function usePendingImportsQuery(enabled = true) {
   });
 }
 
+/** Whether `item` links a `.zip` without naming the model format inside it. */
+export function linkNeedsModelFormat(item: PendingImportItem): boolean {
+  const named = item.format?.trim().toLowerCase();
+  if (named && named !== 'zip') return false;
+  if (!item.url) return false;
+  try {
+    return new URL(item.url).pathname.toLowerCase().endsWith('.zip');
+  } catch {
+    return false;
+  }
+}
+
 export function useConfirmPendingImport() {
   return useMutation({
     mutationFn: (body: {
@@ -654,6 +666,7 @@ export function useConfirmPendingImport() {
       conflict_policy?: string;
       auto_launch_confirmed?: boolean;
       mark_confirmed?: boolean;
+      format?: string;
     }) =>
       postJson<{ ok: boolean; id: string; import_request: ImportPayload }>(
         `/pending-imports/${encodeURIComponent(body.id)}/confirm`,
@@ -662,6 +675,7 @@ export function useConfirmPendingImport() {
           conflict_policy: body.conflict_policy,
           auto_launch_confirmed: body.auto_launch_confirmed,
           mark_confirmed: body.mark_confirmed,
+          format: body.format,
         },
         30_000,
       ),

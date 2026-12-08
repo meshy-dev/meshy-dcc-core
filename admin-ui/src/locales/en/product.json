@@ -343,6 +343,7 @@
   "pendingImport.autoLaunchCheck": "Launch {app} automatically if it is not open",
   "pendingImport.notRunningHint": "{app} is installed but not open. Start it and try again.",
   "pendingImport.notInstalledHint": "No {app} connector is installed yet.",
+  "pendingImport.archiveFormatLabel": "Model format in the .zip",
   "pendingImport.conflictPolicyLabel": "If a project is open",
   "pendingImport.policy.ask": "Ask before replacing",
   "pendingImport.policy.closeAndNew": "Close & New Project",

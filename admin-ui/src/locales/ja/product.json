@@ -343,6 +343,7 @@
   "pendingImport.autoLaunchCheck": "開いていない場合は {app} を自動起動する",
   "pendingImport.notRunningHint": "{app} はインストール済みですが起動していません。起動してから再試行してください。",
   "pendingImport.notInstalledHint": "{app} コネクタがまだインストールされていません。",
+  "pendingImport.archiveFormatLabel": "ZIP 内のモデル形式",
   "pendingImport.conflictPolicyLabel": "プロジェクトが開いている場合",
   "pendingImport.policy.ask": "置き換える前に確認",
   "pendingImport.policy.closeAndNew": "閉じて新規プロジェクトを作成",

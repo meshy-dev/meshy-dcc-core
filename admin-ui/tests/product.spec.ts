@@ -20,6 +20,51 @@ async function open(page: Page, panel: string, options: { locale?: string; start
   await expect(page.locator('.pd-sidebar')).toBeVisible();
 }
 
+/// One `meshy-dcc://import` link waiting for confirmation, one Blender that
+/// can import, and the confirmation the gateway answers for the link.
+async function mockLinkImport(
+  page: Page,
+  link: { url: string; format?: string },
+  confirms: Array<Record<string, unknown>> = [],
+) {
+  const item = {
+    id: 'link-item', request_id: 'link-req', dcc_type: 'blender', name: 'Hero', url: link.url,
+    format: link.format ?? null, source_host: 'assets.meshy.ai', created_at_unix: 1, expires_at_unix: 4_000_000_000,
+    status: 'pending',
+  };
+  await page.route('**/admin/api/pending-imports', (route) => route.fulfill({ json: { ok: true, items: [item] } }));
+  await page.route('**/admin/api/pending-imports/link-item/dismiss', (route) =>
+    route.fulfill({ json: { ok: true, item: { ...item, status: 'dismissed' } } }));
+  await page.route('**/admin/api/pending-imports/link-item/confirm', (route) => {
+    const body = route.request().postDataJSON() ?? {};
+    confirms.push(body);
+    return route.fulfill({
+      json: {
+        ok: true,
+        id: 'link-item',
+        import_request: {
+          request_id: 'link-req', dcc_type: 'blender', url: link.url, format: body.format ?? link.format ?? 'glb',
+          conflict_policy: 'ask', instance_id: body.instance_id,
+        },
+      },
+    });
+  });
+  await page.route('**/admin/api/imports/targets', (route) =>
+    route.fulfill({
+      json: {
+        protocol_version: 2,
+        instances: [{
+          instance_id: 'b1e2c3d4-0000-4000-8000-000000000001', instance_short: 'b1e2c3d4', dcc_type: 'blender',
+          display_name: 'Blender', host_version: '5.0.1', adapter_version: '0.1.4', status: 'available',
+          import_supported: true, unsupported_reason: null, upgrade_command: null,
+          import_contract: { formats: ['glb', 'fbx', 'obj'], accepts_animation: true, max_file_size_mb: 1024, supports_project_open_options: false },
+        }],
+        installed_dccs: [],
+        install_commands: [],
+      },
+    }));
+}
+
 async function shot(page: Page, name: string) {
   if (!SHOTS) return;
   await page.waitForTimeout(300);
@@ -343,6 +388,84 @@ test.describe('meshy-dcc ui', () => {
     await page.getByRole('button', { name: /Report a problem/ }).click();
     await page.locator('.pd-sidebar').getByRole('button', { name: 'Settings', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'Settings', level: 1 })).toBeVisible();
+  });
+
+  test('a link import that was cancelled is sent again as a new import', async ({ page }) => {
+    const submitted: string[] = [];
+    const resolved: string[] = [];
+    await mockLinkImport(page, { format: 'glb', url: 'https://assets.meshy.ai/models/1/hero.glb' });
+    await page.route('**/admin/api/imports/import', (route) => {
+      const body = route.request().postDataJSON();
+      submitted.push(body.request_id);
+      return route.fulfill({
+        status: 202,
+        json: { job_id: `job-${submitted.length}`, request_id: body.request_id, status: 'running', stage: 'downloading' },
+      });
+    });
+    await page.route('**/admin/api/imports/jobs/job-1', (route) =>
+      route.fulfill({
+        json: resolved.length > 0
+          ? { job_id: 'job-1', request_id: 'link-req', status: 'error', stage: 'awaiting_resolution', code: 'cancelled', duration_ms: 5 }
+          : {
+            job_id: 'job-1', request_id: 'link-req', status: 'needs_action', stage: 'awaiting_resolution', duration_ms: 5,
+            code: 'project_open', message: 'A project is open.', details: { dirty: true, allowed_policies: ['import_resource'] },
+          },
+      }));
+    await page.route('**/admin/api/imports/jobs/job-1/resolve', (route) => {
+      resolved.push(route.request().postDataJSON().conflict_policy);
+      return route.fulfill({
+        json: { job_id: 'job-1', request_id: 'link-req', status: 'error', stage: 'awaiting_resolution', code: 'cancelled', duration_ms: 5 },
+      });
+    });
+    await page.route('**/admin/api/imports/jobs/job-2', (route) =>
+      route.fulfill({
+        json: {
+          job_id: 'job-2', status: 'ok', stage: 'completed', duration_ms: 5, request_id: submitted[1],
+          readback: { imported_nodes: ['Hero'], imported_count: 1, warnings: [] },
+        },
+      }));
+
+    await open(page, 'home');
+    const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+    await card.getByRole('button', { name: 'Confirm & Import' }).click();
+    const alert = card.locator('.pd-pending-alert');
+    await expect(alert.getByRole('button', { name: 'Import as Resource' })).toBeVisible();
+    await expect(alert.getByRole('button', { name: 'Close & New Project' })).toHaveCount(0);
+    await alert.getByRole('button', { name: 'Cancel' }).click();
+    await expect(alert).toHaveCount(0);
+    expect(resolved).toEqual(['cancel']);
+
+    await card.getByRole('button', { name: 'Confirm & Import' }).click();
+    await expect(card.getByText('Imported “Hero” into Blender')).toBeVisible();
+    expect(submitted).toHaveLength(2);
+    expect(submitted[0]).toBe('link-req');
+    expect(submitted[1]).not.toBe('link-req');
+  });
+
+  test('a .zip link without a model format asks for one', async ({ page }) => {
+    const confirms: Array<Record<string, unknown>> = [];
+    await mockLinkImport(page, { url: 'https://assets.meshy.ai/models/1/hero.zip' }, confirms);
+    await page.route('**/admin/api/imports/import', (route) =>
+      route.fulfill({
+        status: 202,
+        json: { job_id: 'job-z', request_id: 'link-req', status: 'running', stage: 'downloading' },
+      }));
+    await page.route('**/admin/api/imports/jobs/job-z', (route) =>
+      route.fulfill({
+        json: {
+          job_id: 'job-z', request_id: 'link-req', status: 'ok', stage: 'completed', duration_ms: 5,
+          readback: { imported_nodes: ['Hero'], imported_count: 1, warnings: [] },
+        },
+      }));
+
+    await open(page, 'home');
+    const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+    const format = card.getByLabel('Model format in the .zip');
+    await expect(format).toHaveValue('glb');
+    await format.selectOption('fbx');
+    await card.getByRole('button', { name: 'Confirm & Import' }).click();
+    await expect(card.getByText('Imported “Hero” into Blender')).toBeVisible();
+    expect(confirms[0]?.format).toBe('fbx');
   });
 
   test('an expired sign-in that can be renewed still loads the library', async ({ page }) => {

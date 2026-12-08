@@ -16,6 +16,7 @@ import {
   type ImportJobStatus,
   type ResolvePolicy,
   allowedResolvePolicies,
+  linkNeedsModelFormat,
 } from './api';
 import { dccName } from './catalog';
 import { DccLogo, Tag, type T } from './ui';
@@ -53,6 +54,11 @@ function PendingImportCard(props: {
   const [conflictPolicy, setConflictPolicy] = useState(item.conflict_policy ?? 'ask');
   const [autoLaunch, setAutoLaunch] = useState(false);
   const [phase, setPhase] = useState<ImportPhase>({ kind: 'idle' });
+  const [modelFormat, setModelFormat] = useState('');
+  // The link's request ID names its first attempt. Once a job ends without
+  // importing, sending again is a new attempt with its own ID.
+  const [retryRequestId, setRetryRequestId] = useState<string | null>(null);
+  const startNewAttempt = () => setRetryRequestId(crypto.randomUUID());
 
   useEffect(() => {
     if (!selectedInstance && matchingInstances.length === 1) {
@@ -65,9 +71,17 @@ function PendingImportCard(props: {
     matchingInstances.some((inst) => inst.import_contract?.supports_project_open_options) ||
     Boolean(item.conflict_policy);
 
+  const needsFormat = linkNeedsModelFormat(item);
+  const formatChoices = useMemo(() => {
+    const target = matchingInstances.find((inst) => inst.instance_id === selectedInstance) ?? matchingInstances[0];
+    const declared = target?.import_contract?.formats ?? [];
+    return declared.length > 0 ? declared : ['glb', 'fbx', 'obj', 'usdz'];
+  }, [matchingInstances, selectedInstance]);
+  const chosenFormat = formatChoices.includes(modelFormat) ? modelFormat : formatChoices[0];
+
   const dccLabel = dccName(item.dcc_type);
   const assetLabel = item.name || item.task_id || t('product.pendingImport.unnamedAsset');
-  const formatLabel = (item.format || 'glb').toUpperCase();
+  const formatLabel = (needsFormat ? 'zip' : item.format || 'glb').toUpperCase();
 
   async function runImport(overrides?: { instanceId?: string; autoLaunchConfirmed?: boolean }) {
     setPhase({ kind: 'running', stage: t('product.pendingImport.stage.preparing') });
@@ -80,9 +94,12 @@ function PendingImportCard(props: {
         instance_id: effectiveInstanceId,
         conflict_policy: showConflictPolicy ? conflictPolicy : undefined,
         auto_launch_confirmed: effectiveAutoLaunch,
+        format: needsFormat ? chosenFormat : undefined,
       });
 
-      const submission = await submitImport(confirmed.import_request);
+      const submission = await submitImport(
+        retryRequestId ? { ...confirmed.import_request, request_id: retryRequestId } : confirmed.import_request,
+      );
       if ('conflict' in submission) {
         const { conflict } = submission;
         if (conflict.code === 'ambiguous_instance' && conflict.candidates && conflict.candidates.length > 0) {
@@ -126,6 +143,7 @@ function PendingImportCard(props: {
         });
         return;
       }
+      startNewAttempt();
       setPhase({
         kind: 'error',
         message: finalJob.message || t('product.pendingImport.failed'),
@@ -141,6 +159,7 @@ function PendingImportCard(props: {
     if (policy === 'cancel') {
       try {
         await resolveImportJob(jobId, 'cancel');
+        startNewAttempt();
         setPhase({ kind: 'idle' });
       } catch (err) {
         setPhase({ kind: 'error', message: errorMessage(err) });
@@ -161,6 +180,7 @@ function PendingImportCard(props: {
         });
         return;
       }
+      startNewAttempt();
       setPhase({ kind: 'error', message: finalJob.message || t('product.pendingImport.failed') });
     } catch (err) {
       setPhase({ kind: 'error', message: errorMessage(err) });
@@ -252,6 +272,24 @@ function PendingImportCard(props: {
             </button>
           </div>
         )}
+
+        {needsFormat ? (
+          <label className="pd-pending-field">
+            <span className="pd-note">{t('product.pendingImport.archiveFormatLabel')}</span>
+            <select
+              className="pd-select"
+              value={chosenFormat}
+              disabled={busy}
+              onChange={(e) => setModelFormat(e.target.value)}
+            >
+              {formatChoices.map((format) => (
+                <option key={format} value={format}>
+                  {format.toUpperCase()}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : null}
 
         {showConflictPolicy ? (
           <label className="pd-pending-field">

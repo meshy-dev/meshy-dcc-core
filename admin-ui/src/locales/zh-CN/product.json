@@ -343,6 +343,7 @@
   "pendingImport.autoLaunchCheck": "若 {app} 未运行则自动启动",
   "pendingImport.notRunningHint": "{app} 已安装但尚未打开，请先打开软件后重试。",
   "pendingImport.notInstalledHint": "尚未安装 {app} 连接器。",
+  "pendingImport.archiveFormatLabel": "压缩包里模型的格式",
   "pendingImport.conflictPolicyLabel": "已有打开工程时",
   "pendingImport.policy.ask": "替换前询问",
   "pendingImport.policy.closeAndNew": "关闭并新建工程",

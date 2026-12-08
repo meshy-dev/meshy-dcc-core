@@ -343,6 +343,7 @@
   "pendingImport.autoLaunchCheck": "열려 있지 않으면 {app} 자동 실행",
   "pendingImport.notRunningHint": "{app}이(가) 설치되어 있지만 실행 중이 아닙니다. 앱을 연 뒤 다시 시도하세요.",
   "pendingImport.notInstalledHint": "{app} 커넥터가 아직 설치되지 않았습니다.",
+  "pendingImport.archiveFormatLabel": "ZIP 안의 모델 형식",
   "pendingImport.conflictPolicyLabel": "프로젝트가 열려 있을 때",
   "pendingImport.policy.ask": "교체 전 묻기",
   "pendingImport.policy.closeAndNew": "닫고 새 프로젝트 만들기",

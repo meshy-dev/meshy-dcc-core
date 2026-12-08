@@ -835,6 +835,9 @@ pub struct ConfirmPendingImportBody {
     pub auto_launch_confirmed: Option<bool>,
     #[serde(default)]
     pub mark_confirmed: Option<bool>,
+    /// Model format the user chose for a link that does not name one.
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
 /// `POST /admin/api/pending-imports/{id}/confirm`
@@ -919,19 +922,37 @@ pub async fn handle_pending_imports_confirm(
         );
     };
 
-    let format = item
-        .format
-        .clone()
-        .or_else(|| {
-            url::Url::parse(&resolved_url).ok().and_then(|u| {
-                std::path::Path::new(u.path())
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|s| s.to_ascii_lowercase())
-                    .filter(|s| is_format(s))
-            })
-        })
-        .unwrap_or_else(|| "glb".to_string());
+    // The format names the model; a `.zip` holds one and does not say which.
+    let chosen = body.format.map(|f| f.trim().to_ascii_lowercase());
+    if let Some(ref f) = chosen
+        && (!is_format(f) || f == "zip")
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_format",
+            "format must name the model format (glb, fbx, obj, ...), not zip",
+        );
+    }
+    let named = chosen.or_else(|| item.format.clone().filter(|f| f != "zip"));
+    let from_url = url::Url::parse(&resolved_url).ok().and_then(|u| {
+        std::path::Path::new(u.path())
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|s| is_format(s))
+    });
+    let format = match (named, from_url) {
+        (Some(format), _) => format,
+        (None, Some(ext)) if ext == "zip" => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "missing_format",
+                "this link points to a .zip without naming the model format in it; choose the format",
+            );
+        }
+        (None, Some(ext)) => ext,
+        (None, None) => "glb".to_string(),
+    };
 
     let instance_id = body
         .instance_id

@@ -110,15 +110,7 @@ pub async fn run_cli_import(
                     format!("import URL rejected: {err}"),
                 )
             })?;
-            let resolved_format = format
-                .or_else(|| infer_format_from_path_str(validated.path()))
-                .ok_or_else(|| {
-                    Refusal::new(
-                        RefusalKind::InvalidInput,
-                        "missing_format",
-                        "could not infer asset format from URL; pass --format <glb|fbx|obj|...>",
-                    )
-                })?;
+            let resolved_format = url_import_format(format, validated.path())?;
 
             submit_and_poll_gateway_import(
                 base_url,
@@ -572,6 +564,22 @@ fn infer_format_from_path_str(path: &str) -> Option<String> {
     infer_format_from_path(Path::new(path))
 }
 
+/// The model format of a URL import: `--format`, else the URL's extension.
+/// A `.zip` holds one model without saying which format, so it needs
+/// `--format`.
+fn url_import_format(format: Option<String>, url_path: &str) -> Result<String, Refusal> {
+    format
+        .or_else(|| infer_format_from_path_str(url_path).filter(|ext| ext != "zip"))
+        .ok_or_else(|| {
+            Refusal::new(
+                RefusalKind::InvalidInput,
+                "missing_format",
+                "the URL does not name the model format (a .zip holds one without saying which); \
+                 pass --format <glb|fbx|obj|...>",
+            )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -656,6 +664,21 @@ mod tests {
 
     /// A gateway started without `MESHY_DCC_WEBAPP_IMPORT` refuses website
     /// imports; the CLI's own imports still go through.
+    #[test]
+    fn a_zip_url_needs_the_model_format() {
+        let refusal = url_import_format(None, "/models/1/hero.zip").unwrap_err();
+        assert_eq!(refusal.reason, "missing_format");
+        assert!(refusal.message.contains("--format"), "{}", refusal.message);
+        assert_eq!(
+            url_import_format(Some("fbx".into()), "/models/1/hero.zip").unwrap(),
+            "fbx"
+        );
+        assert_eq!(
+            url_import_format(None, "/models/1/hero.GLB").unwrap(),
+            "glb"
+        );
+    }
+
     #[tokio::test]
     async fn imports_work_while_website_imports_are_off() {
         let refused = || async {
