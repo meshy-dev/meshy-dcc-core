@@ -639,6 +639,53 @@ test.describe('meshy-dcc ui', () => {
     expect(submitted).toEqual([painterA]);
   });
 
+  test('a reopened link whose request ID an earlier import used is sent again only on request', async ({ page }) => {
+    // An earlier card of this link sent GLB under its request ID.
+    const submitted = [{ requestId: 'link-req', format: 'glb' }];
+    const jobs = await mockLinkImport(page, { url: 'https://assets.meshy.ai/models/1/hero.zip' });
+    await page.route('**/admin/api/imports/import', (route) => {
+      const body = route.request().postDataJSON();
+      // Like the gateway: a request ID names one request.
+      if (submitted.some((s) => s.requestId === body.request_id && s.format !== body.format)) {
+        return route.fulfill({
+          status: 409,
+          json: {
+            status: 'error', code: 'request_id_conflict', retryable: false,
+            message: 'this request_id was already used for a different import',
+          },
+        });
+      }
+      submitted.push({ requestId: body.request_id, format: body.format });
+      jobs.set(body.request_id, 'job-new');
+      return route.fulfill({
+        status: 202,
+        json: { job_id: 'job-new', request_id: body.request_id, status: 'running', stage: 'downloading' },
+      });
+    });
+    await page.route('**/admin/api/imports/jobs/job-new', (route) =>
+      route.fulfill({
+        json: {
+          job_id: 'job-new', request_id: 'link-req-2', status: 'ok', stage: 'completed', duration_ms: 5,
+          readback: { imported_nodes: ['Hero'], imported_count: 1, warnings: [] },
+        },
+      }));
+
+    await open(page, 'home');
+    const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+    await card.getByLabel('Model format in the .zip').selectOption('fbx');
+    await card.getByRole('button', { name: 'Confirm & Import' }).click();
+    await expect(card.getByText('this request_id was already used for a different import')).toBeVisible();
+    await expect(card.getByText('Check the scene before importing it again.', { exact: false })).toBeVisible();
+    await expect(card.getByRole('button', { name: 'Confirm & Import' })).toBeDisabled();
+
+    await card.getByRole('button', { name: 'Not in Blender? Import again' }).click();
+    await expect(card.getByText('Imported “Hero” into Blender')).toBeVisible();
+    expect(submitted).toEqual([
+      { requestId: 'link-req', format: 'glb' },
+      { requestId: 'link-req-2', format: 'fbx' },
+    ]);
+  });
+
   test('a .zip link without a model format asks for one', async ({ page }) => {
     const confirms: Array<Record<string, unknown>> = [];
     await mockLinkImport(page, { url: 'https://assets.meshy.ai/models/1/hero.zip' }, confirms);

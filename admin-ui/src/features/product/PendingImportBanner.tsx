@@ -128,7 +128,11 @@ function PendingImportCard(props: {
             setPhase({ kind: 'confirm_launch', message: conflict.message });
             return;
           }
-          setPhase({ kind: 'error', message: conflict.message });
+          // An earlier card of this link used its request ID for another
+          // import, which may have reached the scene: a new attempt only on
+          // request, after the user checked.
+          const checkScene = conflict.code === 'request_id_conflict';
+          setPhase({ kind: 'error', message: conflict.message, checkScene });
           return;
         }
         setPhase({ kind: 'running', stage: submission.accepted.stage || t('product.pendingImport.stage.importing') });

@@ -375,8 +375,10 @@ mod admin_surface {
                 .unwrap_err();
             assert_eq!(refused.body.code, "request_id_conflict");
 
-            // A new attempt of the second card is its own.
+            // A new attempt of the second card has a fresh request ID, which
+            // that card owns.
             let retry = confirm(&admin, &second_card, body(None, Some("bbbb2222"), true)).await;
+            assert_ne!(retry["import_request"]["request_id"], "send-7");
             let retry_job = admit(&admin, &retry);
             let followed = confirm(&admin, &second_card, body(None, None, false)).await;
             assert_eq!(followed["job_id"], retry_job.as_str(), "{followed}");
