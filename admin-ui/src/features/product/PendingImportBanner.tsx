@@ -59,9 +59,9 @@ function PendingImportCard(props: {
   const [phase, setPhase] = useState<ImportPhase>({ kind: 'idle' });
   const [modelFormat, setModelFormat] = useState('');
   // The gateway keeps the request ID of the link's current attempt, also
-  // across a reload. Once a job ends without changing the scene, sending
-  // again starts a new attempt. After a job that may have imported, sending
-  // again finds that job: the user checks the scene instead of importing twice.
+  // across a reload, and names the job that attempt started. Once a job ends
+  // without changing the scene, sending again starts a new attempt. After a
+  // job that may have imported, the user checks the scene before a new one.
   const [newAttemptNext, setNewAttemptNext] = useState(false);
   const startNewAttempt = () => setNewAttemptNext(true);
   const endAttempt = (job: ImportJobStatus) => {
@@ -109,28 +109,34 @@ function PendingImportCard(props: {
       });
       setNewAttemptNext(false);
 
-      const submission = await submitImport(confirmed.import_request);
-      if ('conflict' in submission) {
-        const { conflict } = submission;
-        if (conflict.code === 'ambiguous_instance' && conflict.candidates && conflict.candidates.length > 0) {
-          setPhase({
-            kind: 'ambiguous',
-            message: conflict.message,
-            candidates: conflict.candidates,
-          });
+      // This attempt already started a job (the page was reloaded): follow it.
+      // Its request may differ from what the controls show now.
+      let jobId = confirmed.job_id;
+      if (!jobId) {
+        const submission = await submitImport(confirmed.import_request);
+        if ('conflict' in submission) {
+          const { conflict } = submission;
+          if (conflict.code === 'ambiguous_instance' && conflict.candidates && conflict.candidates.length > 0) {
+            setPhase({
+              kind: 'ambiguous',
+              message: conflict.message,
+              candidates: conflict.candidates,
+            });
+            return;
+          }
+          if (conflict.code === 'host_not_running' && conflict.can_auto_launch) {
+            setPhase({ kind: 'confirm_launch', message: conflict.message });
+            return;
+          }
+          setPhase({ kind: 'error', message: conflict.message });
           return;
         }
-        if (conflict.code === 'host_not_running' && conflict.can_auto_launch) {
-          setPhase({ kind: 'confirm_launch', message: conflict.message });
-          return;
-        }
-        setPhase({ kind: 'error', message: conflict.message });
-        return;
+        setPhase({ kind: 'running', stage: submission.accepted.stage || t('product.pendingImport.stage.importing') });
+        jobId = submission.accepted.job_id;
       }
 
-      setPhase({ kind: 'running', stage: submission.accepted.stage || t('product.pendingImport.stage.importing') });
       const finalJob: ImportJobStatus = await pollImportJobUntilSettled(
-        submission.accepted.job_id,
+        jobId,
         (job) => {
           if (job.stage) setPhase({ kind: 'running', stage: job.stage });
         },

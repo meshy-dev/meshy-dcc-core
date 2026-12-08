@@ -286,6 +286,12 @@ impl ImportService {
         }
     }
 
+    /// The job a request with `request_id` already started, if any.
+    #[must_use]
+    pub fn job_id_for_request(&self, request_id: &str) -> Option<String> {
+        self.jobs.by_request(request_id).map(|job| job.job_id)
+    }
+
     /// The current state of job `job_id`.
     ///
     /// # Errors

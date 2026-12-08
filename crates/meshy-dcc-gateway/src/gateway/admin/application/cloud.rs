@@ -145,7 +145,11 @@ pub enum PendingImportStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PendingImportItem {
     pub id: String,
+    /// The link's own request ID: reopening the link finds this item by it.
     pub request_id: String,
+    /// Request ID of the current import attempt, once a retry started one.
+    #[serde(skip)]
+    pub attempt_request_id: Option<String>,
     pub dcc_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
@@ -330,6 +334,7 @@ impl PendingImportStore {
         let item = PendingImportItem {
             id: Uuid::new_v4().to_string(),
             request_id,
+            attempt_request_id: None,
             dcc_type,
             format,
             url,
@@ -382,12 +387,14 @@ impl PendingImportStore {
 
     /// Give `id` a new request ID for a new import attempt. Later
     /// confirmations return it, so a reloaded page finds that attempt's job.
+    /// The link keeps its own request ID, so reopening it finds this item.
     pub(crate) fn start_new_attempt(&self, id: &str) -> Option<String> {
         let mut guard = self.items.lock();
         prune_expired(&mut guard, now_unix_secs());
         let item = guard.iter_mut().find(|item| item.id == id)?;
-        item.request_id = uuid::Uuid::new_v4().to_string();
-        Some(item.request_id.clone())
+        let request_id = Uuid::new_v4().to_string();
+        item.attempt_request_id = Some(request_id.clone());
+        Some(request_id)
     }
 }
 
@@ -858,7 +865,9 @@ pub struct ConfirmPendingImportBody {
 ///
 /// Resolves a pending import's download URL (calling Hosted MCP `download_model`
 /// if only `task_id` was provided) and returns a ready-to-submit
-/// `/admin/api/imports/import` request body.
+/// `/admin/api/imports/import` request body. When the link's current attempt
+/// already started a job, `job_id` names it: follow that job instead of
+/// submitting.
 pub async fn handle_pending_imports_confirm(
     State(state): State<AdminState>,
     Path(id): Path<String>,
@@ -984,8 +993,13 @@ pub async fn handle_pending_imports_confirm(
         };
         request_id
     } else {
-        item.request_id.clone()
+        item.attempt_request_id
+            .clone()
+            .unwrap_or_else(|| item.request_id.clone())
     };
+    // A job this attempt already started answers a later confirmation (a
+    // reloaded page), whose choices may no longer match that job's request.
+    let job_id = state.imports().job_id_for_request(&request_id);
 
     if body.mark_confirmed.unwrap_or(false) {
         let _ = state
@@ -1012,12 +1026,15 @@ pub async fn handle_pending_imports_confirm(
         import_request.insert("auto_launch_confirmed".into(), json!(auto_launch));
     }
 
-    Json(json!({
+    let mut answer = json!({
         "ok": true,
         "id": item.id,
         "import_request": Value::Object(import_request),
-    }))
-    .into_response()
+    });
+    if let Some(job_id) = job_id {
+        answer["job_id"] = json!(job_id);
+    }
+    Json(answer).into_response()
 }
 
 /// `POST /admin/api/pending-imports/{id}/dismiss`

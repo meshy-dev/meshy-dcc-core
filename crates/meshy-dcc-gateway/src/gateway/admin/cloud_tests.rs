@@ -596,24 +596,28 @@ mod tests {
     }
 
     /// A new attempt gives the link a new request ID, which later
-    /// confirmations (a reloaded page) return.
+    /// confirmations (a reloaded page) return. Reopening the link still
+    /// finds its item by the link's own request ID.
     #[tokio::test]
     async fn a_new_attempt_keeps_its_request_id_for_later_confirmations() {
         let dir = tempfile::tempdir().unwrap();
         let router = build_admin_router(enabled_admin_state(dir.path()));
-        let (status, created) = send_json(
-            router.clone(),
-            local_peer(),
-            Method::POST,
-            "/api/pending-imports",
-            Some(json!({
-                "request_id": "link-1",
-                "dcc_type": "blender",
-                "format": "glb",
-                "url": "https://assets.meshy.ai/models/task-9/hero.glb",
-            })),
-        )
-        .await;
+        let link = json!({
+            "request_id": "link-1",
+            "dcc_type": "blender",
+            "format": "glb",
+            "url": "https://assets.meshy.ai/models/task-9/hero.glb",
+        });
+        let enqueue = || {
+            send_json(
+                router.clone(),
+                local_peer(),
+                Method::POST,
+                "/api/pending-imports",
+                Some(link.clone()),
+            )
+        };
+        let (status, created) = enqueue().await;
         assert_eq!(status, StatusCode::CREATED, "{created}");
         let uri = format!(
             "/api/pending-imports/{}/confirm",
@@ -636,6 +640,21 @@ mod tests {
         assert_ne!(retry, "link-1");
         let (_, again) = confirm(json!({})).await;
         assert_eq!(request_id(&again), retry, "a reloaded page finds the retry");
+
+        let (_, reopened) = enqueue().await;
+        assert_eq!(reopened["item"]["id"], created["item"]["id"], "{reopened}");
+        assert_eq!(reopened["item"]["request_id"], "link-1");
+        let (_, listed) = send_json(
+            router.clone(),
+            local_peer(),
+            Method::GET,
+            "/api/pending-imports",
+            None,
+        )
+        .await;
+        assert_eq!(listed["items"].as_array().unwrap().len(), 1, "{listed}");
+        let (_, after_reopen) = confirm(json!({})).await;
+        assert_eq!(request_id(&after_reopen), retry);
         let (_, another) = confirm(json!({"new_attempt": true})).await;
         assert_ne!(request_id(&another), retry);
     }

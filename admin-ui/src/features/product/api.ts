@@ -669,7 +669,8 @@ export function useConfirmPendingImport() {
       format?: string;
       new_attempt?: boolean;
     }) =>
-      postJson<{ ok: boolean; id: string; import_request: ImportPayload }>(
+      // `job_id`: the job this link's current attempt already started.
+      postJson<{ ok: boolean; id: string; import_request: ImportPayload; job_id?: string }>(
         `/pending-imports/${encodeURIComponent(body.id)}/confirm`,
         {
           instance_id: body.instance_id,

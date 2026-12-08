@@ -234,6 +234,88 @@ mod admin_surface {
         assert_eq!(assert_activity_parity(&app, false).await["state"], "busy");
     }
 
+    /// A reloaded page shows the link's default choices again. Confirming
+    /// then names the job the current attempt started, instead of a request
+    /// with those choices that the job's request ID would refuse.
+    #[tokio::test]
+    async fn confirming_a_link_again_names_the_job_its_attempt_started() {
+        use axum::Json;
+        use axum::extract::{Path, State};
+
+        use crate::gateway::admin::application::cloud::{
+            ConfirmPendingImportBody, EnqueuePendingImportBody, handle_pending_imports_confirm,
+        };
+        use crate::gateway::import::jobs::{Admission, JobRecord};
+        use crate::gateway::import::types::ValidatedImportRequest;
+
+        let dir = tempfile::tempdir().unwrap();
+        let admin = AdminState::new(gateway_state(dir.path()));
+        let item = admin
+            .pending_imports
+            .enqueue(EnqueuePendingImportBody {
+                request_id: Some("send-42".into()),
+                dcc_type: "blender".into(),
+                format: None,
+                url: Some("https://assets.meshy.ai/models/1/crate.zip".into()),
+                task_id: None,
+                name: None,
+                instance_id: None,
+                conflict_policy: None,
+                animation: None,
+            })
+            .unwrap();
+        let confirm = |format: &str, new_attempt: bool| {
+            let body = ConfirmPendingImportBody {
+                format: Some(format.into()),
+                new_attempt: Some(new_attempt),
+                ..Default::default()
+            };
+            let (admin, id) = (admin.clone(), item.id.clone());
+            async move {
+                let response =
+                    handle_pending_imports_confirm(State(admin), Path(id), Some(Json(body))).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                serde_json::from_slice::<Value>(&bytes).unwrap()
+            }
+        };
+
+        // The first attempt's GLB job failed; the user retries with FBX.
+        let first = confirm("glb", false).await;
+        assert!(first.get("job_id").is_none(), "{first}");
+        let retry = confirm("fbx", true).await;
+        assert!(retry.get("job_id").is_none(), "{retry}");
+        let submitted = &retry["import_request"];
+        let request = ValidatedImportRequest {
+            request_id: submitted["request_id"].as_str().unwrap().into(),
+            dcc_type: "blender".into(),
+            instance_id: None,
+            url: submitted["url"].as_str().unwrap().into(),
+            format: submitted["format"].as_str().unwrap().into(),
+            name: None,
+            animation: None,
+            conflict_policy: Default::default(),
+            auto_launch_confirmed: false,
+        };
+        assert_eq!(request.format, "fbx");
+        let record = JobRecord::running(&request, "downloading");
+        let job_id = record.job_id.clone();
+        assert!(matches!(
+            admin.imports().jobs().admit(record),
+            Admission::Inserted(_)
+        ));
+
+        // The reloaded page confirms with its default GLB.
+        let reloaded = confirm("glb", false).await;
+        assert_eq!(reloaded["job_id"], job_id.as_str(), "{reloaded}");
+        assert_eq!(
+            reloaded["import_request"]["request_id"],
+            retry["import_request"]["request_id"]
+        );
+        let next = confirm("glb", true).await;
+        assert!(next.get("job_id").is_none(), "{next}");
+    }
+
     #[tokio::test]
     async fn dropping_the_router_releases_the_gateway_state() {
         let dir = tempfile::tempdir().unwrap();
