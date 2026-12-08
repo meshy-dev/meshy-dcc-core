@@ -28,7 +28,10 @@ type ImportPhase =
   | { kind: 'confirm_launch'; message: string }
   | { kind: 'needs_action'; jobId: string; message: string; policies: ResolvePolicy[] }
   | { kind: 'ok'; message: string }
-  | { kind: 'error'; message: string };
+  | { kind: 'error'; message: string; checkScene?: boolean };
+
+/** Job codes after which the scene may already hold the asset. */
+const SCENE_MAY_HAVE_CHANGED = new Set(['outcome_unknown', 'readback_empty']);
 
 function PendingImportCard(props: {
   t: T;
@@ -56,9 +59,16 @@ function PendingImportCard(props: {
   const [phase, setPhase] = useState<ImportPhase>({ kind: 'idle' });
   const [modelFormat, setModelFormat] = useState('');
   // The link's request ID names its first attempt. Once a job ends without
-  // importing, sending again is a new attempt with its own ID.
+  // changing the scene, sending again is a new attempt with its own ID. After
+  // a job that may have imported, sending again finds that job: the user
+  // checks the scene instead of importing twice.
   const [retryRequestId, setRetryRequestId] = useState<string | null>(null);
   const startNewAttempt = () => setRetryRequestId(crypto.randomUUID());
+  const endAttempt = (job: ImportJobStatus) => {
+    const checkScene = SCENE_MAY_HAVE_CHANGED.has(job.code ?? '');
+    if (!checkScene) startNewAttempt();
+    setPhase({ kind: 'error', message: job.message || t('product.pendingImport.failed'), checkScene });
+  };
 
   useEffect(() => {
     if (!selectedInstance && matchingInstances.length === 1) {
@@ -143,11 +153,7 @@ function PendingImportCard(props: {
         });
         return;
       }
-      startNewAttempt();
-      setPhase({
-        kind: 'error',
-        message: finalJob.message || t('product.pendingImport.failed'),
-      });
+      endAttempt(finalJob);
     } catch (err) {
       setPhase({ kind: 'error', message: errorMessage(err) });
     }
@@ -180,8 +186,7 @@ function PendingImportCard(props: {
         });
         return;
       }
-      startNewAttempt();
-      setPhase({ kind: 'error', message: finalJob.message || t('product.pendingImport.failed') });
+      endAttempt(finalJob);
     } catch (err) {
       setPhase({ kind: 'error', message: errorMessage(err) });
     }
@@ -386,6 +391,9 @@ function PendingImportCard(props: {
       ) : null}
 
       {phase.kind === 'error' ? <p className="pd-error">{phase.message}</p> : null}
+      {phase.kind === 'error' && phase.checkScene ? (
+        <p className="pd-note">{t('product.pendingImport.checkScene', { app: dccLabel })}</p>
+      ) : null}
       {phase.kind === 'ok' ? <Tag tone="ok">{phase.message}</Tag> : null}
 
       <div className="pd-pending-foot">

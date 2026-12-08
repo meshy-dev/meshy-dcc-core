@@ -355,6 +355,7 @@
   "pendingImport.stage.importing": "正在导入到 DCC…",
   "pendingImport.imported": "已将“{asset}”导入到 {app}",
   "pendingImport.failed": "导入未完成。",
+  "pendingImport.checkScene": "资产可能已经导入了 {app}。再次导入前请先检查场景。",
   "pendingImport.localConfirmHint": "由 meshy-dcc://import 触发。在你确认之前不会执行导入。",
   "pendingImport.confirm": "确认并导入",
   "pendingImport.importing": "导入中…"

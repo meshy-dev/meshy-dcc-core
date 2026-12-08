@@ -442,6 +442,55 @@ test.describe('meshy-dcc ui', () => {
     expect(submitted[1]).not.toBe('link-req');
   });
 
+  for (const [route, code] of [['the first job', 'outcome_unknown'], ['a resolved project conflict', 'readback_empty']] as const) {
+    test(`a link import that may have reached the scene is not sent twice (${route})`, async ({ page }) => {
+      const submitted: string[] = [];
+      let resolved = false;
+      await mockLinkImport(page, { format: 'glb', url: 'https://assets.meshy.ai/models/1/hero.glb' });
+      await page.route('**/admin/api/imports/import', (route) => {
+        const body = route.request().postDataJSON();
+        submitted.push(body.request_id);
+        return route.fulfill({
+          status: 202,
+          json: {
+            job_id: body.request_id === 'link-req' ? 'job-1' : 'job-new', request_id: body.request_id,
+            status: 'running', stage: 'downloading',
+          },
+        });
+      });
+      const ended = {
+        job_id: 'job-1', request_id: 'link-req', status: 'error', stage: 'importing', duration_ms: 5,
+        code, message: 'Blender did not answer in time.',
+      };
+      const waiting = {
+        job_id: 'job-1', request_id: 'link-req', status: 'needs_action', stage: 'awaiting_resolution', duration_ms: 5,
+        code: 'project_open', message: 'A project is open.', details: { allowed_policies: ['import_resource'] },
+      };
+      await page.route('**/admin/api/imports/jobs/job-1', (route) =>
+        route.fulfill({ json: code === 'outcome_unknown' || resolved ? ended : waiting }));
+      await page.route('**/admin/api/imports/jobs/job-1/resolve', (route) => {
+        resolved = true;
+        return route.fulfill({
+          status: 202,
+          json: { job_id: 'job-1', request_id: 'link-req', status: 'running', stage: 'importing' },
+        });
+      });
+
+      await open(page, 'home');
+      const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+      await card.getByRole('button', { name: 'Confirm & Import' }).click();
+      if (code === 'readback_empty') {
+        await card.locator('.pd-pending-alert').getByRole('button', { name: 'Import as Resource' }).click();
+      }
+      await expect(card.getByText('Blender did not answer in time.')).toBeVisible();
+      await expect(card.getByText('Check the scene before importing it again.', { exact: false })).toBeVisible();
+
+      await card.getByRole('button', { name: 'Confirm & Import' }).click();
+      await expect.poll(() => submitted.length).toBe(2);
+      expect(submitted).toEqual(['link-req', 'link-req']);
+    });
+  }
+
   test('a .zip link without a model format asks for one', async ({ page }) => {
     const confirms: Array<Record<string, unknown>> = [];
     await mockLinkImport(page, { url: 'https://assets.meshy.ai/models/1/hero.zip' }, confirms);
