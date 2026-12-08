@@ -347,6 +347,7 @@
   "pendingImport.policy.ask": "Ask before replacing",
   "pendingImport.policy.closeAndNew": "Close & New Project",
   "pendingImport.policy.importResource": "Import as Resource",
+  "pendingImport.policy.cancel": "Cancel",
   "pendingImport.launchAndImport": "Launch {app} & Import",
   "pendingImport.painterConflict": "A project is already open in Substance 3D Painter. Choose how to continue:",
   "pendingImport.stage.preparing": "Preparing import…",

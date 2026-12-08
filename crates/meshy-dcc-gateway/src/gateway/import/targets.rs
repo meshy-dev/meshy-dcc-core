@@ -14,6 +14,7 @@ use meshy_dcc_transport::discovery::types::ServiceEntry;
 use super::catalog::{catalog_host, install_command};
 use super::host::ImportHost;
 use super::installed::normalize_dcc;
+use super::scrub::scrub_message;
 use super::types::{ImportContract, ImportTarget, SceneImportDeclaration, UnsupportedReason};
 
 /// How long after registering a connector may still be about to declare:
@@ -148,7 +149,8 @@ fn sanitized_display_name(entry: &ServiceEntry) -> String {
     if let Some(ref name) = entry.display_name {
         let trimmed = name.trim();
         if !trimmed.is_empty() && !looks_like_absolute_path(trimmed) {
-            return trimmed.to_string();
+            // A path inside the name (`Blender (/Users/a/city.blend)`) goes.
+            return scrub_message(trimmed);
         }
     }
     let dcc_label = meshy_dcc_models::DccName::parse(&entry.dcc_type)
@@ -169,4 +171,18 @@ fn looks_like_absolute_path(s: &str) -> bool {
         || (s.len() >= 3
             && s.as_bytes()[1] == b':'
             && (s.as_bytes()[2] == b'\\' || s.as_bytes()[2] == b'/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_names_lose_the_paths_inside_them() {
+        let mut entry = ServiceEntry::new("blender", "127.0.0.1", 9);
+        entry.display_name = Some("Blender (/Users/alice/work/city.blend)".into());
+        assert_eq!(sanitized_display_name(&entry), "Blender (<path>)");
+        entry.display_name = Some("Blender 4.2".into());
+        assert_eq!(sanitized_display_name(&entry), "Blender 4.2");
+    }
 }

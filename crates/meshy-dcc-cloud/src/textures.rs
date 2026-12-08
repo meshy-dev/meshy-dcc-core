@@ -2,7 +2,8 @@
 //!
 //! A Meshy package beside a model `<name>.<ext>` holds images named
 //! `<name>.png` (base color) and `<name>_<channel>.png`, and older packages
-//! use channel names alone (`base_color.png`, `texture_normal.png`). Each image
+//! use channel names alone (`base_color.png`, `texture_normal.png`). An image
+//! of another prefix is known by its `_<channel>` ending. Each image
 //! [`crate::asset::AssetFetcher`] staged is put in a generic material channel
 //! for the connector's import request, so connectors need none of these names.
 
@@ -70,6 +71,24 @@ fn channel_of(name: &str, stem: &str) -> Option<&'static str> {
         .iter()
         .find(|(_, spellings)| spellings.contains(&suffix))
         .map(|(channel, _)| *channel)
+        .or_else(|| channel_ending(name))
+}
+
+/// The channel a name like `<anything>_<channel>` ends with; the longest
+/// spelling wins (`_metallic_roughness` over `_roughness`).
+fn channel_ending(name: &str) -> Option<&'static str> {
+    CHANNEL_NAMES
+        .iter()
+        .flat_map(|(channel, spellings)| {
+            spellings.iter().map(move |spelling| (*channel, *spelling))
+        })
+        .filter(|(_, spelling)| {
+            name.strip_suffix(spelling)
+                .and_then(|head| head.strip_suffix(['_', '-', '.']))
+                .is_some_and(|head| !head.is_empty())
+        })
+        .max_by_key(|(_, spelling)| spelling.len())
+        .map(|(channel, _)| channel)
 }
 
 #[cfg(test)]
@@ -132,6 +151,37 @@ mod tests {
         assert_eq!(
             channels.keys().map(String::as_str).collect::<Vec<_>>(),
             ["base_color", "height", "metallic_roughness", "normal"]
+        );
+    }
+
+    #[test]
+    fn images_of_another_prefix_are_known_by_their_channel_ending() {
+        let channels = meshy_texture_channels(
+            Path::new("/s/model.fbx"),
+            &paths(&[
+                "Stone Golem_base_color.png",
+                "Stone Golem_metallic_roughness.png",
+                "Stone Golem_normal.png",
+                "Stone Golem_preview.png",
+                "_normal.png",
+            ]),
+        );
+        let named: Vec<(&str, &str)> = channels
+            .iter()
+            .map(|(channel, path)| {
+                (
+                    channel.as_str(),
+                    path.file_name().unwrap().to_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("base_color", "Stone Golem_base_color.png"),
+                ("metallic_roughness", "Stone Golem_metallic_roughness.png"),
+                ("normal", "Stone Golem_normal.png"),
+            ]
         );
     }
 }

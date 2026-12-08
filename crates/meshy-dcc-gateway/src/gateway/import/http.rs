@@ -14,6 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing};
 use serde_json::Value;
 
+use super::scrub::scrub_message;
 use super::service::{ImportRejection, ImportService, ResolveOutcome};
 
 /// Largest JSON body the import routes accept (1 MiB).
@@ -145,7 +146,7 @@ async fn handle_resolve_job(
         let shown: String = key.chars().take(64).collect();
         return rejection(ImportRejection::bad_request(
             "unknown_field",
-            format!("unknown field '{shown}'"),
+            format!("unknown field '{}'", scrub_message(&shown)),
         ));
     }
     let Some(policy) = object.get("conflict_policy").and_then(Value::as_str) else {

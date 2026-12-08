@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../../admin-ui-core';
 import { auditI18nNamespaces } from '../../i18n';
 import {
+  allowedResolvePolicies,
   cloudSessionUsable,
   extractLibraryItems,
   fetchImportJob,
@@ -116,5 +117,23 @@ describe('imports', () => {
       { url: `${API_BASE}/imports/jobs/job-1/resolve`, method: 'POST' },
     ]);
     expect(calls.some(({ url }) => url.includes('/webapp/'))).toBe(false);
+  });
+  it('offer only the ways to continue a waiting job allows', () => {
+    const job = (details?: Record<string, unknown>) => ({
+      job_id: 'job-1',
+      request_id: 'req-1',
+      status: 'needs_action' as const,
+      stage: 'awaiting_resolution',
+      duration_ms: 0,
+      details,
+    });
+    expect(allowedResolvePolicies(job({ dirty: true, allowed_policies: ['import_resource'] }))).toEqual([
+      'import_resource',
+    ]);
+    expect(allowedResolvePolicies(job({ allowed_policies: ['close_and_new', 'import_resource', 'other'] }))).toEqual([
+      'close_and_new',
+      'import_resource',
+    ]);
+    expect(allowedResolvePolicies(job())).toEqual(['close_and_new', 'import_resource']);
   });
 });

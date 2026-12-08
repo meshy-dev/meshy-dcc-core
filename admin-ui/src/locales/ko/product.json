@@ -347,6 +347,7 @@
   "pendingImport.policy.ask": "교체 전 묻기",
   "pendingImport.policy.closeAndNew": "닫고 새 프로젝트 만들기",
   "pendingImport.policy.importResource": "리소스로 가져오기",
+  "pendingImport.policy.cancel": "취소",
   "pendingImport.launchAndImport": "{app} 실행 및 가져오기",
   "pendingImport.painterConflict": "Substance 3D Painter에 이미 프로젝트가 열려 있습니다. 계속할 방법을 선택하세요:",
   "pendingImport.stage.preparing": "가져오기 준비 중…",

@@ -373,6 +373,16 @@ impl ContractFixture {
         self.seen.lock().clone()
     }
 
+    /// The directories under the staging root, sorted.
+    #[must_use]
+    pub fn staged_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir(&self.staging_root)
+            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default();
+        dirs.sort();
+        dirs
+    }
+
     /// URL of `path` (e.g. `"/hero.glb"`) on the mock CDN.
     #[must_use]
     pub fn cdn_url(&self, path: &str) -> String {

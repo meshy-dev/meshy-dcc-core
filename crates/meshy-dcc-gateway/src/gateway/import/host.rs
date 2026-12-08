@@ -6,14 +6,20 @@
 //! gateway's implementation; tests can substitute their own.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use meshy_dcc_transport::discovery::types::{ServiceEntry, instance_status_from_entry};
 
+use meshy_dcc_gateway_core::policy::GatewayPolicyOperation;
+
 use crate::gateway::backend_client::call_backend;
-use crate::gateway::capability_service::{call_service, safe_discovery_target};
+use crate::gateway::capability::{CapabilityRecord, tool_slug};
+use crate::gateway::capability_service::{
+    call_service, policy_denied_error, safe_discovery_target,
+};
 use crate::gateway::http_registration::entry_mcp_url;
 use crate::gateway::state::GatewayState;
 use crate::gateway::tools::tool_load_skill;
@@ -82,15 +88,19 @@ pub trait ImportHost: Send + Sync {
         skill: &str,
     ) -> Result<(), String>;
 
-    /// Call the backend tool `tool` on exactly the instance `entry`. A failed
-    /// call's code is `instance_offline` (not sent), `import_failed` (the
-    /// connector refused it) or `outcome_unknown`.
+    /// Call the backend tool `tool` of `skill` on exactly the instance
+    /// `entry`, under the gateway's policy, for at most `budget`. A failed
+    /// call's code is `instance_offline` (not sent, may be retried),
+    /// `import_failed` (refused before it reached the scene),
+    /// `internal_error` or `outcome_unknown`.
     async fn call_tool(
         &self,
         entry: &ServiceEntry,
+        skill: &str,
         tool: &str,
         arguments: Value,
         request_id: &str,
+        budget: Duration,
     ) -> Result<Value, HostError>;
 }
 
@@ -111,14 +121,19 @@ fn call_error_code(message: &str) -> &'static str {
 }
 
 /// The import job code of a failed indexed call (`call_service`'s error
-/// kind): `instance_offline` when the call was not sent to a serving
-/// instance, `import_failed` when the gateway or the host refused it, and
-/// `outcome_unknown` otherwise.
+/// kind): `instance_offline` when the instance was not serving and the call
+/// can be sent again, `import_failed` when the gateway or the connector
+/// refused it before it reached the scene (a missing tool included),
+/// `internal_error` when the gateway's safety check refused the target, and
+/// `outcome_unknown` otherwise: a call that broke after it was sent
+/// (`backend-error`, `host-died`, a timeout) may have changed the scene.
 fn service_error_code(kind: &str) -> &'static str {
     match kind {
-        "instance-offline" | "not-ready" | "not-applied" | "host-busy" | "not-found"
-        | "unknown-slug" => "instance_offline",
-        "policy-denied"
+        "instance-offline" | "not-ready" | "not-applied" | "host-busy" => "instance_offline",
+        "not-found"
+        | "unknown-slug"
+        | "discovery-only-tool"
+        | "policy-denied"
         | "unauthorized"
         | "instance-leased"
         | "lease-owner-mismatch"
@@ -127,8 +142,8 @@ fn service_error_code(kind: &str) -> &'static str {
         | "skill-not-loaded"
         | "ambiguous"
         | "affinity-violation"
-        | "thread-affinity-violation"
-        | "backend-error" => "import_failed",
+        | "thread-affinity-violation" => "import_failed",
+        "unsafe-backend-target" => "internal_error",
         _ => "outcome_unknown",
     }
 }
@@ -221,23 +236,65 @@ impl ImportHost for GatewayImportHost {
     async fn call_tool(
         &self,
         entry: &ServiceEntry,
+        skill: &str,
         tool: &str,
         arguments: Value,
         request_id: &str,
+        budget: Duration,
     ) -> Result<Value, HostError> {
+        let indexed = self
+            .gateway
+            .capability_index
+            .snapshot()
+            .records
+            .iter()
+            .find(|record| {
+                record.instance_id == entry.instance_id
+                    && (record.backend_tool == tool || record.callable_id == tool)
+            })
+            .cloned();
         // An indexed, loaded tool goes through the gateway's call path, with
         // its tool policy and instance lease checks.
-        let indexed = self
-            .indexed_tools(entry.instance_id)
-            .into_iter()
-            .find(|row| row.loaded && (row.backend_tool == tool || row.callable_id == tool));
-        if let Some(row) = indexed {
-            return call_service(&self.gateway, &row.tool_slug, arguments, None, None, None)
-                .await
-                .map_err(|error| {
-                    HostError::new(service_error_code(&error.kind), error.message, false)
-                });
+        if let Some(record) = indexed.as_ref().filter(|record| record.loaded) {
+            let meta = meshy_dcc_jsonrpc::meta_with_timeout_ms(
+                None,
+                u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
+            );
+            return call_service(
+                &self.gateway,
+                &record.tool_slug,
+                arguments,
+                meta,
+                None,
+                None,
+            )
+            .await
+            .map_err(|error| {
+                HostError::new(service_error_code(&error.kind), error.message, false)
+            });
         }
+        // Any other call meets the same policy as an indexed call of `tool`.
+        let record = indexed.unwrap_or_else(|| {
+            CapabilityRecord::new(
+                tool_slug(&entry.dcc_type, &entry.instance_id, tool),
+                tool.to_string(),
+                tool.to_string(),
+                Some(skill.to_string()),
+                "",
+                Vec::new(),
+                entry.dcc_type.clone(),
+                entry.instance_id,
+                false,
+                false,
+                None,
+            )
+        });
+        self.gateway
+            .policy
+            .enforce_record(GatewayPolicyOperation::Call, &record)
+            .map_err(|denial| {
+                HostError::new("import_failed", policy_denied_error(denial).message, false)
+            })?;
         crate::gateway::lease_guard::check_call_owner(entry, None).map_err(|error| {
             HostError::new(
                 "import_failed",
@@ -257,7 +314,7 @@ impl ImportHost for GatewayImportHost {
             "tools/call",
             Some(params),
             Some(request_id.to_string()),
-            self.gateway.backend_timeout,
+            budget.min(self.gateway.backend_timeout),
         )
         .await
         .map_err(|error| HostError::new(call_error_code(&error), error, false))

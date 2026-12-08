@@ -11,6 +11,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, header};
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -93,7 +94,8 @@ impl Adapter {
 
 /// `respond(tool, arguments)` answers every call except `load_skill`; an
 /// import call waits `delay` first. Indexed tools arrive on the REST call
-/// endpoint, which answers the tool's own result as `output`.
+/// endpoint, which answers the tool's own result as `output`, or the
+/// [`rest_answer`] a respond function returns.
 async fn adapter(respond: Respond, delay: Option<Duration>) -> Adapter {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let seen = calls.clone();
@@ -116,20 +118,34 @@ async fn adapter(respond: Respond, delay: Option<Duration>) -> Adapter {
                                 tokio::time::sleep(delay).await;
                             }
                             let result = respond(&tool, &args);
+                            let request_id = headers
+                                .get("x-request-id")
+                                .and_then(|value| value.to_str().ok())
+                                .unwrap_or_default()
+                                .to_string();
+                            if let Some(status) = result.get(REST_STATUS).and_then(Value::as_u64) {
+                                let status =
+                                    axum::http::StatusCode::from_u16(status as u16).unwrap();
+                                let body = match result[REST_BODY].clone() {
+                                    Value::String(raw) => raw,
+                                    mut body => {
+                                        body["request_id"] = json!(request_id);
+                                        body.to_string()
+                                    }
+                                };
+                                return (status, body).into_response();
+                            }
                             let output = result["content"][0]["text"]
                                 .as_str()
                                 .and_then(|text| serde_json::from_str::<Value>(text).ok())
                                 .unwrap_or(result);
-                            let request_id = headers
-                                .get("x-request-id")
-                                .and_then(|value| value.to_str().ok())
-                                .unwrap_or_default();
                             axum::Json(json!({
                                 "slug": tool,
                                 "output": output,
                                 "validation_skipped": false,
                                 "request_id": request_id,
                             }))
+                            .into_response()
                         }
                     },
                 ),
@@ -170,6 +186,42 @@ async fn adapter(respond: Respond, delay: Option<Duration>) -> Adapter {
         calls,
         _stop: stop,
     }
+}
+
+const REST_STATUS: &str = "__rest_status";
+const REST_BODY: &str = "__rest_body";
+
+/// A REST call answer with `status` and `body`: a raw string, or a JSON
+/// error the endpoint stamps with the call's `request_id`.
+fn rest_answer(status: u16, body: Value) -> Value {
+    json!({REST_STATUS: status, REST_BODY: body})
+}
+
+/// Index `dcc`'s declared import tool on `instance_id` as loaded, as the
+/// gateway does once the skill is loaded: the import then goes through
+/// `call_service`.
+fn index_import_tool(gs: &GatewayState, dcc: &str, instance_id: &str) {
+    use crate::gateway::capability::{CapabilityRecord, InstanceFingerprint, tool_slug};
+
+    let uuid = Uuid::parse_str(instance_id).unwrap();
+    let tool = format!("{dcc}_import_to_scene__import_to_scene");
+    gs.capability_index.upsert_instance(
+        uuid,
+        vec![CapabilityRecord::new(
+            tool_slug(dcc, &uuid, &tool),
+            tool.clone(),
+            tool,
+            Some(format!("{dcc}-import-to-scene")),
+            "Import a file into the scene",
+            Vec::new(),
+            dcc.into(),
+            uuid,
+            true,
+            true,
+            None,
+        )],
+        InstanceFingerprint(1),
+    );
 }
 
 /// An adapter whose import tool reports `nodes` as imported.
@@ -522,6 +574,10 @@ async fn an_import_to_a_starting_instance_waits_for_its_declaration_in_the_job()
     let (_, job) = get_job(&app, &job_id).await;
     assert_eq!(job["status"], "running", "{job}");
     assert_eq!(job["stage"], "launching_host", "{job}");
+    assert_eq!(
+        job["instance_id"], id,
+        "the job names the instance it waits for"
+    );
     assert_eq!(cdn.downloads.load(Ordering::SeqCst), 0);
 
     declare(&gs, &id, declaration("blender", &["glb"], false, false));
@@ -572,8 +628,6 @@ async fn a_starting_instance_that_closes_ends_its_waiting_job_at_once() {
 /// path: an instance another client holds a lease on is not imported into.
 #[tokio::test]
 async fn an_indexed_import_tool_respects_instance_leases() {
-    use crate::gateway::capability::{CapabilityRecord, InstanceFingerprint, tool_slug};
-
     let dir = tempfile::tempdir().unwrap();
     let staging = tempfile::tempdir().unwrap();
     let gs = gateway_state(dir.path());
@@ -587,24 +641,7 @@ async fn an_indexed_import_tool_respects_instance_leases() {
         OLD,
     );
     let uuid = Uuid::parse_str(&id).unwrap();
-    let tool = "blender_import_to_scene__import_to_scene";
-    gs.capability_index.upsert_instance(
-        uuid,
-        vec![CapabilityRecord::new(
-            tool_slug("blender", &uuid, tool),
-            tool.into(),
-            tool.into(),
-            Some("blender-import-to-scene".into()),
-            "Import a file into the scene",
-            Vec::new(),
-            "blender".into(),
-            uuid,
-            true,
-            true,
-            None,
-        )],
-        InstanceFingerprint(1),
-    );
+    index_import_tool(&gs, "blender", &id);
     let mut entry = gs
         .registry
         .list_all()
@@ -649,7 +686,7 @@ async fn a_starting_instance_that_never_declares_needs_an_upgrade() {
     let cdn = cdn().await;
     let adapter = importing_adapter(&["Hero"]).await;
     // Registered long enough ago that its grace period ends during the job.
-    register(
+    let id = register(
         &gs,
         "maya",
         adapter.port,
@@ -668,6 +705,7 @@ async fn a_starting_instance_that_never_declares_needs_an_upgrade() {
     assert_eq!(job["status"], "error", "{job}");
     assert_eq!(job["code"], "adapter_upgrade_required", "{job}");
     assert_eq!(job["stage"], "launching_host", "{job}");
+    assert_eq!(job["instance_id"], id, "{job}");
     assert_eq!(job["retryable"], false);
     assert_eq!(
         job["command"],
@@ -675,6 +713,38 @@ async fn a_starting_instance_that_never_declares_needs_an_upgrade() {
     );
     assert!(adapter.import_calls().is_empty());
     assert_eq!(cdn.downloads.load(Ordering::SeqCst), 0);
+}
+
+/// A starting instance that declares other formats ends the job with
+/// `unsupported_format` and names itself, so the website can send again to
+/// the same instance in a format it takes.
+#[tokio::test]
+async fn a_starting_instance_without_the_format_names_itself_in_the_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+    let gs = gateway_state(dir.path());
+    let cdn = cdn().await;
+    let adapter = importing_adapter(&["Hero"]).await;
+    let id = register(&gs, "blender", adapter.port, None, Duration::ZERO);
+    let app = routes(&service_for(&gs, &cdn, staging.path()));
+
+    let (status, accepted) = post_import(
+        &app,
+        json!({"dcc_type": "blender", "url": cdn.url("/hero.glb"), "format": "glb"}),
+    )
+    .await;
+    assert_eq!(status, 202, "{accepted}");
+    declare(
+        &gs,
+        &id,
+        declaration("blender", &["fbx", "obj"], false, false),
+    );
+    let job = settle(&app, accepted["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["code"], "unsupported_format", "{job}");
+    assert_eq!(job["stage"], "launching_host", "{job}");
+    assert_eq!(job["instance_id"], id, "{job}");
+    assert_eq!(job["supported_formats"], json!(["fbx", "obj"]));
+    assert!(adapter.import_calls().is_empty());
 }
 
 // ── The import request sent to the connector ────────────────────────────────
@@ -1128,7 +1198,7 @@ async fn the_same_request_id_returns_the_same_job() {
     let gs = gateway_state(dir.path());
     let cdn = cdn().await;
     let adapter = importing_adapter(&["Hero"]).await;
-    register(
+    let id = register(
         &gs,
         "blender",
         adapter.port,
@@ -1163,12 +1233,24 @@ async fn the_same_request_id_returns_the_same_job() {
         post_import(&app, renamed).await.1["job_id"],
         first["job_id"]
     );
-    let mut changed = body.clone();
-    changed["url"] = json!(cdn.url("/two-fbx.zip"));
-    let (status, error) = post_import(&app, changed).await;
-    assert_eq!(status, 409, "{error}");
-    assert_eq!(error["code"], "request_id_conflict");
-    assert_eq!(error["retryable"], false);
+    for (key, value) in [
+        ("url", json!(cdn.url("/two-fbx.zip"))),
+        ("dcc_type", json!("maya")),
+        ("instance_id", json!(id)),
+    ] {
+        let mut changed = body.clone();
+        changed[key] = value;
+        let (status, error) = post_import(&app, changed).await;
+        assert_eq!(status, 409, "{key}: {error}");
+        assert_eq!(error["code"], "request_id_conflict");
+        assert_eq!(error["retryable"], false);
+    }
+    // A malformed field is reported before the request ID is looked up.
+    let mut short = body.clone();
+    short["instance_id"] = json!("abc");
+    let (status, error) = post_import(&app, short).await;
+    assert_eq!(status, 400, "{error}");
+    assert_eq!(error["code"], "invalid_instance_id");
 
     // A request refused before a job existed can be sent again as new.
     let mut refused = body.clone();
@@ -1237,6 +1319,18 @@ async fn import_with(
     path: &str,
     format: &str,
 ) -> (Value, Adapter, PathBuf) {
+    import_through(respond, delay, backend_timeout, path, format, false).await
+}
+
+/// [`import_with`], through the gateway's call path when `indexed`.
+async fn import_through(
+    respond: Respond,
+    delay: Option<Duration>,
+    backend_timeout: Option<Duration>,
+    path: &str,
+    format: &str,
+    indexed: bool,
+) -> (Value, Adapter, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let staging = tempfile::tempdir().unwrap();
     let mut gs = gateway_state(dir.path());
@@ -1245,13 +1339,16 @@ async fn import_with(
     }
     let cdn = cdn().await;
     let adapter = adapter(respond, delay).await;
-    register(
+    let id = register(
         &gs,
         "blender",
         adapter.port,
         Some(declaration("blender", &[format], false, false)),
         OLD,
     );
+    if indexed {
+        index_import_tool(&gs, "blender", &id);
+    }
     let app = routes(&service_for(&gs, &cdn, staging.path()));
     let (status, accepted) = post_import(
         &app,
@@ -1367,6 +1464,140 @@ async fn a_call_that_times_out_after_dispatch_has_an_unknown_outcome() {
     assert_eq!(job["retryable"], false);
     assert_eq!(adapter.import_calls().len(), 1);
     assert_eq!(staged_dirs(&root).len(), 1, "kept for the connector");
+}
+
+#[tokio::test]
+async fn the_gateway_policy_applies_whether_or_not_the_tool_is_indexed() {
+    use meshy_dcc_gateway_core::policy::GatewayPolicy;
+
+    let policies = [
+        GatewayPolicy {
+            read_only: true,
+            ..GatewayPolicy::default()
+        },
+        GatewayPolicy {
+            allowed_skill_names: vec!["blender-scene".into()],
+            ..GatewayPolicy::default()
+        },
+    ];
+    for policy in policies {
+        for indexed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let staging = tempfile::tempdir().unwrap();
+            let mut gs = gateway_state(dir.path());
+            gs.policy = Arc::new(policy.clone());
+            let cdn = cdn().await;
+            let blender = importing_adapter(&["Hero"]).await;
+            let id = register(
+                &gs,
+                "blender",
+                blender.port,
+                Some(declaration("blender", &["glb"], false, false)),
+                OLD,
+            );
+            if indexed {
+                index_import_tool(&gs, "blender", &id);
+            }
+            let app = routes(&service_for(&gs, &cdn, staging.path()));
+            let (status, accepted) = post_import(
+                &app,
+                json!({"dcc_type": "blender", "url": cdn.url("/hero.glb"), "format": "glb"}),
+            )
+            .await;
+            assert_eq!(status, 202, "{accepted}");
+            let job = settle(&app, accepted["job_id"].as_str().unwrap()).await;
+            let case = format!("indexed={indexed} {policy:?}");
+            assert_eq!(job["code"], "import_failed", "{case}: {job}");
+            assert_eq!(job["retryable"], false, "{case}");
+            assert!(
+                blender.import_calls().is_empty(),
+                "{case}: the connector was called"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_indexed_call_that_breaks_after_dispatch_has_an_unknown_outcome() {
+    // The connector got the call, then its answer was lost: an empty or
+    // broken body, or a server error without a refusal kind.
+    for answer in [
+        rest_answer(200, json!("")),
+        rest_answer(200, json!("{\"slug\": ")),
+        rest_answer(502, json!("upstream connection reset")),
+    ] {
+        let respond: Respond = Arc::new(move |_, _| answer.clone());
+        let (job, adapter, root) =
+            import_through(respond, None, None, "/hero.glb", "glb", true).await;
+        assert_eq!(job["status"], "error", "{job}");
+        assert_eq!(job["code"], "outcome_unknown", "{job}");
+        assert_eq!(job["stage"], "importing");
+        assert_eq!(job["retryable"], false);
+        assert_eq!(adapter.import_calls().len(), 1, "sent once, not replayed");
+        assert_eq!(staged_dirs(&root).len(), 1, "kept for the connector");
+    }
+}
+
+/// An instance whose endpoint the gateway's safety check refuses is never
+/// called; the job ends as an internal error.
+#[tokio::test]
+async fn an_instance_the_safety_check_refuses_is_not_called() {
+    let dir = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+    let gs = gateway_state(dir.path());
+    let cdn = cdn().await;
+    let adapter = importing_adapter(&["Hero"]).await;
+    let id = register(
+        &gs,
+        "blender",
+        adapter.port,
+        Some(declaration("blender", &["glb"], false, false)),
+        OLD,
+    );
+    let uuid = Uuid::parse_str(&id).unwrap();
+    let mut entry = gs
+        .registry
+        .list_all()
+        .into_iter()
+        .find(|entry| entry.instance_id == uuid)
+        .unwrap();
+    entry.metadata.insert(
+        "mcp_url".into(),
+        format!("http://127.0.0.1:{}/mcp?next=elsewhere", adapter.port),
+    );
+    gs.registry.register(entry).unwrap();
+    let app = routes(&service_for(&gs, &cdn, staging.path()));
+
+    let (status, accepted) = post_import(
+        &app,
+        json!({"dcc_type": "blender", "url": cdn.url("/hero.glb"), "format": "glb"}),
+    )
+    .await;
+    assert_eq!(status, 202, "{accepted}");
+    let job = settle(&app, accepted["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["code"], "internal_error", "{job}");
+    assert_eq!(job["retryable"], false);
+    assert!(adapter.import_calls().is_empty());
+}
+
+#[tokio::test]
+async fn an_indexed_tool_the_connector_does_not_have_is_an_import_failure() {
+    for kind in ["not-found", "unknown-slug"] {
+        let respond: Respond = Arc::new(move |_, _| {
+            rest_answer(
+                404,
+                json!({"kind": kind, "message": "no import tool on this connector"}),
+            )
+        });
+        let (job, _, root) = import_through(respond, None, None, "/hero.glb", "glb", true).await;
+        assert_eq!(job["status"], "error", "{kind}: {job}");
+        assert_eq!(job["code"], "import_failed", "{kind}: {job}");
+        assert_eq!(job["retryable"], false, "{kind}");
+        assert!(
+            staged_dirs(&root).is_empty(),
+            "{kind}: nothing reads the files"
+        );
+    }
 }
 
 // ── Archives ────────────────────────────────────────────────────────────────
@@ -1674,7 +1905,9 @@ async fn orphaned_staging_directories_are_removed_at_start_and_every_hour() {
         std::fs::create_dir_all(path.join("extracted")).unwrap();
         std::fs::write(path.join("extracted").join("a.glb"), b"x").unwrap();
         if ours {
-            std::fs::write(path.join(meshy_dcc_cloud::asset::STAGING_MARKER), b"").unwrap();
+            let marker = path.join(meshy_dcc_cloud::asset::STAGING_MARKER);
+            std::fs::write(&marker, b"").unwrap();
+            set_mtime(&marker, age);
         }
         set_mtime(&path, age);
         path
@@ -1876,12 +2109,14 @@ impl ImportHost for LaunchHost {
     async fn call_tool(
         &self,
         entry: &ServiceEntry,
+        skill: &str,
         tool: &str,
         arguments: Value,
         request_id: &str,
+        budget: Duration,
     ) -> Result<Value, HostError> {
         self.gateway
-            .call_tool(entry, tool, arguments, request_id)
+            .call_tool(entry, skill, tool, arguments, request_id, budget)
             .await
     }
 }

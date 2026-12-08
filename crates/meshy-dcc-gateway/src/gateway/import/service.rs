@@ -248,13 +248,7 @@ impl ImportService {
             .collect();
 
         if let Some(ref requested_id) = validated.instance_id {
-            let needle = requested_id.trim().to_ascii_lowercase();
-            if needle.len() < 4 {
-                return Err(ImportRejection::bad_request(
-                    "invalid_instance_id",
-                    "instance_id must be at least 4 characters",
-                ));
-            }
+            let needle = requested_id.to_ascii_lowercase();
             matching.retain(|t| {
                 let id = t.instance_id.to_ascii_lowercase();
                 id == needle
@@ -439,7 +433,8 @@ impl ImportService {
     ) -> Result<ImportAcceptedResponse, ImportRejection> {
         if target.awaiting_declaration {
             // Registered moments ago: wait for its declaration in the job.
-            let record = JobRecord::running(&validated, "launching_host");
+            let mut record = JobRecord::running(&validated, "launching_host");
+            record.instance_id = Some(target.instance_id.clone());
             return self.admit(record, move |ctx, job_id| ctx.spawn_import(job_id, target));
         }
         if let Err(failure) = check_request(self.host.as_ref(), &target, &validated) {
@@ -550,8 +545,14 @@ impl ImportService {
 
         let instance_id = match obj.get("instance_id") {
             None | Some(Value::Null) => None,
-            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
-            Some(Value::String(_)) => None,
+            Some(Value::String(s)) if s.trim().len() >= 4 => Some(s.trim().to_string()),
+            Some(Value::String(s)) if s.trim().is_empty() => None,
+            Some(Value::String(_)) => {
+                return Err(bad_request(
+                    "invalid_instance_id",
+                    "instance_id must be at least 4 characters",
+                ));
+            }
             Some(_) => {
                 return Err(bad_request(
                     "invalid_instance_id",

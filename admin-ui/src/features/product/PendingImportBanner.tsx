@@ -14,6 +14,8 @@ import {
   type PendingImportItem,
   type ImportCandidateInstance,
   type ImportJobStatus,
+  type ResolvePolicy,
+  allowedResolvePolicies,
 } from './api';
 import { dccName } from './catalog';
 import { DccLogo, Tag, type T } from './ui';
@@ -23,7 +25,7 @@ type ImportPhase =
   | { kind: 'running'; stage: string }
   | { kind: 'ambiguous'; message: string; candidates: ImportCandidateInstance[] }
   | { kind: 'confirm_launch'; message: string }
-  | { kind: 'needs_action'; jobId: string; message: string }
+  | { kind: 'needs_action'; jobId: string; message: string; policies: ResolvePolicy[] }
   | { kind: 'ok'; message: string }
   | { kind: 'error'; message: string };
 
@@ -112,6 +114,7 @@ function PendingImportCard(props: {
           kind: 'needs_action',
           jobId: finalJob.job_id,
           message: finalJob.message || t('product.pendingImport.painterConflict'),
+          policies: allowedResolvePolicies(finalJob),
         });
         return;
       }
@@ -132,9 +135,18 @@ function PendingImportCard(props: {
     }
   }
 
-  async function resolvePainterConflict(policy: 'close_and_new' | 'import_resource') {
+  async function resolvePainterConflict(policy: ResolvePolicy | 'cancel') {
     if (phase.kind !== 'needs_action') return;
     const { jobId } = phase;
+    if (policy === 'cancel') {
+      try {
+        await resolveImportJob(jobId, 'cancel');
+        setPhase({ kind: 'idle' });
+      } catch (err) {
+        setPhase({ kind: 'error', message: errorMessage(err) });
+      }
+      return;
+    }
     setPhase({ kind: 'running', stage: t('product.pendingImport.stage.importing') });
     try {
       await resolveImportJob(jobId, policy);
@@ -202,16 +214,18 @@ function PendingImportCard(props: {
             >
               <option value="">{t('product.pendingImport.selectInstance')}</option>
               {matchingInstances.map((inst) => (
-                <option key={inst.instance_id} value={inst.instance_id}>
+                <option key={inst.instance_id} value={inst.instance_id} disabled={!inst.import_supported}>
                   {inst.display_name} ({inst.instance_short})
+                  {inst.import_supported ? '' : ` (${t('product.library.targetCannotImport')})`}
                 </option>
               ))}
             </select>
           </label>
         ) : matchingInstances.length === 1 ? (
           <div className="pd-pending-meta">
-            <Tag tone="ok" dot>
+            <Tag tone={matchingInstances[0].import_supported ? 'ok' : 'warn'} dot>
               {matchingInstances[0].display_name} ({matchingInstances[0].instance_short})
+              {matchingInstances[0].import_supported ? '' : ` (${t('product.library.targetCannotImport')})`}
             </Tag>
           </div>
         ) : installedInfo?.installed ? (
@@ -301,21 +315,33 @@ function PendingImportCard(props: {
         <div className="pd-pending-alert">
           <p className="pd-note">{phase.message}</p>
           <div className="pd-pending-actions">
-            <button
-              type="button"
-              className="pd-btn sm primary"
-              disabled={busy}
-              onClick={() => void resolvePainterConflict('close_and_new')}
-            >
-              {t('product.pendingImport.policy.closeAndNew')}
-            </button>
+            {phase.policies.includes('close_and_new') ? (
+              <button
+                type="button"
+                className="pd-btn sm primary"
+                disabled={busy}
+                onClick={() => void resolvePainterConflict('close_and_new')}
+              >
+                {t('product.pendingImport.policy.closeAndNew')}
+              </button>
+            ) : null}
+            {phase.policies.includes('import_resource') ? (
+              <button
+                type="button"
+                className="pd-btn sm secondary"
+                disabled={busy}
+                onClick={() => void resolvePainterConflict('import_resource')}
+              >
+                {t('product.pendingImport.policy.importResource')}
+              </button>
+            ) : null}
             <button
               type="button"
               className="pd-btn sm secondary"
               disabled={busy}
-              onClick={() => void resolvePainterConflict('import_resource')}
+              onClick={() => void resolvePainterConflict('cancel')}
             >
-              {t('product.pendingImport.policy.importResource')}
+              {t('product.pendingImport.policy.cancel')}
             </button>
           </div>
         </div>

@@ -60,9 +60,24 @@ pub async fn start_host(request: StartHostRequest) -> anyhow::Result<Value> {
         Ok(report)
     };
 
-    let _lock = tokio::time::timeout(request.timeout, host_lock(&request.registry_dir, &dcc_type))
-        .await
-        .map_err(|_| anyhow::anyhow!("launch deadline elapsed before the host lock"))??;
+    let lock =
+        tokio::time::timeout(request.timeout, host_lock(&request.registry_dir, &dcc_type)).await;
+    let Ok(lock) = lock else {
+        return failure(
+            BlockingState::Timeout,
+            format!("another start of {dcc_type} held it past the deadline"),
+            json!({}),
+        );
+    };
+    let _lock = lock?;
+    // Starting a host past the deadline would start one nobody waits for.
+    if started.elapsed() >= request.timeout {
+        return failure(
+            BlockingState::Timeout,
+            format!("the deadline passed before {dcc_type} could be started"),
+            json!({}),
+        );
+    }
 
     let plan = match host_plan(&request.registry_dir, &dcc_type) {
         Ok(plan) => plan,
@@ -137,11 +152,27 @@ pub async fn start_host(request: StartHostRequest) -> anyhow::Result<Value> {
     }))
 }
 
+/// Whether the registry (or the read-only `transition` registry) holds a
+/// launch plan that starts the host of `dcc_type` without a project: the
+/// plan [`start_host`] would use.
+#[must_use]
+pub fn can_start_host(registry_dir: &Path, transition: Option<&Path>, dcc_type: &str) -> bool {
+    host_plan_in(registry_dir, transition, dcc_type).is_ok()
+}
+
 /// The registry's launch plan for `dcc_type`, when it starts the host
 /// without a project.
 fn host_plan(registry_dir: &Path, dcc_type: &str) -> Result<LaunchPlan, (BlockingState, String)> {
     let transition = meshy_dcc_paths::transition_registry_dir(registry_dir);
-    let (raw, path) = match state_plan(registry_dir, transition.as_deref(), dcc_type) {
+    host_plan_in(registry_dir, transition.as_deref(), dcc_type)
+}
+
+fn host_plan_in(
+    registry_dir: &Path,
+    transition: Option<&Path>,
+    dcc_type: &str,
+) -> Result<LaunchPlan, (BlockingState, String)> {
+    let (raw, path) = match state_plan(registry_dir, transition, dcc_type) {
         None => {
             return Err((
                 BlockingState::LaunchPlanMissing,

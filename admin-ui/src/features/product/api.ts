@@ -595,9 +595,20 @@ export async function fetchImportJob(jobId: string): Promise<ImportJobStatus> {
   return adminJsonResponse<ImportJobStatus>(res, path);
 }
 
+/** A way to continue an import that waits for the user. */
+export type ResolvePolicy = 'close_and_new' | 'import_resource';
+
+/** The ways to continue `job` it offers (`details.allowed_policies`). */
+export function allowedResolvePolicies(job: ImportJobStatus): ResolvePolicy[] {
+  const offered = job.details?.allowed_policies;
+  const known: ResolvePolicy[] = ['close_and_new', 'import_resource'];
+  if (!Array.isArray(offered)) return known;
+  return known.filter((policy) => offered.includes(policy));
+}
+
 export async function resolveImportJob(
   jobId: string,
-  conflictPolicy: 'close_and_new' | 'import_resource',
+  conflictPolicy: ResolvePolicy | 'cancel',
 ): Promise<ImportAccepted> {
   const path = `${IMPORTS_PATH}/jobs/${encodeURIComponent(jobId)}/resolve`;
   const res = await fetch(`${API_BASE}${path}`, {

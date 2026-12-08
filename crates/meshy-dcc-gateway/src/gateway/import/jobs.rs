@@ -17,7 +17,7 @@ use serde_json::Value;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use meshy_dcc_cloud::asset::{AssetFetcher, StagedAsset};
+use meshy_dcc_cloud::asset::{AssetFetcher, STAGING_MARKER, StagedAsset};
 use meshy_dcc_cloud::textures::meshy_texture_channels;
 
 use super::catalog::install_command;
@@ -297,29 +297,39 @@ impl Jobs {
             .map(|job| job.job_id.clone())
             .collect();
         for job_id in expired {
-            removed.extend(self.remove(&job_id));
+            removed.extend(self.remove(&job_id, now));
         }
-        if self.jobs.len() >= MAX_JOBS {
+        if self.jobs.len() > MAX_JOBS {
             let mut finished: Vec<(Instant, String)> = self
                 .jobs
                 .values()
                 .filter_map(|job| job.finished_at.map(|at| (at, job.job_id.clone())))
                 .collect();
             finished.sort();
-            let excess = self.jobs.len() + 1 - MAX_JOBS;
+            let excess = self.jobs.len() - MAX_JOBS;
             for (_, job_id) in finished.into_iter().take(excess) {
-                removed.extend(self.remove(&job_id));
+                removed.extend(self.remove(&job_id, now));
             }
         }
         removed
     }
 
-    fn remove(&mut self, job_id: &str) -> Option<PathBuf> {
+    /// Forget a job. Returns its staged directory to remove now, unless the
+    /// job ended with an unknown outcome less than
+    /// [`UNKNOWN_OUTCOME_STAGING`] ago: the connector may still be reading
+    /// those files, and the staging sweep removes them later.
+    fn remove(&mut self, job_id: &str, now: Instant) -> Option<PathBuf> {
         let job = self.jobs.remove(job_id)?;
         if self.by_request.get(&job.request_id) == Some(&job.job_id) {
             self.by_request.remove(&job.request_id);
         }
-        job.staged.map(|staged| staged.staging_dir)
+        let in_use = job.code.as_deref() == Some("outcome_unknown")
+            && job.finished_at.is_some_and(|finished| {
+                now.saturating_duration_since(finished) < UNKNOWN_OUTCOME_STAGING
+            });
+        job.staged
+            .filter(|_| !in_use)
+            .map(|staged| staged.staging_dir)
     }
 
     fn tidy(&mut self) -> Vec<PathBuf> {
@@ -370,7 +380,7 @@ impl ImportJobStore {
 
     /// Add `record` unless its request ID already has a job.
     pub(crate) fn admit(&self, record: JobRecord) -> Admission {
-        self.with(|jobs, _| {
+        self.with(|jobs, removed| {
             if let Some(existing) = jobs
                 .by_request
                 .get(&record.request_id)
@@ -385,6 +395,7 @@ impl ImportJobStore {
             jobs.by_request
                 .insert(record.request_id.clone(), record.job_id.clone());
             jobs.jobs.insert(record.job_id.clone(), record.clone());
+            removed.extend(jobs.prune(Instant::now()));
             Admission::Inserted(record)
         })
     }
@@ -722,6 +733,10 @@ impl JobContext {
                 "the started host reported an invalid instance ID",
             ));
         };
+        // The job names the instance it waits for, and fails with it.
+        self.jobs.update(job_id, |job| {
+            job.instance_id = Some(uuid.to_string());
+        });
         let deadline = Instant::now() + LAUNCH_REGISTRATION_TIMEOUT;
         let mut seen = live;
         loop {
@@ -843,6 +858,11 @@ impl JobContext {
             self.expire_at(deadline);
         }
         if unknown {
+            // The staging sweep of every import service sharing the root
+            // counts the hour from the marker's change.
+            if let Err(error) = std::fs::write(staged.staging_dir.join(STAGING_MARKER), b"") {
+                tracing::debug!(error = %error, "could not refresh the staging marker");
+            }
             self.release_staging_after(job_id.to_string(), UNKNOWN_OUTCOME_STAGING);
         }
     }
@@ -922,5 +942,73 @@ pub(crate) fn unsupported_message(target: &ImportTarget, reason: UnsupportedReas
         UnsupportedReason::CoreUpgradeRequired => {
             format!("the {name} connector is newer than this Meshy DCC; upgrade Meshy DCC")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    fn request(n: usize) -> ValidatedImportRequest {
+        ValidatedImportRequest {
+            request_id: format!("req-{n}"),
+            dcc_type: "blender".into(),
+            instance_id: None,
+            url: "https://assets.meshy.ai/a.glb".into(),
+            format: "glb".into(),
+            name: None,
+            animation: None,
+            conflict_policy: ConflictPolicy::Ask,
+            auto_launch_confirmed: false,
+        }
+    }
+
+    fn insert(jobs: &mut Jobs, job: JobRecord) {
+        jobs.by_request
+            .insert(job.request_id.clone(), job.job_id.clone());
+        jobs.jobs.insert(job.job_id.clone(), job);
+    }
+
+    fn ended(n: usize, code: &str, staging_dir: Option<&Path>) -> JobRecord {
+        let mut job = JobRecord::running(&request(n), "importing");
+        job.staged = staging_dir.map(|dir| StagedAsset {
+            staging_dir: dir.to_path_buf(),
+            primary_file: dir.join("a.glb"),
+            texture_dir: None,
+            texture_files: Vec::new(),
+            sha256: String::new(),
+            format: "glb".into(),
+            bytes: 0,
+            receipt_path: dir.join("handoff-receipt.json"),
+        });
+        let _ = job.fail(JobFailure::new(code, "ended"));
+        job
+    }
+
+    #[test]
+    fn jobs_over_the_limit_go_without_the_files_of_a_fresh_unknown_outcome() {
+        let staging = tempfile::tempdir().unwrap();
+        let mut jobs = Jobs::default();
+        insert(&mut jobs, ended(0, "outcome_unknown", Some(staging.path())));
+        for n in 1..MAX_JOBS {
+            insert(&mut jobs, ended(n, "import_failed", None));
+        }
+        // At the limit nothing is dropped, also on a read.
+        assert!(jobs.prune(Instant::now()).is_empty());
+        assert_eq!(jobs.jobs.len(), MAX_JOBS);
+
+        insert(&mut jobs, ended(MAX_JOBS, "import_failed", None));
+        let removed = jobs.prune(Instant::now());
+        assert_eq!(jobs.jobs.len(), MAX_JOBS);
+        assert!(
+            !jobs.by_request.contains_key("req-0"),
+            "the oldest job is dropped"
+        );
+        assert!(
+            removed.is_empty(),
+            "the connector may still read a fresh unknown outcome's files: {removed:?}"
+        );
     }
 }

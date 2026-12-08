@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -15,6 +16,9 @@ use super::types::{ImportTarget, SceneImportDeclaration, ValidatedImportRequest}
 
 /// Most node names a read-back lists.
 const MAX_READBACK_NODES: usize = 100;
+
+/// Longest an import call takes, loading its skill included.
+pub(crate) const IMPORT_CALL_BUDGET: Duration = Duration::from_secs(120);
 
 /// Policies a `needs_action` may offer besides `cancel`.
 const RESOLUTION_POLICIES: &[&str] = &["close_and_new", "import_resource"];
@@ -79,25 +83,48 @@ pub(crate) async fn execute_import(
         );
     }
 
+    let started = Instant::now();
     let tool_loaded = host.indexed_tools(instance_uuid).iter().any(|row| {
         row.loaded && (row.backend_tool == declaration.tool || row.callable_id == declaration.tool)
     });
-    if !tool_loaded
-        && let Err(response) = host
-            .load_skill(&target.instance_id, &target.dcc_type, &declaration.skill)
-            .await
-    {
-        // The tool call below reports a skill that is really missing.
-        tracing::debug!(
-            skill = %declaration.skill,
-            response = %scrub_message(&response),
-            "loading the import skill did not succeed"
+    if !tool_loaded {
+        let loaded = tokio::time::timeout(
+            IMPORT_CALL_BUDGET,
+            host.load_skill(&target.instance_id, &target.dcc_type, &declaration.skill),
+        )
+        .await
+        .unwrap_or_else(|_| Err("timed out".to_string()));
+        if let Err(response) = loaded {
+            // The tool call below reports a skill that is really missing, and
+            // the gateway's policy for a refused one.
+            tracing::debug!(
+                skill = %declaration.skill,
+                response = %scrub_message(&response),
+                "loading the import skill did not succeed"
+            );
+        }
+    }
+    let budget = IMPORT_CALL_BUDGET.saturating_sub(started.elapsed());
+    if budget.is_zero() {
+        return ImportOutcome::error(
+            "instance_offline",
+            format!(
+                "{} ({}) did not load its import tool in time; the import was not sent",
+                target.display_name, target.instance_short
+            ),
         );
     }
 
     let arguments = import_request(declaration, request, staged, textures);
     match host
-        .call_tool(&entry, &declaration.tool, arguments, &request.request_id)
+        .call_tool(
+            &entry,
+            &declaration.skill,
+            &declaration.tool,
+            arguments,
+            &request.request_id,
+            budget,
+        )
         .await
     {
         Ok(value) => {
@@ -105,7 +132,7 @@ pub(crate) async fn execute_import(
         }
         Err(error) => {
             let code = match error.code.as_str() {
-                "instance_offline" | "import_failed" => error.code.as_str(),
+                "instance_offline" | "import_failed" | "internal_error" => error.code.as_str(),
                 _ => "outcome_unknown",
             };
             ImportOutcome::error(code, error.message)

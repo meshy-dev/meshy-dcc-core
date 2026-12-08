@@ -1958,3 +1958,38 @@ async fn a_host_without_a_project_free_plan_is_not_started() {
     assert_eq!(value["blocking_state"], "invalid_launch_plan");
     assert!(!marker.exists(), "a plan that needs a project was started");
 }
+
+/// A start that waits past its deadline for another start of the same host
+/// times out and starts nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_start_that_waits_out_its_deadline_on_the_host_lock_starts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = dir.path().join("registry");
+    let marker = dir.path().join("starts.txt");
+    let script = format!("echo started >> '{}'", marker.display());
+    host_plan(&registry, "blender", &[&script]);
+
+    // A start that holds the lock while it waits for its host to register.
+    let first = tokio::spawn(start_host(host_request(&registry, 1_500)));
+    for _ in 0..100 {
+        if marker.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(marker.exists(), "the first start did not start its host");
+
+    let second = start_host(host_request(&registry, 300)).await.unwrap();
+    assert_eq!(second["ok"], false, "{second}");
+    assert_eq!(second["blocking_state"], "timeout");
+    assert_eq!(second["pid"], Value::Null, "{second}");
+
+    let first = first.await.unwrap().unwrap();
+    assert_eq!(first["blocking_state"], "timeout", "{first}");
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap().lines().count(),
+        1,
+        "the second start started a host"
+    );
+}

@@ -479,6 +479,8 @@ async fn a_refused_resolve_leaves_the_job_waiting() {
     let job_id = accepted["job_id"].as_str().unwrap().to_string();
     let waiting = settled(&on, &job_id).await;
     assert_eq!(waiting["status"], "needs_action", "{waiting}");
+    let staged = fx.staged_dirs();
+    assert_eq!(staged.len(), 1, "{staged:?}");
     let resolve = format!("/webapp/v1/jobs/{job_id}/resolve");
 
     let (status, error) = send(
@@ -507,6 +509,7 @@ async fn a_refused_resolve_leaves_the_job_waiting() {
     assert_eq!(job["status"], "needs_action", "{job}");
     assert_eq!(job["details"], waiting["details"]);
     assert_eq!(fx.adapter_calls().len(), 1, "nothing was imported");
+    assert!(staged[0].exists(), "the staged files are kept");
 
     let (status, job) = send(
         &on,
@@ -517,6 +520,7 @@ async fn a_refused_resolve_leaves_the_job_waiting() {
     .await;
     assert_eq!(status, 200, "{job}");
     assert_eq!(job["code"], "cancelled");
+    assert!(!staged[0].exists(), "a cancelled job's files are removed");
 }
 
 /// Website imports name a Meshy archive's textures by channel for the

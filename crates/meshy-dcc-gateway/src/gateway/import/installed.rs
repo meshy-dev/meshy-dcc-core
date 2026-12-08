@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use super::catalog::BUNDLED_CATALOG;
+use super::catalog::bundled_entries;
 use super::types::InstalledDccInfo;
 
 pub(crate) fn normalize_dcc(dcc: &str) -> String {
@@ -17,11 +17,10 @@ pub(crate) fn normalize_dcc(dcc: &str) -> String {
 ///
 /// Strictly omits every absolute path (`project`, `package_dir`, `executable`).
 pub(crate) fn discover_installed_dccs(registry_dir: &Path) -> Vec<InstalledDccInfo> {
-    let catalog_entries = meshy_dcc_catalog::load_from_str(BUNDLED_CATALOG).unwrap_or_default();
     let receipts = meshy_dcc_lifecycle::application::install::receipt::list();
     let transition = meshy_dcc_paths::transition_registry_dir(registry_dir);
     classify_installed_dccs_from_receipts(
-        &catalog_entries,
+        bundled_entries(),
         &receipts,
         registry_dir,
         transition.as_deref(),
@@ -69,13 +68,11 @@ pub(crate) fn classify_installed_dccs_from_receipts(
         let dcc = normalize_dcc(&receipt.dcc_type);
         let lookup_key =
             meshy_dcc_lifecycle::application::instance_launch::plan::normalized_dcc_key(&dcc);
-        let launch_plan_exists =
-            meshy_dcc_lifecycle::application::instance_launch::plan::state_plan(
-                registry_dir,
-                transition,
-                &dcc,
-            )
-            .is_some();
+        let launch_plan_exists = meshy_dcc_lifecycle::application::instance_launch::can_start_host(
+            registry_dir,
+            transition,
+            &dcc,
+        );
 
         // Catalog declarations are authoritative for built-in hosts: an incidental
         // `project` path on an older receipt must not turn a global host (e.g.
@@ -106,6 +103,24 @@ pub(crate) fn classify_installed_dccs_from_receipts(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
+    /// Record a launch plan for `dcc` in `plans`, with `argv` after the
+    /// executable.
+    fn write_plan(plans: &Path, dcc: &str, argv: &[&str]) {
+        std::fs::create_dir_all(plans).unwrap();
+        let executable = plans.join("host-executable");
+        std::fs::write(&executable, b"").unwrap();
+        let argv: Vec<&str> = ["{executable}"].iter().chain(argv).copied().collect();
+        let key = meshy_dcc_lifecycle::application::instance_launch::plan::normalized_dcc_key(dcc);
+        std::fs::write(
+            plans.join(format!("{key}.json")),
+            serde_json::json!({"dcc_type": dcc, "executable": executable, "argv": argv})
+                .to_string(),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn discover_installed_dccs_classifies_global_hosts_as_auto_launchable_and_project_hosts_as_per_project()
      {
@@ -154,7 +169,7 @@ mod tests {
             "houdini",
             "unity",
         ] {
-            std::fs::write(plans.join(format!("{dcc}.json")), "{}").unwrap();
+            write_plan(&plans, dcc, &[]);
         }
         let classified =
             classify_installed_dccs_from_receipts(&entries, &receipts, dir.path(), None);
@@ -253,11 +268,17 @@ mod tests {
 
         assert!(!launchable(Some(&legacy)));
         let plans = legacy.join(meshy_dcc_lifecycle::domain::start_instance::LAUNCH_PLAN_DIR_NAME);
-        std::fs::create_dir_all(&plans).unwrap();
-        std::fs::write(plans.join("custom_host.json"), "{}").unwrap();
+        write_plan(&plans, "custom-host", &[]);
         assert!(!launchable(None));
         assert!(launchable(Some(&legacy)));
         assert!(!registry.exists());
+
+        // A plan that opens a project, or one that does not parse, is not
+        // the plan of a host started for an import.
+        write_plan(&plans, "custom-host", &["{project}"]);
+        assert!(!launchable(Some(&legacy)));
+        std::fs::write(plans.join("custom_host.json"), "{}").unwrap();
+        assert!(!launchable(Some(&legacy)));
     }
 
     #[test]

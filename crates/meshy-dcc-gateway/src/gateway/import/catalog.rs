@@ -21,14 +21,17 @@ pub(crate) struct CatalogHost {
     pub available_here: bool,
 }
 
+/// The bundled catalog's entries, parsed once.
+pub(crate) fn bundled_entries() -> &'static [CatalogEntry] {
+    static ENTRIES: OnceLock<Vec<CatalogEntry>> = OnceLock::new();
+    ENTRIES.get_or_init(|| meshy_dcc_catalog::load_from_str(BUNDLED_CATALOG).unwrap_or_default())
+}
+
 /// The bundled catalog's connector entries, keyed by DCC type as entries
 /// spell it.
 pub(crate) fn bundled_hosts() -> &'static BTreeMap<String, CatalogHost> {
     static HOSTS: OnceLock<BTreeMap<String, CatalogHost>> = OnceLock::new();
-    HOSTS.get_or_init(|| {
-        let entries = meshy_dcc_catalog::load_from_str(BUNDLED_CATALOG).unwrap_or_default();
-        catalog_hosts(&entries, current_platform_key())
-    })
+    HOSTS.get_or_init(|| catalog_hosts(bundled_entries(), current_platform_key()))
 }
 
 /// Connector facts of `entries` on `platform` (`macos-arm64`, ...).

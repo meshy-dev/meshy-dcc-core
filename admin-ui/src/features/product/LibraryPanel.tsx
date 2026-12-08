@@ -19,6 +19,8 @@ import {
   type CloudRegion,
   type ImportCandidateInstance,
   type ImportTarget,
+  type ResolvePolicy,
+  allowedResolvePolicies,
 } from './api';
 import { dccName } from './catalog';
 import { Command, DccLogo, ExternalLink, Icon, Tag, type T } from './ui';
@@ -28,7 +30,7 @@ type SendState =
   | { kind: 'sending'; stage: string }
   | { kind: 'ambiguous'; message: string; candidates: ImportCandidateInstance[]; format: string }
   | { kind: 'confirm_launch'; message: string; format: string }
-  | { kind: 'needs_action'; jobId: string; message: string }
+  | { kind: 'needs_action'; jobId: string; message: string; policies: ResolvePolicy[] }
   | { kind: 'ok'; message: string }
   | { kind: 'error'; message: string };
 
@@ -218,6 +220,7 @@ export function LibraryPanel(props: {
           kind: 'needs_action',
           jobId: finalJob.job_id,
           message: finalJob.message || t('product.pendingImport.painterConflict'),
+          policies: allowedResolvePolicies(finalJob),
         });
         return;
       }
@@ -237,7 +240,16 @@ export function LibraryPanel(props: {
     }
   }
 
-  async function resolveItemConflict(taskId: string, jobId: string, policy: 'close_and_new' | 'import_resource') {
+  async function resolveItemConflict(taskId: string, jobId: string, policy: ResolvePolicy | 'cancel') {
+    if (policy === 'cancel') {
+      try {
+        await resolveImportJob(jobId, 'cancel');
+        setItemState(taskId, { kind: 'idle' });
+      } catch (err) {
+        setItemState(taskId, { kind: 'error', message: errorMessage(err) });
+      }
+      return;
+    }
     setItemState(taskId, { kind: 'sending', stage: t('product.pendingImport.stage.importing') });
     try {
       await resolveImportJob(jobId, policy);
@@ -549,19 +561,30 @@ export function LibraryPanel(props: {
                               <div className="pd-pending-alert">
                                 <p className="pd-note">{state.message}</p>
                                 <div className="pd-pending-actions">
-                                  <button
-                                    type="button"
-                                    className="pd-btn sm primary"
-                                    onClick={() => void resolveItemConflict(item.id, state.jobId, 'close_and_new')}
-                                  >
-                                    {t('product.pendingImport.policy.closeAndNew')}
-                                  </button>
+                                  {state.policies.includes('close_and_new') ? (
+                                    <button
+                                      type="button"
+                                      className="pd-btn sm primary"
+                                      onClick={() => void resolveItemConflict(item.id, state.jobId, 'close_and_new')}
+                                    >
+                                      {t('product.pendingImport.policy.closeAndNew')}
+                                    </button>
+                                  ) : null}
+                                  {state.policies.includes('import_resource') ? (
+                                    <button
+                                      type="button"
+                                      className="pd-btn sm secondary"
+                                      onClick={() => void resolveItemConflict(item.id, state.jobId, 'import_resource')}
+                                    >
+                                      {t('product.pendingImport.policy.importResource')}
+                                    </button>
+                                  ) : null}
                                   <button
                                     type="button"
                                     className="pd-btn sm secondary"
-                                    onClick={() => void resolveItemConflict(item.id, state.jobId, 'import_resource')}
+                                    onClick={() => void resolveItemConflict(item.id, state.jobId, 'cancel')}
                                   >
-                                    {t('product.pendingImport.policy.importResource')}
+                                    {t('product.pendingImport.policy.cancel')}
                                   </button>
                                 </div>
                               </div>
@@ -574,7 +597,7 @@ export function LibraryPanel(props: {
                               <button
                                 type="button"
                                 className="pd-btn sm primary"
-                                disabled={!activeTarget || busy}
+                                disabled={!activeTarget || Boolean(activeTarget.unavailable) || busy}
                                 onClick={() => void sendItemToDcc(item)}
                               >
                                 {activeTarget ? (

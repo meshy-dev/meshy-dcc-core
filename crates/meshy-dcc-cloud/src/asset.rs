@@ -52,6 +52,17 @@ const TEXTURE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "tga", "exr", "webp", "bmp", "tif", "tiff",
 ];
 
+/// Removes a staging directory when staging into it fails.
+struct StagingCleanup(Option<PathBuf>);
+
+impl Drop for StagingCleanup {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
 /// Asset staged on disk by [`AssetFetcher`] with its verified SHA-256 digest.
 #[derive(Debug, Clone)]
 pub struct StagedAsset {
@@ -463,6 +474,7 @@ impl AssetFetcher {
             .join(format!("{safe_req}-{}", Uuid::new_v4().simple()));
         fs::create_dir_all(&staging_dir)
             .map_err(|err| AssetFetchError::Io(format!("create staging dir: {err}")))?;
+        let mut cleanup = StagingCleanup(Some(staging_dir.clone()));
         fs::write(staging_dir.join(STAGING_MARKER), b"")
             .map_err(|err| AssetFetchError::Io(format!("mark staging dir: {err}")))?;
 
@@ -579,6 +591,7 @@ impl AssetFetcher {
                 .map_or(0, |d| d.as_secs()),
         };
         write_receipt_atomic(&receipt_path, &receipt)?;
+        cleanup.0 = None;
 
         Ok(StagedAsset {
             staging_dir,

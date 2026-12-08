@@ -347,6 +347,7 @@
   "pendingImport.policy.ask": "替换前询问",
   "pendingImport.policy.closeAndNew": "关闭并新建工程",
   "pendingImport.policy.importResource": "作为资源导入",
+  "pendingImport.policy.cancel": "取消",
   "pendingImport.launchAndImport": "启动 {app} 并导入",
   "pendingImport.painterConflict": "Substance 3D Painter 中已有打开的工程，请选择处理方式：",
   "pendingImport.stage.preparing": "正在准备导入…",
