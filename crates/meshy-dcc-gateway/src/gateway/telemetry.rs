@@ -2,7 +2,7 @@
 //!
 //! The CLI only appends a line to `counters.log`; the long-lived gateway rolls
 //! the day up from what it already keeps (persisted tool-call traces, live
-//! instances, install receipts) and posts it once a day.
+//! instances, install receipts) once a day and retries pending sends.
 //! Nothing here sends content: every field is a count, a version, an OS/arch,
 //! a host type, or a skill name whose folder is inside an installed connector's
 //! package folder or that was installed from the marketplace (anything else is
@@ -38,7 +38,8 @@ pub const DOCS_URL: &str = "https://docs.meshy.ai/en/webapp/plugins/meshy-dcc/te
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_DELAY: Duration = Duration::from_secs(10 * 60);
+// Give the first send time to finish before a gateway waiting for its first host idles out.
+const DEFAULT_DELAY: Duration = Duration::from_secs(5 * 60);
 const TICK: Duration = Duration::from_secs(60 * 60);
 /// Days of unsent rollups kept before the oldest is dropped.
 const MAX_QUEUED_DAYS: usize = 3;
@@ -152,16 +153,21 @@ pub fn dir() -> PathBuf {
 
 /// The random install ID, created on first use. Never tied to an account.
 pub fn install_id() -> String {
-    let path = dir().join(INSTALL_ID);
-    if let Ok(text) = std::fs::read_to_string(&path)
-        && let Ok(id) = uuid::Uuid::parse_str(text.trim())
-    {
-        return id.to_string();
+    if let Some(id) = read_install_id() {
+        return id;
     }
     let id = uuid::Uuid::new_v4().to_string();
-    let _ = std::fs::create_dir_all(dir());
-    let _ = std::fs::write(&path, &id);
+    let dir = dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join(INSTALL_ID), &id);
     id
+}
+
+fn read_install_id() -> Option<String> {
+    let text = std::fs::read_to_string(dir().join(INSTALL_ID)).ok()?;
+    uuid::Uuid::parse_str(text.trim())
+        .ok()
+        .map(|id| id.to_string())
 }
 
 /// A new install ID next time; unsent rollups (which carry the old one) and
@@ -284,12 +290,12 @@ impl State {
     }
 
     pub fn save(&self) {
-        let _ = std::fs::create_dir_all(dir());
-        if let Ok(bytes) = serde_json::to_vec_pretty(self) {
-            let tmp = dir().join("state.json.tmp");
-            if std::fs::write(&tmp, bytes).is_ok() {
-                let _ = std::fs::rename(tmp, dir().join(STATE));
-            }
+        let dir = dir();
+        if std::fs::create_dir_all(&dir).is_ok()
+            && let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&dir)
+            && serde_json::to_writer_pretty(&mut tmp, self).is_ok()
+        {
+            let _ = tmp.persist(dir.join(STATE));
         }
     }
 }
@@ -483,11 +489,14 @@ pub fn daily_properties(input: &RollupInput) -> Value {
     })
 }
 
-fn day(ms: u64) -> String {
+fn iso_utc(ms: u64) -> String {
     chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms as i64)
         .unwrap_or_default()
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)[..10]
-        .to_string()
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn day(ms: u64) -> String {
+    iso_utc(ms)[..10].to_string()
 }
 
 fn events(today: &[(&'static str, Value)], install_id: &str, now_ms: u64) -> Vec<Value> {
@@ -497,8 +506,8 @@ fn events(today: &[(&'static str, Value)], install_id: &str, now_ms: u64) -> Vec
         .collect()
 }
 
-/// Payload version, sent to Statsig as `meta.schema_version`.
-const SCHEMA_VERSION: u64 = 1;
+/// Payload version carried in `meta.schema_version`.
+const SCHEMA_VERSION: u64 = 2;
 
 /// One event in the shape of Statsig's `log_event`. Metadata values are
 /// strings (lists as JSON text, `null` left out). Each `tool_calls` row becomes
@@ -528,7 +537,7 @@ fn statsig_events(name: &str, props: &Value, install_id: &str, now_ms: u64) -> V
 }
 
 /// `meta.event_id` is a UUID v5 of the install ID, day, event and row, so a
-/// day sent again keeps its IDs and the warehouse can drop the duplicates.
+/// retry keeps the same IDs for deduplication.
 fn statsig_event(
     name: &str,
     value: Option<Value>,
@@ -550,6 +559,7 @@ fn statsig_event(
         })
         .collect();
     metadata.insert("client_type".into(), json!("meshy_dcc"));
+    metadata.insert("rolled_up_at".into(), json!(iso_utc(now_ms)));
     let meta = json!({"event_id": event_id, "schema_version": SCHEMA_VERSION});
     metadata.insert("meta".into(), json!(meta.to_string()));
     let mut event = json!({
@@ -586,9 +596,8 @@ pub fn today_events(state: &State, input: &RollupInput) -> Vec<(&'static str, Va
     events
 }
 
-/// Queue today's events, drop the oldest days past the cap, and build the
-/// request. Preview runs this on a copy.
-fn enqueue(st: &mut State, today: &[(&'static str, Value)], install_id: &str, now: u64) -> Value {
+/// Queue today's events and drop the oldest days past the cap.
+fn enqueue(st: &mut State, today: &[(&'static str, Value)], install_id: &str, now: u64) {
     let queue = &mut st.queues.statsig;
     queue.push(events(today, install_id, now));
     let overflow = queue.len().saturating_sub(MAX_QUEUED_DAYS);
@@ -596,21 +605,42 @@ fn enqueue(st: &mut State, today: &[(&'static str, Value)], install_id: &str, no
     st.last_day = Some(day(now));
     st.last_rollup_ms = Some(now);
     st.last_version = Some(VERSION.to_string());
+}
+
+fn build_request(st: &State, sent_at: u64) -> Value {
+    let events: Vec<_> = st
+        .queues
+        .statsig
+        .iter()
+        .flatten()
+        .filter_map(|event| {
+            let mut event = event.as_object()?.clone();
+            // Older entries stored the rollup time in the event envelope.
+            let rolled_up_at = event.get("time").and_then(Value::as_u64);
+            if let Some(rolled_up_at) = rolled_up_at
+                && let Some(metadata) = event.get_mut("metadata").and_then(Value::as_object_mut)
+                && !metadata.contains_key("rolled_up_at")
+            {
+                metadata.insert("rolled_up_at".into(), json!(iso_utc(rolled_up_at)));
+            }
+            event.insert("time".into(), json!(sent_at));
+            Some(event)
+        })
+        .collect();
     json!({
         "sink": "statsig",
         "url": destination_url(),
         "headers": {
             "statsig-api-key": STATSIG_CLIENT_KEY,
-            "statsig-client-time": now.to_string(),
+            "statsig-client-time": sent_at.to_string(),
         },
-        "body": {"events": queue.iter().flatten().collect::<Vec<_>>()},
+        "body": {"events": events},
     })
 }
 
-/// POST one request from [`enqueue`] once, with a short timeout. True when it
+/// POST one request with a short timeout. True when it
 /// is done with: accepted, or rejected as a request (4xx other than 408/429),
-/// which sending again would not change. Other failures keep the queue until
-/// the next day's send.
+/// which sending again would not change. Other failures keep the queue for retry.
 async fn post(request: &Value) -> bool {
     let Ok(client) = reqwest::Client::builder()
         .timeout(SEND_TIMEOUT)
@@ -632,12 +662,6 @@ async fn post(request: &Value) -> bool {
                 || (status.is_client_error() && !matches!(status.as_u16(), 408 | 429))
         }
         Err(_) => false,
-    }
-}
-
-async fn send(st: &mut State, request: &Value) {
-    if post(request).await {
-        st.queues.statsig.clear();
     }
 }
 
@@ -1031,58 +1055,101 @@ mod gateway_side {
             .unwrap_or(now.saturating_sub(24 * 3_600_000))
     }
 
-    /// What the next send would post, without changing anything.
-    pub async fn preview(state: &AdminState, now: u64) -> Vec<Value> {
-        let st = State::load();
-        let mut known = st.known_skills.clone();
-        known.extend(current_known_skills(state, &st.known_skills).await);
-        let input = input(
-            state,
-            known,
-            window_start(&st, now),
-            now,
-            read_counters(false),
-        )
-        .await;
-        vec![enqueue(
-            &mut st.clone(),
-            &today_events(&st, &input),
-            &install_id(),
-            now,
-        )]
+    fn rolled_up_today(st: &State, now: u64) -> bool {
+        st.last_day.as_deref() == Some(day(now).as_str())
     }
 
-    /// Roll up and send if today has not been rolled up yet. Returns the
-    /// requests posted, if any.
-    pub async fn tick(state: &AdminState, now: u64) -> Option<Vec<Value>> {
-        if !enabled() {
-            return None;
-        }
+    /// What the next send would post, without changing anything.
+    pub async fn preview(state: &AdminState, now: u64) -> Vec<Value> {
         let mut st = State::load();
-        let found = current_known_skills(state, &st.known_skills).await;
-        st.known_skills.extend(found);
-        if st.last_day.as_deref() == Some(day(now).as_str()) {
-            st.save();
+        if !rolled_up_today(&st, now) {
+            let mut known = st.known_skills.clone();
+            known.extend(current_known_skills(state, &st.known_skills).await);
+            let input = input(
+                state,
+                known,
+                window_start(&st, now),
+                now,
+                read_counters(false),
+            )
+            .await;
+            let today = today_events(&st, &input);
+            enqueue(&mut st, &today, &install_id(), now);
+        }
+        if st.queues.statsig.is_empty() {
+            return Vec::new();
+        }
+        vec![build_request(&st, now)]
+    }
+
+    fn can_send(install_id: &str) -> bool {
+        enabled() && read_install_id().as_deref() == Some(install_id)
+    }
+
+    async fn send(st: &State, install_id: &str, clock: impl FnOnce() -> u64) -> Option<Vec<Value>> {
+        if st.queues.statsig.is_empty() || !can_send(install_id) {
             return None;
         }
-        let input = input(
-            state,
-            st.known_skills.clone(),
-            window_start(&st, now),
-            now,
-            read_counters(true),
-        )
-        .await;
-        let today = today_events(&st, &input);
-        let request = enqueue(&mut st, &today, &install_id(), now);
-        st.save();
-        send(&mut st, &request).await;
-        st.save();
+        let request = build_request(st, clock());
+        if post(&request).await {
+            let mut current = State::load();
+            // The settings or queue may have changed during the request.
+            if current.queues.statsig == st.queues.statsig && can_send(install_id) {
+                current.queues.statsig.clear();
+                current.save();
+            }
+        }
         Some(vec![request])
     }
 
-    /// The gateway's background loop: first rollup after a delay, then hourly
-    /// checks (one send per UTC day). Stops when the gateway yields its port.
+    /// Roll up once per UTC day and retry pending events on every check.
+    pub(super) async fn tick(
+        state: &AdminState,
+        mut clock: impl FnMut() -> u64,
+    ) -> Option<Vec<Value>> {
+        if !enabled() {
+            return None;
+        }
+        let now = clock();
+        let install_id = install_id();
+        let mut st = State::load();
+        let found = current_known_skills(state, &st.known_skills).await;
+        st.known_skills.extend(found);
+        let rollup = if rolled_up_today(&st, now) {
+            None
+        } else {
+            Some(
+                input(
+                    state,
+                    st.known_skills.clone(),
+                    window_start(&st, now),
+                    now,
+                    Counters::default(),
+                )
+                .await,
+            )
+        };
+        let mut current = State::load();
+        if !can_send(&install_id) {
+            return None;
+        }
+        let previous_known_count = current.known_skills.len();
+        current.known_skills.extend(st.known_skills);
+        if let Some(mut rollup) = rollup
+            && current.last_rollup_ms == st.last_rollup_ms
+        {
+            rollup.counters = read_counters(true);
+            let today = today_events(&current, &rollup);
+            enqueue(&mut current, &today, &install_id, now);
+            current.save();
+        } else if current.known_skills.len() != previous_known_count {
+            current.save();
+        }
+        send(&current, &install_id, clock).await
+    }
+
+    /// Retry pending events at startup, then roll up after a delay and check hourly.
+    /// Stops when the gateway yields its port.
     pub fn spawn(state: AdminState, mut yield_rx: tokio::sync::watch::Receiver<bool>) {
         let delay = std::env::var(DELAY_ENV)
             .ok()
@@ -1090,6 +1157,13 @@ mod gateway_side {
             .map(Duration::from_secs)
             .unwrap_or(DEFAULT_DELAY);
         tokio::spawn(async move {
+            if *yield_rx.borrow() {
+                return;
+            }
+            if enabled() && !State::load().queues.statsig.is_empty() {
+                let install_id = install_id();
+                send(&State::load(), &install_id, now_ms).await;
+            }
             let mut wait = delay;
             loop {
                 tokio::select! {
@@ -1099,7 +1173,7 @@ mod gateway_side {
                         continue;
                     }
                 }
-                tick(&state, now_ms()).await;
+                tick(&state, now_ms).await;
                 wait = TICK;
             }
         });
@@ -1301,6 +1375,7 @@ mod tests {
             assert!(serde_json::to_string(metadata).unwrap().len() <= 4096);
             assert!(e["eventName"].as_str().unwrap().len() <= 64);
             assert_eq!(metadata["client_type"], "meshy_dcc");
+            assert_eq!(metadata["rolled_up_at"], "2027-01-15T08:00:00.000Z");
             let user = e["user"].as_object().unwrap();
             assert_eq!(
                 user.keys().map(String::as_str).collect::<BTreeSet<_>>(),
@@ -1335,6 +1410,7 @@ mod tests {
                 "outcome",
                 "p50",
                 "p95",
+                "rolled_up_at",
                 "skill"
             ])
         );
@@ -1350,7 +1426,7 @@ mod tests {
                 .map(|e| {
                     let meta: Value =
                         serde_json::from_str(e["metadata"]["meta"].as_str().unwrap()).unwrap();
-                    assert_eq!(meta["schema_version"], 1);
+                    assert_eq!(meta["schema_version"], 2);
                     meta["event_id"].as_str().unwrap().to_string()
                 })
                 .collect()
@@ -1566,8 +1642,9 @@ mod tests {
             assert_eq!(events[0]["eventName"], "meshy_dcc_updated");
             assert_eq!(events[0]["metadata"]["from_version"], "0.2.1");
         }
-        for e in &events {
+        for e in installed.iter().chain(&events) {
             assert_eq!(e["time"], now);
+            assert_eq!(e["metadata"]["rolled_up_at"], "2027-01-15T08:00:00.000Z");
             assert_eq!(e["user"]["appVersion"], VERSION);
             assert_eq!(e["user"]["statsigEnvironment"]["tier"], "production");
             assert!(e["eventName"].as_str().unwrap().starts_with("meshy_dcc_"));
@@ -1708,106 +1785,386 @@ mod tests {
         assert_eq!(c.cli_version.as_deref(), Some("0.2.2"));
     }
 
-    /// Preview and send share `enqueue`; the stub captures what `post` sends.
-    #[tokio::test]
-    async fn preview_matches_send_and_unsent_days_retry() {
+    #[cfg(feature = "admin")]
+    mod delivery {
+        use super::super::gateway_side::tick;
+        use super::*;
+        use crate::gateway::admin::state::AdminState;
+        use crate::gateway::handlers::test_gateway_state;
         use axum::http::{HeaderMap, StatusCode};
         use std::sync::{Arc, Mutex};
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let stub_capture = Arc::clone(&captured);
-        let app = axum::Router::new()
-            .route(
-                "/v1/log_event",
-                axum::routing::post(
-                    move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| async move {
-                        let mut seen = stub_capture.lock().unwrap();
-                        seen.push((headers, body));
-                        if seen.len() == 1 {
-                            StatusCode::SERVICE_UNAVAILABLE
-                        } else {
-                            StatusCode::ACCEPTED
-                        }
-                    },
-                ),
-            )
-            .route(
-                "/status/{code}",
-                axum::routing::post(
-                    |axum::extract::Path(code): axum::extract::Path<u16>| async move {
-                        axum::http::StatusCode::from_u16(code).unwrap()
-                    },
-                ),
-            );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let host = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let at = |mut request: Value, path: &str| {
-            request["url"] = json!(format!("{host}{path}"));
-            request
-        };
 
-        let now = 1_800_000_000_000;
-        let mut st = State {
-            last_version: Some(VERSION.into()),
-            queues: Queues {
-                statsig: (0..MAX_QUEUED_DAYS)
-                    .map(|d| vec![json!({"eventName": format!("day{d}")})])
-                    .collect(),
-            },
-            ..State::default()
-        };
-        let input = seeded();
-        let today = today_events(&st, &input);
-        let preview = enqueue(&mut st.clone(), &today, "id-1", now);
-        let request = enqueue(&mut st, &today, "id-1", now);
-        assert_eq!(preview, request);
-        assert_eq!(preview["url"], "https://events.statsigapi.net/v1/log_event");
-        let queued = preview["body"]["events"].as_array().unwrap();
-        assert_eq!(st.queues.statsig.len(), MAX_QUEUED_DAYS);
-        assert_eq!(queued[0]["eventName"], "day1");
-        assert_eq!(queued[1]["eventName"], "day2");
-        assert_eq!(queued[2]["eventName"], "meshy_dcc_daily_usage");
+        const NOW: u64 = 1_800_000_000_000;
+        const HOUR: u64 = 3_600_000;
+        const DAY: u64 = 24 * HOUR;
+        const CHILD: &str = "MESHY_DCC_TELEMETRY_TEST_CHILD";
 
-        send(&mut st, &at(request, "/v1/log_event")).await;
-        {
-            let seen = captured.lock().unwrap();
-            let [(headers, body)] = seen.as_slice() else {
-                panic!("expected one request, received {}", seen.len());
-            };
-            for (name, value) in preview["headers"].as_object().unwrap() {
-                assert_eq!(headers[name.as_str()], value.as_str().unwrap());
+        // Run only this test in a child to isolate settings and environment overrides.
+        async fn isolated(case: &str, statuses: &[u16], hold_response: bool) -> Option<AdminState> {
+            if std::env::var(CHILD).as_deref() == Ok(case) {
+                assert!(destination_url().starts_with("http://127.0.0.1:"));
+                return Some(AdminState::new(test_gateway_state(VERSION)));
             }
-            assert_eq!(body, &preview["body"]);
+            let root = tempfile::tempdir().unwrap();
+            let settings = root.path().join("settings.json");
+            let telemetry_dir = root.path().join("telemetry");
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let captured = Arc::clone(&requests);
+            let statuses = statuses.to_vec();
+            let settings_for_mock = settings.clone();
+            let app = axum::Router::new()
+                .route(
+                    "/requests",
+                    axum::routing::get(move || async move {
+                        axum::Json(requests.lock().unwrap().clone())
+                    }),
+                )
+                .route(
+                    "/v1/log_event",
+                    axum::routing::post(
+                        move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
+                            let captured = Arc::clone(&captured);
+                            let statuses = statuses.clone();
+                            let settings = settings_for_mock.clone();
+                            let telemetry_dir = telemetry_dir.clone();
+                            async move {
+                                let id_before = std::fs::read(telemetry_dir.join(INSTALL_ID)).ok();
+                                let index = {
+                                    let mut requests = captured.lock().unwrap();
+                                    let index = requests.len();
+                                    requests.push(json!({
+                                    "client_time": headers["statsig-client-time"].to_str().unwrap(),
+                                    "body": body,
+                                }));
+                                    index
+                                };
+                                if hold_response {
+                                    wait_until(|| {
+                                        let opted_out =
+                                            std::fs::read(&settings).ok().is_some_and(|bytes| {
+                                                serde_json::from_slice::<Value>(&bytes).unwrap()
+                                                    [SETTING]
+                                                    == false
+                                            });
+                                        opted_out
+                                            || std::fs::read(telemetry_dir.join(INSTALL_ID)).ok()
+                                                != id_before
+                                    })
+                                    .await;
+                                }
+                                StatusCode::from_u16(statuses[index]).unwrap()
+                            }
+                        },
+                    ),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let host = format!("http://{}", listener.local_addr().unwrap());
+            let mock = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+            let module = module_path!().split_once("::").unwrap().1;
+            child
+                .args(["--exact", &format!("{module}::{case}"), "--nocapture"])
+                .kill_on_drop(true)
+                .env(CHILD, case)
+                .env("MESHY_DCC_SETTINGS_FILE", settings)
+                .env(HOST_ENV, host)
+                .env(DELAY_ENV, "600")
+                .env(ENV, "1");
+            for var in CI_VARS.iter().copied().chain(["DO_NOT_TRACK"]) {
+                child.env_remove(var);
+            }
+            let output = tokio::time::timeout(Duration::from_secs(20), child.output())
+                .await
+                .expect("isolated delivery test timed out")
+                .unwrap();
+            mock.abort();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            None
         }
-        assert_eq!(st.queues.statsig.len(), MAX_QUEUED_DAYS);
 
-        let next = now + 86_400_000;
-        let today = today_events(&st, &input);
-        let request = enqueue(&mut st, &today, "id-1", next);
-        let both = request["body"]["events"].as_array().unwrap();
-        assert_eq!(
-            both.len(),
-            queued.len() - 1 + events(&today, "id-1", next).len()
-        );
-        assert_eq!(&both[..queued.len() - 1], &queued[1..]);
-        assert!(
-            both[queued.len() - 1..]
+        async fn received() -> Vec<Value> {
+            let host = std::env::var(HOST_ENV).unwrap();
+            reqwest::get(format!("{host}/requests"))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap()
+        }
+
+        async fn wait_until(mut condition: impl FnMut() -> bool) {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !condition() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("condition did not become true");
+        }
+
+        fn assert_sent_at(request: &Value, time: u64) {
+            assert_eq!(request["headers"]["statsig-client-time"], time.to_string());
+            let events = request["body"]["events"].as_array().unwrap();
+            assert!(!events.is_empty());
+            assert!(events.iter().all(|event| event["time"] == time));
+        }
+
+        #[tokio::test]
+        async fn preview_matches_send_and_unsent_days_retry() {
+            let Some(admin) = isolated(
+                "preview_matches_send_and_unsent_days_retry",
+                &[503, 202],
+                false,
+            )
+            .await
+            else {
+                return;
+            };
+            let first = tick(&admin, || NOW).await.unwrap().remove(0);
+            assert_eq!(State::load().queues.statsig.len(), 1);
+            let next = NOW + DAY;
+            let previewed = preview(&admin, next).await;
+            let sent = tick(&admin, || next).await.unwrap();
+            assert_eq!(previewed, sent);
+            assert_sent_at(&sent[0], next);
+            let original = first["body"]["events"].as_array().unwrap();
+            let events = sent[0]["body"]["events"].as_array().unwrap();
+            assert_eq!(events.len(), original.len() + 1);
+            for (event, original) in events.iter().zip(original) {
+                let mut expected = original.clone();
+                expected["time"] = json!(next);
+                assert_eq!(*event, expected);
+            }
+            assert_eq!(events.last().unwrap()["eventName"], "meshy_dcc_daily_usage");
+            let requests = received().await;
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[1]["body"], previewed[0]["body"]);
+            assert_eq!(
+                requests[1]["client_time"],
+                previewed[0]["headers"]["statsig-client-time"]
+            );
+            assert!(State::load().queues.statsig.is_empty());
+
+            let mut dead = sent[0].clone();
+            dead["url"] = json!("http://127.0.0.1:9/v1/log_event");
+            assert!(!post(&dead).await);
+        }
+
+        #[tokio::test]
+        async fn retries_pending_events_on_same_utc_day() {
+            let Some(admin) =
+                isolated("retries_pending_events_on_same_utc_day", &[503, 202], false).await
+            else {
+                return;
+            };
+            let mut times = [NOW, NOW + 250].into_iter();
+            let first = tick(&admin, || times.next().unwrap())
+                .await
+                .unwrap()
+                .remove(0);
+            assert_sent_at(&first, NOW + 250);
+            assert_eq!(
+                first["body"]["events"][0]["metadata"]["rolled_up_at"],
+                "2027-01-15T08:00:00.000Z"
+            );
+            bump("search");
+            let next = NOW + HOUR;
+            let previewed = preview(&admin, next).await;
+            let retry = tick(&admin, || next).await.expect("same-day retry");
+            assert_eq!(previewed, retry);
+            assert_sent_at(&retry[0], next);
+            let mut expected = first["body"].clone();
+            for event in expected["events"].as_array_mut().unwrap() {
+                event["time"] = json!(next);
+            }
+            assert_eq!(retry[0]["body"], expected);
+            assert_eq!(State::load().last_rollup_ms, Some(NOW));
+            assert_eq!(read_counters(false).counts.get("search"), Some(&1));
+            assert!(State::load().queues.statsig.is_empty());
+            assert!(tick(&admin, || next + HOUR).await.is_none());
+            assert!(preview(&admin, next + HOUR).await.is_empty());
+            let requests = received().await;
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[1]["body"], retry[0]["body"]);
+            assert_eq!(
+                requests[1]["client_time"],
+                retry[0]["headers"]["statsig-client-time"]
+            );
+        }
+
+        #[tokio::test]
+        async fn startup_flushes_only_pending_events_when_enabled() {
+            let Some(admin) = isolated(
+                "startup_flushes_only_pending_events_when_enabled",
+                &[202],
+                false,
+            )
+            .await
+            else {
+                return;
+            };
+            let (stop, rx) = tokio::sync::watch::channel(false);
+            spawn(admin.clone(), rx);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stop.send(true).unwrap();
+
+            let original = events(
+                &today_events(&State::default(), &seeded()),
+                &install_id(),
+                NOW,
+            );
+            State {
+                last_day: Some(day(NOW)),
+                last_rollup_ms: Some(NOW),
+                queues: Queues {
+                    statsig: vec![original.clone()],
+                },
+                ..State::default()
+            }
+            .save();
+            meshy_dcc_updater::settings::set_bool(SETTING, false).unwrap();
+            let (stop, rx) = tokio::sync::watch::channel(false);
+            spawn(admin.clone(), rx);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stop.send(true).unwrap();
+            assert!(received().await.is_empty());
+            assert_eq!(State::load().queues.statsig, vec![original.clone()]);
+
+            meshy_dcc_updater::settings::set_bool(SETTING, true).unwrap();
+            let (stop, rx) = tokio::sync::watch::channel(false);
+            spawn(admin, rx);
+            wait_until(|| State::load().queues.statsig.is_empty()).await;
+            stop.send(true).unwrap();
+            let requests = received().await;
+            assert_eq!(requests.len(), 1);
+            let time: u64 = requests[0]["client_time"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_ne!(time, NOW);
+            let mut expected = original;
+            for event in &mut expected {
+                event["time"] = json!(time);
+            }
+            assert_eq!(requests[0]["body"]["events"], json!(expected));
+            assert_eq!(State::load().last_rollup_ms, Some(NOW));
+        }
+
+        #[tokio::test]
+        async fn keeps_three_days_and_drops_queue_for_permanent_client_errors() {
+            let Some(admin) = isolated(
+                "keeps_three_days_and_drops_queue_for_permanent_client_errors",
+                &[408, 429, 503, 503, 202, 400, 403],
+                false,
+            )
+            .await
+            else {
+                return;
+            };
+            let mut days = Vec::new();
+            for i in 0..4 {
+                tick(&admin, || NOW + i * DAY).await.unwrap();
+                let pending = State::load().queues.statsig;
+                assert_eq!(pending.len(), (i as usize + 1).min(3));
+                days.push(pending.last().unwrap().clone());
+            }
+            let next = NOW + 3 * DAY + HOUR;
+            let sent = tick(&admin, || next).await.expect("retry three days");
+            assert_sent_at(&sent[0], next);
+            let expected: Vec<_> = days[1..]
                 .iter()
-                .all(|event| event["time"] == next)
-        );
-        send(&mut st, &at(request.clone(), "/v1/log_event")).await;
-        assert!(st.queues.statsig.is_empty());
-        assert_eq!(captured.lock().unwrap().len(), 2);
-
-        let request = enqueue(&mut st, &today, "id-1", next + 86_400_000);
-        for code in [408, 429, 503] {
-            send(&mut st, &at(request.clone(), &format!("/status/{code}"))).await;
-            assert_eq!(st.queues.statsig.len(), 1);
+                .flatten()
+                .cloned()
+                .map(|mut event| {
+                    event["time"] = json!(next);
+                    event
+                })
+                .collect();
+            assert_eq!(sent[0]["body"]["events"], json!(expected));
+            assert!(State::load().queues.statsig.is_empty());
+            for i in 4..=5 {
+                tick(&admin, || NOW + i * DAY).await.unwrap();
+                assert!(State::load().queues.statsig.is_empty());
+            }
+            assert_eq!(received().await.len(), 7);
         }
-        send(&mut st, &at(request.clone(), "/status/400")).await;
-        assert!(st.queues.statsig.is_empty());
-        let mut dead = request;
-        dead["url"] = json!("http://127.0.0.1:9/v1/log_event");
-        assert!(!post(&dead).await);
+
+        #[tokio::test]
+        async fn retries_legacy_events_without_changing_their_schema_or_id() {
+            let Some(admin) = isolated(
+                "retries_legacy_events_without_changing_their_schema_or_id",
+                &[503],
+                false,
+            )
+            .await
+            else {
+                return;
+            };
+            let id = install_id();
+            let meta = r#"{"event_id":"87902780-1080-5579-b416-c230dc412586","schema_version":1}"#;
+            let old = json!({"eventName":"meshy_dcc_daily_usage", "time": NOW + 123,
+                "metadata":{"schema":"1", "meta":meta}, "user":{"customIDs":{"dcc_install_id":id}}});
+            std::fs::write(
+                dir().join(STATE),
+                json!({"last_day":day(NOW),"last_version":"0.2.4",
+                "last_rollup_ms":NOW + 123, "queues":{"statsig":[[old]]}})
+                .to_string(),
+            )
+            .unwrap();
+            let next = NOW + DAY;
+            let sent = tick(&admin, || next).await.unwrap();
+            assert_sent_at(&sent[0], next);
+            let mut expected = old.clone();
+            expected["time"] = json!(next);
+            expected["metadata"]["rolled_up_at"] = json!("2027-01-15T08:00:00.123Z");
+            assert_eq!(sent[0]["body"]["events"][0], expected);
+            assert_eq!(State::load().queues.statsig[0][0], old);
+        }
+
+        #[tokio::test]
+        async fn in_flight_failure_does_not_restore_opted_out_or_reset_queue() {
+            let Some(admin) = isolated(
+                "in_flight_failure_does_not_restore_opted_out_or_reset_queue",
+                &[503, 503],
+                true,
+            )
+            .await
+            else {
+                return;
+            };
+            let mut queue_empty = Vec::new();
+            for (i, opt_out) in [true, false].into_iter().enumerate() {
+                let id = install_id();
+                let mutate = async {
+                    tokio::time::timeout(Duration::from_secs(3), async {
+                        while received().await.len() <= i {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    if opt_out {
+                        set_enabled(false).unwrap();
+                    } else {
+                        assert_ne!(reset(), id);
+                    }
+                };
+                let (sent, ()) = tokio::join!(tick(&admin, || NOW + i as u64 * DAY), mutate);
+                assert!(sent.is_some());
+                queue_empty.push(State::load().queues.statsig.is_empty());
+                set_enabled(true).unwrap();
+            }
+            assert_eq!(
+                queue_empty,
+                [true, true],
+                "opt-out and reset clear the queue"
+            );
+        }
     }
 }
