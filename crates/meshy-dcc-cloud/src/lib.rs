@@ -19,6 +19,8 @@ pub mod import_params;
 pub mod mcp;
 pub mod oauth;
 pub mod profile;
+#[cfg(feature = "asset-transfer")]
+pub mod textures;
 pub mod token_store;
 
 pub use mcp::{DownloadModelResult, HostedMcpClient};

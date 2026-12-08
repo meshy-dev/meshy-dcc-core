@@ -3,8 +3,8 @@
 //! A Meshy package beside a model `<name>.<ext>` holds images named
 //! `<name>.png` (base color) and `<name>_<channel>.png`, and older packages
 //! use channel names alone (`base_color.png`, `texture_normal.png`). Each image
-//! is put in a generic material channel for the connector's import request,
-//! so neither the import service nor connectors need these names.
+//! [`crate::asset::AssetFetcher`] staged is put in a generic material channel
+//! for the connector's import request, so connectors need none of these names.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

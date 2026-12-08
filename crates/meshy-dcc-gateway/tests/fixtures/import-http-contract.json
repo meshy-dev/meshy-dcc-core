@@ -905,7 +905,10 @@
                 }
               ],
               "extra": {
-                "display_name": "Bundle"
+                "display_name": "Bundle",
+                "textures": {
+                  "base_color": "<staging>/extracted/textures/base_color.png"
+                }
               }
             },
             "material_mode": "as_authored",

@@ -680,6 +680,63 @@ async fn a_starting_instance_that_never_declares_needs_an_upgrade() {
 // ── The import request sent to the connector ────────────────────────────────
 
 #[tokio::test]
+async fn local_imports_pass_meshy_archive_textures_by_channel() {
+    // The local import service (management page, CLI, links), with no
+    // website surface installed.
+    let dir = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+    let gs = gateway_state(dir.path());
+    let cdn = cdn().await;
+    let blender = importing_adapter(&["Golem"]).await;
+    register(
+        &gs,
+        "blender",
+        blender.port,
+        Some(declaration("blender", &["glb", "fbx"], false, false)),
+        OLD,
+    );
+    let app = routes(&service_for(&gs, &cdn, staging.path()));
+
+    let (status, accepted) = post_import(
+        &app,
+        json!({"dcc_type": "blender", "url": cdn.url("/textured.zip"), "format": "fbx"}),
+    )
+    .await;
+    assert_eq!(status, 202, "{accepted}");
+    let job = settle(&app, accepted["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "ok", "{job}");
+
+    let calls = blender.import_calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let descriptor = &calls[0]["descriptor"];
+    let model = descriptor["variants"][0]["local_path"].as_str().unwrap();
+    assert!(model.ends_with("Golem.fbx"), "{model}");
+    let textures = descriptor["extra"]["textures"]
+        .as_object()
+        .unwrap_or_else(|| panic!("no texture channels in {descriptor}"));
+    let named: Vec<(&str, &str)> = textures
+        .iter()
+        .map(|(channel, path)| {
+            let path = Path::new(path.as_str().unwrap());
+            assert!(path.is_absolute(), "{path:?}");
+            (
+                channel.as_str(),
+                path.file_name().unwrap().to_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        named,
+        [
+            ("base_color", "Golem.png"),
+            ("metallic", "Golem_metallic.png"),
+            ("normal", "Golem_normal.png"),
+            ("roughness", "Golem_roughness.png"),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn the_import_calls_the_declared_tool_with_a_standard_request() {
     let dir = tempfile::tempdir().unwrap();
     let staging = tempfile::tempdir().unwrap();

@@ -399,38 +399,26 @@ impl ContractFixture {
     /// Replace every run-specific value in `value` with a stable placeholder.
     pub fn mask(&self, value: &mut Value) {
         match value {
-            Value::String(s) => *s = self.mask_str(s),
+            Value::String(s) => *s = self.mask_staged(s).unwrap_or_else(|| self.mask_str(s)),
             Value::Array(items) => items.iter_mut().for_each(|v| self.mask(v)),
             Value::Object(map) => {
                 map.remove("duration_ms");
-                // Texture channels come from the website surface only; its
-                // own tests check them.
-                map.remove("textures");
                 // Connectors published for this system differ by system; the
                 // catalog's own tests check them.
                 if let Some(commands) = map.get_mut("install_commands") {
                     *commands = json!("<connectors published for this system>");
                 }
-                for (key, v) in map.iter_mut() {
-                    if key == "local_path"
-                        && let Value::String(s) = v
-                    {
-                        // Staged files live under a unique directory per job.
-                        let rel = Path::new(s.as_str())
-                            .strip_prefix(&self.staging_root)
-                            .ok()
-                            .map(|rel| rel.components().skip(1).collect::<PathBuf>());
-                        *s = match rel {
-                            Some(rel) => format!("<staging>/{}", rel.display()),
-                            None => self.mask_str(s),
-                        };
-                        continue;
-                    }
-                    self.mask(v);
-                }
+                map.values_mut().for_each(|v| self.mask(v));
             }
             _ => {}
         }
+    }
+
+    /// A staged file's path, without the unique directory of its job.
+    fn mask_staged(&self, raw: &str) -> Option<String> {
+        let rel = Path::new(raw).strip_prefix(&self.staging_root).ok()?;
+        let rel: PathBuf = rel.components().skip(1).collect();
+        Some(format!("<staging>/{}", rel.display()))
     }
 
     fn mask_str(&self, raw: &str) -> String {

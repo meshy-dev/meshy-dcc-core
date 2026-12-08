@@ -23,7 +23,7 @@ use super::host::{GatewayImportHost, ImportHost};
 use super::installed::normalize_dcc;
 use super::jobs::{
     Admission, ImportJobStore, JobContext, JobRecord, Launches, Resolution, ResolveRefusal,
-    TextureChannels, check_request,
+    check_request,
 };
 use super::scrub::scrub_message;
 use super::staging::spawn_staging_sweeper;
@@ -120,7 +120,6 @@ pub struct ImportService {
     fetcher: AssetFetcher,
     jobs: ImportJobStore,
     launches: Launches,
-    textures: Option<TextureChannels>,
     ui_url: Option<String>,
 }
 
@@ -148,7 +147,6 @@ impl ImportService {
             fetcher,
             jobs,
             launches: Launches::default(),
-            textures: None,
             ui_url: None,
         }
     }
@@ -171,14 +169,6 @@ impl ImportService {
     #[must_use]
     pub fn with_ui_url(mut self, ui_url: Option<String>) -> Self {
         self.ui_url = ui_url;
-        self
-    }
-
-    /// Fill `descriptor.extra.textures` with `channels`, which recognizes the
-    /// texture files of a downloaded asset. Without it no textures are named.
-    #[must_use]
-    pub fn with_texture_channels(mut self, channels: TextureChannels) -> Self {
-        self.textures = Some(channels);
         self
     }
 
@@ -212,7 +202,6 @@ impl ImportService {
             jobs: self.jobs.clone(),
             fetcher: self.fetcher.clone(),
             host: self.host.clone(),
-            textures: self.textures.clone(),
             launches: self.launches.clone(),
         }
     }

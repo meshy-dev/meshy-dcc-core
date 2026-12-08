@@ -7,8 +7,8 @@
 //! except after `outcome_unknown`: the connector may still be reading them,
 //! so they stay an hour.
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -18,6 +18,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use meshy_dcc_cloud::asset::{AssetFetcher, StagedAsset};
+use meshy_dcc_cloud::textures::meshy_texture_channels;
 
 use super::catalog::install_command;
 use super::executor::{ImportOutcome, execute_import};
@@ -51,11 +52,6 @@ pub(crate) const LAUNCH_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(90)
 
 /// How often a job looks for an instance or its declaration.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
-
-/// Turns an asset's model and texture files into material channels
-/// (`base_color`, `normal`, ...) for `descriptor.extra.textures`.
-pub type TextureChannels =
-    Arc<dyn Fn(&Path, &[PathBuf]) -> BTreeMap<String, PathBuf> + Send + Sync>;
 
 /// What makes two requests with one request ID the same request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -621,7 +617,6 @@ pub(crate) struct JobContext {
     pub jobs: ImportJobStore,
     pub fetcher: AssetFetcher,
     pub host: Arc<dyn ImportHost>,
-    pub textures: Option<TextureChannels>,
     pub launches: Launches,
 }
 
@@ -839,11 +834,8 @@ impl JobContext {
         request: &ValidatedImportRequest,
         staged: &StagedAsset,
     ) {
-        let textures = self
-            .textures
-            .as_ref()
-            .map(|channels| channels(&staged.primary_file, &staged.texture_files))
-            .unwrap_or_default();
+        // Meshy packages name their images by material channel.
+        let textures = meshy_texture_channels(&staged.primary_file, &staged.texture_files);
         let outcome = execute_import(self.host.as_ref(), target, request, staged, &textures).await;
         let unknown =
             matches!(&outcome, ImportOutcome::Error { code, .. } if code == "outcome_unknown");

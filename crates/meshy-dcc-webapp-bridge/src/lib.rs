@@ -19,7 +19,6 @@
 //! before it starts a gateway.
 
 mod cors;
-mod textures;
 
 #[cfg(test)]
 mod tests;
@@ -42,7 +41,6 @@ use meshy_dcc_gateway::{
 };
 
 pub use cors::{BUILTIN_WEBAPP_ORIGINS, WEBAPP_ALLOWED_ORIGINS_ENV, webapp_origin_allowed};
-pub use textures::meshy_texture_channels;
 
 /// Where the routes are nested on the gateway.
 pub const WEBAPP_MOUNT_PREFIX: &str = "/webapp/v1";
@@ -122,8 +120,7 @@ impl LoopbackExtension for WebappBridge {
         let service = self
             .import_service
             .clone()
-            .unwrap_or_else(|| context.import_service())
-            .with_texture_channels(Arc::new(meshy_texture_channels));
+            .unwrap_or_else(|| context.import_service());
         let gate: Option<ImportGate> = if self.import_enabled {
             context.register_activity_probe(service.activity_probe());
             None

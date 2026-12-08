@@ -35,7 +35,6 @@ pub use catalog::connector_install_command;
 pub use executor::{ImportOutcome, parse_import_result};
 pub use host::{GatewayImportHost, HostError, ImportHost, IndexedTool, InstalledHostsProvider};
 pub use http::{IMPORT_JSON_BODY_LIMIT, ImportGate, import_body_limit, import_routes};
-pub use jobs::TextureChannels;
 pub use service::{ImportRejection, ImportService, ResolveOutcome};
 pub use types::*;
 
