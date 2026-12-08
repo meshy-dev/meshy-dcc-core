@@ -1,8 +1,8 @@
 # Usage telemetry
 
-Meshy DCC Core sends anonymous, aggregate usage counts to Meshy's analytics
-service once a day, so we can see which apps, connectors and skills people use
-and where tool calls fail. It never sends what you work on.
+Meshy DCC Core rolls up anonymous usage counts once a day and sends them to
+Meshy's analytics service, so we can see which apps, connectors and skills
+people use and where tool calls fail. It never sends what you work on.
 
 ## Turn it off
 
@@ -26,7 +26,9 @@ Other commands:
 - `meshy-dcc telemetry status` shows whether telemetry is on, what turned it
   off, and the destination.
 - `meshy-dcc telemetry preview` shows the full request the gateway would build
-  from its current state, including the URL, headers and body. Nothing is sent.
+  from its current state and the preview time, including the URL, headers and
+  body. If today's rollup has already been sent and the queue is empty, the
+  preview shows no request. Nothing is sent.
 - `meshy-dcc telemetry on`
 - `meshy-dcc telemetry reset`: a new random install ID; unsent data is deleted.
 
@@ -38,7 +40,8 @@ to turn it off, and link here.
 
 ## What is sent
 
-Once a day the local gateway sends one request to Meshy's analytics service.
+The local gateway prepares one rollup per UTC day. A request can include
+queued rollups from multiple days.
 
 Every event name starts with `meshy_dcc_`.
 
@@ -119,19 +122,23 @@ The request body contains an `events` array. Each event uses these fields.
 | Field | Example | Notes |
 |---|---|---|
 | `eventName` | `meshy_dcc_daily_usage` | One of the event names described on this page |
-| `time` | `1800000000000` | Time of the rollup, in milliseconds |
+| `time` | `1800000000000` | Time of this send attempt, in Unix milliseconds. Every event and the request's client-time header use the same time. |
 | `value` | `12` | Only on `meshy_dcc_tool_calls`: the row's `count` |
 | `user.customIDs.dcc_install_id` | `ff812f9c-…` | Random install ID (UUID v4) in `~/.meshy-dcc/telemetry/install_id`. It stays separate from Meshy accounts, bug reports, and cloud OAuth/MCP requests. The event omits `userID`, `email`, `ip` and `userAgent`. |
 | `user.appVersion` | `0.2.3` | Gateway version |
 | `user.statsigEnvironment.tier` | `production` | |
 | `metadata` | | The event fields described above, with each value stored as a string. Lists such as `connectors` are JSON text, and null values are omitted. |
 | `metadata.client_type` | `meshy_dcc` | |
-| `metadata.meta` | `{"event_id":"…","schema_version":1}` | JSON text. `event_id` is a UUID v5 of the install ID, UTC day, event name and row, so a day sent again keeps its IDs and duplicates can be dropped. |
+| `metadata.rolled_up_at` | `2026-12-08T03:06:12.345Z` | Original rollup time in ISO 8601 UTC with milliseconds. Shared by all events in the rollup and retained on retry. |
+| `metadata.meta` | `{"event_id":"…","schema_version":2}` | JSON text. `event_id` is a UUID v5 of the install ID, rollup UTC day, event name and row. It stays the same on retry so duplicate deliveries can be recognized. |
+
+For events queued by an older version, the gateway derives `rolled_up_at` from
+the original `time` and keeps their `meta.schema_version` at `1`.
 
 The `meshy_dcc_daily_usage` event omits `tool_calls`. Each row goes in its own
 `meshy_dcc_tool_calls` event with `dcc_type`, `skill`, `outcome`, `p50`, `p95`,
-`client_type` and `meta` in `metadata`, and the count in `value`. The limit is
-200 rows a day.
+`client_type`, `rolled_up_at` and `meta` in `metadata`, and the count in `value`.
+The limit is 200 rows a day.
 
 ### Never sent
 
@@ -153,14 +160,17 @@ names, OAuth tokens or API keys, Meshy account data.
 
 ## Cadence and failures
 
-The gateway rolls up 10 minutes after it starts, then checks every hour and
-rolls up once per UTC day. The request has a 10-second timeout. If it fails
-(no answer, a server error, 408 or 429), the queued days stay in
-`~/.meshy-dcc/telemetry/state.json` for the next day's send. The queue holds
-up to 3 days and drops the oldest first. A successful response or any other
-4xx clears the queue. Failures are silent. Nothing happens while no gateway
-runs. A gateway started without the window (`--no-admin`) keeps no call
-history, so its tool-call counts are zero.
+The gateway retries queued rollups as soon as it starts. It checks for today's
+rollup after a 5-minute delay and then every hour. Each hourly check also
+retries the queue, even if today's rollup has already been recorded.
+
+The request has a 10-second timeout. If it fails (no answer, a server error,
+408 or 429), the queued days stay in `~/.meshy-dcc/telemetry/state.json` for
+retry. The queue holds up to 3 days and drops the oldest first. A successful
+response or any other 4xx clears the queue. Failures are silent. Retries can
+deliver the same event more than once. Nothing happens while no gateway runs.
+A gateway started without the window (`--no-admin`) keeps no call history,
+so its tool-call counts are zero.
 
 ## IP address and location
 
