@@ -18,10 +18,14 @@ from typing import Dict
 from typing import List
 from typing import Optional
 from urllib.parse import urlparse
+from urllib.request import ProxyHandler
 from urllib.request import Request
-from urllib.request import urlopen
+from urllib.request import build_opener
 
 _DEFAULT_CDP_PORT = 9222
+# DevTools discovery goes straight to the endpoint, like the websocket below:
+# a proxy from HTTP_PROXY cannot reach a browser on this computer.
+_DIRECT = build_opener(ProxyHandler({}))
 _REUSE_PRESETS = {"reuse", "current", "default", "profile", "browser"}
 _ISOLATED_PRESETS = {"isolated", "temp", "temporary", "scoped", "sandbox"}
 _AURORAVIEW_PRESETS = {"auroraview", "aurora-view", "aurora"}
@@ -348,7 +352,7 @@ def _json_get_base(endpoint: str, path: str, timeout: float = 3.0) -> Any:
     if endpoint.startswith(("ws://", "wss://")):
         raise CdpBackendError("HTTP DevTools endpoint required for JSON discovery")
     suffix = path if path.startswith("/") else f"/{path}"
-    with urlopen(f"{endpoint.rstrip('/')}{suffix}", timeout=timeout) as response:
+    with _DIRECT.open(f"{endpoint.rstrip('/')}{suffix}", timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
@@ -361,7 +365,7 @@ def _json_open_target(endpoint: str) -> str:
         data = _json_get_base(endpoint, "/json/new?about:blank")
     except Exception:
         req = Request(f"{endpoint.rstrip('/')}/json/new?about:blank", method="PUT")
-        with urlopen(req, timeout=3) as response:
+        with _DIRECT.open(req, timeout=3) as response:
             data = json.loads(response.read().decode("utf-8"))
     ws_url = data.get("webSocketDebuggerUrl")
     if not ws_url:

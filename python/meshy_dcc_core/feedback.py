@@ -67,11 +67,11 @@ from typing import Callable
 from urllib.error import HTTPError
 from urllib.error import URLError
 from urllib.request import Request
-from urllib.request import urlopen
 import uuid
 
 from meshy_dcc_core import json_dumps
 from meshy_dcc_core import json_loads
+from meshy_dcc_core._runtime.local_http import urlopen_local
 from meshy_dcc_core._tool_registration import ToolSpec
 from meshy_dcc_core._tool_registration import register_tools
 from meshy_dcc_core._version_util import package_version
@@ -551,7 +551,7 @@ def _handle_gateway_feedback_report(
             },
             method="POST",
         )
-        with urlopen(request, timeout=_GATEWAY_FEEDBACK_TIMEOUT_SECS) as response:
+        with urlopen_local(request, timeout=_GATEWAY_FEEDBACK_TIMEOUT_SECS) as response:
             status = int(getattr(response, "status", 0) or 0)
             echoed_request_id = response.headers.get("X-Request-ID")
             payload = _decode_gateway_response(response.read())

@@ -311,7 +311,7 @@ def test_registered_feedback_handler_forwards_a_complete_finding_v1(monkeypatch)
             request_id=headers["x-request-id"],
         )
 
-    monkeypatch.setattr(feedback_module, "urlopen", _urlopen)
+    monkeypatch.setattr(feedback_module, "urlopen_local", _urlopen)
     store = FeedbackStore()
     server = MagicMock()
     server.registry = MagicMock()
@@ -404,7 +404,7 @@ def test_registered_feedback_handler_forwards_through_one_gateway_implementation
             request_id=headers["x-request-id"],
         )
 
-    monkeypatch.setattr(feedback_module, "urlopen", _urlopen)
+    monkeypatch.setattr(feedback_module, "urlopen_local", _urlopen)
     store = FeedbackStore()
     server = MagicMock()
     server.registry = MagicMock()
@@ -460,7 +460,7 @@ def test_registered_feedback_handler_fails_closed_when_gateway_is_unavailable(mo
     def _urlopen(*_args, **_kwargs):
         raise urllib.error.URLError("gateway offline")
 
-    monkeypatch.setattr(feedback_module, "urlopen", _urlopen)
+    monkeypatch.setattr(feedback_module, "urlopen_local", _urlopen)
     store = FeedbackStore()
     server = MagicMock()
     server.registry = MagicMock()
@@ -506,7 +506,7 @@ def test_registered_feedback_handler_surfaces_local_persistence_failure(monkeypa
             request_id=headers["x-request-id"],
         )
 
-    monkeypatch.setattr(feedback_module, "urlopen", _urlopen)
+    monkeypatch.setattr(feedback_module, "urlopen_local", _urlopen)
     store = FeedbackStore(
         path=tmp_path / "feedback" / "photoshop-7272.jsonl",
         max_bytes=64,
@@ -542,7 +542,7 @@ def test_registered_feedback_handler_rejects_desynchronized_gateway_receipt(monk
 
     monkeypatch.setattr(
         feedback_module,
-        "urlopen",
+        "urlopen_local",
         lambda *_args, **_kwargs: _GatewayResponse(
             {
                 "ok": True,
@@ -592,7 +592,7 @@ def test_registered_feedback_handler_rejects_invalid_gateway_receipt(monkeypatch
             request_id=headers["x-request-id"],
         )
 
-    monkeypatch.setattr(feedback_module, "urlopen", _urlopen)
+    monkeypatch.setattr(feedback_module, "urlopen_local", _urlopen)
     server = MagicMock()
     server.registry = MagicMock()
     register_feedback_tool(
@@ -633,7 +633,7 @@ def test_registered_feedback_handler_rejects_mismatched_finding_fingerprint(monk
             request_id=headers["x-request-id"],
         )
 
-    monkeypatch.setattr(feedback_module, "urlopen", _urlopen)
+    monkeypatch.setattr(feedback_module, "urlopen_local", _urlopen)
     server = MagicMock()
     server.registry = MagicMock()
     register_feedback_tool(
@@ -682,7 +682,7 @@ def test_registered_feedback_handler_surfaces_correlated_gateway_rejection(monke
             ),
         )
 
-    monkeypatch.setattr(feedback_module, "urlopen", _urlopen)
+    monkeypatch.setattr(feedback_module, "urlopen_local", _urlopen)
     server = MagicMock()
     server.registry = MagicMock()
     register_feedback_tool(
@@ -736,7 +736,7 @@ def test_registered_feedback_handler_requires_bound_instance_when_provider_is_co
 
     monkeypatch.setattr(
         feedback_module,
-        "urlopen",
+        "urlopen_local",
         lambda *_args, **_kwargs: pytest.fail("unbound feedback must not reach the gateway"),
     )
     server = MagicMock()

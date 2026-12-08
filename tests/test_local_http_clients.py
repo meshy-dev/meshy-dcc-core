@@ -5,6 +5,7 @@ opt out, `127.0.0.1` included when `NO_PROXY` does not list it. Requests to
 the gateway, DCC instances and their health endpoints therefore use
 `meshy_dcc_gateway_ensure::local_client_builder()` (or `local_client()`),
 which never uses a proxy. Only clients for remote services build their own.
+The Python package does the same with `meshy_dcc_core._runtime.local_http.urlopen_local`.
 """
 
 from __future__ import annotations
@@ -78,4 +79,46 @@ def test_only_remote_clients_are_built_without_the_local_builder() -> None:
 
 def test_the_local_builder_never_uses_a_proxy() -> None:
     source = (_ROOT / "crates/meshy-dcc-gateway-ensure/src/lib.rs").read_text(encoding="utf-8")
-    assert "pub fn local_client_builder() -> reqwest::ClientBuilder {\n    reqwest::Client::builder().no_proxy()\n}" in source
+    assert (
+        "pub fn local_client_builder() -> reqwest::ClientBuilder {\n    reqwest::Client::builder().no_proxy()\n}"
+        in source
+    )
+
+
+_PY_OPEN = re.compile(r"\burlopen\(|\bbuild_opener\(|\bOpenerDirector\(")
+_PY_DIRECT_OPENER = re.compile(r"\bbuild_opener\((?:urllib\.request\.)?ProxyHandler\(\{\}\)\)")
+# Python files that open URLs without ``urlopen_local``, and how many times.
+_PY_OWN_OPENERS = {
+    # The proxy-less opener behind ``urlopen_local``.
+    "python/meshy_dcc_core/_runtime/local_http.py": 1,
+    # Released artifacts are downloaded with the user's proxy settings.
+    "python/meshy_dcc_core/verification/acceptance.py": 1,
+    # The Poly Haven API and CDN, with the user's proxy settings.
+    "python/meshy_dcc_core/skills/polyhaven-assets/scripts/_polyhaven.py": 1,
+    # Standalone skill script: a proxy-less opener for a browser's DevTools endpoint.
+    "python/meshy_dcc_core/skills/ui-control/scripts/_cdp_runtime.py": 1,
+}
+# Of those, the ones for this computer, whose opener must skip the proxy.
+_PY_DIRECT = (
+    "python/meshy_dcc_core/_runtime/local_http.py",
+    "python/meshy_dcc_core/skills/ui-control/scripts/_cdp_runtime.py",
+)
+
+
+def test_python_requests_to_this_computer_skip_the_proxy() -> None:
+    found: dict[str, int] = {}
+    for path in sorted(_ROOT.glob("python/meshy_dcc_core/**/*.py")):
+        rel = path.relative_to(_ROOT).as_posix()
+        count = len(_PY_OPEN.findall(path.read_text(encoding="utf-8")))
+        if count:
+            found[rel] = count
+    unexpected = {path: n for path, n in found.items() if _PY_OWN_OPENERS.get(path) != n}
+    missing = sorted(set(_PY_OWN_OPENERS) - set(found))
+    assert not unexpected and not missing, (
+        "Open URLs on this computer (the gateway, DCC instances) with "
+        "meshy_dcc_core._runtime.local_http.urlopen_local, which never uses a proxy. "
+        "An opener for a remote service goes in _PY_OWN_OPENERS with the reason. "
+        f"Unexpected: {unexpected}; listed but gone: {missing}"
+    )
+    for rel in _PY_DIRECT:
+        assert _PY_DIRECT_OPENER.search((_ROOT / rel).read_text(encoding="utf-8")), rel

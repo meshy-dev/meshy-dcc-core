@@ -14,6 +14,8 @@ import urllib.error
 import urllib.request
 import uuid
 
+from meshy_dcc_core._runtime.local_http import urlopen_local
+
 ROLE_PER_DCC_SIDECAR = "per-dcc-sidecar"
 DISPATCH_STATUS_BOOTING = "booting"
 DISPATCH_STATUS_UNAVAILABLE = "unavailable"
@@ -254,7 +256,7 @@ def probe_sidecar_tool(
     )
 
     try:
-        with urllib.request.urlopen(request, timeout=max(0.1, float(timeout_secs))) as response:
+        with urlopen_local(request, timeout=max(0.1, float(timeout_secs))) as response:
             status_code = int(getattr(response, "status", 200))
             response_body = response.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
