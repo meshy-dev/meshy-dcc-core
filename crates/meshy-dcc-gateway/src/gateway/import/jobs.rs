@@ -18,6 +18,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use meshy_dcc_cloud::asset::{AssetFetcher, STAGING_MARKER, StagedAsset};
+use meshy_dcc_cloud::redeem::{RedeemedAsset, TicketRedeemer};
 use meshy_dcc_cloud::textures::meshy_texture_channels;
 
 use super::catalog::install_command;
@@ -28,8 +29,8 @@ use super::targets::{
     Declaration, build_target, in_declaration_grace, per_project, read_declaration,
 };
 use super::types::{
-    ConflictPolicy, ImportAcceptedResponse, ImportTarget, JobStatus, JobStatusResponse,
-    UnsupportedReason, ValidatedImportRequest, retryable_code,
+    AssetSource, ConflictPolicy, ImportAcceptedResponse, ImportTarget, JobStatus,
+    JobStatusResponse, UnsupportedReason, ValidatedImportRequest, retryable_code,
 };
 
 /// Most jobs kept in memory.
@@ -53,12 +54,16 @@ pub(crate) const LAUNCH_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(90)
 /// How often a job looks for an instance or its declaration.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// What makes two requests with one request ID the same request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// How long redeeming the ticket and downloading the asset may take together.
+pub(crate) const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// What makes two requests with one request ID the same request. Holds the
+/// ticket's SHA-256 only, never the ticket.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Fingerprint {
     dcc_type: String,
     instance_id: Option<String>,
-    url: String,
+    source: AssetSource,
     format: String,
 }
 
@@ -67,9 +72,20 @@ impl Fingerprint {
         Self {
             dcc_type: request.dcc_type.clone(),
             instance_id: request.instance_id.clone(),
-            url: request.url.clone(),
+            source: request.source.clone(),
             format: request.format.clone(),
         }
+    }
+}
+
+impl std::fmt::Debug for Fingerprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fingerprint")
+            .field("dcc_type", &self.dcc_type)
+            .field("instance_id", &self.instance_id)
+            .field("source", &self.source)
+            .field("format", &self.format)
+            .finish()
     }
 }
 
@@ -167,7 +183,7 @@ impl JobRecord {
         );
         self.code = Some(failure.code);
         self.message = Some(scrub_message(&failure.message));
-        self.details = None;
+        self.details = failure.details.map(|details| *details);
         self.readback = None;
         self.command = failure.command;
         self.supported_formats = failure.supported_formats;
@@ -182,11 +198,28 @@ impl JobRecord {
     fn finish(&mut self) -> Option<PathBuf> {
         self.finished_at = Some(Instant::now());
         self.action_deadline = None;
+        // An ended job never redeems its ticket.
+        if let AssetSource::Ticket(ticket) = &self.request.source {
+            drop(ticket.take());
+        }
         if self.code.as_deref() == Some("outcome_unknown") {
             return None;
         }
         self.staged.take().map(|staged| staged.staging_dir)
     }
+}
+
+/// The redeem and download ran out of time in `step`.
+fn download_timed_out(step: &str) -> JobFailure {
+    JobFailure::new(
+        "download_failed",
+        format!(
+            "the download did not finish within {} seconds",
+            DOWNLOAD_TIMEOUT.as_secs()
+        ),
+    )
+    .download_step(step)
+    .at("downloading")
 }
 
 fn millis(duration: Duration) -> u64 {
@@ -202,6 +235,8 @@ pub(crate) struct JobFailure {
     pub stage: Option<&'static str>,
     pub command: Option<String>,
     pub supported_formats: Option<Vec<String>>,
+    /// Boxed: rarely set, and it keeps every `Result<_, JobFailure>` small.
+    pub details: Option<Box<Value>>,
 }
 
 impl JobFailure {
@@ -213,7 +248,17 @@ impl JobFailure {
             stage: None,
             command: None,
             supported_formats: None,
+            details: None,
         }
+    }
+
+    /// A download failure in `step` (`redeem` or `fetch`), which the job
+    /// reports as `details.stage`.
+    fn download_step(mut self, step: &str) -> Self {
+        if self.code == "download_failed" {
+            self.details = Some(Box::new(serde_json::json!({ "stage": step })));
+        }
+        self
     }
 
     fn at(mut self, stage: &'static str) -> Self {
@@ -629,6 +674,7 @@ pub(crate) struct JobContext {
     pub fetcher: AssetFetcher,
     pub host: Arc<dyn ImportHost>,
     pub launches: Launches,
+    pub redeemer: Option<Arc<dyn TicketRedeemer>>,
 }
 
 impl JobContext {
@@ -795,23 +841,47 @@ impl JobContext {
             job.instance_id = Some(target.instance_id.clone());
             job.target = Some(target.clone());
         });
-        let staged = match self
-            .fetcher
-            .fetch_and_stage(
-                &request.url,
-                &request.request_id,
-                &request.format,
-                request.name.as_deref(),
-                Some(contract.max_file_size_mb),
-            )
-            .await
-        {
-            Ok(staged) => staged,
-            Err(error) => {
-                let mut failure =
-                    JobFailure::new(error.error_code(), error.to_string()).at("downloading");
+        // One deadline for the redeem and the download together.
+        let deadline = Instant::now() + DOWNLOAD_TIMEOUT;
+        let url = match &request.source {
+            AssetSource::Url(url) => url.clone(),
+            AssetSource::Ticket(ticket) => match self.redeem(ticket.take(), deadline).await {
+                Ok(asset) => {
+                    // Recorded only: the request's format names the model.
+                    if !asset.format.eq_ignore_ascii_case(&request.format) {
+                        tracing::debug!(
+                            requested = %request.format,
+                            redeemed = %asset.format,
+                            "the redeemed asset names another format"
+                        );
+                    }
+                    asset.url
+                }
+                Err(failure) => {
+                    self.jobs.fail(job_id, failure.at("downloading"));
+                    return;
+                }
+            },
+        };
+        let fetch = self.fetcher.fetch_and_stage(
+            &url,
+            &request.request_id,
+            &request.format,
+            request.name.as_deref(),
+            Some(contract.max_file_size_mb),
+        );
+        let staged = match tokio::time::timeout_at(deadline, fetch).await {
+            Ok(Ok(staged)) => staged,
+            Ok(Err(error)) => {
+                let mut failure = JobFailure::new(error.error_code(), error.to_string())
+                    .download_step("fetch")
+                    .at("downloading");
                 failure.retryable = Some(error.is_retryable());
                 self.jobs.fail(job_id, failure);
+                return;
+            }
+            Err(_) => {
+                self.jobs.fail(job_id, download_timed_out("fetch"));
                 return;
             }
         };
@@ -826,6 +896,37 @@ impl JobContext {
             return;
         }
         self.import(job_id, &target, &request, &staged).await;
+    }
+
+    /// Exchange the ticket (`None` once taken) for its download before
+    /// `deadline`. The ticket is dropped when this returns.
+    async fn redeem(
+        &self,
+        ticket: Option<String>,
+        deadline: Instant,
+    ) -> Result<RedeemedAsset, JobFailure> {
+        let Some(ticket) = ticket else {
+            return Err(JobFailure::new(
+                "internal_error",
+                "the import ticket was already used",
+            ));
+        };
+        let Some(redeemer) = self.redeemer.as_ref() else {
+            return Err(JobFailure::new(
+                "account_not_linked",
+                "Meshy DCC is not connected to a Meshy account",
+            ));
+        };
+        match tokio::time::timeout_at(deadline, redeemer.redeem(&ticket)).await {
+            Ok(Ok(asset)) => Ok(asset),
+            Ok(Err(failure)) => {
+                let mut job_failure =
+                    JobFailure::new(failure.code(), failure.message()).download_step("redeem");
+                job_failure.retryable = Some(failure.retryable());
+                Err(job_failure)
+            }
+            Err(_) => Err(download_timed_out("redeem")),
+        }
     }
 
     /// Resume a resolved job with its staged files.
@@ -892,6 +993,8 @@ impl JobContext {
 
 /// Check `request` against what `target` declared. The failure carries the
 /// code, and the command or formats the user needs.
+// Called once per import; a refusal is the job's failure as it is.
+#[allow(clippy::result_large_err)]
 pub(crate) fn check_request(
     host: &dyn ImportHost,
     target: &ImportTarget,
@@ -956,7 +1059,7 @@ mod tests {
             request_id: format!("req-{n}"),
             dcc_type: "blender".into(),
             instance_id: None,
-            url: "https://assets.meshy.ai/a.glb".into(),
+            source: AssetSource::Url("https://assets.meshy.ai/a.glb".into()),
             format: "glb".into(),
             name: None,
             animation: None,

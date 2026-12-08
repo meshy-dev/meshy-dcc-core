@@ -145,7 +145,10 @@ impl HostedMcpClient {
                 .post(&self.mcp_url)
                 .bearer_auth(&credential.bearer_token)
                 .header("content-type", "application/json")
-                .header("accept", "application/json")
+                // Streamable HTTP (MCP 2025-03-26): a server may answer a
+                // POST with JSON or with an SSE stream, and may refuse a
+                // client that does not accept both.
+                .header("accept", "application/json, text/event-stream")
                 .json(&rpc_body)
                 .send()
                 .await?;
@@ -176,8 +179,17 @@ impl HostedMcpClient {
                 continue;
             }
 
-            let text = resp.text().await.unwrap_or_default();
+            let is_event_stream = resp
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| {
+                    v.trim()
+                        .to_ascii_lowercase()
+                        .starts_with("text/event-stream")
+                });
             if !status.is_success() {
+                let text = resp.text().await.unwrap_or_default();
                 return Err(CloudError::HttpStatus {
                     endpoint: self.mcp_url.clone(),
                     status: status.as_u16(),
@@ -185,11 +197,20 @@ impl HostedMcpClient {
                 });
             }
 
-            let rpc_resp: Value =
+            let rpc_resp: Value = if is_event_stream {
+                rpc_response_from_stream(resp, &self.mcp_url)
+                    .await?
+                    .ok_or_else(|| CloudError::InvalidResponse {
+                        endpoint: self.mcp_url.clone(),
+                        message: "the event stream carried no JSON-RPC response".to_string(),
+                    })?
+            } else {
+                let text = resp.text().await.unwrap_or_default();
                 serde_json::from_str(&text).map_err(|err| CloudError::InvalidResponse {
                     endpoint: self.mcp_url.clone(),
                     message: err.to_string(),
-                })?;
+                })?
+            };
 
             if let Some(error) = rpc_resp.get("error").filter(|v| !v.is_null()) {
                 let code = error.get("code").and_then(Value::as_i64).unwrap_or(-32000);
@@ -207,7 +228,80 @@ impl HostedMcpClient {
     }
 }
 
-fn should_refresh_on_401(www_authenticate: Option<&str>) -> bool {
+/// The longest event-stream line read before giving up.
+const MAX_EVENT_LINE: usize = 16 * 1024 * 1024;
+
+/// The JSON-RPC response in a server-sent event stream, read as it arrives:
+/// the first event whose data is a JSON object carrying `result` or `error`
+/// (earlier events may be notifications). The server may keep the stream
+/// open after answering, so reading stops at the answer.
+async fn rpc_response_from_stream(
+    mut resp: reqwest::Response,
+    endpoint: &str,
+) -> Result<Option<Value>, CloudError> {
+    let mut events = EventStream::default();
+    let mut pending: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        pending.extend_from_slice(&chunk);
+        while let Some(end) = pending.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = pending.drain(..=end).collect();
+            if let Some(response) = events.line(&String::from_utf8_lossy(&line)) {
+                return Ok(Some(response));
+            }
+        }
+        if pending.len() > MAX_EVENT_LINE {
+            return Err(CloudError::InvalidResponse {
+                endpoint: endpoint.to_string(),
+                message: "an event stream line is too long".to_string(),
+            });
+        }
+    }
+    let last = events.line(&String::from_utf8_lossy(&pending));
+    Ok(last.or_else(|| events.dispatch()))
+}
+
+/// The `data` of the server-sent event being read.
+#[derive(Default)]
+struct EventStream {
+    data: Vec<String>,
+}
+
+impl EventStream {
+    /// Feed one line (its line ending included or not); returns the
+    /// JSON-RPC response that a blank line completed, if any.
+    fn line(&mut self, line: &str) -> Option<Value> {
+        let line = line.trim_end_matches(['\n', '\r']);
+        if line.is_empty() {
+            return self.dispatch();
+        }
+        if let Some(value) = line.strip_prefix("data:") {
+            self.data
+                .push(value.strip_prefix(' ').unwrap_or(value).to_string());
+        }
+        None
+    }
+
+    fn dispatch(&mut self) -> Option<Value> {
+        if self.data.is_empty() {
+            return None;
+        }
+        let data = self.data.join("\n");
+        self.data.clear();
+        serde_json::from_str::<Value>(&data)
+            .ok()
+            .filter(|value| value.get("result").is_some() || value.get("error").is_some())
+    }
+}
+
+#[cfg(test)]
+fn rpc_response_from_event_stream(text: &str) -> Option<Value> {
+    let mut events = EventStream::default();
+    text.split_inclusive('\n')
+        .find_map(|line| events.line(line))
+        .or_else(|| events.dispatch())
+}
+
+pub(crate) fn should_refresh_on_401(www_authenticate: Option<&str>) -> bool {
     match www_authenticate {
         // Standard RFC 6750 Bearer challenge or empty header on 401: attempt single-flight refresh.
         None => true,
@@ -302,6 +396,7 @@ fn extract_download_url(payload: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use axum::extract::State;
     use axum::http::{HeaderMap, StatusCode};
@@ -424,6 +519,8 @@ mod tests {
                 expires_at: now + 3600,
                 generation: 1,
                 updated_at: now,
+                user_id: None,
+                token_endpoint: None,
             })
             .unwrap();
 
@@ -514,6 +611,8 @@ mod tests {
                 expires_at: now + 3600,
                 generation: 1,
                 updated_at: now,
+                user_id: None,
+                token_endpoint: None,
             })
             .unwrap();
         let metadata = OAuthMetadata::fallback(&profile);
@@ -541,5 +640,184 @@ mod tests {
 
         server.abort();
         target_server.abort();
+    }
+
+    /// A Streamable HTTP server refuses a client that does not accept both
+    /// JSON and an event stream, and may answer with the stream.
+    #[tokio::test]
+    async fn hosted_mcp_accepts_json_or_an_event_stream() {
+        let app = Router::new().route(
+            "/mcp",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                let accept = headers
+                    .get(http::header::ACCEPT)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string();
+                if !(accept.contains("application/json") && accept.contains("text/event-stream")) {
+                    return (StatusCode::BAD_REQUEST, HeaderMap::new(), String::new());
+                }
+                let notification = json!({"jsonrpc": "2.0", "method": "notifications/progress"});
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {"structuredContent": {"balance": 42}}
+                });
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    http::header::CONTENT_TYPE,
+                    "text/event-stream".parse().unwrap(),
+                );
+                (
+                    StatusCode::OK,
+                    headers,
+                    format!(
+                        "event: message\ndata: {notification}\n\nevent: message\ndata: {response}\n\n"
+                    ),
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(temp.path());
+        let profile = CloudProfile {
+            region: Region::Global,
+            mcp_resource: format!("{base}/mcp"),
+            oauth_issuer: base.clone(),
+            web_origin: "https://www.meshy.ai".to_string(),
+        };
+        let now = now_unix_secs();
+        store
+            .save(&StoredCredentials {
+                region: Region::Global,
+                issuer: base,
+                mcp_resource: profile.mcp_resource.clone(),
+                client_id: OAUTH_CLIENT_ID.to_string(),
+                access_token: "access_v1".to_string(),
+                refresh_token: Some("refresh_v1".to_string()),
+                token_type: "Bearer".to_string(),
+                scope: None,
+                expires_at: now + 3600,
+                generation: 1,
+                updated_at: now,
+                user_id: None,
+                token_endpoint: None,
+            })
+            .unwrap();
+        let metadata = OAuthMetadata::fallback(&profile);
+        let auth = Arc::new(
+            AuthManager::new(store, profile)
+                .unwrap()
+                .with_metadata_override(metadata)
+                .without_env_api_key(),
+        );
+
+        let balance = HostedMcpClient::new(auth).get_balance().await.unwrap();
+        assert_eq!(balance["balance"], 42);
+
+        server.abort();
+    }
+
+    /// A server may keep the event stream open after it answered: the
+    /// answer is used as soon as it arrives.
+    #[tokio::test]
+    async fn an_answer_on_an_open_event_stream_is_not_waited_past() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            // Headers, then as many body bytes as they announce.
+            let body_len = loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                request.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let len = text
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .map_or(0, |v| v.trim().parse::<usize>().unwrap());
+                    break end + 4 + len;
+                }
+            };
+            while request.len() < body_len {
+                let n = socket.read(&mut buf).await.unwrap();
+                request.extend_from_slice(&buf[..n]);
+            }
+            let events = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n\
+                          event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"structuredContent\":{\"balance\":7}}}\n\n";
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+            let chunk = format!("{:x}\r\n{events}\r\n", events.len());
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(chunk.as_bytes()).await.unwrap();
+            // Never ends the stream.
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(temp.path());
+        let profile = CloudProfile {
+            region: Region::Global,
+            mcp_resource: format!("{base}/mcp"),
+            oauth_issuer: base.clone(),
+            web_origin: "https://web.example.test".to_string(),
+        };
+        let now = now_unix_secs();
+        store
+            .save(&StoredCredentials {
+                region: Region::Global,
+                issuer: base,
+                mcp_resource: profile.mcp_resource.clone(),
+                client_id: OAUTH_CLIENT_ID.to_string(),
+                access_token: "access_v1".to_string(),
+                refresh_token: Some("refresh_v1".to_string()),
+                token_type: "Bearer".to_string(),
+                scope: None,
+                expires_at: now + 3600,
+                generation: 1,
+                updated_at: now,
+                user_id: None,
+                token_endpoint: None,
+            })
+            .unwrap();
+        let metadata = OAuthMetadata::fallback(&profile);
+        let auth = Arc::new(
+            AuthManager::new(store, profile)
+                .unwrap()
+                .with_metadata_override(metadata)
+                .without_env_api_key(),
+        );
+
+        let balance = tokio::time::timeout(
+            Duration::from_secs(10),
+            HostedMcpClient::new(auth).get_balance(),
+        )
+        .await
+        .expect("the answer arrived; the open stream was not waited for")
+        .unwrap();
+        assert_eq!(balance["balance"], 7);
+
+        server.abort();
+    }
+
+    #[test]
+    fn an_event_stream_without_a_response_is_not_one() {
+        assert_eq!(
+            rpc_response_from_event_stream("data: {\"jsonrpc\":\"2.0\",\"method\":\"x\"}\n\n"),
+            None
+        );
+        assert_eq!(
+            rpc_response_from_event_stream("data: {\"result\":\ndata: 1}\n\n")
+                .map(|v| v["result"].clone()),
+            Some(json!(1))
+        );
     }
 }

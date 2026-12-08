@@ -3,20 +3,24 @@ import { useEffect, useMemo, useState } from 'react';
 import type { Panel } from '../../admin-types';
 import { readPendingImportIdFromUrl } from '../../navigation';
 import {
+  cloudSessionUsable,
   errorMessage,
   pollImportJobUntilSettled,
   resolveImportJob,
   submitImport,
+  useCloudAuthStatus,
+  useCloudLogin,
   useConfirmPendingImport,
   useDismissPendingImport,
   usePendingImportsQuery,
   useImportTargets,
+  type CloudAuthStatus,
+  type CloudRegion,
   type PendingImportItem,
   type ImportCandidateInstance,
   type ImportJobStatus,
   type ResolvePolicy,
   allowedResolvePolicies,
-  linkNeedsModelFormat,
 } from './api';
 import { dccName } from './catalog';
 import { DccLogo, Tag, type T } from './ui';
@@ -28,10 +32,42 @@ type ImportPhase =
   | { kind: 'confirm_launch'; message: string }
   | { kind: 'needs_action'; jobId: string; message: string; policies: ResolvePolicy[] }
   | { kind: 'ok'; message: string }
+  /** Connect (again) or connect another account, then confirm again. */
+  | { kind: 'relink'; message: string; reconnect: boolean }
+  /** The ticket is gone: only the website can send the model again. */
+  | { kind: 'expired' }
   | { kind: 'error'; message: string; checkScene?: boolean };
 
 /** Job codes after which the scene may already hold the asset. */
 const SCENE_MAY_HAVE_CHANGED = new Set(['outcome_unknown', 'readback_empty']);
+
+/**
+ * Where the local Meshy sign-in stands for a link from `region`. Only an
+ * OAuth sign-in redeems tickets; `MESHY_API_KEY` does not count.
+ */
+type AccountState =
+  | { kind: 'unknown' }
+  | { kind: 'ready' }
+  | { kind: 'signed_out' }
+  | { kind: 'api_key_only' }
+  | { kind: 'reauth' }
+  | { kind: 'other_region'; local: CloudRegion };
+
+function accountState(status: CloudAuthStatus | undefined, region: CloudRegion): AccountState {
+  if (!status) return { kind: 'unknown' };
+  if (status.reauth_required) return { kind: 'reauth' };
+  if (status.signed_in && status.source === 'env_api_key') return { kind: 'api_key_only' };
+  if (status.signed_in && status.source === 'o_auth_store') {
+    if (!cloudSessionUsable(status)) return { kind: 'reauth' };
+    const local = status.region === 'cn' ? 'cn' : 'global';
+    return local === region ? { kind: 'ready' } : { kind: 'other_region', local };
+  }
+  return { kind: 'signed_out' };
+}
+
+function siteOf(region: CloudRegion): string {
+  return region === 'cn' ? 'meshy.cn' : 'meshy.ai';
+}
 
 function PendingImportCard(props: {
   t: T;
@@ -43,6 +79,11 @@ function PendingImportCard(props: {
   const targetsQuery = useImportTargets(true);
   const confirmMutation = useConfirmPendingImport();
   const dismissMutation = useDismissPendingImport();
+  const loginMutation = useCloudLogin();
+  const [authorizeUrl, setAuthorizeUrl] = useState<string | null>(null);
+  const authQuery = useCloudAuthStatus(true, authorizeUrl !== null);
+  const account = accountState(authQuery.data, item.region);
+  const site = siteOf(item.region);
 
   const matchingInstances = useMemo(
     () => (targetsQuery.data?.instances ?? []).filter((inst) => inst.dcc_type === item.dcc_type),
@@ -57,18 +98,12 @@ function PendingImportCard(props: {
   const [conflictPolicy, setConflictPolicy] = useState(item.conflict_policy ?? 'ask');
   const [autoLaunch, setAutoLaunch] = useState(false);
   const [phase, setPhase] = useState<ImportPhase>({ kind: 'idle' });
-  const [modelFormat, setModelFormat] = useState('');
   // The gateway keeps the request ID of the link's current attempt, also
   // across a reload, and names the job that attempt started. Once a job ends
   // without changing the scene, sending again starts a new attempt. After a
   // job that may have imported, the user checks the scene before a new one.
   const [newAttemptNext, setNewAttemptNext] = useState(false);
   const startNewAttempt = () => setNewAttemptNext(true);
-  const endAttempt = (job: ImportJobStatus) => {
-    const checkScene = SCENE_MAY_HAVE_CHANGED.has(job.code ?? '');
-    if (!checkScene) startNewAttempt();
-    setPhase({ kind: 'error', message: job.message || t('product.pendingImport.failed'), checkScene });
-  };
 
   useEffect(() => {
     if (!selectedInstance && matchingInstances.length === 1) {
@@ -76,22 +111,94 @@ function PendingImportCard(props: {
     }
   }, [matchingInstances, selectedInstance]);
 
+  // A new sign-in (its generation changes) ends the wait for the browser and
+  // lets a refused confirmation be tried again.
+  const generation = authQuery.data?.generation ?? null;
+  const [linkGeneration, setLinkGeneration] = useState<number | null>(null);
+  useEffect(() => {
+    if (authorizeUrl === null || generation === linkGeneration || account.kind !== 'ready') return;
+    setAuthorizeUrl(null);
+    setPhase((current) => (current.kind === 'relink' ? { kind: 'idle' } : current));
+  }, [authorizeUrl, generation, linkGeneration, account.kind]);
+  // A sign-in that ended without signing in (declined, failed or timed out)
+  // ends the wait too; only a status read after it started counts.
+  const [linkStartedAt, setLinkStartedAt] = useState(0);
+  const [linkFailed, setLinkFailed] = useState(false);
+  const linkEnded =
+    authorizeUrl !== null &&
+    authQuery.dataUpdatedAt > linkStartedAt &&
+    authQuery.data?.link_pending === false &&
+    account.kind !== 'ready';
+  useEffect(() => {
+    if (!linkEnded) return;
+    setAuthorizeUrl(null);
+    setLinkFailed(true);
+  }, [linkEnded]);
+
+  async function connectAccount() {
+    try {
+      setLinkFailed(false);
+      setLinkGeneration(generation);
+      const started = await loginMutation.mutateAsync(item.region);
+      setLinkStartedAt(Date.now());
+      setAuthorizeUrl(started.authorize_url);
+      window.open(started.authorize_url, '_blank', 'noopener,noreferrer');
+    } catch {
+      // Shown through loginMutation.isError.
+    }
+  }
+
+  /** The prompt for an account that cannot redeem this link yet. */
+  function accountPrompt(): { message: string; reconnect: boolean } | null {
+    switch (account.kind) {
+      case 'signed_out':
+        return { message: t('product.pendingImport.account.signedOut', { site }), reconnect: false };
+      case 'api_key_only':
+        return { message: t('product.pendingImport.account.apiKeyOnly', { site }), reconnect: false };
+      case 'reauth':
+        return { message: t('product.pendingImport.account.reauth', { site }), reconnect: true };
+      case 'other_region':
+        return {
+          message: t('product.pendingImport.account.otherRegion', { local: siteOf(account.local), site }),
+          reconnect: false,
+        };
+      default:
+        return null;
+    }
+  }
+
   const showConflictPolicy =
     item.dcc_type === 'substance3d_painter' ||
     matchingInstances.some((inst) => inst.import_contract?.supports_project_open_options) ||
     Boolean(item.conflict_policy);
 
-  const needsFormat = linkNeedsModelFormat(item);
-  const formatChoices = useMemo(() => {
-    const target = matchingInstances.find((inst) => inst.instance_id === selectedInstance) ?? matchingInstances[0];
-    const declared = target?.import_contract?.formats ?? [];
-    return declared.length > 0 ? declared : ['glb', 'fbx', 'obj', 'usdz'];
-  }, [matchingInstances, selectedInstance]);
-  const chosenFormat = formatChoices.includes(modelFormat) ? modelFormat : formatChoices[0];
-
   const dccLabel = dccName(item.dcc_type);
-  const assetLabel = item.name || item.task_id || t('product.pendingImport.unnamedAsset');
-  const formatLabel = (needsFormat ? 'zip' : item.format || 'glb').toUpperCase();
+  const assetLabel = item.name || t('product.pendingImport.unnamedAsset');
+  const formatLabel = item.format.toUpperCase();
+
+  /** The phase for a refusal that concerns the account or the ticket. */
+  function ticketPhase(code: string | undefined): ImportPhase | null {
+    switch (code) {
+      case 'account_not_linked':
+        return { kind: 'relink', message: t('product.pendingImport.account.signedOut', { site }), reconnect: false };
+      case 'account_reauth_required':
+        return { kind: 'relink', message: t('product.pendingImport.account.reauth', { site }), reconnect: true };
+      case 'account_mismatch':
+        return { kind: 'relink', message: t('product.pendingImport.account.mismatch', { site }), reconnect: false };
+      case 'ticket_expired':
+        return { kind: 'expired' };
+      default:
+        return null;
+    }
+  }
+
+  function endAttempt(job: ImportJobStatus) {
+    const checkScene = SCENE_MAY_HAVE_CHANGED.has(job.code ?? '');
+    if (!checkScene) startNewAttempt();
+    const refused = ticketPhase(job.code);
+    if (refused) void authQuery.refetch();
+    setPhase(refused ?? { kind: 'error', message: job.message || t('product.pendingImport.failed'), checkScene });
+  }
 
   async function runImport(overrides?: { instanceId?: string; autoLaunchConfirmed?: boolean; newAttempt?: boolean }) {
     setPhase({ kind: 'running', stage: t('product.pendingImport.stage.preparing') });
@@ -104,7 +211,6 @@ function PendingImportCard(props: {
         instance_id: effectiveInstanceId,
         conflict_policy: showConflictPolicy ? conflictPolicy : undefined,
         auto_launch_confirmed: effectiveAutoLaunch,
-        format: needsFormat ? chosenFormat : undefined,
         new_attempt: overrides?.newAttempt ?? newAttemptNext,
       });
       setNewAttemptNext(false);
@@ -128,11 +234,12 @@ function PendingImportCard(props: {
             setPhase({ kind: 'confirm_launch', message: conflict.message });
             return;
           }
-          // An earlier card of this link used its request ID for another
-          // import, which may have reached the scene: a new attempt only on
-          // request, after the user checked.
+          const refused = ticketPhase(conflict.code);
+          if (refused) void authQuery.refetch();
+          // An earlier import used this request ID and may have reached the
+          // scene: a new attempt only on request, after the user checked.
           const checkScene = conflict.code === 'request_id_conflict';
-          setPhase({ kind: 'error', message: conflict.message, checkScene });
+          setPhase(refused ?? { kind: 'error', message: conflict.message, checkScene });
           return;
         }
         setPhase({ kind: 'running', stage: submission.accepted.stage || t('product.pendingImport.stage.importing') });
@@ -211,6 +318,13 @@ function PendingImportCard(props: {
   const locked = busy || phase.kind === 'needs_action';
   // The last job may have imported: confirming again would only find it.
   const uncertain = phase.kind === 'error' && Boolean(phase.checkScene);
+  const prompt = phase.kind === 'relink' ? phase : accountPrompt();
+  // An account that cannot redeem the ticket, or a ticket that is gone, makes
+  // confirming pointless. After a refused redeem (another account) the user
+  // connects the right one and confirms again.
+  const blocked =
+    phase.kind === 'expired' ||
+    (phase.kind !== 'relink' && account.kind !== 'ready' && account.kind !== 'unknown');
 
   return (
     <div
@@ -227,11 +341,7 @@ function PendingImportCard(props: {
               <Tag tone="info">{formatLabel}</Tag>
             </div>
             <p className="pd-note">
-              {t('product.pendingImport.summary', {
-                asset: assetLabel,
-                app: dccLabel,
-                source: item.source_host || item.task_id || 'meshy.ai',
-              })}
+              {t('product.pendingImport.summary', { asset: assetLabel, app: dccLabel, site })}
             </p>
           </div>
         </div>
@@ -244,6 +354,42 @@ function PendingImportCard(props: {
           {t('product.action.cancel')}
         </button>
       </div>
+
+      {prompt ? (
+        <div className="pd-pending-alert" role="status">
+          <p className="pd-note">{prompt.message}</p>
+          <div className="pd-pending-actions">
+            <button
+              type="button"
+              className="pd-btn sm primary"
+              disabled={busy || loginMutation.isPending}
+              onClick={() => void connectAccount()}
+            >
+              {loginMutation.isPending
+                ? t('product.cloud.signingIn')
+                : prompt.reconnect
+                  ? t('product.pendingImport.account.reconnect')
+                  : t('product.pendingImport.account.connect')}
+            </button>
+          </div>
+          {authorizeUrl ? (
+            <p className="pd-note">
+              {t('product.cloud.awaitingBrowser')}{' '}
+              <a href={authorizeUrl} target="_blank" rel="noopener noreferrer">
+                {t('product.cloud.openLoginPage')}
+              </a>
+            </p>
+          ) : null}
+          {linkFailed ? <p className="pd-error">{t('product.pendingImport.account.linkFailed')}</p> : null}
+          {loginMutation.isError ? <p className="pd-error">{errorMessage(loginMutation.error)}</p> : null}
+        </div>
+      ) : null}
+
+      {phase.kind === 'expired' ? (
+        <p className="pd-error" role="status">
+          {t('product.pendingImport.ticketExpired', { site })}
+        </p>
+      ) : null}
 
       <div className="pd-pending-controls">
         {matchingInstances.length > 1 ? (
@@ -295,24 +441,6 @@ function PendingImportCard(props: {
             </button>
           </div>
         )}
-
-        {needsFormat ? (
-          <label className="pd-pending-field">
-            <span className="pd-note">{t('product.pendingImport.archiveFormatLabel')}</span>
-            <select
-              className="pd-select"
-              value={chosenFormat}
-              disabled={locked}
-              onChange={(e) => setModelFormat(e.target.value)}
-            >
-              {formatChoices.map((format) => (
-                <option key={format} value={format}>
-                  {format.toUpperCase()}
-                </option>
-              ))}
-            </select>
-          </label>
-        ) : null}
 
         {showConflictPolicy ? (
           <label className="pd-pending-field">
@@ -431,12 +559,16 @@ function PendingImportCard(props: {
         {phase.kind === 'running' ? (
           <Tag tone="info">{phase.stage}</Tag>
         ) : (
-          <span className="pd-note">{t('product.pendingImport.localConfirmHint')}</span>
+          <span className="pd-note">
+            {t('product.pendingImport.localConfirmHint')}
+            <br />
+            {t('product.pendingImport.timeLimit')}
+          </span>
         )}
         <button
           type="button"
           className="pd-btn primary"
-          disabled={locked || uncertain || (matchingInstances.length > 1 && !selectedInstance)}
+          disabled={locked || uncertain || blocked || (matchingInstances.length > 1 && !selectedInstance)}
           onClick={() => void runImport()}
         >
           {busy ? t('product.pendingImport.importing') : t('product.pendingImport.confirm')}

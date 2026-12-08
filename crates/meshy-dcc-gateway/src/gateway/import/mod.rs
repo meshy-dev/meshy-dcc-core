@@ -2,7 +2,8 @@
 //!
 //! Lists import targets (live instances and installed hosts), validates a
 //! request, picks exactly one instance (or starts an installed host the user
-//! confirmed), downloads and stages the asset through `meshy-dcc-cloud`, calls
+//! confirmed), redeems the request's import ticket with the local Meshy
+//! account, downloads and stages the asset through `meshy-dcc-cloud`, calls
 //! the scene import tool the instance's connector declared
 //! (`capabilities.scene_import`) with a `meshy_dcc_core.asset_import` v1
 //! request, and tracks the work as a job that a `needs_action` answer can
@@ -29,12 +30,14 @@ mod targets;
 pub mod testing;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod ticket_tests;
 pub mod types;
 
 pub use catalog::connector_install_command;
 pub use executor::{ImportOutcome, parse_import_result};
 pub use host::{GatewayImportHost, HostError, ImportHost, IndexedTool, InstalledHostsProvider};
-pub use http::{IMPORT_JSON_BODY_LIMIT, ImportGate, import_body_limit, import_routes};
+pub use http::{IMPORT_JSON_BODY_LIMIT, ImportGate, import_body_limit, import_routes, json_object};
 pub use service::{ImportRejection, ImportService, ResolveOutcome};
 pub use types::*;
 

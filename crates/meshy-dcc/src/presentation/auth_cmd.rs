@@ -127,7 +127,7 @@ pub(crate) async fn run_assets(action: AssetsAction) -> anyhow::Result<Value> {
                     .load()
                     .ok()
                     .flatten()
-                    .map(|c| c.region)
+                    .map(|stored| stored.region())
                     .unwrap_or(Region::Global),
             };
             let profile = CloudProfile::from_env(resolved_region);

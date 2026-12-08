@@ -71,8 +71,15 @@ fn rejection(err: ImportRejection) -> Response {
     (err.status, Json(err.body)).into_response()
 }
 
-/// The JSON object in a request body, or a `400 invalid_payload`.
-fn json_object(
+/// The JSON object in a request body, or a `400 invalid_payload` (the body
+/// is not `application/json`, not JSON, or not an object).
+///
+/// # Errors
+///
+/// The `400 invalid_payload` response to return.
+// The error is the response the handler returns at once.
+#[allow(clippy::result_large_err)]
+pub fn json_object(
     headers: &HeaderMap,
     body: &Bytes,
 ) -> Result<serde_json::Map<String, Value>, Response> {

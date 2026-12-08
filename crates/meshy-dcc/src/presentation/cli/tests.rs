@@ -16,15 +16,9 @@ fn auth_assets_import_service_and_handle_url_cli_surface_parses() {
     use crate::presentation::auth_cmd::{AssetsAction, AuthAction};
     use crate::presentation::service_cmd::ServiceAction;
 
-    let auth_login = Args::try_parse_from([
-        "meshy-dcc",
-        "auth",
-        "login",
-        "--device",
-        "--region",
-        "cn",
-    ])
-    .expect("parse auth login");
+    let auth_login =
+        Args::try_parse_from(["meshy-dcc", "auth", "login", "--device", "--region", "cn"])
+            .expect("parse auth login");
     assert!(matches!(
         auth_login.command,
         Command::Auth {
@@ -101,13 +95,15 @@ fn auth_assets_import_service_and_handle_url_cli_surface_parses() {
             && conflict_policy == "import_resource"
     ));
 
-    let service_install =
-        Args::try_parse_from(["meshy-dcc", "service", "install", "--dry-run"])
-            .expect("parse service install");
+    let service_install = Args::try_parse_from(["meshy-dcc", "service", "install", "--dry-run"])
+        .expect("parse service install");
     assert!(matches!(
         service_install.command,
         Command::Service {
-            action: ServiceAction::Install { dry_run: true, app: None }
+            action: ServiceAction::Install {
+                dry_run: true,
+                app: None
+            }
         }
     ));
 
@@ -141,7 +137,9 @@ fn auth_assets_import_service_and_handle_url_cli_surface_parses() {
     let local = GatewayTarget::Local;
     assert!(gateway_endpoint_for_command(DEFAULT_BASE_URL, &auth_status.command, &local).is_none());
     assert!(gateway_endpoint_for_command(DEFAULT_BASE_URL, &assets_list.command, &local).is_none());
-    assert!(gateway_endpoint_for_command(DEFAULT_BASE_URL, &service_install.command, &local).is_none());
+    assert!(
+        gateway_endpoint_for_command(DEFAULT_BASE_URL, &service_install.command, &local).is_none()
+    );
     assert!(gateway_endpoint_for_command(DEFAULT_BASE_URL, &handle_url.command, &local).is_none());
     assert!(gateway_endpoint_for_command(DEFAULT_BASE_URL, &import_task.command, &local).is_some());
 }
@@ -255,7 +253,8 @@ async fn handle_link(
     .await
 }
 
-const IMPORT_LINK: &str = "meshy-dcc://import?v=1&dcc=blender&format=glb&url=https%3A%2F%2Fassets.meshy.ai%2Fmodels%2F1%2Fcrate.glb&name=Crate";
+const LINK_TICKET: &str = "mdt_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
+const IMPORT_LINK: &str = "meshy-dcc://import?v=2&dcc=blender&ticket=mdt_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG&region=global&format=fbx&name=Crate&request_id=link-req-1";
 
 fn imported(seen: &std::sync::Mutex<Vec<(String, Value)>>) -> bool {
     seen.lock()
@@ -286,6 +285,9 @@ async fn an_import_link_waits_for_confirmation_in_the_window() {
         for key in ["yes", "confirm", "auto_launch_confirmed", "--yes"] {
             assert!(body.get(key).is_none(), "{key} reached the queue: {body}");
         }
+        assert_eq!(body["ticket"], LINK_TICKET, "{body}");
+        assert_eq!(body["region"], "global", "{body}");
+        assert_eq!(body["request_id"], "link-req-1", "{body}");
     }
     let opened = opened.lock().unwrap().clone();
     assert_eq!(opened.len(), 2);
@@ -343,10 +345,30 @@ async fn only_the_yes_flag_imports_without_a_confirmation() {
     let (url, seen, server) = recording_gateway((201, created)).await;
     let opened = std::sync::Mutex::new(Vec::new());
 
-    handle_link(IMPORT_LINK, true, true, &url, &opened)
-        .await
-        .expect("imported");
+    for _ in 0..2 {
+        handle_link(IMPORT_LINK, true, true, &url, &opened)
+            .await
+            .expect("imported");
+    }
     assert!(imported(&seen));
+    let imports: Vec<Value> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(request, _)| request == "POST /admin/api/imports/import")
+        .map(|(_, body)| body.clone())
+        .collect();
+    assert_eq!(imports.len(), 2);
+    for body in &imports {
+        // The ticket and the link's format go to the gateway, which redeems
+        // the ticket; there is no URL to send.
+        assert_eq!(body["ticket"], LINK_TICKET, "{body}");
+        assert_eq!(body["format"], "fbx", "{body}");
+        assert!(body.get("url").is_none(), "{body}");
+        // Every confirmed import is a new request.
+        assert_ne!(body["request_id"], "link-req-1", "{body}");
+    }
+    assert_ne!(imports[0]["request_id"], imports[1]["request_id"]);
     server.abort();
 }
 

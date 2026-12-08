@@ -20,7 +20,7 @@ mod tests {
     use tokio::sync::{RwLock, broadcast, watch};
     use tower::ServiceExt;
 
-    use crate::gateway::admin::application::cloud::CloudAdminOverrides;
+    use crate::gateway::account::AccountConfig as CloudAdminOverrides;
     use crate::gateway::admin::application::router::build_admin_router;
     use crate::gateway::admin::state::AdminState;
     use crate::gateway::state::GatewayState;
@@ -91,10 +91,22 @@ mod tests {
         }
     }
 
+    const TICKET: &str = "mdt_BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSY";
+
     fn make_admin_state(overrides: CloudAdminOverrides) -> AdminState {
-        let mut state = AdminState::new(make_gateway_state());
-        state.cloud_overrides = overrides;
+        let state = AdminState::new(make_gateway_state());
+        state.account.configure(overrides);
         state
+    }
+
+    /// The parameters of a `meshy-dcc://import?v=2` link.
+    fn link_import() -> Value {
+        json!({
+            "dcc_type": "blender",
+            "ticket": TICKET,
+            "region": "global",
+            "format": "glb"
+        })
     }
 
     fn local_peer() -> SocketAddr {
@@ -154,11 +166,7 @@ mod tests {
             remote_peer(),
             Method::POST,
             "/api/pending-imports",
-            Some(json!({
-                "dcc_type": "blender",
-                "format": "glb",
-                "url": "https://assets.meshy.ai/models/a/hero.glb"
-            })),
+            Some(link_import()),
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
@@ -191,6 +199,8 @@ mod tests {
                 expires_at: now + 3600,
                 generation: 2,
                 updated_at: now,
+                user_id: None,
+                token_endpoint: None,
             })
             .unwrap();
 
@@ -290,15 +300,7 @@ mod tests {
                 Some(json!({"task_id": "task-1", "format": "glb", "dcc_type": "blender"})),
             ),
             (Method::POST, "/api/cloud/auth/logout", None),
-            (
-                Method::POST,
-                "/api/pending-imports",
-                Some(json!({
-                    "dcc_type": "blender",
-                    "format": "glb",
-                    "url": "https://assets.meshy.ai/models/task-7/hero.glb?sig=ok"
-                })),
-            ),
+            (Method::POST, "/api/pending-imports", Some(link_import())),
             (Method::POST, "/api/pending-imports/pending-1/confirm", None),
             (Method::GET, "/api/pending-imports", None),
             (Method::POST, "/api/pending-imports/pending-1/dismiss", None),
@@ -522,11 +524,7 @@ mod tests {
             local_peer(),
             Method::POST,
             "/api/pending-imports",
-            Some(json!({
-                "dcc_type": "blender",
-                "format": "glb",
-                "url": "https://assets.meshy.ai/models/task-7/hero.glb?sig=ok"
-            })),
+            Some(link_import()),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{queued}");
@@ -542,10 +540,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{confirmed}");
         assert_eq!(confirmed["import_request"]["dcc_type"], "blender");
-        assert_eq!(
-            confirmed["import_request"]["url"],
-            "https://assets.meshy.ai/models/task-7/hero.glb?sig=ok"
-        );
+        assert_eq!(confirmed["import_request"]["ticket"], TICKET);
     }
 
     #[tokio::test]
@@ -573,10 +568,7 @@ mod tests {
                 local_peer(),
                 Method::POST,
                 "/admin/api/pending-imports",
-                Some(json!({
-                    "dcc_type": "blender",
-                    "url": "https://assets.meshy.ai/models/1/crate.glb",
-                })),
+                Some(link_import()),
             )
             .await;
             assert_eq!(status, StatusCode::CREATED, "{created}");
@@ -595,9 +587,11 @@ mod tests {
         }
     }
 
-    /// A new attempt gives the link a new request ID, which later
-    /// confirmations (a reloaded page) return. Reopening the link still
-    /// finds its item by the link's own request ID.
+    /// The first confirmation starts an attempt with a request ID of its
+    /// own, never the link's; a new attempt gets another. Later
+    /// confirmations (a second click, a reloaded page) return the current
+    /// one. Reopening the link still finds its item by the link's own
+    /// request ID.
     #[tokio::test]
     async fn a_new_attempt_keeps_its_request_id_for_later_confirmations() {
         let dir = tempfile::tempdir().unwrap();
@@ -605,8 +599,9 @@ mod tests {
         let link = json!({
             "request_id": "link-1",
             "dcc_type": "blender",
+            "ticket": TICKET,
+            "region": "global",
             "format": "glb",
-            "url": "https://assets.meshy.ai/models/task-9/hero.glb",
         });
         let enqueue = || {
             send_json(
@@ -633,11 +628,19 @@ mod tests {
         };
 
         let (_, first) = confirm(json!({})).await;
-        assert_eq!(request_id(&first), "link-1");
+        let first = request_id(&first);
+        assert_ne!(first, "link-1");
+        let (_, twice) = confirm(json!({})).await;
+        assert_eq!(
+            request_id(&twice),
+            first,
+            "a second click is the same attempt"
+        );
         let (status, retried) = confirm(json!({"new_attempt": true})).await;
         assert_eq!(status, StatusCode::OK, "{retried}");
         let retry = request_id(&retried);
         assert_ne!(retry, "link-1");
+        assert_ne!(retry, first);
         let (_, again) = confirm(json!({})).await;
         assert_eq!(request_id(&again), retry, "a reloaded page finds the retry");
 
@@ -659,72 +662,60 @@ mod tests {
         assert_ne!(request_id(&another), retry);
     }
 
-    /// A `.zip` holds one model and does not say which format: a link that
-    /// names none is confirmed with the format the user chose.
     #[tokio::test]
-    async fn a_zip_link_without_a_format_is_confirmed_with_the_chosen_format() {
+    async fn pending_imports_validate_v2_links_and_never_list_the_ticket() {
         let dir = tempfile::tempdir().unwrap();
         let router = build_admin_router(enabled_admin_state(dir.path()));
-        let mut ids = Vec::new();
-        for format in [None, Some("zip")] {
-            let mut body = json!({
-                "dcc_type": "blender",
-                "url": "https://assets.meshy.ai/models/task-8/hero.zip?sig=ok",
-            });
-            if let Some(format) = format {
-                body["format"] = json!(format);
-            }
-            let (status, created) = send_json(
+
+        // Every required parameter is checked, and no error echoes the ticket.
+        let bad_ticket = format!("{TICKET}x");
+        for (body, code) in [
+            (
+                json!({"dcc_type": "blender", "region": "global", "format": "glb"}),
+                "invalid_ticket",
+            ),
+            (
+                json!({"dcc_type": "blender", "ticket": bad_ticket, "region": "global", "format": "glb"}),
+                "invalid_ticket",
+            ),
+            (
+                json!({"dcc_type": "blender", "ticket": TICKET, "format": "glb"}),
+                "invalid_region",
+            ),
+            (
+                json!({"dcc_type": "blender", "ticket": TICKET, "region": "us", "format": "glb"}),
+                "invalid_region",
+            ),
+            (
+                json!({"dcc_type": "blender", "ticket": TICKET, "region": "Global", "format": "glb"}),
+                "invalid_region",
+            ),
+            (
+                json!({"dcc_type": "blender", "ticket": TICKET, "region": "cn"}),
+                "invalid_format",
+            ),
+            (
+                json!({"dcc_type": "blender", "ticket": TICKET, "region": "cn", "format": "zip"}),
+                "invalid_format",
+            ),
+            (
+                json!({"dcc_type": "blender", "ticket": TICKET, "region": "cn", "format": "a".repeat(17)}),
+                "invalid_format",
+            ),
+        ] {
+            let (status, err_body) = send_json(
                 router.clone(),
                 local_peer(),
                 Method::POST,
                 "/api/pending-imports",
-                Some(body),
+                Some(body.clone()),
             )
             .await;
-            assert_eq!(status, StatusCode::CREATED, "{created}");
-            ids.push(created["item"]["id"].as_str().unwrap().to_string());
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(err_body["error"], code, "{body}");
+            assert!(!err_body.to_string().contains("mdt_"), "{err_body}");
         }
 
-        for id in &ids {
-            let uri = format!("/api/pending-imports/{id}/confirm");
-            let confirm = |body: Value| {
-                send_json(router.clone(), local_peer(), Method::POST, &uri, Some(body))
-            };
-            let (status, error) = confirm(json!({})).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
-            assert_eq!(error["error"], "missing_format");
-            let (status, error) = confirm(json!({"format": "zip"})).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
-            assert_eq!(error["error"], "invalid_format");
-            let (status, confirmed) = confirm(json!({"format": "FBX"})).await;
-            assert_eq!(status, StatusCode::OK, "{confirmed}");
-            assert_eq!(confirmed["import_request"]["format"], "fbx");
-        }
-    }
-
-    #[tokio::test]
-    async fn pending_imports_enqueue_validates_cdn_and_supports_confirm_and_dismiss() {
-        let dir = tempfile::tempdir().unwrap();
-        let router = build_admin_router(enabled_admin_state(dir.path()));
-
-        // Evil non-CDN URL must be rejected.
-        let (status, err_body) = send_json(
-            router.clone(),
-            local_peer(),
-            Method::POST,
-            "/api/pending-imports",
-            Some(json!({
-                "dcc_type": "blender",
-                "format": "glb",
-                "url": "https://evil.example/payload.glb"
-            })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(err_body["error"], "disallowed_url");
-
-        // Enqueue valid Meshy CDN URL.
         let (status, created) = send_json(
             router.clone(),
             local_peer(),
@@ -733,8 +724,9 @@ mod tests {
             Some(json!({
                 "request_id": "req-scheme-1",
                 "dcc_type": "substance3d_painter",
-                "format": "glb",
-                "url": "https://assets.meshy.ai/models/task-7/hero.glb?sig=ok",
+                "ticket": TICKET,
+                "region": "cn",
+                "format": "FBX",
                 "name": "Hero Mesh",
                 "conflict_policy": "ask"
             })),
@@ -742,9 +734,12 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED);
         let id = created["item"]["id"].as_str().unwrap().to_string();
-        assert_eq!(created["item"]["source_host"], "assets.meshy.ai");
+        assert_eq!(created["item"]["region"], "cn");
+        assert_eq!(created["item"]["format"], "fbx");
+        assert!(created["item"].get("ticket").is_none());
+        assert!(!created.to_string().contains(TICKET));
 
-        // List pending imports includes our item.
+        // The list shows the link without its ticket.
         let (status, list) = send_json(
             router.clone(),
             local_peer(),
@@ -756,35 +751,41 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(list["items"].as_array().unwrap().len(), 1);
         assert_eq!(list["items"][0]["id"], id);
+        assert!(!list.to_string().contains(TICKET));
+        assert!(!format!("{:?}", list).contains(TICKET));
 
-        // Confirm returns a clean /admin/api/imports/import payload with overrides applied.
-        let (status, confirmed) = send_json(
-            router.clone(),
-            local_peer(),
-            Method::POST,
-            &format!("/api/pending-imports/{id}/confirm"),
-            Some(json!({
-                "instance_id": "inst-9999",
-                "conflict_policy": "import_resource",
-                "auto_launch_confirmed": true
-            })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            confirmed["import_request"]["dcc_type"],
-            "substance3d_painter"
-        );
-        assert_eq!(confirmed["import_request"]["instance_id"], "inst-9999");
-        assert_eq!(
-            confirmed["import_request"]["conflict_policy"],
-            "import_resource"
-        );
-        assert_eq!(confirmed["import_request"]["auto_launch_confirmed"], true);
-        assert_eq!(
-            confirmed["import_request"]["url"],
-            "https://assets.meshy.ai/models/task-7/hero.glb?sig=ok"
-        );
+        // Confirming hands back the import request with the ticket and the
+        // current attempt's request ID, never the link's; a new attempt
+        // gets another.
+        let mut request_ids = Vec::new();
+        for new_attempt in [false, false, true] {
+            let (status, confirmed) = send_json(
+                router.clone(),
+                local_peer(),
+                Method::POST,
+                &format!("/api/pending-imports/{id}/confirm"),
+                Some(json!({
+                    "instance_id": "inst-9999",
+                    "conflict_policy": "import_resource",
+                    "auto_launch_confirmed": true,
+                    "new_attempt": new_attempt
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let request = &confirmed["import_request"];
+            assert_eq!(request["dcc_type"], "substance3d_painter");
+            assert_eq!(request["ticket"], TICKET);
+            assert_eq!(request["format"], "fbx");
+            assert_eq!(request["instance_id"], "inst-9999");
+            assert_eq!(request["conflict_policy"], "import_resource");
+            assert_eq!(request["auto_launch_confirmed"], true);
+            assert!(request.get("url").is_none());
+            assert_ne!(request["request_id"], "req-scheme-1");
+            request_ids.push(request["request_id"].as_str().unwrap().to_string());
+        }
+        assert_eq!(request_ids[0], request_ids[1]);
+        assert_ne!(request_ids[1], request_ids[2]);
 
         // Dismiss removes it from the pending list.
         let (status, dismissed) = send_json(
@@ -797,6 +798,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(dismissed["item"]["status"], "dismissed");
+        assert!(!dismissed.to_string().contains(TICKET));
 
         let (status, list_after) = send_json(
             router,
@@ -808,6 +810,113 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert!(list_after["items"].as_array().unwrap().is_empty());
+    }
+
+    /// The card tells "not connected", "connect again" and "API key only"
+    /// apart from the Meshy account sign-in alone.
+    #[tokio::test]
+    async fn auth_status_reports_the_reauth_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("auth.json"),
+            serde_json::to_vec(&json!({
+                "reauth_required": true,
+                "region": "cn",
+                "generation": 3
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let router = build_admin_router(enabled_admin_state(dir.path()));
+        let (status, auth) = send_json(
+            router.clone(),
+            local_peer(),
+            Method::GET,
+            "/api/cloud/auth/status",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(auth["signed_in"], false);
+        assert_eq!(auth["reauth_required"], true);
+        assert_eq!(auth["region"], "cn");
+
+        std::fs::remove_file(dir.path().join("auth.json")).unwrap();
+        let (_, auth) = send_json(
+            router,
+            local_peer(),
+            Method::GET,
+            "/api/cloud/auth/status",
+            None,
+        )
+        .await;
+        assert_eq!(auth["signed_in"], false);
+        assert_eq!(auth["reauth_required"], false);
+    }
+
+    /// The management page's sign-in and the website's account connection
+    /// share one table: a 43-character state, ten minutes, reused per region,
+    /// and an authorization URL on the region's website.
+    #[tokio::test]
+    async fn admin_sign_in_shares_the_gateways_sign_in_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = enabled_admin_state(dir.path());
+        let account = state.account.clone();
+        let router = build_admin_router(state);
+        let login = |region: &str| {
+            send_json(
+                router.clone(),
+                local_peer(),
+                Method::POST,
+                "/api/cloud/auth/login",
+                Some(json!({"region": region})),
+            )
+        };
+        let (status, started) = login("cn").await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+        let url = url::Url::parse(started["authorize_url"].as_str().unwrap()).unwrap();
+        assert_eq!(url.host_str(), Some("meshy.cn"));
+        assert_eq!(url.path(), "/oauth/authorize");
+        let state_param = url
+            .query_pairs()
+            .find(|(key, _)| key == "state")
+            .map(|(_, value)| value.into_owned())
+            .unwrap();
+        assert_eq!(state_param.len(), 43);
+        assert!(account.view().link_pending);
+        let auth_status = || {
+            send_json(
+                router.clone(),
+                local_peer(),
+                Method::GET,
+                "/api/cloud/auth/status",
+                None,
+            )
+        };
+        let (_, status_body) = auth_status().await;
+        assert_eq!(status_body["link_pending"], true, "{status_body}");
+
+        // The website asking for the same region gets the same sign-in.
+        let reused = account.start_link(Region::Cn).await.unwrap();
+        assert_eq!(reused.params.state, state_param);
+        assert!(reused.expires_in > 590);
+
+        let (_, again) = login("cn").await;
+        assert_eq!(again["authorize_url"], started["authorize_url"]);
+
+        // Signing out closes it.
+        let (status, _) = send_json(
+            router.clone(),
+            local_peer(),
+            Method::POST,
+            "/api/cloud/auth/logout",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!account.view().link_pending);
+        let (_, status_body) = auth_status().await;
+        assert_eq!(status_body["link_pending"], false, "{status_body}");
     }
 
     #[tokio::test]
@@ -889,6 +998,8 @@ mod tests {
                 expires_at: now + 3600,
                 generation: 1,
                 updated_at: now,
+                user_id: None,
+                token_endpoint: None,
             })
             .unwrap();
 
@@ -1020,6 +1131,8 @@ mod tests {
                 expires_at: now - 600,
                 generation,
                 updated_at: now - 4200,
+                user_id: None,
+                token_endpoint: None,
             }
         };
         store.save(&expired(1)).unwrap();
@@ -1047,7 +1160,10 @@ mod tests {
         assert_eq!(auth["has_refresh_token"], true);
         let (status, _) = send_json(router.clone(), local_peer(), Method::GET, library, None).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(store.load().unwrap().unwrap().access_token, "renewed-token");
+        assert_eq!(
+            store.load_credentials().unwrap().unwrap().access_token,
+            "renewed-token"
+        );
 
         // A renewal the server refuses reads as signed out, so the page
         // offers sign-in instead of a generic error.
@@ -1057,8 +1173,12 @@ mod tests {
             send_json(router.clone(), local_peer(), Method::GET, library, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(body["error"], "not_signed_in");
-        // The refused credentials are gone, so every view agrees.
-        assert!(!store.auth_path().exists());
+        // The refused credentials are replaced by the reauth marker, so
+        // every view agrees and the card offers to connect again.
+        assert!(matches!(
+            store.load().unwrap(),
+            Some(meshy_dcc_cloud::StoredAuth::ReauthRequired(_))
+        ));
         let (_, auth) = send_json(
             router,
             local_peer(),
@@ -1068,6 +1188,7 @@ mod tests {
         )
         .await;
         assert_eq!(auth["signed_in"], false);
+        assert_eq!(auth["reauth_required"], true);
 
         server.abort();
     }

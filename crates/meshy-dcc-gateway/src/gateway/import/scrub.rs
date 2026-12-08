@@ -1,9 +1,10 @@
-//! Keep local paths and URLs out of what the import routes return.
+//! Keep local paths, URLs and secrets out of what the import routes return.
 
 use std::path::Path;
 
-/// `message` with every URL replaced by `<url>` and every absolute path by
-/// `<path>`. Whitespace and surrounding punctuation are kept.
+/// `message` with every URL replaced by `<url>`, every absolute path by
+/// `<path>`, and every import ticket, API key, bearer token or JWT by
+/// `<redacted>`. Whitespace and surrounding punctuation are kept.
 #[must_use]
 pub(crate) fn scrub_message(message: &str) -> String {
     scrub_with_home(message, dirs::home_dir().as_deref())
@@ -85,7 +86,7 @@ const QUOTED_WORDS: usize = 16;
 const CROSSED_WORDS: usize = 4;
 
 fn scrub_with_home(message: &str, home: Option<&Path>) -> String {
-    let message = replace_home(message, home);
+    let message = replace_secrets(&replace_home(message, home));
     let words: Vec<Word<'_>> = message
         .split_inclusive(char::is_whitespace)
         .map(Word::split)
@@ -175,6 +176,60 @@ fn has_extension(name: &str) -> bool {
             && ext.chars().all(|c| c.is_ascii_alphanumeric())
             && ext.chars().any(|c| c.is_ascii_alphabetic())
     })
+}
+
+/// Characters of a ticket, API key or JWT.
+fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
+/// `message` with `mdt_` import tickets, `msy_` API keys, JWTs (`eyJ…`) and
+/// the credential after `Bearer` replaced by `<redacted>`.
+fn replace_secrets(message: &str) -> String {
+    const REDACTED: &str = "<redacted>";
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    let mut previous: Option<char> = None;
+    while let Some(c) = rest.chars().next() {
+        let at_word_start = !previous.is_some_and(is_token_char);
+        if at_word_start {
+            let token_len = rest.find(|c: char| !is_token_char(c)).unwrap_or(rest.len());
+            let token = &rest[..token_len];
+            let secret = (token.starts_with("mdt_") || token.starts_with("msy_"))
+                && token.len() >= 12
+                || token.starts_with("eyJ") && token.len() >= 16;
+            if secret {
+                out.push_str(REDACTED);
+                previous = token.chars().last();
+                rest = &rest[token_len..];
+                continue;
+            }
+            if token.eq_ignore_ascii_case("bearer") {
+                let after = &rest[token_len..];
+                let gap = after.len() - after.trim_start_matches([' ', '\t']).len();
+                let credential = &after[gap..];
+                // A token68 credential (RFC 7235), long enough not to be a word.
+                let credential_len = credential
+                    .find(|c: char| {
+                        !(c.is_ascii_alphanumeric()
+                            || matches!(c, '-' | '.' | '_' | '~' | '+' | '/' | '='))
+                    })
+                    .unwrap_or(credential.len());
+                if gap > 0 && credential_len >= 16 {
+                    out.push_str(token);
+                    out.push_str(&after[..gap]);
+                    out.push_str(REDACTED);
+                    previous = credential[..credential_len].chars().last();
+                    rest = &credential[credential_len..];
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+        previous = Some(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
 }
 
 /// `message` with the user's home directory written as `~`, in either
@@ -284,6 +339,50 @@ mod tests {
             scrub_message("a/b and / alone stay"),
             "a/b and / alone stay"
         );
+    }
+
+    #[test]
+    fn messages_lose_tickets_keys_and_tokens() {
+        let ticket = "mdt_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
+        let jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiI0MiJ9.c2lnbmF0dXJl";
+        for (message, expected) in [
+            (
+                format!("ticket {ticket} was refused"),
+                "ticket <redacted> was refused".to_string(),
+            ),
+            (
+                format!("(ticket='{ticket}')"),
+                "(ticket='<redacted>')".to_string(),
+            ),
+            (
+                "key msy_AbCdEf0123456789xyz is invalid".to_string(),
+                "key <redacted> is invalid".to_string(),
+            ),
+            (
+                format!("Authorization: Bearer {jwt}, retry"),
+                "Authorization: Bearer <redacted>, retry".to_string(),
+            ),
+            (
+                "authorization: bearer opaque+token/value==".to_string(),
+                "authorization: bearer <redacted>".to_string(),
+            ),
+            (format!("token={jwt}"), "token=<redacted>".to_string()),
+            (format!("bad {jwt}."), "bad <redacted>".to_string()),
+        ] {
+            assert_eq!(scrub_message(&message), expected, "{message}");
+        }
+        // Words that only look alike stay.
+        for kept in [
+            "mdt_ prefix",
+            "use msy_key",
+            "Bearer",
+            "the Bearer scheme",
+            "no bearer token here",
+            "summdt_0123456789abcdef",
+            "eyJ short",
+        ] {
+            assert_eq!(scrub_message(kept), kept);
+        }
     }
 
     #[test]

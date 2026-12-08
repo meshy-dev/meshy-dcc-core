@@ -4,33 +4,34 @@
 //! - Strict `state` and RFC 9207 `iss` validation
 //! - Device Authorization Grant fallback (`POST /openapi/oauth/device_authorization` + polling)
 //! - Single-flight refresh lock (in-process mutex + `fs4` file lock + monotonic generation)
+//!
+//! The browser sign-in itself (loopback listener, callback, token exchange) is
+//! [`AuthManager::start_link`] in [`crate::link`].
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use axum::Router;
-use axum::extract::{Query, State};
-use axum::http::StatusCode;
-use axum::response::{Html, IntoResponse};
-use axum::routing::get;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::net::TcpListener;
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::sync::oneshot;
 use url::Url;
 
+use crate::link::{LinkOutcome, LinkParams, SETTLE_TIMEOUT};
 use crate::profile::CloudProfile;
 use crate::token_store::{
-    CredentialSource, REFRESH_WINDOW_SECS, ResolvedCredential, StoredCredentials, TokenStore,
-    now_unix_secs,
+    CredentialSource, REFRESH_WINDOW_SECS, ReauthMarker, ResolvedCredential, StoredAuth,
+    StoredCredentials, TokenStore, now_unix_secs,
 };
 use crate::{CloudError, ENV_MESHY_API_KEY, OAUTH_CLIENT_ID};
 
-const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long `meshy-dcc auth login` waits for the browser (as long as any
+/// sign-in waits, [`crate::link::LINK_TTL`]).
+const DEFAULT_AUTH_TIMEOUT: Duration = crate::link::LINK_TTL;
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const DEVICE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
@@ -78,12 +79,29 @@ impl fmt::Debug for PkceChallenge {
     }
 }
 
-/// Generate a cryptographically random URL-safe OAuth `state` nonce.
+/// Generate a cryptographically random URL-safe OAuth `state` nonce: 32
+/// random bytes, 43 unpadded base64url characters (like the PKCE verifier).
 #[must_use]
 pub fn generate_state() -> String {
-    let mut bytes = [0u8; 24];
+    let mut bytes = [0u8; 32];
     rand::rng().fill(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Whether `actual` is `expected`, comparing in constant time.
+#[must_use]
+pub fn state_matches(actual: Option<&str>, expected: &str) -> bool {
+    let Some(actual) = actual else {
+        return false;
+    };
+    if actual.is_empty() || actual.len() != expected.len() {
+        return false;
+    }
+    actual
+        .bytes()
+        .zip(expected.bytes())
+        .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+        == 0
 }
 
 /// Discovered or fallback OAuth 2.1 endpoint metadata.
@@ -119,19 +137,60 @@ struct AuthorizationServerMetadata {
     authorization_response_iss_parameter_supported: Option<bool>,
 }
 
+/// Metadata discovered (and validated) earlier in this process, by issuer,
+/// resource and website origin.
+fn discovered() -> &'static parking_lot::Mutex<HashMap<String, OAuthMetadata>> {
+    static DISCOVERED: OnceLock<parking_lot::Mutex<HashMap<String, OAuthMetadata>>> =
+        OnceLock::new();
+    DISCOVERED.get_or_init(Default::default)
+}
+
+fn discovery_key(profile: &CloudProfile) -> String {
+    format!(
+        "{}\n{}\n{}",
+        profile.oauth_issuer.trim_end_matches('/'),
+        profile.mcp_resource,
+        profile.web_origin
+    )
+}
+
 impl OAuthMetadata {
-    /// Known default OAuth 2.1 endpoints derived from `profile`.
+    /// Known default OAuth 2.1 endpoints derived from `profile`. Users sign
+    /// in on the region's website (`<web_origin>/oauth/authorize`), except
+    /// when only the issuer is overridden: that server's own sign-in page
+    /// then, so a test or development issuer never sends the browser to the
+    /// production website.
     #[must_use]
     pub fn fallback(profile: &CloudProfile) -> Self {
         let issuer = profile.oauth_issuer.trim_end_matches('/').to_string();
+        let defaults = CloudProfile::for_region(profile.region);
+        let authorization_endpoint =
+            if issuer != defaults.oauth_issuer && profile.web_origin == defaults.web_origin {
+                format!("{issuer}/openapi/oauth/authorize")
+            } else {
+                profile.authorize_page()
+            };
         Self {
-            authorization_endpoint: format!("{issuer}/openapi/oauth/authorize"),
+            authorization_endpoint,
             token_endpoint: format!("{issuer}/openapi/oauth/token"),
             device_authorization_endpoint: format!("{issuer}/openapi/oauth/device_authorization"),
             issuer,
             resource: profile.mcp_resource.clone(),
             require_iss: true,
         }
+    }
+
+    /// Metadata a previous [`Self::discover`] in this process found for
+    /// `profile`, without asking the network.
+    #[must_use]
+    pub fn cached(profile: &CloudProfile) -> Option<Self> {
+        discovered().lock().get(&discovery_key(profile)).cloned()
+    }
+
+    /// [`Self::cached`], else [`Self::fallback`]: never asks the network.
+    #[must_use]
+    pub fn cached_or_fallback(profile: &CloudProfile) -> Self {
+        Self::cached(profile).unwrap_or_else(|| Self::fallback(profile))
     }
 
     /// Discover OAuth metadata via RFC 9728 -> RFC 8414, falling back cleanly to
@@ -141,9 +200,12 @@ impl OAuthMetadata {
     /// issuer: the authorization server must have the issuer's origin, its
     /// metadata must name that server as `issuer` (RFC 8414 §3.3), and every
     /// endpoint must be HTTPS (plain HTTP only on a loopback issuer) on the
-    /// issuer's origin. Anything else falls back to the known endpoints, so a
-    /// metadata document can never send the browser, the authorization code or
-    /// the PKCE verifier to another server.
+    /// issuer's origin. The one exception is the authorization endpoint,
+    /// which may also be the region's own website sign-in page
+    /// (`<web_origin>/oauth/authorize`). Anything else falls back to the known
+    /// endpoints, so a metadata document can never send the browser, the
+    /// authorization code or the PKCE verifier to another server. Metadata
+    /// that passes is remembered for [`Self::cached`].
     pub async fn discover(http: &reqwest::Client, profile: &CloudProfile) -> Self {
         let fallback = Self::fallback(profile);
         let mut resource = fallback.resource.clone();
@@ -187,8 +249,18 @@ impl OAuthMetadata {
             && resp.status().is_success()
             && let Ok(asm) = resp.json::<AuthorizationServerMetadata>().await
         {
-            match Self::from_server_metadata(&auth_server, asm, resource.clone()) {
-                Ok(metadata) => return metadata,
+            match Self::from_server_metadata(
+                &auth_server,
+                asm,
+                resource.clone(),
+                &fallback.authorization_endpoint,
+            ) {
+                Ok(metadata) => {
+                    discovered()
+                        .lock()
+                        .insert(discovery_key(profile), metadata.clone());
+                    return metadata;
+                }
                 Err(reason) => {
                     tracing::warn!(%reason, "ignoring authorization server metadata");
                 }
@@ -202,10 +274,13 @@ impl OAuthMetadata {
     }
 
     /// Validated metadata from the authorization server `auth_server`.
+    /// `authorize_page` is the region's website sign-in page, the one
+    /// authorization endpoint allowed off the issuer's origin.
     fn from_server_metadata(
         auth_server: &str,
         asm: AuthorizationServerMetadata,
         resource: String,
+        authorize_page: &str,
     ) -> Result<Self, String> {
         let issuer = asm
             .issuer
@@ -229,11 +304,16 @@ impl OAuthMetadata {
             }
             Ok(found)
         };
+        let authorization_endpoint =
+            match asm.authorization_endpoint.filter(|v| !v.trim().is_empty()) {
+                None => authorize_page.to_string(),
+                Some(found) if found.trim_end_matches('/') == authorize_page => {
+                    authorize_page.to_string()
+                }
+                Some(found) => endpoint(Some(found), "/openapi/oauth/authorize")?,
+            };
         Ok(Self {
-            authorization_endpoint: endpoint(
-                asm.authorization_endpoint,
-                "/openapi/oauth/authorize",
-            )?,
+            authorization_endpoint,
             token_endpoint: endpoint(asm.token_endpoint, "/openapi/oauth/token")?,
             device_authorization_endpoint: endpoint(
                 asm.device_authorization_endpoint,
@@ -263,12 +343,7 @@ fn secure_or_loopback(url: &str) -> bool {
     };
     match url.scheme() {
         "https" => true,
-        "http" => match url.host() {
-            Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-            None => false,
-        },
+        "http" => crate::profile::is_loopback_url(url.as_str()),
         _ => false,
     }
 }
@@ -301,25 +376,41 @@ pub struct CallbackParams {
     pub error_description: Option<String>,
 }
 
-/// Validate OAuth 2.1 callback parameters (`error`, `state`, RFC 9207 `iss`, and `code`).
+impl CallbackParams {
+    /// Parse a raw query string. `None` when one of the parameters appears
+    /// more than once: such a callback is never the authorization server's.
+    #[must_use]
+    pub fn from_query(query: &str) -> Option<Self> {
+        let mut params = Self::default();
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            let slot = match key.as_ref() {
+                "code" => &mut params.code,
+                "state" => &mut params.state,
+                "iss" => &mut params.iss,
+                "error" => &mut params.error,
+                "error_description" => &mut params.error_description,
+                _ => continue,
+            };
+            if slot.is_some() {
+                return None;
+            }
+            *slot = Some(value.into_owned());
+        }
+        Some(params)
+    }
+}
+
+/// Validate OAuth 2.1 callback parameters in this order: `state` (constant
+/// time), RFC 9207 `iss`, then `error` or `code`. A callback carrying `error`
+/// is checked like any other first, as the authorization server sends
+/// `state` and `iss` with it. `error=access_denied` is [`CloudError::AccessDenied`].
 pub fn validate_callback_query(
     params: &CallbackParams,
     expected_state: &str,
     expected_issuer: &str,
     require_iss: bool,
 ) -> Result<String, CloudError> {
-    if let Some(error) = params.error.as_deref().filter(|s| !s.is_empty()) {
-        return Err(CloudError::OAuthProtocol {
-            error: error.to_string(),
-            description: params
-                .error_description
-                .clone()
-                .unwrap_or_else(|| "authorization failed".to_string()),
-        });
-    }
-
-    let state = params.state.as_deref().unwrap_or_default();
-    if state.is_empty() || state != expected_state {
+    if !state_matches(params.state.as_deref(), expected_state) {
         return Err(CloudError::StateMismatch);
     }
 
@@ -339,6 +430,22 @@ pub fn validate_callback_query(
             });
         }
         None => {}
+    }
+
+    if let Some(error) = params.error.as_deref().filter(|s| !s.is_empty()) {
+        if error == "access_denied" {
+            return Err(CloudError::AccessDenied);
+        }
+        // The page's own wording never travels further: only a short code.
+        let error: String = error
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .take(64)
+            .collect();
+        return Err(CloudError::OAuthProtocol {
+            error,
+            description: "the authorization server ended the sign-in".to_string(),
+        });
     }
 
     let code = params
@@ -387,7 +494,7 @@ fn default_device_interval() -> u64 {
 }
 
 #[derive(Deserialize)]
-struct TokenEndpointResponse {
+pub(crate) struct TokenEndpointResponse {
     access_token: String,
     #[serde(default)]
     refresh_token: Option<String>,
@@ -397,6 +504,22 @@ struct TokenEndpointResponse {
     scope: Option<String>,
     #[serde(default = "default_token_expires_in")]
     expires_in: u64,
+    /// The Meshy user the tokens belong to (a string or a number).
+    #[serde(default, deserialize_with = "optional_id")]
+    user_id: Option<String>,
+}
+
+fn optional_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(
+        match Option::<serde_json::Value>::deserialize(deserializer)? {
+            Some(serde_json::Value::String(id)) if !id.is_empty() => Some(id),
+            Some(serde_json::Value::Number(id)) => Some(id.to_string()),
+            _ => None,
+        },
+    )
 }
 
 fn default_token_expires_in() -> u64 {
@@ -414,6 +537,7 @@ impl fmt::Debug for TokenEndpointResponse {
             .field("token_type", &self.token_type)
             .field("scope", &self.scope)
             .field("expires_in", &self.expires_in)
+            .field("user_id", &self.user_id.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
 }
@@ -448,8 +572,8 @@ impl AuthManager {
         let http = reqwest::Client::builder()
             .timeout(DEFAULT_HTTP_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent(format!("meshy-dcc/{}", env!("CARGO_PKG_VERSION")))
-            .build()?;
+            .user_agent(format!("meshy-dcc/{}", env!("CARGO_PKG_VERSION")));
+        let http = crate::proxy::ProxySettings::current().apply(http).build()?;
         Ok(Self {
             store,
             profile,
@@ -501,13 +625,27 @@ impl AuthManager {
         OAuthMetadata::discover(&self.http, &self.profile).await
     }
 
+    /// The OAuth client identifier this manager signs in as.
+    #[must_use]
+    pub fn client_id(&self) -> &str {
+        &self.client_id
+    }
+
+    /// The metadata for a new sign-in: the test override, the metadata
+    /// discovery already found in this process, or the known endpoints.
+    /// Never asks the network.
+    #[must_use]
+    pub fn metadata_without_discovery(&self) -> OAuthMetadata {
+        self.metadata_override
+            .clone()
+            .unwrap_or_else(|| OAuthMetadata::cached_or_fallback(&self.profile))
+    }
+
     /// Build the browser authorization URL for Authorization Code + PKCE.
     pub fn build_authorize_url(
         &self,
         metadata: &OAuthMetadata,
-        redirect_uri: &str,
-        pkce: &PkceChallenge,
-        state: &str,
+        params: &LinkParams,
     ) -> Result<String, CloudError> {
         let mut url =
             Url::parse(&metadata.authorization_endpoint).map_err(|err| CloudError::InvalidUrl {
@@ -517,16 +655,17 @@ impl AuthManager {
         url.query_pairs_mut()
             .append_pair("response_type", "code")
             .append_pair("client_id", &self.client_id)
-            .append_pair("redirect_uri", redirect_uri)
-            .append_pair("code_challenge", &pkce.challenge)
-            .append_pair("code_challenge_method", pkce.method)
-            .append_pair("state", state)
+            .append_pair("redirect_uri", &params.redirect_uri)
+            .append_pair("code_challenge", &params.code_challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("state", &params.state)
             .append_pair("resource", &metadata.resource);
         Ok(url.to_string())
     }
 
     /// Run Authorization Code + PKCE (`S256`) using an ephemeral loopback
-    /// `127.0.0.1:0` `/callback` listener.
+    /// `127.0.0.1:0` `/callback` listener ([`Self::start_link`]), waiting up
+    /// to the auth timeout for the browser.
     pub async fn login_authorization_code<F>(
         &self,
         on_authorize_url: F,
@@ -535,71 +674,27 @@ impl AuthManager {
         F: FnOnce(&str),
     {
         let metadata = self.resolve_metadata().await;
-        let pkce = PkceChallenge::generate();
-        let state = generate_state();
-
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let redirect_uri = format!("http://127.0.0.1:{}/callback", addr.port());
-        let authorize_url = self.build_authorize_url(&metadata, &redirect_uri, &pkce, &state)?;
-
-        let (tx, rx) = oneshot::channel::<CallbackParams>();
-        let callback_state = Arc::new(AsyncMutex::new(Some(tx)));
-
-        let app = Router::new()
-            .route("/callback", get(handle_oauth_callback))
-            .with_state(callback_state);
-
-        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        let server_task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown_rx.await;
-                })
-                .await;
-        });
-
+        let (tx, rx) = oneshot::channel::<LinkOutcome>();
+        let session = self
+            .start_link(metadata.clone(), self.auth_timeout, move |outcome| {
+                let _ = tx.send(outcome);
+            })
+            .await?;
+        let authorize_url = self.build_authorize_url(&metadata, session.params())?;
         on_authorize_url(&authorize_url);
 
-        let callback_params = match tokio::time::timeout(self.auth_timeout, rx).await {
-            Ok(Ok(params)) => params,
-            Ok(Err(_)) => {
-                let _ = shutdown_tx.send(());
-                let _ = server_task.await;
-                return Err(CloudError::AuthorizationTimeout);
+        // The session reports an outcome within its TTL plus the time a
+        // late exchange may take; the bound only guards against a bug there.
+        let outcome = tokio::time::timeout(self.auth_timeout + SETTLE_TIMEOUT, rx).await;
+        drop(session);
+        match outcome {
+            Ok(Ok(LinkOutcome::SignedIn(creds))) => Ok(*creds),
+            Ok(Ok(LinkOutcome::AccessDenied)) => Err(CloudError::AccessDenied),
+            Ok(Ok(LinkOutcome::ExchangeFailed(err))) => Err(err),
+            Ok(Ok(LinkOutcome::Expired | LinkOutcome::Cancelled) | Err(_)) | Err(_) => {
+                Err(CloudError::AuthorizationTimeout)
             }
-            Err(_) => {
-                let _ = shutdown_tx.send(());
-                let _ = server_task.await;
-                return Err(CloudError::AuthorizationTimeout);
-            }
-        };
-
-        let _ = shutdown_tx.send(());
-        let _ = server_task.await;
-
-        let code = validate_callback_query(
-            &callback_params,
-            &state,
-            &metadata.issuer,
-            metadata.require_iss,
-        )?;
-
-        let token_resp = self
-            .exchange_form(
-                &metadata.token_endpoint,
-                &[
-                    ("grant_type", "authorization_code"),
-                    ("client_id", self.client_id.as_str()),
-                    ("code", code.as_str()),
-                    ("redirect_uri", redirect_uri.as_str()),
-                    ("code_verifier", pkce.verifier.as_str()),
-                    ("resource", metadata.resource.as_str()),
-                ],
-            )
-            .await?;
-
-        self.save_sign_in(metadata, token_resp).await
+        }
     }
 
     /// Run OAuth 2.0 Device Authorization Grant (`--device`) for headless/SSH flows.
@@ -744,30 +839,28 @@ impl AuthManager {
                     generation: 0,
                     expires_at: None,
                     region: self.profile.region,
+                    issuer: None,
                 });
             }
         }
 
-        let creds = self.store.load()?.ok_or(CloudError::NotSignedIn)?;
+        let creds = self.load_signed_in()?;
         let now = now_unix_secs();
         if !creds.is_expiring_within(REFRESH_WINDOW_SECS, now) {
-            return Ok(ResolvedCredential {
-                bearer_token: creds.access_token,
-                source: CredentialSource::OAuthStore,
-                generation: creds.generation,
-                expires_at: Some(creds.expires_at),
-                region: creds.region,
-            });
+            return Ok(ResolvedCredential::from_stored(creds));
         }
 
         let refreshed = self.refresh_single_flight(creds.generation, None).await?;
-        Ok(ResolvedCredential {
-            bearer_token: refreshed.access_token,
-            source: CredentialSource::OAuthStore,
-            generation: refreshed.generation,
-            expires_at: Some(refreshed.expires_at),
-            region: refreshed.region,
-        })
+        Ok(ResolvedCredential::from_stored(refreshed))
+    }
+
+    /// The stored credentials, or why there are none usable.
+    fn load_signed_in(&self) -> Result<StoredCredentials, CloudError> {
+        match self.store.load()? {
+            Some(StoredAuth::Credentials(creds)) => Ok(creds),
+            Some(StoredAuth::ReauthRequired(_)) => Err(CloudError::ReauthRequired),
+            None => Err(CloudError::NotSignedIn),
+        }
     }
 
     /// Perform a single-flight OAuth token refresh serialized by both an in-process
@@ -785,7 +878,9 @@ impl AuthManager {
     ) -> Result<StoredCredentials, CloudError> {
         let lock = self.store.acquire_refresh_lock().await?;
 
-        let current = self.store.load()?.ok_or(CloudError::NotSignedIn)?;
+        // The marker first: it carries a newer generation but no token, so
+        // the generation check below would take it for a finished refresh.
+        let current = self.load_signed_in()?;
         let now = now_unix_secs();
 
         // Another task or process already rotated the token while we waited.
@@ -813,10 +908,12 @@ impl AuthManager {
             .filter(|t| !t.trim().is_empty())
             .ok_or(CloudError::MissingRefreshToken)?;
 
-        let metadata = self.resolve_metadata_for_creds(&current).await;
+        // No discovery while holding the lock: it would stall every sign-in
+        // and import on this machine behind two slow requests.
+        let token_endpoint = self.token_endpoint_for(&current);
         let token_resp = self
             .exchange_form(
-                &metadata.token_endpoint,
+                &token_endpoint,
                 &[
                     ("grant_type", "refresh_token"),
                     ("refresh_token", refresh_token.as_str()),
@@ -828,20 +925,29 @@ impl AuthManager {
         let token_resp = match token_resp {
             Ok(resp) => resp,
             // The server refused the refresh token (expired or revoked), so
-            // the stored session can never be renewed: sign out, as every
-            // status view would otherwise keep showing it as signed in.
-            // Other failures (network, 5xx, redirects) keep the credentials.
-            Err(CloudError::OAuthProtocol { error, description }) if error == "invalid_grant" => {
-                // Delete only the credentials the server refused, in case a
+            // the stored session can never be renewed: replace it with the
+            // reauth marker (no token kept), which every status view shows
+            // as signed out and the website as "reconnect". Other failures
+            // (network, 429, 5xx, redirects) keep the credentials.
+            Err(CloudError::OAuthProtocol { error, .. }) if error == "invalid_grant" => {
+                // Replace only the credentials the server refused, in case a
                 // writer that does not take the lock replaced them meanwhile.
-                let unchanged = self.store.load()?.is_some_and(|stored| {
-                    stored.generation == current.generation
-                        && stored.refresh_token.as_deref() == Some(refresh_token.as_str())
-                });
+                let unchanged = matches!(
+                    self.store.load()?,
+                    Some(StoredAuth::Credentials(stored))
+                        if stored.generation == current.generation
+                            && stored.refresh_token.as_deref() == Some(refresh_token.as_str())
+                );
                 if unchanged {
-                    self.store.clear_locked(&lock)?;
+                    let marker = ReauthMarker {
+                        reauth_required: true,
+                        region: current.region,
+                        user_id: current.user_id,
+                        generation: current.generation.saturating_add(1),
+                    };
+                    self.store.save_marker_locked(&marker, &lock)?;
                 }
-                return Err(CloudError::OAuthProtocol { error, description });
+                return Err(CloudError::ReauthRequired);
             }
             Err(err) => return Err(err),
         };
@@ -859,6 +965,8 @@ impl AuthManager {
             expires_at: refreshed_at.saturating_add(token_resp.expires_in),
             generation: current.generation.saturating_add(1),
             updated_at: refreshed_at,
+            user_id: token_resp.user_id.or(current.user_id),
+            token_endpoint: Some(token_endpoint),
         };
         self.store.save(&updated)?;
         Ok(updated)
@@ -869,19 +977,21 @@ impl AuthManager {
     /// Takes the refresh lock for the write only (not while the user signs
     /// in), so a refresh in flight finishes first and cannot overwrite or
     /// delete the new credentials afterwards.
-    async fn save_sign_in(
+    pub(crate) async fn save_sign_in(
         &self,
         metadata: OAuthMetadata,
         token_resp: TokenEndpointResponse,
     ) -> Result<StoredCredentials, CloudError> {
         let _lock = self.store.acquire_refresh_lock().await?;
         let now = now_unix_secs();
+        // Credentials or the reauth marker: either way the generation only
+        // ever grows.
         let next_gen = self
             .store
             .load()
             .ok()
             .flatten()
-            .map_or(1, |prev| prev.generation.saturating_add(1));
+            .map_or(1, |prev| prev.generation().saturating_add(1));
 
         let creds = StoredCredentials {
             region: self.profile.region,
@@ -897,25 +1007,30 @@ impl AuthManager {
             expires_at: now.saturating_add(token_resp.expires_in),
             generation: next_gen,
             updated_at: now,
+            user_id: token_resp.user_id,
+            token_endpoint: Some(metadata.token_endpoint),
         };
         self.store.save(&creds)?;
         Ok(creds)
     }
 
-    async fn resolve_metadata_for_creds(&self, creds: &StoredCredentials) -> OAuthMetadata {
+    /// Where to refresh `creds`: the test override, the token endpoint the
+    /// sign-in stored with them (when it is on the issuer's origin, as
+    /// discovery requires), or the issuer's known token endpoint. Never asks
+    /// the network.
+    fn token_endpoint_for(&self, creds: &StoredCredentials) -> String {
         if let Some(ref meta) = self.metadata_override {
-            return meta.clone();
+            return meta.token_endpoint.clone();
         }
-        let profile = CloudProfile {
-            region: creds.region,
-            mcp_resource: creds.mcp_resource.clone(),
-            oauth_issuer: creds.issuer.clone(),
-            web_origin: CloudProfile::for_region(creds.region).web_origin,
-        };
-        OAuthMetadata::discover(&self.http, &profile).await
+        let issuer = creds.issuer.trim_end_matches('/');
+        creds
+            .token_endpoint
+            .clone()
+            .filter(|endpoint| same_origin(endpoint, issuer))
+            .unwrap_or_else(|| format!("{issuer}/openapi/oauth/token"))
     }
 
-    async fn exchange_form(
+    pub(crate) async fn exchange_form(
         &self,
         endpoint: &str,
         pairs: &[(&str, &str)],
@@ -938,8 +1053,10 @@ impl AuthManager {
         if !status.is_success() {
             // OAuth errors are 4xx answers (RFC 6749 §5.2). A 5xx is a server
             // fault whatever its body says, so it never reads as a refusal
-            // that would sign the user out.
+            // that would sign the user out. A 429 keeps its status too: rate
+            // limiting is temporary whatever error code it carries.
             if status.is_client_error()
+                && status != reqwest::StatusCode::TOO_MANY_REQUESTS
                 && let Ok(err_body) = serde_json::from_str::<OAuthErrorBody>(&text)
                 && let Some(err_code) = err_body.error
             {
@@ -963,36 +1080,6 @@ impl AuthManager {
                 message: err.to_string(),
             }
         })
-    }
-}
-
-async fn handle_oauth_callback(
-    State(sender): State<Arc<AsyncMutex<Option<oneshot::Sender<CallbackParams>>>>>,
-    Query(params): Query<CallbackParams>,
-) -> impl IntoResponse {
-    let delivered = if let Some(tx) = sender.lock().await.take() {
-        tx.send(params).is_ok()
-    } else {
-        false
-    };
-    if delivered {
-        (
-            StatusCode::OK,
-            Html(
-                "<!doctype html><html><body><h2>Meshy DCC Core</h2>\
-                 <p>Sign-in received. You can close this browser tab and return to your terminal.</p>\
-                 </body></html>",
-            ),
-        )
-    } else {
-        (
-            StatusCode::BAD_REQUEST,
-            Html(
-                "<!doctype html><html><body><h2>Meshy DCC Core</h2>\
-                 <p>This authorization callback has already been processed.</p>\
-                 </body></html>",
-            ),
-        )
     }
 }
 
@@ -1024,11 +1111,14 @@ fn truncate_error_body(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use axum::Json;
-    use axum::routing::post;
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
     use serde_json::json;
+    use tokio::net::TcpListener;
 
     use super::*;
     use crate::profile::Region;
@@ -1048,8 +1138,26 @@ mod tests {
             region: Region::Global,
             mcp_resource: format!("{issuer}/mcp"),
             oauth_issuer: issuer.to_string(),
-            web_origin: "https://www.meshy.ai".to_string(),
+            web_origin: "https://web.example.test".to_string(),
         }
+    }
+
+    #[test]
+    fn the_fallback_sign_in_page_follows_an_overridden_issuer() {
+        let page = |profile: &CloudProfile| OAuthMetadata::fallback(profile).authorization_endpoint;
+        let production = CloudProfile::for_region(Region::Cn);
+        assert_eq!(page(&production), "https://meshy.cn/oauth/authorize");
+
+        let mut issuer_only = production.clone();
+        issuer_only.oauth_issuer = "https://auth.example.test".to_string();
+        assert_eq!(
+            page(&issuer_only),
+            "https://auth.example.test/openapi/oauth/authorize"
+        );
+
+        let mut both = issuer_only;
+        both.web_origin = "https://web.example.test".to_string();
+        assert_eq!(page(&both), "https://web.example.test/oauth/authorize");
     }
 
     #[tokio::test]
@@ -1106,9 +1214,10 @@ mod tests {
 
         let metadata = OAuthMetadata::discover(&reqwest::Client::new(), &profile_at(&issuer)).await;
         assert_eq!(metadata.issuer, issuer);
+        // The fallback sends the browser to the region's website.
         assert_eq!(
             metadata.authorization_endpoint,
-            format!("{issuer}/openapi/oauth/authorize")
+            "https://web.example.test/oauth/authorize"
         );
         assert_eq!(
             metadata.token_endpoint,
@@ -1181,8 +1290,48 @@ mod tests {
             serde_json::from_value(value).unwrap()
         };
         let check = |server: &str, value| {
-            OAuthMetadata::from_server_metadata(server, asm(value), "r".into())
+            OAuthMetadata::from_server_metadata(
+                server,
+                asm(value),
+                "r".into(),
+                "https://www.meshy.ai/oauth/authorize",
+            )
         };
+        // The region's own website sign-in page is the one authorization
+        // endpoint allowed off the issuer's origin.
+        assert_eq!(
+            check(
+                "https://auth.example",
+                json!({"issuer": "https://auth.example", "authorization_endpoint": "https://www.meshy.ai/oauth/authorize"})
+            )
+            .unwrap()
+            .authorization_endpoint,
+            "https://www.meshy.ai/oauth/authorize"
+        );
+        for other_page in [
+            "https://www.meshy.ai/oauth/authorize/x",
+            "https://www.meshy.ai/other/authorize",
+            "https://www.meshy.ai.evil/oauth/authorize",
+            "http://www.meshy.ai/oauth/authorize",
+            "https://meshy.ai/oauth/authorize",
+        ] {
+            assert!(
+                check(
+                    "https://auth.example",
+                    json!({"issuer": "https://auth.example", "authorization_endpoint": other_page})
+                )
+                .is_err(),
+                "{other_page}"
+            );
+        }
+        // The website page is no token endpoint.
+        assert!(
+            check(
+                "https://auth.example",
+                json!({"issuer": "https://auth.example", "token_endpoint": "https://www.meshy.ai/oauth/authorize"})
+            )
+            .is_err()
+        );
         assert!(
             check(
                 "https://auth.example",
@@ -1272,11 +1421,85 @@ mod tests {
             Err(CloudError::IssuerMismatch { .. })
         ));
 
-        let missing_iss = CallbackParams { iss: None, ..valid };
+        let missing_iss = CallbackParams {
+            iss: None,
+            ..valid.clone()
+        };
         assert!(matches!(
             validate_callback_query(&missing_iss, "expected_state", "https://api.meshy.ai", true),
             Err(CloudError::IssuerMismatch { .. })
         ));
+
+        // An error is checked like any other callback: state, then iss.
+        let denied = CallbackParams {
+            code: None,
+            error: Some("access_denied".to_string()),
+            error_description: Some("<script>LEAK</script>".to_string()),
+            ..valid.clone()
+        };
+        assert!(matches!(
+            validate_callback_query(&denied, "expected_state", "https://api.meshy.ai", true),
+            Err(CloudError::AccessDenied)
+        ));
+        assert!(matches!(
+            validate_callback_query(
+                &CallbackParams {
+                    state: Some("tampered_state".to_string()),
+                    ..denied.clone()
+                },
+                "expected_state",
+                "https://api.meshy.ai",
+                true
+            ),
+            Err(CloudError::StateMismatch)
+        ));
+        assert!(matches!(
+            validate_callback_query(
+                &CallbackParams {
+                    iss: Some("https://evil.example".to_string()),
+                    ..denied.clone()
+                },
+                "expected_state",
+                "https://api.meshy.ai",
+                true
+            ),
+            Err(CloudError::IssuerMismatch { .. })
+        ));
+        let other_error = CallbackParams {
+            error: Some("server_error<b>".to_string()),
+            ..denied
+        };
+        match validate_callback_query(&other_error, "expected_state", "https://api.meshy.ai", true)
+        {
+            Err(CloudError::OAuthProtocol { error, description }) => {
+                assert_eq!(error, "server_errorb");
+                assert!(!description.contains("LEAK"));
+            }
+            other => panic!("expected an OAuth error, got {other:?}"),
+        }
+
+        // A prefix or an empty state never matches.
+        assert!(!state_matches(Some("expected"), "expected_state"));
+        assert!(!state_matches(Some(""), ""));
+        assert!(!state_matches(None, "expected_state"));
+        assert!(state_matches(Some("expected_state"), "expected_state"));
+
+        // A parameter sent twice is never the authorization server's.
+        assert!(CallbackParams::from_query("code=a&state=s&iss=i").is_some());
+        assert!(CallbackParams::from_query("code=a&state=s&state=t").is_none());
+        assert!(CallbackParams::from_query("code=a&code=b&state=s").is_none());
+    }
+
+    #[test]
+    fn state_is_32_random_bytes() {
+        let state = generate_state();
+        assert_eq!(state.len(), 43);
+        assert!(
+            state
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        );
+        assert_ne!(state, generate_state());
     }
 
     #[tokio::test]
@@ -1323,7 +1546,7 @@ mod tests {
             region: Region::Global,
             mcp_resource: format!("{issuer}/mcp"),
             oauth_issuer: issuer.clone(),
-            web_origin: "https://www.meshy.ai".to_string(),
+            web_origin: "https://web.example.test".to_string(),
         };
 
         // Seed credentials expiring in 10 seconds (inside the 60s proactive refresh window).
@@ -1341,6 +1564,8 @@ mod tests {
                 expires_at: now + 10,
                 generation: 1,
                 updated_at: now,
+                user_id: None,
+                token_endpoint: None,
             })
             .unwrap();
 
@@ -1379,7 +1604,7 @@ mod tests {
             assert_eq!(resolved.source, CredentialSource::OAuthStore);
         }
 
-        let persisted = store.load().unwrap().unwrap();
+        let persisted = store.load_credentials().unwrap().unwrap();
         assert_eq!(persisted.generation, 2);
         assert_eq!(persisted.access_token, "access_v2_call_1");
         assert_eq!(
@@ -1406,7 +1631,8 @@ mod tests {
                         "access_token": "msy_access_loopback",
                         "refresh_token": "msy_refresh_loopback",
                         "token_type": "Bearer",
-                        "expires_in": 3600
+                        "expires_in": 3600,
+                        "user_id": 4242
                     })),
                 )
             }),
@@ -1425,7 +1651,7 @@ mod tests {
             region: Region::Global,
             mcp_resource: format!("{issuer}/mcp"),
             oauth_issuer: issuer.clone(),
-            web_origin: "https://www.meshy.ai".to_string(),
+            web_origin: "https://web.example.test".to_string(),
         };
         let metadata = OAuthMetadata::fallback(&profile);
         let auth = AuthManager::new(store.clone(), profile)
@@ -1434,9 +1660,14 @@ mod tests {
             .without_env_api_key();
 
         let issuer_for_cb = issuer.clone();
+        let (page_tx, page_rx) = oneshot::channel::<(u16, u16, String)>();
         let creds = auth
-            .login_authorization_code(|auth_url| {
+            .login_authorization_code(move |auth_url| {
                 let parsed = Url::parse(auth_url).unwrap();
+                assert!(
+                    auth_url.starts_with("https://web.example.test/oauth/authorize?"),
+                    "{auth_url}"
+                );
                 let params: std::collections::HashMap<String, String> = parsed
                     .query_pairs()
                     .map(|(k, v)| (k.into_owned(), v.into_owned()))
@@ -1451,14 +1682,27 @@ mod tests {
                 );
                 let redirect_uri = params.get("redirect_uri").unwrap().clone();
                 let state = params.get("state").unwrap().clone();
+                assert_eq!(state.len(), 43);
                 let iss = issuer_for_cb.clone();
                 tokio::spawn(async move {
+                    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+                    // Another state first: refused, and the sign-in keeps waiting.
+                    let mut wrong = Url::parse(&redirect_uri).unwrap();
+                    wrong
+                        .query_pairs_mut()
+                        .append_pair("code", "attacker_code")
+                        .append_pair("state", "not-the-state")
+                        .append_pair("iss", &iss);
+                    let refused = client.get(wrong).send().await.unwrap().status().as_u16();
+
                     let mut cb = Url::parse(&redirect_uri).unwrap();
                     cb.query_pairs_mut()
                         .append_pair("code", "auth_code_xyz")
                         .append_pair("state", &state)
                         .append_pair("iss", &iss);
-                    let _ = reqwest::Client::new().get(cb).send().await;
+                    let resp = client.get(cb).send().await.unwrap();
+                    let status = resp.status().as_u16();
+                    let _ = page_tx.send((refused, status, resp.text().await.unwrap()));
                 });
             })
             .await
@@ -1466,8 +1710,15 @@ mod tests {
 
         assert_eq!(creds.access_token, "msy_access_loopback");
         assert_eq!(creds.refresh_token.as_deref(), Some("msy_refresh_loopback"));
+        assert_eq!(creds.user_id.as_deref(), Some("4242"));
         assert_eq!(creds.generation, 1);
         assert!(store.auth_path().is_file());
+
+        let (refused, status, page) = page_rx.await.unwrap();
+        assert_eq!(refused, 400);
+        assert_eq!(status, 200);
+        assert!(page.contains("<title>Meshy DCC</title>"), "{page}");
+        assert!(page.contains("Meshy account connected"), "{page}");
 
         server.abort();
     }
@@ -1486,6 +1737,8 @@ mod tests {
             expires_at: now + 10,
             generation: 1,
             updated_at: now,
+            user_id: Some("user-1".to_string()),
+            token_endpoint: None,
         }
     }
 
@@ -1547,7 +1800,7 @@ mod tests {
             "the refresh token must not reach the redirect target"
         );
         // Nothing was rotated.
-        assert_eq!(store.load().unwrap().unwrap().generation, 1);
+        assert_eq!(store.load().unwrap().unwrap().generation(), 1);
 
         // Discovery through the same client does not follow redirects either:
         // it falls back to the issuer's known endpoints.
@@ -1632,7 +1885,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_refresh_token_signs_out() {
+    async fn a_refused_refresh_token_leaves_the_reauth_marker() {
         let (issuer, server) = token_endpoint_answering(
             StatusCode::BAD_REQUEST,
             json!({
@@ -1647,16 +1900,174 @@ mod tests {
         let auth = manager_for(&store, &issuer);
 
         let err = auth.refresh_single_flight(1, None).await.unwrap_err();
+        assert!(matches!(err, CloudError::ReauthRequired), "got {err:?}");
+        // The file stays, as the marker: no token kept, generation still grows.
+        match store.load().unwrap() {
+            Some(StoredAuth::ReauthRequired(marker)) => {
+                assert!(marker.reauth_required);
+                assert_eq!(marker.region, Region::Global);
+                assert_eq!(marker.user_id.as_deref(), Some("user-1"));
+                assert_eq!(marker.generation, 2);
+            }
+            other => panic!("expected the reauth marker, got {other:?}"),
+        }
+        let raw = std::fs::read_to_string(store.auth_path()).unwrap();
         assert!(
-            matches!(&err, CloudError::OAuthProtocol { error, .. } if error == "invalid_grant"),
-            "got {err:?}"
-        );
-        assert!(
-            store.load().unwrap().is_none(),
-            "credentials the server refused must not stay on disk"
+            !raw.contains("access_v1") && !raw.contains("refresh_v1"),
+            "{raw}"
         );
         // `meshy-dcc auth status` reads this view.
-        assert!(!store.status(false).unwrap().signed_in);
+        let status = store.status(false).unwrap();
+        assert!(!status.signed_in);
+        assert!(status.reauth_required);
+
+        // The marker answers at once: no bearer, no refresh request.
+        assert!(matches!(
+            auth.resolve_bearer_token().await,
+            Err(CloudError::ReauthRequired)
+        ));
+        // Even for a caller that saw an older generation: the marker is no
+        // finished refresh.
+        assert!(matches!(
+            auth.refresh_single_flight(1, None).await,
+            Err(CloudError::ReauthRequired)
+        ));
+
+        // Signing in again replaces it, the generation still growing.
+        let tokens: TokenEndpointResponse = serde_json::from_value(json!({
+            "access_token": "access_again",
+            "refresh_token": "refresh_again",
+            "expires_in": 3600,
+            "user_id": "user-1"
+        }))
+        .unwrap();
+        let creds = auth
+            .save_sign_in(OAuthMetadata::fallback(&profile_at(&issuer)), tokens)
+            .await
+            .unwrap();
+        assert_eq!(creds.generation, 3);
+        assert!(store.status(false).unwrap().signed_in);
+        assert!(!store.status(false).unwrap().reauth_required);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_refresh_keeps_its_status_and_the_credentials() {
+        let (issuer, server) = token_endpoint_answering(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({ "error": "temporarily_unavailable" }),
+        )
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(temp.path());
+        store.save(&expiring_credentials(&issuer)).unwrap();
+        let err = manager_for(&store, &issuer)
+            .refresh_single_flight(1, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CloudError::HttpStatus { status: 429, .. }),
+            "got {err:?}"
+        );
+        assert_eq!(store.load().unwrap().unwrap().generation(), 1);
+        server.abort();
+    }
+
+    /// A refresh holds the lock every sign-in and import on this machine
+    /// waits for, so it never asks for discovery: it uses the token endpoint
+    /// the sign-in stored, else the issuer's known one, and stores the one it
+    /// used.
+    #[tokio::test]
+    async fn a_refresh_uses_the_stored_token_endpoint_without_discovery() {
+        let well_known = Arc::new(AtomicUsize::new(0));
+        let base = Arc::new(std::sync::OnceLock::<String>::new());
+        let (hits, for_asm) = (well_known.clone(), base.clone());
+        let tokens = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let (seen_v2, seen_known) = (tokens.clone(), tokens.clone());
+        let renewed = || {
+            Json(json!({
+                "access_token": "access_v2",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            }))
+        };
+        let app = Router::new()
+            .route(
+                "/.well-known/oauth-authorization-server",
+                get(move || {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let base = for_asm.get().cloned().unwrap_or_default();
+                    async move {
+                        Json(json!({
+                            "issuer": base,
+                            "token_endpoint": format!("{base}/v2/token"),
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v2/token",
+                post(move || {
+                    seen_v2.lock().push("/v2/token".to_string());
+                    async move { renewed() }
+                }),
+            )
+            .route(
+                "/openapi/oauth/token",
+                post(move || {
+                    seen_known.lock().push("/openapi/oauth/token".to_string());
+                    async move { renewed() }
+                }),
+            );
+        let (issuer, server) = serve(app).await;
+        base.set(issuer.clone()).unwrap();
+        let profile = profile_at(&issuer);
+        let fresh_manager = |store: &TokenStore| {
+            AuthManager::new(store.clone(), profile.clone())
+                .unwrap()
+                .without_env_api_key()
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(temp.path());
+        let refresh_with = |endpoint: Option<String>| {
+            let mut creds = expiring_credentials(&issuer);
+            creds.token_endpoint = endpoint;
+            store.save(&creds).unwrap();
+            let manager = fresh_manager(&store);
+            async move { manager.refresh_single_flight(1, None).await.unwrap() }
+        };
+
+        // Stored without one: the known endpoint, which is then stored.
+        let refreshed = refresh_with(None).await;
+        assert_eq!(*tokens.lock(), ["/openapi/oauth/token"]);
+        let known = format!("{issuer}/openapi/oauth/token");
+        assert_eq!(refreshed.token_endpoint.as_deref(), Some(known.as_str()));
+
+        // The endpoint the sign-in stored.
+        let v2 = format!("{issuer}/v2/token");
+        let refreshed = refresh_with(Some(v2.clone())).await;
+        assert_eq!(*tokens.lock(), ["/openapi/oauth/token", "/v2/token"]);
+        assert_eq!(refreshed.token_endpoint.as_deref(), Some(v2.as_str()));
+
+        // One on another origin is not used.
+        refresh_with(Some("https://elsewhere.example.test/token".to_string())).await;
+        assert_eq!(
+            *tokens.lock(),
+            ["/openapi/oauth/token", "/v2/token", "/openapi/oauth/token"]
+        );
+        assert_eq!(well_known.load(Ordering::SeqCst), 0);
+        // A refresh answer without a user ID keeps the stored one.
+        assert_eq!(
+            store
+                .load_credentials()
+                .unwrap()
+                .unwrap()
+                .user_id
+                .as_deref(),
+            Some("user-1")
+        );
 
         server.abort();
     }
@@ -1680,7 +2091,7 @@ mod tests {
             matches!(err, CloudError::HttpStatus { status: 503, .. }),
             "got {err:?}"
         );
-        assert_eq!(store.load().unwrap().unwrap().generation, 1);
+        assert_eq!(store.load().unwrap().unwrap().generation(), 1);
         assert!(store.status(false).unwrap().signed_in);
         server.abort();
 
@@ -1696,7 +2107,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, CloudError::Http(_)), "got {err:?}");
-        assert_eq!(store.load().unwrap().unwrap().generation, 1);
+        assert_eq!(store.load().unwrap().unwrap().generation(), 1);
         assert!(store.status(false).unwrap().signed_in);
     }
 
@@ -1811,7 +2222,10 @@ mod tests {
         let signed_in = login.await.unwrap().expect("the sign-in completes");
         assert_eq!(signed_in.access_token, "access_new_login");
 
-        let stored = store.load().unwrap().expect("the new sign-in stays stored");
+        let stored = store
+            .load_credentials()
+            .unwrap()
+            .expect("the new sign-in stays stored");
         issuer.server.abort();
         stored
     }
@@ -1848,7 +2262,7 @@ mod tests {
             matches!(err, CloudError::HttpStatus { status: 503, .. }),
             "got {err:?}"
         );
-        assert_eq!(store.load().unwrap().unwrap().generation, 1);
+        assert_eq!(store.load().unwrap().unwrap().generation(), 1);
         assert!(store.status(false).unwrap().signed_in);
         server.abort();
     }

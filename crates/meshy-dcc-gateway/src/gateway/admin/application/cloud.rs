@@ -9,14 +9,16 @@
 //!   ([`own_page_only`]), whatever `MESHY_DCC_GATEWAY_ALLOWED_ORIGINS` or
 //!   `MESHY_DCC_GATEWAY_ALLOWED_HOSTS` allow.
 //! - Never returns OAuth access tokens, refresh tokens, API keys, or PKCE verifiers.
-//! - Re-validates every `meshy-dcc://import` URL and Hosted MCP `download_model` URL
-//!   against `meshy_dcc_cloud::validate_meshy_cdn_url`.
+//! - Re-validates every Hosted MCP `download_model` URL against
+//!   `meshy_dcc_cloud::validate_meshy_cdn_url`.
+//! - Lists queued `meshy-dcc://import` links without their import tickets: a
+//!   ticket leaves only in the import request the confirmation hands back.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::body::Body;
@@ -24,18 +26,18 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use meshy_dcc_cloud::import_params::is_import_ticket;
 use meshy_dcc_cloud::import_params::{
     ALLOWED_CONFLICT_POLICIES, MAX_IDENTIFIER_LEN, is_format, is_identifier, is_printable_text,
     is_safe_name,
 };
 use meshy_dcc_cloud::{
-    AuthManager, CloudError, CloudProfile, HostedMcpClient, Region, TokenStore,
-    dcc_type_to_consumer, validate_meshy_cdn_url,
+    AuthStatus, CloudError, CredentialSource, HostedMcpClient, Region, dcc_type_to_consumer,
+    validate_meshy_cdn_url,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::gateway::admin::state::AdminState;
@@ -44,11 +46,9 @@ use crate::gateway::origin_guard::is_loopback_authority;
 /// Maximum number of pending `meshy-dcc://import` items retained in memory.
 const MAX_PENDING_IMPORTS: usize = 32;
 
-/// Expiration window for unconfirmed pending imports (15 minutes).
+/// Expiration window for unconfirmed pending imports (15 minutes, as long as
+/// the import ticket lives).
 const PENDING_IMPORT_TTL_SECS: u64 = 15 * 60;
-
-/// Maximum time to wait for the loopback OAuth callback server to bind and emit its authorize URL.
-const LOGIN_START_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -142,12 +142,18 @@ pub enum PendingImportStatus {
 }
 
 /// Validated `meshy-dcc://import` item awaiting local user confirmation in `meshy-dcc ui`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// The import ticket is never serialized (the list does not return it) and
+/// the custom [`fmt::Debug`] implementation redacts it.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct PendingImportItem {
     pub id: String,
     /// The link's own request ID: reopening the link finds this item by it.
+    /// It never names an import: each attempt gets its own (see
+    /// `attempt_request_id`).
     pub request_id: String,
-    /// Request ID of the current import attempt, once a retry started one.
+    /// Request ID of the current import attempt, once a confirmation
+    /// started one.
     #[serde(skip)]
     pub attempt_request_id: Option<String>,
     /// Whether a job under the current attempt's request ID is this item's:
@@ -156,14 +162,11 @@ pub struct PendingImportItem {
     #[serde(skip)]
     pub owns_attempt_job: Option<bool>,
     pub dcc_type: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub format: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_host: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub task_id: Option<String>,
+    #[serde(skip)]
+    ticket: String,
+    /// The website's region: sign in there before confirming.
+    pub region: Region,
+    pub format: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -177,19 +180,41 @@ pub struct PendingImportItem {
     pub status: PendingImportStatus,
 }
 
-/// Request payload for `POST /admin/api/pending-imports`.
-#[derive(Debug, Clone, Deserialize)]
+impl fmt::Debug for PendingImportItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingImportItem")
+            .field("id", &self.id)
+            .field("request_id", &self.request_id)
+            .field("attempt_request_id", &self.attempt_request_id)
+            .field("dcc_type", &self.dcc_type)
+            .field("ticket", &"[REDACTED]")
+            .field("region", &self.region)
+            .field("format", &self.format)
+            .field("name", &self.name)
+            .field("instance_id", &self.instance_id)
+            .field("conflict_policy", &self.conflict_policy)
+            .field("animation", &self.animation)
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Request payload for `POST /admin/api/pending-imports`: the parameters of
+/// a `meshy-dcc://import?v=2` link.
+///
+/// The custom [`fmt::Debug`] implementation redacts the ticket.
+#[derive(Clone, Deserialize)]
 pub struct EnqueuePendingImportBody {
     #[serde(default)]
     pub request_id: Option<String>,
     #[serde(alias = "dcc")]
     pub dcc_type: String,
     #[serde(default)]
+    pub ticket: Option<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
     pub format: Option<String>,
-    #[serde(default)]
-    pub url: Option<String>,
-    #[serde(default)]
-    pub task_id: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -198,6 +223,17 @@ pub struct EnqueuePendingImportBody {
     pub conflict_policy: Option<String>,
     #[serde(default)]
     pub animation: Option<bool>,
+}
+
+impl fmt::Debug for EnqueuePendingImportBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnqueuePendingImportBody")
+            .field("dcc_type", &self.dcc_type)
+            .field("ticket", &self.ticket.as_ref().map(|_| "[REDACTED]"))
+            .field("region", &self.region)
+            .field("format", &self.format)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Bounded in-memory queue for pending `meshy-dcc://import` confirmations.
@@ -233,58 +269,40 @@ impl PendingImportStore {
             ));
         }
 
-        let (url, source_host) = match body.url.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        {
-            Some(raw) => {
-                let parsed = validate_meshy_cdn_url(raw).map_err(|err| {
-                    (
-                        "disallowed_url".to_string(),
-                        format!("rejected import URL: {err}"),
-                    )
-                })?;
-                let host = parsed.host_str().map(str::to_string);
-                (Some(parsed.to_string()), host)
-            }
-            None => (None, None),
-        };
+        // The ticket is never echoed back.
+        let ticket = body
+            .ticket
+            .filter(|ticket| is_import_ticket(ticket))
+            .ok_or_else(|| {
+                (
+                    "invalid_ticket".to_string(),
+                    "ticket is required and must be a Meshy import ticket".to_string(),
+                )
+            })?;
 
-        let task_id = body
-            .task_id
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        if let Some(ref tid) = task_id
-            && !is_printable_text(tid)
-        {
-            return Err((
-                "invalid_task_id".to_string(),
-                "task_id must be 1..=128 printable characters".to_string(),
-            ));
-        }
+        let region = body
+            .region
+            .as_deref()
+            .and_then(Region::parse_exact)
+            .ok_or_else(|| {
+                (
+                    "invalid_region".to_string(),
+                    "region must be 'global' or 'cn'".to_string(),
+                )
+            })?;
 
-        if url.is_none() && task_id.is_none() {
-            return Err((
-                "missing_source".to_string(),
-                "pending import requires either 'url' or 'task_id'".to_string(),
-            ));
-        }
-
-        let format = match body
+        // The ticket is opaque: the link names the format.
+        let format = body
             .format
             .as_deref()
             .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-        {
-            Some(fmt) => {
-                if !is_format(&fmt) {
-                    return Err((
-                        "invalid_format".to_string(),
-                        "format must be an alphanumeric extension".to_string(),
-                    ));
-                }
-                Some(fmt)
-            }
-            None => None,
-        };
+            .filter(|fmt| is_format(fmt) && fmt != "zip")
+            .ok_or_else(|| {
+                (
+                    "invalid_format".to_string(),
+                    "format is required and names the model format (not zip)".to_string(),
+                )
+            })?;
 
         let conflict_policy = match body
             .conflict_policy
@@ -342,10 +360,9 @@ impl PendingImportStore {
             attempt_request_id: None,
             owns_attempt_job: None,
             dcc_type,
+            ticket,
+            region,
             format,
-            url,
-            source_host,
-            task_id,
             name,
             instance_id,
             conflict_policy,
@@ -421,102 +438,36 @@ fn prune_expired(items: &mut VecDeque<PendingImportItem>, now: u64) {
     items.retain(|item| item.expires_at_unix > now && item.status == PendingImportStatus::Pending);
 }
 
-#[derive(Debug, Clone)]
-struct ActiveLoginSession {
-    authorize_url: String,
-    region: Region,
-    expires_at_unix: u64,
-}
-
-/// Tracks an in-flight OAuth 2.1 browser authorization flow initiated by `meshy-dcc ui`.
-#[derive(Debug, Default)]
-pub struct CloudLoginTracker {
-    active: Mutex<Option<ActiveLoginSession>>,
-}
-
-impl CloudLoginTracker {
-    fn get_active(&self, region: Region) -> Option<ActiveLoginSession> {
-        let now = now_unix_secs();
-        let mut guard = self.active.lock();
-        if let Some(ref session) = *guard {
-            if session.expires_at_unix > now && session.region == region {
-                return Some(session.clone());
-            }
-            if session.expires_at_unix <= now {
-                *guard = None;
-            }
-        }
-        None
-    }
-
-    fn set_active(&self, authorize_url: String, region: Region) {
-        let now = now_unix_secs();
-        *self.active.lock() = Some(ActiveLoginSession {
-            authorize_url,
-            region,
-            expires_at_unix: now.saturating_add(300),
-        });
-    }
-
-    fn clear(&self) {
-        *self.active.lock() = None;
-    }
-}
-
-/// Optional overrides for hermetic tests (never set in production runtime).
-#[derive(Debug, Clone, Default)]
-pub struct CloudAdminOverrides {
-    pub token_store_dir: Option<PathBuf>,
-    pub mcp_url_override: Option<String>,
-    pub oauth_issuer_override: Option<String>,
-    pub disable_env_api_key: bool,
-}
-
-fn token_store_for(state: &AdminState) -> TokenStore {
-    match &state.cloud_overrides.token_store_dir {
-        Some(dir) => TokenStore::new(dir),
-        None => TokenStore::default_store(),
-    }
-}
-
-fn cloud_profile_for(state: &AdminState, region: Region) -> CloudProfile {
-    let mut profile = CloudProfile::from_env(region);
-    if let Some(ref mcp) = state.cloud_overrides.mcp_url_override {
-        profile.mcp_resource = mcp.clone();
-    }
-    if let Some(ref issuer) = state.cloud_overrides.oauth_issuer_override {
-        profile.oauth_issuer = issuer.clone();
-    }
-    profile
-}
-
 // The error is the response the handler returns at once.
 #[allow(clippy::result_large_err)]
 fn build_mcp_client(
     state: &AdminState,
     region_override: Option<Region>,
 ) -> Result<HostedMcpClient, Response> {
-    let store = token_store_for(state);
+    let config = state.account.config();
     let region = region_override
-        .or_else(|| store.load().ok().flatten().map(|c| c.region))
+        .or_else(|| {
+            config
+                .token_store()
+                .load()
+                .ok()
+                .flatten()
+                .map(|stored| stored.region())
+        })
         .unwrap_or(Region::Global);
-    let profile = cloud_profile_for(state, region);
-    let mut auth = AuthManager::new(store, profile).map_err(|err| {
+    let auth = config.auth_manager(region).map_err(|err| {
         error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "cloud_init_failed",
             format!("failed to initialize Meshy cloud client: {err}"),
         )
     })?;
-    if state.cloud_overrides.disable_env_api_key {
-        auth = auth.without_env_api_key();
-    }
     Ok(HostedMcpClient::new(Arc::new(auth)))
 }
 
 fn map_cloud_error(err: CloudError) -> Response {
     match err {
-        CloudError::NotSignedIn | CloudError::MissingRefreshToken => {
+        CloudError::NotSignedIn | CloudError::MissingRefreshToken | CloudError::ReauthRequired => {
             error_response(StatusCode::UNAUTHORIZED, "not_signed_in", err.to_string())
         }
         // The token endpoint refused the refresh token (expired or revoked):
@@ -540,11 +491,28 @@ fn map_cloud_error(err: CloudError) -> Response {
 
 /// `GET /admin/api/cloud/auth/status`
 ///
-/// Returns public-safe sign-in metadata (never exposes tokens or local secret paths).
+/// Returns public-safe sign-in metadata (never exposes tokens or local secret
+/// paths). The Meshy account sign-in comes first; `MESHY_API_KEY` is reported
+/// (`source: "env_api_key"`) only without one. `reauth_required` says Meshy
+/// refused the stored sign-in and the user has to connect again.
+/// `link_pending` says a sign-in waits for the browser; `link_error` why the
+/// last one ended without signing in.
 pub async fn handle_cloud_auth_status(State(state): State<AdminState>) -> Response {
-    let store = token_store_for(&state);
-    let check_env = !state.cloud_overrides.disable_env_api_key;
-    match store.status(check_env) {
+    let link = state.account.view();
+    let config = state.account.config();
+    let store = config.token_store();
+    let oauth = store.status(false);
+    let status = match oauth {
+        Ok(oauth) if oauth.signed_in || config.disable_env_api_key => Ok(oauth),
+        oauth => match store.status(true) {
+            Ok(env) if env.source == Some(CredentialSource::EnvApiKey) => Ok(AuthStatus {
+                reauth_required: oauth.as_ref().is_ok_and(|oauth| oauth.reauth_required),
+                ..env
+            }),
+            _ => oauth,
+        },
+    };
+    match status {
         Ok(status) => Json(json!({
             "ok": true,
             "signed_in": status.signed_in,
@@ -557,6 +525,9 @@ pub async fn handle_cloud_auth_status(State(state): State<AdminState>) -> Respon
             "expired": status.expired,
             "has_refresh_token": status.has_refresh_token,
             "generation": status.generation,
+            "reauth_required": status.reauth_required,
+            "link_pending": link.link_pending,
+            "link_error": link.link_error,
         }))
         .into_response(),
         Err(err) => error_response(
@@ -575,9 +546,11 @@ pub struct CloudLoginBody {
 
 /// `POST /admin/api/cloud/auth/login`
 ///
-/// Starts a loopback OAuth 2.1 Authorization Code + PKCE flow in the background
-/// and returns the browser authorization URL immediately so the UI can open it
-/// and poll `/admin/api/cloud/auth/status`.
+/// Starts a browser sign-in (Authorization Code + PKCE on a loopback
+/// callback) without waiting for the network, and returns the authorization
+/// URL so the UI can open it and poll `/admin/api/cloud/auth/status`. It
+/// shares the gateway's sign-in table with the website's account connection:
+/// a sign-in already waiting for the same region is handed out again.
 pub async fn handle_cloud_auth_login(
     State(state): State<AdminState>,
     body: Option<Json<CloudLoginBody>>,
@@ -592,75 +565,29 @@ pub async fn handle_cloud_auth_login(
         }
     };
 
-    if let Some(existing) = state.cloud_login.get_active(region) {
-        return (
+    let authorize_url = match state.account.start_link(region).await {
+        Ok(start) => state.account.authorize_url(region, &start.params),
+        Err(err) => Err(err),
+    };
+    match authorize_url {
+        Ok(authorize_url) => (
             StatusCode::ACCEPTED,
             Json(json!({
                 "ok": true,
                 "status": "awaiting_browser",
-                "authorize_url": existing.authorize_url,
-                "region": existing.region,
+                "authorize_url": authorize_url,
+                "region": region,
             })),
         )
-            .into_response();
-    }
-
-    let store = token_store_for(&state);
-    let profile = cloud_profile_for(&state, region);
-    let auth = match AuthManager::new(store, profile) {
-        Ok(a) => a,
+            .into_response(),
         Err(err) => {
-            return error_response(
+            tracing::debug!("could not start the Meshy sign-in: {err}");
+            error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "oauth_init_failed",
-                format!("could not initialize OAuth client: {err}"),
-            );
-        }
-    };
-
-    let (tx, rx) = oneshot::channel::<String>();
-    let tx_cell = Arc::new(Mutex::new(Some(tx)));
-    let tracker = state.cloud_login.clone();
-
-    tokio::spawn(async move {
-        let tx_inner = tx_cell.clone();
-        let result = auth
-            .login_authorization_code(move |authorize_url| {
-                if let Some(sender) = tx_inner.lock().take() {
-                    let _ = sender.send(authorize_url.to_string());
-                }
-            })
-            .await;
-        tracker.clear();
-        if let Err(err) = result {
-            tracing::debug!("UI OAuth login flow did not complete: {err}");
-        }
-    });
-
-    match tokio::time::timeout(LOGIN_START_TIMEOUT, rx).await {
-        Ok(Ok(authorize_url)) => {
-            state.cloud_login.set_active(authorize_url.clone(), region);
-            (
-                StatusCode::ACCEPTED,
-                Json(json!({
-                    "ok": true,
-                    "status": "awaiting_browser",
-                    "authorize_url": authorize_url,
-                    "region": region,
-                })),
+                "oauth_start_failed",
+                "could not start the Meshy sign-in",
             )
-                .into_response()
         }
-        Ok(Err(_)) => error_response(
-            StatusCode::BAD_GATEWAY,
-            "oauth_start_failed",
-            "OAuth authorization listener closed before emitting an authorization URL",
-        ),
-        Err(_) => error_response(
-            StatusCode::GATEWAY_TIMEOUT,
-            "oauth_start_timeout",
-            "timed out preparing Meshy OAuth authorization URL",
-        ),
     }
 }
 
@@ -668,8 +595,8 @@ pub async fn handle_cloud_auth_login(
 ///
 /// Clears stored local OAuth 2.1 credentials.
 pub async fn handle_cloud_auth_logout(State(state): State<AdminState>) -> Response {
-    state.cloud_login.clear();
-    let store = token_store_for(&state);
+    state.account.cancel_link();
+    let store = state.account.token_store();
     match store.clear().await {
         Ok(cleared) => Json(json!({
             "ok": true,
@@ -871,9 +798,6 @@ pub struct ConfirmPendingImportBody {
     pub auto_launch_confirmed: Option<bool>,
     #[serde(default)]
     pub mark_confirmed: Option<bool>,
-    /// Model format the user chose for a link that does not name one.
-    #[serde(default)]
-    pub format: Option<String>,
     /// Start a new import attempt: the link's last one ended without
     /// importing, or the user checked that it did not.
     #[serde(default)]
@@ -882,11 +806,14 @@ pub struct ConfirmPendingImportBody {
 
 /// `POST /admin/api/pending-imports/{id}/confirm`
 ///
-/// Resolves a pending import's download URL (calling Hosted MCP `download_model`
-/// if only `task_id` was provided) and returns a ready-to-submit
-/// `/admin/api/imports/import` request body. When the link's current attempt
-/// already started a job, `job_id` names it: follow that job instead of
-/// submitting.
+/// Returns a ready-to-submit `/admin/api/imports/import` request for a
+/// pending link import: its ticket, which the import redeems only now that
+/// the user confirmed, and the request ID of the link's current attempt. The
+/// first confirmation, and one asking for `new_attempt`, start an attempt
+/// with a new request ID, so confirming after a refused import (another
+/// account, say) is a new import rather than the earlier one. When the
+/// current attempt already started a job, `job_id` names it: follow that job
+/// instead of submitting.
 pub async fn handle_pending_imports_confirm(
     State(state): State<AdminState>,
     Path(id): Path<String>,
@@ -897,7 +824,7 @@ pub async fn handle_pending_imports_confirm(
         return error_response(
             StatusCode::NOT_FOUND,
             "pending_import_not_found",
-            format!("pending import '{id}' was not found or has expired"),
+            "the pending import was not found or has expired",
         );
     };
 
@@ -922,87 +849,19 @@ pub async fn handle_pending_imports_confirm(
         None => "ask".to_string(),
     };
 
-    let resolved_url = if let Some(ref url) = item.url {
-        match validate_meshy_cdn_url(url) {
-            Ok(valid) => valid.to_string(),
-            Err(err) => {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
-                    "disallowed_url",
-                    format!("pending import URL rejected: {err}"),
-                );
-            }
-        }
-    } else if let Some(ref task_id) = item.task_id {
-        let mcp = match build_mcp_client(&state, None) {
-            Ok(c) => c,
-            Err(resp) => return resp,
-        };
-        let fmt = item.format.as_deref().unwrap_or("glb");
-        let consumer = dcc_type_to_consumer(&item.dcc_type);
-        match mcp
-            .download_model(task_id, fmt, Some(&consumer), Some(true))
-            .await
-        {
-            Ok(downloaded) => match validate_meshy_cdn_url(&downloaded.url) {
-                Ok(valid) => valid.to_string(),
-                Err(err) => {
-                    return error_response(
-                        StatusCode::BAD_GATEWAY,
-                        "disallowed_download_url",
-                        format!("Hosted MCP returned a non-allowlisted download URL: {err}"),
-                    );
-                }
-            },
-            Err(err) => return map_cloud_error(err),
-        }
-    } else {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "missing_source",
-            "pending import has neither url nor task_id",
-        );
-    };
-
-    // The format names the model; a `.zip` holds one and does not say which.
-    let chosen = body.format.map(|f| f.trim().to_ascii_lowercase());
-    if let Some(ref f) = chosen
-        && (!is_format(f) || f == "zip")
-    {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_format",
-            "format must name the model format (glb, fbx, obj, ...), not zip",
-        );
-    }
-    let named = chosen.or_else(|| item.format.clone().filter(|f| f != "zip"));
-    let from_url = url::Url::parse(&resolved_url).ok().and_then(|u| {
-        std::path::Path::new(u.path())
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .filter(|s| is_format(s))
-    });
-    let format = match (named, from_url) {
-        (Some(format), _) => format,
-        (None, Some(ext)) if ext == "zip" => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "missing_format",
-                "this link points to a .zip without naming the model format in it; choose the format",
-            );
-        }
-        (None, Some(ext)) => ext,
-        (None, None) => "glb".to_string(),
-    };
-
     let instance_id = body
         .instance_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or(item.instance_id.clone());
 
-    let request_id = if body.new_attempt.unwrap_or(false) {
+    let current_attempt = item
+        .attempt_request_id
+        .clone()
+        .filter(|_| !body.new_attempt.unwrap_or(false));
+    let request_id = if let Some(request_id) = current_attempt {
+        request_id
+    } else {
         let Some(request_id) = state.pending_imports.start_new_attempt(&id) else {
             return error_response(
                 StatusCode::NOT_FOUND,
@@ -1011,10 +870,6 @@ pub async fn handle_pending_imports_confirm(
             );
         };
         request_id
-    } else {
-        item.attempt_request_id
-            .clone()
-            .unwrap_or_else(|| item.request_id.clone())
     };
     // A job this item's attempt already started answers a later confirmation
     // (a reloaded page), whose choices may no longer match that job's request.
@@ -1034,8 +889,8 @@ pub async fn handle_pending_imports_confirm(
     let mut import_request = serde_json::Map::new();
     import_request.insert("request_id".into(), json!(request_id));
     import_request.insert("dcc_type".into(), json!(item.dcc_type));
-    import_request.insert("url".into(), json!(resolved_url));
-    import_request.insert("format".into(), json!(format));
+    import_request.insert("ticket".into(), json!(item.ticket));
+    import_request.insert("format".into(), json!(item.format));
     import_request.insert("conflict_policy".into(), json!(conflict_policy));
     if let Some(inst) = instance_id {
         import_request.insert("instance_id".into(), json!(inst));

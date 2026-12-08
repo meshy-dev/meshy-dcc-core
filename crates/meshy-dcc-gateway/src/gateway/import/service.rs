@@ -10,11 +10,15 @@ use axum::http::StatusCode;
 use serde_json::Value;
 use uuid::Uuid;
 
+use meshy_dcc_cloud::LocalAccount;
 use meshy_dcc_cloud::asset::AssetFetcher;
+use meshy_dcc_cloud::import_params::is_import_ticket;
 use meshy_dcc_cloud::import_params::{
     MAX_IDENTIFIER_LEN, is_format, is_identifier, is_printable_text, is_safe_name,
 };
+use meshy_dcc_cloud::redeem::TicketRedeemer;
 
+use crate::gateway::account::GatewayAccount;
 use crate::gateway::extension::ActivityProbe;
 use crate::gateway::state::GatewayState;
 
@@ -29,14 +33,16 @@ use super::scrub::scrub_message;
 use super::staging::spawn_staging_sweeper;
 use super::targets::discover_targets;
 use super::types::{
-    CandidateInstance, ConflictPolicy, IMPORT_PROTOCOL_VERSION, ImportAcceptedResponse,
-    ImportErrorResponse, ImportTarget, JobStatusResponse, TargetsResponse, ValidatedImportRequest,
+    AssetSource, CandidateInstance, ConflictPolicy, IMPORT_PROTOCOL_VERSION,
+    ImportAcceptedResponse, ImportErrorResponse, ImportTarget, ImportTicket, JobStatusResponse,
+    TargetsResponse, ValidatedImportRequest,
 };
 
 const ALLOWED_IMPORT_KEYS: &[&str] = &[
     "request_id",
     "dcc_type",
     "instance_id",
+    "ticket",
     "url",
     "format",
     "name",
@@ -114,6 +120,10 @@ pub enum ResolveOutcome {
 
 /// Imports a Meshy CDN asset into one exact live DCC instance, as a tracked
 /// job. Clones share the same jobs.
+///
+/// The asset comes from an import ticket, which the job redeems with the
+/// local Meshy account (so a ticket import needs one), or from a URL where
+/// the service accepts URLs.
 #[derive(Clone)]
 pub struct ImportService {
     host: Arc<dyn ImportHost>,
@@ -121,6 +131,8 @@ pub struct ImportService {
     jobs: ImportJobStore,
     launches: Launches,
     ui_url: Option<String>,
+    redeemer: Option<Arc<dyn TicketRedeemer>>,
+    accept_urls: bool,
 }
 
 /// The launches shared by the import services of the gateway whose registry
@@ -148,21 +160,42 @@ impl ImportService {
             jobs,
             launches: Launches::default(),
             ui_url: None,
+            redeemer: None,
+            accept_urls: true,
         }
     }
 
-    /// A service for the gateway `state`, downloading only from the Meshy CDN.
-    /// The gateway's services share their host launches, so imports from
-    /// the management API and from an extension start a host once.
+    /// A service for the gateway `state`, downloading only from the Meshy CDN
+    /// and redeeming tickets with the gateway's Meshy account. The gateway's
+    /// services share their host launches, so imports from the management
+    /// API and from an extension start a host once.
     #[must_use]
     pub fn for_gateway(state: &GatewayState) -> Self {
         let mut service = Self::new(
             Arc::new(GatewayImportHost::new(state.clone())),
             AssetFetcher::new(),
         )
-        .with_ui_url(gateway_ui_url(state.own_port));
+        .with_ui_url(gateway_ui_url(state.own_port))
+        .with_ticket_redeemer(Arc::new(GatewayAccount::for_gateway(state)));
         service.launches = gateway_launches(state.registry.registry_dir());
         service
+    }
+
+    /// Redeem import tickets with `redeemer` (and check its account before
+    /// accepting one). Without a redeemer every ticket import is refused as
+    /// `account_not_linked`.
+    #[must_use]
+    pub fn with_ticket_redeemer(mut self, redeemer: Arc<dyn TicketRedeemer>) -> Self {
+        self.redeemer = Some(redeemer);
+        self
+    }
+
+    /// Whether requests may name the asset by `url` (on by default). When
+    /// off, `url` is a forbidden field and a ticket is the only source.
+    #[must_use]
+    pub fn accepting_urls(mut self, accept: bool) -> Self {
+        self.accept_urls = accept;
+        self
     }
 
     /// Report `ui_url` (the gateway's management page) on `targets`.
@@ -203,6 +236,7 @@ impl ImportService {
             fetcher: self.fetcher.clone(),
             host: self.host.clone(),
             launches: self.launches.clone(),
+            redeemer: self.redeemer.clone(),
         }
     }
 
@@ -223,9 +257,10 @@ impl ImportService {
     ///
     /// # Errors
     ///
-    /// The request is invalid, reuses a request ID for another request, names
-    /// no single live instance that can import it, or needs the user to start
-    /// or confirm the host first.
+    /// The request is invalid, reuses a request ID for another request, sends
+    /// a ticket while no Meshy account is connected, names no single live
+    /// instance that can import it, or needs the user to start or confirm
+    /// the host first.
     pub async fn submit(
         &self,
         raw: &Value,
@@ -239,6 +274,12 @@ impl ImportService {
                 return Err(request_id_conflict());
             }
             return Ok(existing.accepted());
+        }
+
+        // A ticket is worth nothing without the account to redeem it with.
+        // Local credentials only: whose ticket it is, Meshy decides.
+        if matches!(validated.source, AssetSource::Ticket(_)) {
+            self.check_account()?;
         }
 
         let targets = discover_targets(self.host.as_ref()).await;
@@ -362,6 +403,24 @@ impl ImportService {
         }
     }
 
+    fn check_account(&self) -> Result<(), ImportRejection> {
+        let account = self
+            .redeemer
+            .as_ref()
+            .map_or(LocalAccount::SignedOut, |redeemer| redeemer.local_account());
+        match account {
+            LocalAccount::SignedIn { .. } => Ok(()),
+            LocalAccount::SignedOut => Err(ImportRejection::conflict(
+                "account_not_linked",
+                "Meshy DCC is not connected to a Meshy account; connect it and send again",
+            )),
+            LocalAccount::ReauthRequired { .. } => Err(ImportRejection::conflict(
+                "account_reauth_required",
+                "the Meshy account sign-in of Meshy DCC is no longer valid; connect the account again",
+            )),
+        }
+    }
+
     /// Add `record` as a new job and start `start` on it, or return the job
     /// its request ID already has.
     fn admit(
@@ -476,7 +535,8 @@ impl ImportService {
         };
 
         for key in obj.keys() {
-            if FORBIDDEN_IMPORT_KEYS.contains(&key.as_str()) {
+            if FORBIDDEN_IMPORT_KEYS.contains(&key.as_str()) || (key == "url" && !self.accept_urls)
+            {
                 return Err(bad_request(
                     "forbidden_field",
                     format!("field '{key}' is not permitted on {surface}/import"),
@@ -515,19 +575,45 @@ impl ImportService {
                 )
             })?;
 
-        let url_raw = obj
-            .get("url")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| bad_request("missing_url", "url is required"))?;
-
-        if let Err(err) = self.fetcher.validate_url(url_raw) {
-            return Err(bad_request(
-                err.error_code(),
-                scrub_message(&err.to_string()),
-            ));
-        }
+        let present = |key: &str| obj.get(key).filter(|value| !value.is_null());
+        let source = match (present("ticket"), present("url")) {
+            (Some(_), Some(_)) => {
+                return Err(bad_request(
+                    "invalid_payload",
+                    "send either ticket or url, not both",
+                ));
+            }
+            (None, None) if self.accept_urls => {
+                return Err(bad_request("missing_source", "ticket or url is required"));
+            }
+            (None, None) => return Err(bad_request("missing_ticket", "ticket is required")),
+            // The ticket is never echoed back.
+            (Some(ticket), None) => match ticket.as_str() {
+                Some(ticket) if is_import_ticket(ticket) => {
+                    AssetSource::Ticket(ImportTicket::new(ticket.to_string()))
+                }
+                _ => {
+                    return Err(bad_request(
+                        "invalid_ticket",
+                        "ticket is not a Meshy import ticket",
+                    ));
+                }
+            },
+            (None, Some(url)) => {
+                let url = url
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| bad_request("invalid_url", "url must be a non-empty string"))?;
+                if let Err(err) = self.fetcher.validate_url(url) {
+                    return Err(bad_request(
+                        err.error_code(),
+                        scrub_message(&err.to_string()),
+                    ));
+                }
+                AssetSource::Url(url.to_string())
+            }
+        };
 
         let (request_id, client_request_id) = match obj.get("request_id") {
             None | Some(Value::Null) => (Uuid::new_v4().to_string(), false),
@@ -628,7 +714,7 @@ impl ImportService {
                 request_id,
                 dcc_type,
                 instance_id,
-                url: url_raw.to_string(),
+                source,
                 format,
                 name,
                 animation,

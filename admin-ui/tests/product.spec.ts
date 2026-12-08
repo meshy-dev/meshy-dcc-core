@@ -20,43 +20,48 @@ async function open(page: Page, panel: string, options: { locale?: string; start
   await expect(page.locator('.pd-sidebar')).toBeVisible();
 }
 
-/// One `meshy-dcc://import` link waiting for confirmation, the instances that
-/// can import it (one Blender unless the link names a host and instance IDs),
-/// and the confirmation the gateway answers for the link. Like
-/// the gateway, the mock keeps the request ID of the link's current attempt
-/// and names the job that request ID started. The returned map (request ID
-/// to job ID) is for the test's import route to fill.
+/// One `meshy-dcc://import` link waiting for confirmation, a signed-in
+/// account, the instances that can import it (one Blender unless the link
+/// names a host and instance IDs), and the confirmation the gateway answers
+/// for the link. Like the gateway, the mock starts an attempt with a request
+/// ID of its own (`attempt-<n>`, never the link's) on the first confirmation
+/// and on `new_attempt`, keeps it for later confirmations, and names the job
+/// that request ID started. The returned map (request ID to job ID) is for
+/// the test's import route to fill.
 async function mockLinkImport(
   page: Page,
-  link: { url: string; format?: string; dcc?: string; instances?: string[] },
+  link: { format: string; dcc?: string; instances?: string[] },
   confirms: Array<Record<string, unknown>> = [],
 ): Promise<Map<string, string>> {
   const jobs = new Map<string, string>();
   const dcc = link.dcc ?? 'blender';
   const item = {
-    id: 'link-item', request_id: 'link-req', dcc_type: dcc, name: 'Hero', url: link.url,
-    format: link.format ?? null, source_host: 'assets.meshy.ai', created_at_unix: 1, expires_at_unix: 4_000_000_000,
-    status: 'pending',
+    id: 'link-item', request_id: 'link-req', dcc_type: dcc, name: 'Hero', region: 'global',
+    format: link.format, created_at_unix: 1, expires_at_unix: 4_000_000_000, status: 'pending',
   };
+  await page.route('**/admin/api/cloud/auth/status', (route) =>
+    route.fulfill({
+      json: { ok: true, signed_in: true, source: 'o_auth_store', region: 'global', expired: false, has_refresh_token: true, generation: 1 },
+    }));
   await page.route('**/admin/api/pending-imports', (route) => route.fulfill({ json: { ok: true, items: [item] } }));
   await page.route('**/admin/api/pending-imports/link-item/dismiss', (route) =>
     route.fulfill({ json: { ok: true, item: { ...item, status: 'dismissed' } } }));
-  let attempts = 1;
-  let requestId = 'link-req';
+  let attempts = 0;
+  let requestId: string | null = null;
   await page.route('**/admin/api/pending-imports/link-item/confirm', (route) => {
     const body = route.request().postDataJSON() ?? {};
     confirms.push(body);
-    if (body.new_attempt) {
+    if (body.new_attempt || requestId === null) {
       attempts += 1;
-      requestId = `link-req-${attempts}`;
+      requestId = `attempt-${attempts}`;
     }
     return route.fulfill({
       json: {
         ok: true,
         id: 'link-item',
         import_request: {
-          request_id: requestId, dcc_type: dcc, url: link.url, format: body.format ?? link.format ?? 'glb',
-          conflict_policy: 'ask', instance_id: body.instance_id,
+          request_id: requestId, dcc_type: dcc, ticket: 'mdt_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG',
+          format: link.format, conflict_policy: 'ask', instance_id: body.instance_id,
         },
         job_id: jobs.get(requestId),
       },
@@ -410,7 +415,7 @@ test.describe('meshy-dcc ui', () => {
   test('a link import that was cancelled is sent again as a new import', async ({ page }) => {
     const submitted: string[] = [];
     const resolved: string[] = [];
-    const jobs = await mockLinkImport(page, { format: 'glb', url: 'https://assets.meshy.ai/models/1/hero.glb' });
+    const jobs = await mockLinkImport(page, { format: 'glb' });
     await page.route('**/admin/api/imports/import', (route) => {
       const body = route.request().postDataJSON();
       submitted.push(body.request_id);
@@ -423,16 +428,16 @@ test.describe('meshy-dcc ui', () => {
     await page.route('**/admin/api/imports/jobs/job-1', (route) =>
       route.fulfill({
         json: resolved.length > 0
-          ? { job_id: 'job-1', request_id: 'link-req', status: 'error', stage: 'awaiting_resolution', code: 'cancelled', duration_ms: 5 }
+          ? { job_id: 'job-1', request_id: 'attempt-1', status: 'error', stage: 'awaiting_resolution', code: 'cancelled', duration_ms: 5 }
           : {
-            job_id: 'job-1', request_id: 'link-req', status: 'needs_action', stage: 'awaiting_resolution', duration_ms: 5,
+            job_id: 'job-1', request_id: 'attempt-1', status: 'needs_action', stage: 'awaiting_resolution', duration_ms: 5,
             code: 'project_open', message: 'A project is open.', details: { dirty: true, allowed_policies: ['import_resource'] },
           },
       }));
     await page.route('**/admin/api/imports/jobs/job-1/resolve', (route) => {
       resolved.push(route.request().postDataJSON().conflict_policy);
       return route.fulfill({
-        json: { job_id: 'job-1', request_id: 'link-req', status: 'error', stage: 'awaiting_resolution', code: 'cancelled', duration_ms: 5 },
+        json: { job_id: 'job-1', request_id: 'attempt-1', status: 'error', stage: 'awaiting_resolution', code: 'cancelled', duration_ms: 5 },
       });
     });
     await page.route('**/admin/api/imports/jobs/job-2', (route) =>
@@ -455,20 +460,18 @@ test.describe('meshy-dcc ui', () => {
 
     await card.getByRole('button', { name: 'Confirm & Import' }).click();
     await expect(card.getByText('Imported “Hero” into Blender')).toBeVisible();
-    expect(submitted).toHaveLength(2);
-    expect(submitted[0]).toBe('link-req');
-    expect(submitted[1]).not.toBe('link-req');
+    expect(submitted).toEqual(['attempt-1', 'attempt-2']);
   });
 
   for (const [route, code] of [['the first job', 'outcome_unknown'], ['a resolved project conflict', 'readback_empty']] as const) {
     test(`a link import that may have reached the scene is sent again only on request (${route})`, async ({ page }) => {
       const submitted: string[] = [];
       let resolved = false;
-      const jobs = await mockLinkImport(page, { format: 'glb', url: 'https://assets.meshy.ai/models/1/hero.glb' });
+      const jobs = await mockLinkImport(page, { format: 'glb' });
       await page.route('**/admin/api/imports/import', (route) => {
         const body = route.request().postDataJSON();
         submitted.push(body.request_id);
-        const jobId = body.request_id === 'link-req' ? 'job-1' : 'job-new';
+        const jobId = body.request_id === 'attempt-1' ? 'job-1' : 'job-new';
         jobs.set(body.request_id, jobId);
         return route.fulfill({
           status: 202,
@@ -476,11 +479,11 @@ test.describe('meshy-dcc ui', () => {
         });
       });
       const ended = {
-        job_id: 'job-1', request_id: 'link-req', status: 'error', stage: 'importing', duration_ms: 5,
+        job_id: 'job-1', request_id: 'attempt-1', status: 'error', stage: 'importing', duration_ms: 5,
         code, message: 'Blender did not answer in time.',
       };
       const waiting = {
-        job_id: 'job-1', request_id: 'link-req', status: 'needs_action', stage: 'awaiting_resolution', duration_ms: 5,
+        job_id: 'job-1', request_id: 'attempt-1', status: 'needs_action', stage: 'awaiting_resolution', duration_ms: 5,
         code: 'project_open', message: 'A project is open.', details: { allowed_policies: ['import_resource'] },
       };
       await page.route('**/admin/api/imports/jobs/job-1', (route) =>
@@ -496,7 +499,7 @@ test.describe('meshy-dcc ui', () => {
         resolved = true;
         return route.fulfill({
           status: 202,
-          json: { job_id: 'job-1', request_id: 'link-req', status: 'running', stage: 'importing' },
+          json: { job_id: 'job-1', request_id: 'attempt-1', status: 'running', stage: 'importing' },
         });
       });
 
@@ -514,75 +517,57 @@ test.describe('meshy-dcc ui', () => {
       await expect(card.getByRole('button', { name: 'Confirm & Import' })).toBeDisabled();
       await card.getByRole('button', { name: 'Not in Blender? Import again' }).click();
       await expect(card.getByText('Imported “Hero” into Blender')).toBeVisible();
-      expect(submitted).toHaveLength(2);
-      expect(submitted[0]).toBe('link-req');
-      expect(submitted[1]).not.toBe('link-req');
+      expect(submitted).toEqual(['attempt-1', 'attempt-2']);
     });
   }
 
-  test('a reloaded page follows the job its retry started, whatever the page shows now', async ({ page }) => {
+  test('a reloaded page follows the job its retry started instead of importing again', async ({ page }) => {
     const confirms: Array<Record<string, unknown>> = [];
-    const submitted: Array<{ requestId: string; format: string }> = [];
+    const submitted: string[] = [];
     let reloaded = false;
-    let fbxPolls = 0;
-    const jobs = await mockLinkImport(page, { url: 'https://assets.meshy.ai/models/1/hero.zip' }, confirms);
+    let retryPolls = 0;
+    const jobs = await mockLinkImport(page, { format: 'glb' }, confirms);
     await page.route('**/admin/api/imports/import', (route) => {
       const body = route.request().postDataJSON();
-      // Like the gateway: a request ID names one request.
-      if (submitted.some((s) => s.requestId === body.request_id && s.format !== body.format)) {
-        return route.fulfill({
-          status: 409,
-          json: {
-            status: 'error', code: 'request_id_conflict', retryable: false,
-            message: 'this request_id was already used for a different import',
-          },
-        });
-      }
-      submitted.push({ requestId: body.request_id, format: body.format });
-      const jobId = `job-${body.format}`;
+      submitted.push(body.request_id);
+      const jobId = `job-${submitted.length}`;
       jobs.set(body.request_id, jobId);
       return route.fulfill({
         status: 202,
         json: { job_id: jobId, request_id: body.request_id, status: 'running', stage: 'downloading' },
       });
     });
-    await page.route('**/admin/api/imports/jobs/job-glb', (route) =>
+    await page.route('**/admin/api/imports/jobs/job-1', (route) =>
       route.fulfill({
         json: {
-          job_id: 'job-glb', request_id: 'link-req', status: 'error', stage: 'downloading', duration_ms: 5,
-          code: 'asset_format_mismatch', message: 'The .zip holds no GLB model.',
+          job_id: 'job-1', request_id: 'attempt-1', status: 'error', stage: 'downloading', duration_ms: 5,
+          code: 'download_failed', message: 'The download did not finish.', retryable: true,
         },
       }));
-    await page.route('**/admin/api/imports/jobs/job-fbx', (route) => {
-      fbxPolls += 1;
+    await page.route('**/admin/api/imports/jobs/job-2', (route) => {
+      retryPolls += 1;
       return route.fulfill({
         json: reloaded
           ? {
-            job_id: 'job-fbx', request_id: 'link-req-2', status: 'ok', stage: 'completed', duration_ms: 5,
+            job_id: 'job-2', request_id: 'attempt-2', status: 'ok', stage: 'completed', duration_ms: 5,
             readback: { imported_nodes: ['Hero'], imported_count: 1, warnings: [] },
           }
-          : { job_id: 'job-fbx', request_id: 'link-req-2', status: 'running', stage: 'importing', duration_ms: 5 },
+          : { job_id: 'job-2', request_id: 'attempt-2', status: 'running', stage: 'importing', duration_ms: 5 },
       });
     });
 
     await open(page, 'home');
     const card = page.getByRole('region', { name: 'Confirm Send To Import' });
-    const format = card.getByLabel('Model format in the .zip');
     await card.getByRole('button', { name: 'Confirm & Import' }).click();
-    await expect(card.getByText('The .zip holds no GLB model.')).toBeVisible();
-    await format.selectOption('fbx');
+    await expect(card.getByText('The download did not finish.')).toBeVisible();
     await card.getByRole('button', { name: 'Confirm & Import' }).click();
-    await expect.poll(() => fbxPolls).toBeGreaterThan(0);
+    await expect.poll(() => retryPolls).toBeGreaterThan(0);
 
     await page.reload();
     reloaded = true;
-    await expect(format).toHaveValue('glb');
     await card.getByRole('button', { name: 'Confirm & Import' }).click();
     await expect(card.getByText('Imported “Hero” into Blender')).toBeVisible();
-    expect(submitted).toEqual([
-      { requestId: 'link-req', format: 'glb' },
-      { requestId: 'link-req-2', format: 'fbx' },
-    ]);
+    expect(submitted).toEqual(['attempt-1', 'attempt-2']);
     expect(confirms.at(-1)?.new_attempt).toBeUndefined();
   });
 
@@ -591,7 +576,7 @@ test.describe('meshy-dcc ui', () => {
     const painterB = 'b2b2b2b2-0000-4000-8000-00000000000b';
     const resolved: string[] = [];
     const jobs = await mockLinkImport(page, {
-      format: 'glb', url: 'https://assets.meshy.ai/models/1/hero.glb', dcc: 'substance3d_painter',
+      format: 'glb', dcc: 'substance3d_painter',
       instances: [painterA, painterB],
     });
     const submitted: string[] = [];
@@ -607,7 +592,7 @@ test.describe('meshy-dcc ui', () => {
     await page.route('**/admin/api/imports/jobs/job-1', (route) =>
       route.fulfill({
         json: {
-          job_id: 'job-1', request_id: 'link-req', status: 'needs_action', stage: 'awaiting_resolution',
+          job_id: 'job-1', request_id: 'attempt-1', status: 'needs_action', stage: 'awaiting_resolution',
           duration_ms: 5, instance_id: painterA, code: 'project_open', message: 'A saved project is open.',
           details: { allowed_policies: ['close_and_new', 'import_resource'] },
         },
@@ -616,7 +601,7 @@ test.describe('meshy-dcc ui', () => {
       resolved.push(route.request().postDataJSON().conflict_policy);
       return route.fulfill({
         status: 202,
-        json: { job_id: 'job-1', request_id: 'link-req', status: 'running', stage: 'importing' },
+        json: { job_id: 'job-1', request_id: 'attempt-1', status: 'running', stage: 'importing' },
       });
     });
 
@@ -639,14 +624,14 @@ test.describe('meshy-dcc ui', () => {
     expect(submitted).toEqual([painterA]);
   });
 
-  test('a reopened link whose request ID an earlier import used is sent again only on request', async ({ page }) => {
-    // An earlier card of this link sent GLB under its request ID.
-    const submitted = [{ requestId: 'link-req', format: 'glb' }];
-    const jobs = await mockLinkImport(page, { url: 'https://assets.meshy.ai/models/1/hero.zip' });
+  test('a request ID the gateway says was used for another import is sent again only on request', async ({ page }) => {
+    const submitted: string[] = [];
+    const jobs = await mockLinkImport(page, { format: 'glb' });
     await page.route('**/admin/api/imports/import', (route) => {
       const body = route.request().postDataJSON();
-      // Like the gateway: a request ID names one request.
-      if (submitted.some((s) => s.requestId === body.request_id && s.format !== body.format)) {
+      submitted.push(body.request_id);
+      // The first attempt's request ID names another import already.
+      if (body.request_id === 'attempt-1') {
         return route.fulfill({
           status: 409,
           json: {
@@ -655,7 +640,6 @@ test.describe('meshy-dcc ui', () => {
           },
         });
       }
-      submitted.push({ requestId: body.request_id, format: body.format });
       jobs.set(body.request_id, 'job-new');
       return route.fulfill({
         status: 202,
@@ -665,14 +649,13 @@ test.describe('meshy-dcc ui', () => {
     await page.route('**/admin/api/imports/jobs/job-new', (route) =>
       route.fulfill({
         json: {
-          job_id: 'job-new', request_id: 'link-req-2', status: 'ok', stage: 'completed', duration_ms: 5,
+          job_id: 'job-new', request_id: 'attempt-2', status: 'ok', stage: 'completed', duration_ms: 5,
           readback: { imported_nodes: ['Hero'], imported_count: 1, warnings: [] },
         },
       }));
 
     await open(page, 'home');
     const card = page.getByRole('region', { name: 'Confirm Send To Import' });
-    await card.getByLabel('Model format in the .zip').selectOption('fbx');
     await card.getByRole('button', { name: 'Confirm & Import' }).click();
     await expect(card.getByText('this request_id was already used for a different import')).toBeVisible();
     await expect(card.getByText('Check the scene before importing it again.', { exact: false })).toBeVisible();
@@ -680,36 +663,7 @@ test.describe('meshy-dcc ui', () => {
 
     await card.getByRole('button', { name: 'Not in Blender? Import again' }).click();
     await expect(card.getByText('Imported “Hero” into Blender')).toBeVisible();
-    expect(submitted).toEqual([
-      { requestId: 'link-req', format: 'glb' },
-      { requestId: 'link-req-2', format: 'fbx' },
-    ]);
-  });
-
-  test('a .zip link without a model format asks for one', async ({ page }) => {
-    const confirms: Array<Record<string, unknown>> = [];
-    await mockLinkImport(page, { url: 'https://assets.meshy.ai/models/1/hero.zip' }, confirms);
-    await page.route('**/admin/api/imports/import', (route) =>
-      route.fulfill({
-        status: 202,
-        json: { job_id: 'job-z', request_id: 'link-req', status: 'running', stage: 'downloading' },
-      }));
-    await page.route('**/admin/api/imports/jobs/job-z', (route) =>
-      route.fulfill({
-        json: {
-          job_id: 'job-z', request_id: 'link-req', status: 'ok', stage: 'completed', duration_ms: 5,
-          readback: { imported_nodes: ['Hero'], imported_count: 1, warnings: [] },
-        },
-      }));
-
-    await open(page, 'home');
-    const card = page.getByRole('region', { name: 'Confirm Send To Import' });
-    const format = card.getByLabel('Model format in the .zip');
-    await expect(format).toHaveValue('glb');
-    await format.selectOption('fbx');
-    await card.getByRole('button', { name: 'Confirm & Import' }).click();
-    await expect(card.getByText('Imported “Hero” into Blender')).toBeVisible();
-    expect(confirms[0]?.format).toBe('fbx');
+    expect(submitted).toEqual(['attempt-1', 'attempt-2']);
   });
 
   test('an expired sign-in that can be renewed still loads the library', async ({ page }) => {
@@ -779,6 +733,254 @@ test.describe('meshy-dcc ui', () => {
     await expect(page).toHaveURL(/panel=logs/);
     await developer.click();
     await expect(nav.getByRole('button', { name: 'Logs', exact: true })).toHaveCount(0);
+  });
+
+  test.describe('a website link waiting for confirmation', () => {
+    type Calls = { login: unknown[]; confirm: number; imports: Array<Record<string, unknown>>; dismissed: number };
+
+    /// Queue one `meshy-dcc://import` link from `region` and answer the
+    /// gateway routes the card uses. `auth` is the account status; `jobs` the
+    /// end state of each confirmed import in turn.
+    async function linkWaiting(
+      page: Page,
+      options: {
+        region?: 'global' | 'cn';
+        auth: () => Record<string, unknown>;
+        jobs?: Array<Record<string, unknown>>;
+      },
+    ): Promise<Calls> {
+      const calls: Calls = { login: [], confirm: 0, imports: [], dismissed: 0 };
+      const jobs = [...(options.jobs ?? [{ status: 'ok' }])];
+      await page.addInitScript(() => {
+        window.open = () => null;
+      });
+      await page.route('**/admin/api/pending-imports', (route) =>
+        route.fulfill({
+          json: {
+            ok: true,
+            items: calls.dismissed
+              ? []
+              : [{
+                  id: 'pend-1',
+                  request_id: 'link-req',
+                  dcc_type: 'blender',
+                  region: options.region ?? 'global',
+                  format: 'fbx',
+                  name: 'Crate',
+                  created_at_unix: 1,
+                  expires_at_unix: 4102444800,
+                  status: 'pending',
+                }],
+          },
+        }));
+      await page.route('**/admin/api/cloud/auth/status', (route) => route.fulfill({ json: options.auth() }));
+      await page.route('**/admin/api/cloud/auth/login', (route) => {
+        calls.login.push(route.request().postDataJSON());
+        return route.fulfill({
+          status: 202,
+          json: { ok: true, status: 'awaiting_browser', authorize_url: 'https://www.meshy.ai/oauth/authorize?x=1', region: options.region ?? 'global' },
+        });
+      });
+      await page.route('**/admin/api/imports/targets', (route) =>
+        route.fulfill({
+          json: {
+            protocol_version: 1,
+            instances: [{
+              instance_id: 'inst-1', instance_short: 'inst1', dcc_type: 'blender', display_name: 'Blender',
+              status: 'ready', import_supported: true, unsupported_reason: null, upgrade_command: null,
+              import_contract: { formats: ['fbx', 'glb'], accepts_animation: true, max_file_size_mb: 512, supports_project_open_options: false },
+            }],
+            installed_dccs: [],
+            install_commands: [],
+          },
+        }));
+      // Like the gateway: the first confirmation and `new_attempt` start an
+      // attempt with its own request ID, never the link's.
+      let attempts = 0;
+      await page.route('**/admin/api/pending-imports/pend-1/confirm', (route) => {
+        calls.confirm += 1;
+        if (route.request().postDataJSON()?.new_attempt || attempts === 0) attempts += 1;
+        return route.fulfill({
+          json: {
+            ok: true,
+            id: 'pend-1',
+            import_request: {
+              request_id: `attempt-${attempts}`,
+              dcc_type: 'blender',
+              ticket: 'mdt_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG',
+              format: 'fbx',
+              name: 'Crate',
+              instance_id: 'inst-1',
+            },
+          },
+        });
+      });
+      await page.route('**/admin/api/imports/import', (route) => {
+        const body = route.request().postDataJSON() as Record<string, unknown>;
+        calls.imports.push(body);
+        return route.fulfill({
+          status: 202,
+          json: { job_id: `job-${calls.imports.length}`, request_id: body.request_id, status: 'running', stage: 'downloading' },
+        });
+      });
+      await page.route('**/admin/api/imports/jobs/*', (route) => {
+        const end = jobs.length > 1 ? jobs.shift()! : jobs[0];
+        return route.fulfill({
+          json: { job_id: 'job', request_id: 'r', stage: 'done', duration_ms: 5, ...end },
+        });
+      });
+      await page.route('**/admin/api/pending-imports/pend-1/dismiss', (route) => {
+        calls.dismissed += 1;
+        return route.fulfill({ json: { ok: true } });
+      });
+      return calls;
+    }
+
+    const signedIn = (region: string, generation = 1) => ({
+      ok: true, signed_in: true, source: 'o_auth_store', region, expired: false, has_refresh_token: true, generation,
+    });
+    const signedOut = { ok: true, signed_in: false, source: 'none', expired: false, has_refresh_token: false };
+
+    test('a sign-in that ends without signing in stops the wait for the browser', async ({ page }) => {
+      let auth: Record<string, unknown> = { ...signedOut, link_pending: false, link_error: 'expired' };
+      const calls = await linkWaiting(page, { auth: () => auth });
+      await open(page, 'home');
+      const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+      // An earlier sign-in's ending does not count.
+      auth = { ...signedOut, link_pending: true };
+      await card.getByRole('button', { name: 'Connect account' }).click();
+      await expect(card).toContainText('Finish signing in in your browser.');
+      await expect(card).not.toContainText('The sign-in did not finish.');
+
+      auth = { ...signedOut, link_pending: false, link_error: 'access_denied' };
+      await expect(card).toContainText('The sign-in did not finish. Connect again to continue.');
+      await expect(card).not.toContainText('Finish signing in in your browser.');
+      await expect(card.getByRole('button', { name: 'Confirm & Import' })).toBeDisabled();
+
+      // Connecting again starts over.
+      auth = { ...signedOut, link_pending: true };
+      await card.getByRole('button', { name: 'Connect account' }).click();
+      await expect(card).toContainText('Finish signing in in your browser.');
+      await expect(card).not.toContainText('The sign-in did not finish.');
+      expect(calls.login).toHaveLength(2);
+    });
+
+    test('a signed-out computer connects the link’s region first, then imports the ticket', async ({ page }) => {
+      let auth: Record<string, unknown> = signedOut;
+      const calls = await linkWaiting(page, { region: 'cn', auth: () => auth });
+      await open(page, 'home');
+      const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+      await expect(card).toContainText('Import “Crate” into Blender, sent from meshy.cn.');
+      await expect(card).toContainText('Connect your meshy.cn account');
+      await expect(card).toContainText('Connect and confirm within 15 minutes.');
+      const confirm = card.getByRole('button', { name: 'Confirm & Import' });
+      await expect(confirm).toBeDisabled();
+      await shot(page, 'pending-import-signed-out-en');
+
+      await card.getByRole('button', { name: 'Connect account' }).click();
+      await expect(card).toContainText('Finish signing in in your browser.');
+      expect(calls.login).toEqual([{ region: 'cn' }]);
+
+      auth = signedIn('cn');
+      await expect(card.getByRole('button', { name: 'Connect account' })).toHaveCount(0);
+      await expect(confirm).toBeEnabled();
+      await confirm.click();
+      // A finished import leaves the queue, and its card goes.
+      await expect(card).toHaveCount(0);
+      expect(calls.imports).toHaveLength(1);
+      expect(calls.imports[0]).toMatchObject({ ticket: 'mdt_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG', format: 'fbx', request_id: 'attempt-1' });
+      expect(calls.imports[0]).not.toHaveProperty('url');
+      expect(calls.dismissed).toBe(1);
+    });
+
+    test('a refused sign-in, an API key and another region each ask for the right account', async ({ page }) => {
+      let auth: Record<string, unknown> = { ...signedOut, reauth_required: true, region: 'global', generation: 3 };
+      const calls = await linkWaiting(page, { auth: () => auth });
+      await open(page, 'home');
+      const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+      await expect(card).toContainText('The Meshy account sign-in has expired. Reconnect your meshy.ai account');
+      await expect(card.getByRole('button', { name: 'Reconnect account' })).toBeVisible();
+      await expect(card.getByRole('button', { name: 'Confirm & Import' })).toBeDisabled();
+
+      auth = { ok: true, signed_in: true, source: 'env_api_key', expired: false, has_refresh_token: false };
+      await page.reload();
+      await expect(card).toContainText('Meshy DCC only has an API key. Connect your meshy.ai account');
+      await expect(card.getByRole('button', { name: 'Connect account' })).toBeVisible();
+      await expect(card.getByRole('button', { name: 'Confirm & Import' })).toBeDisabled();
+
+      auth = signedIn('cn');
+      await page.reload();
+      await expect(card).toContainText('Meshy DCC is connected to a meshy.cn account, but this model was sent from meshy.ai.');
+      await card.getByRole('button', { name: 'Connect account' }).click();
+      expect(calls.login).toEqual([{ region: 'global' }]);
+      expect(calls.confirm).toBe(0);
+    });
+
+    test('another account’s ticket asks to connect it, and the retry is a new import', async ({ page }) => {
+      let auth: Record<string, unknown> = signedIn('global', 1);
+      const calls = await linkWaiting(page, {
+        auth: () => auth,
+        jobs: [
+          { status: 'error', code: 'account_mismatch', message: 'The model belongs to another Meshy account.' },
+          { status: 'ok' },
+        ],
+      });
+      await open(page, 'home');
+      const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+      await card.getByRole('button', { name: 'Confirm & Import' }).click();
+      await expect(card).toContainText('This model belongs to another Meshy account. Connect the meshy.ai account that sent it, then confirm again.');
+      await card.getByRole('button', { name: 'Connect account' }).click();
+      expect(calls.login).toEqual([{ region: 'global' }]);
+      auth = signedIn('global', 2);
+      await expect(card.getByRole('button', { name: 'Connect account' })).toHaveCount(0);
+
+      await card.getByRole('button', { name: 'Confirm & Import' }).click();
+      await expect(card).toHaveCount(0);
+      expect(calls.imports.map((body) => body.request_id)).toEqual(['attempt-1', 'attempt-2']);
+      expect(calls.dismissed).toBe(1);
+    });
+
+    test('an expired ticket sends the user back to the website', async ({ page }) => {
+      const calls = await linkWaiting(page, {
+        auth: () => signedIn('global'),
+        jobs: [{ status: 'error', code: 'ticket_expired', message: 'The import ticket has expired.', retryable: true }],
+      });
+      await open(page, 'home');
+      const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+      await card.getByRole('button', { name: 'Confirm & Import' }).click();
+      await expect(card).toContainText('This link has expired. Go back to meshy.ai and send the model again.');
+      await expect(card.getByRole('button', { name: 'Confirm & Import' })).toBeDisabled();
+      expect(calls.imports).toHaveLength(1);
+    });
+
+    test('a gateway without the account asks to connect it', async ({ page }) => {
+      // The status said signed in, but the gateway no longer has the sign-in.
+      const calls = await linkWaiting(page, { auth: () => signedIn('global') });
+      await page.route('**/admin/api/imports/import', (route) =>
+        route.fulfill({
+          status: 409,
+          json: { status: 'error', code: 'account_not_linked', message: 'not linked', retryable: false },
+        }));
+      await open(page, 'home');
+      const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+      await card.getByRole('button', { name: 'Confirm & Import' }).click();
+      await expect(card).toContainText('Meshy DCC is not connected to a Meshy account yet.');
+      await expect(card.getByRole('button', { name: 'Connect account' })).toBeVisible();
+      expect(calls.confirm).toBe(1);
+    });
+
+    for (const locale of SUPPORTED_LOCALES) {
+      test(`the card renders in ${locale}`, async ({ page }) => {
+        await linkWaiting(page, { region: 'cn', auth: () => signedOut });
+        await open(page, 'home', { locale });
+        const card = page.locator('.pd-pending-card');
+        await expect(card).toContainText('meshy.cn');
+        await expect(card).toContainText('15');
+        await expect(card).not.toContainText('product.');
+        await expect(card).not.toContainText('{');
+        if (locale !== 'en') await shot(page, `pending-import-signed-out-${locale}`);
+      });
+    }
   });
 
   for (const locale of SUPPORTED_LOCALES) {

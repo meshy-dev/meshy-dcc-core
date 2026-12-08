@@ -1387,7 +1387,7 @@ async fn run_handle_url(
     use std::io::{IsTerminal, Write};
 
     use crate::application::cloud_import::{
-        GatewayImportRequest, resolve_task_download_url, submit_and_poll_gateway_import,
+        GatewayImportRequest, GatewayImportSource, submit_and_poll_gateway_import,
     };
     use crate::application::gateway_ctrl;
     use crate::application::handle_url::{
@@ -1494,12 +1494,11 @@ async fn run_handle_url(
                 }
 
                 let label = payload.name.as_deref().unwrap_or("Meshy asset");
-                let format_hint = payload.format.as_deref().unwrap_or("auto");
                 let mut stderr = std::io::stderr().lock();
                 write!(
                     stderr,
-                    "Import '{label}' ({format_hint}) into {}? [y/N]: ",
-                    payload.dcc
+                    "Import '{label}' ({}) into {}? [y/N]: ",
+                    payload.format, payload.dcc
                 )?;
                 stderr.flush()?;
                 drop(stderr);
@@ -1517,35 +1516,19 @@ async fn run_handle_url(
                 }
             }
 
-            let resolved_url = match (payload.url, payload.task_id) {
-                (Some(url), _) => url,
-                (None, Some(task_id)) => {
-                    let fmt = payload.format.as_deref().unwrap_or("glb");
-                    resolve_task_download_url(&task_id, fmt, &payload.dcc, None).await?
-                }
-                (None, None) => unreachable!("validated by parse_meshy_dcc_url"),
-            };
-
-            let resolved_format = payload
-                .format
-                .or_else(|| {
-                    url::Url::parse(&resolved_url).ok().and_then(|u| {
-                        std::path::Path::new(u.path())
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|s| s.to_ascii_lowercase())
-                    })
-                })
-                .unwrap_or_else(|| "glb".to_string());
-
+            // The gateway redeems the ticket with this computer's Meshy
+            // sign-in. Each confirmed import is a new request: the link's ID
+            // only dedupes the confirmation queue, and reusing it would return
+            // the job of an earlier attempt (say, one refused for another
+            // account before the user connected the right one).
             submit_and_poll_gateway_import(
                 resolved_base_url,
                 GatewayImportRequest {
-                    request_id: payload.request_id,
+                    request_id: uuid::Uuid::new_v4().to_string(),
                     dcc_type: payload.dcc,
                     instance_id: payload.instance_id,
-                    url: resolved_url,
-                    format: resolved_format,
+                    source: GatewayImportSource::Ticket(payload.ticket),
+                    format: payload.format,
                     name: payload.name,
                     conflict_policy: payload.conflict_policy,
                     animation: payload.animation,
