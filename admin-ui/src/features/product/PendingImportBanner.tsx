@@ -58,12 +58,12 @@ function PendingImportCard(props: {
   const [autoLaunch, setAutoLaunch] = useState(false);
   const [phase, setPhase] = useState<ImportPhase>({ kind: 'idle' });
   const [modelFormat, setModelFormat] = useState('');
-  // The link's request ID names its first attempt. Once a job ends without
-  // changing the scene, sending again is a new attempt with its own ID. After
-  // a job that may have imported, sending again finds that job: the user
-  // checks the scene instead of importing twice.
-  const [retryRequestId, setRetryRequestId] = useState<string | null>(null);
-  const startNewAttempt = () => setRetryRequestId(crypto.randomUUID());
+  // The gateway keeps the request ID of the link's current attempt, also
+  // across a reload. Once a job ends without changing the scene, sending
+  // again starts a new attempt. After a job that may have imported, sending
+  // again finds that job: the user checks the scene instead of importing twice.
+  const [newAttemptNext, setNewAttemptNext] = useState(false);
+  const startNewAttempt = () => setNewAttemptNext(true);
   const endAttempt = (job: ImportJobStatus) => {
     const checkScene = SCENE_MAY_HAVE_CHANGED.has(job.code ?? '');
     if (!checkScene) startNewAttempt();
@@ -93,7 +93,7 @@ function PendingImportCard(props: {
   const assetLabel = item.name || item.task_id || t('product.pendingImport.unnamedAsset');
   const formatLabel = (needsFormat ? 'zip' : item.format || 'glb').toUpperCase();
 
-  async function runImport(overrides?: { instanceId?: string; autoLaunchConfirmed?: boolean; requestId?: string }) {
+  async function runImport(overrides?: { instanceId?: string; autoLaunchConfirmed?: boolean; newAttempt?: boolean }) {
     setPhase({ kind: 'running', stage: t('product.pendingImport.stage.preparing') });
     try {
       const effectiveInstanceId = overrides?.instanceId ?? (selectedInstance || undefined);
@@ -105,12 +105,11 @@ function PendingImportCard(props: {
         conflict_policy: showConflictPolicy ? conflictPolicy : undefined,
         auto_launch_confirmed: effectiveAutoLaunch,
         format: needsFormat ? chosenFormat : undefined,
+        new_attempt: overrides?.newAttempt ?? newAttemptNext,
       });
+      setNewAttemptNext(false);
 
-      const requestId = overrides?.requestId ?? retryRequestId;
-      const submission = await submitImport(
-        requestId ? { ...confirmed.import_request, request_id: requestId } : confirmed.import_request,
-      );
+      const submission = await submitImport(confirmed.import_request);
       if ('conflict' in submission) {
         const { conflict } = submission;
         if (conflict.code === 'ambiguous_instance' && conflict.candidates && conflict.candidates.length > 0) {
@@ -402,12 +401,8 @@ function PendingImportCard(props: {
               type="button"
               className="pd-btn sm secondary"
               disabled={busy}
-              onClick={() => {
-                // The user saw the asset is missing: a new attempt.
-                const requestId = crypto.randomUUID();
-                setRetryRequestId(requestId);
-                void runImport({ requestId });
-              }}
+              // The user saw the asset is missing: a new attempt.
+              onClick={() => void runImport({ newAttempt: true })}
             >
               {t('product.pendingImport.importAgain', { app: dccLabel })}
             </button>

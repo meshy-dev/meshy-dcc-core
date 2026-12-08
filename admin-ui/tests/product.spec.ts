@@ -21,7 +21,8 @@ async function open(page: Page, panel: string, options: { locale?: string; start
 }
 
 /// One `meshy-dcc://import` link waiting for confirmation, one Blender that
-/// can import, and the confirmation the gateway answers for the link.
+/// can import, and the confirmation the gateway answers for the link. Like
+/// the gateway, the mock keeps the request ID of the link's current attempt.
 async function mockLinkImport(
   page: Page,
   link: { url: string; format?: string },
@@ -35,15 +36,21 @@ async function mockLinkImport(
   await page.route('**/admin/api/pending-imports', (route) => route.fulfill({ json: { ok: true, items: [item] } }));
   await page.route('**/admin/api/pending-imports/link-item/dismiss', (route) =>
     route.fulfill({ json: { ok: true, item: { ...item, status: 'dismissed' } } }));
+  let attempts = 1;
+  let requestId = 'link-req';
   await page.route('**/admin/api/pending-imports/link-item/confirm', (route) => {
     const body = route.request().postDataJSON() ?? {};
     confirms.push(body);
+    if (body.new_attempt) {
+      attempts += 1;
+      requestId = `link-req-${attempts}`;
+    }
     return route.fulfill({
       json: {
         ok: true,
         id: 'link-item',
         import_request: {
-          request_id: 'link-req', dcc_type: 'blender', url: link.url, format: body.format ?? link.format ?? 'glb',
+          request_id: requestId, dcc_type: 'blender', url: link.url, format: body.format ?? link.format ?? 'glb',
           conflict_policy: 'ask', instance_id: body.instance_id,
         },
       },
@@ -502,6 +509,50 @@ test.describe('meshy-dcc ui', () => {
       expect(submitted[1]).not.toBe('link-req');
     });
   }
+
+  test('a reloaded page finds the retry it started instead of sending another', async ({ page }) => {
+    const submitted: string[] = [];
+    let retryPolls = 0;
+    await mockLinkImport(page, { format: 'glb', url: 'https://assets.meshy.ai/models/1/hero.glb' });
+    await page.route('**/admin/api/imports/import', (route) => {
+      const body = route.request().postDataJSON();
+      submitted.push(body.request_id);
+      return route.fulfill({
+        status: 202,
+        json: {
+          job_id: body.request_id === 'link-req' ? 'job-1' : 'job-retry', request_id: body.request_id,
+          status: 'running', stage: 'downloading',
+        },
+      });
+    });
+    await page.route('**/admin/api/imports/jobs/job-1', (route) =>
+      route.fulfill({
+        json: {
+          job_id: 'job-1', request_id: 'link-req', status: 'error', stage: 'importing', duration_ms: 5,
+          code: 'outcome_unknown', message: 'Blender did not answer in time.',
+        },
+      }));
+    await page.route('**/admin/api/imports/jobs/job-retry', (route) => {
+      retryPolls += 1;
+      return route.fulfill({
+        json: { job_id: 'job-retry', request_id: submitted[1], status: 'running', stage: 'downloading', duration_ms: 5 },
+      });
+    });
+
+    await open(page, 'home');
+    const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+    await card.getByRole('button', { name: 'Confirm & Import' }).click();
+    await card.getByRole('button', { name: 'Not in Blender? Import again' }).click();
+    await expect.poll(() => retryPolls).toBeGreaterThan(0);
+
+    await page.reload();
+    await card.getByRole('button', { name: 'Confirm & Import' }).click();
+    await expect.poll(() => submitted.length).toBe(3);
+    expect(submitted[0]).toBe('link-req');
+    expect(submitted[1]).not.toBe('link-req');
+    expect(submitted[2]).toBe(submitted[1]);
+    await expect(card.getByText('Check the scene before importing it again.', { exact: false })).toHaveCount(0);
+  });
 
   test('a .zip link without a model format asks for one', async ({ page }) => {
     const confirms: Array<Record<string, unknown>> = [];

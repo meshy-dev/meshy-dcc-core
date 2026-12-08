@@ -595,6 +595,51 @@ mod tests {
         }
     }
 
+    /// A new attempt gives the link a new request ID, which later
+    /// confirmations (a reloaded page) return.
+    #[tokio::test]
+    async fn a_new_attempt_keeps_its_request_id_for_later_confirmations() {
+        let dir = tempfile::tempdir().unwrap();
+        let router = build_admin_router(enabled_admin_state(dir.path()));
+        let (status, created) = send_json(
+            router.clone(),
+            local_peer(),
+            Method::POST,
+            "/api/pending-imports",
+            Some(json!({
+                "request_id": "link-1",
+                "dcc_type": "blender",
+                "format": "glb",
+                "url": "https://assets.meshy.ai/models/task-9/hero.glb",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let uri = format!(
+            "/api/pending-imports/{}/confirm",
+            created["item"]["id"].as_str().unwrap()
+        );
+        let confirm =
+            |body: Value| send_json(router.clone(), local_peer(), Method::POST, &uri, Some(body));
+        let request_id = |answer: &Value| {
+            answer["import_request"]["request_id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        let (_, first) = confirm(json!({})).await;
+        assert_eq!(request_id(&first), "link-1");
+        let (status, retried) = confirm(json!({"new_attempt": true})).await;
+        assert_eq!(status, StatusCode::OK, "{retried}");
+        let retry = request_id(&retried);
+        assert_ne!(retry, "link-1");
+        let (_, again) = confirm(json!({})).await;
+        assert_eq!(request_id(&again), retry, "a reloaded page finds the retry");
+        let (_, another) = confirm(json!({"new_attempt": true})).await;
+        assert_ne!(request_id(&another), retry);
+    }
+
     /// A `.zip` holds one model and does not say which format: a link that
     /// names none is confirmed with the format the user chose.
     #[tokio::test]

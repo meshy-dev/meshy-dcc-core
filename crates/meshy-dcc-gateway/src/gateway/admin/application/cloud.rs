@@ -379,6 +379,16 @@ impl PendingImportStore {
         item.status = status;
         Some(item.clone())
     }
+
+    /// Give `id` a new request ID for a new import attempt. Later
+    /// confirmations return it, so a reloaded page finds that attempt's job.
+    pub(crate) fn start_new_attempt(&self, id: &str) -> Option<String> {
+        let mut guard = self.items.lock();
+        prune_expired(&mut guard, now_unix_secs());
+        let item = guard.iter_mut().find(|item| item.id == id)?;
+        item.request_id = uuid::Uuid::new_v4().to_string();
+        Some(item.request_id.clone())
+    }
 }
 
 fn prune_expired(items: &mut VecDeque<PendingImportItem>, now: u64) {
@@ -838,6 +848,10 @@ pub struct ConfirmPendingImportBody {
     /// Model format the user chose for a link that does not name one.
     #[serde(default)]
     pub format: Option<String>,
+    /// Start a new import attempt: the link's last one ended without
+    /// importing, or the user checked that it did not.
+    #[serde(default)]
+    pub new_attempt: Option<bool>,
 }
 
 /// `POST /admin/api/pending-imports/{id}/confirm`
@@ -960,6 +974,19 @@ pub async fn handle_pending_imports_confirm(
         .filter(|s| !s.is_empty())
         .or(item.instance_id.clone());
 
+    let request_id = if body.new_attempt.unwrap_or(false) {
+        let Some(request_id) = state.pending_imports.start_new_attempt(&id) else {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "pending_import_not_found",
+                format!("pending import '{id}' was not found or has expired"),
+            );
+        };
+        request_id
+    } else {
+        item.request_id.clone()
+    };
+
     if body.mark_confirmed.unwrap_or(false) {
         let _ = state
             .pending_imports
@@ -967,7 +994,7 @@ pub async fn handle_pending_imports_confirm(
     }
 
     let mut import_request = serde_json::Map::new();
-    import_request.insert("request_id".into(), json!(item.request_id));
+    import_request.insert("request_id".into(), json!(request_id));
     import_request.insert("dcc_type".into(), json!(item.dcc_type));
     import_request.insert("url".into(), json!(resolved_url));
     import_request.insert("format".into(), json!(format));

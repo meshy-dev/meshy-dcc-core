@@ -667,6 +667,7 @@ export function useConfirmPendingImport() {
       auto_launch_confirmed?: boolean;
       mark_confirmed?: boolean;
       format?: string;
+      new_attempt?: boolean;
     }) =>
       postJson<{ ok: boolean; id: string; import_request: ImportPayload }>(
         `/pending-imports/${encodeURIComponent(body.id)}/confirm`,
@@ -676,6 +677,7 @@ export function useConfirmPendingImport() {
           auto_launch_confirmed: body.auto_launch_confirmed,
           mark_confirmed: body.mark_confirmed,
           format: body.format,
+          new_attempt: body.new_attempt || undefined,
         },
         30_000,
       ),
