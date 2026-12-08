@@ -217,7 +217,7 @@ fn start_request(host: &str, port: u16, before: &Running) -> GatewayDaemonStartR
 }
 
 async fn admin_health(host: &str, port: u16) -> Option<Value> {
-    let client = reqwest::Client::builder()
+    let client = meshy_dcc_gateway_ensure::local_client_builder()
         .timeout(PROBE_TIMEOUT)
         .build()
         .ok()?;

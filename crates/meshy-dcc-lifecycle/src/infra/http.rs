@@ -36,10 +36,10 @@ impl HttpGateway {
     #[must_use]
     pub fn with_timeout(timeout: Duration) -> Self {
         Self {
-            client: reqwest::Client::builder()
+            client: meshy_dcc_gateway_ensure::local_client_builder()
                 .timeout(timeout)
                 .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+                .unwrap_or_else(|_| meshy_dcc_gateway_ensure::local_client()),
         }
     }
 

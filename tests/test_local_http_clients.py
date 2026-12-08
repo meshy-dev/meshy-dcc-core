@@ -1,0 +1,81 @@
+"""Clients for this computer never go through a proxy.
+
+`HTTP_PROXY` and `HTTPS_PROXY` apply to every reqwest client that does not
+opt out, `127.0.0.1` included when `NO_PROXY` does not list it. Requests to
+the gateway, DCC instances and their health endpoints therefore use
+`meshy_dcc_gateway_ensure::local_client_builder()` (or `local_client()`),
+which never uses a proxy. Only clients for remote services build their own.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+import re
+
+_ROOT = Path(__file__).resolve().parents[1]
+_CONSTRUCTION = re.compile(
+    r"\b(?:reqwest::)?(?:blocking::)?Client::(?:builder|new)\(\)|\breqwest::(?:blocking::)?get\("
+)
+# An inline test module; by convention it ends the file.
+_TEST_MODULE = re.compile(
+    r"^#\[cfg\(test\)\]\s*\n(?:#\[[^\n]*\]\s*\n)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{",
+    re.MULTILINE,
+)
+# Production files that build reqwest clients themselves, and how many.
+_OWN_CLIENTS = {
+    # The builder every client for this computer starts from.
+    "crates/meshy-dcc-gateway-ensure/src/lib.rs": 1,
+    # Meshy's OAuth, Hosted MCP and CDN, with the user's proxy settings.
+    "crates/meshy-dcc-cloud/src/asset.rs": 1,
+    "crates/meshy-dcc-cloud/src/oauth.rs": 1,
+    # Release, catalog and component downloads.
+    "crates/meshy-dcc-updater/src/lib.rs": 1,
+    "crates/meshy-dcc-lifecycle/src/application/install.rs": 1,
+    "crates/meshy-dcc-lifecycle/src/application/install/catalog.rs": 1,
+    "crates/meshy-dcc-gateway/src/gateway/update_manifest.rs": 1,
+    "crates/meshy-dcc/src/application/components.rs": 1,
+    # Marketplace sources and their catalog.
+    "crates/meshy-dcc-marketplace/src/service.rs": 1,
+    "crates/meshy-dcc-gateway/src/gateway/native_resources/catalog.rs": 1,
+    # Usage telemetry and bug reports.
+    "crates/meshy-dcc-gateway/src/gateway/telemetry.rs": 1,
+    "crates/meshy-dcc/src/application/report.rs": 1,
+    # Webhooks and capture replays go where the user configures them.
+    "crates/meshy-dcc-server/src/event_webhooks.rs": 1,
+    "crates/meshy-dcc-server/src/capture.rs": 1,
+}
+
+
+def _production_text(path: Path) -> str:
+    text = path.read_text(encoding="utf-8")
+    test_module = _TEST_MODULE.search(text)
+    return text[: test_module.start()] if test_module else text
+
+
+def _client_constructions() -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for path in sorted(_ROOT.glob("crates/*/src/**/*.rs")):
+        rel = path.relative_to(_ROOT).as_posix()
+        if path.name.endswith("tests.rs") or path.name == "testing.rs" or "/tests/" in rel:
+            continue
+        found = len(_CONSTRUCTION.findall(_production_text(path)))
+        if found:
+            counts[rel] = found
+    return counts
+
+
+def test_only_remote_clients_are_built_without_the_local_builder() -> None:
+    found = _client_constructions()
+    unexpected = {path: n for path, n in found.items() if _OWN_CLIENTS.get(path) != n}
+    missing = sorted(set(_OWN_CLIENTS) - set(found))
+    assert not unexpected and not missing, (
+        "Build clients for this computer (the gateway, DCC instances) with "
+        "meshy_dcc_gateway_ensure::local_client_builder(), which never uses a proxy. "
+        "A client for a remote service goes in _OWN_CLIENTS with the reason. "
+        f"Unexpected: {unexpected}; listed but gone: {missing}"
+    )
+
+
+def test_the_local_builder_never_uses_a_proxy() -> None:
+    source = (_ROOT / "crates/meshy-dcc-gateway-ensure/src/lib.rs").read_text(encoding="utf-8")
+    assert "pub fn local_client_builder() -> reqwest::ClientBuilder {\n    reqwest::Client::builder().no_proxy()\n}" in source

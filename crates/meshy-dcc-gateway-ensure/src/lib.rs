@@ -4,6 +4,7 @@
 //! `meshy-dcc` and `meshy-dcc-sidecar`:
 //!
 //! - Health check probes (`/health` endpoint)
+//! - HTTP clients for this computer that never use a proxy
 //! - File-based launch lock with stale reclaim
 //! - Detached process spawn (cross-platform)
 //! - Gateway-ready polling
@@ -139,6 +140,30 @@ pub struct GatewayReadyDiagnostics<'a> {
     pub remote_port: Option<u16>,
 }
 
+// ── Clients for this computer ──────────────────────────────────────────────
+
+/// A builder for HTTP clients whose requests stay on this computer: the
+/// gateway, DCC instances and their health endpoints. It never uses a proxy,
+/// which `HTTP_PROXY` and `HTTPS_PROXY` would otherwise apply to `127.0.0.1`
+/// too when `NO_PROXY` does not list it. Clients for remote services keep
+/// their own proxy settings.
+#[must_use]
+pub fn local_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().no_proxy()
+}
+
+/// [`local_client_builder`] with reqwest's defaults otherwise.
+///
+/// # Panics
+///
+/// Like `reqwest::Client::new`, when the TLS backend cannot start.
+#[must_use]
+pub fn local_client() -> reqwest::Client {
+    local_client_builder()
+        .build()
+        .expect("an HTTP client for this computer should build")
+}
+
 // ── Health check ───────────────────────────────────────────────────────────
 
 /// Check whether the gateway `/health` endpoint responds successfully.
@@ -150,7 +175,7 @@ pub async fn gateway_health_ok(host: &str, port: u16) -> bool {
 /// with a caller-specified timeout.
 pub async fn gateway_health_ok_with_timeout(host: &str, port: u16, timeout: Duration) -> bool {
     let url = format!("http://{host}:{port}/health");
-    let client = match reqwest::Client::builder().timeout(timeout).build() {
+    let client = match local_client_builder().timeout(timeout).build() {
         Ok(c) => c,
         Err(_) => return false,
     };

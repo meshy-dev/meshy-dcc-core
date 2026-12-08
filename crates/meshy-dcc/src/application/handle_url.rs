@@ -413,10 +413,9 @@ pub async fn discover_runtime_gateway_url(data_dir: &Path) -> Option<String> {
 }
 
 async fn gateway_answers_health(base_url: &str) -> bool {
-    let Ok(http) = reqwest::Client::builder()
+    let Ok(http) = meshy_dcc_gateway_ensure::local_client_builder()
         .timeout(std::time::Duration::from_secs(3))
         .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
         .build()
     else {
         return false;
@@ -480,10 +479,9 @@ pub async fn enqueue_pending_import(
     gateway_base_url: &str,
     payload: &ImportUriPayload,
 ) -> anyhow::Result<String> {
-    let http = reqwest::Client::builder()
+    let http = meshy_dcc_gateway_ensure::local_client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
         .build()?;
     let endpoint = format!(
         "{}/admin/api/pending-imports",

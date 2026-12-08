@@ -130,7 +130,7 @@ impl HttpRegistrationClient {
             .map_err(|err| RegistrationClientError::InvalidBaseUrl(err.to_string()))?;
         Ok(Self {
             base_url,
-            http: reqwest::Client::new(),
+            http: meshy_dcc_gateway_ensure::local_client(),
             retry: RegistrationRetryPolicy::default(),
         })
     }

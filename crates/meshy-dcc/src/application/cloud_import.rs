@@ -212,9 +212,8 @@ pub async fn submit_and_poll_gateway_import(
 ) -> anyhow::Result<Value> {
     // The gateway is on this computer: never send the request (and the ticket
     // or signed URL in it) through a proxy.
-    let http = reqwest::Client::builder()
+    let http = meshy_dcc_gateway_ensure::local_client_builder()
         .timeout(Duration::from_secs(30))
-        .no_proxy()
         .build()?;
     let trimmed = base_url.trim_end_matches('/');
     let import_url = format!("{trimmed}{GATEWAY_IMPORTS_PATH}/import");

@@ -53,7 +53,7 @@ pub(crate) async fn run(base_url: &str, action: TelemetryAction) -> anyhow::Resu
                 "{}/admin/api/telemetry/preview",
                 base_url.trim_end_matches('/')
             );
-            let response = reqwest::Client::builder()
+            let response = meshy_dcc_gateway_ensure::local_client_builder()
                 .timeout(Duration::from_secs(20))
                 .build()?
                 .get(&url)
