@@ -117,7 +117,7 @@ def test_application_ready_requires_readyz_ok_and_ignores_stale_liveness(monkeyp
             return _JsonResp({"ok": False})
         return _Resp()
 
-    monkeypatch.setattr(gg, "urlopen", _urlopen)
+    monkeypatch.setattr(gg, "urlopen_local", _urlopen)
 
     assert gg._is_application_ready("127.0.0.1", 19765, timeout=0.1) is False
     assert calls == ["http://127.0.0.1:19765/v1/readyz"]
@@ -134,7 +134,7 @@ def test_application_ready_uses_health_only_for_explicit_legacy_404(monkeypatch)
             return response
         return _Resp()
 
-    monkeypatch.setattr(gg, "urlopen", _urlopen)
+    monkeypatch.setattr(gg, "urlopen_local", _urlopen)
 
     assert gg._is_application_ready("127.0.0.1", 19765, timeout=0.1) is True
     assert calls == [
@@ -150,7 +150,7 @@ def test_application_ready_transport_failure_does_not_fallback_to_health(monkeyp
         calls.append(url)
         raise OSError("service-dead")
 
-    monkeypatch.setattr(gg, "urlopen", _urlopen)
+    monkeypatch.setattr(gg, "urlopen_local", _urlopen)
     monkeypatch.setattr(gg, "_is_healthy", lambda *_a, **_k: pytest.fail("transport failure must not use stale health"))
 
     assert gg._is_application_ready("127.0.0.1", 19765, timeout=0.1) is False
@@ -158,7 +158,7 @@ def test_application_ready_transport_failure_does_not_fallback_to_health(monkeyp
 
 
 def test_application_ready_rejects_empty_success_body(monkeypatch):
-    monkeypatch.setattr(gg, "urlopen", lambda *_args, **_kwargs: _EmptyResp())
+    monkeypatch.setattr(gg, "urlopen_local", lambda *_args, **_kwargs: _EmptyResp())
 
     assert gg._is_application_ready("127.0.0.1", 19765, timeout=0.1) is False
 
@@ -199,13 +199,13 @@ def test_is_healthy_treats_malformed_http_response_as_unhealthy(monkeypatch):
     def _raise_bad_status_line(*_args, **_kwargs):
         raise BadStatusLine("GET /health HTTP/1.1")
 
-    monkeypatch.setattr(gg, "urlopen", _raise_bad_status_line)
+    monkeypatch.setattr(gg, "urlopen_local", _raise_bad_status_line)
 
     assert gg._is_healthy("127.0.0.1", 19765, timeout=0.5) is False
 
 
 def test_ensure_gateway_daemon_reports_existing_health(monkeypatch):
-    monkeypatch.setattr(gg, "urlopen", lambda *args, **kwargs: _Resp())
+    monkeypatch.setattr(gg, "urlopen_local", lambda *args, **kwargs: _Resp())
     result = gg.ensure_gateway_daemon(
         gateway_host="127.0.0.1",
         gateway_port=19765,
@@ -529,7 +529,7 @@ def test_ensure_gateway_daemon_ignores_probes_from_foreign_threads(tmp_path, mon
 
 
 def test_ensure_gateway_daemon_spawn_failure_returns_embedded_fallback_reason(monkeypatch, tmp_path):
-    monkeypatch.setattr(gg, "urlopen", lambda *_a, **_k: (_ for _ in ()).throw(OSError("down")))
+    monkeypatch.setattr(gg, "urlopen_local", lambda *_a, **_k: (_ for _ in ()).throw(OSError("down")))
 
     monkeypatch.setattr(
         gg,
@@ -550,7 +550,7 @@ def test_ensure_gateway_daemon_spawn_failure_returns_embedded_fallback_reason(mo
 
 def test_ensure_gateway_daemon_waits_when_launch_lock_exists(tmp_path, monkeypatch):
     (tmp_path / "gateway-launch.lock").write_text("busy", encoding="utf-8")
-    monkeypatch.setattr(gg, "urlopen", lambda *_a, **_k: (_ for _ in ()).throw(OSError("down")))
+    monkeypatch.setattr(gg, "urlopen_local", lambda *_a, **_k: (_ for _ in ()).throw(OSError("down")))
     monkeypatch.setattr(
         gg,
         "launch_detached",
@@ -599,7 +599,7 @@ def test_ensure_gateway_daemon_lock_loser_succeeds_when_gateway_becomes_healthy(
 def test_ensure_gateway_daemon_respects_ensure_timeout_env_var(tmp_path, monkeypatch):
     """MESHY_DCC_GATEWAY_ENSURE_TIMEOUT_SECS overrides the default timeout."""
     (tmp_path / "gateway-launch.lock").write_text("busy", encoding="utf-8")
-    monkeypatch.setattr(gg, "urlopen", lambda *_a, **_k: (_ for _ in ()).throw(OSError("down")))
+    monkeypatch.setattr(gg, "urlopen_local", lambda *_a, **_k: (_ for _ in ()).throw(OSError("down")))
     monkeypatch.setattr(
         gg,
         "launch_detached",
@@ -1136,7 +1136,7 @@ def test_ensure_gateway_daemon_spawn_includes_persist_flags(tmp_path, monkeypatc
 
 
 def test_launch_gateway_daemon_is_alias(monkeypatch):
-    monkeypatch.setattr(gg, "urlopen", lambda *args, **kwargs: _Resp())
+    monkeypatch.setattr(gg, "urlopen_local", lambda *args, **kwargs: _Resp())
     result = gg.launch_gateway_daemon(
         gateway_host="127.0.0.1",
         gateway_port=19765,
@@ -1540,7 +1540,7 @@ def test_read_gateway_version_from_admin_health(monkeypatch):
         assert req == "http://127.0.0.1:19765/admin/api/health"
         return _JsonResp({"gateway": {"current": {"version": "0.18.20"}}})
 
-    monkeypatch.setattr(gg, "urlopen", _urlopen)
+    monkeypatch.setattr(gg, "urlopen_local", _urlopen)
 
     assert gg._read_gateway_version_from_admin_health("127.0.0.1", 19765) == "0.18.20"
 
@@ -1602,7 +1602,7 @@ def test_wait_managed_gateway_ready_accepts_owned_same_version(monkeypatch, tmp_
 
 def test_ensure_gateway_daemon_skips_takeover_when_gateway_newer(monkeypatch, tmp_path):
     """P0-3: No takeover when running gateway version is same or newer."""
-    monkeypatch.setattr(gg, "urlopen", lambda *args, **kwargs: _Resp())
+    monkeypatch.setattr(gg, "urlopen_local", lambda *args, **kwargs: _Resp())
     monkeypatch.setenv("MESHY_DCC_CORE_VERSION", "0.18.15")
 
     # Pre-populate registry with a same-version sentinel.
@@ -1777,7 +1777,7 @@ def test_watchdog_immediate_retry_on_guardian_death(monkeypatch, runtime_control
 
 def test_ensure_gateway_daemon_handles_version_takeover_health(monkeypatch, tmp_path):
     """P0-3: ensure_gateway_daemon returns already_healthy when takeover not needed."""
-    monkeypatch.setattr(gg, "urlopen", lambda *args, **kwargs: _Resp())
+    monkeypatch.setattr(gg, "urlopen_local", lambda *args, **kwargs: _Resp())
     monkeypatch.setattr(gg, "_get_core_version", lambda: "0.18.15")
     monkeypatch.setattr(gg, "_read_gateway_version_from_registry", lambda *a, **k: "1.0.0")  # gateway newer
 

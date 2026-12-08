@@ -262,7 +262,7 @@
     }
   },
   {
-    "case": "import/missing-url",
+    "case": "import/missing-source",
     "method": "POST",
     "path": "/import",
     "request": {
@@ -272,8 +272,8 @@
     "status": 400,
     "response": {
       "status": "error",
-      "code": "missing_url",
-      "message": "url is required",
+      "code": "missing_source",
+      "message": "ticket or url is required",
       "retryable": false
     }
   },
@@ -1016,7 +1016,10 @@
       "instance_id": "11111111-1111-4111-8111-111111111111",
       "code": "download_failed",
       "message": "asset download failed: CDN returned HTTP 404 Not Found",
-      "retryable": true
+      "retryable": true,
+      "details": {
+        "stage": "fetch"
+      }
     }
   },
   {

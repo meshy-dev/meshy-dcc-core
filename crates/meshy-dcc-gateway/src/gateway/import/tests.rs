@@ -193,14 +193,26 @@ mod admin_surface {
         let admin = AdminState::new(gs.clone());
         let jobs = admin.imports().jobs().clone();
         let pending = admin.pending_imports.clone();
+        let account = admin.account.clone();
         let app = build_gateway_router_with_admin(gs, Some(admin), "/admin");
+        assert_eq!(assert_activity_parity(&app, false).await["state"], "idle");
+
+        // A sign-in waiting for the browser keeps the callback listener up.
+        account
+            .start_link(meshy_dcc_cloud::Region::Global)
+            .await
+            .unwrap();
+        assert_eq!(assert_activity_parity(&app, false).await["state"], "busy");
+        account.cancel_link();
         assert_eq!(assert_activity_parity(&app, false).await["state"], "idle");
 
         let request = ValidatedImportRequest {
             request_id: "request-fixture".into(),
             dcc_type: "blender".into(),
             instance_id: None,
-            url: "https://assets.meshy.ai/models/1/crate.glb".into(),
+            source: crate::gateway::import::AssetSource::Url(
+                "https://assets.meshy.ai/models/1/crate.glb".into(),
+            ),
             format: "glb".into(),
             name: None,
             animation: None,
@@ -222,9 +234,9 @@ mod admin_surface {
             .enqueue(EnqueuePendingImportBody {
                 request_id: None,
                 dcc_type: "blender".into(),
+                ticket: Some("mdt_BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSY".into()),
+                region: Some("global".into()),
                 format: Some("glb".into()),
-                url: Some("https://assets.meshy.ai/models/1/crate.glb".into()),
-                task_id: None,
                 name: None,
                 instance_id: None,
                 conflict_policy: None,
@@ -244,17 +256,19 @@ mod admin_surface {
             handle_pending_imports_confirm,
         };
         use crate::gateway::import::jobs::{Admission, JobRecord};
-        use crate::gateway::import::types::ValidatedImportRequest;
+        use crate::gateway::import::types::{AssetSource, ImportTicket, ValidatedImportRequest};
 
-        fn enqueue(admin: &AdminState, request_id: &str, url: &str) -> String {
+        const TICKET: &str = "mdt_BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSY";
+
+        fn enqueue(admin: &AdminState, request_id: &str) -> String {
             admin
                 .pending_imports
                 .enqueue(EnqueuePendingImportBody {
                     request_id: Some(request_id.into()),
                     dcc_type: "blender".into(),
-                    format: None,
-                    url: Some(url.into()),
-                    task_id: None,
+                    ticket: Some(TICKET.into()),
+                    region: Some("global".into()),
+                    format: Some("glb".into()),
                     name: None,
                     instance_id: None,
                     conflict_policy: None,
@@ -284,7 +298,7 @@ mod admin_surface {
                 request_id: text("request_id").unwrap(),
                 dcc_type: "blender".into(),
                 instance_id: text("instance_id"),
-                url: text("url").unwrap(),
+                source: AssetSource::Ticket(ImportTicket::new(text("ticket").unwrap())),
                 format: text("format").unwrap(),
                 name: None,
                 animation: None,
@@ -301,16 +315,23 @@ mod admin_surface {
         }
 
         fn body(
-            format: Option<&str>,
+            policy: Option<&str>,
             instance: Option<&str>,
             new_attempt: bool,
         ) -> ConfirmPendingImportBody {
             ConfirmPendingImportBody {
-                format: format.map(Into::into),
+                conflict_policy: policy.map(Into::into),
                 instance_id: instance.map(Into::into),
                 new_attempt: Some(new_attempt),
                 ..Default::default()
             }
+        }
+
+        fn request_id(confirmed: &Value) -> String {
+            confirmed["import_request"]["request_id"]
+                .as_str()
+                .unwrap()
+                .to_string()
         }
 
         /// A reloaded page shows the link's default choices again. Confirming
@@ -320,42 +341,38 @@ mod admin_surface {
         async fn confirming_a_link_again_names_the_job_its_attempt_started() {
             let dir = tempfile::tempdir().unwrap();
             let admin = AdminState::new(gateway_state(dir.path()));
-            let id = enqueue(
-                &admin,
-                "send-42",
-                "https://assets.meshy.ai/models/1/crate.zip",
-            );
+            let id = enqueue(&admin, "send-42");
 
-            // The first attempt's GLB job failed; the user retries with FBX.
-            let first = confirm(&admin, &id, body(Some("glb"), None, false)).await;
+            // The first attempt's job failed; the user retries with another
+            // policy.
+            let first = confirm(&admin, &id, body(Some("ask"), None, false)).await;
             assert!(first.get("job_id").is_none(), "{first}");
-            let retry = confirm(&admin, &id, body(Some("fbx"), None, true)).await;
+            let retry = confirm(&admin, &id, body(Some("import_resource"), None, true)).await;
             assert!(retry.get("job_id").is_none(), "{retry}");
-            assert_eq!(retry["import_request"]["format"], "fbx");
+            assert_eq!(
+                retry["import_request"]["conflict_policy"],
+                "import_resource"
+            );
             let job_id = admit(&admin, &retry);
 
-            // The reloaded page confirms with its default GLB.
-            let reloaded = confirm(&admin, &id, body(Some("glb"), None, false)).await;
+            // The reloaded page confirms with its default policy.
+            let reloaded = confirm(&admin, &id, body(Some("ask"), None, false)).await;
             assert_eq!(reloaded["job_id"], job_id.as_str(), "{reloaded}");
-            assert_eq!(
-                reloaded["import_request"]["request_id"],
-                retry["import_request"]["request_id"]
-            );
-            let next = confirm(&admin, &id, body(Some("glb"), None, true)).await;
+            assert_eq!(request_id(&reloaded), request_id(&retry));
+            let next = confirm(&admin, &id, body(Some("ask"), None, true)).await;
             assert!(next.get("job_id").is_none(), "{next}");
         }
 
-        /// Reopening a link whose card finished makes a new card with the
-        /// link's request ID. That card does not follow the finished card's
-        /// job: its request goes through submission, which refuses the ID for
-        /// another instance instead of reporting the earlier import.
+        /// A link's import never runs under the link's own request ID, so a
+        /// card of a reopened link neither follows nor collides with the job
+        /// of an earlier card: its first confirmation starts its own attempt.
         #[tokio::test]
-        async fn a_reopened_link_does_not_follow_the_job_of_an_earlier_card() {
+        async fn a_reopened_link_starts_its_own_attempt() {
             let dir = tempfile::tempdir().unwrap();
             let admin = AdminState::new(gateway_state(dir.path()));
-            let url = "https://assets.meshy.ai/models/1/crate.glb";
-            let first_card = enqueue(&admin, "send-7", url);
+            let first_card = enqueue(&admin, "send-7");
             let first = confirm(&admin, &first_card, body(None, Some("aaaa1111"), false)).await;
+            assert_ne!(request_id(&first), "send-7");
             let job_id = admit(&admin, &first);
             let again = confirm(&admin, &first_card, body(None, Some("aaaa1111"), false)).await;
             assert_eq!(again["job_id"], job_id.as_str(), "{again}");
@@ -363,25 +380,15 @@ mod admin_surface {
                 .pending_imports
                 .set_status(&first_card, PendingImportStatus::Dismissed);
 
-            let second_card = enqueue(&admin, "send-7", url);
+            let second_card = enqueue(&admin, "send-7");
             assert_ne!(second_card, first_card);
             let reopened = confirm(&admin, &second_card, body(None, Some("bbbb2222"), false)).await;
             assert!(reopened.get("job_id").is_none(), "{reopened}");
-            assert_eq!(reopened["import_request"]["request_id"], "send-7");
-            let refused = admin
-                .imports()
-                .submit(&reopened["import_request"], "/admin/api/imports")
-                .await
-                .unwrap_err();
-            assert_eq!(refused.body.code, "request_id_conflict");
-
-            // A new attempt of the second card has a fresh request ID, which
-            // that card owns.
-            let retry = confirm(&admin, &second_card, body(None, Some("bbbb2222"), true)).await;
-            assert_ne!(retry["import_request"]["request_id"], "send-7");
-            let retry_job = admit(&admin, &retry);
+            assert_ne!(request_id(&reopened), "send-7");
+            assert_ne!(request_id(&reopened), request_id(&first));
+            let own_job = admit(&admin, &reopened);
             let followed = confirm(&admin, &second_card, body(None, None, false)).await;
-            assert_eq!(followed["job_id"], retry_job.as_str(), "{followed}");
+            assert_eq!(followed["job_id"], own_job.as_str(), "{followed}");
         }
     }
 

@@ -430,7 +430,7 @@ async fn probe_relay_candidate(
 }
 
 fn build_backend_http_client() -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
+    meshy_dcc_gateway_ensure::local_client_builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(30))
         // Registered HTTP backends are untrusted; fail closed on redirects.
@@ -518,7 +518,7 @@ pub(crate) async fn start_gateway_tasks(
     // (currently 60 s), which correctly keeps the stream alive through
     // normal server-side SSE keep-alive heartbeats while still failing fast
     // when the backend goes genuinely silent.
-    let sse_http_client = reqwest::Client::builder()
+    let sse_http_client = meshy_dcc_gateway_ensure::local_client_builder()
         // Never follow a redirect from a trusted-looking endpoint into a
         // private or otherwise untrusted target (SSRF boundary).
         .redirect(reqwest::redirect::Policy::none())

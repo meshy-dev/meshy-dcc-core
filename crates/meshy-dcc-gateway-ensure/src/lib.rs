@@ -4,6 +4,7 @@
 //! `meshy-dcc` and `meshy-dcc-sidecar`:
 //!
 //! - Health check probes (`/health` endpoint)
+//! - HTTP clients for this computer that never use a proxy
 //! - File-based launch lock with stale reclaim
 //! - Detached process spawn (cross-platform)
 //! - Gateway-ready polling
@@ -139,6 +140,84 @@ pub struct GatewayReadyDiagnostics<'a> {
     pub remote_port: Option<u16>,
 }
 
+// ── Clients for this computer ──────────────────────────────────────────────
+
+/// Addresses of this computer, which never go through a proxy.
+const THIS_COMPUTER: &str = "127.0.0.0/8,::1,localhost";
+
+/// A builder for HTTP clients for the gateway, DCC instances and their
+/// health endpoints. A request for this computer never goes through a proxy,
+/// which `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` would otherwise apply to
+/// `127.0.0.1` too when `NO_PROXY` does not list it. A request for another
+/// host, such as a gateway profile on another machine, uses the proxy those
+/// variables give it, as reqwest's default does.
+#[must_use]
+pub fn local_client_builder() -> reqwest::ClientBuilder {
+    with_env_proxies(reqwest::Client::builder(), |name| std::env::var(name).ok())
+}
+
+/// The proxies reqwest would read from `var`, with this computer added to
+/// their `NO_PROXY` list: none in a CGI script, else the scheme's own
+/// variable, then `ALL_PROXY`.
+fn with_env_proxies(
+    builder: reqwest::ClientBuilder,
+    var: impl Fn(&str) -> Option<String>,
+) -> reqwest::ClientBuilder {
+    let builder = builder.no_proxy();
+    if var("REQUEST_METHOD").is_some() {
+        return builder;
+    }
+    let first = |names: [&str; 2]| names.into_iter().find_map(&var);
+    let bypass = match first(["NO_PROXY", "no_proxy"]) {
+        Some(list) if !list.trim().is_empty() => format!("{list},{THIS_COMPUTER}"),
+        _ => THIS_COMPUTER.to_string(),
+    };
+    // One proxy per scheme. Overlapping ones would let reqwest send the
+    // credentials of a later proxy to the first one it connects to.
+    let all = first(["ALL_PROXY", "all_proxy"]).filter(|url| usable_proxy(url));
+    let pick = |names| first(names).filter(|url| usable_proxy(url)).or(all.clone());
+    let proxies = [
+        pick(["HTTP_PROXY", "http_proxy"]).and_then(|url| reqwest::Proxy::http(url).ok()),
+        pick(["HTTPS_PROXY", "https_proxy"]).and_then(|url| reqwest::Proxy::https(url).ok()),
+    ];
+    proxies
+        .into_iter()
+        .flatten()
+        .fold(builder, |builder, proxy| {
+            builder.proxy(proxy.no_proxy(reqwest::NoProxy::from_string(&bypass)))
+        })
+}
+
+/// Whether reqwest's default would use `raw` as a proxy: an HTTP, HTTPS or
+/// SOCKS URL with a host, `http://` when it names no scheme. Anything else
+/// leaves the scheme to `ALL_PROXY`.
+fn usable_proxy(raw: &str) -> bool {
+    let url = if raw.contains("://") {
+        reqwest::Url::parse(raw)
+    } else {
+        reqwest::Url::parse(&format!("http://{raw}"))
+    };
+    url.is_ok_and(|url| {
+        url.host_str().is_some_and(|host| !host.is_empty())
+            && matches!(
+                url.scheme(),
+                "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
+            )
+    })
+}
+
+/// [`local_client_builder`] with reqwest's defaults otherwise.
+///
+/// # Panics
+///
+/// Like `reqwest::Client::new`, when the TLS backend cannot start.
+#[must_use]
+pub fn local_client() -> reqwest::Client {
+    local_client_builder()
+        .build()
+        .expect("an HTTP client for this computer should build")
+}
+
 // ── Health check ───────────────────────────────────────────────────────────
 
 /// Check whether the gateway `/health` endpoint responds successfully.
@@ -150,7 +229,7 @@ pub async fn gateway_health_ok(host: &str, port: u16) -> bool {
 /// with a caller-specified timeout.
 pub async fn gateway_health_ok_with_timeout(host: &str, port: u16, timeout: Duration) -> bool {
     let url = format!("http://{host}:{port}/health");
-    let client = match reqwest::Client::builder().timeout(timeout).build() {
+    let client = match local_client_builder().timeout(timeout).build() {
         Ok(c) => c,
         Err(_) => return false,
     };
@@ -816,6 +895,137 @@ mod tests {
     use super::*;
     use meshy_dcc_test_utils::EnvVarGuard;
     use tempfile::TempDir;
+
+    // ── Clients for this computer ──────────────────────────────────────
+
+    /// A server answering every request with `body`, recording request lines
+    /// and any `Proxy-Authorization` sent with them.
+    fn answering(body: &'static str) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                let mut record = line.trim_end().to_string();
+                let mut header = String::new();
+                while reader.read_line(&mut header).unwrap_or(0) > 2 {
+                    if let Some((name, value)) = header.split_once(':')
+                        && name.eq_ignore_ascii_case("proxy-authorization")
+                    {
+                        record = format!("{record} with {}", value.trim());
+                    }
+                    header.clear();
+                }
+                log.lock().unwrap().push(record);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (addr, seen)
+    }
+
+    async fn get_with(vars: &[(&str, &str)], url: &str) -> String {
+        let vars: Vec<(String, String)> = vars
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+            .collect();
+        let client = with_env_proxies(reqwest::Client::builder(), move |name| {
+            vars.iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        })
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+        match client.get(url).send().await {
+            Ok(response) => response.text().await.unwrap(),
+            Err(_) => "unreachable".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_for_this_computer_skip_the_proxy_and_others_keep_it() {
+        let (proxy, proxied) = answering("proxy");
+        let (direct, _) = answering("direct");
+        let proxy = format!("http://{proxy}");
+        let here = format!("http://{direct}/v1/readyz");
+        let there = "http://gateway.example.invalid/v1/readyz";
+
+        // This computer: straight to the server, whichever variable is set.
+        for name in ["HTTP_PROXY", "http_proxy", "ALL_PROXY"] {
+            assert_eq!(get_with(&[(name, &proxy)], &here).await, "direct", "{name}");
+        }
+        // Another host: through the proxy, as reqwest's default would.
+        assert_eq!(get_with(&[("HTTP_PROXY", &proxy)], there).await, "proxy");
+        assert_eq!(get_with(&[("ALL_PROXY", &proxy)], there).await, "proxy");
+        // `NO_PROXY` still applies, and a CGI script uses no proxy.
+        let listed = [
+            ("HTTP_PROXY", proxy.as_str()),
+            ("NO_PROXY", "example.invalid"),
+        ];
+        assert_eq!(get_with(&listed, there).await, "unreachable");
+        let cgi = [("HTTP_PROXY", proxy.as_str()), ("REQUEST_METHOD", "GET")];
+        assert_eq!(get_with(&cgi, there).await, "unreachable");
+
+        assert_eq!(
+            *proxied.lock().unwrap(),
+            [
+                format!("GET {there} HTTP/1.1"),
+                format!("GET {there} HTTP/1.1")
+            ]
+        );
+    }
+
+    /// A scheme's variable naming a proxy reqwest cannot use falls back to
+    /// `ALL_PROXY`, as reqwest's default does.
+    #[tokio::test]
+    async fn an_unusable_proxy_falls_back_to_all_proxy() {
+        let (proxy, proxied) = answering("proxy");
+        let there = "http://gateway.example.invalid/v1/readyz";
+        let all = format!("http://{proxy}");
+        for unusable in ["ftp://127.0.0.1:2121", "", "http://"] {
+            let vars = [("HTTP_PROXY", unusable), ("ALL_PROXY", all.as_str())];
+            assert_eq!(get_with(&vars, there).await, "proxy", "{unusable:?}");
+        }
+        // Without a scheme, `http://` is meant.
+        assert_eq!(get_with(&[("HTTP_PROXY", &proxy)], there).await, "proxy");
+        assert_eq!(proxied.lock().unwrap().len(), 4);
+    }
+
+    /// Each scheme gets one proxy, so the credentials of `ALL_PROXY` never go
+    /// to the proxy of `HTTP_PROXY`; a proxy's own credentials still go to it.
+    #[tokio::test]
+    async fn a_proxy_gets_only_its_own_credentials() {
+        let (proxy, proxied) = answering("proxy");
+        let (fallback, fallback_seen) = answering("fallback");
+        let there = "http://gateway.example.invalid/v1/readyz";
+        let (http, all) = (
+            format!("http://{proxy}"),
+            format!("http://user:pass@{fallback}"),
+        );
+
+        let both = [("HTTP_PROXY", http.as_str()), ("ALL_PROXY", all.as_str())];
+        assert_eq!(get_with(&both, there).await, "proxy");
+        let own = format!("http://user:pass@{proxy}");
+        assert_eq!(get_with(&[("HTTP_PROXY", &own)], there).await, "proxy");
+
+        assert_eq!(
+            *proxied.lock().unwrap(),
+            [
+                format!("GET {there} HTTP/1.1"),
+                format!("GET {there} HTTP/1.1 with Basic dXNlcjpwYXNz"),
+            ]
+        );
+        assert!(fallback_seen.lock().unwrap().is_empty());
+    }
 
     // ── PID file tests ─────────────────────────────────────────────────
 

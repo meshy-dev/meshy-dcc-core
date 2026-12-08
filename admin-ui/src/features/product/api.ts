@@ -270,6 +270,12 @@ export type CloudAuthStatus = {
   expired?: boolean;
   has_refresh_token?: boolean;
   generation?: number | null;
+  /** Meshy refused the stored sign-in: connect again (`signed_in` is false). */
+  reauth_required?: boolean;
+  /** A sign-in is waiting for the browser. */
+  link_pending?: boolean;
+  /** Why the last sign-in ended without signing in. */
+  link_error?: 'access_denied' | 'exchange_failed' | 'expired' | string | null;
 };
 
 /// Whether the stored sign-in can still make cloud calls. An expired access
@@ -355,7 +361,10 @@ export type ImportPayload = {
   request_id?: string;
   dcc_type: string;
   instance_id?: string;
-  url: string;
+  /** A Meshy CDN URL, or */
+  url?: string;
+  /** an import ticket the gateway redeems with the local Meshy sign-in. */
+  ticket?: string;
   format: string;
   name?: string;
   conflict_policy?: 'ask' | 'close_and_new' | 'import_resource' | string;
@@ -402,14 +411,14 @@ export type ImportJobStatus = {
   supported_formats?: string[];
 };
 
+/** A queued `meshy-dcc://import` link. The list never carries its ticket. */
 export type PendingImportItem = {
   id: string;
   request_id: string;
   dcc_type: string;
-  format?: string | null;
-  url?: string | null;
-  source_host?: string | null;
-  task_id?: string | null;
+  /** The region of the Meshy website that sent the link. */
+  region: CloudRegion;
+  format: string;
   name?: string | null;
   instance_id?: string | null;
   conflict_policy?: string | null;
@@ -491,6 +500,8 @@ export function useCloudLogin() {
   return useMutation({
     mutationFn: (region: CloudRegion) =>
       postJson<CloudLoginStartResult>('/cloud/auth/login', { region }, 15_000),
+    // The refetch also drops a status read still in flight, so a read sent
+    // before the sign-in started never lands after it.
     onSuccess: () => void client.invalidateQueries({ queryKey: keys.cloudAuth }),
   });
 }
@@ -646,18 +657,6 @@ export function usePendingImportsQuery(enabled = true) {
   });
 }
 
-/** Whether `item` links a `.zip` without naming the model format inside it. */
-export function linkNeedsModelFormat(item: PendingImportItem): boolean {
-  const named = item.format?.trim().toLowerCase();
-  if (named && named !== 'zip') return false;
-  if (!item.url) return false;
-  try {
-    return new URL(item.url).pathname.toLowerCase().endsWith('.zip');
-  } catch {
-    return false;
-  }
-}
-
 export function useConfirmPendingImport() {
   return useMutation({
     mutationFn: (body: {
@@ -666,7 +665,6 @@ export function useConfirmPendingImport() {
       conflict_policy?: string;
       auto_launch_confirmed?: boolean;
       mark_confirmed?: boolean;
-      format?: string;
       new_attempt?: boolean;
     }) =>
       // `job_id`: the job this link's current attempt already started.
@@ -677,7 +675,6 @@ export function useConfirmPendingImport() {
           conflict_policy: body.conflict_policy,
           auto_launch_confirmed: body.auto_launch_confirmed,
           mark_confirmed: body.mark_confirmed,
-          format: body.format,
           new_attempt: body.new_attempt || undefined,
         },
         30_000,

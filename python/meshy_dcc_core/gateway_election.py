@@ -45,6 +45,7 @@ from typing import Any
 from typing import Callable
 from urllib.error import HTTPError
 
+from meshy_dcc_core._runtime.local_http import urlopen_local
 from meshy_dcc_core.constants import ENV_GATEWAY_PROBE_FAILURES
 from meshy_dcc_core.constants import ENV_GATEWAY_PROBE_INTERVAL
 from meshy_dcc_core.constants import ENV_GATEWAY_PROBE_TIMEOUT
@@ -255,7 +256,7 @@ class DccGatewayElection:
 
             url = f"http://{self._gateway_host}:{self._gateway_port}/v1/readyz"
             req = urllib.request.Request(url, method="GET")
-            with urllib.request.urlopen(req, timeout=self._probe_timeout) as resp:
+            with urlopen_local(req, timeout=self._probe_timeout) as resp:
                 if resp.status != 200:
                     return False
                 raw = resp.read()
@@ -273,7 +274,7 @@ class DccGatewayElection:
         try:
             url = f"http://{self._gateway_host}:{self._gateway_port}/health"
             req = urllib.request.Request(url, method="GET")
-            with urllib.request.urlopen(req, timeout=self._probe_timeout) as resp:
+            with urlopen_local(req, timeout=self._probe_timeout) as resp:
                 return resp.status == 200
         except Exception:
             return False

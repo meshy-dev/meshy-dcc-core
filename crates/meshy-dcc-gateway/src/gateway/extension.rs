@@ -9,7 +9,7 @@
 //!
 //! The context is the whole surface an extension sees: gateway facts, the
 //! request body limit, activity probes, and (with the `import` feature) the
-//! gateway's import service.
+//! gateway's import service and Meshy account.
 
 use std::sync::{Arc, OnceLock};
 
@@ -90,11 +90,20 @@ impl ExtensionContext {
     }
 
     /// A new import service for this gateway, with its own jobs. Downloads
-    /// only from the Meshy CDN allowlist.
+    /// only from the Meshy CDN allowlist and redeems import tickets with
+    /// [`Self::account`].
     #[cfg(feature = "import")]
     #[must_use]
     pub fn import_service(&self) -> super::import::ImportService {
         super::import::ImportService::for_gateway(&self.state)
+    }
+
+    /// This gateway's Meshy account: its credentials and the browser
+    /// sign-ins that connect it, shared with the management page.
+    #[cfg(feature = "import")]
+    #[must_use]
+    pub fn account(&self) -> super::account::GatewayAccount {
+        super::account::GatewayAccount::for_gateway(&self.state)
     }
 
     /// The middleware chain of the gateway that mounts the extension.

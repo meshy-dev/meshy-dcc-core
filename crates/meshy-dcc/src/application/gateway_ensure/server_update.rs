@@ -281,7 +281,7 @@ async fn gateway_version(host: &str, port: u16) -> Option<String> {
 }
 
 async fn get_json(host: &str, port: u16, path: &str) -> Option<Value> {
-    let client = reqwest::Client::builder()
+    let client = meshy_dcc_gateway_ensure::local_client_builder()
         .timeout(PROBE_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()

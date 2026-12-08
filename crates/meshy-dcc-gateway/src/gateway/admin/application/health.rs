@@ -105,7 +105,7 @@ async fn collect_job_persistence_health(
     let timeout = gateway
         .backend_timeout
         .min(std::time::Duration::from_secs(2));
-    let probe_client = reqwest::Client::builder()
+    let probe_client = meshy_dcc_gateway_ensure::local_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_else(|_| gateway.http_client.clone());

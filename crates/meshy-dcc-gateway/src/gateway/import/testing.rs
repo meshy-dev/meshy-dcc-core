@@ -26,6 +26,8 @@ use tokio::sync::{RwLock, broadcast, watch};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+use meshy_dcc_cloud::LocalAccount;
+use meshy_dcc_cloud::redeem::{RedeemFailure, RedeemFuture, RedeemedAsset, TicketRedeemer};
 use meshy_dcc_transport::discovery::file_registry::FileRegistry;
 use meshy_dcc_transport::discovery::types::ServiceEntry;
 
@@ -46,6 +48,84 @@ const BLENDER_ID: &str = "11111111-1111-4111-8111-111111111111";
 const PAINTER_ID: &str = "22222222-2222-4222-8222-222222222222";
 const HOUDINI_A_ID: &str = "33330000-0000-4000-8000-000000000001";
 const HOUDINI_B_ID: &str = "33331111-0000-4000-8000-000000000002";
+
+/// A valid import ticket, different for each `n`.
+#[must_use]
+pub fn ticket(n: u32) -> String {
+    format!("mdt_{n:0>43}")
+}
+
+/// How [`MockRedeemer`] answers a ticket.
+#[derive(Debug, Clone)]
+pub enum MockAnswer {
+    /// Redeemed for this download URL.
+    Url(String),
+    Fail(RedeemFailure),
+    /// Never answers.
+    Hang,
+}
+
+/// A [`TicketRedeemer`] for tests: a settable local account and a fixed
+/// answer per ticket (an unknown ticket has expired). Records every ticket
+/// it was asked to redeem.
+pub struct MockRedeemer {
+    account: parking_lot::Mutex<LocalAccount>,
+    answers: parking_lot::Mutex<HashMap<String, MockAnswer>>,
+    redeemed: parking_lot::Mutex<Vec<String>>,
+}
+
+impl MockRedeemer {
+    /// Signed in to the global region.
+    #[must_use]
+    pub fn signed_in() -> Arc<Self> {
+        Arc::new(Self {
+            account: parking_lot::Mutex::new(LocalAccount::SignedIn {
+                region: meshy_dcc_cloud::Region::Global,
+                user_id: Some("user-1".to_string()),
+            }),
+            answers: parking_lot::Mutex::default(),
+            redeemed: parking_lot::Mutex::default(),
+        })
+    }
+
+    pub fn set_account(&self, account: LocalAccount) {
+        *self.account.lock() = account;
+    }
+
+    pub fn answer(&self, ticket: &str, answer: MockAnswer) {
+        self.answers.lock().insert(ticket.to_string(), answer);
+    }
+
+    /// The tickets redeemed so far, in order.
+    #[must_use]
+    pub fn redeemed(&self) -> Vec<String> {
+        self.redeemed.lock().clone()
+    }
+}
+
+impl TicketRedeemer for MockRedeemer {
+    fn local_account(&self) -> LocalAccount {
+        self.account.lock().clone()
+    }
+
+    fn redeem<'a>(&'a self, ticket: &'a str) -> RedeemFuture<'a> {
+        self.redeemed.lock().push(ticket.to_string());
+        let answer = self.answers.lock().get(ticket).cloned();
+        Box::pin(async move {
+            match answer {
+                Some(MockAnswer::Url(url)) => Ok(RedeemedAsset {
+                    url,
+                    format: "glb".to_string(),
+                    file_name: "model.glb".to_string(),
+                    url_expires_at: "2026-12-08T12:00:00Z".to_string(),
+                }),
+                Some(MockAnswer::Fail(failure)) => Err(failure),
+                Some(MockAnswer::Hang) => std::future::pending().await,
+                None => Err(RedeemFailure::TicketExpired),
+            }
+        })
+    }
+}
 
 /// A gateway state over the registry in `registry_dir`, with no listeners.
 #[must_use]
@@ -633,7 +713,7 @@ pub async fn run_shared_cases(app: &Router, prefix: &str, fx: &ContractFixture) 
         ("import/bad-dcc", base(json!({"dcc_type": "Bad Type!"}))),
         ("import/missing-format", base(json!({"format": null}))),
         ("import/bad-format", base(json!({"format": "g.lb"}))),
-        ("import/missing-url", base(json!({"url": null}))),
+        ("import/missing-source", base(json!({"url": null}))),
         ("import/local-path-url", base(json!({"url": "/etc/passwd"}))),
         (
             "import/foreign-host",

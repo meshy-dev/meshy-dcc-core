@@ -1,7 +1,12 @@
 //! Request and response types of the import routes.
 
+use std::fmt;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 pub use meshy_dcc_cloud::import_params::ConflictPolicy;
 
@@ -155,18 +160,104 @@ impl From<&ImportTarget> for CandidateInstance {
     }
 }
 
+/// Where the asset of an import comes from.
+#[derive(Clone, PartialEq, Eq)]
+pub enum AssetSource {
+    /// A Meshy CDN URL, downloaded as it is.
+    Url(String),
+    /// An import ticket, exchanged for the URL when the job downloads.
+    Ticket(ImportTicket),
+}
+
+impl fmt::Debug for AssetSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Url(_) => f.write_str("Url([REDACTED])"),
+            Self::Ticket(ticket) => fmt::Debug::fmt(ticket, f),
+        }
+    }
+}
+
+/// An import ticket (`mdt_…`). The ticket itself is kept only until the job
+/// redeems it (or ends): every clone shares it, and [`Self::take`] removes
+/// it from all of them. Two tickets are equal when their SHA-256 is.
+#[derive(Clone)]
+pub struct ImportTicket {
+    raw: Arc<Mutex<Option<String>>>,
+    sha256: [u8; 32],
+}
+
+impl ImportTicket {
+    #[must_use]
+    pub fn new(raw: String) -> Self {
+        let sha256 = Sha256::digest(raw.as_bytes()).into();
+        Self {
+            raw: Arc::new(Mutex::new(Some(raw))),
+            sha256,
+        }
+    }
+
+    /// The ticket, once: every clone has none afterwards.
+    #[must_use]
+    pub fn take(&self) -> Option<String> {
+        self.raw.lock().take()
+    }
+
+    /// The first 8 hex digits of the ticket's SHA-256, the most of it a log
+    /// may show.
+    #[must_use]
+    pub fn short_hash(&self) -> String {
+        self.sha256[..4]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+}
+
+impl PartialEq for ImportTicket {
+    fn eq(&self, other: &Self) -> bool {
+        self.sha256 == other.sha256
+    }
+}
+
+impl Eq for ImportTicket {}
+
+impl fmt::Debug for ImportTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Ticket(sha256:{}…)", self.short_hash())
+    }
+}
+
 /// Validated `POST <surface>/import` request payload.
-#[derive(Debug, Clone)]
+///
+/// The custom [`fmt::Debug`] implementation shows neither the URL nor the ticket.
+#[derive(Clone)]
 pub struct ValidatedImportRequest {
     pub request_id: String,
     pub dcc_type: String,
     pub instance_id: Option<String>,
-    pub url: String,
+    pub source: AssetSource,
     pub format: String,
     pub name: Option<String>,
     pub animation: Option<bool>,
     pub conflict_policy: ConflictPolicy,
     pub auto_launch_confirmed: bool,
+}
+
+impl fmt::Debug for ValidatedImportRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ValidatedImportRequest")
+            .field("request_id", &self.request_id)
+            .field("dcc_type", &self.dcc_type)
+            .field("instance_id", &self.instance_id)
+            .field("source", &self.source)
+            .field("format", &self.format)
+            .field("name", &self.name)
+            .field("animation", &self.animation)
+            .field("conflict_policy", &self.conflict_policy)
+            .field("auto_launch_confirmed", &self.auto_launch_confirmed)
+            .finish()
+    }
 }
 
 /// Response for `202 Accepted` on `POST <surface>/import` and `POST <surface>/jobs/{job_id}/resolve`.
@@ -226,6 +317,7 @@ pub fn retryable_code(code: &str) -> bool {
             | "unsupported_format"
             | "staged_asset_unavailable"
             | "download_failed"
+            | "ticket_expired"
             | "instance_offline"
             | "cancelled"
             | "action_expired"

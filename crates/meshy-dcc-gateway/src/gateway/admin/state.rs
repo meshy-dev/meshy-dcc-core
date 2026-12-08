@@ -45,12 +45,11 @@ pub struct AdminState {
     /// Bounded queue of `meshy-dcc://import` requests awaiting local confirmation in `meshy-dcc ui`.
     #[cfg(feature = "admin")]
     pub pending_imports: Arc<super::application::cloud::PendingImportStore>,
-    /// Tracks an in-flight OAuth 2.1 browser authorization flow initiated from `meshy-dcc ui`.
+    /// The gateway's Meshy account: credential configuration and the
+    /// browser sign-ins waiting for a callback, shared with the website
+    /// routes and the import service.
     #[cfg(feature = "admin")]
-    pub cloud_login: Arc<super::application::cloud::CloudLoginTracker>,
-    /// Optional cloud endpoint / store directory overrides (used in hermetic tests).
-    #[cfg(feature = "admin")]
-    pub cloud_overrides: super::application::cloud::CloudAdminOverrides,
+    pub account: crate::gateway::account::GatewayAccount,
     /// Imports started from the management page (`/admin/api/imports/*`),
     /// built when the admin router first asks for it; see [`Self::imports`].
     #[cfg(feature = "admin")]
@@ -77,9 +76,7 @@ impl AdminState {
             #[cfg(feature = "admin")]
             pending_imports: Arc::new(super::application::cloud::PendingImportStore::new()),
             #[cfg(feature = "admin")]
-            cloud_login: Arc::new(super::application::cloud::CloudLoginTracker::default()),
-            #[cfg(feature = "admin")]
-            cloud_overrides: super::application::cloud::CloudAdminOverrides::default(),
+            account: crate::gateway::account::GatewayAccount::for_gateway(&gateway),
             #[cfg(feature = "admin")]
             imports: Arc::default(),
             gateway,

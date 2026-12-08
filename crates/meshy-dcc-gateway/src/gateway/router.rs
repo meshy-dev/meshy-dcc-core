@@ -101,6 +101,9 @@ pub fn build_gateway_router_with_admin(
             state
                 .ingress
                 .register_activity_probe(admin.imports().activity_probe());
+            state
+                .ingress
+                .register_activity_probe(admin.account.activity_probe());
         }
     }
     let ingress = state.ingress.clone();

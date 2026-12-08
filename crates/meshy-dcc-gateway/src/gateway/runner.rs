@@ -794,11 +794,11 @@ impl GatewayRunner {
             // gracefully; if not (e.g. v0.12.6) this is a no-op 404 — fine.
             let yield_url = format!("http://{}:{}/gateway/yield", host, port);
             let yield_timeout = Duration::from_secs(poll_interval_secs.clamp(1, 5));
-            let yield_client = reqwest::Client::builder()
+            let yield_client = meshy_dcc_gateway_ensure::local_client_builder()
                 .connect_timeout(yield_timeout)
                 .timeout(yield_timeout)
                 .build()
-                .unwrap_or_else(|_| reqwest::Client::new());
+                .unwrap_or_else(|_| meshy_dcc_gateway_ensure::local_client());
             request_cooperative_yield(&yield_client, &yield_url, &own_ver, &gw_ver).await;
 
             // ── Retry loop ────────────────────────────────────────────────
@@ -1084,11 +1084,11 @@ pub(crate) async fn probe_resident_gateway_health(
     timeout: Duration,
 ) -> ResidentGatewayHealth {
     let readiness_url = format!("http://{host}:{port}/v1/readyz");
-    let client = reqwest::Client::builder()
+    let client = meshy_dcc_gateway_ensure::local_client_builder()
         .connect_timeout(timeout)
         .timeout(timeout)
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+        .unwrap_or_else(|_| meshy_dcc_gateway_ensure::local_client());
     match client.get(&readiness_url).send().await {
         Ok(resp) if resp.status() == reqwest::StatusCode::OK => {
             let status = resp.status();

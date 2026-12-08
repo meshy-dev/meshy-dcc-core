@@ -14,8 +14,8 @@ from typing import Any
 from urllib.error import HTTPError
 from urllib.error import URLError
 from urllib.request import Request
-from urllib.request import urlopen
 
+from meshy_dcc_core._runtime.local_http import urlopen_local
 from meshy_dcc_core._server._gateway_guardian_patrol import _ENSURE_TIMEOUT_DEFAULT
 
 # Re-exported so ``meshy_dcc_core._server.gateway_guardian`` stays the public
@@ -52,7 +52,7 @@ _AUTO_ENSURE_GATEWAY_IDLE_TIMEOUT_DEFAULT = 300
 def _is_healthy(host: str, port: int, timeout: float) -> bool:
     url = f"http://{host}:{port}/health"
     try:
-        with urlopen(url, timeout=timeout) as resp:
+        with urlopen_local(url, timeout=timeout) as resp:
             return int(getattr(resp, "status", 0)) == 200
     except HTTPError as err:
         return int(getattr(err, "code", 0)) == 200
@@ -64,7 +64,7 @@ def _is_application_ready(host: str, port: int, timeout: float) -> bool:
     """Probe application readiness with a bounded legacy fallback."""
     url = f"http://{host}:{port}/v1/readyz"
     try:
-        with urlopen(url, timeout=timeout) as resp:
+        with urlopen_local(url, timeout=timeout) as resp:
             status = int(getattr(resp, "status", 0))
             if status == 404:
                 # Pre-readiness gateways expose only /health.
@@ -98,7 +98,7 @@ def _read_gateway_version_from_admin_health(
     """Best-effort version probe from the running gateway's admin health API."""
     url = f"http://{gateway_host}:{gateway_port}/admin/api/health"
     try:
-        with urlopen(url, timeout=timeout) as resp:
+        with urlopen_local(url, timeout=timeout) as resp:
             if int(getattr(resp, "status", 0)) != 200:
                 return None
             raw = resp.read()
@@ -145,7 +145,7 @@ def _request_gateway_yield(
         method="POST",
     )
     try:
-        with urlopen(req, timeout=timeout) as resp:
+        with urlopen_local(req, timeout=timeout) as resp:
             status = int(getattr(resp, "status", 0))
             return 200 <= status < 300
     except HTTPError as err:

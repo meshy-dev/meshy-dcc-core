@@ -245,7 +245,7 @@ fn spawn_failover_probe_with_settings(
 }
 
 async fn probe_gateway_health(host: &str, port: u16, timeout: Duration) -> bool {
-    let client = match reqwest::Client::builder()
+    let client = match meshy_dcc_gateway_ensure::local_client_builder()
         .connect_timeout(timeout)
         .timeout(timeout)
         .build()

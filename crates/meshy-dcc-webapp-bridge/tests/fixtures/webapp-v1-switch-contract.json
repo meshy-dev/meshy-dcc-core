@@ -10,7 +10,11 @@
       "service_mode": "daemon",
       "port_conflict_fallback": false,
       "import_enabled": true,
-      "ui_url": "http://127.0.0.1:19765/admin"
+      "ui_url": "http://127.0.0.1:19765/admin",
+      "account": {
+        "state": "signed_out",
+        "link_pending": false
+      }
     }
   },
   {
@@ -24,7 +28,11 @@
       "service_mode": "daemon",
       "port_conflict_fallback": false,
       "import_enabled": false,
-      "ui_url": "http://127.0.0.1:19765/admin"
+      "ui_url": "http://127.0.0.1:19765/admin",
+      "account": {
+        "state": "signed_out",
+        "link_pending": false
+      }
     }
   },
   {
@@ -35,6 +43,21 @@
       "dcc_type": "blender",
       "url": "http://127.0.0.1:<cdn>/hero.glb",
       "format": "glb"
+    },
+    "status": 403,
+    "response": {
+      "status": "error",
+      "code": "import_not_enabled",
+      "message": "Importing from the Meshy website is turned off in this version of Meshy DCC. To turn it on, start the gateway with MESHY_DCC_WEBAPP_IMPORT=1.",
+      "retryable": false
+    }
+  },
+  {
+    "case": "off/account-link",
+    "method": "POST",
+    "path": "/account/link",
+    "request": {
+      "region": "global"
     },
     "status": 403,
     "response": {

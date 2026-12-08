@@ -14,6 +14,10 @@ pub const ENV_MCP_URL: &str = "MESHY_DCC_MCP_URL";
 pub const ENV_OAUTH_ISSUER: &str = "MESHY_DCC_OAUTH_ISSUER";
 /// Environment variable adding exact HTTPS asset hostnames (comma-separated, no wildcards).
 pub const ENV_ALLOWED_ASSET_HOSTS: &str = "MESHY_DCC_ALLOWED_ASSET_HOSTS";
+/// Environment override for the region's Meshy website origin, whose
+/// `/oauth/authorize` page signs the user in (an HTTPS origin, or a loopback
+/// `http://` origin for tests).
+pub const ENV_WEB_ORIGIN: &str = "MESHY_DCC_WEB_ORIGIN";
 
 /// Exact Meshy CDN hostnames permitted for signed asset downloads.
 pub const CDN_ALLOWED_HOSTS: &[&str] = &[
@@ -38,6 +42,16 @@ impl Region {
         match self {
             Self::Global => "global",
             Self::Cn => "cn",
+        }
+    }
+
+    /// Exactly `global` or `cn`: no other spelling, case or alias.
+    #[must_use]
+    pub fn parse_exact(raw: &str) -> Option<Self> {
+        match raw {
+            "global" => Some(Self::Global),
+            "cn" => Some(Self::Cn),
+            _ => None,
         }
     }
 }
@@ -84,13 +98,14 @@ impl CloudProfile {
                 region,
                 mcp_resource: "https://mcp.meshy.cn/mcp".to_string(),
                 oauth_issuer: "https://api.meshy.cn".to_string(),
-                web_origin: "https://www.meshy.cn".to_string(),
+                web_origin: "https://meshy.cn".to_string(),
             },
         }
     }
 
-    /// Resolve a profile for `region`, applying `MESHY_DCC_MCP_URL` and
-    /// `MESHY_DCC_OAUTH_ISSUER` overrides when set.
+    /// Resolve a profile for `region`, applying the `MESHY_DCC_MCP_URL`,
+    /// `MESHY_DCC_OAUTH_ISSUER` and `MESHY_DCC_WEB_ORIGIN` overrides when set.
+    /// An issuer or web origin that is not HTTPS (or loopback) is ignored.
     #[must_use]
     pub fn from_env(region: Region) -> Self {
         let mut profile = Self::for_region(region);
@@ -100,14 +115,85 @@ impl CloudProfile {
                 profile.mcp_resource = trimmed.to_string();
             }
         }
-        if let Ok(issuer) = std::env::var(ENV_OAUTH_ISSUER) {
-            let trimmed = issuer.trim();
-            if !trimmed.is_empty() {
-                profile.oauth_issuer = trimmed.trim_end_matches('/').to_string();
-            }
+        if let Some(issuer) = std::env::var(ENV_OAUTH_ISSUER)
+            .ok()
+            .and_then(|raw| issuer_from(&raw))
+        {
+            profile.oauth_issuer = issuer;
+        }
+        if let Some(origin) = std::env::var(ENV_WEB_ORIGIN)
+            .ok()
+            .and_then(|raw| web_origin_from(&raw))
+        {
+            profile.web_origin = origin;
         }
         profile
     }
+
+    /// The region's sign-in page on its website.
+    #[must_use]
+    pub fn authorize_page(&self) -> String {
+        format!("{}/oauth/authorize", self.web_origin.trim_end_matches('/'))
+    }
+}
+
+/// Whether `raw` is a URL on this machine (`localhost`, `127.0.0.0/8` or
+/// `::1`), whatever its scheme. Such endpoints are only ever test servers.
+#[must_use]
+pub fn is_loopback_url(raw: &str) -> bool {
+    match Url::parse(raw.trim()).ok().as_ref().and_then(Url::host) {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// `raw` as an OAuth issuer: an HTTPS URL, or plain HTTP on this computer for
+/// tests, without userinfo, query or fragment. The trailing `/` is dropped.
+#[must_use]
+pub fn issuer_from(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = Url::parse(trimmed).ok()?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let allowed = match parsed.scheme() {
+        "https" => parsed.host().is_some(),
+        "http" => is_loopback_url(trimmed),
+        _ => false,
+    };
+    allowed.then(|| trimmed.to_string())
+}
+
+/// `raw` as a website origin (`scheme://host[:port]`): HTTPS, or plain HTTP
+/// on `127.0.0.1` or `localhost` for tests. No path, query, fragment or
+/// userinfo.
+#[must_use]
+pub fn web_origin_from(raw: &str) -> Option<String> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || !matches!(parsed.path(), "" | "/")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let allowed = match parsed.scheme() {
+        "https" => matches!(parsed.host(), Some(url::Host::Domain(_))),
+        "http" => match parsed.host() {
+            Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            _ => false,
+        },
+        _ => false,
+    };
+    allowed.then(|| parsed.origin().ascii_serialization())
 }
 
 /// Validate that `raw` is a strict HTTPS URL pointing to an allowlisted Meshy CDN host.
@@ -229,7 +315,76 @@ mod tests {
         let cn = CloudProfile::for_region(Region::Cn);
         assert_eq!(cn.mcp_resource, "https://mcp.meshy.cn/mcp");
         assert_eq!(cn.oauth_issuer, "https://api.meshy.cn");
-        assert_eq!(cn.web_origin, "https://www.meshy.cn");
+        assert_eq!(cn.web_origin, "https://meshy.cn");
+        assert_eq!(cn.authorize_page(), "https://meshy.cn/oauth/authorize");
+    }
+
+    #[test]
+    fn regions_parse_only_their_exact_names() {
+        assert_eq!(Region::parse_exact("global"), Some(Region::Global));
+        assert_eq!(Region::parse_exact("cn"), Some(Region::Cn));
+        for other in ["Global", "CN", " cn", "us", "intl", "china", ""] {
+            assert_eq!(Region::parse_exact(other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn web_origin_overrides_accept_only_origins() {
+        assert_eq!(
+            web_origin_from("https://web.example.test/").as_deref(),
+            Some("https://web.example.test")
+        );
+        assert_eq!(
+            web_origin_from(" https://Web.Example.test:443 ").as_deref(),
+            Some("https://web.example.test")
+        );
+        assert_eq!(
+            web_origin_from("http://127.0.0.1:3700").as_deref(),
+            Some("http://127.0.0.1:3700")
+        );
+        assert_eq!(
+            web_origin_from("http://localhost:3700").as_deref(),
+            Some("http://localhost:3700")
+        );
+        for rejected in [
+            "http://web.example.test",
+            "https://web.example.test/oauth",
+            "https://web.example.test/?x=1",
+            "https://user@web.example.test",
+            "https://10.0.0.1",
+            "http://192.168.1.2:3700",
+            "ftp://meshy.ai",
+            "not a url",
+        ] {
+            assert_eq!(web_origin_from(rejected), None, "{rejected}");
+        }
+    }
+
+    #[test]
+    fn issuer_overrides_are_https_or_loopback() {
+        for (raw, issuer) in [
+            ("https://api.example.test/", "https://api.example.test"),
+            (
+                " https://api.example.test/oauth ",
+                "https://api.example.test/oauth",
+            ),
+            ("http://127.0.0.1:3700", "http://127.0.0.1:3700"),
+            ("http://localhost:3700/", "http://localhost:3700"),
+        ] {
+            assert_eq!(issuer_from(raw).as_deref(), Some(issuer), "{raw}");
+        }
+        for rejected in [
+            "",
+            "http://api.example.test",
+            "http://192.168.1.2:3700",
+            "https://user@api.example.test",
+            "https://api.example.test/?x=1",
+            "https://api.example.test/#x",
+            "ftp://api.example.test",
+            "not a url",
+        ] {
+            assert_eq!(issuer_from(rejected), None, "{rejected}");
+        }
     }
 
     #[test]

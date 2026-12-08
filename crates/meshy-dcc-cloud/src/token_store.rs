@@ -1,6 +1,10 @@
 //! Secure credential persistence (`auth.json` with `0600` permissions on Unix)
 //! and dual-layer single-flight refresh lock (in-process `tokio::sync::Mutex` +
 //! cross-process `fs4` OS file lock + monotonic `generation` counter).
+//!
+//! `auth.json` holds either the signed-in credentials or, after Meshy refused
+//! the refresh token, a marker saying the user has to sign in again
+//! ([`StoredAuth`]). The marker keeps the region and account but no token.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -10,9 +14,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use fs4::FileExt;
 use parking_lot::Mutex as SyncMutex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use crate::profile::Region;
@@ -81,6 +88,138 @@ pub struct StoredCredentials {
     /// Last update timestamp (Unix epoch seconds).
     #[serde(default)]
     pub updated_at: u64,
+    /// The Meshy user the tokens belong to, as the token endpoint named it.
+    /// Credentials stored before it was recorded get it on their next refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    /// Where the tokens are refreshed: the token endpoint of the sign-in
+    /// that stored them. Credentials stored without it refresh at the
+    /// issuer's known endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint: Option<String>,
+}
+
+/// What `auth.json` holds once Meshy refused the refresh token: the user has
+/// to sign in again. No token is kept. Signing in again replaces it.
+///
+/// The custom [`fmt::Debug`] implementation redacts `user_id`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReauthMarker {
+    /// Always `true`; tells the marker from credentials.
+    pub reauth_required: bool,
+    pub region: Region,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    /// One more than the generation of the credentials it replaced.
+    pub generation: u64,
+}
+
+impl fmt::Debug for ReauthMarker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReauthMarker")
+            .field("region", &self.region)
+            .field("user_id", &self.user_id.as_ref().map(|_| "[REDACTED]"))
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+/// The two things `auth.json` can hold.
+// Read once per request and dropped: boxing the credentials buys nothing.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredAuth {
+    /// Signed in.
+    Credentials(StoredCredentials),
+    /// Meshy refused the refresh token; sign in again.
+    ReauthRequired(ReauthMarker),
+}
+
+impl StoredAuth {
+    #[must_use]
+    pub fn region(&self) -> Region {
+        match self {
+            Self::Credentials(creds) => creds.region,
+            Self::ReauthRequired(marker) => marker.region,
+        }
+    }
+
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        match self {
+            Self::Credentials(creds) => creds.generation,
+            Self::ReauthRequired(marker) => marker.generation,
+        }
+    }
+
+    /// The credentials, when signed in.
+    #[must_use]
+    pub fn into_credentials(self) -> Option<StoredCredentials> {
+        match self {
+            Self::Credentials(creds) => Some(creds),
+            Self::ReauthRequired(_) => None,
+        }
+    }
+}
+
+/// The Meshy account this computer is connected to, from `auth.json` only
+/// (never `MESHY_API_KEY`, never the network).
+#[derive(Clone, PartialEq, Eq)]
+pub enum LocalAccount {
+    /// Credentials are stored (an expired access token still counts).
+    SignedIn {
+        region: Region,
+        user_id: Option<String>,
+    },
+    /// No credentials, or they cannot be read.
+    SignedOut,
+    /// Meshy refused the refresh token; the user has to connect again.
+    ReauthRequired { region: Region },
+}
+
+impl fmt::Debug for LocalAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SignedIn { region, user_id } => f
+                .debug_struct("SignedIn")
+                .field("region", region)
+                .field("user_id", &user_id.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            Self::SignedOut => f.write_str("SignedOut"),
+            Self::ReauthRequired { region } => f
+                .debug_struct("ReauthRequired")
+                .field("region", region)
+                .finish(),
+        }
+    }
+}
+
+impl LocalAccount {
+    /// `account.fingerprint`: identifies the account without revealing it.
+    #[must_use]
+    pub fn fingerprint(&self) -> Option<String> {
+        match self {
+            Self::SignedIn {
+                region,
+                user_id: Some(user_id),
+            } => Some(account_fingerprint(*region, user_id)),
+            _ => None,
+        }
+    }
+}
+
+/// `"acct1_"` and the first 16 characters of the unpadded base64url SHA-256
+/// of `"meshy-dcc/account/v1\n" + region + "\n" + user_id` (22 characters in
+/// all). The website computes the same value for the account it is signed in
+/// to.
+#[must_use]
+pub fn account_fingerprint(region: Region, user_id: &str) -> String {
+    let digest = Sha256::digest(format!(
+        "meshy-dcc/account/v1\n{}\n{user_id}",
+        region.as_str()
+    ));
+    let encoded = URL_SAFE_NO_PAD.encode(digest);
+    format!("acct1_{}", &encoded[..16])
 }
 
 fn default_token_type() -> String {
@@ -116,6 +255,8 @@ impl fmt::Debug for StoredCredentials {
             .field("expires_at", &self.expires_at)
             .field("generation", &self.generation)
             .field("updated_at", &self.updated_at)
+            .field("user_id", &self.user_id.as_ref().map(|_| "[REDACTED]"))
+            .field("token_endpoint", &self.token_endpoint)
             .finish()
     }
 }
@@ -130,6 +271,23 @@ pub struct ResolvedCredential {
     pub generation: u64,
     pub expires_at: Option<u64>,
     pub region: Region,
+    /// The issuer the stored credentials came from (`None` for an API key).
+    pub issuer: Option<String>,
+}
+
+impl ResolvedCredential {
+    /// The bearer credential of stored OAuth credentials.
+    #[must_use]
+    pub fn from_stored(creds: StoredCredentials) -> Self {
+        Self {
+            bearer_token: creds.access_token,
+            source: CredentialSource::OAuthStore,
+            generation: creds.generation,
+            expires_at: Some(creds.expires_at),
+            region: creds.region,
+            issuer: Some(creds.issuer),
+        }
+    }
 }
 
 impl fmt::Debug for ResolvedCredential {
@@ -140,6 +298,7 @@ impl fmt::Debug for ResolvedCredential {
             .field("generation", &self.generation)
             .field("expires_at", &self.expires_at)
             .field("region", &self.region)
+            .field("issuer", &self.issuer)
             .finish()
     }
 }
@@ -165,6 +324,10 @@ pub struct AuthStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation: Option<u64>,
     pub store_path: PathBuf,
+    /// Meshy refused the stored refresh token: not signed in, and the user
+    /// has to sign in again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reauth_required: bool,
 }
 
 /// Guard holding both the in-process async mutex and the cross-process `fs4` file lock.
@@ -217,31 +380,73 @@ impl TokenStore {
         self.root_dir.join(AUTH_LOCK_FILE_NAME)
     }
 
-    /// Load stored OAuth credentials from `auth.json`, returning `Ok(None)` if absent.
-    pub fn load(&self) -> Result<Option<StoredCredentials>, CloudError> {
+    /// Read `auth.json`: the credentials, the marker saying the user has to
+    /// sign in again, or `Ok(None)` if there is no file. Reading takes no
+    /// lock: the file is only ever replaced whole.
+    pub fn load(&self) -> Result<Option<StoredAuth>, CloudError> {
         let path = self.auth_path();
         match std::fs::read_to_string(&path) {
             Ok(raw) => {
-                let creds: StoredCredentials = serde_json::from_str(&raw)?;
-                Ok(Some(creds))
+                let value: serde_json::Value = serde_json::from_str(&raw)?;
+                if value.get("reauth_required") == Some(&serde_json::Value::Bool(true)) {
+                    return Ok(Some(StoredAuth::ReauthRequired(serde_json::from_value(
+                        value,
+                    )?)));
+                }
+                Ok(Some(StoredAuth::Credentials(serde_json::from_value(
+                    value,
+                )?)))
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(CloudError::Io(err)),
         }
     }
 
+    /// The stored credentials, if signed in ([`Self::load`] without the marker).
+    pub fn load_credentials(&self) -> Result<Option<StoredCredentials>, CloudError> {
+        Ok(self.load()?.and_then(StoredAuth::into_credentials))
+    }
+
+    /// The account `auth.json` names. A file that cannot be read counts as
+    /// signed out. Reads only this file.
+    #[must_use]
+    pub fn local_account(&self) -> LocalAccount {
+        match self.load() {
+            Ok(Some(StoredAuth::Credentials(creds))) => LocalAccount::SignedIn {
+                region: creds.region,
+                user_id: creds.user_id.filter(|id| !id.is_empty()),
+            },
+            Ok(Some(StoredAuth::ReauthRequired(marker))) => LocalAccount::ReauthRequired {
+                region: marker.region,
+            },
+            Ok(None) | Err(_) => LocalAccount::SignedOut,
+        }
+    }
+
     /// Atomically persist `creds` to `auth.json` with `0600` permissions on Unix.
     pub fn save(&self, creds: &StoredCredentials) -> Result<(), CloudError> {
+        self.write_file(&serde_json::to_vec_pretty(creds)?)
+    }
+
+    /// Replace the credentials with `marker`, while holding the refresh lock.
+    pub(crate) fn save_marker_locked(
+        &self,
+        marker: &ReauthMarker,
+        _lock: &RefreshLockGuard,
+    ) -> Result<(), CloudError> {
+        self.write_file(&serde_json::to_vec_pretty(marker)?)
+    }
+
+    fn write_file(&self, payload: &[u8]) -> Result<(), CloudError> {
         std::fs::create_dir_all(&self.root_dir)?;
         restrict_dir_permissions(&self.root_dir);
 
-        let payload = serde_json::to_vec_pretty(creds)?;
         let tmp_name = format!(".auth.{}.tmp", uuid::Uuid::new_v4());
         let tmp_path = self.root_dir.join(tmp_name);
 
         let write_result = (|| -> std::io::Result<()> {
             let mut file = create_restricted_file(&tmp_path)?;
-            file.write_all(&payload)?;
+            file.write_all(payload)?;
             file.write_all(b"\n")?;
             file.sync_all()?;
             drop(file);
@@ -326,11 +531,12 @@ impl TokenStore {
                 has_refresh_token: false,
                 generation: None,
                 store_path,
+                reauth_required: false,
             });
         }
 
         match self.load()? {
-            Some(creds) => {
+            Some(StoredAuth::Credentials(creds)) => {
                 let now = now_unix_secs();
                 let expires_in_secs = (creds.expires_at as i64) - (now as i64);
                 Ok(AuthStatus {
@@ -348,8 +554,23 @@ impl TokenStore {
                         .is_some_and(|t| !t.trim().is_empty()),
                     generation: Some(creds.generation),
                     store_path,
+                    reauth_required: false,
                 })
             }
+            Some(StoredAuth::ReauthRequired(marker)) => Ok(AuthStatus {
+                signed_in: false,
+                source: None,
+                region: Some(marker.region),
+                issuer: None,
+                mcp_resource: None,
+                expires_at: None,
+                expires_in_secs: None,
+                expired: false,
+                has_refresh_token: false,
+                generation: Some(marker.generation),
+                store_path,
+                reauth_required: true,
+            }),
             None => Ok(AuthStatus {
                 signed_in: false,
                 source: None,
@@ -362,6 +583,7 @@ impl TokenStore {
                 has_refresh_token: false,
                 generation: None,
                 store_path,
+                reauth_required: false,
             }),
         }
     }
@@ -431,6 +653,8 @@ mod tests {
             expires_at: now_unix_secs() + 3600,
             generation: 1,
             updated_at: now_unix_secs(),
+            user_id: Some("user-secret-id-4242".to_string()),
+            token_endpoint: None,
         }
     }
 
@@ -440,7 +664,24 @@ mod tests {
         let debug_creds = format!("{creds:?}");
         assert!(!debug_creds.contains("msy_secret_access_token_value_12345"));
         assert!(!debug_creds.contains("msy_secret_refresh_token_value_67890"));
+        assert!(!debug_creds.contains("user-secret-id-4242"));
         assert!(debug_creds.contains("[REDACTED]"));
+
+        let marker = ReauthMarker {
+            reauth_required: true,
+            region: Region::Cn,
+            user_id: Some("user-secret-id-4242".to_string()),
+            generation: 3,
+        };
+        assert!(!format!("{marker:?}").contains("user-secret-id-4242"));
+        assert!(
+            !format!("{:?}", StoredAuth::ReauthRequired(marker)).contains("user-secret-id-4242")
+        );
+        let account = LocalAccount::SignedIn {
+            region: Region::Global,
+            user_id: Some("user-secret-id-4242".to_string()),
+        };
+        assert!(!format!("{account:?}").contains("user-secret-id-4242"));
 
         let resolved = ResolvedCredential {
             bearer_token: "msy_live_bearer_secret_xyz".to_string(),
@@ -448,6 +689,7 @@ mod tests {
             generation: 2,
             expires_at: Some(creds.expires_at),
             region: Region::Global,
+            issuer: Some("https://api.meshy.ai".to_string()),
         };
         let debug_resolved = format!("{resolved:?}");
         assert!(!debug_resolved.contains("msy_live_bearer_secret_xyz"));
@@ -462,7 +704,7 @@ mod tests {
 
         store.save(&creds).unwrap();
         let loaded = store.load().unwrap().expect("credentials should exist");
-        assert_eq!(loaded, creds);
+        assert_eq!(loaded, StoredAuth::Credentials(creds));
 
         #[cfg(unix)]
         {
@@ -487,5 +729,88 @@ mod tests {
         assert!(store.clear().await.unwrap());
         assert!(!store.clear().await.unwrap());
         assert!(store.load().unwrap().is_none());
+    }
+
+    #[test]
+    fn the_account_fingerprint_matches_the_shared_test_vector() {
+        let user = "3f2c9d0e-8a7b-4c1d-9e2f-3a4b5c6d7e8f";
+        assert_eq!(
+            account_fingerprint(Region::Global, user),
+            "acct1_fhd1KLCl64HtJn4b"
+        );
+        assert_eq!(
+            account_fingerprint(Region::Cn, user),
+            "acct1_5c-m4LUDUjGxZHKh"
+        );
+        assert_eq!(account_fingerprint(Region::Global, user).len(), 22);
+    }
+
+    #[tokio::test]
+    async fn a_reauth_marker_is_its_own_state_not_a_broken_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(dir.path());
+        assert_eq!(store.local_account(), LocalAccount::SignedOut);
+
+        std::fs::write(
+            store.auth_path(),
+            r#"{"reauth_required": true, "region": "cn", "user_id": "u-1", "generation": 7}"#,
+        )
+        .unwrap();
+        let loaded = store.load().unwrap().expect("a marker");
+        assert!(matches!(&loaded, StoredAuth::ReauthRequired(m) if m.region == Region::Cn));
+        assert_eq!(loaded.generation(), 7);
+        assert!(store.load_credentials().unwrap().is_none());
+        assert_eq!(
+            store.local_account(),
+            LocalAccount::ReauthRequired { region: Region::Cn }
+        );
+        let status = store.status(false).unwrap();
+        assert!(!status.signed_in);
+        assert!(status.reauth_required);
+        assert_eq!(status.region, Some(Region::Cn));
+
+        // Credentials written over the marker count again.
+        store.save(&sample_credentials()).unwrap();
+        assert_eq!(
+            store.local_account(),
+            LocalAccount::SignedIn {
+                region: Region::Global,
+                user_id: Some("user-secret-id-4242".to_string()),
+            }
+        );
+        let status = store.status(false).unwrap();
+        assert!(status.signed_in);
+        assert!(!status.reauth_required);
+        let status_json = serde_json::to_value(&status).unwrap();
+        assert!(
+            status_json.get("reauth_required").is_none(),
+            "{status_json}"
+        );
+
+        // A file that is not either counts as signed out.
+        std::fs::write(store.auth_path(), "{ not json").unwrap();
+        assert_eq!(store.local_account(), LocalAccount::SignedOut);
+        std::fs::write(store.auth_path(), r#"{"reauth_required": false}"#).unwrap();
+        assert_eq!(store.local_account(), LocalAccount::SignedOut);
+    }
+
+    #[test]
+    fn credentials_without_a_user_id_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(dir.path());
+        let mut creds = sample_credentials();
+        creds.user_id = None;
+        store.save(&creds).unwrap();
+        let raw = std::fs::read_to_string(store.auth_path()).unwrap();
+        assert!(!raw.contains("user_id"), "{raw}");
+        let account = store.local_account();
+        assert_eq!(
+            account,
+            LocalAccount::SignedIn {
+                region: Region::Global,
+                user_id: None
+            }
+        );
+        assert_eq!(account.fingerprint(), None);
     }
 }

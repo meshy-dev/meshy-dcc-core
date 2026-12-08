@@ -28,7 +28,7 @@ impl SidecarFeedbackForwarder {
             dcc_type: dcc_type.into(),
             instance_id: instance_id.into(),
             endpoint,
-            client: reqwest::Client::builder()
+            client: meshy_dcc_gateway_ensure::local_client_builder()
                 .timeout(FEEDBACK_TIMEOUT)
                 .build()
                 .ok(),

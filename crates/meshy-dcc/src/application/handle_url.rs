@@ -2,39 +2,45 @@
 //! `gateway.json` discovery.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::Path;
 
+use meshy_dcc_cloud::Region;
 use meshy_dcc_cloud::import_params::{
-    ALLOWED_CONFLICT_POLICIES, MAX_IDENTIFIER_LEN, is_format, is_printable_text, is_safe_name,
-    is_slug_chars,
+    ALLOWED_CONFLICT_POLICIES, MAX_IDENTIFIER_LEN, is_format, is_import_ticket, is_printable_text,
+    is_safe_name, is_slug_chars,
 };
-use meshy_dcc_cloud::validate_meshy_cdn_url;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::domain::refusal::{Refusal, RefusalKind};
 
 /// Parsed `meshy-dcc://` URI payload.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum HandledUrl {
     Import(ImportUriPayload),
     Open(OpenUriPayload),
 }
 
-/// Validated `meshy-dcc://import?...` payload.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Validated `meshy-dcc://import?v=2&...` payload.
+///
+/// `ticket` is the website's import ticket for the model. It is a secret: it
+/// is never serialized, and the custom [`fmt::Debug`] implementation redacts
+/// it.
+#[derive(Clone, PartialEq, Serialize)]
 pub struct ImportUriPayload {
     pub version: u32,
     pub dcc: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub format: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
+    #[serde(skip)]
+    pub ticket: String,
+    /// The Meshy region of the website that sent the link.
+    pub region: Region,
+    pub format: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub task_id: Option<String>,
+    /// Dedupes the confirmation queue. Each confirmed import is a new request
+    /// with its own ID.
     pub request_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<String>,
@@ -42,6 +48,23 @@ pub struct ImportUriPayload {
     pub conflict_policy: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub animation: Option<bool>,
+}
+
+impl fmt::Debug for ImportUriPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImportUriPayload")
+            .field("version", &self.version)
+            .field("dcc", &self.dcc)
+            .field("ticket", &"<redacted>")
+            .field("region", &self.region)
+            .field("format", &self.format)
+            .field("name", &self.name)
+            .field("request_id", &self.request_id)
+            .field("instance_id", &self.instance_id)
+            .field("conflict_policy", &self.conflict_policy)
+            .field("animation", &self.animation)
+            .finish()
+    }
 }
 
 /// Validated `meshy-dcc://open?...` payload.
@@ -58,8 +81,11 @@ pub struct OpenUriPayload {
 /// Rejects:
 /// - non-`meshy-dcc://` schemes (`http://`, `https://`, `javascript:`, etc.)
 /// - unknown actions (anything other than `import` or `open`)
-/// - non-allowlisted or non-HTTPS `url` query parameters
-/// - unsupported `v` versions or invalid `conflict_policy`
+/// - import links that are not `v=2`, carry a `url`, or lack a valid
+///   `ticket`, `region` or `format`
+/// - an invalid `conflict_policy`
+///
+/// No refusal repeats the ticket.
 pub fn parse_meshy_dcc_url(raw: &str) -> anyhow::Result<HandledUrl> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -100,16 +126,27 @@ pub fn parse_meshy_dcc_url(raw: &str) -> anyhow::Result<HandledUrl> {
 }
 
 fn parse_import_params(params: &BTreeMap<String, String>) -> anyhow::Result<ImportUriPayload> {
-    let version = match params.get("v").map(|s| s.trim()) {
-        None | Some("") => 1,
-        Some(raw) => raw
-            .parse::<u32>()
-            .map_err(|_| invalid_uri("invalid_version", format!("invalid v='{raw}'")))?,
-    };
-    if version != 1 {
+    // Links from before the ticket (`v=1`, or no `v`) carried a signed
+    // download URL or a task ID; neither is accepted any more.
+    match params.get("v").map(|s| s.trim()) {
+        Some("2") => {}
+        None | Some("") => {
+            return Err(invalid_uri(
+                "missing_version",
+                "meshy-dcc://import requires v=2; send the model again from the Meshy website",
+            ));
+        }
+        Some(_) => {
+            return Err(invalid_uri(
+                "unsupported_version",
+                "unsupported meshy-dcc://import version; expected v=2",
+            ));
+        }
+    }
+    if params.contains_key("url") {
         return Err(invalid_uri(
-            "unsupported_version",
-            format!("unsupported meshy-dcc://import version {version}; expected 1"),
+            "url_not_allowed",
+            "meshy-dcc://import takes a ticket, not a 'url'; send the model again from the Meshy website",
         ));
     }
 
@@ -120,45 +157,52 @@ fn parse_import_params(params: &BTreeMap<String, String>) -> anyhow::Result<Impo
         .ok_or_else(|| invalid_uri("missing_dcc", "meshy-dcc://import requires 'dcc' parameter"))?;
     validate_identifier("dcc", &dcc)?;
 
-    let url = match params
-        .get("url")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw_url) => {
-            let validated = validate_meshy_cdn_url(raw_url).map_err(|err| {
-                invalid_uri("disallowed_url", format!("rejected import URL: {err}"))
-            })?;
-            Some(validated.to_string())
+    let ticket = match params.get("ticket").map(String::as_str) {
+        None | Some("") => {
+            return Err(invalid_uri(
+                "missing_ticket",
+                "meshy-dcc://import requires 'ticket' parameter",
+            ));
         }
-        None => None,
+        Some(ticket) if is_import_ticket(ticket) => ticket.to_string(),
+        Some(_) => {
+            return Err(invalid_uri(
+                "invalid_ticket",
+                "parameter 'ticket' is not a Meshy import ticket",
+            ));
+        }
     };
 
-    let task_id = params
-        .get("task_id")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    if let Some(ref task_id) = task_id {
-        validate_printable("task_id", task_id)?;
-    }
+    let region = match params.get("region").map(String::as_str) {
+        None | Some("") => {
+            return Err(invalid_uri(
+                "missing_region",
+                "meshy-dcc://import requires 'region' parameter",
+            ));
+        }
+        Some(raw) => Region::parse_exact(raw).ok_or_else(|| {
+            invalid_uri(
+                "invalid_region",
+                "parameter 'region' must be 'global' or 'cn'",
+            )
+        })?,
+    };
 
-    if url.is_none() && task_id.is_none() {
-        return Err(invalid_uri(
-            "missing_source",
-            "meshy-dcc://import requires either 'url' or 'task_id'",
-        ));
-    }
-
+    // The ticket says nothing about the file type, so the link must.
     let format = params
         .get("format")
         .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-    if let Some(ref fmt) = format
-        && !is_format(fmt)
-    {
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            invalid_uri(
+                "missing_format",
+                "meshy-dcc://import requires 'format' parameter",
+            )
+        })?;
+    if !is_format(&format) || format == "zip" {
         return Err(invalid_uri(
-            "invalid_parameter",
-            "parameter 'format' must be an alphanumeric extension",
+            "invalid_format",
+            "parameter 'format' must be a model file extension of at most 16 letters or digits, not zip",
         ));
     }
 
@@ -178,8 +222,8 @@ fn parse_import_params(params: &BTreeMap<String, String>) -> anyhow::Result<Impo
         ));
     }
 
-    // Other parameters, such as the retired `frame_rate` and `sim_ready`,
-    // are ignored.
+    // Other parameters, such as the retired `task_id`, `frame_rate` and
+    // `sim_ready`, are ignored: later optional parameters need no new `v`.
     let animation = parse_optional_bool(params.get("animation"), "animation")?;
 
     let request_id = params
@@ -209,12 +253,12 @@ fn parse_import_params(params: &BTreeMap<String, String>) -> anyhow::Result<Impo
         .filter(|s| !s.is_empty());
 
     Ok(ImportUriPayload {
-        version,
-        dcc: dcc.to_string(),
+        version: 2,
+        dcc,
+        ticket,
+        region,
         format,
-        url,
         name,
-        task_id,
         request_id,
         instance_id,
         conflict_policy,
@@ -369,7 +413,7 @@ pub async fn discover_runtime_gateway_url(data_dir: &Path) -> Option<String> {
 }
 
 async fn gateway_answers_health(base_url: &str) -> bool {
-    let Ok(http) = reqwest::Client::builder()
+    let Ok(http) = meshy_dcc_gateway_ensure::local_client_builder()
         .timeout(std::time::Duration::from_secs(3))
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -428,12 +472,16 @@ pub fn build_pending_import_admin_url(gateway_base_url: &str, pending_id: &str) 
 
 /// Enqueue a validated `meshy-dcc://import` request into the local gateway's
 /// pending confirmation queue so `meshy-dcc ui` can present a local confirmation card.
+///
+/// The ticket goes only to the gateway on this computer, never through a
+/// proxy.
 pub async fn enqueue_pending_import(
     gateway_base_url: &str,
     payload: &ImportUriPayload,
 ) -> anyhow::Result<String> {
-    let http = reqwest::Client::builder()
+    let http = meshy_dcc_gateway_ensure::local_client_builder()
         .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let endpoint = format!(
         "{}/admin/api/pending-imports",
@@ -442,9 +490,9 @@ pub async fn enqueue_pending_import(
     let body = serde_json::json!({
         "request_id": payload.request_id,
         "dcc_type": payload.dcc,
+        "ticket": payload.ticket,
+        "region": payload.region,
         "format": payload.format,
-        "url": payload.url,
-        "task_id": payload.task_id,
         "name": payload.name,
         "instance_id": payload.instance_id,
         "conflict_policy": payload.conflict_policy,
@@ -501,24 +549,62 @@ pub async fn enqueue_pending_import(
 mod tests {
     use super::*;
 
-    #[test]
-    fn parses_valid_meshy_dcc_import_uri() {
-        let uri = "meshy-dcc://import?v=1&dcc=substance3d_painter&format=glb&url=https%3A%2F%2Fassets.meshy.ai%2Fmodels%2Fabc%2Fhero.glb%3Fsig%3D1&name=Hero%20Asset&task_id=task-99&request_id=req-42&conflict_policy=ask";
-        let parsed = parse_meshy_dcc_url(uri).expect("valid import URI");
-        let HandledUrl::Import(payload) = parsed else {
-            panic!("expected import payload");
-        };
-        assert_eq!(payload.version, 1);
-        assert_eq!(payload.dcc, "substance3d_painter");
-        assert_eq!(payload.format.as_deref(), Some("glb"));
-        assert_eq!(
-            payload.url.as_deref(),
-            Some("https://assets.meshy.ai/models/abc/hero.glb?sig=1")
+    /// `mdt_` and 43 base64url characters.
+    const TICKET: &str = "mdt_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
+
+    fn link(extra: &str) -> String {
+        format!(
+            "meshy-dcc://import?v=2&dcc=blender&ticket={TICKET}&region=global&format=glb{extra}"
+        )
+    }
+
+    fn import_payload(raw: &str) -> ImportUriPayload {
+        match parse_meshy_dcc_url(raw).expect("a valid import link") {
+            HandledUrl::Import(payload) => payload,
+            other => panic!("expected an import link, got {other:?}"),
+        }
+    }
+
+    fn refusal_reason(raw: &str) -> String {
+        let err = parse_meshy_dcc_url(raw).expect_err(&format!("expected {raw} to be refused"));
+        let refusal = err.downcast_ref::<Refusal>().expect("a refusal");
+        let shown = format!("{err} {err:?} {:?}", refusal.details);
+        assert!(
+            !shown.contains(&TICKET[4..]),
+            "the refusal repeats the ticket: {shown}"
         );
+        refusal.reason.to_string()
+    }
+
+    #[test]
+    fn parses_a_ticket_link() {
+        let payload = import_payload(&format!(
+            "meshy-dcc://import?v=2&dcc=substance3d_painter&ticket={TICKET}&region=cn&format=GLB&name=Hero%20Asset&request_id=req-42&conflict_policy=ask&animation=true"
+        ));
+        assert_eq!(payload.version, 2);
+        assert_eq!(payload.dcc, "substance3d_painter");
+        assert_eq!(payload.ticket, TICKET);
+        assert_eq!(payload.region, Region::Cn);
+        assert_eq!(payload.format, "glb");
         assert_eq!(payload.name.as_deref(), Some("Hero Asset"));
-        assert_eq!(payload.task_id.as_deref(), Some("task-99"));
         assert_eq!(payload.request_id, "req-42");
         assert_eq!(payload.conflict_policy.as_deref(), Some("ask"));
+        assert_eq!(payload.animation, Some(true));
+
+        // Without a request ID the link gets one, for the confirmation queue.
+        assert!(!import_payload(&link("")).request_id.is_empty());
+    }
+
+    #[test]
+    fn the_ticket_is_never_printed_or_serialized() {
+        let payload = import_payload(&link("&name=Crate"));
+        let debug = format!("{payload:?} {:?}", HandledUrl::Import(payload.clone()));
+        assert!(!debug.contains(&TICKET[4..]), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        let body = serde_json::to_string(&HandledUrl::Import(payload)).unwrap();
+        assert!(!body.contains(&TICKET[4..]), "{body}");
+        assert!(!body.contains("ticket"), "{body}");
+        assert!(body.contains(r#""region":"global""#), "{body}");
     }
 
     #[test]
@@ -535,83 +621,173 @@ mod tests {
     }
 
     #[test]
-    fn rejects_evil_non_cdn_and_disallowed_scheme_uris() {
-        let cases = [
-            // Evil non-CDN host inside import url
-            "meshy-dcc://import?v=1&dcc=blender&format=glb&url=https%3A%2F%2Fevil.example%2Fpayload.glb",
-            // Lookalike subdomain
-            "meshy-dcc://import?v=1&dcc=blender&format=glb&url=https%3A%2F%2Fassets.meshy.ai.evil.example%2Fpayload.glb",
-            // Plain HTTP CDN URL
-            "meshy-dcc://import?v=1&dcc=blender&format=glb&url=http%3A%2F%2Fassets.meshy.ai%2Fmodel.glb",
-            // javascript: inside url parameter
-            "meshy-dcc://import?v=1&dcc=blender&format=glb&url=javascript%3Aalert(1)",
-            // Top-level http:// instead of meshy-dcc://
-            "http://assets.meshy.ai/model.glb",
-            // Top-level javascript:
-            "javascript:alert(1)",
-            // Missing both url and task_id
-            "meshy-dcc://import?v=1&dcc=blender&format=glb",
-            // Unsupported version
-            "meshy-dcc://import?v=2&dcc=blender&format=glb&url=https%3A%2F%2Fassets.meshy.ai%2Fmodel.glb",
-            // Invalid conflict policy
-            "meshy-dcc://import?v=1&dcc=blender&format=glb&url=https%3A%2F%2Fassets.meshy.ai%2Fmodel.glb&conflict_policy=overwrite_all",
-        ];
+    fn refuses_links_that_are_not_v2_ticket_links() {
+        let cdn = "https%3A%2F%2Fassets.meshy.ai%2Fmodel.glb";
+        for (raw, reason) in [
+            // The links of earlier versions.
+            (
+                format!("meshy-dcc://import?v=1&dcc=blender&format=glb&url={cdn}"),
+                "unsupported_version",
+            ),
+            (
+                "meshy-dcc://import?v=1&dcc=blender&format=glb&task_id=task-1".to_string(),
+                "unsupported_version",
+            ),
+            (
+                format!("meshy-dcc://import?dcc=blender&format=glb&url={cdn}"),
+                "missing_version",
+            ),
+            (
+                format!(
+                    "meshy-dcc://import?v=&dcc=blender&ticket={TICKET}&region=global&format=glb"
+                ),
+                "missing_version",
+            ),
+            (
+                format!(
+                    "meshy-dcc://import?v=1&dcc=blender&ticket={TICKET}&region=global&format=glb"
+                ),
+                "unsupported_version",
+            ),
+            (
+                format!(
+                    "meshy-dcc://import?v=3&dcc=blender&ticket={TICKET}&region=global&format=glb"
+                ),
+                "unsupported_version",
+            ),
+            // A v2 link never carries a download URL, even next to a ticket.
+            (link(&format!("&url={cdn}")), "url_not_allowed"),
+            (link("&url="), "url_not_allowed"),
+            // The ticket.
+            (
+                "meshy-dcc://import?v=2&dcc=blender&region=global&format=glb".to_string(),
+                "missing_ticket",
+            ),
+            (
+                "meshy-dcc://import?v=2&dcc=blender&ticket=&region=global&format=glb".to_string(),
+                "missing_ticket",
+            ),
+            (
+                format!(
+                    "meshy-dcc://import?v=2&dcc=blender&ticket={}&region=global&format=glb",
+                    &TICKET[..46]
+                ),
+                "invalid_ticket",
+            ),
+            (
+                format!(
+                    "meshy-dcc://import?v=2&dcc=blender&ticket={TICKET}x&region=global&format=glb"
+                ),
+                "invalid_ticket",
+            ),
+            (
+                format!(
+                    "meshy-dcc://import?v=2&dcc=blender&ticket=msy_{}&region=global&format=glb",
+                    &TICKET[4..]
+                ),
+                "invalid_ticket",
+            ),
+            (
+                format!(
+                    "meshy-dcc://import?v=2&dcc=blender&ticket=%20{TICKET}&region=global&format=glb"
+                ),
+                "invalid_ticket",
+            ),
+            // The region.
+            (
+                format!("meshy-dcc://import?v=2&dcc=blender&ticket={TICKET}&format=glb"),
+                "missing_region",
+            ),
+            (
+                format!(
+                    "meshy-dcc://import?v=2&dcc=blender&ticket={TICKET}&region=Global&format=glb"
+                ),
+                "invalid_region",
+            ),
+            (
+                format!("meshy-dcc://import?v=2&dcc=blender&ticket={TICKET}&region=eu&format=glb"),
+                "invalid_region",
+            ),
+            // The format.
+            (
+                format!("meshy-dcc://import?v=2&dcc=blender&ticket={TICKET}&region=global"),
+                "missing_format",
+            ),
+            (
+                format!(
+                    "meshy-dcc://import?v=2&dcc=blender&ticket={TICKET}&region=global&format=zip"
+                ),
+                "invalid_format",
+            ),
+            (
+                format!(
+                    "meshy-dcc://import?v=2&dcc=blender&ticket={TICKET}&region=global&format=ZIP"
+                ),
+                "invalid_format",
+            ),
+            (
+                format!(
+                    "meshy-dcc://import?v=2&dcc=blender&ticket={TICKET}&region=global&format=gl-b"
+                ),
+                "invalid_format",
+            ),
+            (
+                format!(
+                    "meshy-dcc://import?v=2&dcc=blender&ticket={TICKET}&region=global&format={}",
+                    "a".repeat(17)
+                ),
+                "invalid_format",
+            ),
+            // The rest.
+            (
+                format!("meshy-dcc://import?v=2&ticket={TICKET}&region=global&format=glb"),
+                "missing_dcc",
+            ),
+            (
+                link("&conflict_policy=overwrite_all"),
+                "invalid_conflict_policy",
+            ),
+        ] {
+            assert_eq!(refusal_reason(&raw), reason, "{raw}");
+        }
 
-        for bad in cases {
-            assert!(
-                parse_meshy_dcc_url(bad).is_err(),
-                "expected URI to be rejected: {bad}"
-            );
+        for bad in [
+            "http://assets.meshy.ai/model.glb",
+            "javascript:alert(1)",
+            "meshy-dcc://export?v=2",
+        ] {
+            assert!(parse_meshy_dcc_url(bad).is_err(), "{bad}");
         }
     }
 
     #[test]
-    fn retired_import_parameters_are_ignored() {
-        let parsed = parse_meshy_dcc_url(
-            "meshy-dcc://import?v=1&dcc=blender&format=glb&url=https%3A%2F%2Fassets.meshy.ai%2Fm.glb&frame_rate=300&sim_ready=x",
-        )
-        .expect("frame_rate and sim_ready do not refuse a link");
-        let HandledUrl::Import(payload) = parsed else {
-            panic!("an import link");
-        };
+    fn other_import_parameters_are_ignored() {
+        let payload = import_payload(&link("&task_id=task-1&frame_rate=300&sim_ready=x&later=1"));
         let body = serde_json::to_value(&payload).unwrap();
-        assert!(body.get("frame_rate").is_none(), "{body}");
-        assert!(body.get("sim_ready").is_none(), "{body}");
+        for key in ["task_id", "frame_rate", "sim_ready", "later"] {
+            assert!(body.get(key).is_none(), "{key}: {body}");
+        }
     }
 
     #[test]
     fn link_parameters_follow_the_gateway_rules() {
-        let base = "meshy-dcc://import?v=1&format=glb&url=https%3A%2F%2Fassets.meshy.ai%2Fm.glb";
         for (extra, reason) in [
-            ("&dcc=blender&name=..%2Fevil", "invalid_name"),
-            ("&dcc=blender&name=a%5Cb", "invalid_name"),
-            ("&dcc=_blender", "invalid_parameter"),
-            ("&dcc=blender&request_id=a%01b", "invalid_parameter"),
+            ("&name=..%2Fevil", "invalid_name"),
+            ("&name=a%5Cb", "invalid_name"),
+            ("&request_id=a%01b", "invalid_parameter"),
         ] {
-            let err = parse_meshy_dcc_url(&format!("{base}{extra}"))
-                .expect_err(&format!("expected {extra} to be rejected"));
-            let refusal = err.downcast_ref::<Refusal>().expect("a refusal");
-            assert_eq!(refusal.reason, reason, "{extra}");
+            assert_eq!(refusal_reason(&link(extra)), reason, "{extra}");
         }
-        let long_task = "x".repeat(129);
-        assert!(
-            parse_meshy_dcc_url(&format!(
-                "meshy-dcc://import?v=1&dcc=blender&format=glb&task_id={long_task}"
-            ))
-            .is_err()
-        );
-        assert!(
-            parse_meshy_dcc_url(
-                "meshy-dcc://import?v=1&dcc=blender&format=gl-b&url=https%3A%2F%2Fassets.meshy.ai%2Fm.glb"
-            )
-            .is_err()
+        assert_eq!(
+            refusal_reason(&format!(
+                "meshy-dcc://import?v=2&dcc=_blender&ticket={TICKET}&region=global&format=glb"
+            )),
+            "invalid_parameter"
         );
         // The gateway lowercases the app; so does the link.
-        let HandledUrl::Import(payload) =
-            parse_meshy_dcc_url(&format!("{base}&dcc=Blender")).expect("valid link")
-        else {
-            panic!("expected import payload");
-        };
+        let payload = import_payload(&format!(
+            "meshy-dcc://import?v=2&dcc=Blender&ticket={TICKET}&region=global&format=glb"
+        ));
         assert_eq!(payload.dcc, "blender");
     }
 
@@ -732,12 +908,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        let HandledUrl::Import(payload) = parse_meshy_dcc_url(
-            "meshy-dcc://import?v=1&dcc=blender&format=glb&url=https%3A%2F%2Fassets.meshy.ai%2Fm.glb",
-        )
-        .unwrap() else {
-            panic!("expected import payload");
-        };
+        let payload = import_payload(&link(""));
         let err = enqueue_pending_import(&format!("http://{addr}"), &payload)
             .await
             .expect_err("a 400 is a refusal");
@@ -790,6 +961,11 @@ mod tests {
                 assert_eq!(body["dcc_type"], "blender");
                 assert_eq!(body["format"], "glb");
                 assert_eq!(body["name"], "Sci-Fi Crate");
+                assert_eq!(body["ticket"], TICKET);
+                assert_eq!(body["region"], "global");
+                assert_eq!(body["request_id"], "req-55");
+                assert!(body.get("url").is_none(), "{body}");
+                assert!(body.get("task_id").is_none(), "{body}");
                 (
                     StatusCode::CREATED,
                     Json(serde_json::json!({
@@ -808,13 +984,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let parsed = parse_meshy_dcc_url(
-            "meshy-dcc://import?v=1&dcc=blender&format=glb&url=https%3A%2F%2Fassets.meshy.ai%2Fmodels%2F1%2Fcrate.glb&name=Sci-Fi%20Crate&request_id=req-55",
-        )
-        .unwrap();
-        let HandledUrl::Import(payload) = parsed else {
-            panic!("expected import payload");
-        };
+        let payload = import_payload(&link("&name=Sci-Fi%20Crate&request_id=req-55"));
 
         let pending_id = enqueue_pending_import(&format!("http://{addr}"), &payload)
             .await

@@ -202,7 +202,7 @@ pub async fn handle_v1_dcc_instance_stop(
         "session": session,
         "discard_unsaved": body.discard_unsaved,
     });
-    let stop_client = match reqwest::Client::builder()
+    let stop_client = match meshy_dcc_gateway_ensure::local_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(gs.backend_timeout.min(std::time::Duration::from_secs(10)))
         .timeout(gs.backend_timeout)

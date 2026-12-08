@@ -16,24 +16,30 @@
 #[cfg(feature = "asset-transfer")]
 pub mod asset;
 pub mod import_params;
+pub mod link;
 pub mod mcp;
 pub mod oauth;
 pub mod profile;
+mod proxy;
+#[cfg(feature = "asset-transfer")]
+pub mod redeem;
 #[cfg(feature = "asset-transfer")]
 pub mod textures;
 pub mod token_store;
 
+pub use link::{LINK_TTL, LinkOutcome, LinkParams, LinkSession};
 pub use mcp::{DownloadModelResult, HostedMcpClient};
 pub use oauth::{
     AuthManager, CallbackParams, DevicePrompt, OAuthMetadata, PkceChallenge,
     validate_callback_query,
 };
 pub use profile::{
-    CDN_ALLOWED_HOSTS, CloudProfile, ENV_MCP_URL, ENV_OAUTH_ISSUER, Region, dcc_type_to_consumer,
-    validate_meshy_cdn_url,
+    CDN_ALLOWED_HOSTS, CloudProfile, ENV_MCP_URL, ENV_OAUTH_ISSUER, ENV_WEB_ORIGIN, Region,
+    dcc_type_to_consumer, validate_meshy_cdn_url,
 };
 pub use token_store::{
-    AuthStatus, CredentialSource, ResolvedCredential, StoredCredentials, TokenStore,
+    AuthStatus, CredentialSource, LocalAccount, ReauthMarker, ResolvedCredential, StoredAuth,
+    StoredCredentials, TokenStore, account_fingerprint,
 };
 
 /// First-party public OAuth 2.1 client identifier for Meshy DCC Core.
@@ -59,6 +65,9 @@ pub enum CloudError {
 
     #[error("stored credentials have no refresh token; run `meshy-dcc auth login`")]
     MissingRefreshToken,
+
+    #[error("Meshy no longer accepts this sign-in; run `meshy-dcc auth login` to sign in again")]
+    ReauthRequired,
 
     #[error("OAuth callback state mismatch")]
     StateMismatch,

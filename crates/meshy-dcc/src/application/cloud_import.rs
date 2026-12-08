@@ -64,11 +64,30 @@ pub struct GatewayImportRequest {
     pub request_id: String,
     pub dcc_type: String,
     pub instance_id: Option<String>,
-    pub url: String,
+    pub source: GatewayImportSource,
     pub format: String,
     pub name: Option<String>,
     pub conflict_policy: Option<String>,
     pub animation: Option<bool>,
+}
+
+/// Where the gateway gets the model: a Meshy CDN URL, or an import ticket it
+/// redeems with the local Meshy sign-in.
+///
+/// The custom [`std::fmt::Debug`] implementation redacts both.
+#[derive(Clone, PartialEq, Eq)]
+pub enum GatewayImportSource {
+    Url(String),
+    Ticket(String),
+}
+
+impl std::fmt::Debug for GatewayImportSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Url(_) => f.write_str("Url(<redacted>)"),
+            Self::Ticket(_) => f.write_str("Ticket(<redacted>)"),
+        }
+    }
 }
 
 /// Resolved live instance routing coordinates.
@@ -118,7 +137,7 @@ pub async fn run_cli_import(
                     request_id: uuid::Uuid::new_v4().to_string(),
                     dcc_type: instance.dcc_type,
                     instance_id: Some(instance.instance_id),
-                    url: validated.to_string(),
+                    source: GatewayImportSource::Url(validated.to_string()),
                     format: resolved_format,
                     name: req.name,
                     conflict_policy: Some(req.conflict_policy),
@@ -138,7 +157,7 @@ pub async fn run_cli_import(
                     request_id: uuid::Uuid::new_v4().to_string(),
                     dcc_type: instance.dcc_type,
                     instance_id: Some(instance.instance_id),
-                    url: signed_url,
+                    source: GatewayImportSource::Url(signed_url),
                     format,
                     name: req.name,
                     conflict_policy: Some(req.conflict_policy),
@@ -159,7 +178,7 @@ pub async fn resolve_task_download_url(
 ) -> anyhow::Result<String> {
     let store = TokenStore::default_store();
     let region = region_override
-        .or_else(|| store.load().ok().flatten().map(|c| c.region))
+        .or_else(|| store.load().ok().flatten().map(|stored| stored.region()))
         .unwrap_or(Region::Global);
     let profile = CloudProfile::from_env(region);
     let auth = Arc::new(AuthManager::new(store, profile)?);
@@ -191,7 +210,9 @@ pub async fn submit_and_poll_gateway_import(
     base_url: &str,
     req: GatewayImportRequest,
 ) -> anyhow::Result<Value> {
-    let http = reqwest::Client::builder()
+    // The gateway is on this computer: never send the request (and the ticket
+    // or signed URL in it) through a proxy.
+    let http = meshy_dcc_gateway_ensure::local_client_builder()
         .timeout(Duration::from_secs(30))
         .build()?;
     let trimmed = base_url.trim_end_matches('/');
@@ -200,7 +221,10 @@ pub async fn submit_and_poll_gateway_import(
     let mut body = Map::new();
     body.insert("request_id".to_string(), json!(req.request_id));
     body.insert("dcc_type".to_string(), json!(req.dcc_type));
-    body.insert("url".to_string(), json!(req.url));
+    match req.source {
+        GatewayImportSource::Url(url) => body.insert("url".to_string(), json!(url)),
+        GatewayImportSource::Ticket(ticket) => body.insert("ticket".to_string(), json!(ticket)),
+    };
     body.insert("format".to_string(), json!(req.format));
     if let Some(instance_id) = req.instance_id {
         body.insert("instance_id".to_string(), json!(instance_id));
@@ -646,7 +670,9 @@ mod tests {
                 request_id: "req-77".to_string(),
                 dcc_type: "substance3d_painter".to_string(),
                 instance_id: Some("inst-1234".to_string()),
-                url: "https://assets.meshy.ai/models/task-1/model.glb".to_string(),
+                source: GatewayImportSource::Url(
+                    "https://assets.meshy.ai/models/task-1/model.glb".to_string(),
+                ),
                 format: "glb".to_string(),
                 name: Some("Hero".to_string()),
                 conflict_policy: Some("ask".to_string()),
@@ -737,7 +763,9 @@ mod tests {
                 request_id: "req-1".to_string(),
                 dcc_type: "blender".to_string(),
                 instance_id: Some("inst-1234".to_string()),
-                url: "https://assets.meshy.ai/models/task-1/model.glb".to_string(),
+                source: GatewayImportSource::Url(
+                    "https://assets.meshy.ai/models/task-1/model.glb".to_string(),
+                ),
                 format: "glb".to_string(),
                 name: Some("Hero".to_string()),
                 conflict_policy: Some("ask".to_string()),
@@ -767,7 +795,9 @@ mod tests {
                 request_id: "req-1".to_string(),
                 dcc_type: "blender".to_string(),
                 instance_id: Some("inst-1234".to_string()),
-                url: "https://assets.meshy.ai/models/task-1/model.glb".to_string(),
+                source: GatewayImportSource::Url(
+                    "https://assets.meshy.ai/models/task-1/model.glb".to_string(),
+                ),
                 format: "glb".to_string(),
                 name: None,
                 conflict_policy: None,
@@ -830,7 +860,9 @@ mod tests {
             request_id: "r".to_string(),
             dcc_type: "blender".to_string(),
             instance_id: None,
-            url: "https://assets.meshy.ai/models/task-1/model.glb".to_string(),
+            source: GatewayImportSource::Url(
+                "https://assets.meshy.ai/models/task-1/model.glb".to_string(),
+            ),
             format: format.to_string(),
             name: None,
             conflict_policy: None,

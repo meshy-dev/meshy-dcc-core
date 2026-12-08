@@ -98,7 +98,7 @@ impl SubscriberManagerInner {
 
 impl Default for SubscriberManager {
     fn default() -> Self {
-        Self::new(reqwest::Client::new())
+        Self::new(meshy_dcc_gateway_ensure::local_client())
     }
 }
 

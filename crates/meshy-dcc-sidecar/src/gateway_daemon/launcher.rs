@@ -258,7 +258,7 @@ where
 }
 
 async fn probe_resident_gateway_version(host: &str, port: u16) -> Option<String> {
-    let client = reqwest::Client::builder()
+    let client = ensure::local_client_builder()
         .timeout(Duration::from_millis(RESIDENT_GATEWAY_PROBE_TIMEOUT_MS))
         .build()
         .ok()?;
@@ -295,7 +295,7 @@ enum YieldAnswer {
 }
 
 async fn request_gateway_yield(host: &str, port: u16, crate_version: &str) -> YieldAnswer {
-    let client = match reqwest::Client::builder()
+    let client = match ensure::local_client_builder()
         .timeout(Duration::from_secs(2))
         .build()
     {

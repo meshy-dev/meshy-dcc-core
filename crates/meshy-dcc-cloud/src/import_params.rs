@@ -1,5 +1,5 @@
-//! The rules for import parameters (DCC type, format, name, conflict policy
-//! and request or task IDs), how a connector's `scene_import` declaration is
+//! The rules for import parameters (DCC type, format, name, conflict policy,
+//! import ticket and request or task IDs), how a connector's `scene_import` declaration is
 //! read, and the request its declared tool takes.
 //!
 //! The gateway's import routes, its pending-import queue and the CLI's
@@ -84,6 +84,16 @@ pub fn is_format(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_FORMAT_LEN
         && value.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Whether `raw` has the import ticket format `^mdt_[A-Za-z0-9_-]{43}$`.
+#[must_use]
+pub fn is_import_ticket(raw: &str) -> bool {
+    raw.len() == 47
+        && raw.starts_with("mdt_")
+        && raw[4..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// At most [`MAX_TEXT_LEN`] bytes and no control characters.

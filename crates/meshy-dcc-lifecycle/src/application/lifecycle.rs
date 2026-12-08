@@ -134,7 +134,7 @@ pub async fn inspect_active_work(
         .is_some_and(|u| matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "::1")))
     {
         let result = async {
-            let client = reqwest::Client::builder()
+            let client = meshy_dcc_gateway_ensure::local_client_builder()
                 .timeout(Duration::from_secs(10))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?;
@@ -652,7 +652,7 @@ pub async fn active_work_scoped(
     let mut pending = 0_u64;
     let mut running = 0_u64;
     let mut unattributed_jobs = 0_u64;
-    let client = reqwest::Client::builder()
+    let client = meshy_dcc_gateway_ensure::local_client_builder()
         .timeout(Duration::from_secs(2))
         .redirect(reqwest::redirect::Policy::none())
         .build()

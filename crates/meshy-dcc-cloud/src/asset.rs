@@ -8,7 +8,10 @@
 //!   [`crate::profile::ENV_ALLOWED_ASSET_HOSTS`]), with no wildcards and no userinfo.
 //! - Custom redirect policy that rejects redirects to non-allowlisted hosts or
 //!   private/loopback/link-local IP addresses (SSRF protection).
-//! - DNS resolution pre-check rejecting private/loopback/link-local targets.
+//! - DNS resolution pre-check rejecting private/loopback/link-local targets,
+//!   except the `198.18.0.0/15` addresses proxy software in TUN mode answers
+//!   with. Through a proxy ([`crate::proxy`]) the proxy resolves the name, so
+//!   there is no pre-check; the allowlist and redirect checks still apply.
 //! - Never sends `Authorization` or `Cookie` headers to signed CDN URLs.
 //! - Streams directly to a temp file with a strict byte cap (default 1 GiB,
 //!   tightened per adapter `max_file_size_mb`) while computing SHA-256.
@@ -31,6 +34,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::profile::{CDN_ALLOWED_HOSTS, ENV_ALLOWED_ASSET_HOSTS, extra_asset_hosts};
+use crate::proxy::ProxySettings;
 
 /// Default maximum asset download size (1 GiB).
 pub const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
@@ -305,6 +309,29 @@ fn is_non_global_ipv4(v4: Ipv4Addr) -> bool {
         || octets[0] >= 240
 }
 
+/// `198.18.0.0/15`: set aside for benchmarks (RFC 2544), never routed on the
+/// internet nor used for local networks. Proxy software in TUN mode answers
+/// DNS with fake addresses from it and carries the connection itself, so an
+/// allowlisted CDN name resolving there is the proxy at work. An address
+/// written in the URL itself is still refused.
+fn is_tun_fake_ip(ip: IpAddr) -> bool {
+    let v4 = match ip {
+        IpAddr::V4(v4) => v4,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4,
+            None => return false,
+        },
+    };
+    let octets = v4.octets();
+    octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)
+}
+
+/// Whether an address an allowlisted host name resolved to may be
+/// downloaded from.
+fn resolved_address_allowed(ip: IpAddr) -> bool {
+    !is_non_global_ip(ip) || is_tun_fake_ip(ip)
+}
+
 fn is_non_global_ipv6(v6: Ipv6Addr) -> bool {
     if let Some(mapped) = v6.to_ipv4_mapped() {
         return is_non_global_ipv4(mapped);
@@ -323,7 +350,9 @@ fn is_non_global_ipv6(v6: Ipv6Addr) -> bool {
 #[derive(Clone)]
 pub struct AssetFetcher {
     policy: Arc<AssetUrlPolicy>,
-    client: reqwest::Client,
+    /// Read for each download, so a proxy turned on after the gateway
+    /// started applies.
+    proxy: Arc<dyn Fn() -> ProxySettings + Send + Sync>,
     staging_root: PathBuf,
     default_max_bytes: u64,
     max_extracted_bytes: u64,
@@ -366,43 +395,70 @@ impl AssetFetcher {
         )
     }
 
+    /// An HTTPS-only fetcher for `allowed_hosts` that always uses `proxy`.
+    #[cfg(test)]
+    fn through_proxy_for_test(
+        allowed_hosts: Vec<String>,
+        proxy: ProxySettings,
+        staging_root: PathBuf,
+    ) -> Self {
+        let mut fetcher = Self::with_policy(
+            AssetUrlPolicy {
+                allowed_hosts,
+                ..AssetUrlPolicy::default()
+            },
+            staging_root,
+            DEFAULT_MAX_DOWNLOAD_BYTES,
+            DEFAULT_MAX_DOWNLOAD_BYTES,
+        );
+        fetcher.proxy = Arc::new(move || proxy.clone());
+        fetcher
+    }
+
     fn with_policy(
         policy: AssetUrlPolicy,
         staging_root: PathBuf,
         default_max_bytes: u64,
         max_extracted_bytes: u64,
     ) -> Self {
-        let policy = Arc::new(policy);
-        let redirect_policy_cfg = policy.clone();
+        // Test downloads from this computer never go through a proxy.
+        let proxy: Arc<dyn Fn() -> ProxySettings + Send + Sync> = if policy.allow_private_ips {
+            Arc::new(ProxySettings::default)
+        } else {
+            Arc::new(ProxySettings::current)
+        };
+        Self {
+            policy: Arc::new(policy),
+            proxy,
+            staging_root,
+            default_max_bytes,
+            max_extracted_bytes,
+        }
+    }
+
+    /// A client that follows at most [`MAX_REDIRECT_HOPS`] redirects, each to
+    /// an allowed URL, through `proxy`.
+    fn client(&self, proxy: ProxySettings) -> Result<reqwest::Client, AssetFetchError> {
+        let policy = self.policy.clone();
         let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= MAX_REDIRECT_HOPS {
                 return attempt.error(io::Error::other(format!(
                     "redirect limit ({MAX_REDIRECT_HOPS}) exceeded"
                 )));
             }
-            if let Err(err) = redirect_policy_cfg.validate_parsed_url(attempt.url()) {
+            if let Err(err) = policy.validate_parsed_url(attempt.url()) {
                 return attempt.error(io::Error::other(format!("redirect target blocked: {err}")));
             }
             attempt.follow()
         });
-
-        let mut builder = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(300))
             .redirect(redirect_policy)
             .user_agent(format!("meshy-dcc-gateway/{}", env!("CARGO_PKG_VERSION")));
-        if policy.allow_private_ips {
-            builder = builder.no_proxy();
-        }
-        let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
-
-        Self {
-            policy,
-            client,
-            staging_root,
-            default_max_bytes,
-            max_extracted_bytes,
-        }
+        proxy.apply(builder).build().map_err(|_| {
+            AssetFetchError::DownloadFailed("could not start the download client".to_string())
+        })
     }
 
     /// Directory under which each download gets its own staging directory.
@@ -426,9 +482,13 @@ impl AssetFetcher {
         adapter_max_file_size_mb: Option<u64>,
     ) -> Result<StagedAsset, AssetFetchError> {
         let url = self.validate_url(raw_url)?;
-        if !self.policy.allow_private_ips {
+        let proxy = (self.proxy)();
+        // Through a proxy, the proxy resolves the name: what this computer
+        // would resolve it to says nothing about where the request goes.
+        if !self.policy.allow_private_ips && proxy.proxy_for(&url).is_none() {
             self.verify_dns_targets_public(&url).await?;
         }
+        let client = self.client(proxy)?;
 
         let effective_cap = match adapter_max_file_size_mb {
             Some(mb) if mb > 0 => self.default_max_bytes.min(mb.saturating_mul(1024 * 1024)),
@@ -436,7 +496,7 @@ impl AssetFetcher {
         };
 
         // Never attach Authorization or Cookie headers to signed CDN URLs.
-        let response = self.client.get(url.clone()).send().await.map_err(|err| {
+        let response = client.get(url.clone()).send().await.map_err(|err| {
             let detail = format!("{err:?}");
             if err.is_redirect()
                 || detail.contains("redirect target blocked")
@@ -616,7 +676,7 @@ impl AssetFetcher {
         let mut saw_any = false;
         for addr in addrs {
             saw_any = true;
-            if is_non_global_ip(addr.ip()) {
+            if !resolved_address_allowed(addr.ip()) {
                 return Err(AssetFetchError::DisallowedUrl(format!(
                     "host '{host}' resolved to non-public IP {}",
                     addr.ip()
@@ -881,7 +941,87 @@ mod tests {
     use serde_json::Value;
     use sha2::{Digest, Sha256};
 
-    use super::{AssetFetchError, AssetFetcher, extract_zip_safely};
+    use super::{AssetFetchError, AssetFetcher, extract_zip_safely, resolved_address_allowed};
+
+    #[test]
+    fn tun_fake_addresses_pass_only_as_resolved_names() {
+        for allowed in [
+            "198.18.0.1",
+            "198.19.255.254",
+            "::ffff:198.18.3.4",
+            "198.17.255.255",
+            "198.20.0.1",
+        ] {
+            assert!(
+                resolved_address_allowed(allowed.parse().unwrap()),
+                "{allowed}"
+            );
+        }
+        for refused in [
+            "10.0.0.1",
+            "127.0.0.1",
+            "169.254.1.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "198.51.100.1",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+        ] {
+            assert!(
+                !resolved_address_allowed(refused.parse().unwrap()),
+                "{refused}"
+            );
+        }
+        // Written in the URL, a fake address is still refused.
+        let fetcher = AssetFetcher::new();
+        assert!(matches!(
+            fetcher.validate_url("https://198.18.0.1/m.glb"),
+            Err(AssetFetchError::DisallowedUrl(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_proxied_download_leaves_the_name_to_the_proxy() {
+        let (proxy, seen) = crate::proxy::tests::mock_proxy("unused").await;
+        let address = format!("http://{proxy}");
+        let settings = crate::proxy::ProxySettings::from_vars(|name| {
+            (name == "HTTPS_PROXY").then(|| address.clone())
+        })
+        .unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        // `.test` names never resolve: only the proxy can reach this host.
+        let fetcher = AssetFetcher::through_proxy_for_test(
+            vec!["model.meshy.test".to_string()],
+            settings,
+            staging.path().to_path_buf(),
+        );
+
+        let err = fetcher
+            .fetch_and_stage("https://model.meshy.test/m.glb", "req-1", "glb", None, None)
+            .await
+            .expect_err("the mock proxy refuses the tunnel");
+        assert!(matches!(err, AssetFetchError::DownloadFailed(_)), "{err:?}");
+        assert!(!err.to_string().contains("DNS"), "{err:?}");
+        let heads = seen.lock().clone();
+        assert!(
+            heads
+                .iter()
+                .any(|head| head.starts_with("CONNECT model.meshy.test:443 HTTP/1.1\r\n")),
+            "{heads:?}"
+        );
+
+        // The allowlist still applies through the proxy.
+        assert!(matches!(
+            fetcher
+                .fetch_and_stage("https://evil.example/m.glb", "req-2", "glb", None, None)
+                .await,
+            Err(AssetFetchError::DisallowedUrl(_))
+        ));
+        assert_eq!(seen.lock().len(), heads.len());
+    }
 
     async fn spawn_axum(router: Router) -> (u16, tokio::sync::oneshot::Sender<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
