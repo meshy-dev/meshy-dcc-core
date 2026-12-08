@@ -356,6 +356,7 @@
   "pendingImport.imported": "「{asset}」を {app} にインポートしました",
   "pendingImport.failed": "インポートを完了できませんでした。",
   "pendingImport.checkScene": "アセットはすでに {app} に読み込まれている可能性があります。もう一度インポートする前にシーンを確認してください。",
+  "pendingImport.importAgain": "{app} にありませんか？もう一度インポート",
   "pendingImport.localConfirmHint": "meshy-dcc://import から起動されました。確認するまで実行されません。",
   "pendingImport.confirm": "確認してインポート",
   "pendingImport.importing": "インポート中…"

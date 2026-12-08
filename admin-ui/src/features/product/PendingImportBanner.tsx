@@ -93,7 +93,7 @@ function PendingImportCard(props: {
   const assetLabel = item.name || item.task_id || t('product.pendingImport.unnamedAsset');
   const formatLabel = (needsFormat ? 'zip' : item.format || 'glb').toUpperCase();
 
-  async function runImport(overrides?: { instanceId?: string; autoLaunchConfirmed?: boolean }) {
+  async function runImport(overrides?: { instanceId?: string; autoLaunchConfirmed?: boolean; requestId?: string }) {
     setPhase({ kind: 'running', stage: t('product.pendingImport.stage.preparing') });
     try {
       const effectiveInstanceId = overrides?.instanceId ?? (selectedInstance || undefined);
@@ -107,8 +107,9 @@ function PendingImportCard(props: {
         format: needsFormat ? chosenFormat : undefined,
       });
 
+      const requestId = overrides?.requestId ?? retryRequestId;
       const submission = await submitImport(
-        retryRequestId ? { ...confirmed.import_request, request_id: retryRequestId } : confirmed.import_request,
+        requestId ? { ...confirmed.import_request, request_id: requestId } : confirmed.import_request,
       );
       if ('conflict' in submission) {
         const { conflict } = submission;
@@ -193,6 +194,8 @@ function PendingImportCard(props: {
   }
 
   const busy = phase.kind === 'running' || confirmMutation.isPending || dismissMutation.isPending;
+  // The last job may have imported: confirming again would only find it.
+  const uncertain = phase.kind === 'error' && Boolean(phase.checkScene);
 
   return (
     <div
@@ -391,8 +394,25 @@ function PendingImportCard(props: {
       ) : null}
 
       {phase.kind === 'error' ? <p className="pd-error">{phase.message}</p> : null}
-      {phase.kind === 'error' && phase.checkScene ? (
-        <p className="pd-note">{t('product.pendingImport.checkScene', { app: dccLabel })}</p>
+      {uncertain ? (
+        <div className="pd-pending-alert">
+          <p className="pd-note">{t('product.pendingImport.checkScene', { app: dccLabel })}</p>
+          <div className="pd-pending-actions">
+            <button
+              type="button"
+              className="pd-btn sm secondary"
+              disabled={busy}
+              onClick={() => {
+                // The user saw the asset is missing: a new attempt.
+                const requestId = crypto.randomUUID();
+                setRetryRequestId(requestId);
+                void runImport({ requestId });
+              }}
+            >
+              {t('product.pendingImport.importAgain', { app: dccLabel })}
+            </button>
+          </div>
+        </div>
       ) : null}
       {phase.kind === 'ok' ? <Tag tone="ok">{phase.message}</Tag> : null}
 
@@ -405,7 +425,7 @@ function PendingImportCard(props: {
         <button
           type="button"
           className="pd-btn primary"
-          disabled={busy || (matchingInstances.length > 1 && !selectedInstance)}
+          disabled={busy || uncertain || (matchingInstances.length > 1 && !selectedInstance)}
           onClick={() => void runImport()}
         >
           {busy ? t('product.pendingImport.importing') : t('product.pendingImport.confirm')}

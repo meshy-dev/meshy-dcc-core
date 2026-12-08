@@ -443,7 +443,7 @@ test.describe('meshy-dcc ui', () => {
   });
 
   for (const [route, code] of [['the first job', 'outcome_unknown'], ['a resolved project conflict', 'readback_empty']] as const) {
-    test(`a link import that may have reached the scene is not sent twice (${route})`, async ({ page }) => {
+    test(`a link import that may have reached the scene is sent again only on request (${route})`, async ({ page }) => {
       const submitted: string[] = [];
       let resolved = false;
       await mockLinkImport(page, { format: 'glb', url: 'https://assets.meshy.ai/models/1/hero.glb' });
@@ -468,6 +468,13 @@ test.describe('meshy-dcc ui', () => {
       };
       await page.route('**/admin/api/imports/jobs/job-1', (route) =>
         route.fulfill({ json: code === 'outcome_unknown' || resolved ? ended : waiting }));
+      await page.route('**/admin/api/imports/jobs/job-new', (route) =>
+        route.fulfill({
+          json: {
+            job_id: 'job-new', request_id: submitted[1], status: 'ok', stage: 'completed', duration_ms: 5,
+            readback: { imported_nodes: ['Hero'], imported_count: 1, warnings: [] },
+          },
+        }));
       await page.route('**/admin/api/imports/jobs/job-1/resolve', (route) => {
         resolved = true;
         return route.fulfill({
@@ -485,9 +492,14 @@ test.describe('meshy-dcc ui', () => {
       await expect(card.getByText('Blender did not answer in time.')).toBeVisible();
       await expect(card.getByText('Check the scene before importing it again.', { exact: false })).toBeVisible();
 
-      await card.getByRole('button', { name: 'Confirm & Import' }).click();
-      await expect.poll(() => submitted.length).toBe(2);
-      expect(submitted).toEqual(['link-req', 'link-req']);
+      // Confirming again would only find that job; an explicit retry is a
+      // new import.
+      await expect(card.getByRole('button', { name: 'Confirm & Import' })).toBeDisabled();
+      await card.getByRole('button', { name: 'Not in Blender? Import again' }).click();
+      await expect(card.getByText('Imported “Hero” into Blender')).toBeVisible();
+      expect(submitted).toHaveLength(2);
+      expect(submitted[0]).toBe('link-req');
+      expect(submitted[1]).not.toBe('link-req');
     });
   }
 
