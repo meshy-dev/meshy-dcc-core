@@ -20,19 +20,21 @@ async function open(page: Page, panel: string, options: { locale?: string; start
   await expect(page.locator('.pd-sidebar')).toBeVisible();
 }
 
-/// One `meshy-dcc://import` link waiting for confirmation, one Blender that
-/// can import, and the confirmation the gateway answers for the link. Like
+/// One `meshy-dcc://import` link waiting for confirmation, the instances that
+/// can import it (one Blender unless the link names a host and instance IDs),
+/// and the confirmation the gateway answers for the link. Like
 /// the gateway, the mock keeps the request ID of the link's current attempt
 /// and names the job that request ID started. The returned map (request ID
 /// to job ID) is for the test's import route to fill.
 async function mockLinkImport(
   page: Page,
-  link: { url: string; format?: string },
+  link: { url: string; format?: string; dcc?: string; instances?: string[] },
   confirms: Array<Record<string, unknown>> = [],
 ): Promise<Map<string, string>> {
   const jobs = new Map<string, string>();
+  const dcc = link.dcc ?? 'blender';
   const item = {
-    id: 'link-item', request_id: 'link-req', dcc_type: 'blender', name: 'Hero', url: link.url,
+    id: 'link-item', request_id: 'link-req', dcc_type: dcc, name: 'Hero', url: link.url,
     format: link.format ?? null, source_host: 'assets.meshy.ai', created_at_unix: 1, expires_at_unix: 4_000_000_000,
     status: 'pending',
   };
@@ -53,7 +55,7 @@ async function mockLinkImport(
         ok: true,
         id: 'link-item',
         import_request: {
-          request_id: requestId, dcc_type: 'blender', url: link.url, format: body.format ?? link.format ?? 'glb',
+          request_id: requestId, dcc_type: dcc, url: link.url, format: body.format ?? link.format ?? 'glb',
           conflict_policy: 'ask', instance_id: body.instance_id,
         },
         job_id: jobs.get(requestId),
@@ -64,12 +66,15 @@ async function mockLinkImport(
     route.fulfill({
       json: {
         protocol_version: 2,
-        instances: [{
-          instance_id: 'b1e2c3d4-0000-4000-8000-000000000001', instance_short: 'b1e2c3d4', dcc_type: 'blender',
-          display_name: 'Blender', host_version: '5.0.1', adapter_version: '0.1.4', status: 'available',
-          import_supported: true, unsupported_reason: null, upgrade_command: null,
-          import_contract: { formats: ['glb', 'fbx', 'obj'], accepts_animation: true, max_file_size_mb: 1024, supports_project_open_options: false },
-        }],
+        instances: (link.instances ?? ['b1e2c3d4-0000-4000-8000-000000000001']).map((id) => ({
+          instance_id: id, instance_short: id.slice(0, 8), dcc_type: dcc,
+          display_name: dcc === 'blender' ? 'Blender' : 'Painter', host_version: '5.0.1', adapter_version: '0.1.4',
+          status: 'available', import_supported: true, unsupported_reason: null, upgrade_command: null,
+          import_contract: {
+            formats: ['glb', 'fbx', 'obj'], accepts_animation: true, max_file_size_mb: 1024,
+            supports_project_open_options: dcc !== 'blender',
+          },
+        })),
         installed_dccs: [],
         install_commands: [],
       },
@@ -579,6 +584,59 @@ test.describe('meshy-dcc ui', () => {
       { requestId: 'link-req-2', format: 'fbx' },
     ]);
     expect(confirms.at(-1)?.new_attempt).toBeUndefined();
+  });
+
+  test('a reloaded page decides a waiting job in its own instance, whatever the page selects', async ({ page }) => {
+    const painterA = 'a1a1a1a1-0000-4000-8000-00000000000a';
+    const painterB = 'b2b2b2b2-0000-4000-8000-00000000000b';
+    const resolved: string[] = [];
+    const jobs = await mockLinkImport(page, {
+      format: 'glb', url: 'https://assets.meshy.ai/models/1/hero.glb', dcc: 'substance3d_painter',
+      instances: [painterA, painterB],
+    });
+    const submitted: string[] = [];
+    await page.route('**/admin/api/imports/import', (route) => {
+      const body = route.request().postDataJSON();
+      submitted.push(body.instance_id);
+      jobs.set(body.request_id, 'job-1');
+      return route.fulfill({
+        status: 202,
+        json: { job_id: 'job-1', request_id: body.request_id, status: 'running', stage: 'downloading' },
+      });
+    });
+    await page.route('**/admin/api/imports/jobs/job-1', (route) =>
+      route.fulfill({
+        json: {
+          job_id: 'job-1', request_id: 'link-req', status: 'needs_action', stage: 'awaiting_resolution',
+          duration_ms: 5, instance_id: painterA, code: 'project_open', message: 'A saved project is open.',
+          details: { allowed_policies: ['close_and_new', 'import_resource'] },
+        },
+      }));
+    await page.route('**/admin/api/imports/jobs/job-1/resolve', (route) => {
+      resolved.push(route.request().postDataJSON().conflict_policy);
+      return route.fulfill({
+        status: 202,
+        json: { job_id: 'job-1', request_id: 'link-req', status: 'running', stage: 'importing' },
+      });
+    });
+
+    await open(page, 'home');
+    const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+    const target = card.getByLabel('Target instance');
+    await target.selectOption(painterA);
+    await card.getByRole('button', { name: 'Confirm & Import' }).click();
+    await expect(card.getByText('A saved project is open.')).toBeVisible();
+
+    await page.reload();
+    await target.selectOption(painterB);
+    await card.getByRole('button', { name: 'Confirm & Import' }).click();
+    await expect(card.getByText('A saved project is open.')).toBeVisible();
+    await expect(target).toHaveValue(painterA);
+    await expect(target).toBeDisabled();
+    await expect(card.getByRole('button', { name: 'Confirm & Import' })).toBeDisabled();
+    await card.locator('.pd-pending-alert').getByRole('button', { name: 'Close & New Project' }).click();
+    await expect.poll(() => resolved).toEqual(['close_and_new']);
+    expect(submitted).toEqual([painterA]);
   });
 
   test('a .zip link without a model format asks for one', async ({ page }) => {

@@ -143,6 +143,10 @@ function PendingImportCard(props: {
       );
 
       if (finalJob.status === 'needs_action') {
+        // The decision applies to the job's own instance: show that one.
+        if (matchingInstances.some((inst) => inst.instance_id === finalJob.instance_id)) {
+          setSelectedInstance(finalJob.instance_id ?? '');
+        }
         setPhase({
           kind: 'needs_action',
           jobId: finalJob.job_id,
@@ -199,6 +203,8 @@ function PendingImportCard(props: {
   }
 
   const busy = phase.kind === 'running' || confirmMutation.isPending || dismissMutation.isPending;
+  // While a job waits for a decision, its target and choices are fixed.
+  const locked = busy || phase.kind === 'needs_action';
   // The last job may have imported: confirming again would only find it.
   const uncertain = phase.kind === 'error' && Boolean(phase.checkScene);
 
@@ -242,7 +248,7 @@ function PendingImportCard(props: {
             <select
               className="pd-select"
               value={selectedInstance}
-              disabled={busy}
+              disabled={locked}
               onChange={(e) => setSelectedInstance(e.target.value)}
             >
               <option value="">{t('product.pendingImport.selectInstance')}</option>
@@ -269,7 +275,7 @@ function PendingImportCard(props: {
               <input
                 type="checkbox"
                 checked={autoLaunch}
-                disabled={busy}
+                disabled={locked}
                 onChange={(e) => setAutoLaunch(e.target.checked)}
               />
               <span>{t('product.pendingImport.autoLaunchCheck', { app: dccLabel })}</span>
@@ -292,7 +298,7 @@ function PendingImportCard(props: {
             <select
               className="pd-select"
               value={chosenFormat}
-              disabled={busy}
+              disabled={locked}
               onChange={(e) => setModelFormat(e.target.value)}
             >
               {formatChoices.map((format) => (
@@ -310,7 +316,7 @@ function PendingImportCard(props: {
             <select
               className="pd-select"
               value={conflictPolicy}
-              disabled={busy}
+              disabled={locked}
               onChange={(e) => setConflictPolicy(e.target.value)}
             >
               <option value="ask">{t('product.pendingImport.policy.ask')}</option>
@@ -426,7 +432,7 @@ function PendingImportCard(props: {
         <button
           type="button"
           className="pd-btn primary"
-          disabled={busy || uncertain || (matchingInstances.length > 1 && !selectedInstance)}
+          disabled={locked || uncertain || (matchingInstances.length > 1 && !selectedInstance)}
           onClick={() => void runImport()}
         >
           {busy ? t('product.pendingImport.importing') : t('product.pendingImport.confirm')}

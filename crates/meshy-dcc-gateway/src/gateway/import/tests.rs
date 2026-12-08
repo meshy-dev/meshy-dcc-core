@@ -234,86 +234,153 @@ mod admin_surface {
         assert_eq!(assert_activity_parity(&app, false).await["state"], "busy");
     }
 
-    /// A reloaded page shows the link's default choices again. Confirming
-    /// then names the job the current attempt started, instead of a request
-    /// with those choices that the job's request ID would refuse.
-    #[tokio::test]
-    async fn confirming_a_link_again_names_the_job_its_attempt_started() {
+    mod link_attempts {
         use axum::Json;
         use axum::extract::{Path, State};
 
+        use super::*;
         use crate::gateway::admin::application::cloud::{
-            ConfirmPendingImportBody, EnqueuePendingImportBody, handle_pending_imports_confirm,
+            ConfirmPendingImportBody, EnqueuePendingImportBody, PendingImportStatus,
+            handle_pending_imports_confirm,
         };
         use crate::gateway::import::jobs::{Admission, JobRecord};
         use crate::gateway::import::types::ValidatedImportRequest;
 
-        let dir = tempfile::tempdir().unwrap();
-        let admin = AdminState::new(gateway_state(dir.path()));
-        let item = admin
-            .pending_imports
-            .enqueue(EnqueuePendingImportBody {
-                request_id: Some("send-42".into()),
+        fn enqueue(admin: &AdminState, request_id: &str, url: &str) -> String {
+            admin
+                .pending_imports
+                .enqueue(EnqueuePendingImportBody {
+                    request_id: Some(request_id.into()),
+                    dcc_type: "blender".into(),
+                    format: None,
+                    url: Some(url.into()),
+                    task_id: None,
+                    name: None,
+                    instance_id: None,
+                    conflict_policy: None,
+                    animation: None,
+                })
+                .unwrap()
+                .id
+        }
+
+        async fn confirm(admin: &AdminState, id: &str, body: ConfirmPendingImportBody) -> Value {
+            let response = handle_pending_imports_confirm(
+                State(admin.clone()),
+                Path(id.into()),
+                Some(Json(body)),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+
+        /// Admit a job for a confirmation's import request, as submitting it would.
+        fn admit(admin: &AdminState, confirmed: &Value) -> String {
+            let submitted = &confirmed["import_request"];
+            let text = |key: &str| submitted[key].as_str().map(str::to_string);
+            let request = ValidatedImportRequest {
+                request_id: text("request_id").unwrap(),
                 dcc_type: "blender".into(),
-                format: None,
-                url: Some("https://assets.meshy.ai/models/1/crate.zip".into()),
-                task_id: None,
+                instance_id: text("instance_id"),
+                url: text("url").unwrap(),
+                format: text("format").unwrap(),
                 name: None,
-                instance_id: None,
-                conflict_policy: None,
                 animation: None,
-            })
-            .unwrap();
-        let confirm = |format: &str, new_attempt: bool| {
-            let body = ConfirmPendingImportBody {
-                format: Some(format.into()),
+                conflict_policy: Default::default(),
+                auto_launch_confirmed: false,
+            };
+            let record = JobRecord::running(&request, "downloading");
+            let job_id = record.job_id.clone();
+            assert!(matches!(
+                admin.imports().jobs().admit(record),
+                Admission::Inserted(_)
+            ));
+            job_id
+        }
+
+        fn body(
+            format: Option<&str>,
+            instance: Option<&str>,
+            new_attempt: bool,
+        ) -> ConfirmPendingImportBody {
+            ConfirmPendingImportBody {
+                format: format.map(Into::into),
+                instance_id: instance.map(Into::into),
                 new_attempt: Some(new_attempt),
                 ..Default::default()
-            };
-            let (admin, id) = (admin.clone(), item.id.clone());
-            async move {
-                let response =
-                    handle_pending_imports_confirm(State(admin), Path(id), Some(Json(body))).await;
-                assert_eq!(response.status(), StatusCode::OK);
-                let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-                serde_json::from_slice::<Value>(&bytes).unwrap()
             }
-        };
+        }
 
-        // The first attempt's GLB job failed; the user retries with FBX.
-        let first = confirm("glb", false).await;
-        assert!(first.get("job_id").is_none(), "{first}");
-        let retry = confirm("fbx", true).await;
-        assert!(retry.get("job_id").is_none(), "{retry}");
-        let submitted = &retry["import_request"];
-        let request = ValidatedImportRequest {
-            request_id: submitted["request_id"].as_str().unwrap().into(),
-            dcc_type: "blender".into(),
-            instance_id: None,
-            url: submitted["url"].as_str().unwrap().into(),
-            format: submitted["format"].as_str().unwrap().into(),
-            name: None,
-            animation: None,
-            conflict_policy: Default::default(),
-            auto_launch_confirmed: false,
-        };
-        assert_eq!(request.format, "fbx");
-        let record = JobRecord::running(&request, "downloading");
-        let job_id = record.job_id.clone();
-        assert!(matches!(
-            admin.imports().jobs().admit(record),
-            Admission::Inserted(_)
-        ));
+        /// A reloaded page shows the link's default choices again. Confirming
+        /// then names the job the card's current attempt started, instead of
+        /// a request with those choices that the job's request ID would refuse.
+        #[tokio::test]
+        async fn confirming_a_link_again_names_the_job_its_attempt_started() {
+            let dir = tempfile::tempdir().unwrap();
+            let admin = AdminState::new(gateway_state(dir.path()));
+            let id = enqueue(
+                &admin,
+                "send-42",
+                "https://assets.meshy.ai/models/1/crate.zip",
+            );
 
-        // The reloaded page confirms with its default GLB.
-        let reloaded = confirm("glb", false).await;
-        assert_eq!(reloaded["job_id"], job_id.as_str(), "{reloaded}");
-        assert_eq!(
-            reloaded["import_request"]["request_id"],
-            retry["import_request"]["request_id"]
-        );
-        let next = confirm("glb", true).await;
-        assert!(next.get("job_id").is_none(), "{next}");
+            // The first attempt's GLB job failed; the user retries with FBX.
+            let first = confirm(&admin, &id, body(Some("glb"), None, false)).await;
+            assert!(first.get("job_id").is_none(), "{first}");
+            let retry = confirm(&admin, &id, body(Some("fbx"), None, true)).await;
+            assert!(retry.get("job_id").is_none(), "{retry}");
+            assert_eq!(retry["import_request"]["format"], "fbx");
+            let job_id = admit(&admin, &retry);
+
+            // The reloaded page confirms with its default GLB.
+            let reloaded = confirm(&admin, &id, body(Some("glb"), None, false)).await;
+            assert_eq!(reloaded["job_id"], job_id.as_str(), "{reloaded}");
+            assert_eq!(
+                reloaded["import_request"]["request_id"],
+                retry["import_request"]["request_id"]
+            );
+            let next = confirm(&admin, &id, body(Some("glb"), None, true)).await;
+            assert!(next.get("job_id").is_none(), "{next}");
+        }
+
+        /// Reopening a link whose card finished makes a new card with the
+        /// link's request ID. That card does not follow the finished card's
+        /// job: its request goes through submission, which refuses the ID for
+        /// another instance instead of reporting the earlier import.
+        #[tokio::test]
+        async fn a_reopened_link_does_not_follow_the_job_of_an_earlier_card() {
+            let dir = tempfile::tempdir().unwrap();
+            let admin = AdminState::new(gateway_state(dir.path()));
+            let url = "https://assets.meshy.ai/models/1/crate.glb";
+            let first_card = enqueue(&admin, "send-7", url);
+            let first = confirm(&admin, &first_card, body(None, Some("aaaa1111"), false)).await;
+            let job_id = admit(&admin, &first);
+            let again = confirm(&admin, &first_card, body(None, Some("aaaa1111"), false)).await;
+            assert_eq!(again["job_id"], job_id.as_str(), "{again}");
+            admin
+                .pending_imports
+                .set_status(&first_card, PendingImportStatus::Dismissed);
+
+            let second_card = enqueue(&admin, "send-7", url);
+            assert_ne!(second_card, first_card);
+            let reopened = confirm(&admin, &second_card, body(None, Some("bbbb2222"), false)).await;
+            assert!(reopened.get("job_id").is_none(), "{reopened}");
+            assert_eq!(reopened["import_request"]["request_id"], "send-7");
+            let refused = admin
+                .imports()
+                .submit(&reopened["import_request"], "/admin/api/imports")
+                .await
+                .unwrap_err();
+            assert_eq!(refused.body.code, "request_id_conflict");
+
+            // A new attempt of the second card is its own.
+            let retry = confirm(&admin, &second_card, body(None, Some("bbbb2222"), true)).await;
+            let retry_job = admit(&admin, &retry);
+            let followed = confirm(&admin, &second_card, body(None, None, false)).await;
+            assert_eq!(followed["job_id"], retry_job.as_str(), "{followed}");
+        }
     }
 
     #[tokio::test]
