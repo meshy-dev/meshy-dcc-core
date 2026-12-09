@@ -15,8 +15,8 @@ use meshy_dcc_cloud::{
     validate_meshy_cdn_url,
 };
 use meshy_dcc_gateway::gateway::import::{
-    ImportOutcome, JOB_LIMIT_WITHOUT_PREPARING, PREPARE_LIMIT, connector_install_command,
-    parse_import_result,
+    ACCOUNT_WAIT_LIMIT, ImportOutcome, JOB_LIMIT_WITHOUT_PREPARING, PREPARE_LIMIT,
+    connector_install_command, parse_import_result,
 };
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
@@ -27,15 +27,19 @@ use crate::domain::rest::LoadSkillRequest;
 
 /// How much longer than the gateway's own limits the CLI waits for a job.
 const WAIT_MARGIN: Duration = Duration::from_secs(30);
-/// How long the CLI waits for a job apart from Meshy preparing the file: the
-/// gateway's limits for the rest of the job, and a little more. The gateway
-/// ends every job by then, so the CLI never reports a timeout for a job that
-/// still runs, which the user could send again.
+/// How long the CLI waits for a job apart from Meshy preparing the file and
+/// the job waiting for a Meshy account: the gateway's limits for the rest of
+/// the job, and a little more. The gateway ends every job by then, so the
+/// CLI never reports a timeout for a job that still runs, which the user
+/// could send again.
 const IMPORT_POLL_TIMEOUT: Duration = JOB_LIMIT_WITHOUT_PREPARING.saturating_add(WAIT_MARGIN);
 const IMPORT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// How long waiting for a job stops while Meshy prepares the file: the
 /// gateway's ten minutes of preparing, and a little more.
 const MAX_PREPARING_WAIT: Duration = PREPARE_LIMIT.saturating_add(WAIT_MARGIN);
+/// How long waiting for a job stops while it waits for a Meshy account, in
+/// all: the gateway's ten minutes, and a little more.
+const MAX_ACCOUNT_WAIT: Duration = ACCOUNT_WAIT_LIMIT.saturating_add(WAIT_MARGIN);
 const LOCAL_IMPORT_TOOL_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Input source for `meshy-dcc import`.
@@ -213,6 +217,190 @@ pub async fn resolve_task_download_url(
     Ok(validated.to_string())
 }
 
+/// The cancel routes of the import jobs this command waits for: an interrupt
+/// cancels them instead of leaving them to go on without it.
+static WAITING_JOBS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn waiting_jobs() -> std::sync::MutexGuard<'static, Vec<String>> {
+    WAITING_JOBS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A job this command waits for, until dropped.
+struct WaitingJob(String);
+
+impl WaitingJob {
+    fn new(cancel_url: String) -> Self {
+        waiting_jobs().push(cancel_url.clone());
+        Self(cancel_url)
+    }
+}
+
+impl Drop for WaitingJob {
+    fn drop(&mut self) {
+        forget_one(&mut waiting_jobs(), &self.0);
+    }
+}
+
+/// Forget one wait on the job cancelled at `cancel_url`: another wait may
+/// follow the same job.
+fn forget_one(waits: &mut Vec<String>, cancel_url: &str) {
+    if let Some(at) = waits.iter().position(|url| url == cancel_url) {
+        waits.swap_remove(at);
+    }
+}
+
+/// Cancel the import jobs this command waits for, on an interrupt. A job
+/// whose import has started in the application cannot be cancelled and
+/// finishes.
+pub async fn cancel_waiting_imports() {
+    let urls = std::mem::take(&mut *waiting_jobs());
+    if urls.is_empty() {
+        return;
+    }
+    let Ok(http) = meshy_dcc_gateway_ensure::local_client_builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+    else {
+        return;
+    };
+    for url in urls {
+        let _ = http.post(&url).send().await;
+    }
+}
+
+/// What to tell the user when the job starts waiting for a Meshy account
+/// because of `issue`.
+fn account_wait_notice(issue: &str) -> String {
+    let why = match issue {
+        "account_reauth_required" => "the Meshy sign-in on this computer has expired",
+        "account_mismatch" => {
+            "the model belongs to another Meshy account, or to the other Meshy site"
+        }
+        _ => "this computer is not signed in to Meshy",
+    };
+    format!(
+        "Waiting for a Meshy account: {why}. Sign in with `meshy-dcc auth login` (add `--region cn` for an account on meshy.cn), or in the Meshy DCC window, and the import goes on; press Ctrl-C to cancel it."
+    )
+}
+
+/// What the user was told about the job waiting for a Meshy account: they
+/// are told when it starts waiting, when the reason changes, and when it
+/// waits again after going on.
+#[derive(Default)]
+struct AccountWaitNotices {
+    /// The reason last told, while the job waits.
+    told: Option<String>,
+}
+
+impl AccountWaitNotices {
+    /// The notice for running `job`, when there is something new to tell.
+    fn for_job(&mut self, job: &Value) -> Option<String> {
+        if job.get("stage").and_then(Value::as_str) != Some("awaiting_account") {
+            self.told = None;
+            return None;
+        }
+        let issue = job
+            .get("account_issue")
+            .and_then(Value::as_str)
+            .unwrap_or("account_not_linked");
+        if self.told.as_deref() == Some(issue) {
+            return None;
+        }
+        self.told = Some(issue.to_string());
+        Some(account_wait_notice(issue))
+    }
+}
+
+/// A stage the gateway limits on its own, apart from the job as a whole.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnLimit {
+    /// Meshy preparing the file.
+    Preparing,
+    /// The job waiting for a Meshy account.
+    AwaitingAccount,
+}
+
+impl OwnLimit {
+    fn of(stage: Option<&str>) -> Option<Self> {
+        match stage {
+            Some("preparing") => Some(Self::Preparing),
+            Some("awaiting_account") => Some(Self::AwaitingAccount),
+            _ => None,
+        }
+    }
+}
+
+/// How long the CLI waits for a job. Meshy preparing the file and the job
+/// waiting for a Meshy account do not count toward [`IMPORT_POLL_TIMEOUT`]:
+/// the gateway gives each ten minutes of its own. Each has its own limit
+/// instead ([`MAX_PREPARING_WAIT`], [`MAX_ACCOUNT_WAIT`]), so a job that
+/// stays in one past the gateway's limit does not keep the CLI waiting. As
+/// at the gateway, the wait for an account counts across the job, and
+/// preparing counts from the start again after the job has waited for an
+/// account (a new sign-in redeems the ticket from the start).
+struct JobWait {
+    /// When the wait ends outside those stages; each spell of them moves it on.
+    deadline: Instant,
+    /// The limited stage the job was last seen in, and since when.
+    current: Option<(OwnLimit, Instant)>,
+    preparing: Duration,
+    awaiting_account: Duration,
+}
+
+impl JobWait {
+    fn new(now: Instant) -> Self {
+        Self {
+            deadline: now + IMPORT_POLL_TIMEOUT,
+            current: None,
+            preparing: Duration::ZERO,
+            awaiting_account: Duration::ZERO,
+        }
+    }
+
+    /// The job was in `stage` at `now`.
+    fn saw(&mut self, stage: Option<&str>, now: Instant) {
+        let next = OwnLimit::of(stage);
+        if let Some((current, since)) = self.current {
+            if Some(current) == next {
+                return;
+            }
+            let spent = now.saturating_duration_since(since);
+            self.deadline += spent;
+            match current {
+                OwnLimit::Preparing => self.preparing += spent,
+                OwnLimit::AwaitingAccount => self.awaiting_account += spent,
+            }
+        }
+        if next == Some(OwnLimit::AwaitingAccount) {
+            self.preparing = Duration::ZERO;
+        }
+        self.current = next.map(|limit| (limit, now));
+    }
+
+    /// Why the wait is over at `now`, as the end of the timeout message, or
+    /// `None` while it goes on.
+    fn over(&self, now: Instant) -> Option<&'static str> {
+        let Some((current, since)) = self.current else {
+            return (now >= self.deadline).then_some("");
+        };
+        let (spent, limit, why) = match current {
+            OwnLimit::Preparing => (
+                self.preparing,
+                MAX_PREPARING_WAIT,
+                ": Meshy was still preparing the file after 10 minutes",
+            ),
+            OwnLimit::AwaitingAccount => (
+                self.awaiting_account,
+                MAX_ACCOUNT_WAIT,
+                ": it was still waiting for a Meshy account after 10 minutes",
+            ),
+        };
+        (spent + now.saturating_duration_since(since) > limit).then_some(why)
+    }
+}
+
 /// Submit an import job to `POST <gateway>/admin/api/imports/import` and poll
 /// `GET <gateway>/admin/api/imports/jobs/{job_id}` until terminal or
 /// `needs_action`. These routes serve local programs on this computer and do
@@ -311,21 +499,12 @@ pub async fn submit_and_poll_gateway_import(
     };
 
     let job_url = format!("{trimmed}{GATEWAY_IMPORTS_PATH}/jobs/{job_id}");
-    let started = Instant::now();
-    // Meshy preparing the file does not count toward the wait: the gateway
-    // gives it ten minutes of its own. A job that keeps saying `preparing`
-    // past them does not keep the CLI waiting.
-    let mut prepared = Duration::ZERO;
-    let mut preparing_since: Option<Instant> = None;
+    let _waiting = WaitingJob::new(format!("{job_url}/cancel"));
+    let mut wait = JobWait::new(Instant::now());
+    let mut notices = AccountWaitNotices::default();
     loop {
-        let preparing = prepared + preparing_since.map_or(Duration::ZERO, |since| since.elapsed());
-        if preparing > MAX_PREPARING_WAIT {
-            anyhow::bail!(
-                "timed out waiting for import job '{job_id}': Meshy was still preparing the file after 10 minutes"
-            );
-        }
-        if preparing_since.is_none() && started.elapsed() >= IMPORT_POLL_TIMEOUT + prepared {
-            anyhow::bail!("timed out waiting for import job '{job_id}'");
+        if let Some(why) = wait.over(Instant::now()) {
+            anyhow::bail!("timed out waiting for import job '{job_id}'{why}");
         }
         let poll = http
             .get(&job_url)
@@ -344,11 +523,10 @@ pub async fn submit_and_poll_gateway_import(
 
         match job.get("status").and_then(Value::as_str) {
             Some("running") | Some("pending") => {
-                if job.get("stage").and_then(Value::as_str) == Some("preparing") {
-                    preparing_since.get_or_insert_with(Instant::now);
-                } else if let Some(since) = preparing_since.take() {
-                    prepared += since.elapsed();
+                if let Some(notice) = notices.for_job(&job) {
+                    eprintln!("{notice}");
                 }
+                wait.saw(job.get("stage").and_then(Value::as_str), Instant::now());
                 tokio::time::sleep(IMPORT_POLL_INTERVAL).await;
             }
             Some("ok") | Some("needs_action") => return Ok(job),
@@ -642,6 +820,113 @@ mod tests {
 
     use super::*;
 
+    /// Two waits on one job: when one ends, the other still has the job
+    /// cancelled on an interrupt.
+    #[test]
+    fn a_wait_that_ends_leaves_another_wait_on_the_job() {
+        let mut waits = vec![
+            "job-1".to_string(),
+            "job-2".to_string(),
+            "job-1".to_string(),
+        ];
+        forget_one(&mut waits, "job-1");
+        assert_eq!(waits.iter().filter(|url| *url == "job-1").count(), 1);
+        forget_one(&mut waits, "job-1");
+        forget_one(&mut waits, "job-1");
+        assert_eq!(waits, ["job-2"]);
+    }
+
+    /// An interrupt cancels the job the command waits for; once the wait is
+    /// over there is nothing left to cancel.
+    #[tokio::test]
+    async fn an_interrupt_cancels_the_job_the_command_waits_for() {
+        let cancels = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/admin/api/imports/import",
+                post(|| async {
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(
+                            json!({"job_id": "job-5", "status": "running", "stage": "downloading"}),
+                        ),
+                    )
+                }),
+            )
+            .route(
+                "/admin/api/imports/jobs/job-5",
+                get(|State(cancels): State<Arc<AtomicUsize>>| async move {
+                    if cancels.load(Ordering::SeqCst) == 0 {
+                        Json(json!({
+                            "job_id": "job-5", "status": "running",
+                            "stage": "awaiting_account", "account_issue": "account_not_linked"
+                        }))
+                    } else {
+                        Json(json!({
+                            "job_id": "job-5", "status": "error", "stage": "awaiting_account",
+                            "code": "cancelled", "message": "Cancelled by the user"
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/admin/api/imports/jobs/job-5/cancel",
+                post(|State(cancels): State<Arc<AtomicUsize>>| async move {
+                    cancels.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"job_id": "job-5", "status": "error", "code": "cancelled"}))
+                }),
+            )
+            .with_state(cancels.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://{addr}");
+        let cancel_url = format!("{base}/admin/api/imports/jobs/job-5/cancel");
+
+        let wait = tokio::spawn(async move {
+            submit_and_poll_gateway_import(
+                &base,
+                GatewayImportRequest {
+                    request_id: "r".to_string(),
+                    dcc_type: "blender".to_string(),
+                    instance_id: None,
+                    source: GatewayImportSource::Ticket("mdt_test".to_string()),
+                    format: "glb".to_string(),
+                    name: None,
+                    conflict_policy: None,
+                    animation: None,
+                },
+            )
+            .await
+        });
+        while !waiting_jobs().contains(&cancel_url) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cancel_waiting_imports().await;
+        let error = wait.await.unwrap().expect_err("cancelled");
+        assert!(error.to_string().contains("(cancelled)"), "{error}");
+        assert_eq!(cancels.load(Ordering::SeqCst), 1);
+        assert!(!waiting_jobs().contains(&cancel_url));
+        server.abort();
+    }
+
+    #[test]
+    fn the_wait_for_an_account_says_why_and_how_to_go_on() {
+        for (issue, why) in [
+            ("account_not_linked", "not signed in"),
+            ("account_reauth_required", "expired"),
+            ("account_mismatch", "another Meshy account"),
+        ] {
+            let notice = account_wait_notice(issue);
+            assert!(notice.contains(why), "{notice}");
+            assert!(notice.contains("meshy-dcc auth login"), "{notice}");
+            assert!(notice.contains("--region cn"), "{notice}");
+            assert!(notice.contains("Ctrl-C"), "{notice}");
+        }
+    }
+
     #[tokio::test]
     async fn submit_and_poll_gateway_import_polls_until_ok() {
         let polls = Arc::new(AtomicUsize::new(0));
@@ -715,18 +1000,30 @@ mod tests {
         server.abort();
     }
 
-    /// The five minutes the CLI waits for a job stop while Meshy prepares
-    /// the file. (On the paused clock, moved on in 1 ms steps so that the
+    /// The CLI's wait for the rest of a job stops while Meshy prepares the
+    /// file. (On the paused clock, moved on in 1 ms steps so that the
     /// loopback answers arrive before the clock jumps to a request timeout.)
     #[tokio::test(start_paused = true)]
     async fn waiting_for_a_job_does_not_count_meshy_preparing_the_file() {
+        wait_does_not_count("preparing").await;
+    }
+
+    /// Nor while the job waits for a Meshy account.
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_a_job_does_not_count_its_wait_for_an_account() {
+        wait_does_not_count("awaiting_account").await;
+    }
+
+    /// A job in `paused_stage` for ten minutes, then downloading for good:
+    /// the CLI gives up its wait for the rest of the job after the ten.
+    async fn wait_does_not_count(paused_stage: &'static str) {
         let ticker = tokio::spawn(async {
             loop {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         });
         let started = Instant::now();
-        // Ten minutes preparing, then downloading for good.
+        // Ten minutes in the paused stage, then downloading for good.
         let app = Router::new()
             .route(
                 "/admin/api/imports/import",
@@ -743,7 +1040,7 @@ mod tests {
                 "/admin/api/imports/jobs/job-9",
                 get(move || async move {
                     let stage = if started.elapsed() < Duration::from_secs(600) {
-                        "preparing"
+                        paused_stage
                     } else {
                         "downloading"
                     };
@@ -773,7 +1070,8 @@ mod tests {
         .unwrap_err();
         let waited = started.elapsed();
         assert!(error.to_string().contains("timed out"), "{error}");
-        // Ten minutes preparing, then the wait for the rest of the job.
+        // Ten minutes in the paused stage, then the wait for the rest of the
+        // job.
         assert!(
             waited >= Duration::from_secs(1230) && waited < Duration::from_secs(1240),
             "{waited:?}"
@@ -858,6 +1156,90 @@ mod tests {
         server.abort();
     }
 
+    /// A job near every limit of the gateway that also waits six minutes
+    /// for an account and six while Meshy prepares the file is waited for
+    /// to its end: the rest of the job, the wait for an account and
+    /// preparing each have their own limit.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_waits_for_an_account_and_meshy_near_every_limit_is_waited_for() {
+        let ticker = tokio::spawn(async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        let started = Instant::now();
+        // 170 s starting the host, 280 s redeeming and downloading in three
+        // spells, 110 s importing; 360 s for an account, 360 s preparing.
+        let timeline: [(u64, &str); 7] = [
+            (170, "launching_host"),
+            (270, "downloading"),
+            (630, "awaiting_account"),
+            (780, "downloading"),
+            (1140, "preparing"),
+            (1170, "downloading"),
+            (1280, "importing"),
+        ];
+        let app = Router::new()
+            .route(
+                "/admin/api/imports/import",
+                post(|| async {
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(json!({"job_id": "job-7", "status": "running", "stage": "launching_host"})),
+                    )
+                }),
+            )
+            .route(
+                "/admin/api/imports/jobs/job-7",
+                get(move || async move {
+                    let elapsed = started.elapsed();
+                    let Some((_, stage)) = timeline
+                        .iter()
+                        .find(|(until, _)| elapsed < Duration::from_secs(*until))
+                    else {
+                        return Json(json!({
+                            "job_id": "job-7", "status": "ok", "stage": "completed",
+                            "readback": {"imported_nodes": ["Hero"], "imported_count": 1, "warnings": []},
+                        }));
+                    };
+                    let mut job = json!({"job_id": "job-7", "status": "running", "stage": stage});
+                    if *stage == "awaiting_account" {
+                        job["account_issue"] = json!("account_not_linked");
+                    }
+                    Json(job)
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let result = submit_and_poll_gateway_import(
+            &format!("http://{addr}"),
+            GatewayImportRequest {
+                request_id: "req-7".to_string(),
+                dcc_type: "blender".to_string(),
+                instance_id: None,
+                source: GatewayImportSource::Ticket("mdt_test".to_string()),
+                format: "glb".to_string(),
+                name: None,
+                conflict_policy: None,
+                animation: None,
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("after {:?}: {error}", started.elapsed()));
+        assert_eq!(result["status"], "ok");
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_secs(1280) && waited < Duration::from_secs(1290),
+            "{waited:?}"
+        );
+        ticker.abort();
+        server.abort();
+    }
+
     /// A job that never ends still stops the wait, a little after the
     /// gateway's own limits.
     #[tokio::test(start_paused = true)]
@@ -921,9 +1303,106 @@ mod tests {
         server.abort();
     }
 
-    /// A gateway that keeps answering `preparing`, or nearly always does,
-    /// cannot keep the CLI waiting: preparing stops the wait for about ten
-    /// minutes at most, then the CLI says Meshy was still preparing.
+    /// Meshy preparing the file and the wait for an account each stop the
+    /// CLI's wait on their own ten minutes: one job may wait six minutes for
+    /// an account and then six while Meshy prepares.
+    #[test]
+    fn each_stage_the_gateway_limits_has_its_own_limit() {
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut wait = JobWait::new(start);
+        wait.saw(Some("downloading"), at(0));
+        wait.saw(Some("awaiting_account"), at(10));
+        wait.saw(Some("preparing"), at(370));
+        assert_eq!(wait.over(at(729)), None);
+        wait.saw(Some("downloading"), at(730));
+        // The wait for the rest of the job runs on from where it stopped.
+        assert_eq!(wait.over(at(630 + 720 - 1)), None);
+        assert_eq!(wait.over(at(630 + 720)), Some(""));
+    }
+
+    /// The wait for an account counts across the job, as at the gateway:
+    /// waiting again after Meshy prepared waits on what is left.
+    #[test]
+    fn the_wait_for_an_account_counts_across_the_job() {
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut wait = JobWait::new(start);
+        wait.saw(Some("awaiting_account"), at(0));
+        wait.saw(Some("preparing"), at(240));
+        wait.saw(Some("awaiting_account"), at(720));
+        // 240 s waited before, 630 s in all.
+        assert_eq!(wait.over(at(720 + 390)), None);
+        let why = wait.over(at(720 + 391)).unwrap();
+        assert!(why.contains("Meshy account"), "{why}");
+    }
+
+    /// Preparing counts from the start again once the job has waited for an
+    /// account: a new sign-in redeems the ticket from the start, and the
+    /// gateway gives Meshy ten minutes again.
+    #[test]
+    fn preparing_starts_over_after_a_wait_for_an_account() {
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        // Spells of preparing add up...
+        let mut wait = JobWait::new(start);
+        wait.saw(Some("preparing"), at(0));
+        wait.saw(Some("downloading"), at(480));
+        wait.saw(Some("preparing"), at(481));
+        let why = wait.over(at(481 + 151)).unwrap();
+        assert!(why.contains("still preparing"), "{why}");
+        // ...until the job waits for an account.
+        let mut wait = JobWait::new(start);
+        wait.saw(Some("preparing"), at(0));
+        wait.saw(Some("awaiting_account"), at(480));
+        wait.saw(Some("preparing"), at(540));
+        assert_eq!(wait.over(at(540 + 630)), None);
+        let why = wait.over(at(540 + 631)).unwrap();
+        assert!(why.contains("still preparing"), "{why}");
+    }
+
+    /// The user is told why the job waits when it starts waiting, when the
+    /// reason changes, and when it waits again after going on.
+    #[test]
+    fn the_wait_for_an_account_is_told_again_when_it_comes_back() {
+        let job = |stage: &str, issue: Option<&str>| {
+            let mut job = json!({"status": "running", "stage": stage});
+            if let Some(issue) = issue {
+                job["account_issue"] = json!(issue);
+            }
+            job
+        };
+        let mut notices = AccountWaitNotices::default();
+        let told = |notices: &mut AccountWaitNotices, job: Value| notices.for_job(&job);
+        let first = told(
+            &mut notices,
+            job("awaiting_account", Some("account_not_linked")),
+        );
+        assert!(first.unwrap().contains("not signed in"));
+        assert_eq!(
+            told(
+                &mut notices,
+                job("awaiting_account", Some("account_not_linked"))
+            ),
+            None
+        );
+        let changed = told(
+            &mut notices,
+            job("awaiting_account", Some("account_mismatch")),
+        );
+        assert!(changed.unwrap().contains("another Meshy account"));
+        assert_eq!(told(&mut notices, job("downloading", None)), None);
+        assert_eq!(told(&mut notices, job("preparing", None)), None);
+        let again = told(
+            &mut notices,
+            job("awaiting_account", Some("account_mismatch")),
+        );
+        assert!(again.unwrap().contains("another Meshy account"));
+    }
+
+    /// A gateway that keeps answering `preparing` or `awaiting_account`, or
+    /// nearly always does, cannot keep the CLI waiting: either stage stops
+    /// the wait for about ten minutes at most, then the CLI says which.
     #[tokio::test(start_paused = true)]
     async fn a_job_that_never_stops_preparing_still_times_out() {
         let ticker = tokio::spawn(async {
@@ -932,7 +1411,22 @@ mod tests {
             }
         });
         // `downloading` for one answer in every `every` (0: never).
-        for (name, every) in [("always preparing", 0), ("short breaks", 20)] {
+        for (name, stuck, why, every) in [
+            ("always preparing", "preparing", "still preparing", 0),
+            ("short breaks", "preparing", "still preparing", 20),
+            (
+                "always waiting",
+                "awaiting_account",
+                "still waiting for a Meshy account",
+                0,
+            ),
+            (
+                "short breaks",
+                "awaiting_account",
+                "still waiting for a Meshy account",
+                20,
+            ),
+        ] {
             let polls = Arc::new(AtomicUsize::new(0));
             let app = Router::new()
                 .route(
@@ -951,7 +1445,7 @@ mod tests {
                         let stage = if every > 0 && n % every == 0 {
                             "downloading"
                         } else {
-                            "preparing"
+                            stuck
                         };
                         Json(json!({"job_id": "job-9", "status": "running", "stage": stage}))
                     }),
@@ -985,10 +1479,7 @@ mod tests {
             let error = outcome
                 .unwrap_or_else(|_| panic!("{name}: still waiting after {waited:?}"))
                 .unwrap_err();
-            assert!(
-                error.to_string().contains("still preparing"),
-                "{name}: {error}"
-            );
+            assert!(error.to_string().contains(why), "{name}: {error}");
             assert!(
                 waited >= Duration::from_secs(630) && waited < Duration::from_secs(700),
                 "{name}: {waited:?}"

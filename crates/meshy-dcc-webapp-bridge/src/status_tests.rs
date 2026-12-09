@@ -980,6 +980,7 @@ fn credentials(issuer: &str) -> meshy_dcc_cloud::StoredCredentials {
         updated_at: 1,
         user_id: Some(USER.to_string()),
         token_endpoint: None,
+        sign_in_id: None,
     }
 }
 

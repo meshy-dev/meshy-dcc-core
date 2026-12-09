@@ -22,7 +22,9 @@ use serde::Serialize;
 
 use meshy_dcc_cloud::link::{LINK_TTL, LinkOutcome, LinkParams, LinkSession};
 use meshy_dcc_cloud::redeem::{MeshyTicketRedeemer, RedeemFuture, TicketRedeemer};
-use meshy_dcc_cloud::{AuthManager, CloudError, CloudProfile, LocalAccount, RedeemUrl, TokenStore};
+use meshy_dcc_cloud::{
+    AuthManager, CloudError, CloudProfile, LocalAccount, RedeemUrl, SignIn, TokenStore,
+};
 
 pub use meshy_dcc_cloud::Region;
 
@@ -305,8 +307,8 @@ impl GatewayAccount {
 }
 
 impl TicketRedeemer for GatewayAccount {
-    fn local_account(&self) -> LocalAccount {
-        self.token_store().local_account()
+    fn sign_in(&self) -> SignIn {
+        self.token_store().sign_in()
     }
 
     fn redeem<'a>(&'a self, ticket: &'a str, formats: &'a [String]) -> RedeemFuture<'a> {

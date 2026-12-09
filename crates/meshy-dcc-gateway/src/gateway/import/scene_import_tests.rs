@@ -20,7 +20,8 @@ use uuid::Uuid;
 
 use meshy_dcc_transport::discovery::types::{ServiceEntry, ServiceStatus};
 
-use super::testing::{gateway_state, send, spawn};
+use super::testing::{MockAnswer, MockRedeemer, gateway_state, send, spawn, ticket};
+use super::types::AssetSource;
 use super::{
     AssetFetcher, GatewayImportHost, HostError, ImportHost, ImportService, IndexedTool,
     InstalledDccInfo, dcc_key, import_routes,
@@ -2137,6 +2138,7 @@ const START_TIME: Duration = Duration::from_millis(200);
 
 struct Launch {
     app: Router,
+    service: ImportService,
     other: Adapter,
     fresh: Adapter,
     host: Arc<LaunchHost>,
@@ -2174,6 +2176,7 @@ async fn launch_setup_for(
     let app = routes(&service);
     Launch {
         app,
+        service,
         other,
         fresh,
         host,
@@ -2300,6 +2303,132 @@ async fn a_started_host_that_never_connects_times_out_without_retry() {
         "{waited:?}"
     );
     assert!(l.fresh.import_calls().is_empty());
+}
+
+/// Cancelling a job that is starting its host ends the job at once. The
+/// host goes on starting and nothing is imported for the cancelled job; a
+/// job sent meanwhile joins that start instead of starting the host again.
+#[tokio::test]
+async fn cancelling_a_job_that_starts_its_host_leaves_the_host_starting() {
+    let l = launch_setup(Some(declaration("blender", &["glb"], false, false)), true).await;
+    let body = |request_id: &str| {
+        json!({
+            "request_id": request_id, "dcc_type": "blender", "url": l._cdn.url("/hero.glb"),
+            "format": "glb", "auto_launch_confirmed": true
+        })
+    };
+    let (status, accepted) = post_import(&l.app, body("launch-cancelled")).await;
+    assert_eq!(status, 202, "{accepted}");
+    let cancelled_id = accepted["job_id"].as_str().unwrap().to_string();
+    // Cancel once the start is under way.
+    while l.host.launches.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let job = l.service.cancel(&cancelled_id).unwrap();
+    assert_eq!(job.code.as_deref(), Some("cancelled"));
+    assert_eq!(job.stage, "launching_host");
+    assert_eq!(job.retryable, Some(true));
+
+    let (status, accepted) = post_import(&l.app, body("launch-kept")).await;
+    assert_eq!(status, 202, "{accepted}");
+    let job = settle(&l.app, accepted["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "ok", "{job}");
+    assert_eq!(job["instance_id"], l.fresh_id.as_str());
+    assert_eq!(
+        l.host.launches.load(Ordering::SeqCst),
+        1,
+        "the host was started again"
+    );
+    assert_eq!(
+        l.fresh.import_calls().len(),
+        1,
+        "the cancelled job imported"
+    );
+    let (_, job) = get_job(&l.app, &cancelled_id).await;
+    assert_eq!(job["status"], "error", "{job}");
+    assert_eq!(job["code"], "cancelled", "{job}");
+}
+
+/// Whether job `job_id` of `service` still holds its ticket.
+fn holds_ticket(service: &ImportService, job_id: &str) -> bool {
+    let job = service.jobs().get(job_id).expect("job");
+    match &job.request.source {
+        AssetSource::Ticket(ticket) => ticket.peek().is_some(),
+        AssetSource::Url { .. } => false,
+    }
+}
+
+/// A ticket job cancelled while it starts its host drops its ticket, and
+/// the instance that comes up is neither redeemed for nor imported into.
+#[tokio::test]
+async fn a_ticket_job_cancelled_while_its_host_starts_redeems_nothing() {
+    let mut l = launch_setup(Some(declaration("blender", &["glb"], false, false)), true).await;
+    let redeemer = MockRedeemer::signed_in();
+    redeemer.answer(&ticket(1), MockAnswer::Url(l._cdn.url("/hero.glb")));
+    l.service = ImportService::new(l.host.clone(), fetcher(&l._cdn, l._dirs.1.path()))
+        .with_ticket_redeemer(redeemer.clone());
+    l.app = routes(&l.service);
+    let (status, accepted) = post_import(
+        &l.app,
+        json!({"dcc_type": "blender", "ticket": ticket(1), "auto_launch_confirmed": true}),
+    )
+    .await;
+    assert_eq!(status, 202, "{accepted}");
+    assert_eq!(accepted["stage"], "launching_host");
+    let job_id = accepted["job_id"].as_str().unwrap().to_string();
+    while l.host.launches.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let job = l.service.cancel(&job_id).unwrap();
+    assert_eq!(job.code.as_deref(), Some("cancelled"));
+    assert_eq!(job.stage, "launching_host");
+    assert!(!holds_ticket(&l.service, &job_id));
+
+    // The host comes up and declares after 600 ms.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        l.host
+            .gateway
+            .live_instances()
+            .await
+            .iter()
+            .any(|entry| entry.instance_id.to_string() == l.fresh_id),
+        "the host stopped starting"
+    );
+    assert!(redeemer.redeems().is_empty(), "the ticket was redeemed");
+    assert!(l.fresh.import_calls().is_empty());
+}
+
+/// Likewise while it waits for a starting instance to declare: once the
+/// instance declares, nothing is redeemed or imported.
+#[tokio::test]
+async fn a_ticket_job_cancelled_while_its_target_declares_redeems_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+    let gs = gateway_state(dir.path());
+    let cdn = cdn().await;
+    let adapter = importing_adapter(&["Hero"]).await;
+    let id = register(&gs, "blender", adapter.port, None, Duration::ZERO);
+    let redeemer = MockRedeemer::signed_in();
+    redeemer.answer(&ticket(2), MockAnswer::Url(cdn.url("/hero.glb")));
+    let service = service_for(&gs, &cdn, staging.path()).with_ticket_redeemer(redeemer.clone());
+    let app = routes(&service);
+    let (status, accepted) =
+        post_import(&app, json!({"dcc_type": "blender", "ticket": ticket(2)})).await;
+    assert_eq!(status, 202, "{accepted}");
+    assert_eq!(accepted["stage"], "launching_host");
+    let job_id = accepted["job_id"].as_str().unwrap().to_string();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let job = service.cancel(&job_id).unwrap();
+    assert_eq!(job.code.as_deref(), Some("cancelled"));
+    assert_eq!(job.stage, "launching_host");
+    assert!(!holds_ticket(&service, &job_id));
+
+    declare(&gs, &id, declaration("blender", &["glb"], false, false));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(redeemer.redeems().is_empty(), "the ticket was redeemed");
+    assert!(adapter.import_calls().is_empty());
+    assert_eq!(cdn.downloads.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

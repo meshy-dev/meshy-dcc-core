@@ -303,8 +303,16 @@ export function skillPromptTarget(library: SkillLibrary | undefined): { dccType:
   return { dccType, folder };
 }
 
-/// How the import banners show a job's stage: Meshy preparing the file has
-/// its own words; the other stages show as the job names them.
+/// How the import banners show a job's stage: Meshy preparing the file and
+/// the wait for a Meshy account have their own words; the other stages show
+/// as the job names them.
 export function importStageLabel(stage: string, t: (key: MessageKey) => string): string {
-  return stage === 'preparing' ? t('product.pendingImport.stage.meshyPreparing') : stage;
+  switch (stage) {
+    case 'preparing':
+      return t('product.pendingImport.stage.meshyPreparing');
+    case 'awaiting_account':
+      return t('product.pendingImport.stage.awaitingAccount');
+    default:
+      return stage;
+  }
 }

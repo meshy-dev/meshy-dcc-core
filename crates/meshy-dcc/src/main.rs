@@ -30,6 +30,9 @@ async fn async_main() {
         // A `doctor` adapter probe runs outside the terminal's process group.
         // SIGHUP, SIGQUIT and SIGTERM are hooked where the first probe starts.
         meshy_dcc::application::adapter_import::stop_running_probe();
+        // An import this command waits for stops too, unless it is already
+        // importing into the application.
+        meshy_dcc::application::cloud_import::cancel_waiting_imports().await;
         // Write cancellation error to stderr and exit immediately.
         let writer = OutputWriter::new(meshy_dcc::presentation::output::OutputFormat::Human);
         let envelope = ErrorEnvelope::new(

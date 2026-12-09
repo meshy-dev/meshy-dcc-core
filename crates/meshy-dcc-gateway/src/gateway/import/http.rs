@@ -4,6 +4,8 @@
 //! and `POST /jobs/{job_id}/resolve` with the same request and response shapes
 //! wherever they are nested. A surface adds its own access rules as layers and
 //! may pass an [`ImportGate`] that refuses new imports and resolutions.
+//! [`import_cancel_routes`] adds `POST /jobs/{job_id}/cancel` where a surface
+//! offers cancelling.
 
 use std::sync::Arc;
 
@@ -167,6 +169,46 @@ async fn handle_resolve_job(
             (StatusCode::ACCEPTED, Json(accepted)).into_response()
         }
         Ok(ResolveOutcome::Cancelled(job)) => (StatusCode::OK, Json(job)).into_response(),
+        Err(err) => rejection(err),
+    }
+}
+
+/// The route that cancels a job, `POST /jobs/{job_id}/cancel`, to be nested
+/// at `surface` next to [`import_routes`]. The body is empty or `{}`.
+/// A surface that turned new imports off can still cancel the ones under way.
+pub fn import_cancel_routes<S>(service: ImportService, surface: &str) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route("/jobs/{job_id}/cancel", routing::post(handle_cancel_job))
+        .with_state(RouteState {
+            service,
+            surface: Arc::from(surface),
+            gate: None,
+        })
+}
+
+async fn handle_cancel_job(
+    State(state): State<RouteState>,
+    Path(job_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !body.is_empty() {
+        match json_object(&headers, &body) {
+            Ok(object) if object.is_empty() => {}
+            Ok(_) => {
+                return rejection(ImportRejection::bad_request(
+                    "invalid_payload",
+                    "the body must be empty or {}",
+                ));
+            }
+            Err(response) => return response,
+        }
+    }
+    match state.service.cancel(&job_id) {
+        Ok(job) => Json(job).into_response(),
         Err(err) => rejection(err),
     }
 }

@@ -1,13 +1,20 @@
 //! Import jobs: a bounded in-memory store, and the background work of each
-//! job (launch, wait for the declaration, download, import, resolve).
+//! job (launch, wait for the declaration, redeem and download, wait for an
+//! account, import, resolve).
 //!
 //! Every state change happens under the store's lock, so a request ID maps to
 //! one job however many requests carry it, and one resolution resumes a job
 //! however many arrive at once. Staged files are removed when a job ends,
 //! except after `outcome_unknown`: the connector may still be reading them,
 //! so they stay an hour.
+//!
+//! A job can be cancelled until its import call starts. Cancelling ends it
+//! under the lock and stops its background work at its next await: a wait
+//! ends, a redeem or download under way is dropped (a download removes what
+//! it staged), and a host that is starting keeps starting.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
@@ -15,6 +22,7 @@ use std::time::{Duration, SystemTime};
 use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use meshy_dcc_cloud::asset::{AssetFetchError, AssetFetcher, STAGING_MARKER, StagedAsset};
@@ -22,6 +30,7 @@ use meshy_dcc_cloud::redeem::{
     MAX_REDEEM_FORMATS, RedeemAnswer, RedeemFailure, RedeemedAsset, TicketRedeemer,
 };
 use meshy_dcc_cloud::textures::meshy_texture_channels;
+use meshy_dcc_cloud::token_store::SignIn;
 
 use super::catalog::install_command;
 use super::executor::{ImportOutcome, execute_import};
@@ -70,6 +79,14 @@ pub(crate) const PREPARE_TIMEOUT: Duration = Duration::from_secs(600);
 /// job tries twice more, the redeem and the download together.
 const RETRY_WAITS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(5)];
 
+/// How long a job waits for a usable Meshy account in all, from when it
+/// first waits (see [`AccountClock`]).
+pub(crate) const ACCOUNT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How often a job waiting for an account reads the credential file. A new
+/// sign-in is redeemed within two seconds.
+const SIGN_IN_POLL: Duration = Duration::from_millis(500);
+
 /// What makes two requests with one request ID the same request: the
 /// target, and the source (a URL with its format, or the ticket's SHA-256,
 /// never the ticket).
@@ -112,6 +129,8 @@ pub(crate) struct JobRecord {
     pub details: Option<Value>,
     pub readback: Option<Value>,
     pub instance_id: Option<String>,
+    /// Why the job waits for an account, while it does.
+    pub account_issue: Option<String>,
     /// The format downloaded and imported, once the job knows it.
     pub format: Option<String>,
     /// Whether the file carries animation, once the job knows it.
@@ -131,6 +150,8 @@ pub(crate) struct JobRecord {
     pub target: Option<ImportTarget>,
     pub request: ValidatedImportRequest,
     pub staged: Option<StagedAsset>,
+    /// Cancelled when the job is: its background work stops.
+    cancelled: CancellationToken,
     fingerprint: Fingerprint,
 }
 
@@ -146,6 +167,7 @@ impl JobRecord {
             details: None,
             readback: None,
             instance_id: None,
+            account_issue: None,
             format: None,
             animation: None,
             redeem_formats: None,
@@ -159,6 +181,7 @@ impl JobRecord {
             target: None,
             request: request.clone(),
             staged: None,
+            cancelled: CancellationToken::new(),
             fingerprint: Fingerprint::of(request),
         }
     }
@@ -173,6 +196,7 @@ impl JobRecord {
             stage: self.stage.clone(),
             duration_ms: millis(end.saturating_duration_since(self.created_at)),
             instance_id: self.instance_id.clone(),
+            account_issue: self.account_issue.clone(),
             format: self.format.clone(),
             code: self.code.clone(),
             message: self.message.clone(),
@@ -211,6 +235,7 @@ impl JobRecord {
         self.message = Some(scrub_message(&failure.message));
         self.details = failure.details.map(|details| *details);
         self.readback = None;
+        self.account_issue = None;
         self.command = failure.command;
         self.supported_formats = failure.supported_formats;
         self.available_formats = failure.available_formats;
@@ -239,14 +264,20 @@ impl JobRecord {
 /// The time limits of redeeming a ticket and downloading its file: five
 /// minutes for both together, retries and their waits included, and ten
 /// minutes of Meshy preparing the file, counted from its first `preparing`
-/// answer. The five minutes stop while Meshy prepares.
+/// answer. The five minutes stop while Meshy prepares and while the job
+/// waits for an account; they are the job's, also when it redeems the
+/// ticket from the start after a new sign-in. Preparing then has its ten
+/// minutes again.
 struct TicketClock {
-    /// When the five minutes run out; each spell of preparing moves it on.
+    /// When the five minutes run out; each spell of preparing or of waiting
+    /// for an account moves it on.
     download_deadline: Instant,
     /// When preparing runs out, once Meshy first said it is preparing.
     prepare_deadline: Option<Instant>,
     /// When the current spell of preparing began.
     preparing_since: Option<Instant>,
+    /// When the current wait for an account began.
+    waiting_since: Option<Instant>,
 }
 
 impl TicketClock {
@@ -255,6 +286,7 @@ impl TicketClock {
             download_deadline: now + DOWNLOAD_TIMEOUT,
             prepare_deadline: None,
             preparing_since: None,
+            waiting_since: None,
         }
     }
 
@@ -281,6 +313,23 @@ impl TicketClock {
         if let Some(since) = self.preparing_since.take() {
             self.download_deadline += now.saturating_duration_since(since);
         }
+    }
+
+    /// The job waits for an account from `now`, also when Meshy was
+    /// preparing: the five minutes stop.
+    fn wait(&mut self, now: Instant) {
+        self.ready(now);
+        self.waiting_since = Some(now);
+    }
+
+    /// After a new sign-in the job redeems the ticket from the start at
+    /// `now`: the five minutes go on, and preparing has its ten minutes
+    /// again.
+    fn redeem_again(&mut self, now: Instant) {
+        if let Some(since) = self.waiting_since.take() {
+            self.download_deadline += now.saturating_duration_since(since);
+        }
+        self.prepare_deadline = None;
     }
 
     /// How the job ends when the current stage runs out of time in `step`.
@@ -343,6 +392,100 @@ impl Retries {
             "temporary import download failure; trying again"
         );
         Ok(())
+    }
+}
+
+/// The [`ACCOUNT_TIMEOUT`] a job may wait for a usable Meshy account, in
+/// all. It runs from the first wait on, through redeeming again after a new
+/// sign-in, and stops while Meshy prepares the file: an account problem
+/// while preparing waits on what is left, and ends the job at once when
+/// nothing is.
+struct AccountClock {
+    /// What was left when the clock last stopped.
+    left: Duration,
+    /// When the clock last started, while it runs.
+    running_since: Option<Instant>,
+}
+
+impl AccountClock {
+    fn new() -> Self {
+        Self {
+            left: ACCOUNT_TIMEOUT,
+            running_since: None,
+        }
+    }
+
+    /// The job waits for an account at `now`: the clock runs, if it was
+    /// stopped. Returns when the wait runs out.
+    fn run(&mut self, now: Instant) -> Instant {
+        *self.running_since.get_or_insert(now) + self.left
+    }
+
+    /// Meshy answered `preparing` at `now`: the account was taken, and the
+    /// clock stops.
+    fn stop(&mut self, now: Instant) {
+        if let Some(since) = self.running_since.take() {
+            self.left = self
+                .left
+                .saturating_sub(now.saturating_duration_since(since));
+        }
+    }
+}
+
+/// Wait until a sign-in replaces `seen`, reading the credential file every
+/// [`SIGN_IN_POLL`] (no network, no lock; a token refresh is no sign-in).
+/// Returns `false` when `deadline` comes first: at once when it has passed,
+/// so nothing is redeemed after it. A sign-in made up to the deadline is
+/// still seen.
+async fn wait_for_sign_in(redeemer: &dyn TicketRedeemer, seen: &SignIn, deadline: Instant) -> bool {
+    if Instant::now() >= deadline {
+        return false;
+    }
+    loop {
+        if redeemer.sign_in().replaced(seen) {
+            return true;
+        }
+        if !sleep_within(deadline, SIGN_IN_POLL).await {
+            return redeemer.sign_in().replaced(seen);
+        }
+    }
+}
+
+/// How a job that waited for an account in vain ends: with the issue it
+/// waited on, which sending again does not fix by itself.
+fn account_wait_failure(failure: &RedeemFailure) -> JobFailure {
+    let minutes = ACCOUNT_TIMEOUT.as_secs() / 60;
+    let message = match failure {
+        RedeemFailure::NotLinked => format!(
+            "no Meshy account was connected within {minutes} minutes; connect one and send the model again"
+        ),
+        RedeemFailure::AccountMismatch => format!(
+            "the Meshy account that sent this model was not connected within {minutes} minutes; connect it and send the model again"
+        ),
+        _ => format!(
+            "the Meshy account was not connected again within {minutes} minutes; connect it and send the model again"
+        ),
+    };
+    let mut job_failure = JobFailure::new(failure.code(), message).at("awaiting_account");
+    job_failure.retryable = Some(false);
+    job_failure
+}
+
+/// Why one redeem, from the start, staged no file.
+enum NotRedeemed {
+    /// The job ends with this failure.
+    Failed(JobFailure),
+    /// The local account cannot redeem the ticket. `seen` is the sign-in
+    /// the redeem was asked with.
+    NoAccount {
+        failure: RedeemFailure,
+        seen: SignIn,
+    },
+}
+
+impl From<JobFailure> for NotRedeemed {
+    fn from(failure: JobFailure) -> Self {
+        Self::Failed(failure)
     }
 }
 
@@ -468,6 +611,14 @@ pub(crate) enum ResolveRefusal {
     NotAwaitingAction,
     PolicyNotAllowed,
     StagedAssetUnavailable,
+}
+
+/// Why a cancellation was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CancelRefusal {
+    NotFound,
+    /// The import call has started.
+    ImportStarted,
 }
 
 #[derive(Default)]
@@ -673,6 +824,30 @@ impl ImportJobStore {
             tracing::warn!(code = %failure.code, "an import stopped without ending its job");
             removed.extend(job.fail(failure));
         });
+    }
+
+    /// Cancel job `job_id` unless its import call has started: it ends
+    /// `cancelled` in the stage it is in, its staged files are removed, its
+    /// ticket is dropped and its background work stops. A job that has
+    /// ended is returned as it is.
+    pub(crate) fn cancel(&self, job_id: &str) -> Result<JobStatusResponse, CancelRefusal> {
+        self.with(|jobs, removed| {
+            let job = jobs.jobs.get_mut(job_id).ok_or(CancelRefusal::NotFound)?;
+            if !job.unfinished() {
+                return Ok(job.to_response());
+            }
+            if job.status == JobStatus::Running && job.stage == "importing" {
+                return Err(CancelRefusal::ImportStarted);
+            }
+            removed.extend(job.fail(JobFailure::new("cancelled", "Cancelled by the user")));
+            job.cancelled.cancel();
+            Ok(job.to_response())
+        })
+    }
+
+    /// What cancels the background work of job `job_id`.
+    fn cancellation(&self, job_id: &str) -> Option<CancellationToken> {
+        self.with(|jobs, _| jobs.jobs.get(job_id).map(|job| job.cancelled.clone()))
     }
 
     /// The formats every redeem of running job `job_id` sends: `declared` (at
@@ -911,18 +1086,30 @@ pub(crate) struct JobContext {
 }
 
 impl JobContext {
-    /// Run `work`, the background work of job `job_id`. Work that stops
-    /// before it is done ends the job if it left it running. Work that is
-    /// done has ended the job or left it waiting for the user, and a job
-    /// resolved since may run again in other work.
-    fn spawn_job(&self, job_id: String, work: impl Future<Output = ()> + Send + 'static) {
+    /// Run `work`, the background work of job `job_id`, until it is done or
+    /// `cancelled` is: cancelling drops `work` at its next await, after the
+    /// cancel ended the job. Work that stops before either (a panic, or its
+    /// task dropped half way as the runtime shuts down) ends the job if it
+    /// left it running. Work that is done has ended the job or left it
+    /// waiting for the user, and a job resolved since may run again in other
+    /// work.
+    fn spawn_job(
+        &self,
+        job_id: String,
+        cancelled: CancellationToken,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) {
         let guard = JobGuard {
             jobs: self.jobs.clone(),
             job_id,
             done: false,
         };
         tokio::spawn(async move {
-            work.await;
+            tokio::select! {
+                biased;
+                () = cancelled.cancelled() => {}
+                () = work => {}
+            }
             guard.done();
         });
     }
@@ -930,14 +1117,18 @@ impl JobContext {
     /// Import into `target`, a live instance picked by the request. A target
     /// that has not declared yet is waited for first.
     pub(crate) fn spawn_import(&self, job_id: String, target: ImportTarget) {
+        let Some(cancelled) = self.jobs.cancellation(&job_id) else {
+            return;
+        };
         let ctx = self.clone();
-        self.spawn_job(job_id.clone(), async move {
-            let Some(job) = ctx.jobs.get(&job_id) else {
+        let id = job_id.clone();
+        self.spawn_job(job_id, cancelled, async move {
+            let Some(job) = ctx.jobs.get(&id) else {
                 return;
             };
             let target = if target.awaiting_declaration {
                 match ctx
-                    .await_declaration(&job_id, &job.request, &target.instance_id, true)
+                    .await_declaration(&id, &job.request, &target.instance_id, true)
                     .await
                 {
                     Some(target) => target,
@@ -946,29 +1137,44 @@ impl JobContext {
             } else {
                 target
             };
-            ctx.download_and_import(&job_id, job.request, target).await;
+            ctx.download_and_import(&id, job.request, target).await;
         });
     }
 
     /// Start the host, wait for the instance it started to connect and
     /// declare, then import into that instance only.
     pub(crate) fn spawn_auto_launch(&self, job_id: String) {
-        let Some(job) = self.jobs.get(&job_id) else {
+        let (Some(job), Some(cancelled)) =
+            (self.jobs.get(&job_id), self.jobs.cancellation(&job_id))
+        else {
             return;
         };
         let request = job.request;
         let launch = self.launches.join(&request.dcc_type);
+        // The start runs apart from the job: cancelling the job neither stops
+        // a host that is starting nor makes another job start it again.
+        let started = {
+            let ctx = self.clone();
+            let dcc_type = request.dcc_type.clone();
+            tokio::spawn(async move {
+                ctx.launches
+                    .launch(launch, ctx.host.as_ref(), &dcc_type)
+                    .await
+            })
+        };
         let ctx = self.clone();
-        self.spawn_job(job_id.clone(), async move {
-            let instance_id = match ctx
-                .launches
-                .launch(launch, ctx.host.as_ref(), &request.dcc_type)
-                .await
-            {
+        let id = job_id.clone();
+        self.spawn_job(job_id, cancelled, async move {
+            // A start that panicked stopped this work as well.
+            let Ok(launched) = started.await else {
+                ctx.jobs.abandon(&id);
+                return;
+            };
+            let instance_id = match launched {
                 Ok(Some(instance_id)) => instance_id,
                 Ok(None) => {
                     ctx.jobs.fail(
-                        &job_id,
+                        &id,
                         JobFailure::new(
                             "launch_failed",
                             format!(
@@ -987,22 +1193,22 @@ impl JobContext {
                         "launch_failed"
                     };
                     ctx.jobs.fail(
-                        &job_id,
+                        &id,
                         JobFailure::new(code, error.message).at("launching_host"),
                     );
                     return;
                 }
             };
-            ctx.jobs.update(&job_id, |job| {
+            ctx.jobs.update(&id, |job| {
                 job.instance_id = Some(instance_id.clone());
             });
             let Some(target) = ctx
-                .await_declaration(&job_id, &request, &instance_id, false)
+                .await_declaration(&id, &request, &instance_id, false)
                 .await
             else {
                 return;
             };
-            ctx.download_and_import(&job_id, request, target).await;
+            ctx.download_and_import(&id, request, target).await;
         });
     }
 
@@ -1191,12 +1397,25 @@ impl JobContext {
         }
     }
 
-    /// Redeem the ticket and download its file. While Meshy prepares the
-    /// file the job is in the `preparing` stage and asks again after the
-    /// wait Meshy names. A temporary failure of the redeem or the download
-    /// is tried again, up to [`RETRY_WAITS`] more times in all; every redeem
-    /// sends the same ticket and formats. [`TicketClock`] keeps the time
-    /// limits. Returns the staged files and whether they carry animation.
+    /// Whether `target` is still a live instance.
+    async fn is_live(&self, target: &ImportTarget) -> bool {
+        let Ok(uuid) = Uuid::parse_str(&target.instance_id) else {
+            return false;
+        };
+        self.host
+            .live_instances()
+            .await
+            .iter()
+            .any(|entry| entry.instance_id == uuid)
+    }
+
+    /// Redeem the ticket and download its file. When the local account
+    /// cannot redeem the ticket (none, a sign-in that is no longer valid,
+    /// another account), the job waits in the `awaiting_account` stage for a
+    /// new sign-in, then redeems again from the start. [`AccountClock`]
+    /// limits the waits to [`ACCOUNT_TIMEOUT`] in all; [`TicketClock`] keeps
+    /// the job's [`DOWNLOAD_TIMEOUT`] across them. Returns the staged files
+    /// and whether they carry animation.
     async fn download_ticket(
         &self,
         job_id: &str,
@@ -1205,14 +1424,84 @@ impl JobContext {
         target: &ImportTarget,
         contract: &ImportContract,
     ) -> Result<(StagedAsset, bool), JobFailure> {
-        let Some(redeemer) = self.redeemer.as_ref() else {
+        let Some(redeemer) = self.redeemer.as_deref() else {
             return Err(JobFailure::new(
-                "account_not_linked",
-                "Meshy DCC is not connected to a Meshy account",
+                "internal_error",
+                "this import service does not redeem import tickets",
             ));
         };
         let formats = self.jobs.redeem_formats(job_id, &contract.formats);
+        let mut account = AccountClock::new();
         let mut clock = TicketClock::new(Instant::now());
+        loop {
+            let redeemed = self
+                .redeem_and_fetch(
+                    job_id,
+                    redeemer,
+                    ticket,
+                    &formats,
+                    request,
+                    target,
+                    contract,
+                    &mut account,
+                    &mut clock,
+                )
+                .await;
+            let (failure, seen) = match redeemed {
+                Ok(staged) => return Ok(staged),
+                Err(NotRedeemed::Failed(failure)) => return Err(failure),
+                Err(NotRedeemed::NoAccount { failure, seen }) => (failure, seen),
+            };
+            let now = Instant::now();
+            clock.wait(now);
+            let deadline = account.run(now);
+            self.jobs.update(job_id, |job| {
+                job.stage = "awaiting_account".to_string();
+                job.account_issue = Some(failure.code().to_string());
+            });
+            tracing::info!(code = failure.code(), "import waits for a Meshy account");
+            if !wait_for_sign_in(redeemer, &seen, deadline).await {
+                return Err(account_wait_failure(&failure));
+            }
+            // Meshy charges the ticket when it hands over the file: not for
+            // an instance that closed during the wait.
+            if !self.is_live(target).await {
+                return Err(JobFailure::new(
+                    "instance_offline",
+                    format!(
+                        "{} ({}) closed while the import waited for a Meshy account",
+                        target.display_name, target.instance_short
+                    ),
+                )
+                .at("awaiting_account"));
+            }
+            clock.redeem_again(Instant::now());
+            self.jobs.update(job_id, |job| {
+                job.stage = "downloading".to_string();
+                job.account_issue = None;
+            });
+        }
+    }
+
+    /// Redeem the ticket from the start and download its file. While Meshy
+    /// prepares the file the job is in the `preparing` stage and asks again
+    /// after the wait Meshy names; `account` stops meanwhile. A temporary
+    /// failure of the redeem or the download is tried again, up to
+    /// [`RETRY_WAITS`] more times in all; every redeem sends the same ticket
+    /// and formats. [`TicketClock`] keeps the time limits.
+    #[allow(clippy::too_many_arguments)]
+    async fn redeem_and_fetch(
+        &self,
+        job_id: &str,
+        redeemer: &dyn TicketRedeemer,
+        ticket: &ImportTicket,
+        formats: &[String],
+        request: &ValidatedImportRequest,
+        target: &ImportTarget,
+        contract: &ImportContract,
+        account: &mut AccountClock,
+        clock: &mut TicketClock,
+    ) -> Result<(StagedAsset, bool), NotRedeemed> {
         let mut retries = Retries::new();
         let asset = loop {
             // An ended job holds no ticket: it asks nothing more. Asking
@@ -1222,40 +1511,64 @@ impl JobContext {
                 return Err(JobFailure::new(
                     "internal_error",
                     "the import ticket was already used",
-                ));
+                )
+                .into());
             };
+            // The sign-in this redeem goes out with. Without a usable one
+            // Meshy is not asked.
+            let seen = redeemer.sign_in();
+            match seen {
+                SignIn::SignedOut => {
+                    let failure = RedeemFailure::NotLinked;
+                    return Err(NotRedeemed::NoAccount { failure, seen });
+                }
+                SignIn::ReauthRequired => {
+                    let failure = RedeemFailure::ReauthRequired;
+                    return Err(NotRedeemed::NoAccount { failure, seen });
+                }
+                SignIn::SignedIn { .. } | SignIn::Unreadable => {}
+            }
             let answer =
-                tokio::time::timeout_at(clock.deadline(), redeemer.redeem(&raw, &formats)).await;
+                tokio::time::timeout_at(clock.deadline(), redeemer.redeem(&raw, formats)).await;
             drop(raw);
             match answer {
-                Err(_) => return Err(clock.timed_out("redeem")),
+                Err(_) => return Err(clock.timed_out("redeem").into()),
                 Ok(Ok(RedeemAnswer::Preparing { retry_after })) => {
-                    if clock.preparing(Instant::now()) {
+                    let now = Instant::now();
+                    account.stop(now);
+                    if clock.preparing(now) {
                         self.jobs.update(job_id, |job| {
                             job.stage = "preparing".to_string();
                         });
                     }
                     if !sleep_within(clock.deadline(), retry_after).await {
-                        return Err(clock.timed_out("redeem"));
+                        return Err(clock.timed_out("redeem").into());
                     }
                 }
                 Ok(Ok(RedeemAnswer::Ready(asset))) => break asset,
+                Ok(Err(failure)) if failure.is_account_issue() => {
+                    return Err(NotRedeemed::NoAccount { failure, seen });
+                }
                 Ok(Err(failure)) if failure.is_temporary() => {
                     let retry_after = failure.retry_after();
-                    let failure = JobFailure::redeem(failure, &formats);
+                    let failure = JobFailure::redeem(failure, formats);
                     retries
                         .wait("redeem", failure, retry_after, clock.deadline())
                         .await?;
                 }
-                Ok(Err(failure)) => return Err(JobFailure::redeem(failure, &formats)),
+                Ok(Err(failure)) => return Err(JobFailure::redeem(failure, formats).into()),
             }
         };
         clock.ready(Instant::now());
-        drop(ticket.take());
+        // The job is done with its ticket. One that was cancelled meanwhile
+        // no longer holds it, and downloads nothing.
+        if ticket.take().is_none() {
+            return Err(JobFailure::new("cancelled", "the job ended before its download").into());
+        }
         self.jobs.update(job_id, |job| {
             job.stage = "downloading".to_string();
         });
-        let asset = redeemed_for(asset, &formats, target, contract)?;
+        let asset = redeemed_for(asset, formats, target, contract)?;
         self.jobs.update(job_id, |job| {
             job.format = Some(asset.format.clone());
             job.animation = Some(asset.animation);
@@ -1282,8 +1595,10 @@ impl JobContext {
         staged: StagedAsset,
     ) {
         let ctx = self.clone();
-        self.spawn_job(job_id.clone(), async move {
-            ctx.import(&job_id, &target, &record.request, &staged, record.animation)
+        let id = job_id.clone();
+        let cancelled = record.cancelled.clone();
+        self.spawn_job(job_id, cancelled, async move {
+            ctx.import(&id, &target, &record.request, &staged, record.animation)
                 .await;
         });
     }
@@ -1516,6 +1831,62 @@ mod tests {
         assert_eq!(store.redeem_formats(&other, &many), many[..16].to_vec());
     }
 
+    /// A job cancelled just as Meshy hands over the file downloads and
+    /// imports nothing, even when its work is not stopped by the
+    /// cancellation (here it runs outside the job's task).
+    #[tokio::test]
+    async fn a_job_cancelled_as_meshy_answers_downloads_nothing() {
+        use crate::gateway::import::testing::{
+            ContractFixture, MockAnswer, MockHook, MockRedeemer, gateway_state, ticket,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let gs = gateway_state(dir.path());
+        let fx = ContractFixture::start(&gs).await;
+        let redeemer = MockRedeemer::signed_in();
+        let service = fx
+            .import_service(&gs)
+            .with_ticket_redeemer(redeemer.clone());
+        let target = service
+            .targets()
+            .await
+            .instances
+            .into_iter()
+            .find(|target| target.dcc_type == "blender")
+            .unwrap();
+        let mut request = self::request(1);
+        request.source = AssetSource::Ticket(ImportTicket::new(ticket(1)));
+        let Admission::Inserted(record) = service
+            .jobs()
+            .admit(JobRecord::running(&request, "downloading"))
+        else {
+            panic!("a new job");
+        };
+        let job_id = record.job_id.clone();
+        let (jobs, id) = (service.jobs().clone(), job_id.clone());
+        redeemer.answer(
+            &ticket(1),
+            MockAnswer::Hook(
+                MockHook(Arc::new(move || {
+                    jobs.cancel(&id).unwrap();
+                })),
+                Box::new(MockAnswer::Url(fx.cdn_url("/hero.glb"))),
+            ),
+        );
+
+        service
+            .job_context()
+            .download_and_import(&job_id, record.request, target)
+            .await;
+        let job = service.jobs().get(&job_id).unwrap();
+        assert_eq!(job.code.as_deref(), Some("cancelled"));
+        assert_eq!(job.stage, "downloading");
+        assert_eq!(redeemer.redeemed().len(), 1);
+        assert_eq!(fx.cdn_requests(), 0, "the cancelled job downloaded");
+        assert!(fx.adapter_calls().is_empty());
+        assert!(fx.staged_dirs().is_empty());
+    }
+
     #[test]
     fn jobs_over_the_limit_go_without_the_files_of_a_fresh_unknown_outcome() {
         let staging = tempfile::tempdir().unwrap();
@@ -1715,9 +2086,10 @@ mod tests {
         let ctx = stopping_context(true);
         let record = JobRecord::running(&request(1), "importing");
         let job_id = record.job_id.clone();
+        let cancelled = record.cancelled.clone();
         assert!(matches!(ctx.jobs.admit(record), Admission::Inserted(_)));
         let (done, finished) = tokio::sync::oneshot::channel();
-        ctx.spawn_job(job_id.clone(), async move {
+        ctx.spawn_job(job_id.clone(), cancelled, async move {
             let _ = done.send(());
         });
         finished.await.unwrap();

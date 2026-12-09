@@ -10,7 +10,6 @@ use axum::http::StatusCode;
 use serde_json::Value;
 use uuid::Uuid;
 
-use meshy_dcc_cloud::LocalAccount;
 use meshy_dcc_cloud::asset::AssetFetcher;
 use meshy_dcc_cloud::import_params::is_import_ticket;
 use meshy_dcc_cloud::import_params::{
@@ -26,8 +25,8 @@ use super::catalog::{catalog_host, install_command, install_commands};
 use super::host::{GatewayImportHost, ImportHost};
 use super::installed::{dcc_key, normalize_dcc};
 use super::jobs::{
-    Admission, ImportJobStore, JobContext, JobRecord, Launches, Resolution, ResolveRefusal,
-    check_request,
+    Admission, CancelRefusal, ImportJobStore, JobContext, JobRecord, Launches, Resolution,
+    ResolveRefusal, check_request,
 };
 use super::scrub::scrub_message;
 use super::staging::spawn_staging_sweeper;
@@ -122,7 +121,7 @@ pub enum ResolveOutcome {
 /// job. Clones share the same jobs.
 ///
 /// The asset comes from an import ticket, which the job redeems with the
-/// local Meshy account (so a ticket import needs one), or from a URL where
+/// local Meshy account (waiting for one when it cannot), or from a URL where
 /// the service accepts URLs.
 #[derive(Clone)]
 pub struct ImportService {
@@ -183,9 +182,9 @@ impl ImportService {
         service
     }
 
-    /// Redeem import tickets with `redeemer` (and check its account before
-    /// accepting one). Without a redeemer every ticket import is refused as
-    /// `account_not_linked`.
+    /// Redeem import tickets with `redeemer`, and wait for its sign-in when
+    /// it has none that redeems the ticket. Without a redeemer a ticket job
+    /// ends with `internal_error`.
     #[must_use]
     pub fn with_ticket_redeemer(mut self, redeemer: Arc<dyn TicketRedeemer>) -> Self {
         self.redeemer = Some(redeemer);
@@ -225,6 +224,11 @@ impl ImportService {
     #[cfg(test)]
     pub(crate) fn jobs(&self) -> &ImportJobStore {
         &self.jobs
+    }
+
+    #[cfg(test)]
+    pub(crate) fn job_context(&self) -> JobContext {
+        self.context()
     }
 
     /// Whether an accepted import is still running or waiting for the user.
@@ -268,10 +272,10 @@ impl ImportService {
     ///
     /// # Errors
     ///
-    /// The request is invalid, reuses a request ID for another request, sends
-    /// a ticket while no Meshy account is connected, names no single live
-    /// instance that can import it, or needs the user to start or confirm
-    /// the host first.
+    /// The request is invalid, reuses a request ID for another request, names
+    /// no single live instance that can import it, or needs the user to
+    /// start or confirm the host first. The account is not checked here: a
+    /// ticket job waits for one when it redeems the ticket.
     pub async fn submit(
         &self,
         raw: &Value,
@@ -285,12 +289,6 @@ impl ImportService {
                 return Err(request_id_conflict());
             }
             return Ok(existing.accepted());
-        }
-
-        // A ticket is worth nothing without the account to redeem it with.
-        // Local credentials only: whose ticket it is, Meshy decides.
-        if matches!(validated.source, AssetSource::Ticket(_)) {
-            self.check_account()?;
         }
 
         // However the request and the connector spell the DCC type.
@@ -431,22 +429,25 @@ impl ImportService {
         }
     }
 
-    fn check_account(&self) -> Result<(), ImportRejection> {
-        let account = self
-            .redeemer
-            .as_ref()
-            .map_or(LocalAccount::SignedOut, |redeemer| redeemer.local_account());
-        match account {
-            LocalAccount::SignedIn { .. } => Ok(()),
-            LocalAccount::SignedOut => Err(ImportRejection::conflict(
-                "account_not_linked",
-                "Meshy DCC is not connected to a Meshy account; connect it and send again",
-            )),
-            LocalAccount::ReauthRequired { .. } => Err(ImportRejection::conflict(
-                "account_reauth_required",
-                "the Meshy account sign-in of Meshy DCC is no longer valid; connect the account again",
-            )),
-        }
+    /// Cancel job `job_id` before its import call starts: it ends with
+    /// `cancelled` in the stage it was in, stops waiting, asking Meshy and
+    /// downloading, removes its staged files and drops its ticket. A host it
+    /// is starting keeps starting. A job that has ended is returned as it
+    /// is.
+    ///
+    /// # Errors
+    ///
+    /// No job with that ID is known (`job_not_found`), or its import call
+    /// has started (`job_not_cancellable`).
+    pub fn cancel(&self, job_id: &str) -> Result<JobStatusResponse, ImportRejection> {
+        self.jobs.cancel(job_id).map_err(|refusal| match refusal {
+            CancelRefusal::NotFound => ImportRejection::job_not_found(job_id),
+            CancelRefusal::ImportStarted => ImportRejection::conflict(
+                "job_not_cancellable",
+                "the import has started in the application and cannot be cancelled",
+            )
+            .named_job(job_id),
+        })
     }
 
     /// Add `record` as a new job and start `start` on it, or return the job

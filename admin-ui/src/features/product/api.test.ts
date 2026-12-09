@@ -4,6 +4,7 @@ import { API_BASE } from '../../admin-ui-core';
 import { auditI18nNamespaces } from '../../i18n';
 import {
   allowedResolvePolicies,
+  cancelImportJob,
   cloudSessionUsable,
   extractLibraryItems,
   fetchImportJob,
@@ -110,22 +111,41 @@ describe('imports', () => {
     await submitImport({ dcc_type: 'blender', url: 'https://assets.meshy.ai/models/1/a.glb', format: 'glb' });
     await fetchImportJob('job-1');
     await resolveImportJob('job-1', 'close_and_new');
+    await cancelImportJob('job-1');
 
     expect(calls).toEqual([
       { url: `${API_BASE}/imports/targets`, method: 'GET' },
       { url: `${API_BASE}/imports/import`, method: 'POST' },
       { url: `${API_BASE}/imports/jobs/job-1`, method: 'GET' },
       { url: `${API_BASE}/imports/jobs/job-1/resolve`, method: 'POST' },
+      { url: `${API_BASE}/imports/jobs/job-1/cancel`, method: 'POST' },
     ]);
     expect(calls.some(({ url }) => url.includes('/webapp/'))).toBe(false);
   });
-  it('wait for a job without counting the time Meshy prepares its file', async () => {
+  it('cancel a job, or say its import has started', async () => {
+    let status = 200;
+    vi.stubGlobal('fetch', async () => {
+      const job = { job_id: 'job-1', request_id: 'req-1', status: 'error', stage: 'awaiting_account', code: 'cancelled' };
+      const body = status === 409 ? { status: 'error', code: 'job_not_cancellable', message: 'started' } : job;
+      return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+    });
+    await expect(cancelImportJob('job-1')).resolves.toMatchObject({ code: 'cancelled' });
+    status = 409;
+    await expect(cancelImportJob('job-1')).resolves.toBeNull();
+    status = 404;
+    await expect(cancelImportJob('job-1')).rejects.toThrow();
+  });
+  for (const [what, pausedStage] of [
+    ['the time Meshy prepares its file', 'preparing'],
+    ['its wait for a Meshy account', 'awaiting_account'],
+  ]) {
+  it(`wait for a job without counting ${what}`, async () => {
     vi.useFakeTimers();
     try {
       const start = Date.now();
-      // Ten minutes preparing, then downloading for good.
+      // Ten minutes in the paused stage, then downloading for good.
       vi.stubGlobal('fetch', async () => {
-        const stage = Date.now() - start < 600_000 ? 'preparing' : 'downloading';
+        const stage = Date.now() - start < 600_000 ? pausedStage : 'downloading';
         return new Response(JSON.stringify({ job_id: 'job-1', request_id: 'req-1', status: 'running', stage }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
@@ -149,6 +169,7 @@ describe('imports', () => {
       vi.useRealTimers();
     }
   });
+  }
   it('wait for a job as long as the gateway may run it', async () => {
     vi.useFakeTimers();
     try {
@@ -210,22 +231,84 @@ describe('imports', () => {
       vi.useRealTimers();
     }
   });
-  it('stop waiting for a job that never stops preparing', async () => {
-    // `downloading` for one answer in every `every` (0: never).
-    for (const every of [0, 20]) {
+  for (const [stuck, why] of [
+    ['preparing', /still preparing/],
+    ['awaiting_account', /still waiting for a Meshy account/],
+  ] as const) {
+    it(`stop waiting for a job that never leaves ${stuck}`, async () => {
+      // `downloading` for one answer in every `every` (0: never).
+      for (const every of [0, 20]) {
+        vi.useFakeTimers();
+        try {
+          let polls = 0;
+          vi.stubGlobal('fetch', async () => {
+            polls += 1;
+            const stage = every > 0 && polls % every === 0 ? 'downloading' : stuck;
+            return new Response(JSON.stringify({ job_id: 'job-1', request_id: 'req-1', status: 'running', stage }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          });
+          let settled: unknown;
+          const polled = pollImportJobUntilSettled('job-1', undefined, 180_000).then(
+            (job) => {
+              settled = job;
+            },
+            (err: unknown) => {
+              settled = err;
+            },
+          );
+          await vi.advanceTimersByTimeAsync(620_000);
+          expect(settled, `every ${every}`).toBeUndefined();
+          await vi.advanceTimersByTimeAsync(80_000);
+          expect(settled, `every ${every}`).toBeInstanceOf(Error);
+          expect((settled as Error).message, `every ${every}`).toMatch(why);
+          await polled;
+        } finally {
+          vi.useRealTimers();
+          vi.unstubAllGlobals();
+        }
+      }
+    });
+  }
+  for (const [what, timeline] of [
+    // Each stage has its own ten minutes.
+    ['six minutes for an account, then six preparing', [[360_000, 'awaiting_account'], [720_000, 'preparing']]],
+    // Preparing starts over once the job waited for an account.
+    [
+      'eight minutes preparing, an account, then eight preparing',
+      [[480_000, 'preparing'], [540_000, 'awaiting_account'], [1_020_000, 'preparing']],
+    ],
+    // Near every limit of the gateway: 170 s starting the app, 280 s
+    // redeeming and downloading in three spells, 110 s importing; six
+    // minutes for an account and six preparing on top.
+    [
+      'six minutes for an account and six preparing near every other limit',
+      [
+        [170_000, 'launching_host'],
+        [270_000, 'downloading'],
+        [630_000, 'awaiting_account'],
+        [780_000, 'downloading'],
+        [1_140_000, 'preparing'],
+        [1_170_000, 'downloading'],
+        [1_280_000, 'importing'],
+      ],
+    ],
+  ] as const) {
+    it(`wait for a job that spends ${what}`, async () => {
       vi.useFakeTimers();
       try {
-        let polls = 0;
+        const start = Date.now();
         vi.stubGlobal('fetch', async () => {
-          polls += 1;
-          const stage = every > 0 && polls % every === 0 ? 'downloading' : 'preparing';
-          return new Response(JSON.stringify({ job_id: 'job-1', request_id: 'req-1', status: 'running', stage }), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' },
-          });
+          const elapsed = Date.now() - start;
+          const stage = timeline.find(([until]) => elapsed < until)?.[1];
+          const job = stage
+            ? { job_id: 'job-1', request_id: 'req-1', status: 'running', stage }
+            : { job_id: 'job-1', request_id: 'req-1', status: 'ok', stage: 'completed' };
+          return new Response(JSON.stringify(job), { status: 200, headers: { 'Content-Type': 'application/json' } });
         });
         let settled: unknown;
-        const polled = pollImportJobUntilSettled('job-1', undefined, 180_000).then(
+        const polled = pollImportJobUntilSettled('job-1').then(
           (job) => {
             settled = job;
           },
@@ -233,16 +316,46 @@ describe('imports', () => {
             settled = err;
           },
         );
-        await vi.advanceTimersByTimeAsync(620_000);
-        expect(settled, `every ${every}`).toBeUndefined();
-        await vi.advanceTimersByTimeAsync(80_000);
-        expect(settled, `every ${every}`).toBeInstanceOf(Error);
-        expect((settled as Error).message, `every ${every}`).toMatch(/still preparing/);
+        await vi.advanceTimersByTimeAsync(timeline[timeline.length - 1][0] + 5_000);
+        expect(settled).toMatchObject({ status: 'ok' });
         await polled;
       } finally {
         vi.useRealTimers();
         vi.unstubAllGlobals();
       }
+    });
+  }
+  it('stop waiting for an account on what the job has left of its ten minutes', async () => {
+    vi.useFakeTimers();
+    try {
+      const start = Date.now();
+      // Four minutes for an account, eight preparing, then waiting again.
+      vi.stubGlobal('fetch', async () => {
+        const elapsed = Date.now() - start;
+        const stage = elapsed < 240_000 ? 'awaiting_account' : elapsed < 720_000 ? 'preparing' : 'awaiting_account';
+        return new Response(JSON.stringify({ job_id: 'job-1', request_id: 'req-1', status: 'running', stage }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      });
+      let settled: unknown;
+      const polled = pollImportJobUntilSettled('job-1', undefined, 180_000).then(
+        (job) => {
+          settled = job;
+        },
+        (err: unknown) => {
+          settled = err;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(720_000 + 380_000);
+      expect(settled).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(settled).toBeInstanceOf(Error);
+      expect((settled as Error).message).toMatch(/still waiting for a Meshy account/);
+      await polled;
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
     }
   });
   it('offer only the ways to continue a waiting job allows', () => {

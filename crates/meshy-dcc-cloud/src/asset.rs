@@ -59,6 +59,13 @@ const TEXTURE_EXTENSIONS: &[&str] = &[
 /// Removes a staging directory when staging into it fails.
 struct StagingCleanup(Option<PathBuf>);
 
+impl StagingCleanup {
+    /// Staging succeeded: keep the directory.
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
 impl Drop for StagingCleanup {
     fn drop(&mut self) {
         if let Some(dir) = self.0.take() {
@@ -633,17 +640,23 @@ impl AssetFetcher {
             let archive_path = temp_path.clone();
             let extracted_dir_clone = extracted_dir.clone();
             let requested_fmt = normalized_format.clone();
-            let extract_res = tokio::task::spawn_blocking(move || {
-                extract_zip_safely(
+            // The unpacking holds the cleanup while it runs. Dropping this
+            // fetch (a cancelled import) does not stop it, so the staging
+            // directory is removed once it no longer writes there.
+            let unpacking_cleanup = std::mem::replace(&mut cleanup, StagingCleanup(None));
+            let (extract_res, returned_cleanup) = tokio::task::spawn_blocking(move || {
+                let found = extract_zip_safely(
                     &archive_path,
                     &extracted_dir_clone,
                     max_uncompressed,
                     MAX_ZIP_ENTRIES,
-                )?;
-                locate_extracted_assets(&extracted_dir_clone, &requested_fmt)
+                )
+                .and_then(|()| locate_extracted_assets(&extracted_dir_clone, &requested_fmt));
+                (found, unpacking_cleanup)
             })
             .await
             .map_err(|err| AssetFetchError::Io(format!("extract task failed: {err}")))?;
+            cleanup = returned_cleanup;
 
             let _ = fs::remove_file(&temp_path);
             match extract_res {
@@ -685,7 +698,7 @@ impl AssetFetcher {
                 .map_or(0, |d| d.as_secs()),
         };
         write_receipt_atomic(&receipt_path, &receipt)?;
-        cleanup.0 = None;
+        cleanup.disarm();
 
         Ok(StagedAsset {
             staging_dir,
@@ -1343,5 +1356,83 @@ mod tests {
             matches!(err, AssetFetchError::DecompressionBomb { .. }),
             "got {err:?}"
         );
+    }
+
+    /// A fetch dropped while it unpacks a zip (a cancelled import) leaves no
+    /// staging directory once the unpacking stops: the files unpacked after
+    /// the drop go too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fetch_dropped_while_it_unpacks_leaves_no_files() {
+        // Many entries: unpacking takes a while and creates files as it goes.
+        let mut pack = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut pack));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.start_file("model.glb", opts).unwrap();
+            writer.write_all(b"glTF\x02\x00\x00\x00model").unwrap();
+            for n in 0..1000 {
+                writer
+                    .start_file(format!("textures/t{n:04}.png"), opts)
+                    .unwrap();
+                writer.write_all(&[7u8; 4096]).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let (port, _stop) = spawn_axum(Router::new().route(
+            "/pack.zip",
+            get(move || {
+                let pack = pack.clone();
+                async move { pack }
+            }),
+        ))
+        .await;
+        let staging = tempfile::tempdir().unwrap();
+        let fetcher = AssetFetcher::for_loopback_test(
+            vec!["127.0.0.1".to_string()],
+            Some(vec![port]),
+            staging.path().to_path_buf(),
+            64 * 1024 * 1024,
+            128 * 1024 * 1024,
+        );
+        let url = format!("http://127.0.0.1:{port}/pack.zip");
+        let fetch = tokio::spawn(async move {
+            fetcher
+                .fetch_and_stage(&url, "req-dropped", "glb", None, None)
+                .await
+        });
+
+        let entries = |dir: &std::path::Path| -> Vec<std::path::PathBuf> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.path())
+                .collect()
+        };
+        let waiting = std::time::Instant::now();
+        while !entries(staging.path())
+            .iter()
+            .any(|dir| dir.join("extracted").exists())
+        {
+            assert!(
+                waiting.elapsed() < std::time::Duration::from_secs(10),
+                "never unpacked"
+            );
+            tokio::task::yield_now().await;
+        }
+        fetch.abort();
+        assert!(fetch.await.unwrap_err().is_cancelled());
+
+        let waiting = std::time::Instant::now();
+        while !entries(staging.path()).is_empty() {
+            assert!(
+                waiting.elapsed() < std::time::Duration::from_secs(10),
+                "left behind: {:?}",
+                entries(staging.path())
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(entries(staging.path()).is_empty());
     }
 }

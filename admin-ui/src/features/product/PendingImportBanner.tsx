@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from 'react';
 import type { Panel } from '../../admin-types';
 import { readPendingImportIdFromUrl } from '../../navigation';
 import {
+  cancelImportJob,
   cloudSessionUsable,
   errorCode,
   errorMessage,
@@ -33,6 +34,8 @@ type ImportPhase =
   | { kind: 'ambiguous'; message: string; candidates: ImportCandidateInstance[] }
   | { kind: 'confirm_launch'; message: string }
   | { kind: 'needs_action'; jobId: string; message: string; policies: ResolvePolicy[] }
+  /** The job waits for a Meshy account; it continues on its own once one is connected. */
+  | { kind: 'awaiting_account'; jobId: string; issue: string }
   | { kind: 'ok'; message: string }
   /** Connect (again) or connect another account, then confirm again. */
   | { kind: 'relink'; message: string; reconnect: boolean }
@@ -100,6 +103,12 @@ function PendingImportCard(props: {
   const [conflictPolicy, setConflictPolicy] = useState(item.conflict_policy ?? 'ask');
   const [autoLaunch, setAutoLaunch] = useState(false);
   const [phase, setPhase] = useState<ImportPhase>({ kind: 'idle' });
+  const [cancelling, setCancelling] = useState(false);
+  // A cancel that failed. The job goes on and the card keeps following it.
+  const [cancelFailed, setCancelFailed] = useState(false);
+  useEffect(() => {
+    setCancelFailed(false);
+  }, [phase.kind]);
   // The gateway keeps the request ID of the link's current attempt, also
   // across a reload, and names the job that attempt started. Once a job ends
   // without changing the scene, sending again starts a new attempt. After a
@@ -180,6 +189,48 @@ function PendingImportCard(props: {
   const assetLabel = item.name || t('product.pendingImport.unnamedAsset');
   const formatLabel = item.format.toUpperCase();
 
+  /** What the card says while the job waits for an account with `issue`. */
+  function awaitingPrompt(issue: string): { message: string; reconnect: boolean } {
+    switch (issue) {
+      case 'account_reauth_required':
+        return { message: t('product.pendingImport.awaiting.reauth', { site }), reconnect: true };
+      case 'account_mismatch':
+        return { message: t('product.pendingImport.awaiting.mismatch', { site }), reconnect: false };
+      default:
+        return { message: t('product.pendingImport.awaiting.notLinked', { site }), reconnect: false };
+    }
+  }
+
+  /** Show `job` while it runs: its stage, or the wait for an account. */
+  function showRunning(job: ImportJobStatus) {
+    if (job.stage === 'awaiting_account') {
+      setPhase({ kind: 'awaiting_account', jobId: job.job_id, issue: job.account_issue ?? 'account_not_linked' });
+    } else if (job.stage) {
+      setPhase({ kind: 'running', stage: importStageLabel(job.stage, t) });
+    }
+  }
+
+  async function cancelWaitingImport() {
+    if (phase.kind !== 'awaiting_account') return;
+    setCancelling(true);
+    setCancelFailed(false);
+    try {
+      // The poll that follows the job sees it end. An import that has
+      // started meanwhile (null) cannot be cancelled: the card shows it
+      // importing until it ends.
+      const cancelled = await cancelImportJob(phase.jobId);
+      if (cancelled === null) {
+        setPhase({ kind: 'running', stage: importStageLabel('importing', t) });
+      }
+    } catch {
+      // The poll goes on and shows how the job really ends; the card stays
+      // busy meanwhile, so the import cannot be confirmed a second time.
+      setCancelFailed(true);
+    } finally {
+      setCancelling(false);
+    }
+  }
+
   /** The phase for a refusal that concerns the account or the ticket. */
   function ticketPhase(code: string | undefined): ImportPhase | null {
     switch (code) {
@@ -197,6 +248,12 @@ function PendingImportCard(props: {
   }
 
   function endAttempt(job: ImportJobStatus) {
+    // Cancelled by the user: nothing to report, and the next confirm is a new attempt.
+    if (job.code === 'cancelled') {
+      startNewAttempt();
+      setPhase({ kind: 'idle' });
+      return;
+    }
     const checkScene = SCENE_MAY_HAVE_CHANGED.has(job.code ?? '');
     if (!checkScene) startNewAttempt();
     const refused = ticketPhase(job.code);
@@ -255,12 +312,7 @@ function PendingImportCard(props: {
         jobId = submission.accepted.job_id;
       }
 
-      const finalJob: ImportJobStatus = await pollImportJobUntilSettled(
-        jobId,
-        (job) => {
-          if (job.stage) setPhase({ kind: 'running', stage: importStageLabel(job.stage, t) });
-        },
-      );
+      const finalJob: ImportJobStatus = await pollImportJobUntilSettled(jobId, showRunning);
 
       if (finalJob.status === 'needs_action') {
         // The decision applies to the job's own instance: show that one.
@@ -309,9 +361,7 @@ function PendingImportCard(props: {
     setPhase({ kind: 'running', stage: t('product.pendingImport.stage.importing') });
     try {
       await resolveImportJob(jobId, policy);
-      const finalJob = await pollImportJobUntilSettled(jobId, (job) => {
-        if (job.stage) setPhase({ kind: 'running', stage: importStageLabel(job.stage, t) });
-      });
+      const finalJob = await pollImportJobUntilSettled(jobId, showRunning);
       if (finalJob.status === 'ok') {
         await dismissMutation.mutateAsync(item.id);
         setPhase({
@@ -326,18 +376,18 @@ function PendingImportCard(props: {
     }
   }
 
-  const busy = phase.kind === 'running' || confirmMutation.isPending || dismissMutation.isPending;
+  const waiting = phase.kind === 'awaiting_account';
+  const busy = phase.kind === 'running' || waiting || confirmMutation.isPending || dismissMutation.isPending;
   // While a job waits for a decision, its target and choices are fixed.
   const locked = busy || phase.kind === 'needs_action';
   // The last job may have imported: confirming again would only find it.
   const uncertain = phase.kind === 'error' && Boolean(phase.checkScene);
-  const prompt = phase.kind === 'relink' ? phase : accountPrompt();
-  // An account that cannot redeem the ticket, or a ticket that is gone, makes
-  // confirming pointless. After a refused redeem (another account) the user
-  // connects the right one and confirms again.
-  const blocked =
-    phase.kind === 'expired' ||
-    (phase.kind !== 'relink' && account.kind !== 'ready' && account.kind !== 'unknown');
+  // While the job waits for an account, its own prompt asks for one.
+  const prompt = waiting ? awaitingPrompt(phase.issue) : phase.kind === 'relink' ? phase : accountPrompt();
+  // A ticket that is gone makes confirming pointless. Without an account
+  // that can redeem it the job waits for one: the user can connect before
+  // or after confirming.
+  const blocked = phase.kind === 'expired';
 
   return (
     <div
@@ -375,7 +425,7 @@ function PendingImportCard(props: {
             <button
               type="button"
               className="pd-btn sm primary"
-              disabled={busy || loginMutation.isPending}
+              disabled={(busy && !waiting) || loginMutation.isPending}
               onClick={() => void connectAccount()}
             >
               {loginMutation.isPending
@@ -384,6 +434,16 @@ function PendingImportCard(props: {
                   ? t('product.pendingImport.account.reconnect')
                   : t('product.pendingImport.account.connect')}
             </button>
+            {waiting ? (
+              <button
+                type="button"
+                className="pd-btn sm secondary"
+                disabled={cancelling}
+                onClick={() => void cancelWaitingImport()}
+              >
+                {t('product.pendingImport.awaiting.cancel')}
+              </button>
+            ) : null}
           </div>
           {authorizeUrl ? (
             <p className="pd-note">
@@ -392,6 +452,9 @@ function PendingImportCard(props: {
                 {t('product.cloud.openLoginPage')}
               </a>
             </p>
+          ) : null}
+          {waiting && cancelFailed ? (
+            <p className="pd-error">{t('product.pendingImport.awaiting.cancelFailed')}</p>
           ) : null}
           {linkFailed ? <p className="pd-error">{t('product.pendingImport.account.linkFailed')}</p> : null}
           {loginMutation.isError ? <p className="pd-error">{errorMessage(loginMutation.error)}</p> : null}
@@ -571,6 +634,8 @@ function PendingImportCard(props: {
       <div className="pd-pending-foot">
         {phase.kind === 'running' ? (
           <Tag tone="info">{phase.stage}</Tag>
+        ) : waiting ? (
+          <Tag tone="info">{t('product.pendingImport.stage.awaitingAccount')}</Tag>
         ) : (
           <span className="pd-note">
             {t('product.pendingImport.localConfirmHint')}

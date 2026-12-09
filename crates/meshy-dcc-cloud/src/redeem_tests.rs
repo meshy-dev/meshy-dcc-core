@@ -232,6 +232,7 @@ impl MockMeshy {
                 updated_at: now,
                 user_id: Some("user-1".to_string()),
                 token_endpoint: None,
+                sign_in_id: None,
             })
             .unwrap();
     }
@@ -618,6 +619,7 @@ async fn every_redeem_answer_maps_to_its_job_code() {
     assert_eq!(
         [
             Internal,
+            NotLinked,
             ReauthRequired,
             AccountMismatch,
             TicketExpired,
@@ -633,6 +635,7 @@ async fn every_redeem_answer_maps_to_its_job_code() {
         .map(|f| (f.code(), f.retryable())),
         [
             ("internal_error", false),
+            ("account_not_linked", false),
             ("account_reauth_required", false),
             ("account_mismatch", false),
             ("ticket_expired", true),
@@ -933,6 +936,7 @@ async fn a_rate_limit_names_its_wait_and_is_asked_once() {
 fn only_temporary_failures_are_asked_again() {
     use RedeemFailure::*;
     for failure in [
+        NotLinked,
         ReauthRequired,
         AccountMismatch,
         TicketExpired,
@@ -947,6 +951,34 @@ fn only_temporary_failures_are_asked_again() {
     ] {
         assert!(!failure.is_temporary(), "{failure:?}");
         assert_eq!(failure.retry_after(), None, "{failure:?}");
+    }
+}
+
+/// What makes the job wait for a new sign-in: the account, and nothing
+/// else.
+#[test]
+fn only_account_failures_wait_for_a_sign_in() {
+    use RedeemFailure::*;
+    for failure in [NotLinked, ReauthRequired, AccountMismatch] {
+        assert!(failure.is_account_issue(), "{failure:?}");
+        assert!(!failure.retryable(), "{failure:?}");
+    }
+    for failure in [
+        TicketExpired,
+        NoCommonFormat {
+            available_formats: None,
+        },
+        DownloadNotAllowed {
+            reason: DownloadRefusal::Other,
+            retry_after_ms: None,
+        },
+        Unavailable,
+        Throttled {
+            retry_after: std::time::Duration::from_secs(2),
+        },
+        Internal,
+    ] {
+        assert!(!failure.is_account_issue(), "{failure:?}");
     }
 }
 
@@ -1168,11 +1200,12 @@ async fn an_unreachable_service_is_temporary() {
 /// never leaves the machine.
 #[tokio::test]
 async fn no_usable_sign_in_never_sends_the_ticket() {
-    // Signed out.
+    // Signed out: not linked, rather than a sign-in to renew.
     let meshy = MockMeshy::start().await;
     meshy.redeem_answers([redeemed()]);
-    assert_eq!(meshy.redeem().await, Err(RedeemFailure::ReauthRequired));
+    assert_eq!(meshy.redeem().await, Err(RedeemFailure::NotLinked));
     assert!(meshy.redeem_calls().is_empty());
+    assert_eq!(meshy.token_calls(), 0);
 
     // The reauth marker.
     let meshy = MockMeshy::start().await;
@@ -1348,16 +1381,29 @@ async fn an_oversized_answer_is_not_read() {
 }
 
 #[tokio::test]
-async fn the_local_account_comes_from_the_credential_file() {
+async fn the_sign_in_comes_from_the_credential_file() {
     let meshy = MockMeshy::start().await;
     let redeemer = MeshyTicketRedeemer::new(meshy.store.clone());
-    assert_eq!(redeemer.local_account(), LocalAccount::SignedOut);
+    assert_eq!(redeemer.sign_in(), SignIn::SignedOut);
     meshy.sign_in(3600);
+    assert_eq!(redeemer.sign_in(), meshy.store.sign_in());
+    assert!(redeemer.sign_in().replaced(&SignIn::SignedOut));
+    assert_eq!(meshy.redeem_calls().len() + meshy.token_calls(), 0);
+}
+
+/// Signed out while a refresh waited for the lock: not linked.
+#[test]
+fn a_sign_out_during_the_refresh_is_not_linked() {
     assert_eq!(
-        redeemer.local_account(),
-        LocalAccount::SignedIn {
-            region: Region::Global,
-            user_id: Some("user-1".to_string()),
-        }
+        refresh_failure(CloudError::NotSignedIn),
+        RedeemFailure::NotLinked
+    );
+    assert_eq!(
+        refresh_failure(CloudError::MissingRefreshToken),
+        RedeemFailure::ReauthRequired
+    );
+    assert_eq!(
+        refresh_failure(CloudError::ReauthRequired),
+        RedeemFailure::ReauthRequired
     );
 }

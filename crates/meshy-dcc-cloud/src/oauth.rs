@@ -984,6 +984,12 @@ impl AuthManager {
             updated_at: refreshed_at,
             user_id: token_resp.user_id.or(current.user_id),
             token_endpoint: Some(token_endpoint),
+            // A refresh is the same sign-in. Credentials stored without a
+            // name (by an earlier release) get one now: later refreshes are
+            // then not taken for new sign-ins.
+            sign_in_id: current
+                .sign_in_id
+                .or_else(|| Some(uuid::Uuid::new_v4().simple().to_string())),
         };
         self.store.save(&updated)?;
         Ok(updated)
@@ -1051,6 +1057,7 @@ impl AuthManager {
             updated_at: now,
             user_id: token_resp.user_id,
             token_endpoint: Some(metadata.token_endpoint),
+            sign_in_id: Some(uuid::Uuid::new_v4().simple().to_string()),
         };
         self.store.save(&creds)?;
         Ok(creds)
@@ -1613,6 +1620,7 @@ mod tests {
                 updated_at: now,
                 user_id: None,
                 token_endpoint: None,
+                sign_in_id: None,
             })
             .unwrap();
 
@@ -1786,6 +1794,7 @@ mod tests {
             updated_at: now,
             user_id: Some("user-1".to_string()),
             token_endpoint: None,
+            sign_in_id: None,
         }
     }
 
@@ -1929,6 +1938,84 @@ mod tests {
             .unwrap()
             .with_metadata_override(OAuthMetadata::fallback(&profile))
             .without_env_api_key()
+    }
+
+    /// A refresh keeps the sign-in; every sign-in names a new one, also
+    /// after signing out, when the generations start over.
+    #[tokio::test]
+    async fn a_refresh_keeps_the_sign_in_and_a_sign_in_replaces_it() {
+        let (issuer, server) = token_endpoint_answering(
+            StatusCode::OK,
+            json!({
+                "access_token": "access_v2",
+                "refresh_token": "refresh_v2",
+                "token_type": "Bearer",
+                "expires_in": 3600
+            }),
+        )
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(temp.path());
+        let auth = manager_for(&store, &issuer);
+        let sign_in = || async {
+            let tokens: TokenEndpointResponse = serde_json::from_value(json!({
+                "access_token": "access_v1",
+                "refresh_token": "refresh_v1",
+                "expires_in": 10
+            }))
+            .unwrap();
+            auth.save_sign_in(OAuthMetadata::fallback(&profile_at(&issuer)), tokens)
+                .await
+                .unwrap()
+        };
+
+        let first = sign_in().await;
+        let seen = store.sign_in();
+        assert!(first.sign_in_id.is_some());
+        assert!(seen.replaced(&crate::token_store::SignIn::SignedOut));
+
+        let refreshed = auth.refresh_single_flight(1, None).await.unwrap();
+        assert_eq!(refreshed.access_token, "access_v2");
+        assert_eq!(refreshed.generation, 2);
+        assert_eq!(refreshed.sign_in_id, first.sign_in_id);
+        assert!(!store.sign_in().replaced(&seen), "a refresh is no sign-in");
+
+        let second = sign_in().await;
+        assert_eq!(second.generation, 3);
+        assert_ne!(second.sign_in_id, first.sign_in_id);
+        assert!(store.sign_in().replaced(&seen));
+
+        // Signed out and in again: the generation starts over at 1, the
+        // sign-in is still a new one.
+        let seen = store.sign_in();
+        assert!(store.clear().await.unwrap());
+        let third = sign_in().await;
+        assert_eq!(third.generation, 1);
+        assert_eq!(first.generation, 1);
+        assert_ne!(third.sign_in_id, first.sign_in_id);
+        assert_ne!(third.sign_in_id, second.sign_in_id);
+        assert!(store.sign_in().replaced(&seen));
+
+        // Credentials stored without a name (by an earlier release) get one
+        // at their next refresh and keep it: later refreshes are not taken
+        // for new sign-ins.
+        let mut unnamed = third.clone();
+        unnamed.sign_in_id = None;
+        store.save(&unnamed).unwrap();
+        let named = auth
+            .refresh_single_flight(unnamed.generation, None)
+            .await
+            .unwrap();
+        assert!(named.sign_in_id.is_some());
+        let seen = store.sign_in();
+        let again = auth
+            .refresh_single_flight(named.generation, None)
+            .await
+            .unwrap();
+        assert_eq!(again.sign_in_id, named.sign_in_id);
+        assert!(!store.sign_in().replaced(&seen), "a refresh is no sign-in");
+
+        server.abort();
     }
 
     #[tokio::test]

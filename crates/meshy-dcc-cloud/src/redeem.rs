@@ -35,7 +35,7 @@ use crate::mcp::should_refresh_on_401;
 use crate::oauth::AuthManager;
 pub use crate::profile::REDEEM_PATH;
 use crate::profile::{CloudProfile, RedeemUrl, is_loopback_url};
-use crate::token_store::{LocalAccount, ResolvedCredential, StoredAuth, TokenStore};
+use crate::token_store::{ResolvedCredential, SignIn, StoredAuth, TokenStore};
 
 /// Most formats a redeem request sends.
 pub const MAX_REDEEM_FORMATS: usize = 16;
@@ -141,8 +141,11 @@ impl DownloadRefusal {
 /// Why a ticket gave no download URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RedeemFailure {
-    /// No usable sign-in: none, the reauth marker, a refused refresh token,
-    /// or still 401 after a refresh.
+    /// No credentials on this computer: Meshy was not asked.
+    NotLinked,
+    /// The sign-in is no longer valid: the reauth marker, no refresh token
+    /// when one is needed, a refused refresh token, or still 401 after a
+    /// refresh.
     ReauthRequired,
     /// The signed-in account (or region) is not the ticket's.
     AccountMismatch,
@@ -177,6 +180,7 @@ impl RedeemFailure {
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
+            Self::NotLinked => "account_not_linked",
             Self::ReauthRequired => "account_reauth_required",
             Self::AccountMismatch => "account_mismatch",
             Self::TicketExpired => "ticket_expired",
@@ -193,6 +197,16 @@ impl RedeemFailure {
         matches!(
             self,
             Self::TicketExpired | Self::Unavailable | Self::Throttled { .. }
+        )
+    }
+
+    /// Whether the local account cannot redeem the ticket: the job waits
+    /// for a new sign-in, then asks again with the same ticket.
+    #[must_use]
+    pub const fn is_account_issue(&self) -> bool {
+        matches!(
+            self,
+            Self::NotLinked | Self::ReauthRequired | Self::AccountMismatch
         )
     }
 
@@ -215,6 +229,7 @@ impl RedeemFailure {
     #[must_use]
     pub const fn message(&self) -> &'static str {
         match self {
+            Self::NotLinked => "Meshy DCC is not connected to a Meshy account",
             Self::ReauthRequired => {
                 "the Meshy account sign-in of Meshy DCC is no longer valid; connect the account again"
             }
@@ -293,8 +308,9 @@ pub type RedeemFuture<'a> =
 /// can run against a test double.
 pub trait TicketRedeemer: Send + Sync {
     /// The local sign-in, read from the credential file only: no network, no
-    /// refresh, no lock.
-    fn local_account(&self) -> LocalAccount;
+    /// refresh, no lock. A job waiting for an account redeems again once it
+    /// is replaced.
+    fn sign_in(&self) -> SignIn;
 
     /// Ask once to exchange `ticket` for its download URL, in one of
     /// `formats` (the target connector's, in its order of preference).
@@ -331,9 +347,8 @@ impl MeshyTicketRedeemer {
     fn auth(&self) -> Result<AuthManager, RedeemFailure> {
         let stored = match self.store.load() {
             Ok(Some(StoredAuth::Credentials(creds))) => creds,
-            Ok(Some(StoredAuth::ReauthRequired(_)) | None) => {
-                return Err(RedeemFailure::ReauthRequired);
-            }
+            Ok(Some(StoredAuth::ReauthRequired(_))) => return Err(RedeemFailure::ReauthRequired),
+            Ok(None) => return Err(RedeemFailure::NotLinked),
             Err(_) => return Err(RedeemFailure::Internal),
         };
         let mut profile = CloudProfile::for_region(stored.region);
@@ -463,8 +478,8 @@ impl MeshyTicketRedeemer {
 }
 
 impl TicketRedeemer for MeshyTicketRedeemer {
-    fn local_account(&self) -> LocalAccount {
-        self.store.local_account()
+    fn sign_in(&self) -> SignIn {
+        self.store.sign_in()
     }
 
     fn redeem<'a>(&'a self, ticket: &'a str, formats: &'a [String]) -> RedeemFuture<'a> {
@@ -534,7 +549,9 @@ fn preparing_wait(retry_after_ms: Option<&Value>) -> Duration {
 /// How a failed token refresh (or a missing sign-in) ends the redeem.
 fn refresh_failure(err: CloudError) -> RedeemFailure {
     match err {
-        CloudError::NotSignedIn | CloudError::MissingRefreshToken | CloudError::ReauthRequired => {
+        // Signed out meanwhile.
+        CloudError::NotSignedIn => RedeemFailure::NotLinked,
+        CloudError::MissingRefreshToken | CloudError::ReauthRequired => {
             RedeemFailure::ReauthRequired
         }
         CloudError::OAuthProtocol { error, .. } => match error.as_str() {

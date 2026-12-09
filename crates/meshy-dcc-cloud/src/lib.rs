@@ -40,8 +40,8 @@ pub use profile::{
     RedeemUrl, Region, dcc_type_to_consumer, validate_meshy_cdn_url,
 };
 pub use token_store::{
-    AuthStatus, CredentialSource, LocalAccount, ReauthMarker, ResolvedCredential, StoredAuth,
-    StoredCredentials, TokenStore,
+    AuthStatus, CredentialSource, LocalAccount, ReauthMarker, ResolvedCredential, SignIn,
+    StoredAuth, StoredCredentials, TokenStore,
 };
 
 /// First-party public OAuth 2.1 client identifier for Meshy DCC Core.

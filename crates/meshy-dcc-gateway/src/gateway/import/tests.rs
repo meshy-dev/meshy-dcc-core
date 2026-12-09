@@ -520,6 +520,43 @@ mod admin_surface {
             assert!(listed(&admin).await.is_empty());
         }
 
+        /// A link whose import waits for a Meshy account when the link's
+        /// window closes stays listed, so its card goes on offering to
+        /// connect the account and to cancel. Cancelled, the import ends and
+        /// the link stays to show that; its ticket starts no new import.
+        #[tokio::test]
+        async fn a_link_whose_window_closes_while_its_import_waits_for_an_account_can_be_cancelled()
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let admin = AdminState::new(gateway_state(dir.path()));
+            let id = enqueue(&admin, "send-95");
+            let job_id = admit(&admin, &confirm(&admin, &id, body(None, None, false)).await);
+            admin.imports().jobs().update(&job_id, |job| {
+                job.stage = "awaiting_account".into();
+                job.account_issue = Some("account_not_linked".into());
+            });
+            admin.pending_imports.expire(&id, 1);
+
+            assert_eq!(listed(&admin).await, [id.as_str()]);
+            let followed = confirm(&admin, &id, body(None, None, false)).await;
+            assert_eq!(followed["job_id"], job_id.as_str(), "{followed}");
+            let waiting = admin.imports().job(&job_id).unwrap();
+            assert_eq!(waiting.stage, "awaiting_account");
+            assert_eq!(waiting.account_issue.as_deref(), Some("account_not_linked"));
+
+            let cancelled = admin.imports().cancel(&job_id).unwrap();
+            assert_eq!(cancelled.status, JobStatus::Error);
+            assert_eq!(cancelled.code.as_deref(), Some("cancelled"));
+            assert_eq!(cancelled.retryable, Some(true));
+
+            assert_eq!(listed(&admin).await, [id.as_str()]);
+            let ended = confirm(&admin, &id, body(None, None, false)).await;
+            assert_eq!(ended["job_id"], job_id.as_str(), "{ended}");
+            let (status, refused) = try_confirm(&admin, &id, body(None, None, true)).await;
+            assert_eq!(status, StatusCode::GONE, "{refused}");
+            assert_eq!(refused["error"], "ticket_expired", "{refused}");
+        }
+
         /// An import that ends within the second its link's window closes
         /// still ran when it closed: the link stays to show how it ended.
         #[tokio::test]

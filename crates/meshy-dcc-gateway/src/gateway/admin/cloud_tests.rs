@@ -201,6 +201,7 @@ mod tests {
                 updated_at: now,
                 user_id: None,
                 token_endpoint: None,
+                sign_in_id: None,
             })
             .unwrap();
 
@@ -1000,6 +1001,7 @@ mod tests {
                 updated_at: now,
                 user_id: None,
                 token_endpoint: None,
+                sign_in_id: None,
             })
             .unwrap();
 
@@ -1134,6 +1136,7 @@ mod tests {
                 updated_at: now - 4200,
                 user_id: None,
                 token_endpoint: None,
+                sign_in_id: None,
             }
         };
         store.save(&expired(1)).unwrap();
