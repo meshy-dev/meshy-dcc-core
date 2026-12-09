@@ -24,7 +24,7 @@ use crate::gateway::state::GatewayState;
 
 use super::catalog::{catalog_host, install_command, install_commands};
 use super::host::{GatewayImportHost, ImportHost};
-use super::installed::normalize_dcc;
+use super::installed::{dcc_key, normalize_dcc};
 use super::jobs::{
     Admission, ImportJobStore, JobContext, JobRecord, Launches, Resolution, ResolveRefusal,
     check_request,
@@ -293,10 +293,12 @@ impl ImportService {
             self.check_account()?;
         }
 
+        // However the request and the connector spell the DCC type.
+        let wanted = dcc_key(&validated.dcc_type);
         let targets = discover_targets(self.host.as_ref()).await;
         let mut matching: Vec<ImportTarget> = targets
             .into_iter()
-            .filter(|t| t.dcc_type == validated.dcc_type)
+            .filter(|t| dcc_key(&t.dcc_type) == wanted)
             .collect();
 
         if let Some(ref requested_id) = validated.instance_id {
@@ -455,9 +457,10 @@ impl ImportService {
         validated: ValidatedImportRequest,
     ) -> Result<ImportAcceptedResponse, ImportRejection> {
         let installed = self.host.installed_hosts();
+        let wanted = dcc_key(&validated.dcc_type);
         let Some(info) = installed
             .into_iter()
-            .find(|dcc| dcc.dcc_type == validated.dcc_type && dcc.installed)
+            .find(|dcc| dcc_key(&dcc.dcc_type) == wanted && dcc.installed)
         else {
             let mut err = ImportErrorResponse::new(
                 "adapter_not_installed",

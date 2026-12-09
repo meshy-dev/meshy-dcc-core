@@ -69,11 +69,11 @@ impl Scenario {
         self
     }
 
-    /// The `/status` body.
-    async fn status(&self) -> Value {
-        let dir = tempfile::tempdir().unwrap();
-        let staging = tempfile::tempdir().unwrap();
-        let creds = tempfile::tempdir().unwrap();
+    /// `/webapp/v1` over this state (download URLs accepted), and the
+    /// directories it lives in.
+    fn app(&self) -> (axum::Router, [tempfile::TempDir; 3]) {
+        let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+        let [dir, staging, creds] = &dirs;
         let gs = gateway_state(dir.path());
         for entry in &self.instances {
             gs.registry.register(entry.clone()).unwrap();
@@ -85,10 +85,17 @@ impl Scenario {
         let app = loopback_router(
             &gs,
             WebappBridge::new(self.enabled)
+                .allowing_urls(true)
                 .with_import_service(service)
                 .with_account(account_at(creds.path()))
                 .with_installable_connectors(self.catalog.clone()),
         );
+        (app, dirs)
+    }
+
+    /// The `/status` body.
+    async fn status(&self) -> Value {
+        let (app, _dirs) = self.app();
         let (status, body) = send(&app, Method::GET, "/webapp/v1/status", None).await;
         assert_eq!(status, 200, "{body}");
         body
@@ -676,6 +683,71 @@ async fn commands_match_the_contract_pattern_and_name_their_dcc() {
     let unnamed = entry_of(&body, "my host").unwrap();
     assert_eq!(unnamed["reason"], "adapter_upgrade_required");
     assert_eq!(unnamed["command"], Value::Null);
+}
+
+/// The `dcc_type` of an entry is one `/import` takes for that DCC, however
+/// the connector and its install spell it.
+#[tokio::test]
+async fn an_entrys_dcc_type_is_what_import_takes() {
+    let import = |dcc_type: &Value, instance_id: Option<&str>| {
+        let mut body = json!({
+            "dcc_type": dcc_type,
+            "url": "http://127.0.0.1:9/model.glb",
+            "format": "glb"
+        });
+        if let Some(id) = instance_id {
+            body["instance_id"] = json!(id);
+        }
+        body
+    };
+
+    // Running, registered as `Substance3D-Painter`.
+    let running = Scenario::on()
+        .live(live(
+            "Substance3D-Painter",
+            ID_A,
+            declares(&["glb", "fbx"], false),
+        ))
+        .published("substance3d_painter", false);
+    let (app, _dirs) = running.app();
+    let (_, body) = send(&app, Method::GET, "/webapp/v1/status", None).await;
+    let entry = entry_of(&body, "substance3d_painter").unwrap().clone();
+    assert_eq!(entry["action"], "import", "{entry}");
+    let (status, accepted) = send(
+        &app,
+        Method::POST,
+        "/webapp/v1/import",
+        Some(&import(&entry["dcc_type"], Some(ID_A))),
+    )
+    .await;
+    assert_eq!(status, 202, "{accepted}");
+    let (status, accepted) = send(
+        &app,
+        Method::POST,
+        "/webapp/v1/import",
+        Some(&import(&entry["dcc_type"], None)),
+    )
+    .await;
+    assert_eq!(status, 202, "{accepted}");
+
+    // Installed as `substance3d-painter`, not running.
+    let installed = Scenario::on()
+        .installed("substance3d-painter", false, true)
+        .published("substance3d_painter", false);
+    let (app, _dirs) = installed.app();
+    let (_, body) = send(&app, Method::GET, "/webapp/v1/status", None).await;
+    let entry = entry_of(&body, "substance3d_painter").unwrap().clone();
+    assert_eq!(entry["action"], "launch", "{entry}");
+    let (status, error) = send(
+        &app,
+        Method::POST,
+        "/webapp/v1/import",
+        Some(&import(&entry["dcc_type"], None)),
+    )
+    .await;
+    assert_eq!(status, 409, "{error}");
+    assert_eq!(error["code"], "host_not_running", "{error}");
+    assert_eq!(error["can_auto_launch"], true, "{error}");
 }
 
 const USER: &str = "3f2c9d0e-8a7b-4c1d-9e2f-3a4b5c6d7e8f";

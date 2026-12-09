@@ -13,6 +13,13 @@ pub(crate) fn normalize_dcc(dcc: &str) -> String {
     dcc.trim().to_ascii_lowercase()
 }
 
+/// One key for every spelling of a DCC type (`substance3d-painter`,
+/// `Substance3D_Painter`), as the catalog and launch plans match them.
+#[must_use]
+pub fn dcc_key(dcc_type: &str) -> String {
+    meshy_dcc_lifecycle::application::instance_launch::plan::normalized_dcc_key(dcc_type)
+}
+
 /// Read install receipts + bundled catalog + launch plans to summarize installed DCCs.
 ///
 /// Strictly omits every absolute path (`project`, `package_dir`, `executable`).

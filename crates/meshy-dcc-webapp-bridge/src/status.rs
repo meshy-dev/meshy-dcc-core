@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use meshy_dcc_gateway::import::{
-    ImportTarget, InstallCommand, InstalledDccInfo, TargetsResponse, UnsupportedReason,
+    ImportTarget, InstallCommand, InstalledDccInfo, TargetsResponse, UnsupportedReason, dcc_key,
     install_command,
 };
 
@@ -126,15 +126,13 @@ pub fn dcc_statuses(import_enabled: bool, targets: &TargetsResponse) -> Vec<DccS
 }
 
 /// The facts of the DCC `dcc_type` names, however it is spelled
-/// (`substance3d-painter`, `Substance3D_Painter`); none for an empty name.
+/// (`substance3d-painter`, `Substance3D_Painter`), as `/import` matches it;
+/// none for an empty name.
 fn facts_of<'m, 'a>(
     dccs: &'m mut BTreeMap<String, Facts<'a>>,
     dcc_type: &str,
 ) -> Option<&'m mut Facts<'a>> {
-    let key = dcc_type
-        .trim()
-        .to_ascii_lowercase()
-        .replace([' ', '-'], "_");
+    let key = dcc_key(dcc_type);
     (!key.is_empty()).then(|| dccs.entry(key).or_default())
 }
 
