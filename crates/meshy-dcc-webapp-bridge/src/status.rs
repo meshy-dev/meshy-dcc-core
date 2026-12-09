@@ -12,17 +12,17 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
+use meshy_dcc_cloud::import_params::{MAX_IDENTIFIER_LEN, is_identifier};
 use meshy_dcc_gateway::import::{
     ImportTarget, InstallCommand, InstalledDccInfo, TargetsResponse, UnsupportedReason, dcc_key,
     install_command,
 };
 
+use crate::IMPORT_NOT_ENABLED;
+
 /// Version of the `/webapp/v1` routes. The management page's import routes
 /// keep their own ([`meshy_dcc_gateway::import::IMPORT_PROTOCOL_VERSION`]).
 pub const WEBAPP_PROTOCOL_VERSION: u32 = 3;
-
-/// `reason` while website imports are off.
-const IMPORT_NOT_ENABLED: &str = "import_not_enabled";
 
 /// Response for `GET /webapp/v1/status`. Holds no filesystem path, no
 /// account identity and no install ID.
@@ -147,13 +147,19 @@ struct Facts<'a> {
 
 impl Facts<'_> {
     /// The DCC type as the catalog spells it, else the install, else the
-    /// first instance.
+    /// first instance; trimmed and in lower case.
     fn dcc_type(&self) -> String {
         self.published
-            .map(|connector| connector.dcc_type.clone())
-            .or_else(|| self.installed.map(|dcc| dcc.dcc_type.clone()))
-            .or_else(|| self.instances.first().map(|target| target.dcc_type.clone()))
+            .map(|connector| connector.dcc_type.as_str())
+            .or_else(|| self.installed.map(|dcc| dcc.dcc_type.as_str()))
+            .or_else(|| {
+                self.instances
+                    .first()
+                    .map(|target| target.dcc_type.as_str())
+            })
             .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
     }
 
     /// Whether the connector installs into a project: the catalog's word,
@@ -244,13 +250,13 @@ impl Facts<'_> {
     }
 
     /// The command that installs or upgrades the `dcc_type` connector, only
-    /// when the DCC type fits the command the website shows
+    /// for a DCC type that `/import` and `meshy-dcc install` take: a lower
+    /// case letter or digit, then letters, digits, `_` or `-`, at most 64
+    /// bytes. Every command then fits the one the website shows
     /// (`^meshy-dcc install --dcc-type [a-z0-9_-]+( --project <project-folder>)? --execute$`).
     fn command(&self, dcc_type: &str) -> Option<String> {
-        let fits = !dcc_type.is_empty()
-            && dcc_type
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+        let fits = is_identifier(dcc_type, MAX_IDENTIFIER_LEN)
+            && !dcc_type.bytes().any(|b| b.is_ascii_uppercase());
         fits.then(|| install_command(dcc_type, self.per_project()))
     }
 }

@@ -67,7 +67,8 @@ pub const WEBAPP_IMPORT_ENV: &str = "MESHY_DCC_WEBAPP_IMPORT";
 /// set to `1`. Such imports need no Meshy account.
 pub const WEBAPP_ALLOW_URL_ENV: &str = "MESHY_DCC_WEBAPP_ALLOW_URL";
 
-/// Error code returned while website imports are off.
+/// Error code returned while website imports are off, and the `/status`
+/// `reason` of every DCC then.
 pub const IMPORT_NOT_ENABLED: &str = "import_not_enabled";
 
 /// Message returned while website imports are off.

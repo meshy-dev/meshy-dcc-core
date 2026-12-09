@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use meshy_dcc_catalog::CatalogEntry;
 use meshy_dcc_lifecycle::application::instance_launch::plan::normalized_dcc_key;
 
+use super::installed::normalize_dcc;
 use super::types::InstallCommand;
 
 pub(crate) const BUNDLED_CATALOG: &str = include_str!("../../../../../meshy-dcc-catalog.yml");
@@ -28,7 +29,7 @@ pub(crate) fn bundled_entries() -> &'static [CatalogEntry] {
 }
 
 /// The bundled catalog's connector entries, keyed by DCC type as entries
-/// spell it.
+/// spell it, trimmed and in lower case.
 pub(crate) fn bundled_hosts() -> &'static BTreeMap<String, CatalogHost> {
     static HOSTS: OnceLock<BTreeMap<String, CatalogHost>> = OnceLock::new();
     HOSTS.get_or_init(|| catalog_hosts(bundled_entries(), current_platform_key()))
@@ -58,12 +59,12 @@ pub(crate) fn catalog_hosts(
             .is_none_or(|policy| policy.installation != "not_available");
         let built_here = install.platforms.is_empty() || install.platforms.contains_key(platform);
         for dcc in &entry.dcc {
-            let dcc = dcc.trim();
+            let dcc = normalize_dcc(dcc);
             if dcc.is_empty() {
                 continue;
             }
             hosts.insert(
-                dcc.to_string(),
+                dcc,
                 CatalogHost {
                     per_project,
                     available_here: published && built_here,
@@ -172,5 +173,24 @@ mod tests {
         let windows = commands_of(&hosts("windows-x86_64"));
         assert!(find(&windows, "3dsmax").is_some());
         assert!(commands_of(&hosts("linux-x86_64")).is_empty());
+    }
+
+    #[test]
+    fn catalog_dcc_types_are_trimmed_and_in_lower_case() {
+        let mut entry = meshy_dcc_catalog::load_from_str(BUNDLED_CATALOG)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.dcc.iter().any(|dcc| dcc == "blender"))
+            .unwrap();
+        entry.dcc = vec![" Blender ".to_string()];
+        let hosts = catalog_hosts(&[entry], "macos-arm64");
+        assert_eq!(hosts.keys().collect::<Vec<_>>(), ["blender"]);
+        let commands = commands_of(&hosts);
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].dcc_type, "blender");
+        assert_eq!(
+            commands[0].install_command,
+            "meshy-dcc install --dcc-type blender --execute"
+        );
     }
 }
