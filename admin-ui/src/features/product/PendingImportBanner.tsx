@@ -4,6 +4,7 @@ import type { Panel } from '../../admin-types';
 import { readPendingImportIdFromUrl } from '../../navigation';
 import {
   cloudSessionUsable,
+  errorCode,
   errorMessage,
   pollImportJobUntilSettled,
   resolveImportJob,
@@ -284,7 +285,11 @@ function PendingImportCard(props: {
       }
       endAttempt(finalJob);
     } catch (err) {
-      setPhase({ kind: 'error', message: errorMessage(err) });
+      // A link past its fifteen minutes is kept only to follow the import it
+      // started: the gateway refuses a new one (`ticket_expired`).
+      const refused = ticketPhase(errorCode(err) ?? undefined);
+      if (refused) void authQuery.refetch();
+      setPhase(refused ?? { kind: 'error', message: errorMessage(err) });
     }
   }
 

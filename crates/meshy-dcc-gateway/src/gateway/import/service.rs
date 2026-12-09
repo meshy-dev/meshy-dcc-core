@@ -344,6 +344,21 @@ impl ImportService {
         self.jobs.by_request(request_id).map(|job| job.job_id)
     }
 
+    /// Whether the job a request with `request_id` started still ran, or
+    /// waited for the user, after the Unix second `second`: it has not
+    /// ended, or it ended in a later second.
+    #[must_use]
+    pub fn job_ran_after(&self, request_id: &str, second: u64) -> bool {
+        self.jobs.by_request(request_id).is_some_and(|job| {
+            job.finished_at.is_none_or(|finished| {
+                let ended = std::time::SystemTime::now()
+                    .checked_sub(finished.elapsed())
+                    .and_then(|ended| ended.duration_since(std::time::UNIX_EPOCH).ok());
+                ended.is_some_and(|ended| ended.as_secs() > second)
+            })
+        })
+    }
+
     /// The current state of job `job_id`.
     ///
     /// # Errors

@@ -149,6 +149,67 @@ describe('imports', () => {
       vi.useRealTimers();
     }
   });
+  it('wait for a job as long as the gateway may run it', async () => {
+    vi.useFakeTimers();
+    try {
+      const start = Date.now();
+      // Close to every limit of the gateway: 170 s starting the app, 290 s
+      // downloading with retries, 110 s importing.
+      vi.stubGlobal('fetch', async () => {
+        const elapsed = Date.now() - start;
+        const body =
+          elapsed < 570_000
+            ? {
+              job_id: 'job-1', request_id: 'req-1', status: 'running',
+              stage: elapsed < 170_000 ? 'launching_host' : elapsed < 460_000 ? 'downloading' : 'importing',
+            }
+            : { job_id: 'job-1', request_id: 'req-1', status: 'ok', stage: 'completed' };
+        return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      });
+      let settled: unknown;
+      const polled = pollImportJobUntilSettled('job-1').then(
+        (job) => {
+          settled = job;
+        },
+        (err: unknown) => {
+          settled = err;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(569_000);
+      expect(settled).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(settled).toMatchObject({ status: 'ok' });
+      await polled;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it('stop waiting for a job that never ends, a little after the gateway would end it', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal('fetch', async () =>
+        new Response(JSON.stringify({ job_id: 'job-1', request_id: 'req-1', status: 'running', stage: 'downloading' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }));
+      let settled: unknown;
+      const polled = pollImportJobUntilSettled('job-1').then(
+        (job) => {
+          settled = job;
+        },
+        (err: unknown) => {
+          settled = err;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(629_000);
+      expect(settled).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(settled).toBeInstanceOf(Error);
+      await polled;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it('stop waiting for a job that never stops preparing', async () => {
     // `downloading` for one answer in every `every` (0: never).
     for (const every of [0, 20]) {

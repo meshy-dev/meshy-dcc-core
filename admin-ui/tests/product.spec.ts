@@ -695,6 +695,132 @@ test.describe('meshy-dcc ui', () => {
     expect(submitted).toEqual(['attempt-1', 'attempt-2']);
   });
 
+  test('a library send whose download the gateway retries past three minutes is followed to the end, never sent twice', async ({ page }) => {
+    const submitted: string[] = [];
+    let done = false;
+    await page.route('**/admin/api/cloud/auth/status', (route) =>
+      route.fulfill({ json: { ok: true, signed_in: true, source: 'o_auth_store', region: 'global', expired: false, has_refresh_token: true, generation: 1 } }));
+    await page.route('**/admin/api/cloud/library?**', (route) =>
+      route.fulfill({ json: { ok: true, data: { items: [{ id: 'task-1', name: 'Sci-fi crate', status: 'SUCCEEDED', model_urls: { glb: 'https://assets.meshy.ai/models/1/crate.glb' } }] } } }));
+    await page.route('**/admin/api/imports/targets', (route) =>
+      route.fulfill({
+        json: {
+          protocol_version: 2,
+          instances: [{
+            instance_id: 'b1e2c3d4-0000-4000-8000-000000000001', instance_short: 'b1e2c3d4', dcc_type: 'blender',
+            display_name: 'Blender', host_version: '5.0.1', adapter_version: '0.1.4',
+            status: 'available', import_supported: true, unsupported_reason: null, upgrade_command: null,
+            import_contract: { formats: ['glb', 'fbx', 'obj'], accepts_animation: true, max_file_size_mb: 1024, supports_project_open_options: false },
+          }],
+          installed_dccs: [],
+          install_commands: [],
+        },
+      }));
+    await page.route('**/admin/api/cloud/library/resolve-download', (route) =>
+      route.fulfill({ json: { ok: true, url: 'https://assets.meshy.ai/models/1/crate.glb', format: 'glb', task_id: 'task-1' } }));
+    await page.route('**/admin/api/imports/import', (route) => {
+      submitted.push(route.request().postDataJSON().url);
+      return route.fulfill({ status: 202, json: { job_id: 'job-lib', request_id: 'req-lib', status: 'running', stage: 'downloading' } });
+    });
+    await page.route('**/admin/api/imports/jobs/job-lib', (route) =>
+      route.fulfill({
+        json: done
+          ? {
+            job_id: 'job-lib', request_id: 'req-lib', status: 'ok', stage: 'completed', duration_ms: 230_000, format: 'glb',
+            readback: { imported_nodes: ['Crate'], imported_count: 1, warnings: [] },
+          }
+          : { job_id: 'job-lib', request_id: 'req-lib', status: 'running', stage: 'downloading', duration_ms: 5 },
+      }));
+
+    await page.clock.install();
+    await open(page, 'library');
+    const card = page.locator('.pd-library-card', { hasText: 'Sci-fi crate' });
+    const send = card.locator('.pd-library-card-foot').getByRole('button');
+    await expect(send).toHaveText('Send to Blender');
+    await send.click();
+    await expect(send).toHaveText('downloading');
+
+    // A download retry runs past the three minutes the page used to wait.
+    await page.clock.fastForward('03:50');
+    await page.waitForTimeout(2_000);
+    await expect(card.locator('.pd-error')).toHaveCount(0);
+    await expect(send).toBeDisabled();
+    await expect(send).toHaveText('downloading');
+
+    done = true;
+    await expect(card.getByText('Sent to Blender')).toBeVisible();
+    expect(submitted).toEqual(['https://assets.meshy.ai/models/1/crate.glb']);
+  });
+
+  test('a confirmed link whose fifteen minutes run out keeps its card while its import waits, and starts no other', async ({ page }) => {
+    const confirms: Array<Record<string, unknown>> = [];
+    const jobs = await mockLinkImport(page, { format: 'glb', dcc: 'substance3d_painter' }, confirms);
+    // The gateway lists the link past its window while its import runs and
+    // refuses a new attempt with its ticket.
+    let expired = false;
+    await page.route('**/admin/api/pending-imports/link-item/confirm', (route) => {
+      const body = route.request().postDataJSON() ?? {};
+      if (expired && body.new_attempt) {
+        confirms.push(body);
+        return route.fulfill({
+          status: 410,
+          json: { ok: false, error: 'ticket_expired', message: 'This link expired; send the model from the Meshy website again.' },
+        });
+      }
+      return route.fallback();
+    });
+    const submitted: string[] = [];
+    await page.route('**/admin/api/imports/import', (route) => {
+      const body = route.request().postDataJSON();
+      submitted.push(body.request_id);
+      jobs.set(body.request_id, 'job-1');
+      return route.fulfill({
+        status: 202,
+        json: { job_id: 'job-1', request_id: body.request_id, status: 'running', stage: 'downloading' },
+      });
+    });
+    let decided = false;
+    await page.route('**/admin/api/imports/jobs/job-1', (route) =>
+      route.fulfill({
+        json: decided
+          ? {
+            job_id: 'job-1', request_id: 'attempt-1', status: 'error', stage: 'awaiting_resolution', duration_ms: 5,
+            code: 'cancelled', message: 'Cancelled.',
+          }
+          : {
+            job_id: 'job-1', request_id: 'attempt-1', status: 'needs_action', stage: 'awaiting_resolution',
+            duration_ms: 5, code: 'project_open', message: 'A saved project is open.',
+            details: { allowed_policies: ['close_and_new', 'import_resource'] },
+          },
+      }));
+    await page.route('**/admin/api/imports/jobs/job-1/resolve', (route) => {
+      decided = true;
+      return route.fulfill({
+        json: { job_id: 'job-1', request_id: 'attempt-1', status: 'error', stage: 'awaiting_resolution', code: 'cancelled', duration_ms: 5 },
+      });
+    });
+
+    await open(page, 'home');
+    const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+    await card.getByRole('button', { name: 'Confirm & Import' }).click();
+    await expect(card.getByText('A saved project is open.')).toBeVisible();
+
+    // The window closes while Painter waits for the decision: after a
+    // reload the card is still there and follows that job.
+    expired = true;
+    await page.reload();
+    await card.getByRole('button', { name: 'Confirm & Import' }).click();
+    await expect(card.getByText('A saved project is open.')).toBeVisible();
+    await card.locator('.pd-pending-alert').getByRole('button', { name: 'Cancel' }).click();
+
+    // The expired ticket starts no new import.
+    await card.getByRole('button', { name: 'Confirm & Import' }).click();
+    await expect(card.getByText('This link has expired. Go back to meshy.ai and send the model again.')).toBeVisible();
+    await expect(card.getByRole('button', { name: 'Confirm & Import' })).toBeDisabled();
+    expect(submitted).toEqual(['attempt-1']);
+    expect(confirms.map((body) => Boolean(body.new_attempt))).toEqual([false, false, true]);
+  });
+
   test('an expired sign-in that can be renewed still loads the library', async ({ page }) => {
     let libraryCalls = 0;
     await page.route('**/admin/api/cloud/auth/status', (route) =>

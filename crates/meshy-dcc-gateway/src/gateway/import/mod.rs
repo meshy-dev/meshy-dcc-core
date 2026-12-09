@@ -44,3 +44,31 @@ pub use service::{ImportRejection, ImportService, ResolveOutcome};
 pub use types::*;
 
 pub use meshy_dcc_cloud::asset::AssetFetcher;
+
+/// The longest a job runs apart from Meshy preparing its file
+/// ([`PREPARE_LIMIT`]) and a decision it waits for: starting the host and
+/// waiting for its declaration, redeeming and downloading with retries, and
+/// the import call. A client that waits for a job at least this long never
+/// gives up on a job the gateway still runs.
+pub const JOB_LIMIT_WITHOUT_PREPARING: std::time::Duration = jobs::LAUNCH_START_TIMEOUT
+    .saturating_add(jobs::LAUNCH_REGISTRATION_TIMEOUT)
+    .saturating_add(jobs::DOWNLOAD_TIMEOUT)
+    .saturating_add(executor::IMPORT_CALL_BUDGET);
+
+/// How long Meshy may prepare a ticket's file, from its first `preparing`
+/// answer.
+pub const PREPARE_LIMIT: std::time::Duration = jobs::PREPARE_TIMEOUT;
+
+#[cfg(test)]
+mod limit_tests {
+    /// The management page waits for a job as long as these limits allow
+    /// (`admin-ui/src/features/product/api.ts`); change it with them.
+    #[test]
+    fn the_management_page_knows_the_job_limits() {
+        assert_eq!(
+            super::JOB_LIMIT_WITHOUT_PREPARING.as_secs(),
+            90 + 90 + 300 + 120
+        );
+        assert_eq!(super::PREPARE_LIMIT.as_secs(), 600);
+    }
+}

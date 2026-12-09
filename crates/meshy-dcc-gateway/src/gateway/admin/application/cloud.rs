@@ -41,6 +41,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::gateway::admin::state::AdminState;
+use crate::gateway::import::ImportService;
 use crate::gateway::origin_guard::is_loopback_authority;
 
 /// Maximum number of pending `meshy-dcc://import` items retained in memory.
@@ -251,10 +252,12 @@ impl PendingImportStore {
             .any(|item| item.expires_at_unix > now && item.status == PendingImportStatus::Pending)
     }
 
-    /// Validate and enqueue a `meshy-dcc://import` payload.
+    /// Validate and enqueue a `meshy-dcc://import` payload. `imports` runs
+    /// the links' imports (see [`prune_expired`]).
     pub fn enqueue(
         &self,
         body: EnqueuePendingImportBody,
+        imports: &ImportService,
     ) -> Result<PendingImportItem, (String, String)> {
         let dcc_type = body.dcc_type.trim().to_ascii_lowercase();
         if !is_identifier(&dcc_type, MAX_IDENTIFIER_LEN) {
@@ -337,11 +340,15 @@ impl PendingImportStore {
 
         let now = now_unix_secs();
         let mut guard = self.items.lock();
-        prune_expired(&mut guard, now);
+        prune_expired(&mut guard, now, imports);
 
-        // Deduplicate active pending requests with the same request_id.
+        // Deduplicate active pending requests with the same request_id. A link
+        // kept past its window (see `prune_expired`) answers only the same
+        // link opened again; another ticket is a new link.
         if let Some(existing) = guard.iter().find(|item| {
-            item.request_id == request_id && item.status == PendingImportStatus::Pending
+            item.request_id == request_id
+                && item.status == PendingImportStatus::Pending
+                && (item.expires_at_unix > now || item.ticket == ticket)
         }) {
             return Ok(existing.clone());
         }
@@ -372,10 +379,10 @@ impl PendingImportStore {
 
     /// Return all active unconfirmed items (newest first).
     #[must_use]
-    pub fn list_pending(&self) -> Vec<PendingImportItem> {
+    pub fn list_pending(&self, imports: &ImportService) -> Vec<PendingImportItem> {
         let now = now_unix_secs();
         let mut guard = self.items.lock();
-        prune_expired(&mut guard, now);
+        prune_expired(&mut guard, now, imports);
         guard
             .iter()
             .rev()
@@ -386,18 +393,23 @@ impl PendingImportStore {
 
     /// Look up one active item by ID.
     #[must_use]
-    pub fn get(&self, id: &str) -> Option<PendingImportItem> {
+    pub fn get(&self, id: &str, imports: &ImportService) -> Option<PendingImportItem> {
         let now = now_unix_secs();
         let mut guard = self.items.lock();
-        prune_expired(&mut guard, now);
+        prune_expired(&mut guard, now, imports);
         guard.iter().find(|item| item.id == id).cloned()
     }
 
     /// Mark an item confirmed or dismissed.
-    pub fn set_status(&self, id: &str, status: PendingImportStatus) -> Option<PendingImportItem> {
+    pub fn set_status(
+        &self,
+        id: &str,
+        status: PendingImportStatus,
+        imports: &ImportService,
+    ) -> Option<PendingImportItem> {
         let now = now_unix_secs();
         let mut guard = self.items.lock();
-        prune_expired(&mut guard, now);
+        prune_expired(&mut guard, now, imports);
         let item = guard.iter_mut().find(|item| item.id == id)?;
         item.status = status;
         Some(item.clone())
@@ -406,18 +418,48 @@ impl PendingImportStore {
     /// Give `id` a new request ID for a new import attempt. Later
     /// confirmations return it, so a reloaded page finds that attempt's job.
     /// The link keeps its own request ID, so reopening it finds this item.
+    /// Only a link whose confirmation window is open starts an attempt.
     pub(crate) fn start_new_attempt(&self, id: &str) -> Option<String> {
+        let now = now_unix_secs();
         let mut guard = self.items.lock();
-        prune_expired(&mut guard, now_unix_secs());
-        let item = guard.iter_mut().find(|item| item.id == id)?;
+        let item = guard.iter_mut().find(|item| {
+            item.id == id
+                && item.status == PendingImportStatus::Pending
+                && item.expires_at_unix > now
+        })?;
         let request_id = Uuid::new_v4().to_string();
         item.attempt_request_id = Some(request_id.clone());
         Some(request_id)
     }
 }
 
-fn prune_expired(items: &mut VecDeque<PendingImportItem>, now: u64) {
-    items.retain(|item| item.expires_at_unix > now && item.status == PendingImportStatus::Pending);
+#[cfg(test)]
+impl PendingImportStore {
+    /// Close the confirmation window of `id`, `secs_ago` seconds ago.
+    pub(crate) fn expire(&self, id: &str, secs_ago: u64) {
+        let mut guard = self.items.lock();
+        if let Some(item) = guard.iter_mut().find(|item| item.id == id) {
+            item.expires_at_unix = now_unix_secs().saturating_sub(secs_ago);
+        }
+    }
+}
+
+/// Drop the links that were confirmed, dismissed, or whose confirmation
+/// window closed. The window limits starting an import, not following it: a
+/// link whose current attempt's import in `imports` still ran after the
+/// window closed stays, so the page can follow that import, also after a
+/// reload, and show how it ended. It starts no new attempt.
+fn prune_expired(items: &mut VecDeque<PendingImportItem>, now: u64, imports: &ImportService) {
+    items.retain(|item| {
+        item.status == PendingImportStatus::Pending
+            && (item.expires_at_unix > now
+                || item
+                    .attempt_request_id
+                    .as_deref()
+                    .is_some_and(|request_id| {
+                        imports.job_ran_after(request_id, item.expires_at_unix)
+                    }))
+    });
 }
 
 // The error is the response the handler returns at once.
@@ -746,7 +788,7 @@ pub async fn handle_cloud_resolve_download(
 
 /// `GET /admin/api/pending-imports`
 pub async fn handle_pending_imports_list(State(state): State<AdminState>) -> Response {
-    let items = state.pending_imports.list_pending();
+    let items = state.pending_imports.list_pending(state.imports());
     Json(json!({
         "ok": true,
         "items": items,
@@ -759,7 +801,7 @@ pub async fn handle_pending_imports_enqueue(
     State(state): State<AdminState>,
     Json(body): Json<EnqueuePendingImportBody>,
 ) -> Response {
-    match state.pending_imports.enqueue(body) {
+    match state.pending_imports.enqueue(body, state.imports()) {
         Ok(item) => (
             StatusCode::CREATED,
             Json(json!({
@@ -804,7 +846,7 @@ pub async fn handle_pending_imports_confirm(
     body: Option<Json<ConfirmPendingImportBody>>,
 ) -> Response {
     let body = body.map(|Json(b)| b).unwrap_or_default();
-    let Some(item) = state.pending_imports.get(&id) else {
+    let Some(item) = state.pending_imports.get(&id, state.imports()) else {
         return error_response(
             StatusCode::NOT_FOUND,
             "pending_import_not_found",
@@ -847,10 +889,19 @@ pub async fn handle_pending_imports_confirm(
         request_id
     } else {
         let Some(request_id) = state.pending_imports.start_new_attempt(&id) else {
+            if state.pending_imports.get(&id, state.imports()).is_none() {
+                return error_response(
+                    StatusCode::NOT_FOUND,
+                    "pending_import_not_found",
+                    format!("pending import '{id}' was not found or has expired"),
+                );
+            }
+            // The link's window closed: it is kept only to follow the import
+            // it started, and its ticket starts no other.
             return error_response(
-                StatusCode::NOT_FOUND,
-                "pending_import_not_found",
-                format!("pending import '{id}' was not found or has expired"),
+                StatusCode::GONE,
+                "ticket_expired",
+                "this link has expired; send the model from the Meshy website again",
             );
         };
         request_id
@@ -861,9 +912,10 @@ pub async fn handle_pending_imports_confirm(
     let job_id = state.imports().job_id_for_request(&request_id);
 
     if body.mark_confirmed.unwrap_or(false) {
-        let _ = state
-            .pending_imports
-            .set_status(&id, PendingImportStatus::Confirmed);
+        let _ =
+            state
+                .pending_imports
+                .set_status(&id, PendingImportStatus::Confirmed, state.imports());
     }
 
     let mut import_request = serde_json::Map::new();
@@ -903,7 +955,7 @@ pub async fn handle_pending_imports_dismiss(
 ) -> Response {
     match state
         .pending_imports
-        .set_status(&id, PendingImportStatus::Dismissed)
+        .set_status(&id, PendingImportStatus::Dismissed, state.imports())
     {
         Some(item) => Json(json!({
             "ok": true,

@@ -631,14 +631,26 @@ export async function resolveImportJob(
   return adminJsonResponse<ImportAccepted>(res, path);
 }
 
+/** How much longer than the gateway's own limits the page waits for a job. */
+const WAIT_MARGIN_MS = 30_000;
+
+/** How long the page waits for a job apart from Meshy preparing the file:
+ * the gateway's limits for the rest of the job (starting the app and
+ * waiting for it to connect, 90 s each; redeeming and downloading with
+ * retries, 5 min; the import call, 2 min), and a little more. The gateway
+ * ends every job by then, so the page never gives up on a job that still
+ * runs and lets the user send it again. The gateway's `import` module has
+ * these limits as `JOB_LIMIT_WITHOUT_PREPARING`. */
+const JOB_WAIT_MS = (90 + 90 + 300 + 120) * 1000 + WAIT_MARGIN_MS;
+
 /** How long waiting for a job stops while Meshy prepares the file: the
  * gateway's ten minutes of preparing, and a little more. */
-const MAX_PREPARING_WAIT_MS = 630_000;
+const MAX_PREPARING_WAIT_MS = 600_000 + WAIT_MARGIN_MS;
 
 export async function pollImportJobUntilSettled(
   jobId: string,
   onProgress?: (job: ImportJobStatus) => void,
-  timeoutMs = 180_000,
+  timeoutMs = JOB_WAIT_MS,
 ): Promise<ImportJobStatus> {
   const started = Date.now();
   // Meshy preparing the file does not count toward the wait: the gateway
