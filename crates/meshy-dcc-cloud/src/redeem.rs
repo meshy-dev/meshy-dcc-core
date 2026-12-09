@@ -220,6 +220,21 @@ fn available_formats(value: Option<&Value>) -> Option<Vec<String>> {
     (!formats.is_empty()).then_some(formats)
 }
 
+/// Meshy refusing the download, read from the answer's `code`: final,
+/// whatever the status.
+fn download_refusal(answer: Option<&Value>) -> Option<RedeemFailure> {
+    let answer = answer?;
+    (answer.get("code").and_then(Value::as_str) == Some("download_not_allowed")).then(|| {
+        RedeemFailure::DownloadNotAllowed {
+            reason: DownloadRefusal::from_answer(answer.get("reason")),
+            retry_after_ms: answer
+                .get("retry_after_ms")
+                .and_then(Value::as_u64)
+                .filter(|ms| *ms > 0),
+        }
+    })
+}
+
 /// A future returned by [`TicketRedeemer::redeem`].
 pub type RedeemFuture<'a> =
     Pin<Box<dyn Future<Output = Result<RedeemedAsset, RedeemFailure>> + Send + 'a>>;
@@ -313,6 +328,9 @@ impl MeshyTicketRedeemer {
                 let body = read_answer(resp).await.ok_or(RedeemFailure::Unavailable)?;
                 let answer = serde_json::from_slice::<Value>(&body)
                     .map_err(|_| RedeemFailure::Unavailable)?;
+                if let Some(refusal) = download_refusal(Some(&answer)) {
+                    return Err(refusal);
+                }
                 // Only a `ready` answer hands over the file; any other is
                 // not the agreed answer, whatever else it holds.
                 if answer.get("status").and_then(Value::as_str) != Some("ready") {
@@ -335,17 +353,11 @@ impl MeshyTicketRedeemer {
             let answer = read_answer(resp)
                 .await
                 .and_then(|body| serde_json::from_slice::<Value>(&body).ok());
+            if let Some(refusal) = download_refusal(answer.as_ref()) {
+                return Err(refusal);
+            }
             let field = |key: &str| answer.as_ref().and_then(|answer| answer.get(key));
             let code = field("code").and_then(Value::as_str);
-            // Meshy refusing the download is final, whatever the status.
-            if code == Some("download_not_allowed") {
-                return Err(RedeemFailure::DownloadNotAllowed {
-                    reason: DownloadRefusal::from_answer(field("reason")),
-                    retry_after_ms: field("retry_after_ms")
-                        .and_then(Value::as_u64)
-                        .filter(|ms| *ms > 0),
-                });
-            }
             match status.as_u16() {
                 401 => {
                     if refreshed_after_401 || !should_refresh_on_401(challenge.as_deref()) {

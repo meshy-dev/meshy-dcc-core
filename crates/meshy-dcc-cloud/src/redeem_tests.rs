@@ -711,13 +711,21 @@ async fn download_not_allowed_is_read_from_the_code_on_any_status() {
         ));
     }
     // Not only on 403: the code decides, not the status.
-    for status in [400, 401, 404, 409, 422, 500, 502, 503] {
+    for status in [200, 201, 400, 401, 404, 409, 422, 500, 502, 503] {
         cases.push((
             format!("{status} download_not_allowed"),
             not_allowed(status, json!({"reason": "moderation"})),
             refused(Moderation, None),
         ));
     }
+    cases.push((
+        "200 rate_limited with retry_after_ms".into(),
+        not_allowed(
+            200,
+            json!({"reason": "rate_limited", "retry_after_ms": 60000}),
+        ),
+        refused(RateLimited, Some(60000)),
+    ));
     cases.push((
         "429 download_not_allowed with Retry-After".into(),
         with_header(
