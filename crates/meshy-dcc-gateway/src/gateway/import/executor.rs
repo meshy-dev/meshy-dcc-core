@@ -50,14 +50,16 @@ impl ImportOutcome {
     }
 }
 
-/// Call the target's declared import tool with the staged asset. The
-/// instance must still be live; the call never moves to another instance.
+/// Call the target's declared import tool with the staged asset, which
+/// carries animation as `animation` says. The instance must still be live;
+/// the call never moves to another instance.
 pub(crate) async fn execute_import(
     host: &dyn ImportHost,
     target: &ImportTarget,
     request: &ValidatedImportRequest,
     staged: &StagedAsset,
     textures: &BTreeMap<String, PathBuf>,
+    animation: Option<bool>,
 ) -> ImportOutcome {
     let Some(declaration) = target.declaration.as_ref() else {
         return ImportOutcome::error("internal_error", "the target declared no scene import");
@@ -115,7 +117,7 @@ pub(crate) async fn execute_import(
         );
     }
 
-    let arguments = import_request(declaration, request, staged, textures);
+    let arguments = import_request(declaration, request, staged, textures, animation);
     match host
         .call_tool(
             &entry,
@@ -141,19 +143,21 @@ pub(crate) async fn execute_import(
 }
 
 /// The `meshy_dcc_core.asset_import` v1 `ImportToSceneRequest` for the
-/// staged asset. Host hints go in `extra`; there are no other top-level keys.
+/// staged asset, in the format it was staged in. Host hints go in `extra`;
+/// there are no other top-level keys.
 pub(crate) fn import_request(
     declaration: &SceneImportDeclaration,
     request: &ValidatedImportRequest,
     staged: &StagedAsset,
     textures: &BTreeMap<String, PathBuf>,
+    animation: Option<bool>,
 ) -> Value {
     let contract = &declaration.contract;
     SceneImportRequest {
         local_path: &staged.primary_file,
-        format: &request.format,
+        format: &staged.format,
         name: request.name.as_deref(),
-        animation: request.animation.filter(|_| contract.accepts_animation),
+        animation: animation.filter(|_| contract.accepts_animation),
         conflict_policy: contract
             .supports_project_open_options
             .then(|| request.conflict_policy.as_str()),

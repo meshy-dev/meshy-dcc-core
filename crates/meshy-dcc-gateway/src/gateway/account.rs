@@ -22,7 +22,7 @@ use serde::Serialize;
 
 use meshy_dcc_cloud::link::{LINK_TTL, LinkOutcome, LinkParams, LinkSession};
 use meshy_dcc_cloud::redeem::{MeshyTicketRedeemer, RedeemFuture, TicketRedeemer};
-use meshy_dcc_cloud::{AuthManager, CloudError, CloudProfile, LocalAccount, TokenStore};
+use meshy_dcc_cloud::{AuthManager, CloudError, CloudProfile, LocalAccount, RedeemUrl, TokenStore};
 
 pub use meshy_dcc_cloud::Region;
 
@@ -42,9 +42,22 @@ pub struct AccountConfig {
     pub oauth_issuer_override: Option<String>,
     /// Ignore `MESHY_API_KEY` for Hosted MCP calls.
     pub disable_env_api_key: bool,
+    /// Where import tickets are redeemed, when not at the credentials'
+    /// issuer (`MESHY_DCC_REDEEM_URL`).
+    pub redeem_url: Option<RedeemUrl>,
 }
 
 impl AccountConfig {
+    /// The configuration of a gateway's account: the defaults, and the
+    /// redeem address `MESHY_DCC_REDEEM_URL` names, read now, once.
+    #[must_use]
+    pub fn for_gateway() -> Self {
+        Self {
+            redeem_url: RedeemUrl::from_env(),
+            ..Self::default()
+        }
+    }
+
     #[must_use]
     pub fn token_store(&self) -> TokenStore {
         match &self.token_store_dir {
@@ -317,10 +330,12 @@ impl TicketRedeemer for GatewayAccount {
         self.token_store().local_account()
     }
 
-    fn redeem<'a>(&'a self, ticket: &'a str) -> RedeemFuture<'a> {
+    fn redeem<'a>(&'a self, ticket: &'a str, formats: &'a [String]) -> RedeemFuture<'a> {
+        let config = self.config();
         Box::pin(async move {
-            MeshyTicketRedeemer::new(self.token_store())
-                .redeem(ticket)
+            MeshyTicketRedeemer::new(config.token_store())
+                .with_redeem_url(config.redeem_url)
+                .redeem(ticket, formats)
                 .await
         })
     }
@@ -334,7 +349,7 @@ fn gateway_account(registry_dir: &Path) -> GatewayAccount {
         .get_or_init(Mutex::default)
         .lock()
         .entry(registry_dir.to_path_buf())
-        .or_insert_with(|| GatewayAccount::new(AccountConfig::default()))
+        .or_insert_with(|| GatewayAccount::new(AccountConfig::for_gateway()))
         .clone()
 }
 

@@ -163,16 +163,21 @@ impl From<&ImportTarget> for CandidateInstance {
 /// Where the asset of an import comes from.
 #[derive(Clone, PartialEq, Eq)]
 pub enum AssetSource {
-    /// A Meshy CDN URL, downloaded as it is.
-    Url(String),
-    /// An import ticket, exchanged for the URL when the job downloads.
+    /// A Meshy CDN URL, downloaded as it is, in the format the request names.
+    Url { url: String, format: String },
+    /// An import ticket, exchanged for the URL when the job downloads. Meshy
+    /// picks the format then, from those the target connector imports.
     Ticket(ImportTicket),
 }
 
 impl fmt::Debug for AssetSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Url(_) => f.write_str("Url([REDACTED])"),
+            Self::Url { format, .. } => f
+                .debug_struct("Url")
+                .field("url", &"[REDACTED]")
+                .field("format", format)
+                .finish(),
             Self::Ticket(ticket) => fmt::Debug::fmt(ticket, f),
         }
     }
@@ -237,8 +242,9 @@ pub struct ValidatedImportRequest {
     pub dcc_type: String,
     pub instance_id: Option<String>,
     pub source: AssetSource,
-    pub format: String,
     pub name: Option<String>,
+    /// Whether a URL's file carries animation. A ticket's file says so when
+    /// it is redeemed; this is not used for it.
     pub animation: Option<bool>,
     pub conflict_policy: ConflictPolicy,
     pub auto_launch_confirmed: bool,
@@ -251,7 +257,6 @@ impl fmt::Debug for ValidatedImportRequest {
             .field("dcc_type", &self.dcc_type)
             .field("instance_id", &self.instance_id)
             .field("source", &self.source)
-            .field("format", &self.format)
             .field("name", &self.name)
             .field("animation", &self.animation)
             .field("conflict_policy", &self.conflict_policy)
@@ -289,6 +294,10 @@ pub struct JobStatusResponse {
     pub duration_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<String>,
+    /// The format the job downloads and imports, once it starts downloading:
+    /// the URL's, or the one Meshy chose when the ticket was redeemed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -303,6 +312,10 @@ pub struct JobStatusResponse {
     pub command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supported_formats: Option<Vec<String>>,
+    /// `no_common_format`: the formats the model can be downloaded in, when
+    /// Meshy said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available_formats: Option<Vec<String>>,
 }
 
 /// Whether retrying a request that failed with `code` can succeed without the

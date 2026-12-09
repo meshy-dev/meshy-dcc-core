@@ -210,10 +210,10 @@ mod admin_surface {
             request_id: "request-fixture".into(),
             dcc_type: "blender".into(),
             instance_id: None,
-            source: crate::gateway::import::AssetSource::Url(
-                "https://assets.meshy.ai/models/1/crate.glb".into(),
-            ),
-            format: "glb".into(),
+            source: crate::gateway::import::AssetSource::Url {
+                url: "https://assets.meshy.ai/models/1/crate.glb".into(),
+                format: "glb".into(),
+            },
             name: None,
             animation: None,
             conflict_policy: Default::default(),
@@ -299,7 +299,6 @@ mod admin_surface {
                 dcc_type: "blender".into(),
                 instance_id: text("instance_id"),
                 source: AssetSource::Ticket(ImportTicket::new(text("ticket").unwrap())),
-                format: text("format").unwrap(),
                 name: None,
                 animation: None,
                 conflict_policy: Default::default(),

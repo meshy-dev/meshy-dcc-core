@@ -24,6 +24,11 @@ use crate::token_store::{ReauthMarker, StoredCredentials, now_unix_secs};
 const TICKET: &str = "mdt_BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSY";
 const CDN_URL: &str = "https://assets.meshy.ai/x/model.glb?Signature=s3cr3t";
 
+/// The target connector's formats, in its order of preference.
+fn formats() -> Vec<String> {
+    ["fbx", "obj", "glb"].map(str::to_string).to_vec()
+}
+
 #[derive(Clone)]
 struct Answer {
     status: u16,
@@ -53,15 +58,18 @@ fn with_header(mut answer: Answer, name: &'static str, value: &str) -> Answer {
 }
 
 fn redeemed() -> Answer {
-    json_answer(
-        200,
-        json!({
-            "url": CDN_URL,
-            "format": "glb",
-            "file_name": "model.glb",
-            "url_expires_at": "2026-12-08T12:00:00Z"
-        }),
-    )
+    json_answer(200, ready("glb", false))
+}
+
+fn ready(format: &str, animation: bool) -> Value {
+    json!({
+        "status": "ready",
+        "url": CDN_URL,
+        "format": format,
+        "animation": animation,
+        "file_name": format!("model.{format}"),
+        "url_expires_at": "2026-12-08T12:00:00Z"
+    })
 }
 
 fn renewed(access_token: &str) -> Answer {
@@ -218,8 +226,12 @@ impl MockMeshy {
     }
 
     async fn redeem(&self) -> Result<RedeemedAsset, RedeemFailure> {
+        self.redeem_with(&formats()).await
+    }
+
+    async fn redeem_with(&self, formats: &[String]) -> Result<RedeemedAsset, RedeemFailure> {
         MeshyTicketRedeemer::new(self.store.clone())
-            .redeem(TICKET)
+            .redeem(TICKET, formats)
             .await
     }
 }
@@ -257,6 +269,7 @@ async fn a_ticket_redeems_with_the_stored_meshy_dcc_token() {
     let asset = meshy.redeem().await.unwrap();
     assert_eq!(asset.url, CDN_URL);
     assert_eq!(asset.format, "glb");
+    assert!(!asset.animation);
     assert_eq!(asset.file_name, "model.glb");
     assert!(!format!("{asset:?}").contains("s3cr3t"));
 
@@ -264,8 +277,122 @@ async fn a_ticket_redeems_with_the_stored_meshy_dcc_token() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].authorization.as_deref(), Some("Bearer access-1"));
     assert_eq!(calls[0].accept.as_deref(), Some("application/json"));
-    assert_eq!(calls[0].body, json!({ "ticket": TICKET }));
+    assert_eq!(
+        calls[0].body,
+        json!({ "ticket": TICKET, "formats": ["fbx", "obj", "glb"] })
+    );
     assert_eq!(meshy.token_calls(), 0);
+}
+
+/// Meshy answers with the format it chose of those sent, and whether the
+/// file carries animation.
+#[tokio::test]
+async fn the_answer_names_the_chosen_format_and_animation() {
+    let meshy = MockMeshy::start().await;
+    meshy.sign_in(3600);
+    meshy.redeem_answers([json_answer(200, ready("fbx", true))]);
+    let asset = meshy.redeem().await.unwrap();
+    assert_eq!(asset.format, "fbx");
+    assert!(asset.animation);
+    assert_eq!(asset.file_name, "model.fbx");
+}
+
+/// A format that was not asked for is not the agreed answer, and an answer
+/// whose `status` is not `ready`, or without `animation`, is not a ready one.
+#[tokio::test]
+async fn a_ready_answer_must_name_an_asked_format_and_animation() {
+    use RedeemFailure::*;
+    let mut no_animation = ready("glb", false);
+    no_animation.as_object_mut().unwrap().remove("animation");
+    let with_status = |status: Value| {
+        let mut answer = ready("glb", false);
+        answer["status"] = status;
+        answer
+    };
+    let mut no_status = ready("glb", false);
+    no_status.as_object_mut().unwrap().remove("status");
+    for (name, body, expected) in [
+        ("usdz was not asked for", ready("usdz", false), Internal),
+        ("FBX is not fbx", ready("FBX", false), Internal),
+        ("zip", ready("zip", false), Internal),
+        ("no animation", no_animation, Unavailable),
+        (
+            "animation is not a boolean",
+            json!({"status": "ready", "url": CDN_URL, "format": "glb", "animation": "yes",
+                   "file_name": "model.glb", "url_expires_at": "2026-12-08T12:00:00Z"}),
+            Unavailable,
+        ),
+        (
+            "preparing",
+            json!({"status": "preparing", "retry_after_ms": 2000}),
+            Unavailable,
+        ),
+        (
+            "preparing with the file",
+            with_status(json!("preparing")),
+            Unavailable,
+        ),
+        ("another status", with_status(json!("done")), Unavailable),
+        ("no status", no_status, Unavailable),
+    ] {
+        let meshy = MockMeshy::start().await;
+        meshy.sign_in(3600);
+        meshy.redeem_answers([json_answer(200, body)]);
+        assert_eq!(meshy.redeem().await, Err(expected), "{name}");
+        assert_eq!(meshy.redeem_calls().len(), 1, "{name}");
+    }
+}
+
+/// Only a 200 hands over the file. Any other success status is an
+/// unexpected answer, even with a ready body, and is not sent again.
+#[tokio::test]
+async fn a_success_status_other_than_200_is_unexpected() {
+    for status in [201, 202, 203, 206] {
+        let meshy = MockMeshy::start().await;
+        meshy.sign_in(3600);
+        meshy.redeem_answers([json_answer(status, ready("glb", false))]);
+        assert_eq!(
+            meshy.redeem().await,
+            Err(RedeemFailure::Internal),
+            "{status}"
+        );
+        assert_eq!(meshy.redeem_calls().len(), 1, "{status}");
+    }
+    let meshy = MockMeshy::start().await;
+    meshy.sign_in(3600);
+    meshy.redeem_answers([text_answer(204, "")]);
+    assert_eq!(meshy.redeem().await, Err(RedeemFailure::Internal));
+    assert_eq!(meshy.redeem_calls().len(), 1);
+}
+
+/// The formats sent are checked first: a list Meshy would refuse as
+/// `invalid_formats` never leaves the machine.
+#[tokio::test]
+async fn invalid_formats_are_never_sent() {
+    let many: Vec<String> = (0..17).map(|n| format!("f{n}")).collect();
+    let sixteen: Vec<String> = (0..16).map(|n| format!("f{n}")).collect();
+    assert!(are_redeem_formats(&sixteen));
+    for (name, formats) in [
+        ("none", Vec::new()),
+        ("seventeen", many),
+        ("zip", vec!["glb".to_string(), "zip".to_string()]),
+        ("uppercase", vec!["FBX".to_string()]),
+        ("repeated", vec!["glb".to_string(), "glb".to_string()]),
+        ("space", vec!["gl b".to_string()]),
+        ("empty", vec![String::new()]),
+        ("too long", vec!["abcdefghijklmnopq".to_string()]),
+    ] {
+        assert!(!are_redeem_formats(&formats), "{name}");
+        let meshy = MockMeshy::start().await;
+        meshy.sign_in(3600);
+        meshy.redeem_answers([redeemed()]);
+        assert_eq!(
+            meshy.redeem_with(&formats).await,
+            Err(RedeemFailure::Internal),
+            "{name}"
+        );
+        assert!(meshy.redeem_calls().is_empty(), "{name}: sent");
+    }
 }
 
 /// Every row of the redeem error map: the job code, whether the website may
@@ -394,7 +521,14 @@ async fn every_redeem_answer_maps_to_its_job_code() {
             ReauthRequired,
             AccountMismatch,
             TicketExpired,
-            Unavailable
+            Unavailable,
+            NoCommonFormat {
+                available_formats: None
+            },
+            DownloadNotAllowed {
+                reason: DownloadRefusal::Paywall,
+                retry_after_ms: None
+            },
         ]
         .map(|f| (f.code(), f.retryable())),
         [
@@ -403,6 +537,256 @@ async fn every_redeem_answer_maps_to_its_job_code() {
             ("account_mismatch", false),
             ("ticket_expired", true),
             ("download_failed", true),
+            ("no_common_format", false),
+            ("download_not_allowed", false),
+        ]
+    );
+}
+
+fn not_allowed(status: u16, body: Value) -> Answer {
+    let mut body = body;
+    body["code"] = json!("download_not_allowed");
+    body["message"] = json!("LEAK");
+    json_answer(status, body)
+}
+
+/// `no_common_format` brings the formats the model has, checked; the other
+/// 400 and 422 answers are unexpected.
+#[tokio::test]
+async fn no_common_format_and_invalid_formats_map_to_their_codes() {
+    use RedeemFailure::*;
+    let available = |formats: &[&str]| NoCommonFormat {
+        available_formats: Some(formats.iter().map(|f| f.to_string()).collect()),
+    };
+    let many: Vec<String> = (0..20).map(|n| format!("f{n}")).collect();
+    let cases: Vec<(&str, Answer, RedeemFailure)> = vec![
+        (
+            "422 no_common_format with available_formats",
+            json_answer(
+                422,
+                json!({"code": "no_common_format", "message": "LEAK", "available_formats": ["glb", "usdz"]}),
+            ),
+            available(&["glb", "usdz"]),
+        ),
+        (
+            "422 no_common_format without available_formats",
+            json_answer(422, json!({"code": "no_common_format"})),
+            NoCommonFormat {
+                available_formats: None,
+            },
+        ),
+        (
+            "422 no_common_format with an empty list",
+            json_answer(
+                422,
+                json!({"code": "no_common_format", "available_formats": []}),
+            ),
+            NoCommonFormat {
+                available_formats: None,
+            },
+        ),
+        (
+            "422 no_common_format with malformed entries",
+            json_answer(
+                422,
+                json!({"code": "no_common_format",
+                       "available_formats": [" GLB ", "glb", "zip", "a/b", 3, null, "abcdefghijklmnopq", "fbx"]}),
+            ),
+            available(&["glb", "fbx"]),
+        ),
+        (
+            "422 no_common_format with a list that is not one",
+            json_answer(
+                422,
+                json!({"code": "no_common_format", "available_formats": "glb,fbx"}),
+            ),
+            NoCommonFormat {
+                available_formats: None,
+            },
+        ),
+        (
+            "422 no_common_format with too many formats",
+            json_answer(
+                422,
+                json!({"code": "no_common_format", "available_formats": many}),
+            ),
+            NoCommonFormat {
+                available_formats: Some(many[..16].to_vec()),
+            },
+        ),
+        (
+            "422 no_common_format nested under details",
+            json_answer(
+                422,
+                json!({"code": "no_common_format", "details": {"available_formats": ["glb"]}}),
+            ),
+            NoCommonFormat {
+                available_formats: None,
+            },
+        ),
+        (
+            "400 invalid_formats",
+            json_answer(400, json!({"code": "invalid_formats", "message": "LEAK"})),
+            Internal,
+        ),
+        (
+            "422 with another code",
+            json_answer(422, json!({"code": "animation_not_supported"})),
+            Internal,
+        ),
+        ("422 html", text_answer(422, "<html>LEAK</html>"), Internal),
+        (
+            "400 no_common_format",
+            json_answer(400, json!({"code": "no_common_format"})),
+            Internal,
+        ),
+        (
+            "402",
+            json_answer(402, json!({"code": "no_common_format"})),
+            Internal,
+        ),
+    ];
+    for (name, answer, expected) in cases {
+        let meshy = MockMeshy::start().await;
+        meshy.sign_in(3600);
+        meshy.redeem_answers([answer]);
+        let failure = meshy.redeem().await.unwrap_err();
+        assert_eq!(failure, expected, "{name}");
+        assert_eq!(meshy.redeem_calls().len(), 1, "{name}: one request only");
+        assert!(!failure.message().contains("LEAK"), "{name}");
+    }
+}
+
+/// `download_not_allowed` is final whatever the status: only the five
+/// reasons are kept, and `retry_after_ms` only as a positive integer.
+#[tokio::test]
+async fn download_not_allowed_is_read_from_the_code_on_any_status() {
+    use DownloadRefusal::*;
+    let refused = |reason, retry_after_ms| RedeemFailure::DownloadNotAllowed {
+        reason,
+        retry_after_ms,
+    };
+    let mut cases: Vec<(String, Answer, RedeemFailure)> = Vec::new();
+    for (reason, expected) in [
+        ("quota_exhausted", QuotaExhausted),
+        ("paywall", Paywall),
+        ("moderation", Moderation),
+        ("not_found", NotFound),
+        ("rate_limited", RateLimited),
+        ("teapot", Other),
+        ("RATE_LIMITED", Other),
+    ] {
+        cases.push((
+            format!("403 {reason}"),
+            not_allowed(403, json!({"reason": reason})),
+            refused(expected, None),
+        ));
+    }
+    cases.push((
+        "403 without a reason".into(),
+        not_allowed(403, json!({})),
+        refused(Other, None),
+    ));
+    cases.push((
+        "403 with a numeric reason".into(),
+        not_allowed(403, json!({"reason": 5})),
+        refused(Other, None),
+    ));
+    for (label, retry_after_ms, expected) in [
+        ("1500", json!(1500), Some(1500)),
+        ("1", json!(1), Some(1)),
+        ("0", json!(0), None),
+        ("-5", json!(-5), None),
+        ("1.5", json!(1.5), None),
+        ("a string", json!("1500"), None),
+        ("null", Value::Null, None),
+    ] {
+        cases.push((
+            format!("403 rate_limited, retry_after_ms {label}"),
+            not_allowed(
+                403,
+                json!({"reason": "rate_limited", "retry_after_ms": retry_after_ms}),
+            ),
+            refused(RateLimited, expected),
+        ));
+    }
+    // Not only on 403: the code decides, not the status.
+    for status in [200, 201, 400, 401, 404, 409, 422, 500, 502, 503] {
+        cases.push((
+            format!("{status} download_not_allowed"),
+            not_allowed(status, json!({"reason": "moderation"})),
+            refused(Moderation, None),
+        ));
+    }
+    cases.push((
+        "200 rate_limited with retry_after_ms".into(),
+        not_allowed(
+            200,
+            json!({"reason": "rate_limited", "retry_after_ms": 60000}),
+        ),
+        refused(RateLimited, Some(60000)),
+    ));
+    cases.push((
+        "429 download_not_allowed with Retry-After".into(),
+        with_header(
+            not_allowed(
+                429,
+                json!({"reason": "rate_limited", "retry_after_ms": 60000}),
+            ),
+            "retry-after",
+            "1",
+        ),
+        refused(RateLimited, Some(60000)),
+    ));
+    cases.push((
+        "401 download_not_allowed with a challenge".into(),
+        with_header(
+            not_allowed(401, json!({"reason": "paywall"})),
+            "www-authenticate",
+            "Bearer error=\"invalid_token\"",
+        ),
+        refused(Paywall, None),
+    ));
+    cases.push((
+        "302 download_not_allowed".into(),
+        with_header(
+            not_allowed(302, json!({"reason": "not_found"})),
+            "location",
+            CDN_URL,
+        ),
+        refused(NotFound, None),
+    ));
+
+    for (name, answer, expected) in cases {
+        let meshy = MockMeshy::start().await;
+        meshy.sign_in(3600);
+        meshy.redeem_answers([answer, redeemed()]);
+        meshy.token_answers([renewed("access-2")]);
+        let failure = meshy.redeem().await.unwrap_err();
+        assert_eq!(failure, expected, "{name}");
+        assert_eq!(meshy.redeem_calls().len(), 1, "{name}: retried");
+        assert_eq!(meshy.token_calls(), 0, "{name}: refreshed");
+        assert_eq!(failure.code(), "download_not_allowed");
+        assert!(!failure.retryable());
+        assert!(!failure.message().contains("LEAK"), "{name}");
+    }
+    assert_eq!(
+        [
+            QuotaExhausted,
+            Paywall,
+            Moderation,
+            NotFound,
+            RateLimited,
+            Other
+        ]
+        .map(DownloadRefusal::as_str),
+        [
+            "quota_exhausted",
+            "paywall",
+            "moderation",
+            "not_found",
+            "rate_limited",
+            "other"
         ]
     );
 }
@@ -419,6 +803,10 @@ async fn a_short_retry_after_waits_once() {
     assert_eq!(meshy.redeem().await.unwrap().url, CDN_URL);
     assert!(started.elapsed() >= Duration::from_secs(1));
     assert_eq!(meshy.redeem_calls().len(), 2);
+    // The same request again: the same ticket and formats.
+    let calls = meshy.redeem_calls();
+    assert_eq!(calls[0].body, calls[1].body);
+    assert_eq!(calls[1].body["formats"], json!(["fbx", "obj", "glb"]));
 
     let meshy = MockMeshy::start().await;
     meshy.sign_in(3600);
@@ -442,6 +830,7 @@ async fn a_401_refreshes_once_then_redeems_with_the_new_token() {
     let calls = meshy.redeem_calls();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[1].authorization.as_deref(), Some("Bearer access-2"));
+    assert_eq!(calls[0].body, calls[1].body, "the same ticket and formats");
     assert_eq!(meshy.token_calls(), 1);
     let stored = meshy.store.load_credentials().unwrap().unwrap();
     assert_eq!(stored.access_token, "access-2");
@@ -461,7 +850,7 @@ async fn a_401_after_a_new_sign_in_redeems_at_its_issuer() {
     // The refresh waits while the new sign-in is stored.
     let lock = first.store.acquire_refresh_lock().await.unwrap();
     let redeemer = MeshyTicketRedeemer::new(first.store.clone());
-    let redeem = tokio::spawn(async move { redeemer.redeem(TICKET).await });
+    let redeem = tokio::spawn(async move { redeemer.redeem(TICKET, &formats()).await });
     while first.redeem_calls().is_empty() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -675,6 +1064,95 @@ async fn the_issuer_must_be_https() {
         );
         assert!(meshy.redeem_calls().is_empty(), "{suffix}");
     }
+}
+
+/// `MESHY_DCC_REDEEM_URL` moves the redeem only: the token and its refresh
+/// stay the issuer's.
+#[tokio::test]
+async fn a_redeem_url_takes_the_redeem_and_the_issuer_keeps_the_refresh() {
+    let issuer = MockMeshy::start().await;
+    let redeem_host = MockMeshy::start().await;
+    issuer.sign_in(3600);
+    redeem_host.redeem_answers([invalid_token(), redeemed()]);
+    issuer.token_answers([renewed("access-2")]);
+    let url = RedeemUrl::parse(&format!("{}{REDEEM_PATH}", redeem_host.base)).unwrap();
+
+    let asset = MeshyTicketRedeemer::new(issuer.store.clone())
+        .with_redeem_url(Some(url))
+        .redeem(TICKET, &formats())
+        .await
+        .unwrap();
+    assert_eq!(asset.url, CDN_URL);
+    assert!(issuer.redeem_calls().is_empty());
+    assert_eq!(issuer.token_calls(), 1);
+    assert_eq!(redeem_host.token_calls(), 0);
+    let calls = redeem_host.redeem_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].authorization.as_deref(), Some("Bearer access-1"));
+    assert_eq!(calls[1].authorization.as_deref(), Some("Bearer access-2"));
+    assert_eq!(
+        calls[1].body,
+        json!({"ticket": TICKET, "formats": ["fbx", "obj", "glb"]})
+    );
+}
+
+/// Neither `Debug` nor the logs of a redeem show the ticket, the token, the
+/// download URL or the redeem address beyond its host.
+#[tokio::test]
+async fn a_redeem_logs_and_shows_no_ticket_token_or_address() {
+    let issuer = MockMeshy::start().await;
+    let redeem_host = MockMeshy::start().await;
+    issuer.sign_in(3600);
+    redeem_host.redeem_answers([
+        redeemed(),
+        not_allowed(
+            403,
+            json!({"reason": "rate_limited", "retry_after_ms": 1500}),
+        ),
+        json_answer(
+            422,
+            json!({"code": "no_common_format", "available_formats": ["usdz"]}),
+        ),
+        text_answer(500, "LEAK"),
+    ]);
+    let redeemer = MeshyTicketRedeemer::new(issuer.store.clone()).with_redeem_url(Some(
+        RedeemUrl::parse(&format!("{}{REDEEM_PATH}", redeem_host.base)).unwrap(),
+    ));
+    let shown = format!("{redeemer:?}");
+    assert!(shown.contains("RedeemUrl(\"127.0.0.1\")"), "{shown}");
+
+    let (logs, guard) = crate::test_logs::Logs::capture();
+    let outcomes = [
+        redeemer.redeem(TICKET, &formats()).await,
+        redeemer.redeem(TICKET, &formats()).await,
+        redeemer.redeem(TICKET, &formats()).await,
+        redeemer.redeem(TICKET, &formats()).await,
+    ];
+    drop(guard);
+    assert_eq!(redeem_host.redeem_calls().len(), 4);
+    let logged = logs.text();
+    assert!(logged.contains("download_not_allowed"), "{logged}");
+    for outcome in &outcomes {
+        shown_without_secrets(&format!("{outcome:?}"), &redeem_host.base);
+    }
+    shown_without_secrets(&shown, &redeem_host.base);
+    shown_without_secrets(&logged, &redeem_host.base);
+}
+
+fn shown_without_secrets(shown: &str, redeem_base: &str) {
+    let port = redeem_base.rsplit(':').next().unwrap();
+    for secret in [
+        TICKET,
+        "access-1",
+        "refresh-1",
+        "s3cr3t",
+        "import-tickets",
+        "LEAK",
+        "user-1",
+    ] {
+        assert!(!shown.contains(secret), "{secret}: {shown}");
+    }
+    assert!(!shown.contains(&format!(":{port}")), "{shown}");
 }
 
 /// An answer larger than any agreed one is not read: a success is a service

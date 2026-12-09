@@ -1008,6 +1008,7 @@ mod tests {
             mcp_url_override: Some(mcp_url),
             oauth_issuer_override: Some(format!("http://{addr}")),
             disable_env_api_key: true,
+            ..Default::default()
         });
         let router = build_admin_router(state);
 
@@ -1142,6 +1143,7 @@ mod tests {
             mcp_url_override: Some(mcp_url.clone()),
             oauth_issuer_override: Some(format!("http://{addr}")),
             disable_env_api_key: true,
+            ..Default::default()
         }));
         let library = "/api/cloud/library?kind=models&page=1&page_size=20";
 
