@@ -631,30 +631,42 @@ export async function resolveImportJob(
   return adminJsonResponse<ImportAccepted>(res, path);
 }
 
+/** How long waiting for a job stops while Meshy prepares the file: the
+ * gateway's ten minutes of preparing, and a little more. */
+const MAX_PREPARING_WAIT_MS = 630_000;
+
 export async function pollImportJobUntilSettled(
   jobId: string,
   onProgress?: (job: ImportJobStatus) => void,
   timeoutMs = 180_000,
 ): Promise<ImportJobStatus> {
-  let deadline = Date.now() + timeoutMs;
+  const started = Date.now();
+  // Meshy preparing the file does not count toward the wait: the gateway
+  // gives it ten minutes of its own. A job that keeps saying `preparing`
+  // past them does not keep the page waiting.
+  let prepared = 0;
   let preparingSince: number | undefined;
-  while (preparingSince !== undefined || Date.now() < deadline) {
+  for (;;) {
+    const now = Date.now();
+    if (prepared + (preparingSince === undefined ? 0 : now - preparingSince) > MAX_PREPARING_WAIT_MS) {
+      throw new Error('Timed out waiting for import job to finish: Meshy was still preparing the file after 10 minutes');
+    }
+    if (preparingSince === undefined && now >= started + timeoutMs + prepared) {
+      throw new Error('Timed out waiting for import job to finish');
+    }
     const job = await fetchImportJob(jobId);
     onProgress?.(job);
     if (job.status !== 'running') {
       return job;
     }
-    // Meshy preparing the file does not count toward the wait: the gateway
-    // gives it ten minutes of its own.
     if (job.stage === 'preparing') {
       preparingSince ??= Date.now();
     } else if (preparingSince !== undefined) {
-      deadline += Date.now() - preparingSince;
+      prepared += Date.now() - preparingSince;
       preparingSince = undefined;
     }
     await new Promise((resolve) => setTimeout(resolve, 600));
   }
-  throw new Error('Timed out waiting for import job to finish');
 }
 
 export function usePendingImportsQuery(enabled = true) {

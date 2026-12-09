@@ -146,11 +146,13 @@ fn idle_grace(grace: Duration, seen_backend: bool) -> Duration {
     }
 }
 
+/// `ui_present` tells whether an admin page is open ([`ui_present`]).
 fn spawn_gateway_idle_shutdown_task(
     registry: Arc<FileRegistry>,
     gw_state: GatewayState,
     yield_tx: Arc<watch::Sender<bool>>,
     grace: Duration,
+    ui_present: fn() -> bool,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let poll = idle_timeout::IDLE_POLL;
@@ -1071,6 +1073,7 @@ pub(crate) async fn start_gateway_tasks(
             gw_state.clone(),
             yield_tx.clone(),
             Duration::from_secs(gw_state.gateway_idle_timeout_secs),
+            ui_present,
         ))
     } else {
         None
@@ -1511,11 +1514,13 @@ mod tests {
             .register_activity_probe(Arc::new(move || probe.load(Ordering::SeqCst)));
         let (yield_tx, yield_rx) = watch::channel(false);
         let grace = idle_timeout::FIRST_BACKEND_GRACE;
+        // No admin page: other tests may note one in this process.
         let task = spawn_gateway_idle_shutdown_task(
             gs.registry.clone(),
             gs.clone(),
             Arc::new(yield_tx),
             grace,
+            || false,
         );
 
         tokio::time::sleep(grace * 3).await;

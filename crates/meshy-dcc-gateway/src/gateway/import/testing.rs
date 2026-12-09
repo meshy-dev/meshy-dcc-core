@@ -499,6 +499,8 @@ impl ContractFixture {
         let cdn_paths = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let zip_bytes = zip_with_textures();
         let flaky_count = Arc::new(AtomicUsize::new(0));
+        let throttled_count = Arc::new(AtomicUsize::new(0));
+        let broken_count = Arc::new(AtomicUsize::new(0));
         let glb = |tail: &str| [&b"glTF\x02\x00\x00\x00"[..], tail.as_bytes()].concat();
         let traversal = zip_of(&[("../escape.glb", &glb("escape"))]);
         let bomb = zip_of(&[("model.glb", &[0u8; 3 * 1024 * 1024])]);
@@ -536,6 +538,45 @@ impl ContractFixture {
                 .route(
                     "/down.glb",
                     get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+                )
+                // Rate-limited twice, asking for 4 seconds, then serves.
+                .route(
+                    "/throttled.glb",
+                    get(move || {
+                        let throttled = throttled_count.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            if throttled < 2 {
+                                Err((
+                                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                                    [(header::RETRY_AFTER, "4")],
+                                ))
+                            } else {
+                                Ok(b"glTF\x02\x00\x00\x00throttled-bytes".to_vec())
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/forbidden.glb",
+                    get(|| async { axum::http::StatusCode::FORBIDDEN }),
+                )
+                // The connection drops halfway through the body twice, then
+                // the model is served.
+                .route(
+                    "/broken.glb",
+                    get(move || {
+                        let broken = broken_count.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            if broken < 2 {
+                                Body::from_stream(futures::stream::iter([
+                                    Ok(axum::body::Bytes::from_static(b"glTF\x02\x00")),
+                                    Err(std::io::Error::other("connection lost")),
+                                ]))
+                            } else {
+                                Body::from(&b"glTF\x02\x00\x00\x00broken-bytes"[..])
+                            }
+                        }
+                    }),
                 )
                 .route("/hang.glb", get(std::future::pending::<Vec<u8>>))
                 // Larger than the fetcher's 1 MiB.

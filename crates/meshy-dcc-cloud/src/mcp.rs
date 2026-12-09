@@ -194,6 +194,7 @@ impl HostedMcpClient {
                     endpoint: self.mcp_url.clone(),
                     status: status.as_u16(),
                     message: text.chars().take(240).collect(),
+                    retry_after: None,
                 });
             }
 

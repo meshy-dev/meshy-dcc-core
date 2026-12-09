@@ -44,9 +44,6 @@ pub const MAX_REDEEM_FORMATS: usize = 16;
 /// 20 seconds while it prepares the file.
 pub const REDEEM_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The longest `Retry-After` of a rate limit that is waited for.
-const MAX_RETRY_AFTER_SECS: u64 = 10;
-
 /// The `retry_after_ms` of a `preparing` answer that is waited for; any
 /// other value, or none, waits [`DEFAULT_PREPARING_WAIT`].
 const PREPARING_WAIT_MS: RangeInclusive<u64> = 1000..=10_000;
@@ -408,7 +405,7 @@ impl MeshyTicketRedeemer {
                 .get(http::header::WWW_AUTHENTICATE)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
-            let rate_limit_wait = retry_after_secs(resp.headers());
+            let rate_limit_wait = crate::short_retry_after(resp.headers());
             let answer = read_answer(resp)
                 .await
                 .and_then(|body| serde_json::from_slice::<Value>(&body).ok());
@@ -438,11 +435,10 @@ impl MeshyTicketRedeemer {
                 // Temporary: the job asks again, after the wait named here
                 // when it is short.
                 429 => {
-                    return Err(rate_limit_wait.map_or(RedeemFailure::Unavailable, |secs| {
-                        RedeemFailure::Throttled {
-                            retry_after: Duration::from_secs(secs),
-                        }
-                    }));
+                    return Err(rate_limit_wait
+                        .map_or(RedeemFailure::Unavailable, |retry_after| {
+                            RedeemFailure::Throttled { retry_after }
+                        }));
                 }
                 400 | 403 | 404 | 422 => {
                     return Err(match (status.as_u16(), code) {
@@ -535,22 +531,6 @@ fn preparing_wait(retry_after_ms: Option<&Value>) -> Duration {
         .map_or(DEFAULT_PREPARING_WAIT, Duration::from_millis)
 }
 
-/// `Retry-After` as whole seconds from 1 to 10; anything else (a date, a
-/// fraction, out of range, missing) names no wait.
-fn retry_after_secs(headers: &http::HeaderMap) -> Option<u64> {
-    let raw = headers
-        .get(http::header::RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim();
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    raw.parse::<u64>()
-        .ok()
-        .filter(|secs| (1..=MAX_RETRY_AFTER_SECS).contains(secs))
-}
-
 /// How a failed token refresh (or a missing sign-in) ends the redeem.
 fn refresh_failure(err: CloudError) -> RedeemFailure {
     match err {
@@ -562,6 +542,12 @@ fn refresh_failure(err: CloudError) -> RedeemFailure {
             "temporarily_unavailable" => RedeemFailure::Unavailable,
             _ => RedeemFailure::Internal,
         },
+        // A rate-limited refresh names its wait like a rate-limited redeem.
+        CloudError::HttpStatus {
+            status: 429,
+            retry_after: Some(retry_after),
+            ..
+        } => RedeemFailure::Throttled { retry_after },
         CloudError::HttpStatus { status, .. }
             if status == 429 || (300..400).contains(&status) || status >= 500 =>
         {

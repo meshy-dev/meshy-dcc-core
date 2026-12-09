@@ -1067,6 +1067,39 @@ async fn every_refresh_outcome_maps_to_its_job_code() {
             Unavailable,
             true,
         ),
+        // A rate-limited refresh names its wait like a rate-limited redeem.
+        (
+            "429 Retry-After 4",
+            with_header(text_answer(429, "busy"), "retry-after", "4"),
+            Throttled {
+                retry_after: Duration::from_secs(4),
+            },
+            true,
+        ),
+        (
+            "429 temporarily_unavailable Retry-After 10",
+            with_header(
+                json_answer(429, json!({"error": "temporarily_unavailable"})),
+                "retry-after",
+                "10",
+            ),
+            Throttled {
+                retry_after: Duration::from_secs(10),
+            },
+            true,
+        ),
+        (
+            "429 Retry-After 30",
+            with_header(text_answer(429, "busy"), "retry-after", "30"),
+            Unavailable,
+            true,
+        ),
+        (
+            "503 Retry-After 4",
+            with_header(text_answer(503, "down"), "retry-after", "4"),
+            Unavailable,
+            true,
+        ),
         ("503", text_answer(503, "down"), Unavailable, true),
         (
             "307",

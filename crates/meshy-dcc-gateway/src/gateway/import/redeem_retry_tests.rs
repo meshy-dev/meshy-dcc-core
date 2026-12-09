@@ -64,6 +64,13 @@ async fn submit(app: &Router, t: &str) -> String {
     accepted["job_id"].as_str().unwrap().to_string()
 }
 
+/// Submit the import `body` on `app`; returns the job ID.
+async fn submit_body(app: &Router, body: &Value) -> String {
+    let (status, accepted) = send(app, Method::POST, &format!("{PREFIX}/import"), Some(body)).await;
+    assert_eq!(status, 202, "{accepted}");
+    accepted["job_id"].as_str().unwrap().to_string()
+}
+
 /// Poll job `job_id` every 100 ms of the test clock until it leaves
 /// `running`; returns it with every stage it was seen in, in order.
 async fn settle(app: &Router, job_id: &str) -> (Value, Vec<String>) {
@@ -613,6 +620,111 @@ async fn retries_end_with_the_five_minutes() {
     assert_eq!(s.redeems_of(&t).len(), 1);
 }
 
+/// A wait that ends exactly at a time limit ends the job there: nothing
+/// is asked or fetched at the limit.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_asked_once_time_is_up() {
+    let s = setup().await;
+    // Preparing from the start, every 2 seconds: asked at 0, 2, ..., 598
+    // seconds; the wait after the last one ends at the ten minutes.
+    let t = ticket(90);
+    s.redeemer.answer(&t, MockAnswer::Preparing(secs(2)));
+    let (ended, _) = settle(&s.app, &submit(&s.app, &t).await).await;
+    assert_eq!(ended["code"], "download_failed", "{ended}");
+    assert_eq!(ended["stage"], "preparing", "{ended}");
+    assert_eq!(s.redeems_of(&t).len(), 300, "asked at the limit");
+
+    // A temporary failure 2 seconds before the five minutes run out: the
+    // retry would come at the limit, so the failure ends the job.
+    let t = ticket(91);
+    s.redeemer.answer(
+        &t,
+        MockAnswer::After(
+            secs(298),
+            Box::new(MockAnswer::Fail(RedeemFailure::Unavailable)),
+        ),
+    );
+    let (ended, _) = settle(&s.app, &submit(&s.app, &t).await).await;
+    assert_eq!(ended["code"], "download_failed", "{ended}");
+    assert_eq!(
+        ended["message"],
+        RedeemFailure::Unavailable.message(),
+        "{ended}"
+    );
+    assert_eq!(s.redeems_of(&t).len(), 1, "asked at the limit");
+}
+
+/// The download over a real socket: a connection that drops is fetched
+/// again, a 429 waits the 1 to 10 seconds of `Retry-After` the CDN names,
+/// and a 403 is fetched once.
+#[tokio::test(start_paused = true)]
+async fn the_cdn_is_fetched_again_after_temporary_failures() {
+    let s = setup().await;
+    // Dropped twice, then downloaded.
+    let t = ticket(92);
+    s.redeemer
+        .answer(&t, MockAnswer::Url(s.fx.cdn_url("/broken.glb")));
+    let (job, _) = settle(&s.app, &submit(&s.app, &t).await).await;
+    assert_eq!(job["status"], "ok", "{job}");
+    assert_eq!(s.fx.cdn_requests_to("/broken.glb"), 3);
+
+    // Rate-limited twice for 4 seconds, then downloaded.
+    let t = ticket(93);
+    s.redeemer
+        .answer(&t, MockAnswer::Url(s.fx.cdn_url("/throttled.glb")));
+    let started = Instant::now();
+    let (job, _) = settle(&s.app, &submit(&s.app, &t).await).await;
+    let took = started.elapsed();
+    assert_eq!(job["status"], "ok", "{job}");
+    assert_eq!(s.fx.cdn_requests_to("/throttled.glb"), 3);
+    assert!(took >= secs(8) && took < secs(9), "waited {took:?}");
+
+    // Refused: fetched once, and the website may try again.
+    let t = ticket(94);
+    s.redeemer
+        .answer(&t, MockAnswer::Url(s.fx.cdn_url("/forbidden.glb")));
+    let (job, _) = settle(&s.app, &submit(&s.app, &t).await).await;
+    assert_eq!(job["code"], "download_failed", "{job}");
+    assert_eq!(job["details"], json!({"stage": "fetch"}));
+    assert_eq!(job["retryable"], true);
+    tokio::time::sleep(secs(30)).await;
+    assert_eq!(s.fx.cdn_requests_to("/forbidden.glb"), 1);
+}
+
+/// An import by URL (the management page, `meshy-dcc import --url`) fetches
+/// again after the same temporary failures, within its five minutes.
+#[tokio::test(start_paused = true)]
+async fn imports_by_url_are_fetched_again_too() {
+    let s = setup().await;
+    let by_url =
+        |path: &str| json!({"dcc_type": "blender", "url": s.fx.cdn_url(path), "format": "glb"});
+    for (path, status, fetched) in [
+        ("/flaky.glb", "ok", 3),
+        ("/broken.glb", "ok", 3),
+        ("/down.glb", "error", 3),
+        ("/missing.glb", "error", 1),
+    ] {
+        let (job, _) = settle(&s.app, &submit_body(&s.app, &by_url(path)).await).await;
+        assert_eq!(job["status"], status, "{path}: {job}");
+        if status == "error" {
+            assert_eq!(job["code"], "download_failed", "{path}");
+            assert_eq!(job["details"], json!({"stage": "fetch"}), "{path}");
+        }
+        assert_eq!(s.fx.cdn_requests_to(path), fetched, "{path}");
+    }
+
+    let started = Instant::now();
+    let (job, _) = settle(
+        &s.app,
+        &submit_body(&s.app, &by_url("/throttled.glb")).await,
+    )
+    .await;
+    let took = started.elapsed();
+    assert_eq!(job["status"], "ok", "{job}");
+    assert!(took >= secs(8) && took < secs(9), "waited {took:?}");
+    assert!(s.redeemer.redeems().is_empty());
+}
+
 /// A scripted answer of [`MeshyStub`]: status, headers, body, and how long
 /// it takes.
 #[derive(Clone)]
@@ -687,7 +799,8 @@ struct Script {
     token: Arc<Mutex<VecDeque<Answer>>>,
     /// Every redeem request: its body and when it came.
     redeems: Arc<Mutex<Vec<(Value, Instant)>>>,
-    tokens: Arc<Mutex<usize>>,
+    /// When each token request came.
+    tokens: Arc<Mutex<Vec<Instant>>>,
 }
 
 async fn respond(answer: Option<Answer>) -> axum::response::Response {
@@ -710,7 +823,7 @@ async fn redeem_route(State(script): State<Script>, body: Bytes) -> axum::respon
 }
 
 async fn token_route(State(script): State<Script>) -> axum::response::Response {
-    *script.tokens.lock() += 1;
+    script.tokens.lock().push(Instant::now());
     let answer = script.token.lock().pop_front();
     respond(answer).await
 }
@@ -822,7 +935,12 @@ impl MeshyStub {
     }
 
     fn tokens(&self) -> usize {
-        *self.script.tokens.lock()
+        self.script.tokens.lock().len()
+    }
+
+    fn token_gaps(&self) -> Vec<Duration> {
+        let tokens = self.script.tokens.lock();
+        tokens.windows(2).map(|w| w[1] - w[0]).collect()
     }
 
     fn hero(&self) -> Answer {
@@ -1044,4 +1162,49 @@ async fn download_not_allowed_is_asked_once() {
         tokio::time::sleep(secs(30)).await;
         assert_eq!(meshy.redeems().len(), 1, "{status}");
     }
+}
+
+/// A rate-limited token refresh waits the 1 to 10 seconds of `Retry-After`
+/// Meshy names, as a rate-limited redeem does.
+#[tokio::test(start_paused = true)]
+async fn a_rate_limited_refresh_waits_as_long_as_meshy_says() {
+    let meshy = MeshyStub::start().await;
+    meshy.sign_in(10);
+    let busy = with_header(text_answer(429, "busy"), "retry-after", "4");
+    meshy.token_answers([busy.clone(), busy, renewed()]);
+    meshy.redeem_answers([meshy.hero()]);
+    let job = meshy.import(95).await;
+    assert_eq!(job["status"], "ok", "{job}");
+    assert_eq!(meshy.tokens(), 3);
+    assert_gaps_within(
+        &meshy.token_gaps(),
+        &[secs(4), secs(4)],
+        SOCKET_SLACK,
+        "refresh Retry-After",
+    );
+    assert_eq!(meshy.redeems().len(), 1);
+}
+
+/// A 401 whose refresh fails for a moment: the job asks again, and the
+/// next refresh lets the redeem through.
+#[tokio::test(start_paused = true)]
+async fn a_401_whose_refresh_fails_for_a_moment_is_asked_again() {
+    let meshy = MeshyStub::start().await;
+    let expired = with_header(
+        json_answer(401, json!({})),
+        "www-authenticate",
+        "Bearer error=\"invalid_token\"",
+    );
+    meshy.redeem_answers([expired.clone(), expired, meshy.hero()]);
+    meshy.token_answers([text_answer(503, "down"), renewed()]);
+    let job = meshy.import(96).await;
+    assert_eq!(job["status"], "ok", "{job}");
+    assert_eq!(meshy.redeems().len(), 3);
+    assert_eq!(meshy.tokens(), 2);
+    assert!(
+        meshy
+            .redeems()
+            .iter()
+            .all(|(body, _)| body["ticket"] == ticket(96))
+    );
 }

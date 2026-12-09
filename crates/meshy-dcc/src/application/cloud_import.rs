@@ -26,6 +26,9 @@ use crate::domain::rest::LoadSkillRequest;
 
 const DEFAULT_IMPORT_POLL_TIMEOUT: Duration = Duration::from_secs(300);
 const IMPORT_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// How long waiting for a job stops while Meshy prepares the file: the
+/// gateway's ten minutes of preparing, and a little more.
+const MAX_PREPARING_WAIT: Duration = Duration::from_secs(630);
 const LOCAL_IMPORT_TOOL_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Input source for `meshy-dcc import`.
@@ -301,12 +304,21 @@ pub async fn submit_and_poll_gateway_import(
     };
 
     let job_url = format!("{trimmed}{GATEWAY_IMPORTS_PATH}/jobs/{job_id}");
-    let mut deadline = Instant::now() + DEFAULT_IMPORT_POLL_TIMEOUT;
+    let started = Instant::now();
     // Meshy preparing the file does not count toward the wait: the gateway
-    // gives it ten minutes of its own.
+    // gives it ten minutes of its own. A job that keeps saying `preparing`
+    // past them does not keep the CLI waiting.
+    let mut prepared = Duration::ZERO;
     let mut preparing_since: Option<Instant> = None;
     loop {
-        if preparing_since.is_none() && Instant::now() >= deadline {
+        let preparing = prepared + preparing_since.map_or(Duration::ZERO, |since| since.elapsed());
+        if preparing > MAX_PREPARING_WAIT {
+            anyhow::bail!(
+                "timed out waiting for import job '{job_id}': Meshy was still preparing the file after 10 minutes"
+            );
+        }
+        if preparing_since.is_none() && started.elapsed() >= DEFAULT_IMPORT_POLL_TIMEOUT + prepared
+        {
             anyhow::bail!("timed out waiting for import job '{job_id}'");
         }
         let poll = http
@@ -329,7 +341,7 @@ pub async fn submit_and_poll_gateway_import(
                 if job.get("stage").and_then(Value::as_str) == Some("preparing") {
                     preparing_since.get_or_insert_with(Instant::now);
                 } else if let Some(since) = preparing_since.take() {
-                    deadline += since.elapsed();
+                    prepared += since.elapsed();
                 }
                 tokio::time::sleep(IMPORT_POLL_INTERVAL).await;
             }
@@ -761,6 +773,83 @@ mod tests {
         );
         ticker.abort();
         server.abort();
+    }
+
+    /// A gateway that keeps answering `preparing`, or nearly always does,
+    /// cannot keep the CLI waiting: preparing stops the wait for about ten
+    /// minutes at most, then the CLI says Meshy was still preparing.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_never_stops_preparing_still_times_out() {
+        let ticker = tokio::spawn(async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        // `downloading` for one answer in every `every` (0: never).
+        for (name, every) in [("always preparing", 0), ("short breaks", 20)] {
+            let polls = Arc::new(AtomicUsize::new(0));
+            let app = Router::new()
+                .route(
+                    "/admin/api/imports/import",
+                    post(|| async {
+                        (
+                            StatusCode::ACCEPTED,
+                            Json(json!({"job_id": "job-9", "status": "running", "stage": "downloading"})),
+                        )
+                    }),
+                )
+                .route(
+                    "/admin/api/imports/jobs/job-9",
+                    get(move |State(polls): State<Arc<AtomicUsize>>| async move {
+                        let n = polls.fetch_add(1, Ordering::SeqCst) + 1;
+                        let stage = if every > 0 && n % every == 0 {
+                            "downloading"
+                        } else {
+                            "preparing"
+                        };
+                        Json(json!({"job_id": "job-9", "status": "running", "stage": stage}))
+                    }),
+                )
+                .with_state(polls);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let started = Instant::now();
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(3000),
+                submit_and_poll_gateway_import(
+                    &format!("http://{addr}"),
+                    GatewayImportRequest {
+                        request_id: "req-9".to_string(),
+                        dcc_type: "blender".to_string(),
+                        instance_id: None,
+                        source: GatewayImportSource::Ticket("mdt_test".to_string()),
+                        format: "glb".to_string(),
+                        name: None,
+                        conflict_policy: None,
+                        animation: None,
+                    },
+                ),
+            )
+            .await;
+            let waited = started.elapsed();
+            let error = outcome
+                .unwrap_or_else(|_| panic!("{name}: still waiting after {waited:?}"))
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("still preparing"),
+                "{name}: {error}"
+            );
+            assert!(
+                waited >= Duration::from_secs(630) && waited < Duration::from_secs(700),
+                "{name}: {waited:?}"
+            );
+            server.abort();
+        }
+        ticker.abort();
     }
 
     /// A gateway started without `MESHY_DCC_WEBAPP_IMPORT` refuses website

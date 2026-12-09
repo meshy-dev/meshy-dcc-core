@@ -101,8 +101,12 @@ pub enum AssetFetchError {
     FileTooLarge { limit_bytes: u64 },
     #[error("asset download failed: {0}")]
     DownloadFailed(String),
-    #[error("asset download failed: CDN returned HTTP {0}")]
-    CdnStatus(reqwest::StatusCode),
+    #[error("asset download failed: CDN returned HTTP {status}")]
+    CdnStatus {
+        status: reqwest::StatusCode,
+        /// For a 429, the wait its `Retry-After` names: 1 to 10 seconds.
+        retry_after: Option<Duration>,
+    },
     #[error("unsafe archive rejected: {0}")]
     UnsafeArchive(String),
     #[error("archive exceeded decompression size limit ({limit_bytes} bytes)")]
@@ -120,7 +124,7 @@ impl AssetFetchError {
             Self::InvalidUrl(_) | Self::DisallowedUrl(_) => "invalid_url",
             Self::BlockedRedirect(_) => "blocked_redirect",
             Self::FileTooLarge { .. } => "file_too_large",
-            Self::DownloadFailed(_) | Self::CdnStatus(_) => "download_failed",
+            Self::DownloadFailed(_) | Self::CdnStatus { .. } => "download_failed",
             Self::UnsafeArchive(_) => "unsafe_archive",
             Self::DecompressionBomb { .. } => "decompression_bomb",
             Self::Io(_) => "staging_io_error",
@@ -130,7 +134,7 @@ impl AssetFetchError {
 
     #[must_use]
     pub const fn is_retryable(&self) -> bool {
-        matches!(self, Self::DownloadFailed(_) | Self::CdnStatus(_))
+        matches!(self, Self::DownloadFailed(_) | Self::CdnStatus { .. })
     }
 
     /// Whether fetching the same URL again may succeed: the network failed,
@@ -139,12 +143,21 @@ impl AssetFetchError {
     pub fn is_transient(&self) -> bool {
         match self {
             Self::DownloadFailed(_) => true,
-            Self::CdnStatus(status) => {
+            Self::CdnStatus { status, .. } => {
                 status.is_server_error()
                     || *status == reqwest::StatusCode::REQUEST_TIMEOUT
                     || *status == reqwest::StatusCode::TOO_MANY_REQUESTS
             }
             _ => false,
+        }
+    }
+
+    /// The wait a rate-limited CDN named before fetching again, if any.
+    #[must_use]
+    pub const fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::CdnStatus { retry_after, .. } => *retry_after,
+            _ => None,
         }
     }
 }
@@ -531,7 +544,14 @@ impl AssetFetcher {
         }
 
         if !response.status().is_success() {
-            return Err(AssetFetchError::CdnStatus(response.status()));
+            let status = response.status();
+            let retry_after = (status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+                .then(|| crate::short_retry_after(response.headers()))
+                .flatten();
+            return Err(AssetFetchError::CdnStatus {
+                status,
+                retry_after,
+            });
         }
 
         if let Some(content_len) = response.content_length()
@@ -1014,7 +1034,10 @@ mod tests {
             (StatusCode::NOT_FOUND, false),
             (StatusCode::GONE, false),
         ] {
-            let error = AssetFetchError::CdnStatus(status);
+            let error = AssetFetchError::CdnStatus {
+                status,
+                retry_after: None,
+            };
             assert_eq!(error.is_transient(), transient, "{status}");
             assert!(error.is_retryable(), "{status}");
             assert_eq!(error.error_code(), "download_failed");

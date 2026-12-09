@@ -298,12 +298,51 @@ impl TicketClock {
     }
 }
 
-/// Sleep `wait`, unless `deadline` comes first. Returns whether the wait
-/// ended before the deadline.
+/// Sleep `wait`, unless `deadline` comes first. Returns whether there is
+/// time left after the wait: a wait that reaches the deadline sleeps until
+/// it and returns `false`, so nothing more is asked or fetched at the limit.
 async fn sleep_within(deadline: Instant, wait: Duration) -> bool {
-    tokio::time::timeout_at(deadline, tokio::time::sleep(wait))
-        .await
-        .is_ok()
+    let wake = Instant::now() + wait;
+    if wake >= deadline {
+        tokio::time::sleep_until(deadline).await;
+        return false;
+    }
+    tokio::time::sleep_until(wake).await;
+    Instant::now() < deadline
+}
+
+/// The retries of a job's redeem and download after temporary failures:
+/// [`RETRY_WAITS`], shared by both.
+struct Retries(std::array::IntoIter<Duration, 2>);
+
+impl Retries {
+    fn new() -> Self {
+        Self(RETRY_WAITS.into_iter())
+    }
+
+    /// After a temporary `failure` in `step`, wait to try again: the wait
+    /// the failure named, otherwise the next of [`RETRY_WAITS`]. The failure
+    /// ends the job when no retry is left or `deadline` comes first.
+    async fn wait(
+        &mut self,
+        step: &str,
+        failure: JobFailure,
+        retry_after: Option<Duration>,
+        deadline: Instant,
+    ) -> Result<(), JobFailure> {
+        let Some(wait) = self.0.next() else {
+            return Err(failure);
+        };
+        if !sleep_within(deadline, retry_after.unwrap_or(wait)).await {
+            return Err(failure);
+        }
+        tracing::info!(
+            step,
+            code = %failure.code,
+            "temporary import download failure; trying again"
+        );
+        Ok(())
+    }
 }
 
 /// How a failed download ends the job.
@@ -610,6 +649,31 @@ impl ImportJobStore {
         });
     }
 
+    /// End running job `job_id` whose work stopped without ending it. Once
+    /// the job is importing, the import call may have reached the scene, so
+    /// its outcome is unknown and its staged files stay.
+    fn abandon(&self, job_id: &str) {
+        self.with(|jobs, removed| {
+            let Some(job) = jobs
+                .jobs
+                .get_mut(job_id)
+                .filter(|job| job.status == JobStatus::Running)
+            else {
+                return;
+            };
+            let failure = if job.stage == "importing" {
+                JobFailure::new(
+                    "outcome_unknown",
+                    "the import stopped before its outcome was known; check the scene before sending it again",
+                )
+            } else {
+                JobFailure::new("internal_error", "the import stopped unexpectedly")
+            };
+            tracing::warn!(code = %failure.code, "an import stopped without ending its job");
+            removed.extend(job.fail(failure));
+        });
+    }
+
     /// The formats every redeem of running job `job_id` sends: `declared` (at
     /// most [`MAX_REDEEM_FORMATS`] of them) the first time, the same list
     /// from then on.
@@ -810,6 +874,29 @@ impl Launches {
     }
 }
 
+/// Ends its job if the job's work stops before it is done: a panic, or its
+/// task dropped half way (the runtime shutting down).
+struct JobGuard {
+    jobs: ImportJobStore,
+    job_id: String,
+    done: bool,
+}
+
+impl JobGuard {
+    /// The work is done: leave the job as it is.
+    fn done(mut self) {
+        self.done = true;
+    }
+}
+
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        if !self.done {
+            self.jobs.abandon(&self.job_id);
+        }
+    }
+}
+
 /// What a job's background work needs.
 #[derive(Clone)]
 pub(crate) struct JobContext {
@@ -821,11 +908,27 @@ pub(crate) struct JobContext {
 }
 
 impl JobContext {
+    /// Run `work`, the background work of job `job_id`. Work that stops
+    /// before it is done ends the job if it left it running. Work that is
+    /// done has ended the job or left it waiting for the user, and a job
+    /// resolved since may run again in other work.
+    fn spawn_job(&self, job_id: String, work: impl Future<Output = ()> + Send + 'static) {
+        let guard = JobGuard {
+            jobs: self.jobs.clone(),
+            job_id,
+            done: false,
+        };
+        tokio::spawn(async move {
+            work.await;
+            guard.done();
+        });
+    }
+
     /// Import into `target`, a live instance picked by the request. A target
     /// that has not declared yet is waited for first.
     pub(crate) fn spawn_import(&self, job_id: String, target: ImportTarget) {
         let ctx = self.clone();
-        tokio::spawn(async move {
+        self.spawn_job(job_id.clone(), async move {
             let Some(job) = ctx.jobs.get(&job_id) else {
                 return;
             };
@@ -853,7 +956,7 @@ impl JobContext {
         let request = job.request;
         let launch = self.launches.join(&request.dcc_type);
         let ctx = self.clone();
-        tokio::spawn(async move {
+        self.spawn_job(job_id.clone(), async move {
             let instance_id = match ctx
                 .launches
                 .launch(launch, ctx.host.as_ref(), &request.dcc_type)
@@ -991,12 +1094,16 @@ impl JobContext {
                     job.animation = request.animation;
                 });
                 let deadline = Instant::now() + DOWNLOAD_TIMEOUT;
-                let fetch = self.fetch(url, format, &request, &contract);
-                match tokio::time::timeout_at(deadline, fetch).await {
-                    Ok(Ok(staged)) => Ok((staged, request.animation)),
-                    Ok(Err(error)) => Err(fetch_failure(&error)),
-                    Err(_) => Err(download_timed_out("fetch")),
-                }
+                self.fetch_with_retries(
+                    url,
+                    format,
+                    &request,
+                    &contract,
+                    deadline,
+                    &mut Retries::new(),
+                )
+                .await
+                .map(|staged| (staged, request.animation))
             }
             AssetSource::Ticket(ticket) => {
                 let downloaded = self
@@ -1047,6 +1154,40 @@ impl JobContext {
             .await
     }
 
+    /// Download and stage `url` in `format` for `request`, fetching it
+    /// again after a temporary failure (the network, or a CDN server error,
+    /// timeout or rate limit) while `retries` last and before `deadline`.
+    async fn fetch_with_retries(
+        &self,
+        url: &str,
+        format: &str,
+        request: &ValidatedImportRequest,
+        contract: &ImportContract,
+        deadline: Instant,
+        retries: &mut Retries,
+    ) -> Result<StagedAsset, JobFailure> {
+        loop {
+            let fetch = self.fetch(url, format, request, contract);
+            let error = match tokio::time::timeout_at(deadline, fetch).await {
+                Ok(Ok(staged)) => return Ok(staged),
+                Ok(Err(error)) => error,
+                Err(_) => return Err(download_timed_out("fetch")),
+            };
+            // The CDN or the download rules refused the file.
+            if !error.is_transient() {
+                return Err(fetch_failure(&error));
+            }
+            retries
+                .wait(
+                    "fetch",
+                    fetch_failure(&error),
+                    error.retry_after(),
+                    deadline,
+                )
+                .await?;
+        }
+    }
+
     /// Redeem the ticket and download its file. While Meshy prepares the
     /// file the job is in the `preparing` stage and asks again after the
     /// wait Meshy names. A temporary failure of the redeem or the download
@@ -1069,84 +1210,64 @@ impl JobContext {
         };
         let formats = self.jobs.redeem_formats(job_id, &contract.formats);
         let mut clock = TicketClock::new(Instant::now());
-        let mut retry_waits = RETRY_WAITS.into_iter();
-        let mut redeemed: Option<RedeemedAsset> = None;
-        loop {
-            let (failure, retry_after) = match &redeemed {
-                None => {
-                    // An ended job holds no ticket: it asks nothing more.
-                    // Asking again with the same ticket is safe: Meshy
-                    // charges a ticket once, when it first hands over the
-                    // file.
-                    let Some(raw) = ticket.peek() else {
-                        return Err(JobFailure::new(
-                            "internal_error",
-                            "the import ticket was already used",
-                        ));
-                    };
-                    let answer =
-                        tokio::time::timeout_at(clock.deadline(), redeemer.redeem(&raw, &formats))
-                            .await;
-                    drop(raw);
-                    match answer {
-                        Err(_) => return Err(clock.timed_out("redeem")),
-                        Ok(Ok(RedeemAnswer::Preparing { retry_after })) => {
-                            if clock.preparing(Instant::now()) {
-                                self.jobs.update(job_id, |job| {
-                                    job.stage = "preparing".to_string();
-                                });
-                            }
-                            if !sleep_within(clock.deadline(), retry_after).await {
-                                return Err(clock.timed_out("redeem"));
-                            }
-                            continue;
-                        }
-                        Ok(Ok(RedeemAnswer::Ready(asset))) => {
-                            clock.ready(Instant::now());
-                            drop(ticket.take());
-                            self.jobs.update(job_id, |job| {
-                                job.stage = "downloading".to_string();
-                            });
-                            let asset = redeemed_for(asset, &formats, target, contract)?;
-                            self.jobs.update(job_id, |job| {
-                                job.format = Some(asset.format.clone());
-                                job.animation = Some(asset.animation);
-                            });
-                            redeemed = Some(asset);
-                            continue;
-                        }
-                        Ok(Err(failure)) if failure.is_temporary() => {
-                            let retry_after = failure.retry_after();
-                            (JobFailure::redeem(failure, &formats), retry_after)
-                        }
-                        Ok(Err(failure)) => return Err(JobFailure::redeem(failure, &formats)),
+        let mut retries = Retries::new();
+        let asset = loop {
+            // An ended job holds no ticket: it asks nothing more. Asking
+            // again with the same ticket is safe: Meshy charges a ticket
+            // once, when it first hands over the file.
+            let Some(raw) = ticket.peek() else {
+                return Err(JobFailure::new(
+                    "internal_error",
+                    "the import ticket was already used",
+                ));
+            };
+            let answer =
+                tokio::time::timeout_at(clock.deadline(), redeemer.redeem(&raw, &formats)).await;
+            drop(raw);
+            match answer {
+                Err(_) => return Err(clock.timed_out("redeem")),
+                Ok(Ok(RedeemAnswer::Preparing { retry_after })) => {
+                    if clock.preparing(Instant::now()) {
+                        self.jobs.update(job_id, |job| {
+                            job.stage = "preparing".to_string();
+                        });
+                    }
+                    if !sleep_within(clock.deadline(), retry_after).await {
+                        return Err(clock.timed_out("redeem"));
                     }
                 }
-                Some(asset) => {
-                    let fetch = self.fetch(&asset.url, &asset.format, request, contract);
-                    match tokio::time::timeout_at(clock.deadline(), fetch).await {
-                        Ok(Ok(staged)) => return Ok((staged, asset.animation)),
-                        // The network, or a CDN server error.
-                        Ok(Err(error)) if error.is_transient() => (fetch_failure(&error), None),
-                        // The CDN or the download rules refused the file.
-                        Ok(Err(error)) => return Err(fetch_failure(&error)),
-                        Err(_) => return Err(clock.timed_out("fetch")),
-                    }
+                Ok(Ok(RedeemAnswer::Ready(asset))) => break asset,
+                Ok(Err(failure)) if failure.is_temporary() => {
+                    let retry_after = failure.retry_after();
+                    let failure = JobFailure::redeem(failure, &formats);
+                    retries
+                        .wait("redeem", failure, retry_after, clock.deadline())
+                        .await?;
                 }
-            };
-            let Some(wait) = retry_waits.next() else {
-                return Err(failure);
-            };
-            tracing::info!(
-                step = if redeemed.is_some() { "fetch" } else { "redeem" },
-                code = %failure.code,
-                "temporary import download failure; trying again"
-            );
-            // Out of time before trying again: the failure ends the job.
-            if !sleep_within(clock.deadline(), retry_after.unwrap_or(wait)).await {
-                return Err(failure);
+                Ok(Err(failure)) => return Err(JobFailure::redeem(failure, &formats)),
             }
-        }
+        };
+        clock.ready(Instant::now());
+        drop(ticket.take());
+        self.jobs.update(job_id, |job| {
+            job.stage = "downloading".to_string();
+        });
+        let asset = redeemed_for(asset, &formats, target, contract)?;
+        self.jobs.update(job_id, |job| {
+            job.format = Some(asset.format.clone());
+            job.animation = Some(asset.animation);
+        });
+        let staged = self
+            .fetch_with_retries(
+                &asset.url,
+                &asset.format,
+                request,
+                contract,
+                clock.deadline(),
+                &mut retries,
+            )
+            .await?;
+        Ok((staged, asset.animation))
     }
 
     /// Resume a resolved job with its staged files.
@@ -1158,7 +1279,7 @@ impl JobContext {
         staged: StagedAsset,
     ) {
         let ctx = self.clone();
-        tokio::spawn(async move {
+        self.spawn_job(job_id.clone(), async move {
             ctx.import(&job_id, &target, &record.request, &staged, record.animation)
                 .await;
         });
@@ -1314,6 +1435,10 @@ pub(crate) fn unsupported_message(target: &ImportTarget, reason: UnsupportedReas
 mod tests {
     use std::path::Path;
 
+    use meshy_dcc_transport::discovery::types::ServiceEntry;
+
+    use super::super::host::IndexedTool;
+    use super::super::types::{InstalledDccInfo, SceneImportDeclaration};
     use super::*;
 
     fn request(n: usize) -> ValidatedImportRequest {
@@ -1338,9 +1463,8 @@ mod tests {
         jobs.jobs.insert(job.job_id.clone(), job);
     }
 
-    fn ended(n: usize, code: &str, staging_dir: Option<&Path>) -> JobRecord {
-        let mut job = JobRecord::running(&request(n), "importing");
-        job.staged = staging_dir.map(|dir| StagedAsset {
+    fn staged(dir: &Path) -> StagedAsset {
+        StagedAsset {
             staging_dir: dir.to_path_buf(),
             primary_file: dir.join("a.glb"),
             texture_dir: None,
@@ -1349,7 +1473,12 @@ mod tests {
             format: "glb".into(),
             bytes: 0,
             receipt_path: dir.join("handoff-receipt.json"),
-        });
+        }
+    }
+
+    fn ended(n: usize, code: &str, staging_dir: Option<&Path>) -> JobRecord {
+        let mut job = JobRecord::running(&request(n), "importing");
+        job.staged = staging_dir.map(staged);
         let _ = job.fail(JobFailure::new(code, "ended"));
         job
     }
@@ -1407,5 +1536,190 @@ mod tests {
             removed.is_empty(),
             "the connector may still read a fresh unknown outcome's files: {removed:?}"
         );
+    }
+
+    /// An [`ImportHost`] that panics on every call, or with `hang` never
+    /// answers one.
+    struct StoppingHost {
+        hang: bool,
+    }
+
+    impl StoppingHost {
+        async fn stop<T>(&self) -> T {
+            if self.hang {
+                std::future::pending().await
+            } else {
+                panic!("the host stopped")
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ImportHost for StoppingHost {
+        async fn live_instances(&self) -> Vec<ServiceEntry> {
+            self.stop().await
+        }
+        fn instance_status(&self, _: &ServiceEntry) -> String {
+            unreachable!()
+        }
+        fn is_safe_target(&self, _: &ServiceEntry) -> bool {
+            unreachable!()
+        }
+        fn indexed_tools(&self, _: Uuid) -> Vec<IndexedTool> {
+            unreachable!()
+        }
+        fn installed_hosts(&self) -> Vec<InstalledDccInfo> {
+            unreachable!()
+        }
+        async fn launch_host(&self, _: &str) -> Result<Option<String>, HostError> {
+            self.stop().await
+        }
+        async fn load_skill(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+            self.stop().await
+        }
+        async fn call_tool(
+            &self,
+            _: &ServiceEntry,
+            _: &str,
+            _: &str,
+            _: Value,
+            _: &str,
+            _: Duration,
+        ) -> Result<Value, HostError> {
+            self.stop().await
+        }
+    }
+
+    fn target(awaiting_declaration: bool) -> ImportTarget {
+        let contract = ImportContract {
+            formats: vec!["glb".into()],
+            accepts_animation: false,
+            max_file_size_mb: 100,
+            supports_project_open_options: false,
+        };
+        ImportTarget {
+            instance_id: "11111111-1111-4111-8111-111111111111".into(),
+            instance_short: "11111111".into(),
+            dcc_type: "blender".into(),
+            display_name: "Blender".into(),
+            host_version: None,
+            adapter_version: None,
+            status: "available".into(),
+            import_supported: true,
+            unsupported_reason: None,
+            upgrade_command: None,
+            import_contract: Some(contract.clone()),
+            declaration: Some(SceneImportDeclaration {
+                contract,
+                skill: "scene".into(),
+                tool: "import".into(),
+            }),
+            awaiting_declaration,
+            reason: None,
+        }
+    }
+
+    /// Start a job's work through each way a job starts, all on `host`:
+    /// waiting for a declaration, starting the host, and importing a resolved
+    /// job. Returns their job IDs in that order.
+    fn start_stopping_jobs(ctx: &JobContext, staging: &Path) -> [String; 3] {
+        let admit = |n: usize, stage: &str| {
+            let record = JobRecord::running(&request(n), stage);
+            let job_id = record.job_id.clone();
+            assert!(matches!(ctx.jobs.admit(record), Admission::Inserted(_)));
+            job_id
+        };
+        let waiting = admit(1, "launching_host");
+        ctx.spawn_import(waiting.clone(), target(true));
+        let launching = admit(2, "launching_host");
+        ctx.spawn_auto_launch(launching.clone());
+        let importing = admit(3, "importing");
+        ctx.jobs
+            .update(&importing, |job| job.staged = Some(staged(staging)));
+        let record = ctx.jobs.get(&importing).unwrap();
+        ctx.spawn_resume(importing.clone(), target(false), record, staged(staging));
+        [waiting, launching, importing]
+    }
+
+    fn stopping_context(hang: bool) -> JobContext {
+        JobContext {
+            jobs: ImportJobStore::new(),
+            fetcher: AssetFetcher::new(),
+            host: Arc::new(StoppingHost { hang }),
+            launches: Launches::default(),
+            redeemer: None,
+        }
+    }
+
+    /// The codes jobs `ids` ended with; `None` for one still unfinished.
+    fn end_codes(jobs: &ImportJobStore, ids: &[String]) -> Vec<Option<String>> {
+        ids.iter()
+            .map(|id| {
+                let job = jobs.get(id).unwrap();
+                (job.status == JobStatus::Error).then(|| job.code.clone().unwrap_or_default())
+            })
+            .collect()
+    }
+
+    fn stopped_codes() -> Vec<Option<String>> {
+        // Once importing, the call may have reached the scene.
+        ["internal_error", "internal_error", "outcome_unknown"]
+            .map(|code| Some(code.to_string()))
+            .to_vec()
+    }
+
+    /// A job whose work panics still ends and stops counting as work.
+    #[tokio::test]
+    async fn a_job_whose_work_panics_still_ends() {
+        let staging = tempfile::tempdir().unwrap();
+        let ctx = stopping_context(false);
+        let ids = start_stopping_jobs(&ctx, staging.path());
+        let started = Instant::now();
+        while ctx.jobs.has_unfinished() && started.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(end_codes(&ctx.jobs, &ids), stopped_codes());
+        assert!(!ctx.jobs.has_unfinished());
+        // The staged files of an unknown outcome stay for the connector.
+        assert!(ctx.jobs.get(&ids[2]).unwrap().staged.is_some());
+    }
+
+    /// A job whose work is dropped half way (the runtime shutting down) still
+    /// ends and stops counting as work.
+    #[test]
+    fn a_job_whose_work_is_dropped_still_ends() {
+        let staging = tempfile::tempdir().unwrap();
+        let ctx = stopping_context(true);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ids = runtime.block_on(async {
+            let ids = start_stopping_jobs(&ctx, staging.path());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            ids
+        });
+        assert!(ctx.jobs.has_unfinished(), "the host never answers");
+        drop(runtime);
+        assert_eq!(end_codes(&ctx.jobs, &ids), stopped_codes());
+        assert!(!ctx.jobs.has_unfinished());
+    }
+
+    /// Work that is done leaves its job alone, also one still running: a
+    /// resolved job may run again in other work by then.
+    #[tokio::test]
+    async fn work_that_is_done_leaves_its_job_alone() {
+        let ctx = stopping_context(true);
+        let record = JobRecord::running(&request(1), "importing");
+        let job_id = record.job_id.clone();
+        assert!(matches!(ctx.jobs.admit(record), Admission::Inserted(_)));
+        let (done, finished) = tokio::sync::oneshot::channel();
+        ctx.spawn_job(job_id.clone(), async move {
+            let _ = done.send(());
+        });
+        finished.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(ctx.jobs.get(&job_id).unwrap().status, JobStatus::Running);
+        assert!(ctx.jobs.has_unfinished());
     }
 }
