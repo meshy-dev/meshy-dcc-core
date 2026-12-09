@@ -40,7 +40,7 @@ use crate::gateway::account::{AccountConfig, GatewayAccount};
 use super::http::{import_cancel_routes, import_routes};
 use super::service::ImportService;
 use super::testing::{
-    BLENDER_ID, ContractFixture, MockAnswer, MockRedeemer, gateway_state, send, ticket,
+    BLENDER_ID, ContractFixture, MockAnswer, MockHook, MockRedeemer, gateway_state, send, ticket,
 };
 use super::types::AssetSource;
 use crate::gateway::state::GatewayState;
@@ -1024,6 +1024,74 @@ async fn the_five_minutes_to_download_go_on_after_a_wait_for_an_account() {
     );
 }
 
+/// The download after a wait for an account has what is left of the five
+/// minutes too: one that never ends stops the job then, at the fetch.
+#[tokio::test(start_paused = true)]
+async fn a_download_after_a_wait_for_an_account_has_what_is_left_of_the_five_minutes() {
+    let redeemer = MockRedeemer::signed_in();
+    let meshy = Meshy::scripted(redeemer.clone()).await;
+    // 100 s redeeming, the wrong account; after the new sign-in the file is
+    // ready at once, and its download never ends.
+    let slow = MockAnswer::After(
+        secs(100),
+        Box::new(MockAnswer::Fail(RedeemFailure::AccountMismatch)),
+    );
+    redeemer.script(
+        &ticket(50),
+        [slow, MockAnswer::Url(meshy.fx.cdn_url("/hang.glb"))],
+    );
+    let job_id = meshy.submit(50, "Hero").await;
+    assert_waiting(
+        &meshy.awaiting(&job_id).await,
+        "account_mismatch",
+        "the wait",
+    );
+    tokio::time::sleep(secs(8 * 60)).await;
+    redeemer.set_sign_in(signed_in("sign-in-2"));
+
+    let job = meshy.settle(&job_id).await;
+    let ended = Instant::now();
+    assert_eq!(job["code"], "download_failed", "{job}");
+    assert_eq!(job["stage"], "downloading", "{job}");
+    assert_eq!(job["details"], json!({"stage": "fetch"}), "{job}");
+    let redeems = redeemer.redeems();
+    assert_eq!(redeems.len(), 2);
+    let again = redeems[1].at;
+    assert!(
+        ended - again > secs(198) && ended - again < secs(202),
+        "the download after the sign-in had {:?}",
+        ended - again
+    );
+    assert_eq!(meshy.fx.cdn_requests_to("/hang.glb"), 1);
+}
+
+/// A wait for an account that began as the five minutes ran out leaves no
+/// time to redeem: after the new sign-in the job ends without asking Meshy
+/// again.
+#[tokio::test(start_paused = true)]
+async fn with_the_five_minutes_used_up_nothing_is_redeemed_after_a_wait() {
+    let redeemer = MockRedeemer::signed_in();
+    let meshy = Meshy::scripted(redeemer.clone()).await;
+    let at_the_limit = MockAnswer::After(
+        secs(300),
+        Box::new(MockAnswer::Fail(RedeemFailure::AccountMismatch)),
+    );
+    redeemer.script(&ticket(51), [at_the_limit, MockAnswer::Hang]);
+    let job_id = meshy.submit(51, "Hero").await;
+    assert_waiting(
+        &meshy.awaiting(&job_id).await,
+        "account_mismatch",
+        "the wait",
+    );
+    tokio::time::sleep(secs(60)).await;
+    redeemer.set_sign_in(signed_in("sign-in-2"));
+
+    let job = meshy.settle(&job_id).await;
+    assert_eq!(job["code"], "download_failed", "{job}");
+    assert_eq!(job["details"], json!({"stage": "redeem"}), "{job}");
+    assert_eq!(redeemer.redeems().len(), 1, "a redeem with no time left");
+}
+
 /// A sign-in made after the last look at the credentials, just before the
 /// ten minutes run out, is still redeemed.
 #[tokio::test(start_paused = true)]
@@ -1084,13 +1152,15 @@ async fn nothing_is_redeemed_after_the_ten_minutes() {
 // ── While Meshy prepares the file ───────────────────────────────────────────
 
 /// Meshy refusing the account while it prepares the file waits too. After a
-/// new sign-in the redeem starts over, and so do the ten minutes of
-/// preparing.
+/// new sign-in the redeem starts over, but preparing does not: Meshy has
+/// what is left of its ten minutes, which the wait does not count toward.
+/// Eight minutes of preparing leave two.
 #[tokio::test(start_paused = true)]
-async fn an_account_problem_while_preparing_waits_then_starts_over() {
-    for (name, refusal) in [
-        ("mismatch", vec![mismatch()]),
-        ("401", vec![unauthorized(), unauthorized()]),
+async fn an_account_problem_while_preparing_waits_then_prepares_on_what_is_left() {
+    for (name, refusal, ready_after) in [
+        ("mismatch", vec![mismatch()], None),
+        ("401", vec![unauthorized(), unauthorized()], None),
+        ("mismatch, then ready", vec![mismatch()], Some(50)),
     ] {
         let meshy = Meshy::start().await;
         meshy.sign_in("a", 1);
@@ -1100,30 +1170,149 @@ async fn an_account_problem_while_preparing_waits_then_starts_over() {
         meshy.token_answers([renewed("access-a2")]);
         let job_id = meshy.submit(9, "Hero").await;
         let job = meshy.awaiting(&job_id).await;
-        let issue = if name == "mismatch" {
-            "account_mismatch"
-        } else {
+        let issue = if name == "401" {
             "account_reauth_required"
+        } else {
+            "account_mismatch"
         };
         assert_waiting(&job, issue, name);
-        let first = meshy.redeems()[0].at;
         let before = meshy.redeems().len();
 
-        // Six more minutes of preparing after the new sign-in: fourteen
-        // since the first `preparing`.
+        // After the new sign-in Meshy prepares on: the file is ready after
+        // `ready_after` more answers, or never.
         meshy.script.redeem.lock().clear();
-        meshy.redeem_answers(std::iter::repeat_n(preparing(2000), 180));
-        meshy.redeem_answers([meshy.ready("/hero.glb")]);
+        match ready_after {
+            Some(answers) => {
+                meshy.redeem_answers(std::iter::repeat_n(preparing(2000), answers));
+                meshy.redeem_answers([meshy.ready("/hero.glb")]);
+            }
+            None => meshy.redeem_answers([preparing(2000)]),
+        }
         tokio::time::sleep(secs(60)).await;
         meshy.sign_in("b", 3);
         let job = meshy.settle(&job_id).await;
-        assert_eq!(job["status"], "ok", "{name}: {job}");
-        assert!(Instant::now() - first > secs(14 * 60), "{name}");
+        let ended = Instant::now();
         let redeems = meshy.redeems();
-        assert_eq!(redeems.len(), before + 181, "{name}");
-        assert!(redeems[before..].iter().all(|r| r.bearer == "access-b"));
-        assert!(redeems.iter().all(|r| r.ticket == ticket(9)));
+        assert!(
+            redeems[before..].iter().all(|r| r.bearer == "access-b"),
+            "{name}"
+        );
+        assert!(redeems.iter().all(|r| r.ticket == ticket(9)), "{name}");
+        if ready_after.is_some() {
+            assert_eq!(job["status"], "ok", "{name}: {job}");
+            assert_eq!(redeems.len(), before + 51, "{name}");
+            continue;
+        }
+        assert_eq!(job["code"], "download_failed", "{name}: {job}");
+        assert_eq!(job["stage"], "preparing", "{name}: {job}");
+        assert_eq!(job["details"], json!({"stage": "redeem"}), "{name}: {job}");
+        assert_eq!(job["retryable"], true, "{name}: {job}");
+        // About two minutes after the new sign-in, ten in all. Each round
+        // trip to the stand-in moves the test clock on a little, so the
+        // first eight minutes are measured, not assumed.
+        let before_wait = redeems[before - 1].at - redeems[0].at;
+        let after_wait = ended - redeems[before].at;
+        assert!(
+            after_wait > secs(100) && after_wait < secs(121),
+            "{name}: Meshy prepared {after_wait:?} more after the new sign-in"
+        );
+        let prepared = before_wait + after_wait;
+        assert!(
+            prepared > secs(599) && prepared < secs(602),
+            "{name}: Meshy prepared for {prepared:?} in all"
+        );
     }
+}
+
+/// A new sign-in made while the redeem Meshy refuses is under way ends the
+/// wait at once, too soon for a client to see it. Preparing still counts
+/// across both redeems: ten minutes in all.
+#[tokio::test(start_paused = true)]
+async fn preparing_counts_across_a_wait_too_short_to_see() {
+    let redeemer = MockRedeemer::signed_in();
+    let meshy = Meshy::scripted(redeemer.clone()).await;
+    let weak = Arc::downgrade(&redeemer);
+    let sign_in_meanwhile = MockHook(Arc::new(move || {
+        if let Some(redeemer) = weak.upgrade() {
+            redeemer.set_sign_in(signed_in("sign-in-2"));
+        }
+    }));
+    // Four minutes of preparing, the wrong account while the right one
+    // signs in, then Meshy prepares on.
+    redeemer.script(
+        &ticket(48),
+        std::iter::repeat_n(MockAnswer::Preparing(secs(2)), 120).chain([
+            MockAnswer::Hook(
+                sign_in_meanwhile,
+                Box::new(MockAnswer::Fail(RedeemFailure::AccountMismatch)),
+            ),
+            MockAnswer::Preparing(secs(2)),
+        ]),
+    );
+    let job_id = meshy.submit(48, "Hero").await;
+    let job = meshy.settle(&job_id).await;
+    let ended = Instant::now();
+    assert_eq!(job["code"], "download_failed", "{job}");
+    assert_eq!(job["stage"], "preparing", "{job}");
+    assert_eq!(job["details"], json!({"stage": "redeem"}), "{job}");
+    let redeems = redeemer.redeems();
+    assert!(
+        redeems[121].at - redeems[120].at < secs(1),
+        "the wait took {:?}",
+        redeems[121].at - redeems[120].at
+    );
+    let prepared = ended - redeems[0].at;
+    assert!(
+        prepared > secs(599) && prepared < secs(602),
+        "Meshy prepared for {prepared:?}"
+    );
+}
+
+/// Meshy preparing and the job waiting for an account may take turns, but
+/// preparing has ten minutes in all: the job ends once they are used up,
+/// however often it waited between.
+#[tokio::test(start_paused = true)]
+async fn preparing_and_waiting_for_an_account_in_turns_end_after_ten_minutes_of_preparing() {
+    let redeemer = MockRedeemer::signed_in();
+    let meshy = Meshy::scripted(redeemer.clone()).await;
+    // Rounds of 130 s preparing, each ending with the wrong account.
+    let mut script = Vec::new();
+    for _ in 0..6 {
+        script.extend(std::iter::repeat_n(MockAnswer::Preparing(secs(2)), 65));
+        script.push(MockAnswer::Fail(RedeemFailure::AccountMismatch));
+    }
+    script.push(MockAnswer::Hang);
+    redeemer.script(&ticket(49), script);
+    let job_id = meshy.submit(49, "Hero").await;
+    let mut waits = 0;
+    let job = loop {
+        let job = meshy.awaiting(&job_id).await;
+        if job["status"] != "running" {
+            break job;
+        }
+        waits += 1;
+        assert!(waits <= 6, "{job}");
+        tokio::time::sleep(secs(5)).await;
+        redeemer.set_sign_in(signed_in(&format!("sign-in-{}", waits + 1)));
+        meshy
+            .wait_for(&job_id, |job| job["stage"] != "awaiting_account")
+            .await;
+    };
+    let ended = Instant::now();
+    assert_eq!(job["code"], "download_failed", "{job}");
+    assert_eq!(job["stage"], "preparing", "{job}");
+    assert_eq!(job["details"], json!({"stage": "redeem"}), "{job}");
+    assert_eq!(waits, 4, "{job}");
+    // Ten minutes of preparing, apart from the waits.
+    let redeems = redeemer.redeems();
+    let waited: Duration = (0..4)
+        .map(|round| redeems[66 * round + 66].at - redeems[66 * round + 65].at)
+        .sum();
+    let prepared = ended - redeems[0].at - waited;
+    assert!(
+        prepared > secs(599) && prepared < secs(602),
+        "Meshy prepared for {prepared:?}"
+    );
 }
 
 // ── Cancelling ──────────────────────────────────────────────────────────────

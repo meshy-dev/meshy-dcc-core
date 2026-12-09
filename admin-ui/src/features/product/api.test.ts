@@ -274,10 +274,16 @@ describe('imports', () => {
   for (const [what, timeline] of [
     // Each stage has its own ten minutes.
     ['six minutes for an account, then six preparing', [[360_000, 'awaiting_account'], [720_000, 'preparing']]],
-    // Preparing starts over once the job waited for an account.
+    // Preparing counts across the job, without the wait for an account.
     [
-      'eight minutes preparing, an account, then eight preparing',
-      [[480_000, 'preparing'], [540_000, 'awaiting_account'], [1_020_000, 'preparing']],
+      'eight minutes preparing, an account, then two preparing',
+      [[480_000, 'preparing'], [540_000, 'awaiting_account'], [660_000, 'preparing']],
+    ],
+    // A wait for an account too short to see between two spells of
+    // preparing: the gateway gives them ten minutes together.
+    [
+      'two spells of preparing around a wait for an account it never saw',
+      [[400_000, 'preparing'], [400_500, 'downloading'], [600_000, 'preparing'], [610_000, 'downloading']],
     ],
     // Near every limit of the gateway: 170 s starting the app, 280 s
     // redeeming and downloading in three spells, 110 s importing; six
@@ -325,6 +331,39 @@ describe('imports', () => {
       }
     });
   }
+  it('stop waiting for a job that takes turns preparing and waiting for an account', async () => {
+    vi.useFakeTimers();
+    try {
+      const start = Date.now();
+      // 500 s preparing, 1 s waiting for an account, and again.
+      vi.stubGlobal('fetch', async () => {
+        const stage = (Date.now() - start) % 501_000 < 500_000 ? 'preparing' : 'awaiting_account';
+        return new Response(JSON.stringify({ job_id: 'job-1', request_id: 'req-1', status: 'running', stage }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      });
+      let settled: unknown;
+      const polled = pollImportJobUntilSettled('job-1').then(
+        (job) => {
+          settled = job;
+        },
+        (err: unknown) => {
+          settled = err;
+        },
+      );
+      // 500 s, then 130 s more after the moment of waiting.
+      await vi.advanceTimersByTimeAsync(625_000);
+      expect(settled).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(settled).toBeInstanceOf(Error);
+      expect((settled as Error).message).toMatch(/still preparing/);
+      await polled;
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
   it('stop waiting for an account on what the job has left of its ten minutes', async () => {
     vi.useFakeTimers();
     try {

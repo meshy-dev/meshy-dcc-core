@@ -1415,6 +1415,49 @@ test.describe('meshy-dcc ui', () => {
       expect(calls.imports).toHaveLength(1);
     });
 
+    test('a cancel answered only after the import ended leaves the card showing how it ended', async ({ page }) => {
+      const calls = await linkWaiting(page, { auth: () => signedOut });
+      let job: Record<string, unknown> = { status: 'running', stage: 'awaiting_account', account_issue: 'account_not_linked' };
+      let answerCancel = () => {};
+      const cancelAnswered = new Promise<void>((resolve) => {
+        answerCancel = resolve;
+      });
+      await page.route('**/admin/api/imports/jobs/*', (route) =>
+        route.fulfill({ json: { job_id: 'job-1', request_id: 'attempt-1', duration_ms: 5, ...job } }));
+      await page.route('**/admin/api/imports/jobs/*/cancel', async (route) => {
+        // The import starts, and fails, before the gateway's answer arrives.
+        job = {
+          status: 'error',
+          stage: 'importing',
+          code: 'import_failed',
+          message: 'Blender could not read the file.',
+          retryable: false,
+        };
+        await cancelAnswered;
+        return route.fulfill({
+          status: 409,
+          json: { status: 'error', code: 'job_not_cancellable', message: 'the import has started', retryable: false },
+        });
+      });
+      await open(page, 'home');
+      const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+      await card.getByRole('button', { name: 'Confirm & Import' }).click();
+      await expect(card).toContainText('Waiting for a Meshy account');
+
+      await card.getByRole('button', { name: 'Cancel import' }).click();
+      await expect(card).toContainText('Blender could not read the file.');
+      const answered = page.waitForResponse((response) => response.url().endsWith('/cancel'));
+      answerCancel();
+      expect((await answered).status()).toBe(409);
+      // Nothing follows the job any more: the late answer changes nothing.
+      for (let look = 0; look < 3; look += 1) {
+        await page.waitForTimeout(300);
+        expect(await card.getByRole('button', { name: 'Importing…' }).count()).toBe(0);
+        await expect(card).toContainText('Blender could not read the file.');
+      }
+      expect(calls.imports).toHaveLength(1);
+    });
+
     test('an expired ticket sends the user back to the website', async ({ page }) => {
       const calls = await linkWaiting(page, {
         auth: () => signedIn('global'),

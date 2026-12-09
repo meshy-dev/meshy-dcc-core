@@ -67,8 +67,8 @@ pub const JOB_LIMIT_WITHOUT_PREPARING: std::time::Duration = jobs::LAUNCH_START_
     .saturating_add(executor::IMPORT_CALL_BUDGET);
 
 /// How long Meshy may prepare a ticket's file, from its first `preparing`
-/// answer. A job that waited for an account redeems its ticket from the
-/// start, and has this long again.
+/// answer, in all: a job that waited for an account redeems its ticket from
+/// the start and prepares on what is left; the wait does not count.
 pub const PREPARE_LIMIT: std::time::Duration = jobs::PREPARE_TIMEOUT;
 
 /// How long a job may wait for a usable Meshy account, in all.

@@ -337,9 +337,9 @@ impl OwnLimit {
 /// the gateway gives each ten minutes of its own. Each has its own limit
 /// instead ([`MAX_PREPARING_WAIT`], [`MAX_ACCOUNT_WAIT`]), so a job that
 /// stays in one past the gateway's limit does not keep the CLI waiting. As
-/// at the gateway, the wait for an account counts across the job, and
-/// preparing counts from the start again after the job has waited for an
-/// account (a new sign-in redeems the ticket from the start).
+/// at the gateway, each counts across the job: also when a new sign-in
+/// redeems the ticket from the start, and whether or not the CLI saw the
+/// wait for an account between.
 struct JobWait {
     /// When the wait ends outside those stages; each spell of them moves it on.
     deadline: Instant,
@@ -372,9 +372,6 @@ impl JobWait {
                 OwnLimit::Preparing => self.preparing += spent,
                 OwnLimit::AwaitingAccount => self.awaiting_account += spent,
             }
-        }
-        if next == Some(OwnLimit::AwaitingAccount) {
-            self.preparing = Duration::ZERO;
         }
         self.current = next.map(|limit| (limit, now));
     }
@@ -1337,28 +1334,21 @@ mod tests {
         assert!(why.contains("Meshy account"), "{why}");
     }
 
-    /// Preparing counts from the start again once the job has waited for an
-    /// account: a new sign-in redeems the ticket from the start, and the
-    /// gateway gives Meshy ten minutes again.
+    /// Preparing counts across the job, as at the gateway: its spells add
+    /// up, also around a wait for an account, which does not count.
     #[test]
-    fn preparing_starts_over_after_a_wait_for_an_account() {
+    fn preparing_counts_across_the_job() {
         let start = Instant::now();
         let at = |secs: u64| start + Duration::from_secs(secs);
-        // Spells of preparing add up...
-        let mut wait = JobWait::new(start);
-        wait.saw(Some("preparing"), at(0));
-        wait.saw(Some("downloading"), at(480));
-        wait.saw(Some("preparing"), at(481));
-        let why = wait.over(at(481 + 151)).unwrap();
-        assert!(why.contains("still preparing"), "{why}");
-        // ...until the job waits for an account.
-        let mut wait = JobWait::new(start);
-        wait.saw(Some("preparing"), at(0));
-        wait.saw(Some("awaiting_account"), at(480));
-        wait.saw(Some("preparing"), at(540));
-        assert_eq!(wait.over(at(540 + 630)), None);
-        let why = wait.over(at(540 + 631)).unwrap();
-        assert!(why.contains("still preparing"), "{why}");
+        for between in ["downloading", "awaiting_account"] {
+            let mut wait = JobWait::new(start);
+            wait.saw(Some("preparing"), at(0));
+            wait.saw(Some(between), at(480));
+            wait.saw(Some("preparing"), at(540));
+            assert_eq!(wait.over(at(540 + 150)), None, "{between}");
+            let why = wait.over(at(540 + 151)).unwrap();
+            assert!(why.contains("still preparing"), "{between}: {why}");
+        }
     }
 
     /// The user is told why the job waits when it starts waiting, when the
@@ -1398,6 +1388,77 @@ mod tests {
             job("awaiting_account", Some("account_mismatch")),
         );
         assert!(again.unwrap().contains("another Meshy account"));
+    }
+
+    /// A gateway that takes turns answering `preparing` for minutes and
+    /// `awaiting_account` for a moment cannot keep the CLI waiting either:
+    /// the spells of preparing add up to the ten minutes.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_takes_turns_preparing_and_waiting_for_an_account_still_times_out() {
+        let ticker = tokio::spawn(async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        let started = Instant::now();
+        // 500 s preparing, 1 s waiting for an account, and again.
+        let app = Router::new()
+            .route(
+                "/admin/api/imports/import",
+                post(|| async {
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(
+                            json!({"job_id": "job-8", "status": "running", "stage": "downloading"}),
+                        ),
+                    )
+                }),
+            )
+            .route(
+                "/admin/api/imports/jobs/job-8",
+                get(move || async move {
+                    let stage = if started.elapsed().as_millis() % 501_000 < 500_000 {
+                        "preparing"
+                    } else {
+                        "awaiting_account"
+                    };
+                    Json(json!({"job_id": "job-8", "status": "running", "stage": stage}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(3000),
+            submit_and_poll_gateway_import(
+                &format!("http://{addr}"),
+                GatewayImportRequest {
+                    request_id: "req-8".to_string(),
+                    dcc_type: "blender".to_string(),
+                    instance_id: None,
+                    source: GatewayImportSource::Ticket("mdt_test".to_string()),
+                    format: "glb".to_string(),
+                    name: None,
+                    conflict_policy: None,
+                    animation: None,
+                },
+            ),
+        )
+        .await
+        .expect("still waiting")
+        .unwrap_err();
+        let waited = started.elapsed();
+        assert!(error.to_string().contains("still preparing"), "{error}");
+        // 500 s, then 130 s more after the moment of waiting.
+        assert!(
+            waited >= Duration::from_secs(631) && waited < Duration::from_secs(640),
+            "{waited:?}"
+        );
+        ticker.abort();
+        server.abort();
     }
 
     /// A gateway that keeps answering `preparing` or `awaiting_account`, or

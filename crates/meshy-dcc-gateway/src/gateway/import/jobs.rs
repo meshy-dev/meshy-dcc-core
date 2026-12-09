@@ -72,7 +72,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub(crate) const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// How long Meshy may prepare a ticket's file, from its first `preparing`
-/// answer.
+/// answer, in all: waits for an account do not count.
 pub(crate) const PREPARE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// The waits before trying a temporary redeem or download failure again: a
@@ -264,15 +264,15 @@ impl JobRecord {
 /// The time limits of redeeming a ticket and downloading its file: five
 /// minutes for both together, retries and their waits included, and ten
 /// minutes of Meshy preparing the file, counted from its first `preparing`
-/// answer. The five minutes stop while Meshy prepares and while the job
-/// waits for an account; they are the job's, also when it redeems the
-/// ticket from the start after a new sign-in. Preparing then has its ten
-/// minutes again.
+/// answer. The five minutes stop while Meshy prepares. Both are the job's:
+/// they stop while it waits for an account, and when it redeems the ticket
+/// from the start after a new sign-in they go on with what was left.
 struct TicketClock {
     /// When the five minutes run out; each spell of preparing or of waiting
     /// for an account moves it on.
     download_deadline: Instant,
-    /// When preparing runs out, once Meshy first said it is preparing.
+    /// When preparing runs out, once Meshy first said it is preparing; each
+    /// wait for an account moves it on.
     prepare_deadline: Option<Instant>,
     /// When the current spell of preparing began.
     preparing_since: Option<Instant>,
@@ -316,20 +316,24 @@ impl TicketClock {
     }
 
     /// The job waits for an account from `now`, also when Meshy was
-    /// preparing: the five minutes stop.
+    /// preparing: the five minutes and preparing stop.
     fn wait(&mut self, now: Instant) {
         self.ready(now);
         self.waiting_since = Some(now);
     }
 
     /// After a new sign-in the job redeems the ticket from the start at
-    /// `now`: the five minutes go on, and preparing has its ten minutes
-    /// again.
+    /// `now`: the five minutes and preparing go on with what was left of
+    /// them when the wait began.
     fn redeem_again(&mut self, now: Instant) {
-        if let Some(since) = self.waiting_since.take() {
-            self.download_deadline += now.saturating_duration_since(since);
+        let Some(since) = self.waiting_since.take() else {
+            return;
+        };
+        let waited = now.saturating_duration_since(since);
+        self.download_deadline += waited;
+        if let Some(deadline) = &mut self.prepare_deadline {
+            *deadline += waited;
         }
-        self.prepare_deadline = None;
     }
 
     /// How the job ends when the current stage runs out of time in `step`.
@@ -1414,8 +1418,8 @@ impl JobContext {
     /// another account), the job waits in the `awaiting_account` stage for a
     /// new sign-in, then redeems again from the start. [`AccountClock`]
     /// limits the waits to [`ACCOUNT_TIMEOUT`] in all; [`TicketClock`] keeps
-    /// the job's [`DOWNLOAD_TIMEOUT`] across them. Returns the staged files
-    /// and whether they carry animation.
+    /// the job's [`DOWNLOAD_TIMEOUT`] and [`PREPARE_TIMEOUT`] across them.
+    /// Returns the staged files and whether they carry animation.
     async fn download_ticket(
         &self,
         job_id: &str,
@@ -1527,6 +1531,10 @@ impl JobContext {
                     return Err(NotRedeemed::NoAccount { failure, seen });
                 }
                 SignIn::SignedIn { .. } | SignIn::Unreadable => {}
+            }
+            // A redeem with no time left would end at once: it is not sent.
+            if Instant::now() >= clock.deadline() {
+                return Err(clock.timed_out("redeem").into());
             }
             let answer =
                 tokio::time::timeout_at(clock.deadline(), redeemer.redeem(&raw, formats)).await;

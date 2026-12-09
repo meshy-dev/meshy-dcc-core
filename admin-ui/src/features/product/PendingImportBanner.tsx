@@ -212,15 +212,20 @@ function PendingImportCard(props: {
 
   async function cancelWaitingImport() {
     if (phase.kind !== 'awaiting_account') return;
+    const { jobId } = phase;
     setCancelling(true);
     setCancelFailed(false);
     try {
       // The poll that follows the job sees it end. An import that has
       // started meanwhile (null) cannot be cancelled: the card shows it
-      // importing until it ends.
-      const cancelled = await cancelImportJob(phase.jobId);
+      // importing until it ends, unless the poll has seen it end already.
+      const cancelled = await cancelImportJob(jobId);
       if (cancelled === null) {
-        setPhase({ kind: 'running', stage: importStageLabel('importing', t) });
+        setPhase((current) =>
+          current.kind === 'awaiting_account' && current.jobId === jobId
+            ? { kind: 'running', stage: importStageLabel('importing', t) }
+            : current,
+        );
       }
     } catch {
       // The poll goes on and shows how the job really ends; the card stays

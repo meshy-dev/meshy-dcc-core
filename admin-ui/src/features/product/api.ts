@@ -681,9 +681,9 @@ export async function pollImportJobUntilSettled(
   // Meshy preparing the file and the job waiting for a Meshy account do
   // not count toward the wait: the gateway gives each ten minutes of its
   // own. A job that stays in one past them does not keep the page waiting.
-  // As at the gateway, the wait for an account counts across the job, and
-  // preparing counts from the start again after the job has waited for an
-  // account (a new sign-in redeems the ticket from the start).
+  // As at the gateway, each counts across the job: also when a new sign-in
+  // redeems the ticket from the start, and whether or not the page saw the
+  // wait for an account between.
   let deadline = Date.now() + timeoutMs;
   const spent = new Map<string, number>();
   let current: { stage: string; since: number } | undefined;
@@ -708,9 +708,6 @@ export async function pollImportJobUntilSettled(
       if (current !== undefined) {
         deadline += seen - current.since;
         spent.set(current.stage, (spent.get(current.stage) ?? 0) + seen - current.since);
-      }
-      if (stage === 'awaiting_account') {
-        spent.delete('preparing');
       }
       current = stage === undefined ? undefined : { stage, since: seen };
     }
