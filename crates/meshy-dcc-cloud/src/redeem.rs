@@ -2,10 +2,15 @@
 //! download (`mdt_` + 43 base64url characters).
 //!
 //! Core exchanges a ticket for the signed CDN URL at
-//! `POST {issuer}/openapi/dcc/v1/import-tickets/redeem`, with the local
-//! `meshy-dcc` OAuth credentials (never `MESHY_API_KEY`). Meshy hands the URL
-//! back only when the signed-in user owns the ticket in the same region, so a
-//! ticket on its own is worth nothing.
+//! `POST {issuer}/openapi/dcc/v1/import-tickets/redeem` (or at
+//! `MESHY_DCC_REDEEM_URL`), with the local `meshy-dcc` OAuth credentials
+//! (never `MESHY_API_KEY`). Meshy hands the URL back only when the signed-in
+//! user owns the ticket in the same region, so a ticket on its own is worth
+//! nothing.
+//!
+//! The ticket names no format: the request sends the formats the target
+//! connector imports, in its order of preference, and Meshy answers with the
+//! one it chose and whether the file carries animation.
 //!
 //! Every outcome maps to one [`RedeemFailure`] with a fixed message: nothing
 //! from the server's answer or the HTTP client reaches the caller.
@@ -16,15 +21,20 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::CloudError;
+use crate::import_params::is_format;
 use crate::mcp::should_refresh_on_401;
 use crate::oauth::AuthManager;
-use crate::profile::{CloudProfile, is_loopback_url};
+use crate::profile::{CloudProfile, RedeemUrl, is_loopback_url};
 use crate::token_store::{LocalAccount, ResolvedCredential, StoredAuth, TokenStore};
 
 /// Path of the redeem endpoint under the credentials' issuer.
 pub const REDEEM_PATH: &str = "/openapi/dcc/v1/import-tickets/redeem";
+
+/// Most formats a redeem request sends.
+pub const MAX_REDEEM_FORMATS: usize = 16;
 
 /// The longest `Retry-After` a rate-limited redeem waits for, once.
 const MAX_RETRY_AFTER_SECS: u64 = 10;
@@ -41,7 +51,11 @@ pub struct RedeemedAsset {
     /// Signed download URL (valid for an hour). Still subject to the CDN
     /// allowlist and public-address checks of the downloader.
     pub url: String,
+    /// The format Meshy chose, one of those the request sent. For a zip, the
+    /// format of the model file inside.
     pub format: String,
+    /// Whether the file carries animation.
+    pub animation: bool,
     pub file_name: String,
     pub url_expires_at: String,
 }
@@ -51,14 +65,57 @@ impl fmt::Debug for RedeemedAsset {
         f.debug_struct("RedeemedAsset")
             .field("url", &"[REDACTED]")
             .field("format", &self.format)
+            .field("animation", &self.animation)
             .field("file_name", &self.file_name)
             .field("url_expires_at", &self.url_expires_at)
             .finish()
     }
 }
 
-/// Why a ticket gave no download URL.
+/// Why Meshy would not hand over the download (`download_not_allowed`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadRefusal {
+    /// This month's download quota is used up.
+    QuotaExhausted,
+    /// A paywall blocks the download.
+    Paywall,
+    /// Moderation refused the model, or it was taken down.
+    Moderation,
+    /// The model was deleted, or is no longer accessible.
+    NotFound,
+    /// Community download rate limit.
+    RateLimited,
+    /// No reason, or one this core does not know.
+    Other,
+}
+
+impl DownloadRefusal {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::QuotaExhausted => "quota_exhausted",
+            Self::Paywall => "paywall",
+            Self::Moderation => "moderation",
+            Self::NotFound => "not_found",
+            Self::RateLimited => "rate_limited",
+            Self::Other => "other",
+        }
+    }
+
+    fn from_answer(reason: Option<&Value>) -> Self {
+        match reason.and_then(Value::as_str) {
+            Some("quota_exhausted") => Self::QuotaExhausted,
+            Some("paywall") => Self::Paywall,
+            Some("moderation") => Self::Moderation,
+            Some("not_found") => Self::NotFound,
+            Some("rate_limited") => Self::RateLimited,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Why a ticket gave no download URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RedeemFailure {
     /// No usable sign-in: none, the reauth marker, a refused refresh token,
     /// or still 401 after a refresh.
@@ -67,22 +124,36 @@ pub enum RedeemFailure {
     AccountMismatch,
     /// The ticket does not exist or expired.
     TicketExpired,
+    /// The model cannot be downloaded in any of the formats the request sent.
+    NoCommonFormat {
+        /// The formats the model can be downloaded in, when Meshy said.
+        available_formats: Option<Vec<String>>,
+    },
+    /// Meshy refused the download when the ticket was redeemed: final.
+    DownloadNotAllowed {
+        reason: DownloadRefusal,
+        /// How long a rate limit still lasts, when Meshy said.
+        retry_after_ms: Option<u64>,
+    },
     /// Temporary: rate limiting, a server error, the network, or an answer
     /// that is not the agreed JSON.
     Unavailable,
-    /// Anything that retrying will not fix: a refused ticket format, a token
-    /// that is not `meshy-dcc`'s, an unexpected answer, credential file I/O.
+    /// Anything that retrying will not fix: a refused ticket or formats, a
+    /// token that is not `meshy-dcc`'s, an unexpected answer (a format that
+    /// was not asked for included), credential file I/O.
     Internal,
 }
 
 impl RedeemFailure {
     /// The job error code.
     #[must_use]
-    pub const fn code(self) -> &'static str {
+    pub const fn code(&self) -> &'static str {
         match self {
             Self::ReauthRequired => "account_reauth_required",
             Self::AccountMismatch => "account_mismatch",
             Self::TicketExpired => "ticket_expired",
+            Self::NoCommonFormat { .. } => "no_common_format",
+            Self::DownloadNotAllowed { .. } => "download_not_allowed",
             Self::Unavailable => "download_failed",
             Self::Internal => "internal_error",
         }
@@ -90,13 +161,13 @@ impl RedeemFailure {
 
     /// Whether the website may retry with a new ticket.
     #[must_use]
-    pub const fn retryable(self) -> bool {
+    pub const fn retryable(&self) -> bool {
         matches!(self, Self::TicketExpired | Self::Unavailable)
     }
 
     /// Fixed English wording for the job message.
     #[must_use]
-    pub const fn message(self) -> &'static str {
+    pub const fn message(&self) -> &'static str {
         match self {
             Self::ReauthRequired => {
                 "the Meshy account sign-in of Meshy DCC is no longer valid; connect the account again"
@@ -105,6 +176,10 @@ impl RedeemFailure {
                 "the Meshy account signed in to Meshy DCC is not the one that sent this model"
             }
             Self::TicketExpired => "the import ticket expired; send the model again",
+            Self::NoCommonFormat { .. } => {
+                "Meshy has no format of this model that the connector imports"
+            }
+            Self::DownloadNotAllowed { .. } => "Meshy does not allow downloading this model now",
             Self::Unavailable => "the Meshy service could not exchange the import ticket",
             Self::Internal => "Meshy DCC could not exchange the import ticket",
         }
@@ -115,6 +190,36 @@ impl fmt::Display for RedeemFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.message())
     }
+}
+
+/// Whether `formats` may go in a redeem request: 1 to
+/// [`MAX_REDEEM_FORMATS`] distinct lowercase formats, none of them `zip`.
+#[must_use]
+pub fn are_redeem_formats(formats: &[String]) -> bool {
+    (1..=MAX_REDEEM_FORMATS).contains(&formats.len())
+        && formats
+            .iter()
+            .enumerate()
+            .all(|(i, format)| is_redeem_format(format) && !formats[..i].contains(format))
+}
+
+fn is_redeem_format(format: &str) -> bool {
+    is_format(format) && format != "zip" && !format.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+/// The formats of a refusal's `available_formats`: its valid entries, trimmed
+/// and lowercased, without repeats, at most [`MAX_REDEEM_FORMATS`]; none when
+/// it is not a list or has no valid entry.
+fn available_formats(value: Option<&Value>) -> Option<Vec<String>> {
+    let mut formats: Vec<String> = Vec::new();
+    for format in value?.as_array()?.iter().filter_map(Value::as_str) {
+        let format = format.trim().to_ascii_lowercase();
+        if is_redeem_format(&format) && !formats.contains(&format) {
+            formats.push(format);
+        }
+    }
+    formats.truncate(MAX_REDEEM_FORMATS);
+    (!formats.is_empty()).then_some(formats)
 }
 
 /// A future returned by [`TicketRedeemer::redeem`].
@@ -128,21 +233,35 @@ pub trait TicketRedeemer: Send + Sync {
     /// refresh, no lock.
     fn local_account(&self) -> LocalAccount;
 
-    /// Exchange `ticket` for its download URL.
-    fn redeem<'a>(&'a self, ticket: &'a str) -> RedeemFuture<'a>;
+    /// Exchange `ticket` for its download URL, in one of `formats` (the
+    /// target connector's, in its order of preference).
+    fn redeem<'a>(&'a self, ticket: &'a str, formats: &'a [String]) -> RedeemFuture<'a>;
 }
 
 /// The real [`TicketRedeemer`]: redeems with the `meshy-dcc` credentials in
-/// `store`, at the issuer those credentials came from.
+/// `store`, at the issuer those credentials came from or at the
+/// [`RedeemUrl`] it was given.
 #[derive(Debug, Clone)]
 pub struct MeshyTicketRedeemer {
     store: TokenStore,
+    redeem_url: Option<RedeemUrl>,
 }
 
 impl MeshyTicketRedeemer {
     #[must_use]
     pub fn new(store: TokenStore) -> Self {
-        Self { store }
+        Self {
+            store,
+            redeem_url: None,
+        }
+    }
+
+    /// Redeem at `url` instead of the issuer's endpoint. The credentials,
+    /// and so every sign-in and refresh, stay the issuer's.
+    #[must_use]
+    pub fn with_redeem_url(mut self, url: Option<RedeemUrl>) -> Self {
+        self.redeem_url = url;
+        self
     }
 
     /// An [`AuthManager`] for the stored credentials (never an API key).
@@ -162,40 +281,80 @@ impl MeshyTicketRedeemer {
             .map_err(|_| RedeemFailure::Internal)
     }
 
-    async fn redeem_ticket(&self, ticket: &str) -> Result<RedeemedAsset, RedeemFailure> {
+    async fn redeem_ticket(
+        &self,
+        ticket: &str,
+        formats: &[String],
+    ) -> Result<RedeemedAsset, RedeemFailure> {
+        // Meshy refuses a malformed list as `invalid_formats`: never send one.
+        if !are_redeem_formats(formats) {
+            return Err(RedeemFailure::Internal);
+        }
         let auth = self.auth()?;
         let mut credential = auth.resolve_bearer_token().await.map_err(refresh_failure)?;
         let mut refreshed_after_401 = false;
         let mut waited_for_rate_limit = false;
         loop {
-            let endpoint = redeem_endpoint(&credential)?;
+            let endpoint = match &self.redeem_url {
+                Some(url) => url.as_str().to_string(),
+                None => redeem_endpoint(&credential)?,
+            };
             let resp = auth
                 .http()
                 .post(&endpoint)
                 .bearer_auth(&credential.bearer_token)
                 .header(http::header::ACCEPT, "application/json")
-                .json(&serde_json::json!({ "ticket": ticket }))
+                .json(&serde_json::json!({ "ticket": ticket, "formats": formats }))
                 .send()
                 .await
                 .map_err(|_| RedeemFailure::Unavailable)?;
             let status = resp.status();
             if status.is_success() {
                 let body = read_answer(resp).await.ok_or(RedeemFailure::Unavailable)?;
-                return serde_json::from_slice::<RedeemedAsset>(&body)
-                    .map_err(|_| RedeemFailure::Unavailable);
+                let answer = serde_json::from_slice::<Value>(&body)
+                    .map_err(|_| RedeemFailure::Unavailable)?;
+                // Only a `ready` answer hands over the file; any other is
+                // not the agreed answer, whatever else it holds.
+                if answer.get("status").and_then(Value::as_str) != Some("ready") {
+                    return Err(RedeemFailure::Unavailable);
+                }
+                let asset = serde_json::from_value::<RedeemedAsset>(answer)
+                    .map_err(|_| RedeemFailure::Unavailable)?;
+                // Meshy picks one of the formats asked for.
+                if !formats.contains(&asset.format) {
+                    return Err(RedeemFailure::Internal);
+                }
+                return Ok(asset);
+            }
+            let challenge = resp
+                .headers()
+                .get(http::header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let rate_limit_wait = retry_after_secs(resp.headers());
+            let answer = read_answer(resp)
+                .await
+                .and_then(|body| serde_json::from_slice::<Value>(&body).ok());
+            let field = |key: &str| answer.as_ref().and_then(|answer| answer.get(key));
+            let code = field("code").and_then(Value::as_str);
+            // Meshy refusing the download is final, whatever the status.
+            if code == Some("download_not_allowed") {
+                return Err(RedeemFailure::DownloadNotAllowed {
+                    reason: DownloadRefusal::from_answer(field("reason")),
+                    retry_after_ms: field("retry_after_ms")
+                        .and_then(Value::as_u64)
+                        .filter(|ms| *ms > 0),
+                });
             }
             match status.as_u16() {
                 401 => {
-                    let challenge = resp
-                        .headers()
-                        .get(http::header::WWW_AUTHENTICATE)
-                        .and_then(|v| v.to_str().ok());
-                    if refreshed_after_401 || !should_refresh_on_401(challenge) {
+                    if refreshed_after_401 || !should_refresh_on_401(challenge.as_deref()) {
                         return Err(RedeemFailure::ReauthRequired);
                     }
                     refreshed_after_401 = true;
                     // The refreshed credentials may be a new sign-in (another
-                    // account or region): their issuer is the one to ask.
+                    // account or region): their issuer is the one to ask,
+                    // unless a redeem address is configured.
                     let refreshed = auth
                         .refresh_single_flight(
                             credential.generation,
@@ -205,26 +364,23 @@ impl MeshyTicketRedeemer {
                         .map_err(refresh_failure)?;
                     credential = ResolvedCredential::from_stored(refreshed);
                 }
-                429 => {
-                    let wait = retry_after_secs(resp.headers());
-                    match wait {
-                        Some(secs) if !waited_for_rate_limit => {
-                            waited_for_rate_limit = true;
-                            tokio::time::sleep(Duration::from_secs(secs)).await;
-                        }
-                        _ => return Err(RedeemFailure::Unavailable),
+                429 => match rate_limit_wait {
+                    Some(secs) if !waited_for_rate_limit => {
+                        waited_for_rate_limit = true;
+                        tokio::time::sleep(Duration::from_secs(secs)).await;
                     }
-                }
-                400 | 403 | 404 => {
-                    let code = read_answer(resp)
-                        .await
-                        .and_then(|body| serde_json::from_slice::<ErrorBody>(&body).ok())
-                        .and_then(|body| body.code);
-                    return Err(match (status.as_u16(), code.as_deref()) {
+                    _ => return Err(RedeemFailure::Unavailable),
+                },
+                400 | 403 | 404 | 422 => {
+                    return Err(match (status.as_u16(), code) {
                         (403, Some("ticket_account_mismatch")) => RedeemFailure::AccountMismatch,
                         (404, Some("ticket_not_found")) => RedeemFailure::TicketExpired,
-                        // 400 invalid_ticket, 403 client_not_allowed and any
-                        // answer that is not the agreed one.
+                        (422, Some("no_common_format")) => RedeemFailure::NoCommonFormat {
+                            available_formats: available_formats(field("available_formats")),
+                        },
+                        // 400 invalid_ticket or invalid_formats, 403
+                        // client_not_allowed and any answer that is not the
+                        // agreed one.
                         _ => RedeemFailure::Internal,
                     });
                 }
@@ -242,21 +398,15 @@ impl TicketRedeemer for MeshyTicketRedeemer {
         self.store.local_account()
     }
 
-    fn redeem<'a>(&'a self, ticket: &'a str) -> RedeemFuture<'a> {
+    fn redeem<'a>(&'a self, ticket: &'a str, formats: &'a [String]) -> RedeemFuture<'a> {
         Box::pin(async move {
-            let outcome = self.redeem_ticket(ticket).await;
+            let outcome = self.redeem_ticket(ticket, formats).await;
             if let Err(failure) = &outcome {
                 tracing::info!(code = failure.code(), "import ticket not redeemed");
             }
             outcome
         })
     }
-}
-
-#[derive(Deserialize)]
-struct ErrorBody {
-    #[serde(default)]
-    code: Option<String>,
 }
 
 /// The redeem endpoint of the credentials' issuer: HTTPS, or plain HTTP only

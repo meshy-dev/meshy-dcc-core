@@ -23,6 +23,8 @@ pub mod profile;
 mod proxy;
 #[cfg(feature = "asset-transfer")]
 pub mod redeem;
+#[cfg(test)]
+mod test_logs;
 #[cfg(feature = "asset-transfer")]
 pub mod textures;
 pub mod token_store;
@@ -34,8 +36,8 @@ pub use oauth::{
     validate_callback_query,
 };
 pub use profile::{
-    CDN_ALLOWED_HOSTS, CloudProfile, ENV_MCP_URL, ENV_OAUTH_ISSUER, ENV_WEB_ORIGIN, Region,
-    dcc_type_to_consumer, validate_meshy_cdn_url,
+    CDN_ALLOWED_HOSTS, CloudProfile, ENV_MCP_URL, ENV_OAUTH_ISSUER, ENV_REDEEM_URL, ENV_WEB_ORIGIN,
+    RedeemUrl, Region, dcc_type_to_consumer, validate_meshy_cdn_url,
 };
 pub use token_store::{
     AuthStatus, CredentialSource, LocalAccount, ReauthMarker, ResolvedCredential, StoredAuth,

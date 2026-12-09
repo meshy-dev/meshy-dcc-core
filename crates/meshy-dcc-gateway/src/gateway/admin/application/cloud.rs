@@ -286,7 +286,8 @@ impl PendingImportStore {
                 )
             })?;
 
-        // The ticket is opaque: the link names the format.
+        // Links still name a format. A ticket import does not use it: Meshy
+        // picks the format when the ticket is redeemed.
         let format = body
             .format
             .as_deref()

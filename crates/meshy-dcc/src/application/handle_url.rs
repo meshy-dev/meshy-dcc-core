@@ -188,7 +188,8 @@ fn parse_import_params(params: &BTreeMap<String, String>) -> anyhow::Result<Impo
         })?,
     };
 
-    // The ticket says nothing about the file type, so the link must.
+    // Links still name a format. A ticket import does not use it: Meshy
+    // picks the format when the ticket is redeemed.
     let format = params
         .get("format")
         .map(|s| s.trim().to_ascii_lowercase())

@@ -58,8 +58,14 @@ pub fn ticket(n: u32) -> String {
 /// How [`MockRedeemer`] answers a ticket.
 #[derive(Debug, Clone)]
 pub enum MockAnswer {
-    /// Redeemed for this download URL.
+    /// Redeemed for this download URL, a GLB without animation.
     Url(String),
+    /// Redeemed for this download URL in `format`.
+    Asset {
+        url: String,
+        format: String,
+        animation: bool,
+    },
     Fail(RedeemFailure),
     /// Never answers.
     Hang,
@@ -67,11 +73,11 @@ pub enum MockAnswer {
 
 /// A [`TicketRedeemer`] for tests: a settable local account and a fixed
 /// answer per ticket (an unknown ticket has expired). Records every ticket
-/// it was asked to redeem.
+/// it was asked to redeem, with the formats asked for.
 pub struct MockRedeemer {
     account: parking_lot::Mutex<LocalAccount>,
     answers: parking_lot::Mutex<HashMap<String, MockAnswer>>,
-    redeemed: parking_lot::Mutex<Vec<String>>,
+    redeemed: parking_lot::Mutex<Vec<(String, Vec<String>)>>,
 }
 
 impl MockRedeemer {
@@ -99,7 +105,21 @@ impl MockRedeemer {
     /// The tickets redeemed so far, in order.
     #[must_use]
     pub fn redeemed(&self) -> Vec<String> {
-        self.redeemed.lock().clone()
+        self.redeemed
+            .lock()
+            .iter()
+            .map(|(ticket, _)| ticket.clone())
+            .collect()
+    }
+
+    /// The formats each redeem so far asked for, in order.
+    #[must_use]
+    pub fn formats_sent(&self) -> Vec<Vec<String>> {
+        self.redeemed
+            .lock()
+            .iter()
+            .map(|(_, formats)| formats.clone())
+            .collect()
     }
 }
 
@@ -108,17 +128,26 @@ impl TicketRedeemer for MockRedeemer {
         self.account.lock().clone()
     }
 
-    fn redeem<'a>(&'a self, ticket: &'a str) -> RedeemFuture<'a> {
-        self.redeemed.lock().push(ticket.to_string());
+    fn redeem<'a>(&'a self, ticket: &'a str, formats: &'a [String]) -> RedeemFuture<'a> {
+        self.redeemed
+            .lock()
+            .push((ticket.to_string(), formats.to_vec()));
         let answer = self.answers.lock().get(ticket).cloned();
+        let asset = |url: String, format: &str, animation: bool| RedeemedAsset {
+            url,
+            format: format.to_string(),
+            animation,
+            file_name: format!("model.{format}"),
+            url_expires_at: "2026-12-08T12:00:00Z".to_string(),
+        };
         Box::pin(async move {
             match answer {
-                Some(MockAnswer::Url(url)) => Ok(RedeemedAsset {
+                Some(MockAnswer::Url(url)) => Ok(asset(url, "glb", false)),
+                Some(MockAnswer::Asset {
                     url,
-                    format: "glb".to_string(),
-                    file_name: "model.glb".to_string(),
-                    url_expires_at: "2026-12-08T12:00:00Z".to_string(),
-                }),
+                    format,
+                    animation,
+                }) => Ok(asset(url, &format, animation)),
                 Some(MockAnswer::Fail(failure)) => Err(failure),
                 Some(MockAnswer::Hang) => std::future::pending().await,
                 None => Err(RedeemFailure::TicketExpired),

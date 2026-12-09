@@ -45,6 +45,7 @@ fn account_at(dir: &Path, issuer: &str) -> GatewayAccount {
         oauth_issuer_override: Some(issuer.to_string()),
         mcp_url_override: Some(format!("{issuer}/mcp")),
         disable_env_api_key: true,
+        ..Default::default()
     })
 }
 

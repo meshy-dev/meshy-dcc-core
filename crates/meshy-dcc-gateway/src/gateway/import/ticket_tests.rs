@@ -1,16 +1,27 @@
 //! Imports by ticket: validation, the account check and its place in the
-//! order of checks, idempotency by ticket, the redeem in the job and how its
+//! order of checks, idempotency by ticket, the redeem in the job (the
+//! formats it sends, the format and animation it answers with) and how its
 //! failures end the job.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::http::Method;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{Method, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::post;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 
-use meshy_dcc_cloud::LocalAccount;
-use meshy_dcc_cloud::redeem::RedeemFailure;
+use meshy_dcc_cloud::redeem::{DownloadRefusal, REDEEM_PATH, RedeemFailure};
+use meshy_dcc_cloud::{
+    LocalAccount, OAUTH_CLIENT_ID, RedeemUrl, Region, StoredCredentials, TokenStore,
+};
+
+use crate::gateway::account::{AccountConfig, GatewayAccount};
 
 use super::http::import_routes;
 use super::service::ImportService;
@@ -57,25 +68,36 @@ impl Setup {
     }
 
     async fn settled(&self, job_id: &str) -> Value {
-        for _ in 0..500 {
-            let (_, job) = send(
-                &self.app,
-                Method::GET,
-                &format!("{PREFIX}/jobs/{job_id}"),
-                None,
-            )
-            .await;
-            if job["status"] != "running" {
-                return job;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        panic!("job {job_id} did not settle");
+        settled(&self.app, job_id).await
     }
+
+    /// Submit `body`, which must be accepted, and wait for its job to end.
+    async fn import_settled(&self, body: Value) -> Value {
+        let (status, accepted) = self.import(body).await;
+        assert_eq!(status, 202, "{accepted}");
+        self.settled(accepted["job_id"].as_str().unwrap()).await
+    }
+}
+
+/// Poll job `job_id` on `app` until it leaves `running`.
+async fn settled(app: &Router, job_id: &str) -> Value {
+    for _ in 0..500 {
+        let (_, job) = send(app, Method::GET, &format!("{PREFIX}/jobs/{job_id}"), None).await;
+        if job["status"] != "running" {
+            return job;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("job {job_id} did not settle");
 }
 
 fn blender(ticket: &str) -> Value {
     json!({"dcc_type": "blender", "ticket": ticket, "format": "glb"})
+}
+
+/// The formats the Blender fixture declares, in its order.
+fn blender_formats() -> Vec<String> {
+    vec!["glb".to_string(), "fbx".to_string()]
 }
 
 #[tokio::test]
@@ -91,7 +113,10 @@ async fn a_ticket_is_redeemed_in_the_job_then_downloaded_and_imported() {
     let job_id = accepted["job_id"].as_str().unwrap();
     let job = s.settled(job_id).await;
     assert_eq!(job["status"], "ok", "{job}");
+    assert_eq!(job["format"], "glb", "{job}");
     assert_eq!(s.redeemer.redeemed(), std::slice::from_ref(&t));
+    // The redeem asks for the target connector's formats, in its order.
+    assert_eq!(s.redeemer.formats_sent(), vec![blender_formats()]);
     assert_eq!(s.fx.adapter_calls().len(), 1);
 
     // Neither the ticket nor the redeemed URL shows anywhere.
@@ -141,8 +166,13 @@ async fn ticket_and_url_rules() {
             json!({"dcc_type": "blender", "format": "glb", "ticket": ticket(1), "url": s.fx.cdn_url("/hero.glb")}),
             "invalid_payload",
         ),
+        // Without a ticket, the URL names the format.
         (
-            json!({"dcc_type": "blender", "format": "zip", "ticket": ticket(1)}),
+            json!({"dcc_type": "blender", "url": s.fx.cdn_url("/hero.glb")}),
+            "invalid_format",
+        ),
+        (
+            json!({"dcc_type": "blender", "format": "zip", "url": s.fx.cdn_url("/hero.glb")}),
             "invalid_format",
         ),
     ] {
@@ -269,12 +299,19 @@ async fn every_redeem_failure_ends_the_job_with_its_code() {
         RedeemFailure::TicketExpired,
         RedeemFailure::Unavailable,
         RedeemFailure::Internal,
+        RedeemFailure::NoCommonFormat {
+            available_formats: None,
+        },
+        RedeemFailure::DownloadNotAllowed {
+            reason: DownloadRefusal::Moderation,
+            retry_after_ms: None,
+        },
     ]
     .into_iter()
     .enumerate()
     {
         let t = ticket(10 + n as u32);
-        s.redeemer.answer(&t, MockAnswer::Fail(failure));
+        s.redeemer.answer(&t, MockAnswer::Fail(failure.clone()));
         let (status, accepted) = s.import(blender(&t)).await;
         assert_eq!(status, 202, "{accepted}");
         let job = s.settled(accepted["job_id"].as_str().unwrap()).await;
@@ -283,13 +320,215 @@ async fn every_redeem_failure_ends_the_job_with_its_code() {
         assert_eq!(job["code"], failure.code(), "{failure:?}");
         assert_eq!(job["retryable"], failure.retryable(), "{failure:?}");
         assert_eq!(job["message"], failure.message());
-        if failure == RedeemFailure::Unavailable {
-            assert_eq!(job["details"], json!({"stage": "redeem"}));
-        } else {
-            assert!(job.get("details").is_none(), "{job}");
+        assert!(job.get("format").is_none(), "{job}");
+        match failure {
+            RedeemFailure::Unavailable => {
+                assert_eq!(job["details"], json!({"stage": "redeem"}));
+            }
+            RedeemFailure::DownloadNotAllowed { .. } => {
+                assert_eq!(job["details"], json!({"reason": "moderation"}));
+            }
+            _ => assert!(job.get("details").is_none(), "{job}"),
         }
     }
     assert!(s.fx.adapter_calls().is_empty(), "nothing was imported");
+}
+
+/// A ticket's format is chosen when it is redeemed: the request needs none,
+/// and one it sends is not used.
+#[tokio::test]
+async fn a_tickets_format_is_neither_required_nor_used() {
+    let s = setup().await;
+    for (n, format) in [None, Some("zip"), Some("obj"), Some("g.lb"), Some("glb")]
+        .into_iter()
+        .enumerate()
+    {
+        let t = ticket(50 + n as u32);
+        s.redeemer.answer(
+            &t,
+            MockAnswer::Asset {
+                url: s.fx.cdn_url("/bundle.zip"),
+                format: "fbx".into(),
+                animation: false,
+            },
+        );
+        let mut body = json!({"dcc_type": "blender", "ticket": t});
+        if let Some(format) = format {
+            body["format"] = json!(format);
+        }
+        let job = s.import_settled(body).await;
+        assert_eq!(job["status"], "ok", "{format:?}: {job}");
+        assert_eq!(job["format"], "fbx", "{format:?}");
+    }
+    assert_eq!(s.redeemer.formats_sent(), vec![blender_formats(); 5]);
+}
+
+/// The job downloads, stages and imports the format Meshy chose, and
+/// reports it.
+#[tokio::test]
+async fn the_job_downloads_and_imports_the_redeemed_format() {
+    let s = setup().await;
+    let t = ticket(60);
+    s.redeemer.answer(
+        &t,
+        MockAnswer::Asset {
+            url: s.fx.cdn_url("/bundle.zip"),
+            format: "fbx".into(),
+            animation: false,
+        },
+    );
+    let job = s.import_settled(blender(&t)).await;
+    assert_eq!(job["status"], "ok", "{job}");
+    assert_eq!(job["format"], "fbx");
+    let calls = s.fx.adapter_calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let variant = &calls[0]["arguments"]["descriptor"]["variants"][0];
+    assert_eq!(variant["format"], "fbx", "{variant}");
+    assert!(
+        variant["local_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("model.fbx"),
+        "{variant}"
+    );
+}
+
+/// Meshy answering with a format that was not asked for is a fault: nothing
+/// is downloaded.
+#[tokio::test]
+async fn a_redeemed_format_that_was_not_asked_for_is_an_internal_error() {
+    let s = setup().await;
+    let t = ticket(61);
+    s.redeemer.answer(
+        &t,
+        MockAnswer::Asset {
+            url: s.fx.cdn_url("/hero.glb"),
+            format: "usdz".into(),
+            animation: false,
+        },
+    );
+    let job = s.import_settled(blender(&t)).await;
+    assert_eq!(job["code"], "internal_error", "{job}");
+    assert_eq!(job["stage"], "downloading");
+    assert_eq!(job["retryable"], false);
+    assert!(job.get("format").is_none(), "{job}");
+    assert!(s.fx.staged_dirs().is_empty(), "nothing was downloaded");
+    assert!(s.fx.adapter_calls().is_empty());
+}
+
+/// `no_common_format` carries the formats the connector imports (those the
+/// redeem sent) and the formats Meshy has.
+#[tokio::test]
+async fn no_common_format_reports_both_format_lists() {
+    let s = setup().await;
+    for (n, available) in [Some(vec!["usdz".to_string()]), None]
+        .into_iter()
+        .enumerate()
+    {
+        let t = ticket(62 + n as u32);
+        s.redeemer.answer(
+            &t,
+            MockAnswer::Fail(RedeemFailure::NoCommonFormat {
+                available_formats: available.clone(),
+            }),
+        );
+        let job = s.import_settled(blender(&t)).await;
+        assert_eq!(job["status"], "error", "{job}");
+        assert_eq!(job["code"], "no_common_format");
+        assert_eq!(job["stage"], "downloading");
+        assert_eq!(job["retryable"], false);
+        assert_eq!(job["supported_formats"], json!(["glb", "fbx"]));
+        match available {
+            Some(formats) => assert_eq!(job["available_formats"], json!(formats)),
+            None => assert!(job.get("available_formats").is_none(), "{job}"),
+        }
+        assert!(job.get("details").is_none(), "{job}");
+    }
+    assert!(s.fx.staged_dirs().is_empty());
+    assert!(s.fx.adapter_calls().is_empty());
+}
+
+/// `download_not_allowed` ends the job at once, with the reason and the
+/// rate limit's wait in `details`.
+#[tokio::test]
+async fn download_not_allowed_ends_the_job_with_its_reason() {
+    use DownloadRefusal::*;
+    let s = setup().await;
+    let cases = [
+        (QuotaExhausted, None, json!({"reason": "quota_exhausted"})),
+        (Paywall, None, json!({"reason": "paywall"})),
+        (Moderation, None, json!({"reason": "moderation"})),
+        (NotFound, None, json!({"reason": "not_found"})),
+        (
+            RateLimited,
+            Some(1500),
+            json!({"reason": "rate_limited", "retry_after_ms": 1500}),
+        ),
+        (RateLimited, None, json!({"reason": "rate_limited"})),
+        (Other, None, json!({"reason": "other"})),
+    ];
+    for (n, (reason, retry_after_ms, details)) in cases.into_iter().enumerate() {
+        let t = ticket(70 + n as u32);
+        s.redeemer.answer(
+            &t,
+            MockAnswer::Fail(RedeemFailure::DownloadNotAllowed {
+                reason,
+                retry_after_ms,
+            }),
+        );
+        let job = s.import_settled(blender(&t)).await;
+        assert_eq!(job["code"], "download_not_allowed", "{job}");
+        assert_eq!(job["stage"], "downloading");
+        assert_eq!(job["retryable"], false);
+        assert_eq!(job["details"], details, "{reason:?}");
+    }
+    assert_eq!(s.redeemer.redeemed().len(), 7, "each redeemed once");
+    assert!(s.fx.adapter_calls().is_empty());
+}
+
+/// Animation is checked against what the ticket redeems for, before the
+/// download; the request's `animation` is not used for a ticket.
+#[tokio::test]
+async fn animation_is_checked_against_the_redeemed_file() {
+    let s = setup().await;
+    // Painter does not import animation.
+    let t = ticket(80);
+    s.redeemer.answer(
+        &t,
+        MockAnswer::Asset {
+            url: s.fx.cdn_url("/hero.glb"),
+            format: "glb".into(),
+            animation: true,
+        },
+    );
+    let job = s
+        .import_settled(json!({"dcc_type": "substance3d-painter", "ticket": t, "animation": false}))
+        .await;
+    assert_eq!(job["code"], "animation_not_supported", "{job}");
+    assert_eq!(job["stage"], "downloading");
+    assert_eq!(job["retryable"], true);
+    assert!(s.fx.staged_dirs().is_empty(), "nothing was downloaded");
+    assert!(s.fx.adapter_calls().is_empty());
+
+    // Blender does: the import call says whether the file has animation.
+    for (n, animated) in [true, false].into_iter().enumerate() {
+        let t = ticket(81 + n as u32);
+        s.redeemer.answer(
+            &t,
+            MockAnswer::Asset {
+                url: s.fx.cdn_url("/hero.glb"),
+                format: "glb".into(),
+                animation: animated,
+            },
+        );
+        let job = s
+            .import_settled(json!({"dcc_type": "blender", "ticket": t, "animation": !animated}))
+            .await;
+        assert_eq!(job["status"], "ok", "{job}");
+        let calls = s.fx.adapter_calls();
+        let call = calls.last().unwrap();
+        assert_eq!(call["arguments"]["extra"]["animation"], animated, "{call}");
+    }
 }
 
 #[tokio::test]
@@ -353,7 +592,6 @@ fn requests_and_tickets_never_show_the_ticket_or_url() {
         dcc_type: "blender".into(),
         instance_id: None,
         source: AssetSource::Ticket(ImportTicket::new(t.clone())),
-        format: "glb".into(),
         name: None,
         animation: None,
         conflict_policy: ConflictPolicy::Ask,
@@ -365,8 +603,15 @@ fn requests_and_tickets_never_show_the_ticket_or_url() {
     let record = super::jobs::JobRecord::running(&request, "downloading");
     assert!(!format!("{record:?}").contains(&t));
 
-    let url = AssetSource::Url("https://assets.meshy.ai/a.glb?Signature=s3cr3t".into());
-    assert!(!format!("{url:?}").contains("s3cr3t"));
+    let url = AssetSource::Url {
+        url: "https://assets.meshy.ai/a.glb?Signature=s3cr3t".into(),
+        format: "glb".into(),
+    };
+    let shown = format!("{url:?}");
+    assert!(
+        !shown.contains("s3cr3t") && shown.contains("glb"),
+        "{shown}"
+    );
 
     // Equal by SHA-256; taken once for every clone.
     let ticket = ImportTicket::new(t.clone());
@@ -376,4 +621,200 @@ fn requests_and_tickets_never_show_the_ticket_or_url() {
     assert_eq!(clone.take(), Some(t));
     assert_eq!(ticket.take(), None);
     assert_eq!(ticket.short_hash().len(), 8);
+}
+
+/// A scripted answer: the status, the `Retry-After` seconds and the body.
+type Answer = (u16, Option<u64>, Value);
+
+/// A local stand-in for Meshy's redeem endpoint: scripted answers, and every
+/// request body it received.
+#[derive(Clone, Default)]
+struct RedeemEndpoint {
+    answers: Arc<Mutex<VecDeque<Answer>>>,
+    bodies: Arc<Mutex<Vec<Value>>>,
+}
+
+async fn redeem_route(
+    State(endpoint): State<RedeemEndpoint>,
+    body: Bytes,
+) -> axum::response::Response {
+    endpoint
+        .bodies
+        .lock()
+        .push(serde_json::from_slice(&body).unwrap_or(Value::Null));
+    let (status, retry_after, body) =
+        endpoint
+            .answers
+            .lock()
+            .pop_front()
+            .unwrap_or((500, None, json!({})));
+    let mut response = (StatusCode::from_u16(status).unwrap(), axum::Json(body)).into_response();
+    if let Some(secs) = retry_after {
+        response
+            .headers_mut()
+            .insert("retry-after", secs.to_string().parse().unwrap());
+    }
+    response
+}
+
+impl RedeemEndpoint {
+    /// Serve at a new loopback port; returns its base URL and the handle that
+    /// keeps it up.
+    async fn start(answers: Vec<Answer>) -> (Self, String, StopOnDrop) {
+        let endpoint = Self::default();
+        endpoint.answers.lock().extend(answers);
+        let app = Router::new()
+            .route(REDEEM_PATH, post(redeem_route))
+            .with_state(endpoint.clone());
+        let (port, stop) = super::testing::spawn(app).await;
+        (
+            endpoint,
+            format!("http://127.0.0.1:{port}"),
+            StopOnDrop(Some(stop)),
+        )
+    }
+
+    fn formats_sent(&self) -> Vec<Value> {
+        self.bodies
+            .lock()
+            .iter()
+            .map(|body| body["formats"].clone())
+            .collect()
+    }
+}
+
+struct StopOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        if let Some(stop) = self.0.take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+fn ready(url: &str, format: &str) -> Value {
+    json!({
+        "status": "ready",
+        "url": url,
+        "format": format,
+        "animation": false,
+        "file_name": format!("model.{format}"),
+        "url_expires_at": "2026-12-08T12:00:00Z"
+    })
+}
+
+/// The gateway account, signed in at `issuer`, redeeming at `redeem_url`
+/// when set.
+fn signed_in_account(
+    dir: &std::path::Path,
+    issuer: &str,
+    redeem_url: Option<RedeemUrl>,
+) -> GatewayAccount {
+    let now = meshy_dcc_cloud::token_store::now_unix_secs();
+    TokenStore::new(dir)
+        .save(&StoredCredentials {
+            region: Region::Global,
+            issuer: issuer.to_string(),
+            mcp_resource: format!("{issuer}/mcp"),
+            client_id: OAUTH_CLIENT_ID.to_string(),
+            access_token: "access-1".to_string(),
+            refresh_token: Some("refresh-1".to_string()),
+            token_type: "Bearer".to_string(),
+            scope: None,
+            expires_at: now + 3600,
+            generation: 1,
+            updated_at: now,
+            user_id: Some("user-1".to_string()),
+            token_endpoint: None,
+        })
+        .unwrap();
+    GatewayAccount::new(AccountConfig {
+        token_store_dir: Some(dir.to_path_buf()),
+        disable_env_api_key: true,
+        redeem_url,
+        ..AccountConfig::default()
+    })
+}
+
+/// A redeem sent again within one job sends the same body, even when the
+/// instance declares other formats meanwhile. Here the gateway's own account
+/// sends it again after a rate limit; the job store keeping a job's formats
+/// for its later redeems is tested in `jobs.rs`.
+#[tokio::test]
+async fn every_redeem_of_a_job_sends_the_formats_of_its_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let credentials = tempfile::tempdir().unwrap();
+    let gs = gateway_state(dir.path());
+    let fx = ContractFixture::start(&gs).await;
+    let (meshy, issuer, _server) = RedeemEndpoint::start(vec![
+        (429, Some(1), json!({"code": "rate_limited"})),
+        (200, None, ready(&fx.cdn_url("/hero.glb"), "glb")),
+    ])
+    .await;
+    let account = signed_in_account(credentials.path(), &issuer, None);
+    let service = fx
+        .import_service(&gs)
+        .with_ticket_redeemer(Arc::new(account));
+    let app = Router::new().nest(PREFIX, import_routes(service, PREFIX, None));
+
+    let (status, accepted) = send(
+        &app,
+        Method::POST,
+        &format!("{PREFIX}/import"),
+        Some(&json!({"dcc_type": "blender", "ticket": ticket(90)})),
+    )
+    .await;
+    assert_eq!(status, 202, "{accepted}");
+    while meshy.bodies.lock().is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The connector declares other formats while the redeem waits.
+    let mut entry = gs.registry.list_instances("blender").remove(0);
+    entry.extras.get_mut("capabilities").unwrap()["scene_import"]["formats"] = json!(["obj"]);
+    gs.registry.register(entry).unwrap();
+
+    let job = settled(&app, accepted["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "ok", "{job}");
+    assert_eq!(job["format"], "glb");
+    assert_eq!(
+        meshy.formats_sent(),
+        vec![json!(["glb", "fbx"]), json!(["glb", "fbx"])]
+    );
+    let bodies = meshy.bodies.lock().clone();
+    assert_eq!(bodies[0]["ticket"], ticket(90));
+    assert_eq!(bodies[0], bodies[1]);
+}
+
+/// With a redeem address configured, the gateway's account redeems there,
+/// with the credentials of its issuer.
+#[tokio::test]
+async fn the_gateway_account_redeems_at_the_configured_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let credentials = tempfile::tempdir().unwrap();
+    let gs = gateway_state(dir.path());
+    let fx = ContractFixture::start(&gs).await;
+    let (issuer_endpoint, issuer, _issuer_server) = RedeemEndpoint::start(Vec::new()).await;
+    let (redeem_host, redeem_base, _redeem_server) =
+        RedeemEndpoint::start(vec![(200, None, ready(&fx.cdn_url("/bundle.zip"), "fbx"))]).await;
+    let redeem_url = RedeemUrl::parse(&format!("{redeem_base}{REDEEM_PATH}"));
+    let account = signed_in_account(credentials.path(), &issuer, redeem_url);
+    let service = fx
+        .import_service(&gs)
+        .with_ticket_redeemer(Arc::new(account));
+    let app = Router::new().nest(PREFIX, import_routes(service, PREFIX, None));
+
+    let (status, accepted) = send(
+        &app,
+        Method::POST,
+        &format!("{PREFIX}/import"),
+        Some(&json!({"dcc_type": "blender", "ticket": ticket(91)})),
+    )
+    .await;
+    assert_eq!(status, 202, "{accepted}");
+    let job = settled(&app, accepted["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "ok", "{job}");
+    assert_eq!(job["format"], "fbx");
+    assert!(issuer_endpoint.bodies.lock().is_empty());
+    assert_eq!(redeem_host.formats_sent(), vec![json!(["glb", "fbx"])]);
 }

@@ -561,7 +561,14 @@ async fn website_imports_pass_archive_textures_by_channel() {
     let gs = gateway_state(dir.path());
     let fx = ContractFixture::start(&gs).await;
     let redeemer = MockRedeemer::signed_in();
-    redeemer.answer(&ticket(2), MockAnswer::Url(fx.cdn_url("/bundle.zip")));
+    redeemer.answer(
+        &ticket(2),
+        MockAnswer::Asset {
+            url: fx.cdn_url("/bundle.zip"),
+            format: "fbx".into(),
+            animation: false,
+        },
+    );
     let app = loopback_router(
         &gs,
         WebappBridge::new(true)
@@ -579,6 +586,7 @@ async fn website_imports_pass_archive_textures_by_channel() {
     assert_eq!(status, 202, "{accepted}");
     let job = settled(&app, accepted["job_id"].as_str().unwrap()).await;
     assert_eq!(job["status"], "ok", "{job}");
+    assert_eq!(job["format"], "fbx");
     let calls = fx.adapter_calls();
     assert_eq!(calls.len(), 1, "{calls:?}");
     let descriptor = &calls[0]["arguments"]["descriptor"];
@@ -830,6 +838,44 @@ async fn a_website_import_without_a_source_misses_its_ticket() {
             );
         }
     }
+}
+
+/// The website's `format` is still accepted, but a ticket's format is the
+/// one Meshy picks from the connector's when the job redeems it.
+#[tokio::test]
+async fn a_website_ticket_import_uses_the_redeemed_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let gs = gateway_state(dir.path());
+    let fx = ContractFixture::start(&gs).await;
+    let redeemer = MockRedeemer::signed_in();
+    let service = fx
+        .import_service(&gs)
+        .with_ticket_redeemer(redeemer.clone());
+    let app = loopback_router(&gs, WebappBridge::new(true).with_import_service(service));
+    for (n, format) in [None, Some("obj"), Some("glb")].into_iter().enumerate() {
+        let t = ticket(20 + n as u32);
+        redeemer.answer(
+            &t,
+            MockAnswer::Asset {
+                url: fx.cdn_url("/bundle.zip"),
+                format: "fbx".into(),
+                animation: false,
+            },
+        );
+        let mut body = json!({"dcc_type": "blender", "ticket": t});
+        if let Some(format) = format {
+            body["format"] = json!(format);
+        }
+        let (status, accepted) = send(&app, Method::POST, "/webapp/v1/import", Some(&body)).await;
+        assert_eq!(status, 202, "{format:?}: {accepted}");
+        let job = settled(&app, accepted["job_id"].as_str().unwrap()).await;
+        assert_eq!(job["status"], "ok", "{format:?}: {job}");
+        assert_eq!(job["format"], "fbx", "{format:?}");
+    }
+    assert_eq!(
+        redeemer.formats_sent(),
+        vec![vec!["glb".to_string(), "fbx".to_string()]; 3]
+    );
 }
 
 fn meshy_dcc_cloud_local_signed_out() -> meshy_dcc_cloud::LocalAccount {

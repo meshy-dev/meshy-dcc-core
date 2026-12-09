@@ -12,6 +12,9 @@ use crate::CloudError;
 pub const ENV_MCP_URL: &str = "MESHY_DCC_MCP_URL";
 /// Environment override for the OAuth 2.1 issuer base URL (primarily for testing).
 pub const ENV_OAUTH_ISSUER: &str = "MESHY_DCC_OAUTH_ISSUER";
+/// Environment override for the full import ticket redeem endpoint, which is
+/// otherwise the issuer's. Read once when the gateway starts; see [`RedeemUrl`].
+pub const ENV_REDEEM_URL: &str = "MESHY_DCC_REDEEM_URL";
 /// Environment variable adding exact HTTPS asset hostnames (comma-separated, no wildcards).
 pub const ENV_ALLOWED_ASSET_HOSTS: &str = "MESHY_DCC_ALLOWED_ASSET_HOSTS";
 /// Environment override for the region's Meshy website origin, whose
@@ -168,6 +171,82 @@ pub fn issuer_from(raw: &str) -> Option<String> {
         _ => false,
     };
     allowed.then(|| trimmed.to_string())
+}
+
+/// An import ticket redeem endpoint other than the issuer's
+/// ([`ENV_REDEEM_URL`]): HTTPS on a subdomain of `meshy.ai` or `meshy.cn`, or a
+/// test server on this computer, without userinfo, query or fragment. The
+/// redeem sends the `meshy-dcc` access token there, hence the host rule.
+///
+/// `Debug` shows the host only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RedeemUrl(Url);
+
+impl RedeemUrl {
+    /// `raw` as a redeem endpoint, when it is an allowed one.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        let url = Url::parse(trimmed).ok()?;
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return None;
+        }
+        let allowed = match url.scheme() {
+            "https" => {
+                is_loopback_url(trimmed)
+                    || matches!(url.host(), Some(url::Host::Domain(domain))
+                        if domain.ends_with(".meshy.ai") || domain.ends_with(".meshy.cn"))
+            }
+            "http" => is_loopback_url(trimmed),
+            _ => false,
+        };
+        allowed.then_some(Self(url))
+    }
+
+    /// The endpoint [`ENV_REDEEM_URL`] names, if it is an allowed one.
+    #[must_use]
+    pub fn from_env() -> Option<Self> {
+        Self::from_setting(std::env::var(ENV_REDEEM_URL).ok().as_deref())
+    }
+
+    /// The endpoint a [`ENV_REDEEM_URL`] value names. Logs the host it is
+    /// used for, or that it is ignored, never the value itself.
+    pub(crate) fn from_setting(raw: Option<&str>) -> Option<Self> {
+        let raw = raw.map(str::trim).filter(|raw| !raw.is_empty())?;
+        let parsed = Self::parse(raw);
+        match &parsed {
+            Some(url) => tracing::info!(
+                host = url.host(),
+                "{ENV_REDEEM_URL} is set: import tickets are redeemed at this host"
+            ),
+            None => tracing::warn!(
+                "{ENV_REDEEM_URL} is not an HTTPS address on a Meshy host and is ignored; \
+                 import tickets are redeemed at the issuer"
+            ),
+        }
+        parsed
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// The host, the most of the address a log shows.
+    #[must_use]
+    pub fn host(&self) -> &str {
+        self.0.host_str().unwrap_or_default()
+    }
+}
+
+impl fmt::Debug for RedeemUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("RedeemUrl").field(&self.host()).finish()
+    }
 }
 
 /// `raw` as a website origin (`scheme://host[:port]`): HTTPS, or plain HTTP
@@ -384,6 +463,82 @@ mod tests {
             "not a url",
         ] {
             assert_eq!(issuer_from(rejected), None, "{rejected}");
+        }
+    }
+
+    /// A redeem endpoint receives the `meshy-dcc` token: only HTTPS on a
+    /// Meshy subdomain, or a test server on this computer.
+    #[test]
+    fn redeem_urls_are_https_on_a_meshy_subdomain_or_loopback() {
+        const PATH: &str = "/openapi/dcc/v1/import-tickets/redeem";
+        for accepted in [
+            format!("https://redeem.example.meshy.ai{PATH}"),
+            format!(" https://REDEEM.Example.Meshy.AI{PATH} "),
+            format!("https://api.meshy.cn{PATH}"),
+            format!("https://redeem.example.meshy.ai:8443{PATH}"),
+            format!("http://127.0.0.1:5005{PATH}"),
+            format!("http://localhost:5005{PATH}"),
+            format!("http://[::1]:5005{PATH}"),
+            format!("https://127.0.0.1:5005{PATH}"),
+        ] {
+            let url = RedeemUrl::parse(&accepted).unwrap_or_else(|| panic!("{accepted}"));
+            assert!(url.as_str().ends_with(PATH), "{accepted}");
+        }
+        assert_eq!(
+            RedeemUrl::parse(&format!("https://REDEEM.Example.Meshy.AI{PATH}"))
+                .unwrap()
+                .host(),
+            "redeem.example.meshy.ai"
+        );
+        for ignored in [
+            String::new(),
+            "not a url".to_string(),
+            format!("http://redeem.example.meshy.ai{PATH}"),
+            format!("http://192.168.1.2:5005{PATH}"),
+            format!("https://example.com{PATH}"),
+            format!("https://user:secret@redeem.example.meshy.ai{PATH}"),
+            format!("https://user@redeem.example.meshy.ai{PATH}"),
+            format!("https://meshy.ai.evil.com{PATH}"),
+            format!("https://redeem.meshy.ai.evil.com{PATH}"),
+            format!("https://evilmeshy.ai{PATH}"),
+            format!("https://meshy.ai{PATH}"),
+            format!("https://redeem.example.meshy.ai.{PATH}"),
+            format!("https://redeem.example.meshy.ai{PATH}?token=1"),
+            format!("https://redeem.example.meshy.ai{PATH}#x"),
+            format!("https://10.0.0.1{PATH}"),
+            format!("ftp://redeem.example.meshy.ai{PATH}"),
+        ] {
+            assert_eq!(RedeemUrl::parse(&ignored), None, "{ignored}");
+        }
+    }
+
+    /// Neither `Debug` nor the log line of the setting shows more of the
+    /// address than its host, and an ignored value is not logged at all.
+    #[test]
+    fn a_redeem_url_shows_and_logs_only_its_host() {
+        let (logs, guard) = crate::test_logs::Logs::capture();
+        let url = RedeemUrl::from_setting(Some(
+            "https://redeem.example.meshy.ai/openapi/dcc/v1/import-tickets/redeem",
+        ))
+        .unwrap();
+        assert_eq!(
+            format!("{url:?}"),
+            r#"RedeemUrl("redeem.example.meshy.ai")"#
+        );
+        assert_eq!(
+            RedeemUrl::from_setting(Some(
+                "https://user:s3cr3t@redeem.example.meshy.ai/private-path?token=t0k3n"
+            )),
+            None
+        );
+        assert_eq!(RedeemUrl::from_setting(Some("  ")), None);
+        assert_eq!(RedeemUrl::from_setting(None), None);
+        drop(guard);
+        let logged = logs.text();
+        assert!(logged.contains("redeem.example.meshy.ai"), "{logged}");
+        assert!(logged.contains("ignored"), "{logged}");
+        for secret in ["import-tickets", "s3cr3t", "private-path", "t0k3n", "user:"] {
+            assert!(!logged.contains(secret), "{secret}: {logged}");
         }
     }
 

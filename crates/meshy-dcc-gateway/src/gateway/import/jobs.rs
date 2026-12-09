@@ -18,7 +18,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use meshy_dcc_cloud::asset::{AssetFetcher, STAGING_MARKER, StagedAsset};
-use meshy_dcc_cloud::redeem::{RedeemedAsset, TicketRedeemer};
+use meshy_dcc_cloud::redeem::{MAX_REDEEM_FORMATS, RedeemFailure, RedeemedAsset, TicketRedeemer};
 use meshy_dcc_cloud::textures::meshy_texture_channels;
 
 use super::catalog::install_command;
@@ -29,7 +29,7 @@ use super::targets::{
     Declaration, build_target, in_declaration_grace, per_project, read_declaration,
 };
 use super::types::{
-    AssetSource, ConflictPolicy, ImportAcceptedResponse, ImportTarget, JobStatus,
+    AssetSource, ConflictPolicy, ImportAcceptedResponse, ImportContract, ImportTarget, JobStatus,
     JobStatusResponse, UnsupportedReason, ValidatedImportRequest, retryable_code,
 };
 
@@ -57,14 +57,14 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// How long redeeming the ticket and downloading the asset may take together.
 pub(crate) const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// What makes two requests with one request ID the same request. Holds the
-/// ticket's SHA-256 only, never the ticket.
+/// What makes two requests with one request ID the same request: the
+/// target, and the source (a URL with its format, or the ticket's SHA-256,
+/// never the ticket).
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Fingerprint {
     dcc_type: String,
     instance_id: Option<String>,
     source: AssetSource,
-    format: String,
 }
 
 impl Fingerprint {
@@ -73,7 +73,6 @@ impl Fingerprint {
             dcc_type: request.dcc_type.clone(),
             instance_id: request.instance_id.clone(),
             source: request.source.clone(),
-            format: request.format.clone(),
         }
     }
 }
@@ -84,7 +83,6 @@ impl std::fmt::Debug for Fingerprint {
             .field("dcc_type", &self.dcc_type)
             .field("instance_id", &self.instance_id)
             .field("source", &self.source)
-            .field("format", &self.format)
             .finish()
     }
 }
@@ -101,9 +99,18 @@ pub(crate) struct JobRecord {
     pub details: Option<Value>,
     pub readback: Option<Value>,
     pub instance_id: Option<String>,
+    /// The format downloaded and imported, once the job knows it.
+    pub format: Option<String>,
+    /// Whether the file carries animation, once the job knows it.
+    pub animation: Option<bool>,
+    /// The formats every redeem of this job sends: the target's declaration
+    /// when the job first redeems. A later redeem of the job reuses them,
+    /// whatever the target declares by then.
+    pub redeem_formats: Option<Vec<String>>,
     pub retryable: Option<bool>,
     pub command: Option<String>,
     pub supported_formats: Option<Vec<String>>,
+    pub available_formats: Option<Vec<String>>,
     pub created_at: Instant,
     pub finished_at: Option<Instant>,
     /// When a `needs_action` job expires.
@@ -126,9 +133,13 @@ impl JobRecord {
             details: None,
             readback: None,
             instance_id: None,
+            format: None,
+            animation: None,
+            redeem_formats: None,
             retryable: None,
             command: None,
             supported_formats: None,
+            available_formats: None,
             created_at: Instant::now(),
             finished_at: None,
             action_deadline: None,
@@ -149,6 +160,7 @@ impl JobRecord {
             stage: self.stage.clone(),
             duration_ms: millis(end.saturating_duration_since(self.created_at)),
             instance_id: self.instance_id.clone(),
+            format: self.format.clone(),
             code: self.code.clone(),
             message: self.message.clone(),
             retryable: self.retryable,
@@ -156,6 +168,7 @@ impl JobRecord {
             readback: self.readback.clone(),
             command: self.command.clone(),
             supported_formats: self.supported_formats.clone(),
+            available_formats: self.available_formats.clone(),
         }
     }
 
@@ -187,6 +200,7 @@ impl JobRecord {
         self.readback = None;
         self.command = failure.command;
         self.supported_formats = failure.supported_formats;
+        self.available_formats = failure.available_formats;
         if let Some(stage) = failure.stage {
             self.stage = stage.to_string();
         }
@@ -235,6 +249,7 @@ pub(crate) struct JobFailure {
     pub stage: Option<&'static str>,
     pub command: Option<String>,
     pub supported_formats: Option<Vec<String>>,
+    pub available_formats: Option<Vec<String>>,
     /// Boxed: rarely set, and it keeps every `Result<_, JobFailure>` small.
     pub details: Option<Box<Value>>,
 }
@@ -248,8 +263,33 @@ impl JobFailure {
             stage: None,
             command: None,
             supported_formats: None,
+            available_formats: None,
             details: None,
         }
+    }
+
+    /// How a failed redeem ends the job. `formats` are those it sent.
+    fn redeem(failure: RedeemFailure, formats: &[String]) -> Self {
+        let mut job_failure = Self::new(failure.code(), failure.message()).download_step("redeem");
+        job_failure.retryable = Some(failure.retryable());
+        match failure {
+            RedeemFailure::NoCommonFormat { available_formats } => {
+                job_failure.supported_formats = Some(formats.to_vec());
+                job_failure.available_formats = available_formats;
+            }
+            RedeemFailure::DownloadNotAllowed {
+                reason,
+                retry_after_ms,
+            } => {
+                let mut details = serde_json::json!({ "reason": reason.as_str() });
+                if let Some(ms) = retry_after_ms {
+                    details["retry_after_ms"] = ms.into();
+                }
+                job_failure.details = Some(Box::new(details));
+            }
+            _ => {}
+        }
+        job_failure
     }
 
     /// A download failure in `step` (`redeem` or `fetch`), which the job
@@ -476,6 +516,17 @@ impl ImportJobStore {
                 removed.extend(job.fail(failure));
             }
         });
+    }
+
+    /// The formats every redeem of running job `job_id` sends: `declared` (at
+    /// most [`MAX_REDEEM_FORMATS`] of them) the first time, the same list
+    /// from then on.
+    pub(crate) fn redeem_formats(&self, job_id: &str, declared: &[String]) -> Vec<String> {
+        let first = || declared.iter().take(MAX_REDEEM_FORMATS).cloned().collect();
+        self.with(|jobs, _| match jobs.jobs.get_mut(job_id) {
+            Some(job) if job.unfinished() => job.redeem_formats.get_or_insert_with(first).clone(),
+            _ => first(),
+        })
     }
 
     /// Record the outcome of an import call on a running job.
@@ -843,30 +894,31 @@ impl JobContext {
         });
         // One deadline for the redeem and the download together.
         let deadline = Instant::now() + DOWNLOAD_TIMEOUT;
-        let url = match &request.source {
-            AssetSource::Url(url) => url.clone(),
-            AssetSource::Ticket(ticket) => match self.redeem(ticket.take(), deadline).await {
-                Ok(asset) => {
-                    // Recorded only: the request's format names the model.
-                    if !asset.format.eq_ignore_ascii_case(&request.format) {
-                        tracing::debug!(
-                            requested = %request.format,
-                            redeemed = %asset.format,
-                            "the redeemed asset names another format"
-                        );
+        let (url, format, animation) = match &request.source {
+            AssetSource::Url { url, format } => (url.clone(), format.clone(), request.animation),
+            AssetSource::Ticket(ticket) => {
+                let formats = self.jobs.redeem_formats(job_id, &contract.formats);
+                let redeemed = match self.redeem(ticket.take(), &formats, deadline).await {
+                    Ok(asset) => redeemed_for(asset, &formats, &target, &contract),
+                    Err(failure) => Err(failure),
+                };
+                match redeemed {
+                    Ok(asset) => (asset.url, asset.format, Some(asset.animation)),
+                    Err(failure) => {
+                        self.jobs.fail(job_id, failure.at("downloading"));
+                        return;
                     }
-                    asset.url
                 }
-                Err(failure) => {
-                    self.jobs.fail(job_id, failure.at("downloading"));
-                    return;
-                }
-            },
+            }
         };
+        self.jobs.update(job_id, |job| {
+            job.format = Some(format.clone());
+            job.animation = animation;
+        });
         let fetch = self.fetcher.fetch_and_stage(
             &url,
             &request.request_id,
-            &request.format,
+            &format,
             request.name.as_deref(),
             Some(contract.max_file_size_mb),
         );
@@ -895,14 +947,16 @@ impl JobContext {
             remove_dirs(&[staged.staging_dir]);
             return;
         }
-        self.import(job_id, &target, &request, &staged).await;
+        self.import(job_id, &target, &request, &staged, animation)
+            .await;
     }
 
-    /// Exchange the ticket (`None` once taken) for its download before
-    /// `deadline`. The ticket is dropped when this returns.
+    /// Exchange the ticket (`None` once taken) for its download in one of
+    /// `formats`, before `deadline`. The ticket is dropped when this returns.
     async fn redeem(
         &self,
         ticket: Option<String>,
+        formats: &[String],
         deadline: Instant,
     ) -> Result<RedeemedAsset, JobFailure> {
         let Some(ticket) = ticket else {
@@ -917,14 +971,9 @@ impl JobContext {
                 "Meshy DCC is not connected to a Meshy account",
             ));
         };
-        match tokio::time::timeout_at(deadline, redeemer.redeem(&ticket)).await {
+        match tokio::time::timeout_at(deadline, redeemer.redeem(&ticket, formats)).await {
             Ok(Ok(asset)) => Ok(asset),
-            Ok(Err(failure)) => {
-                let mut job_failure =
-                    JobFailure::new(failure.code(), failure.message()).download_step("redeem");
-                job_failure.retryable = Some(failure.retryable());
-                Err(job_failure)
-            }
+            Ok(Err(failure)) => Err(JobFailure::redeem(failure, formats)),
             Err(_) => Err(download_timed_out("redeem")),
         }
     }
@@ -934,12 +983,13 @@ impl JobContext {
         &self,
         job_id: String,
         target: ImportTarget,
-        request: ValidatedImportRequest,
+        record: JobRecord,
         staged: StagedAsset,
     ) {
         let ctx = self.clone();
         tokio::spawn(async move {
-            ctx.import(&job_id, &target, &request, &staged).await;
+            ctx.import(&job_id, &target, &record.request, &staged, record.animation)
+                .await;
         });
     }
 
@@ -949,10 +999,19 @@ impl JobContext {
         target: &ImportTarget,
         request: &ValidatedImportRequest,
         staged: &StagedAsset,
+        animation: Option<bool>,
     ) {
         // Meshy packages name their images by material channel.
         let textures = meshy_texture_channels(&staged.primary_file, &staged.texture_files);
-        let outcome = execute_import(self.host.as_ref(), target, request, staged, &textures).await;
+        let outcome = execute_import(
+            self.host.as_ref(),
+            target,
+            request,
+            staged,
+            &textures,
+            animation,
+        )
+        .await;
         let unknown =
             matches!(&outcome, ImportOutcome::Error { code, .. } if code == "outcome_unknown");
         if let Some(deadline) = self.jobs.apply(job_id, outcome) {
@@ -992,7 +1051,8 @@ impl JobContext {
 }
 
 /// Check `request` against what `target` declared. The failure carries the
-/// code, and the command or formats the user needs.
+/// code, and the command or formats the user needs. A ticket's format and
+/// animation are known, and checked, only once it is redeemed.
 // Called once per import; a refusal is the job's failure as it is.
 #[allow(clippy::result_large_err)]
 pub(crate) fn check_request(
@@ -1010,26 +1070,57 @@ pub(crate) fn check_request(
             .then(|| install_command(&target.dcc_type, per_project(host, &target.dcc_type)));
         return Err(failure);
     };
-    if !contract.formats.contains(&request.format) {
+    let AssetSource::Url { format, .. } = &request.source else {
+        return Ok(());
+    };
+    if !contract.formats.contains(format) {
         let mut failure = JobFailure::new(
             "unsupported_format",
             format!(
-                "{} imports {}, not {}",
+                "{} imports {}, not {format}",
                 target.display_name,
                 contract.formats.join(", "),
-                request.format
             ),
         );
         failure.supported_formats = Some(contract.formats.clone());
         return Err(failure);
     }
     if request.animation == Some(true) && !contract.accepts_animation {
-        return Err(JobFailure::new(
-            "animation_not_supported",
-            format!("{} does not import animation", target.display_name),
-        ));
+        return Err(animation_not_supported(target));
     }
     Ok(())
+}
+
+fn animation_not_supported(target: &ImportTarget) -> JobFailure {
+    JobFailure::new(
+        "animation_not_supported",
+        format!("{} does not import animation", target.display_name),
+    )
+}
+
+/// Check what a ticket was redeemed for against the request and `target`'s
+/// declaration, before anything is downloaded.
+// Called once per import; a refusal is the job's failure as it is.
+#[allow(clippy::result_large_err)]
+fn redeemed_for(
+    asset: RedeemedAsset,
+    formats: &[String],
+    target: &ImportTarget,
+    contract: &ImportContract,
+) -> Result<RedeemedAsset, JobFailure> {
+    if !formats.contains(&asset.format) {
+        return Err(JobFailure::new(
+            "internal_error",
+            "Meshy answered with a format that was not asked for",
+        ));
+    }
+    if asset.animation && !contract.accepts_animation {
+        let mut failure = animation_not_supported(target);
+        // Sending again once the host is running asks without animation.
+        failure.retryable = Some(true);
+        return Err(failure);
+    }
+    Ok(asset)
 }
 
 pub(crate) fn unsupported_message(target: &ImportTarget, reason: UnsupportedReason) -> String {
@@ -1059,8 +1150,10 @@ mod tests {
             request_id: format!("req-{n}"),
             dcc_type: "blender".into(),
             instance_id: None,
-            source: AssetSource::Url("https://assets.meshy.ai/a.glb".into()),
-            format: "glb".into(),
+            source: AssetSource::Url {
+                url: "https://assets.meshy.ai/a.glb".into(),
+                format: "glb".into(),
+            },
             name: None,
             animation: None,
             conflict_policy: ConflictPolicy::Ask,
@@ -1088,6 +1181,36 @@ mod tests {
         });
         let _ = job.fail(JobFailure::new(code, "ended"));
         job
+    }
+
+    /// A job's first redeem fixes the formats every later redeem sends,
+    /// whatever the target declares by then; at most 16 go.
+    #[test]
+    fn a_jobs_redeem_formats_are_those_of_its_first_redeem() {
+        let store = ImportJobStore::new();
+        let record = JobRecord::running(&request(1), "downloading");
+        let job_id = record.job_id.clone();
+        assert!(matches!(store.admit(record), Admission::Inserted(_)));
+        let declared =
+            |formats: &[&str]| -> Vec<String> { formats.iter().map(|f| f.to_string()).collect() };
+        assert_eq!(
+            store.redeem_formats(&job_id, &declared(&["fbx", "glb"])),
+            declared(&["fbx", "glb"])
+        );
+        assert_eq!(
+            store.redeem_formats(&job_id, &declared(&["obj"])),
+            declared(&["fbx", "glb"])
+        );
+        assert_eq!(
+            store.get(&job_id).unwrap().redeem_formats,
+            Some(declared(&["fbx", "glb"]))
+        );
+
+        let many: Vec<String> = (0..20).map(|n| format!("f{n}")).collect();
+        let record = JobRecord::running(&request(2), "downloading");
+        let other = record.job_id.clone();
+        assert!(matches!(store.admit(record), Admission::Inserted(_)));
+        assert_eq!(store.redeem_formats(&other, &many), many[..16].to_vec());
     }
 
     #[test]

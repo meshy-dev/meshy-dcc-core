@@ -392,7 +392,7 @@ impl ImportService {
             }) => {
                 let accepted = record.accepted();
                 self.context()
-                    .spawn_resume(record.job_id, target, record.request, staged);
+                    .spawn_resume(record.job_id.clone(), target, record, staged);
                 Ok(ResolveOutcome::Resumed(accepted))
             }
             Err(ResolveRefusal::NotFound) => Err(ImportRejection::job_not_found(job_id)),
@@ -574,19 +574,21 @@ impl ImportService {
                 )
             })?;
 
-        let format = obj
-            .get("format")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| is_format(s) && s != "zip")
-            .ok_or_else(|| {
-                bad_request(
-                    "invalid_format",
-                    "format is required and names the model format (not zip)",
-                )
-            })?;
-
         let present = |key: &str| obj.get(key).filter(|value| !value.is_null());
+        // A URL names its format. A ticket's is picked when the job redeems
+        // it, so a `format` sent with a ticket is not used.
+        let url_format = || {
+            obj.get("format")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| is_format(s) && s != "zip")
+        };
+        let invalid_format = || {
+            bad_request(
+                "invalid_format",
+                "format is required and names the model format (not zip)",
+            )
+        };
         let source = match (present("ticket"), present("url")) {
             (Some(_), Some(_)) => {
                 return Err(bad_request(
@@ -594,10 +596,15 @@ impl ImportService {
                     "send either ticket or url, not both",
                 ));
             }
-            (None, None) if self.accept_urls && !self.expect_tickets => {
-                return Err(bad_request("missing_source", "ticket or url is required"));
+            (None, None) => {
+                return Err(if url_format().is_none() {
+                    invalid_format()
+                } else if self.accept_urls && !self.expect_tickets {
+                    bad_request("missing_source", "ticket or url is required")
+                } else {
+                    bad_request("missing_ticket", "ticket is required")
+                });
             }
-            (None, None) => return Err(bad_request("missing_ticket", "ticket is required")),
             // The ticket is never echoed back.
             (Some(ticket), None) => match ticket.as_str() {
                 Some(ticket) if is_import_ticket(ticket) => {
@@ -611,6 +618,7 @@ impl ImportService {
                 }
             },
             (None, Some(url)) => {
+                let format = url_format().ok_or_else(invalid_format)?;
                 let url = url
                     .as_str()
                     .map(str::trim)
@@ -622,7 +630,10 @@ impl ImportService {
                         scrub_message(&err.to_string()),
                     ));
                 }
-                AssetSource::Url(url.to_string())
+                AssetSource::Url {
+                    url: url.to_string(),
+                    format,
+                }
             }
         };
 
@@ -726,7 +737,6 @@ impl ImportService {
                 dcc_type,
                 instance_id,
                 source,
-                format,
                 name,
                 animation,
                 conflict_policy,
