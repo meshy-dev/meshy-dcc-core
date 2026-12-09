@@ -827,6 +827,8 @@ async fn a_website_import_without_a_source_misses_its_ticket() {
                 .with_import_service(service.clone()),
         );
         for body in [
+            json!({"dcc_type": "blender"}),
+            json!({"dcc_type": "blender", "ticket": null}),
             json!({"dcc_type": "blender", "format": "glb"}),
             json!({"dcc_type": "blender", "format": "glb", "ticket": null}),
         ] {

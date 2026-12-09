@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -242,9 +243,20 @@ pub async fn spawn(router: Router) -> (u16, tokio::sync::oneshot::Sender<()>) {
     (port, tx)
 }
 
+/// Count a request to the mock CDN.
+async fn count_request(
+    axum::extract::State(count): axum::extract::State<Arc<AtomicUsize>>,
+    request: Request<Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    count.fetch_add(1, Ordering::SeqCst);
+    next.run(request).await
+}
+
 /// Mock CDN, mock adapters and the arguments the adapters received.
 pub struct ContractFixture {
     cdn_port: u16,
+    cdn_requests: Arc<AtomicUsize>,
     adapter_ports: Vec<u16>,
     staging_root: PathBuf,
     seen: Arc<parking_lot::Mutex<Vec<Value>>>,
@@ -423,6 +435,7 @@ impl ContractFixture {
     pub async fn start(gs: &GatewayState) -> Self {
         let staging = tempfile::tempdir().expect("staging dir");
         let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let cdn_requests = Arc::new(AtomicUsize::new(0));
         let zip_bytes = zip_with_textures();
         let (cdn_port, cdn_stop) = spawn(
             Router::new()
@@ -440,7 +453,11 @@ impl ContractFixture {
                 .route(
                     "/missing.glb",
                     get(|| async { axum::http::StatusCode::NOT_FOUND }),
-                ),
+                )
+                .layer(axum::middleware::from_fn_with_state(
+                    cdn_requests.clone(),
+                    count_request,
+                )),
         )
         .await;
         let (blender_port, blender_stop) =
@@ -468,6 +485,7 @@ impl ContractFixture {
 
         Self {
             cdn_port,
+            cdn_requests,
             adapter_ports: vec![blender_port, painter_port],
             staging_root: staging.path().to_path_buf(),
             seen,
@@ -490,6 +508,12 @@ impl ContractFixture {
             .unwrap_or_default();
         dirs.sort();
         dirs
+    }
+
+    /// How many requests the mock CDN received.
+    #[must_use]
+    pub fn cdn_requests(&self) -> usize {
+        self.cdn_requests.load(Ordering::SeqCst)
     }
 
     /// URL of `path` (e.g. `"/hero.glb"`) on the mock CDN.

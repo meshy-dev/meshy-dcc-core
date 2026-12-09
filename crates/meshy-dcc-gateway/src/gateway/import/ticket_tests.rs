@@ -138,6 +138,11 @@ async fn ticket_and_url_rules() {
     let s = setup().await;
     let bad = "mdt_not-a-ticket-SECRET";
     for (body, code) in [
+        (json!({"dcc_type": "blender"}), "missing_source"),
+        (
+            json!({"dcc_type": "blender", "ticket": null}),
+            "missing_source",
+        ),
         (
             json!({"dcc_type": "blender", "format": "glb"}),
             "missing_source",
@@ -380,6 +385,7 @@ async fn the_job_downloads_and_imports_the_redeemed_format() {
     let job = s.import_settled(blender(&t)).await;
     assert_eq!(job["status"], "ok", "{job}");
     assert_eq!(job["format"], "fbx");
+    assert_eq!(s.fx.cdn_requests(), 1);
     let calls = s.fx.adapter_calls();
     assert_eq!(calls.len(), 1, "{calls:?}");
     let variant = &calls[0]["arguments"]["descriptor"]["variants"][0];
@@ -412,7 +418,7 @@ async fn a_redeemed_format_that_was_not_asked_for_is_an_internal_error() {
     assert_eq!(job["stage"], "downloading");
     assert_eq!(job["retryable"], false);
     assert!(job.get("format").is_none(), "{job}");
-    assert!(s.fx.staged_dirs().is_empty(), "nothing was downloaded");
+    assert_eq!(s.fx.cdn_requests(), 0, "nothing was downloaded");
     assert!(s.fx.adapter_calls().is_empty());
 }
 
@@ -444,7 +450,7 @@ async fn no_common_format_reports_both_format_lists() {
         }
         assert!(job.get("details").is_none(), "{job}");
     }
-    assert!(s.fx.staged_dirs().is_empty());
+    assert_eq!(s.fx.cdn_requests(), 0, "nothing was downloaded");
     assert!(s.fx.adapter_calls().is_empty());
 }
 
@@ -507,7 +513,7 @@ async fn animation_is_checked_against_the_redeemed_file() {
     assert_eq!(job["code"], "animation_not_supported", "{job}");
     assert_eq!(job["stage"], "downloading");
     assert_eq!(job["retryable"], true);
-    assert!(s.fx.staged_dirs().is_empty(), "nothing was downloaded");
+    assert_eq!(s.fx.cdn_requests(), 0, "nothing was downloaded");
     assert!(s.fx.adapter_calls().is_empty());
 
     // Blender does: the import call says whether the file has animation.

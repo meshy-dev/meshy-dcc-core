@@ -15,6 +15,9 @@ pub const ENV_OAUTH_ISSUER: &str = "MESHY_DCC_OAUTH_ISSUER";
 /// Environment override for the full import ticket redeem endpoint, which is
 /// otherwise the issuer's. Read once when the gateway starts; see [`RedeemUrl`].
 pub const ENV_REDEEM_URL: &str = "MESHY_DCC_REDEEM_URL";
+/// Path of the import ticket redeem endpoint, under the issuer or on the
+/// [`ENV_REDEEM_URL`] host.
+pub const REDEEM_PATH: &str = "/openapi/dcc/v1/import-tickets/redeem";
 /// Environment variable adding exact HTTPS asset hostnames (comma-separated, no wildcards).
 pub const ENV_ALLOWED_ASSET_HOSTS: &str = "MESHY_DCC_ALLOWED_ASSET_HOSTS";
 /// Environment override for the region's Meshy website origin, whose
@@ -144,12 +147,43 @@ impl CloudProfile {
 /// `::1`), whatever its scheme. Such endpoints are only ever test servers.
 #[must_use]
 pub fn is_loopback_url(raw: &str) -> bool {
-    match Url::parse(raw.trim()).ok().as_ref().and_then(Url::host) {
+    is_loopback_host(Url::parse(raw.trim()).ok().as_ref().and_then(Url::host))
+}
+
+fn is_loopback_host(host: Option<url::Host<&str>>) -> bool {
+    match host {
         Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
         None => false,
     }
+}
+
+/// Whether `label` is a DNS label: 1 to 63 lowercase letters, digits or
+/// hyphens, without a hyphen at either end.
+fn is_dns_label(label: &str) -> bool {
+    (1..=63).contains(&label.len())
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Whether `domain` is a subdomain of `meshy.ai` or `meshy.cn` spelled in
+/// plain DNS labels: no punycode (`xn--`), which only lookalike letters
+/// would need.
+fn is_meshy_subdomain(domain: &str) -> bool {
+    let Some(prefix) = domain
+        .strip_suffix(".meshy.ai")
+        .or_else(|| domain.strip_suffix(".meshy.cn"))
+    else {
+        return false;
+    };
+    domain.len() <= 253
+        && prefix
+            .split('.')
+            .all(|label| is_dns_label(label) && !label.starts_with("xn--"))
 }
 
 /// `raw` as an OAuth issuer: an HTTPS URL, or plain HTTP on this computer for
@@ -175,8 +209,9 @@ pub fn issuer_from(raw: &str) -> Option<String> {
 
 /// An import ticket redeem endpoint other than the issuer's
 /// ([`ENV_REDEEM_URL`]): HTTPS on a subdomain of `meshy.ai` or `meshy.cn`, or a
-/// test server on this computer, without userinfo, query or fragment. The
-/// redeem sends the `meshy-dcc` access token there, hence the host rule.
+/// test server on this computer, at [`REDEEM_PATH`], without userinfo, query,
+/// fragment or port 0. The redeem sends the `meshy-dcc` access token there,
+/// hence the host rule.
 ///
 /// `Debug` shows the host only.
 #[derive(Clone, PartialEq, Eq)]
@@ -186,22 +221,27 @@ impl RedeemUrl {
     /// `raw` as a redeem endpoint, when it is an allowed one.
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim();
-        let url = Url::parse(trimmed).ok()?;
+        Self::allowed(Url::parse(raw.trim()).ok()?)
+    }
+
+    fn allowed(url: Url) -> Option<Self> {
         if !url.username().is_empty()
             || url.password().is_some()
             || url.query().is_some()
             || url.fragment().is_some()
+            || url.port() == Some(0)
+            || url.path() != REDEEM_PATH
         {
             return None;
         }
+        let loopback = is_loopback_host(url.host());
         let allowed = match url.scheme() {
             "https" => {
-                is_loopback_url(trimmed)
+                loopback
                     || matches!(url.host(), Some(url::Host::Domain(domain))
-                        if domain.ends_with(".meshy.ai") || domain.ends_with(".meshy.cn"))
+                        if is_meshy_subdomain(domain))
             }
-            "http" => is_loopback_url(trimmed),
+            "http" => loopback,
             _ => false,
         };
         allowed.then_some(Self(url))
@@ -217,18 +257,27 @@ impl RedeemUrl {
     /// used for, or that it is ignored, never the value itself.
     pub(crate) fn from_setting(raw: Option<&str>) -> Option<Self> {
         let raw = raw.map(str::trim).filter(|raw| !raw.is_empty())?;
-        let parsed = Self::parse(raw);
-        match &parsed {
-            Some(url) => tracing::info!(
-                host = url.host(),
+        let Ok(url) = Url::parse(raw) else {
+            tracing::warn!(
+                "{ENV_REDEEM_URL} is not a URL and is ignored; \
+                 import tickets are redeemed at the issuer"
+            );
+            return None;
+        };
+        let host = url.host_str().unwrap_or_default().to_string();
+        let allowed = Self::allowed(url);
+        match &allowed {
+            Some(_) => tracing::info!(
+                host = host.as_str(),
                 "{ENV_REDEEM_URL} is set: import tickets are redeemed at this host"
             ),
             None => tracing::warn!(
-                "{ENV_REDEEM_URL} is not an HTTPS address on a Meshy host and is ignored; \
+                host = host.as_str(),
+                "{ENV_REDEEM_URL} is ignored: not the HTTPS redeem endpoint of a Meshy host; \
                  import tickets are redeemed at the issuer"
             ),
         }
-        parsed
+        allowed
     }
 
     #[must_use]
@@ -354,16 +403,7 @@ fn normalize_exact_asset_host(raw: &str) -> Option<String> {
     {
         return None;
     }
-    let valid_labels = trimmed.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    });
-    if valid_labels { Some(trimmed) } else { None }
+    trimmed.split('.').all(is_dns_label).then_some(trimmed)
 }
 
 /// Map a Core `dcc_type` identifier to the Hosted MCP `download_model` consumer tag.
@@ -471,6 +511,11 @@ mod tests {
     #[test]
     fn redeem_urls_are_https_on_a_meshy_subdomain_or_loopback() {
         const PATH: &str = "/openapi/dcc/v1/import-tickets/redeem";
+        // Labels of these lengths, joined by dots.
+        let labels = |lengths: &[usize]| -> String {
+            let labels: Vec<String> = lengths.iter().map(|n| "a".repeat(*n)).collect();
+            labels.join(".")
+        };
         for accepted in [
             format!("https://redeem.example.meshy.ai{PATH}"),
             format!(" https://REDEEM.Example.Meshy.AI{PATH} "),
@@ -480,6 +525,10 @@ mod tests {
             format!("http://localhost:5005{PATH}"),
             format!("http://[::1]:5005{PATH}"),
             format!("https://127.0.0.1:5005{PATH}"),
+            format!("https://a-1.b2.meshy.ai{PATH}"),
+            format!("https://{}.meshy.ai{PATH}", "a".repeat(63)),
+            // 253 bytes in all.
+            format!("https://{}.meshy.ai{PATH}", labels(&[63, 63, 63, 52])),
         ] {
             let url = RedeemUrl::parse(&accepted).unwrap_or_else(|| panic!("{accepted}"));
             assert!(url.as_str().ends_with(PATH), "{accepted}");
@@ -507,13 +556,65 @@ mod tests {
             format!("https://redeem.example.meshy.ai{PATH}#x"),
             format!("https://10.0.0.1{PATH}"),
             format!("ftp://redeem.example.meshy.ai{PATH}"),
+            // Not a subdomain made of DNS labels.
+            format!("https://meshy.cn{PATH}"),
+            format!("https://.meshy.ai{PATH}"),
+            format!("https://..meshy.ai{PATH}"),
+            format!("https://a..meshy.ai{PATH}"),
+            format!("https://*.meshy.ai{PATH}"),
+            format!("https://-a.meshy.ai{PATH}"),
+            format!("https://a-.meshy.cn{PATH}"),
+            format!("https://a_b.meshy.ai{PATH}"),
+            format!("https://{}.meshy.ai{PATH}", "a".repeat(64)),
+            // 254 bytes in all.
+            format!("https://{}.meshy.ai{PATH}", labels(&[63, 63, 63, 53])),
+            // Lookalike letters (a Cyrillic `е`) and their punycode.
+            format!("https://evil.m\u{435}shy.ai{PATH}"),
+            format!("https://r\u{435}deem.meshy.ai{PATH}"),
+            format!("https://xn--rdeem-zwe.meshy.ai{PATH}"),
+            // Port 0.
+            format!("https://redeem.example.meshy.ai:0{PATH}"),
+            format!("http://127.0.0.1:0{PATH}"),
+            // The redeem path, exactly.
+            "https://redeem.example.meshy.ai".to_string(),
+            "https://redeem.example.meshy.ai/".to_string(),
+            format!("https://redeem.example.meshy.ai{PATH}/"),
+            "https://redeem.example.meshy.ai/openapi/dcc/v1/import-tickets".to_string(),
+            format!("https://redeem.example.meshy.ai/v2{PATH}"),
+            "http://127.0.0.1:5005/".to_string(),
+        ] {
+            assert_eq!(RedeemUrl::parse(&ignored), None, "{ignored}");
+        }
+    }
+
+    /// The test server exception covers `localhost`, `127.0.0.0/8` and
+    /// `::1` only.
+    #[test]
+    fn a_loopback_redeem_url_is_localhost_or_a_loopback_ip() {
+        const PATH: &str = "/openapi/dcc/v1/import-tickets/redeem";
+        for accepted in [
+            format!("http://LOCALHOST:5005{PATH}"),
+            format!("http://127.1.2.3:5005{PATH}"),
+            format!("http://[0:0:0:0:0:0:0:1]:5005{PATH}"),
+        ] {
+            assert!(RedeemUrl::parse(&accepted).is_some(), "{accepted}");
+        }
+        for ignored in [
+            format!("http://0.0.0.0:5005{PATH}"),
+            format!("http://[::]:5005{PATH}"),
+            format!("http://[::ffff:127.0.0.1]:5005{PATH}"),
+            format!("http://localhost.:5005{PATH}"),
+            format!("https://localhost.:5005{PATH}"),
+            format!("http://sub.localhost:5005{PATH}"),
+            format!("http://127.0.0.1.nip.example:5005{PATH}"),
         ] {
             assert_eq!(RedeemUrl::parse(&ignored), None, "{ignored}");
         }
     }
 
     /// Neither `Debug` nor the log line of the setting shows more of the
-    /// address than its host, and an ignored value is not logged at all.
+    /// address than its host. An ignored value logs its host, if it has
+    /// one, and that it is ignored.
     #[test]
     fn a_redeem_url_shows_and_logs_only_its_host() {
         let (logs, guard) = crate::test_logs::Logs::capture();
@@ -525,19 +626,33 @@ mod tests {
             format!("{url:?}"),
             r#"RedeemUrl("redeem.example.meshy.ai")"#
         );
-        assert_eq!(
-            RedeemUrl::from_setting(Some(
-                "https://user:s3cr3t@redeem.example.meshy.ai/private-path?token=t0k3n"
-            )),
-            None
-        );
+        for ignored in [
+            "https://user:s3cr3t@creds.example.meshy.ai/private-path?token=t0k3n",
+            "https://origin.example.meshy.ai",
+            "not a url",
+        ] {
+            assert_eq!(RedeemUrl::from_setting(Some(ignored)), None, "{ignored}");
+        }
         assert_eq!(RedeemUrl::from_setting(Some("  ")), None);
         assert_eq!(RedeemUrl::from_setting(None), None);
         drop(guard);
         let logged = logs.text();
-        assert!(logged.contains("redeem.example.meshy.ai"), "{logged}");
-        assert!(logged.contains("ignored"), "{logged}");
-        for secret in ["import-tickets", "s3cr3t", "private-path", "t0k3n", "user:"] {
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 4, "{logged}");
+        assert!(lines[0].contains("redeem.example.meshy.ai"), "{logged}");
+        assert!(lines[1].contains("creds.example.meshy.ai"), "{logged}");
+        assert!(lines[2].contains("origin.example.meshy.ai"), "{logged}");
+        for line in &lines[1..] {
+            assert!(line.contains("ignored"), "{logged}");
+        }
+        for secret in [
+            "import-tickets",
+            "s3cr3t",
+            "private-path",
+            "t0k3n",
+            "user:",
+            "not a url",
+        ] {
             assert!(!logged.contains(secret), "{secret}: {logged}");
         }
     }

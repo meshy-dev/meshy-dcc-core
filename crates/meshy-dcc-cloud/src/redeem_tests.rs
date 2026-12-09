@@ -343,6 +343,28 @@ async fn a_ready_answer_must_name_an_asked_format_and_animation() {
     }
 }
 
+/// Only a 200 hands over the file. Any other success status is an
+/// unexpected answer, even with a ready body, and is not sent again.
+#[tokio::test]
+async fn a_success_status_other_than_200_is_unexpected() {
+    for status in [201, 202, 203, 206] {
+        let meshy = MockMeshy::start().await;
+        meshy.sign_in(3600);
+        meshy.redeem_answers([json_answer(status, ready("glb", false))]);
+        assert_eq!(
+            meshy.redeem().await,
+            Err(RedeemFailure::Internal),
+            "{status}"
+        );
+        assert_eq!(meshy.redeem_calls().len(), 1, "{status}");
+    }
+    let meshy = MockMeshy::start().await;
+    meshy.sign_in(3600);
+    meshy.redeem_answers([text_answer(204, "")]);
+    assert_eq!(meshy.redeem().await, Err(RedeemFailure::Internal));
+    assert_eq!(meshy.redeem_calls().len(), 1);
+}
+
 /// The formats sent are checked first: a list Meshy would refuse as
 /// `invalid_formats` never leaves the machine.
 #[tokio::test]

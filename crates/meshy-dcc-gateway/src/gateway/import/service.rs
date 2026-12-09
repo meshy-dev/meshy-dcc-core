@@ -597,9 +597,7 @@ impl ImportService {
                 ));
             }
             (None, None) => {
-                return Err(if url_format().is_none() {
-                    invalid_format()
-                } else if self.accept_urls && !self.expect_tickets {
+                return Err(if self.accept_urls && !self.expect_tickets {
                     bad_request("missing_source", "ticket or url is required")
                 } else {
                     bad_request("missing_ticket", "ticket is required")

@@ -27,11 +27,9 @@ use crate::CloudError;
 use crate::import_params::is_format;
 use crate::mcp::should_refresh_on_401;
 use crate::oauth::AuthManager;
+pub use crate::profile::REDEEM_PATH;
 use crate::profile::{CloudProfile, RedeemUrl, is_loopback_url};
 use crate::token_store::{LocalAccount, ResolvedCredential, StoredAuth, TokenStore};
-
-/// Path of the redeem endpoint under the credentials' issuer.
-pub const REDEEM_PATH: &str = "/openapi/dcc/v1/import-tickets/redeem";
 
 /// Most formats a redeem request sends.
 pub const MAX_REDEEM_FORMATS: usize = 16;
@@ -309,7 +307,9 @@ impl MeshyTicketRedeemer {
                 .await
                 .map_err(|_| RedeemFailure::Unavailable)?;
             let status = resp.status();
-            if status.is_success() {
+            // Only a 200 hands over the file; another success status is an
+            // unexpected answer (below).
+            if status == http::StatusCode::OK {
                 let body = read_answer(resp).await.ok_or(RedeemFailure::Unavailable)?;
                 let answer = serde_json::from_slice::<Value>(&body)
                     .map_err(|_| RedeemFailure::Unavailable)?;
