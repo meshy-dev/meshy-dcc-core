@@ -20,9 +20,13 @@ use meshy_dcc_gateway::import::testing::{
     ContractFixture, IMPORT_CONTRACT_GOLDEN, MockAnswer, MockRedeemer, Recorder, assert_golden,
     gateway_state, run_shared_cases, send, spawn, ticket,
 };
-use meshy_dcc_gateway::import::{AssetFetcher, GatewayImportHost, ImportService};
+use meshy_dcc_gateway::import::{
+    AssetFetcher, GatewayImportHost, IMPORT_PROTOCOL_VERSION, ImportService, InstallCommand,
+    InstalledDccInfo,
+};
+use meshy_dcc_transport::discovery::types::ServiceEntry;
 
-use super::{AccountLinkResponse, WebappBridge, import_enabled_from};
+use super::{AccountLinkResponse, WEBAPP_PROTOCOL_VERSION, WebappBridge, import_enabled_from};
 
 const SWITCH_GOLDEN: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -30,7 +34,7 @@ const SWITCH_GOLDEN: &str = concat!(
 );
 
 /// The gateway's loopback router with `bridge` mounted.
-fn loopback_router(gs: &GatewayState, bridge: WebappBridge) -> Router {
+pub(crate) fn loopback_router(gs: &GatewayState, bridge: WebappBridge) -> Router {
     mount_loopback_extensions(build_gateway_router(gs.clone()), gs, &[Arc::new(bridge)])
 }
 
@@ -107,6 +111,85 @@ async fn webapp_v1_import_routes_match_the_golden_contract() {
     assert_golden(IMPORT_CONTRACT_GOLDEN, &records);
 }
 
+/// The instance of the contract's `/status` example.
+const EXAMPLE_BLENDER: &str = "5f0c2a1e-8b1d-4c3e-9f6a-2d7b9e0c4a11";
+
+/// `/webapp/v1` over the local state of the contract's `/status` example:
+/// Blender running with a connector that declares scene import, Maya running
+/// with a connector too old to declare it, Houdini installed and launchable,
+/// Unity installed in a project, 3ds Max published for this system and not
+/// installed, and no Meshy account. `dir` holds the registry, staging and
+/// credentials.
+fn contract_example(dir: &std::path::Path, enabled: bool) -> Router {
+    let mut gs = gateway_state(&dir.join("registry"));
+    gs.server_version = "0.4.0".to_string();
+    let mut blender = ServiceEntry::new("blender", "127.0.0.1", 9);
+    blender.instance_id = uuid::Uuid::parse_str(EXAMPLE_BLENDER).unwrap();
+    blender.version = Some("4.5.1".to_string());
+    blender.display_name = Some("Blender (city.blend)".to_string());
+    blender.extras.insert(
+        "capabilities".into(),
+        json!({"scene_import": {
+            "version": 1,
+            "skill": "blender-import-to-scene",
+            "tool": "blender_import_to_scene__import_to_scene",
+            "formats": ["glb", "fbx", "obj"],
+            "accepts_animation": true,
+            "max_file_size_mb": 1024,
+            "supports_project_open_options": false
+        }}),
+    );
+    let mut maya = ServiceEntry::new("maya", "127.0.0.1", 9);
+    maya.registered_at = std::time::SystemTime::now() - Duration::from_secs(120);
+    maya.version = Some("2025".to_string());
+    for entry in [blender, maya] {
+        gs.registry.register(entry).unwrap();
+    }
+    let installed = |dcc: &str, per_project: bool| InstalledDccInfo {
+        dcc_type: dcc.to_string(),
+        display_name: dcc.to_string(),
+        adapter_version: Some("0.1.3".to_string()),
+        per_project,
+        can_auto_launch: !per_project,
+        installed: true,
+    };
+    let installed = vec![
+        installed("blender", false),
+        installed("houdini", false),
+        installed("maya", false),
+        installed("unity", true),
+    ];
+    let catalog = [
+        ("3dsmax", false),
+        ("blender", false),
+        ("houdini", false),
+        ("maya", false),
+        ("unity", true),
+    ]
+    .map(|(dcc, per_project)| InstallCommand {
+        dcc_type: dcc.to_string(),
+        per_project,
+        install_command: String::new(),
+    })
+    .to_vec();
+    let host = GatewayImportHost::new(gs.clone())
+        .with_installed_hosts(Arc::new(move || installed.clone()));
+    let fetcher = AssetFetcher::for_loopback_test(
+        vec!["127.0.0.1".to_string()],
+        Some(vec![9]),
+        dir.join("staging"),
+        1024,
+        1024,
+    );
+    loopback_router(
+        &gs,
+        WebappBridge::new(enabled)
+            .with_import_service(ImportService::new(Arc::new(host), fetcher))
+            .with_account(signed_out_account(&dir.join("credentials")))
+            .with_installable_connectors(catalog),
+    )
+}
+
 #[tokio::test]
 async fn webapp_v1_switch_and_status_match_the_golden_contract() {
     let dir = tempfile::tempdir().unwrap();
@@ -115,6 +198,15 @@ async fn webapp_v1_switch_and_status_match_the_golden_contract() {
     let mut records = Vec::new();
     let account_dir = tempfile::tempdir().unwrap();
     for enabled in [true, false] {
+        let tag = if enabled { "on" } else { "off" };
+        // The contract's `/status` example, as it is.
+        let example_dir = tempfile::tempdir().unwrap();
+        let example = contract_example(example_dir.path(), enabled);
+        let mut r = Recorder::new(&example, "/webapp/v1", &fx);
+        r.case(&format!("{tag}/status"), Method::GET, "/status", None)
+            .await;
+        records.extend(r.into_records());
+
         let app = loopback_router(
             &gs,
             WebappBridge::new(enabled)
@@ -122,9 +214,6 @@ async fn webapp_v1_switch_and_status_match_the_golden_contract() {
                 .with_account(signed_out_account(account_dir.path())),
         );
         let mut r = Recorder::new(&app, "/webapp/v1", &fx);
-        let tag = if enabled { "on" } else { "off" };
-        r.case(&format!("{tag}/status"), Method::GET, "/status", None)
-            .await;
         if !enabled {
             r.case(
                 "off/import",
@@ -282,8 +371,16 @@ async fn origin_isolation_blocks_meshy_origin_on_core_routes_and_allows_webapp_r
                 .and_then(|v| v.to_str().ok()),
             Some("true")
         );
-        assert_eq!(body["protocol_version"], 2);
+        // `/status` has the website's own version; the import routes shared
+        // with the management page keep theirs.
+        let version = if uri.ends_with("/status") {
+            WEBAPP_PROTOCOL_VERSION
+        } else {
+            IMPORT_PROTOCOL_VERSION
+        };
+        assert_eq!(body["protocol_version"], version, "{uri}");
     }
+    assert_eq!((WEBAPP_PROTOCOL_VERSION, IMPORT_PROTOCOL_VERSION), (3, 2));
 
     // Any other origin gets 403 everywhere and no CORS header.
     for (method, uri) in [
@@ -615,67 +712,10 @@ fn signed_out_account(dir: &std::path::Path) -> GatewayAccount {
 
 const USER: &str = "3f2c9d0e-8a7b-4c1d-9e2f-3a4b5c6d7e8f";
 
-fn save_credentials(account: &GatewayAccount, region: meshy_dcc_gateway::account::Region) {
-    account
-        .token_store()
-        .save(&meshy_dcc_cloud_credentials(region))
-        .unwrap();
-}
-
-fn meshy_dcc_cloud_credentials(
-    region: meshy_dcc_gateway::account::Region,
-) -> meshy_dcc_cloud::StoredCredentials {
-    meshy_dcc_cloud::StoredCredentials {
-        region,
-        issuer: "https://api.meshy.ai".to_string(),
-        mcp_resource: "https://mcp.meshy.ai/mcp".to_string(),
-        client_id: "meshy-dcc".to_string(),
-        access_token: "access-SECRET".to_string(),
-        refresh_token: Some("refresh-SECRET".to_string()),
-        token_type: "Bearer".to_string(),
-        scope: None,
-        expires_at: 1,
-        generation: 1,
-        updated_at: 1,
-        user_id: Some(USER.to_string()),
-        token_endpoint: None,
-    }
-}
-
-/// `/status` reports the local Meshy account from the credential file.
+/// A refused renewal and a sign-in declined on the website's sign-in page
+/// both leave the account unconnected.
 #[tokio::test]
-async fn status_reports_the_local_account() {
-    let dir = tempfile::tempdir().unwrap();
-    let gs = gateway_state(dir.path());
-    let creds = tempfile::tempdir().unwrap();
-    let account = signed_out_account(creds.path());
-    let app = loopback_router(&gs, WebappBridge::new(true).with_account(account.clone()));
-
-    let (status, body) = send(&app, Method::GET, "/webapp/v1/status", None).await;
-    assert_eq!(status, 200);
-    assert_eq!(
-        body["account"],
-        json!({"state": "signed_out", "link_pending": false})
-    );
-
-    save_credentials(&account, meshy_dcc_gateway::account::Region::Global);
-    let (_, body) = send(&app, Method::GET, "/webapp/v1/status", None).await;
-    assert_eq!(
-        body["account"],
-        json!({
-            "state": "signed_in",
-            "region": "global",
-            "fingerprint": "acct1_fhd1KLCl64HtJn4b",
-            "link_pending": false
-        })
-    );
-    assert!(!body.to_string().contains("SECRET"));
-    assert!(!body.to_string().contains(USER));
-}
-
-/// `/status` also reports a refused renewal, and why the last sign-in ended.
-#[tokio::test]
-async fn status_reports_a_refused_renewal_and_a_declined_sign_in() {
+async fn a_refused_renewal_and_a_declined_sign_in_leave_the_account_unconnected() {
     let dir = tempfile::tempdir().unwrap();
     let gs = gateway_state(dir.path());
     let creds = tempfile::tempdir().unwrap();
@@ -694,10 +734,7 @@ async fn status_reports_a_refused_renewal_and_a_declined_sign_in() {
     )
     .unwrap();
     let (_, body) = send(&app, Method::GET, "/webapp/v1/status", None).await;
-    assert_eq!(
-        body["account"],
-        json!({"state": "reauth_required", "region": "global", "link_pending": false})
-    );
+    assert_eq!(body["account_connected"], false, "{body}");
     assert!(!body.to_string().contains(USER));
 
     // Declined on the authorization page.
@@ -732,24 +769,16 @@ async fn status_reports_a_refused_renewal_and_a_declined_sign_in() {
     })
     .await
     .unwrap();
-    let mut reported = Value::Null;
     for _ in 0..100 {
-        let (_, body) = send(&app, Method::GET, "/webapp/v1/status", None).await;
-        reported = body["account"].clone();
-        if reported["link_pending"] == false {
+        if !account.link_pending() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(
-        reported,
-        json!({
-            "state": "reauth_required",
-            "region": "global",
-            "link_pending": false,
-            "link_error": "access_denied"
-        })
-    );
+    assert!(!account.link_pending());
+    assert_eq!(account.view().link_error, Some("access_denied"));
+    let (_, body) = send(&app, Method::GET, "/webapp/v1/status", None).await;
+    assert_eq!(body["account_connected"], false, "{body}");
 }
 
 /// `/webapp/v1/import` takes a ticket and needs a connected account; a
@@ -964,8 +993,7 @@ async fn account_link_starts_or_reuses_a_sign_in() {
     assert_eq!(link["expires_in"], 600);
     assert_eq!(link.as_object().unwrap().len(), 4, "{link}");
 
-    let (_, status_body) = send(&on, Method::GET, "/webapp/v1/status", None).await;
-    assert_eq!(status_body["account"]["link_pending"], true);
+    assert!(account.link_pending());
 
     // The same region again: the same sign-in.
     let (_, again) = send(

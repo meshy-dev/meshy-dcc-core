@@ -14,12 +14,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use fs4::FileExt;
 use parking_lot::Mutex as SyncMutex;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use crate::profile::Region;
@@ -192,34 +189,6 @@ impl fmt::Debug for LocalAccount {
                 .finish(),
         }
     }
-}
-
-impl LocalAccount {
-    /// `account.fingerprint`: identifies the account without revealing it.
-    #[must_use]
-    pub fn fingerprint(&self) -> Option<String> {
-        match self {
-            Self::SignedIn {
-                region,
-                user_id: Some(user_id),
-            } => Some(account_fingerprint(*region, user_id)),
-            _ => None,
-        }
-    }
-}
-
-/// `"acct1_"` and the first 16 characters of the unpadded base64url SHA-256
-/// of `"meshy-dcc/account/v1\n" + region + "\n" + user_id` (22 characters in
-/// all). The website computes the same value for the account it is signed in
-/// to.
-#[must_use]
-pub fn account_fingerprint(region: Region, user_id: &str) -> String {
-    let digest = Sha256::digest(format!(
-        "meshy-dcc/account/v1\n{}\n{user_id}",
-        region.as_str()
-    ));
-    let encoded = URL_SAFE_NO_PAD.encode(digest);
-    format!("acct1_{}", &encoded[..16])
 }
 
 fn default_token_type() -> String {
@@ -731,20 +700,6 @@ mod tests {
         assert!(store.load().unwrap().is_none());
     }
 
-    #[test]
-    fn the_account_fingerprint_matches_the_shared_test_vector() {
-        let user = "3f2c9d0e-8a7b-4c1d-9e2f-3a4b5c6d7e8f";
-        assert_eq!(
-            account_fingerprint(Region::Global, user),
-            "acct1_fhd1KLCl64HtJn4b"
-        );
-        assert_eq!(
-            account_fingerprint(Region::Cn, user),
-            "acct1_5c-m4LUDUjGxZHKh"
-        );
-        assert_eq!(account_fingerprint(Region::Global, user).len(), 22);
-    }
-
     #[tokio::test]
     async fn a_reauth_marker_is_its_own_state_not_a_broken_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -811,6 +766,5 @@ mod tests {
                 user_id: None
             }
         );
-        assert_eq!(account.fingerprint(), None);
     }
 }

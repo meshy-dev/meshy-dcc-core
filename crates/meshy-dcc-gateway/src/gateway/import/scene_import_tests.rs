@@ -23,7 +23,7 @@ use meshy_dcc_transport::discovery::types::{ServiceEntry, ServiceStatus};
 use super::testing::{gateway_state, send, spawn};
 use super::{
     AssetFetcher, GatewayImportHost, HostError, ImportHost, ImportService, IndexedTool,
-    InstalledDccInfo, import_routes,
+    InstalledDccInfo, dcc_key, import_routes,
 };
 use crate::gateway::state::GatewayState;
 
@@ -104,6 +104,14 @@ async fn adapter(respond: Respond, delay: Option<Duration>) -> Adapter {
     let (port, stop) = spawn(
         Router::new()
             .route("/health", get(|| async { "ok" }))
+            .route(
+                "/v1/readyz",
+                get(|| async {
+                    axum::Json(json!({"ready": true, "readiness": {
+                        "process": true, "dcc": true, "skill_catalog": true, "dispatcher": true,
+                    }}))
+                }),
+            )
             .route(
                 "/v1/call",
                 post(
@@ -2037,9 +2045,11 @@ async fn targets_answer_within_the_probe_budget() {
 
 // ── Auto-launch ─────────────────────────────────────────────────────────────
 
-/// An [`ImportHost`] whose launch takes [`START_TIME`] and starts `launched`
-/// (it registers `register_after` later).
+/// An [`ImportHost`] with the connector of `dcc` installed, whose launch
+/// takes [`START_TIME`] and starts `launched` (it registers `register_after`
+/// later).
 struct LaunchHost {
+    dcc: &'static str,
     gateway: GatewayImportHost,
     gs: GatewayState,
     launched: Mutex<Option<(String, u16, Option<Value>)>>,
@@ -2064,8 +2074,8 @@ impl ImportHost for LaunchHost {
     }
     fn installed_hosts(&self) -> Vec<InstalledDccInfo> {
         vec![InstalledDccInfo {
-            dcc_type: "blender".into(),
-            display_name: "Blender".into(),
+            dcc_type: self.dcc.into(),
+            display_name: self.dcc.into(),
             adapter_version: Some("0.2.0".into()),
             per_project: false,
             can_auto_launch: true,
@@ -2073,7 +2083,7 @@ impl ImportHost for LaunchHost {
         }]
     }
     async fn launch_host(&self, dcc_type: &str) -> Result<Option<String>, HostError> {
-        assert_eq!(dcc_type, "blender");
+        assert_eq!(dcc_key(dcc_type), dcc_key(self.dcc));
         self.launches.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(START_TIME).await;
         let Some((id, port, declaration)) = self.launched.lock().clone() else {
@@ -2082,9 +2092,10 @@ impl ImportHost for LaunchHost {
         let gs = self.gs.clone();
         let after = *self.register_after.lock();
         let register_id = id.clone();
+        let dcc = self.dcc;
         tokio::spawn(async move {
             tokio::time::sleep(after).await;
-            let mut entry = ServiceEntry::new("blender", "127.0.0.1", port);
+            let mut entry = ServiceEntry::new(dcc, "127.0.0.1", port);
             entry.instance_id = Uuid::parse_str(&register_id).unwrap();
             entry
                 .metadata
@@ -2135,6 +2146,14 @@ struct Launch {
 }
 
 async fn launch_setup(declaration: Option<Value>, report_id: bool) -> Launch {
+    launch_setup_for("blender", declaration, report_id).await
+}
+
+async fn launch_setup_for(
+    dcc: &'static str,
+    declaration: Option<Value>,
+    report_id: bool,
+) -> Launch {
     let dir = tempfile::tempdir().unwrap();
     let staging = tempfile::tempdir().unwrap();
     let gs = gateway_state(dir.path());
@@ -2143,6 +2162,7 @@ async fn launch_setup(declaration: Option<Value>, report_id: bool) -> Launch {
     let fresh = importing_adapter(&["Right"]).await;
     let fresh_id = Uuid::new_v4().to_string();
     let host = Arc::new(LaunchHost {
+        dcc,
         gateway: GatewayImportHost::new(gs.clone()),
         gs: gs.clone(),
         launched: Mutex::new(Some((fresh_id.clone(), fresh.port, declaration))),
@@ -2309,4 +2329,196 @@ async fn concurrent_auto_launches_of_one_host_start_it_once() {
         assert_eq!(job["instance_id"], l.fresh_id.as_str());
     }
     assert_eq!(l.host.launches.load(Ordering::SeqCst), 1);
+}
+
+/// Jobs that spell one host's type differently share its start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_launches_that_spell_one_host_differently_start_it_once() {
+    let painter = "substance3d_painter";
+    let l = launch_setup_for(
+        painter,
+        Some(declaration(painter, &["glb"], false, false)),
+        true,
+    )
+    .await;
+    let jobs: Vec<_> = [
+        "substance3d_painter",
+        "substance3d-painter",
+        "Substance3D-Painter",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, spelling)| {
+        let app = l.app.clone();
+        let url = l._cdn.url("/hero.glb");
+        tokio::spawn(async move {
+            let (status, accepted) = post_import(
+                &app,
+                json!({
+                    "request_id": format!("launch-{i}"), "dcc_type": spelling,
+                    "url": url, "format": "glb", "auto_launch_confirmed": true
+                }),
+            )
+            .await;
+            assert_eq!(status, 202, "{spelling}: {accepted}");
+            settle(&app, accepted["job_id"].as_str().unwrap()).await
+        })
+    })
+    .collect();
+    for job in jobs {
+        let job = job.await.unwrap();
+        assert_eq!(job["status"], "ok", "{job}");
+        assert_eq!(job["instance_id"], l.fresh_id.as_str());
+    }
+    assert_eq!(l.host.launches.load(Ordering::SeqCst), 1);
+}
+
+/// An [`ImportHost`] that starts hosts as the gateway does, through the
+/// launch plan in its registry, with the connector of `installed` installed.
+#[cfg(unix)]
+struct PlanLaunchHost {
+    gateway: GatewayImportHost,
+    installed: &'static str,
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl ImportHost for PlanLaunchHost {
+    async fn live_instances(&self) -> Vec<ServiceEntry> {
+        self.gateway.live_instances().await
+    }
+    fn instance_status(&self, entry: &ServiceEntry) -> String {
+        self.gateway.instance_status(entry)
+    }
+    fn is_safe_target(&self, entry: &ServiceEntry) -> bool {
+        self.gateway.is_safe_target(entry)
+    }
+    fn indexed_tools(&self, instance_id: Uuid) -> Vec<IndexedTool> {
+        self.gateway.indexed_tools(instance_id)
+    }
+    fn installed_hosts(&self) -> Vec<InstalledDccInfo> {
+        vec![InstalledDccInfo {
+            dcc_type: self.installed.into(),
+            display_name: self.installed.into(),
+            adapter_version: Some("0.2.0".into()),
+            per_project: false,
+            can_auto_launch: true,
+            installed: true,
+        }]
+    }
+    async fn launch_host(&self, dcc_type: &str) -> Result<Option<String>, HostError> {
+        self.gateway.launch_host(dcc_type).await
+    }
+    async fn load_skill(
+        &self,
+        instance_id: &str,
+        dcc_type: &str,
+        skill: &str,
+    ) -> Result<(), String> {
+        self.gateway.load_skill(instance_id, dcc_type, skill).await
+    }
+    async fn call_tool(
+        &self,
+        entry: &ServiceEntry,
+        skill: &str,
+        tool: &str,
+        arguments: Value,
+        request_id: &str,
+        budget: Duration,
+    ) -> Result<Value, HostError> {
+        self.gateway
+            .call_tool(entry, skill, tool, arguments, request_id, budget)
+            .await
+    }
+}
+
+/// Install records Painter's launch plan under the catalog's spelling
+/// `substance3d_painter`. A confirmed import that spells it
+/// `substance3d-painter` starts Painter through that plan and imports into
+/// the instance the start created.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_launch_starts_the_installed_host_however_the_request_spells_it() {
+    use meshy_dcc_lifecycle::domain::start_instance::LAUNCH_PLAN_DIR_NAME;
+
+    let painter = "substance3d_painter";
+    let dir = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+    let gs = gateway_state(dir.path());
+    let cdn = cdn().await;
+    let adapter = importing_adapter(&["Hero"]).await;
+
+    // The host writes its start's operation ID, as a connector stamps it
+    // into its registry row.
+    let marker = dir.path().join("started.txt");
+    let script = format!(
+        "echo \"$MESHY_DCC_START_OPERATION_ID\" > '{0}.tmp'; mv '{0}.tmp' '{0}'",
+        marker.display()
+    );
+    let plans = gs.registry.registry_dir().join(LAUNCH_PLAN_DIR_NAME);
+    std::fs::create_dir_all(&plans).unwrap();
+    std::fs::write(
+        plans.join(format!("{painter}.json")),
+        json!({
+            "schema_version": 1,
+            "dcc_type": painter,
+            "executable": "/bin/sh",
+            "argv": ["{executable}", "-c", script],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let registering = {
+        let gs = gs.clone();
+        let port = adapter.port;
+        tokio::spawn(async move {
+            for _ in 0..250 {
+                if let Ok(text) = std::fs::read_to_string(&marker)
+                    && let Some(operation) = text.lines().next().filter(|line| !line.is_empty())
+                {
+                    let mut entry = ServiceEntry::new(painter, "127.0.0.1", port);
+                    entry
+                        .metadata
+                        .insert("mcp_url".into(), format!("http://127.0.0.1:{port}/mcp"));
+                    entry
+                        .metadata
+                        .insert("meshy_dcc_operation_id".into(), operation.into());
+                    entry.extras.insert(
+                        "capabilities".into(),
+                        json!({"scene_import": declaration(painter, &["glb"], false, false)}),
+                    );
+                    let id = entry.instance_id.to_string();
+                    gs.registry.register(entry).unwrap();
+                    return Some(id);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            None
+        })
+    };
+    let host = Arc::new(PlanLaunchHost {
+        gateway: GatewayImportHost::new(gs.clone()),
+        installed: painter,
+    });
+    let app = routes(&ImportService::new(host, fetcher(&cdn, staging.path())));
+
+    let (status, accepted) = post_import(
+        &app,
+        json!({
+            "dcc_type": "substance3d-painter", "url": cdn.url("/hero.glb"),
+            "format": "glb", "auto_launch_confirmed": true
+        }),
+    )
+    .await;
+    assert_eq!(status, 202, "{accepted}");
+    assert_eq!(accepted["stage"], "launching_host");
+    let job = settle(&app, accepted["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "ok", "{job}");
+    assert_eq!(job["stage"], "completed", "{job}");
+    let started = registering
+        .await
+        .unwrap()
+        .expect("the host was not started");
+    assert_eq!(job["instance_id"], started.as_str());
+    assert_eq!(adapter.import_calls().len(), 1);
 }

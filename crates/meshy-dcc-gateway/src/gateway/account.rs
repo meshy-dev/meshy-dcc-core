@@ -1,5 +1,5 @@
 //! The Meshy account a gateway imports with: where its credentials live,
-//! what `/webapp/v1/status` reports about them, and the browser sign-ins
+//! what the management page and the website routes see of them, and the browser sign-ins
 //! ("links") that connect it.
 //!
 //! One [`GatewayAccount`] serves a gateway (shared by registry directory,
@@ -94,7 +94,7 @@ impl AccountConfig {
     }
 }
 
-/// `account.state` of `/webapp/v1/status`.
+/// Whether the credential file holds a sign-in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountState {
@@ -103,38 +103,20 @@ pub enum AccountState {
     ReauthRequired,
 }
 
-/// `account` of `/webapp/v1/status`: from the credential file and this
+/// The account as this computer sees it: from the credential file and this
 /// gateway's sign-in table only. No network, no refresh, no lock, and never
-/// `MESHY_API_KEY`.
-#[derive(Clone, PartialEq, Eq, Serialize)]
+/// `MESHY_API_KEY`. Never names the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AccountView {
     pub state: AccountState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub region: Option<Region>,
-    /// `acct1_` and 16 characters, when signed in with a known user.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fingerprint: Option<String>,
     /// A sign-in is waiting for the browser.
     pub link_pending: bool,
     /// Why the last sign-in failed: `access_denied`, `exchange_failed` or
     /// `expired`. Cleared by a new sign-in or a successful one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link_error: Option<&'static str>,
-}
-
-impl std::fmt::Debug for AccountView {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AccountView")
-            .field("state", &self.state)
-            .field("region", &self.region)
-            .field(
-                "fingerprint",
-                &self.fingerprint.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field("link_pending", &self.link_pending)
-            .field("link_error", &self.link_error)
-            .finish()
-    }
 }
 
 /// What a started (or reused) sign-in hands to the browser.
@@ -228,9 +210,7 @@ impl GatewayAccount {
             let links = self.inner.links.lock();
             (links.active.is_some(), links.error)
         };
-        let account = self.token_store().local_account();
-        let fingerprint = account.fingerprint();
-        let (state, region) = match account {
+        let (state, region) = match self.token_store().local_account() {
             LocalAccount::SignedIn { region, .. } => (AccountState::SignedIn, Some(region)),
             LocalAccount::SignedOut => (AccountState::SignedOut, None),
             LocalAccount::ReauthRequired { region } => (AccountState::ReauthRequired, Some(region)),
@@ -238,7 +218,6 @@ impl GatewayAccount {
         AccountView {
             state,
             region,
-            fingerprint,
             link_pending,
             link_error,
         }

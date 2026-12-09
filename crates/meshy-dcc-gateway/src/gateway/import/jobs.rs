@@ -24,6 +24,7 @@ use meshy_dcc_cloud::textures::meshy_texture_channels;
 use super::catalog::install_command;
 use super::executor::{ImportOutcome, execute_import};
 use super::host::{HostError, ImportHost};
+use super::installed::dcc_key;
 use super::scrub::scrub_message;
 use super::targets::{
     Declaration, build_target, in_declaration_grace, per_project, read_declaration,
@@ -671,13 +672,14 @@ pub(crate) struct Launches {
 }
 
 impl Launches {
-    /// The start of `dcc_type` under way, or a new one. A job takes it when
-    /// it is admitted, so jobs admitted while a start runs share that start
-    /// even when their work begins after it ended.
+    /// The start of `dcc_type` under way, however it is spelled, or a new
+    /// one. A job takes it when it is admitted, so jobs admitted while a
+    /// start runs share that start even when their work begins after it
+    /// ended.
     fn join(&self, dcc_type: &str) -> LaunchCell {
         self.inner
             .lock()
-            .entry(dcc_type.to_string())
+            .entry(dcc_key(dcc_type))
             .or_default()
             .clone()
     }
@@ -707,12 +709,13 @@ impl Launches {
             })
             .await
             .clone();
+        let key = dcc_key(dcc_type);
         let mut map = self.inner.lock();
         if map
-            .get(dcc_type)
+            .get(&key)
             .is_some_and(|current| Arc::ptr_eq(current, &cell))
         {
-            map.remove(dcc_type);
+            map.remove(&key);
         }
         result
     }

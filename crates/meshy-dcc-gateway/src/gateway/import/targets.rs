@@ -13,7 +13,7 @@ use meshy_dcc_transport::discovery::types::ServiceEntry;
 
 use super::catalog::{catalog_host, install_command};
 use super::host::ImportHost;
-use super::installed::normalize_dcc;
+use super::installed::{dcc_key, normalize_dcc};
 use super::scrub::scrub_message;
 use super::types::{ImportContract, ImportTarget, SceneImportDeclaration, UnsupportedReason};
 
@@ -72,7 +72,7 @@ pub(crate) fn per_project(host: &dyn ImportHost, dcc_type: &str) -> bool {
         || {
             host.installed_hosts()
                 .iter()
-                .any(|info| info.dcc_type == dcc_type && info.per_project)
+                .any(|info| dcc_key(&info.dcc_type) == dcc_key(dcc_type) && info.per_project)
         },
         |catalog| catalog.per_project,
     )

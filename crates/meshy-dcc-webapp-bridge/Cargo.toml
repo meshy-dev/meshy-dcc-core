@@ -9,8 +9,10 @@ repository.workspace = true
 description = "Meshy website Send To entry point (/webapp/v1) for the Meshy DCC gateway"
 
 [dependencies]
+meshy-dcc-cloud.workspace = true
 # The gateway's import service; the gateway has no default features.
 meshy-dcc-gateway = { workspace = true, features = ["import"] }
+meshy-dcc-models.workspace = true
 axum = { workspace = true, features = ["http1", "tokio", "json"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -19,9 +21,10 @@ url = "2.5"
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
 
 [dev-dependencies]
-meshy-dcc-cloud.workspace = true
 meshy-dcc-gateway = { workspace = true, features = ["test-support"] }
 meshy-dcc-transport = { workspace = true }
+regex = "1"
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net"] }
 tower = { workspace = true, features = ["util"] }
+uuid.workspace = true
