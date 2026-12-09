@@ -112,26 +112,21 @@ fn the_view_reads_only_the_credential_file() {
         json!({"state": "signed_out", "link_pending": false})
     );
 
-    // Credentials without a user ID (written before 0.3.1): no fingerprint.
+    // Credentials without a user ID (written before 0.3.1).
     store.save(&credentials(Region::Cn, None)).unwrap();
     let view = account.view();
     assert_eq!(view.state, AccountState::SignedIn);
     assert_eq!(view.region, Some(Region::Cn));
-    assert_eq!(view.fingerprint, None);
 
+    // The view never identifies the user, not even by a hash.
     store
         .save(&credentials(Region::Global, Some(USER)))
         .unwrap();
     assert_eq!(
         serde_json::to_value(account.view()).unwrap(),
-        json!({
-            "state": "signed_in",
-            "region": "global",
-            "fingerprint": "acct1_fhd1KLCl64HtJn4b",
-            "link_pending": false
-        })
+        json!({"state": "signed_in", "region": "global", "link_pending": false})
     );
-    assert!(!format!("{:?}", account.view()).contains("acct1_"));
+    assert!(!format!("{:?}", account.view()).contains(USER));
 
     // An unreadable file is signed out.
     std::fs::write(store.auth_path(), b"{").unwrap();
@@ -213,10 +208,10 @@ async fn a_finished_link_has_written_the_credentials() {
     );
     let view = wait_for(&account, |view| !view.link_pending).await;
     assert_eq!(view.state, AccountState::SignedIn);
-    assert_eq!(view.fingerprint.as_deref(), Some("acct1_fhd1KLCl64HtJn4b"));
     assert_eq!(view.link_error, None);
     let creds = account.token_store().load_credentials().unwrap().unwrap();
     assert_eq!(creds.generation, 2);
+    assert_eq!(creds.user_id.as_deref(), Some(USER));
     server.abort();
 }
 

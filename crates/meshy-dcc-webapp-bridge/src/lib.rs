@@ -6,8 +6,9 @@
 //! the ticket with its own Meshy account. This crate owns only what is
 //! specific to that browser entry point:
 //!
-//! - the routes under `/webapp/v1`, `GET /webapp/v1/status` (with the local
-//!   Meshy account) and `POST /webapp/v1/account/link` (connect one);
+//! - the routes under `/webapp/v1`, `GET /webapp/v1/status` (the version,
+//!   whether a Meshy account is connected, and what to do for each DCC; see
+//!   [`StatusResponse`]) and `POST /webapp/v1/account/link` (connect one);
 //! - the website Origin, CORS and Private Network Access rules (`cors`);
 //! - the switch that turns website imports on (`MESHY_DCC_WEBAPP_IMPORT`),
 //!   and the development exception that lets the website send a download URL
@@ -25,7 +26,10 @@
 //! before it starts a gateway.
 
 mod cors;
+mod status;
 
+#[cfg(test)]
+mod status_tests;
 #[cfg(test)]
 mod tests;
 
@@ -36,19 +40,20 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, middleware, routing};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tower_http::limit::RequestBodyLimitLayer;
 
-use meshy_dcc_gateway::account::{AccountView, GatewayAccount, Region};
+use meshy_dcc_gateway::account::{AccountState, GatewayAccount, Region};
 use meshy_dcc_gateway::import::{
-    IMPORT_PROTOCOL_VERSION, ImportErrorResponse, ImportGate, ImportService, import_body_limit,
+    ImportErrorResponse, ImportGate, ImportService, InstallCommand, import_body_limit,
     import_routes, json_object,
 };
-use meshy_dcc_gateway::{
-    ExtensionContext, GatewayInfo, LoopbackExtension, register_loopback_extension,
-};
+use meshy_dcc_gateway::{ExtensionContext, LoopbackExtension, register_loopback_extension};
 
 pub use cors::{BUILTIN_WEBAPP_ORIGINS, WEBAPP_ALLOWED_ORIGINS_ENV, webapp_origin_allowed};
+pub use status::{
+    DccAction, DccInstance, DccStatus, StatusResponse, WEBAPP_PROTOCOL_VERSION, dcc_statuses,
+};
 
 /// Where the routes are nested on the gateway.
 pub const WEBAPP_MOUNT_PREFIX: &str = "/webapp/v1";
@@ -67,9 +72,6 @@ pub const IMPORT_NOT_ENABLED: &str = "import_not_enabled";
 
 /// Message returned while website imports are off.
 pub const IMPORT_NOT_ENABLED_MESSAGE: &str = "Importing from the Meshy website is turned off in this version of Meshy DCC. To turn it on, start the gateway with MESHY_DCC_WEBAPP_IMPORT=1.";
-
-/// Default gateway port; serving on another one means the default was taken.
-const DEFAULT_GATEWAY_PORT: u16 = 19765;
 
 /// Whether [`WEBAPP_IMPORT_ENV`] turns website imports on.
 #[must_use]
@@ -105,6 +107,7 @@ pub struct WebappBridge {
     allow_url: bool,
     import_service: Option<ImportService>,
     account: Option<GatewayAccount>,
+    installable: Option<Vec<InstallCommand>>,
 }
 
 impl WebappBridge {
@@ -123,6 +126,7 @@ impl WebappBridge {
             allow_url: false,
             import_service: None,
             account: None,
+            installable: None,
         }
     }
 
@@ -147,6 +151,14 @@ impl WebappBridge {
     #[must_use]
     pub fn with_account(mut self, account: GatewayAccount) -> Self {
         self.account = Some(account);
+        self
+    }
+
+    /// Report `connectors` as the connectors this system can install,
+    /// instead of the bundled catalog's for this system.
+    #[must_use]
+    pub fn with_installable_connectors(mut self, connectors: Vec<InstallCommand>) -> Self {
+        self.installable = Some(connectors);
         self
     }
 }
@@ -175,10 +187,11 @@ impl LoopbackExtension for WebappBridge {
             Some(Arc::new(|| Some(import_not_enabled())))
         };
         let status = StatusState {
-            gateway: context.gateway_info(),
+            core_version: context.gateway_info().version,
             import_enabled: self.import_enabled,
-            ui_url: service.ui_url(),
+            service: service.clone(),
             account,
+            installable: self.installable.clone(),
         };
         Router::new()
             .route("/status", routing::get(handle_status))
@@ -195,55 +208,31 @@ impl LoopbackExtension for WebappBridge {
     }
 }
 
-/// How the gateway service is currently running.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ServiceMode {
-    Daemon,
-    Ephemeral,
-}
-
-/// Response for `GET /webapp/v1/status`.
-///
-/// Intentionally omits filesystem paths, OS usernames, and telemetry install
-/// IDs; the account appears only as its state, region and fingerprint.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct StatusResponse {
-    pub protocol_version: u32,
-    pub core_version: String,
-    pub service_mode: ServiceMode,
-    pub port_conflict_fallback: bool,
-    /// Whether `/webapp/v1/import` accepts imports; off by default.
-    pub import_enabled: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ui_url: Option<String>,
-    /// The Meshy account tickets are redeemed with, from local credentials.
-    pub account: AccountView,
-}
-
 #[derive(Clone)]
 struct StatusState {
-    gateway: GatewayInfo,
+    core_version: String,
     import_enabled: bool,
-    ui_url: Option<String>,
+    service: ImportService,
     account: GatewayAccount,
+    /// Replaces the bundled catalog's connectors for this system.
+    installable: Option<Vec<InstallCommand>>,
 }
 
+/// `GET /webapp/v1/status`: always `200`, whether website imports are on or
+/// off. Reads only memory and local files (the instance registry, install
+/// receipts, the bundled catalog, the credential file): no network, no token
+/// refresh, no credential lock. The only wait is the gateway's loopback
+/// readiness probe of instances that are starting, 2 seconds at most in all.
 async fn handle_status(State(state): State<StatusState>) -> Response {
-    let gateway = &state.gateway;
-    let service_mode = if gateway.persistent || gateway.standalone {
-        ServiceMode::Daemon
-    } else {
-        ServiceMode::Ephemeral
-    };
+    let mut targets = state.service.targets().await;
+    if let Some(installable) = &state.installable {
+        targets.install_commands.clone_from(installable);
+    }
     let payload = StatusResponse {
-        protocol_version: IMPORT_PROTOCOL_VERSION,
-        core_version: gateway.version.clone(),
-        service_mode,
-        port_conflict_fallback: gateway.port != 0 && gateway.port != DEFAULT_GATEWAY_PORT,
-        import_enabled: state.import_enabled,
-        ui_url: state.ui_url.clone(),
-        account: state.account.view(),
+        protocol_version: WEBAPP_PROTOCOL_VERSION,
+        core_version: state.core_version.clone(),
+        account_connected: state.account.view().state == AccountState::SignedIn,
+        dccs: dcc_statuses(state.import_enabled, &targets),
     };
     (StatusCode::OK, Json(payload)).into_response()
 }

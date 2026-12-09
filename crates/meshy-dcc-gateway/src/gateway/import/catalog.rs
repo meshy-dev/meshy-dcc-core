@@ -86,7 +86,7 @@ pub(crate) fn catalog_host(dcc_type: &str) -> Option<CatalogHost> {
 /// The command a user runs to install or upgrade the `dcc_type` connector.
 /// A per-project connector's command carries the literal `<project-folder>`.
 #[must_use]
-pub(crate) fn install_command(dcc_type: &str, per_project: bool) -> String {
+pub fn install_command(dcc_type: &str, per_project: bool) -> String {
     if per_project {
         format!("meshy-dcc install --dcc-type {dcc_type} --project <project-folder> --execute")
     } else {

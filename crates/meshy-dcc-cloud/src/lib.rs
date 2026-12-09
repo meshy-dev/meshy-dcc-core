@@ -41,7 +41,7 @@ pub use profile::{
 };
 pub use token_store::{
     AuthStatus, CredentialSource, LocalAccount, ReauthMarker, ResolvedCredential, StoredAuth,
-    StoredCredentials, TokenStore, account_fingerprint,
+    StoredCredentials, TokenStore,
 };
 
 /// First-party public OAuth 2.1 client identifier for Meshy DCC Core.

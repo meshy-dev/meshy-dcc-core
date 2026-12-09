@@ -4069,7 +4069,9 @@ dependencies = [
  "axum",
  "meshy-dcc-cloud",
  "meshy-dcc-gateway",
+ "meshy-dcc-models",
  "meshy-dcc-transport",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",
@@ -4077,6 +4079,7 @@ dependencies = [
  "tower",
  "tower-http",
  "url",
+ "uuid",
  "workspace-hack",
 ]
 
