@@ -435,18 +435,21 @@ impl PendingImportStore {
 
 #[cfg(test)]
 impl PendingImportStore {
-    /// Close the confirmation window of `id`, `secs_ago` seconds ago.
-    pub(crate) fn expire(&self, id: &str, secs_ago: u64) {
+    /// Close the confirmation window of `id` at the start of the second
+    /// `secs_ago` seconds ago. Returns that Unix second.
+    pub(crate) fn expire(&self, id: &str, secs_ago: u64) -> u64 {
+        let expires_at = now_unix_secs().saturating_sub(secs_ago);
         let mut guard = self.items.lock();
         if let Some(item) = guard.iter_mut().find(|item| item.id == id) {
-            item.expires_at_unix = now_unix_secs().saturating_sub(secs_ago);
+            item.expires_at_unix = expires_at;
         }
+        expires_at
     }
 }
 
 /// Drop the links that were confirmed, dismissed, or whose confirmation
 /// window closed. The window limits starting an import, not following it: a
-/// link whose current attempt's import in `imports` still ran after the
+/// link whose current attempt's import in `imports` still ran when the
 /// window closed stays, so the page can follow that import, also after a
 /// reload, and show how it ended. It starts no new attempt.
 fn prune_expired(items: &mut VecDeque<PendingImportItem>, now: u64, imports: &ImportService) {
@@ -456,9 +459,7 @@ fn prune_expired(items: &mut VecDeque<PendingImportItem>, now: u64, imports: &Im
                 || item
                     .attempt_request_id
                     .as_deref()
-                    .is_some_and(|request_id| {
-                        imports.job_ran_after(request_id, item.expires_at_unix)
-                    }))
+                    .is_some_and(|request_id| imports.job_ran_at(request_id, item.expires_at_unix)))
     });
 }
 

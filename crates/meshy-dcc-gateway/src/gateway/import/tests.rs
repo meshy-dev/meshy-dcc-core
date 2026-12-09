@@ -337,11 +337,24 @@ mod admin_surface {
 
         /// End job `job_id` now, as its work would.
         fn end(admin: &AdminState, job_id: &str) {
+            end_at(admin, job_id, std::time::SystemTime::now());
+        }
+
+        /// End job `job_id` as if its work ended at `ended`.
+        fn end_at(admin: &AdminState, job_id: &str, ended: std::time::SystemTime) {
+            let ago = std::time::SystemTime::now()
+                .duration_since(ended)
+                .unwrap_or_default();
             admin.imports().jobs().update(job_id, |job| {
                 job.status = JobStatus::Error;
                 job.code = Some("download_failed".into());
-                job.finished_at = Some(tokio::time::Instant::now());
+                job.finished_at = tokio::time::Instant::now().checked_sub(ago);
             });
+        }
+
+        /// The start of Unix second `second`.
+        fn unix(second: u64) -> std::time::SystemTime {
+            std::time::UNIX_EPOCH + Duration::from_secs(second)
         }
 
         /// Admit a job for a confirmation's import request, as submitting it would.
@@ -507,6 +520,23 @@ mod admin_surface {
             assert!(listed(&admin).await.is_empty());
         }
 
+        /// An import that ends within the second its link's window closes
+        /// still ran when it closed: the link stays to show how it ended.
+        #[tokio::test]
+        async fn a_link_whose_import_ends_just_after_its_window_closes_stays_listed() {
+            let dir = tempfile::tempdir().unwrap();
+            let admin = AdminState::new(gateway_state(dir.path()));
+
+            let id = enqueue(&admin, "send-94");
+            let job_id = admit(&admin, &confirm(&admin, &id, body(None, None, false)).await);
+            let closed = admin.pending_imports.expire(&id, 1);
+            end_at(&admin, &job_id, unix(closed) + Duration::from_millis(400));
+
+            assert_eq!(listed(&admin).await, [id.as_str()]);
+            let (status, answer) = try_confirm(&admin, &id, body(None, None, true)).await;
+            assert_eq!(status, StatusCode::GONE, "{answer}");
+        }
+
         /// A link with no import running when its window closes goes away
         /// as before: one never confirmed, one whose import was refused at
         /// once, and one whose import ended in time.
@@ -523,10 +553,11 @@ mod admin_surface {
                 &admin,
                 &confirm(&admin, &ended, body(None, None, false)).await,
             );
-            end(&admin, &job_id);
             for id in [&unconfirmed, &refused, &ended] {
                 admin.pending_imports.expire(id, 0);
             }
+            let closed = admin.pending_imports.expire(&ended, 0);
+            end_at(&admin, &job_id, unix(closed) - Duration::from_millis(300));
 
             assert!(listed(&admin).await.is_empty());
             for id in [&unconfirmed, &refused, &ended] {
