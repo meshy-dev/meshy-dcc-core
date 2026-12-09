@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::domain::start_instance::{
-    LAUNCH_PLAN_DIR_NAME, PLACEHOLDER_EXECUTABLE, PLACEHOLDER_PROJECT,
+    LAUNCH_PLAN_DIR_NAME, PLACEHOLDER_DCC_TYPE, PLACEHOLDER_EXECUTABLE, PLACEHOLDER_PROJECT,
     PROJECT_LAUNCH_PLAN_RELATIVE_PATH,
 };
 use meshy_dcc_transport::discovery::file_registry::FileRegistry;
@@ -1923,6 +1923,76 @@ async fn a_host_starts_without_a_project_and_only_its_own_instance_is_taken() {
         1,
         "the host was started with a project"
     );
+}
+
+/// Install records the launch plan under the catalog's spelling of the DCC
+/// type. A start that spells it another way (hyphens for underscores, other
+/// case) still uses that plan, tells the host the plan's spelling (in its
+/// environment and for `{dcc_type}` in its argv), and takes its instance
+/// however the connector spells the type when it registers.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_host_starts_however_its_type_is_spelled() {
+    for (requested, registered) in [
+        ("substance3d-painter", "substance3d_painter"),
+        ("Substance3D_Painter", "substance3d-painter"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = dir.path().join("registry");
+        let marker = dir.path().join("started.txt");
+        let script = format!(
+            "echo \"$MESHY_DCC_START_OPERATION_ID\" > '{0}.tmp'; \
+             echo \"$MESHY_DCC_START_DCC_TYPE\" >> '{0}.tmp'; \
+             echo \"$1\" >> '{0}.tmp'; mv '{0}.tmp' '{0}'",
+            marker.display()
+        );
+        host_plan(
+            &registry,
+            "substance3d_painter",
+            &[&script, "host", PLACEHOLDER_DCC_TYPE],
+        );
+        let port = spawn_host_fixture().await;
+
+        let watch_registry = registry.clone();
+        let watch_marker = marker.clone();
+        let started = tokio::spawn(async move {
+            for _ in 0..200 {
+                if let Ok(text) = std::fs::read_to_string(&watch_marker)
+                    && let Some(operation) = text.lines().next().filter(|line| !line.is_empty())
+                {
+                    return Some(register(
+                        &watch_registry,
+                        registered,
+                        port,
+                        &[("meshy_dcc_operation_id", operation)],
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            None
+        });
+
+        let value = start_host(StartHostRequest {
+            dcc_type: requested.to_string(),
+            registry_dir: registry.clone(),
+            timeout: Duration::from_millis(5_000),
+            interval: Duration::from_millis(50),
+        })
+        .await
+        .unwrap();
+        assert_eq!(value["ok"], true, "{requested}: {value}");
+        let started = started
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("{requested}: the host was not started"));
+        assert_eq!(value["instance_id"], started.instance_id.to_string());
+        let told = std::fs::read_to_string(&marker).unwrap();
+        assert_eq!(
+            told.lines().skip(1).collect::<Vec<_>>(),
+            ["substance3d_painter", "substance3d_painter"],
+            "{requested}: the host was told another spelling"
+        );
+    }
 }
 
 #[cfg(unix)]

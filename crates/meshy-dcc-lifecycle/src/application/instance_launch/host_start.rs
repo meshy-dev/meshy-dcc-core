@@ -6,6 +6,10 @@
 //! per-project host and is refused. The started instance is recognized only
 //! by this launch's operation ID or process ID: another instance of the same
 //! host that registers meanwhile is never taken for it.
+//!
+//! The DCC type matches however it is spelled (`substance3d-painter`,
+//! `substance3d_painter`): the plan, the lock and the started instance are
+//! all found by its normalized key.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -84,7 +88,9 @@ pub async fn start_host(request: StartHostRequest) -> anyhow::Result<Value> {
         Err((blocking, message)) => return failure(blocking, message, json!({})),
     };
 
-    let child = match spawn_host(&plan, &dcc_type, None, &operation_id, &request.registry_dir) {
+    // The host is told the type as its install recorded it in the plan.
+    let plan_dcc = plan.dcc_type.trim().to_ascii_lowercase();
+    let child = match spawn_host(&plan, &plan_dcc, None, &operation_id, &request.registry_dir) {
         Ok(child) => child,
         Err(error) => {
             return failure(
@@ -98,12 +104,14 @@ pub async fn start_host(request: StartHostRequest) -> anyhow::Result<Value> {
     drop(child);
 
     let interval = request.interval.max(Duration::from_millis(50));
+    let key = normalized_dcc_key(&dcc_type);
     let entry = loop {
-        let entries = local_instance::select_entries(&request.registry_dir, Some(&dcc_type), None)?;
+        let entries = local_instance::select_entries(&request.registry_dir, None, None)?;
         if let Some(entry) = entries.into_iter().find(|entry| {
-            entry_metadata(entry, OPERATION_METADATA_KEYS) == Some(operation_id.as_str())
-                || entry.pid == Some(pid)
-                || entry.host_pid == Some(pid)
+            normalized_dcc_key(&entry.dcc_type) == key
+                && (entry_metadata(entry, OPERATION_METADATA_KEYS) == Some(operation_id.as_str())
+                    || entry.pid == Some(pid)
+                    || entry.host_pid == Some(pid))
         }) {
             break entry;
         }
@@ -124,7 +132,8 @@ pub async fn start_host(request: StartHostRequest) -> anyhow::Result<Value> {
     let readiness = local_control::wait_ready_local(
         request.registry_dir.clone(),
         WaitReadyRequest {
-            dcc_type: Some(dcc_type.clone()),
+            // The type as the instance registered it.
+            dcc_type: Some(entry.dcc_type.clone()),
             instance_id: Some(instance_id.clone()),
             required: Vec::new(),
             timeout: request.timeout.saturating_sub(started.elapsed()),
@@ -204,10 +213,19 @@ fn host_plan_in(
             format!("{dcc_type} starts with a project; open its project instead"),
         ));
     }
+    // The plan file is named by the normalized key, so the plan of this host
+    // may spell its type another way; it is checked against its own spelling
+    // then, which `{dcc_type}` and the host's environment both get. A plan
+    // that declares another host is still refused.
+    let spelling = if normalized_dcc_key(&document.dcc_type) == normalized_dcc_key(dcc_type) {
+        document.dcc_type.trim().to_ascii_lowercase()
+    } else {
+        dcc_type.to_string()
+    };
     // No `{project}` token remains, so the project argument is never used.
     LaunchPlan::from_document(
         document,
-        dcc_type,
+        &spelling,
         Path::new(""),
         None,
         LaunchPlanSource::StateRegistry,
