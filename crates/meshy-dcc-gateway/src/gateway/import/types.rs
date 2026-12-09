@@ -184,8 +184,9 @@ impl fmt::Debug for AssetSource {
 }
 
 /// An import ticket (`mdt_…`). The ticket itself is kept only until the job
-/// redeems it (or ends): every clone shares it, and [`Self::take`] removes
-/// it from all of them. Two tickets are equal when their SHA-256 is.
+/// is done redeeming it (Meshy handed over the file or refused it for good)
+/// or ends: every clone shares it, and [`Self::take`] removes it from all of
+/// them. Two tickets are equal when their SHA-256 is.
 #[derive(Clone)]
 pub struct ImportTicket {
     raw: Arc<Mutex<Option<String>>>,
@@ -206,6 +207,12 @@ impl ImportTicket {
     #[must_use]
     pub fn take(&self) -> Option<String> {
         self.raw.lock().take()
+    }
+
+    /// The ticket, while it is kept, to redeem it (again).
+    #[must_use]
+    pub fn peek(&self) -> Option<String> {
+        self.raw.lock().clone()
     }
 
     /// The first 8 hex digits of the ticket's SHA-256, the most of it a log

@@ -636,12 +636,21 @@ export async function pollImportJobUntilSettled(
   onProgress?: (job: ImportJobStatus) => void,
   timeoutMs = 180_000,
 ): Promise<ImportJobStatus> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  let deadline = Date.now() + timeoutMs;
+  let preparingSince: number | undefined;
+  while (preparingSince !== undefined || Date.now() < deadline) {
     const job = await fetchImportJob(jobId);
     onProgress?.(job);
     if (job.status !== 'running') {
       return job;
+    }
+    // Meshy preparing the file does not count toward the wait: the gateway
+    // gives it ten minutes of its own.
+    if (job.stage === 'preparing') {
+      preparingSince ??= Date.now();
+    } else if (preparingSince !== undefined) {
+      deadline += Date.now() - preparingSince;
+      preparingSince = undefined;
     }
     await new Promise((resolve) => setTimeout(resolve, 600));
   }

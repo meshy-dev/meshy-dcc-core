@@ -154,7 +154,7 @@ fn spawn_gateway_idle_shutdown_task(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let poll = idle_timeout::IDLE_POLL;
-        let mut idle_since: Option<std::time::Instant> = None;
+        let mut idle_since: Option<tokio::time::Instant> = None;
         let mut seen_backend = false;
 
         loop {
@@ -164,7 +164,9 @@ fn spawn_gateway_idle_shutdown_task(
                 gw_state.live_instances(reg).len()
             };
 
-            if live_count == 0 && ui_present() {
+            // An open admin page, or work an extension accepted (such as a
+            // website import Meshy is still preparing), keeps it up too.
+            if live_count == 0 && (ui_present() || gw_state.ingress.activity_probes_busy()) {
                 idle_since = None;
                 continue;
             }
@@ -179,7 +181,7 @@ fn spawn_gateway_idle_shutdown_task(
                 continue;
             }
 
-            let since = *idle_since.get_or_insert_with(std::time::Instant::now);
+            let since = *idle_since.get_or_insert_with(tokio::time::Instant::now);
             let elapsed = since.elapsed();
             let grace = idle_grace(grace, seen_backend);
             tracing::debug!(
@@ -1492,6 +1494,37 @@ mod tests {
             std::sync::atomic::Ordering::Relaxed,
         );
         assert!(!ui_present());
+    }
+
+    /// A temporary gateway with no host left stays up while an extension
+    /// reports work, and stops once the grace runs out after it ends.
+    #[cfg(feature = "import")]
+    #[tokio::test(start_paused = true)]
+    async fn reported_work_keeps_an_idle_gateway_up() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempfile::tempdir().unwrap();
+        let gs = crate::gateway::import::testing::gateway_state(dir.path());
+        let busy = Arc::new(AtomicBool::new(true));
+        let probe = busy.clone();
+        gs.ingress
+            .register_activity_probe(Arc::new(move || probe.load(Ordering::SeqCst)));
+        let (yield_tx, yield_rx) = watch::channel(false);
+        let grace = idle_timeout::FIRST_BACKEND_GRACE;
+        let task = spawn_gateway_idle_shutdown_task(
+            gs.registry.clone(),
+            gs.clone(),
+            Arc::new(yield_tx),
+            grace,
+        );
+
+        tokio::time::sleep(grace * 3).await;
+        assert!(!*yield_rx.borrow(), "stopped while work was running");
+
+        busy.store(false, Ordering::SeqCst);
+        tokio::time::sleep(grace + idle_timeout::IDLE_POLL * 2).await;
+        assert!(*yield_rx.borrow(), "still up after the grace");
+        task.await.unwrap();
     }
 
     #[test]

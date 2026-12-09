@@ -23,6 +23,7 @@ import {
   allowedResolvePolicies,
 } from './api';
 import { dccName } from './catalog';
+import { importStageLabel } from './model';
 import { Command, DccLogo, ExternalLink, Icon, Tag, type T } from './ui';
 
 type SendState =
@@ -210,9 +211,14 @@ export function LibraryPanel(props: {
         return;
       }
 
-      setItemState(item.id, { kind: 'sending', stage: submission.accepted.stage || t('product.pendingImport.stage.importing') });
+      setItemState(item.id, {
+        kind: 'sending',
+        stage: submission.accepted.stage
+          ? importStageLabel(submission.accepted.stage, t)
+          : t('product.pendingImport.stage.importing'),
+      });
       const finalJob = await pollImportJobUntilSettled(submission.accepted.job_id, (job) => {
-        if (job.stage) setItemState(item.id, { kind: 'sending', stage: job.stage });
+        if (job.stage) setItemState(item.id, { kind: 'sending', stage: importStageLabel(job.stage, t) });
       });
 
       if (finalJob.status === 'needs_action') {
@@ -254,7 +260,7 @@ export function LibraryPanel(props: {
     try {
       await resolveImportJob(jobId, policy);
       const finalJob = await pollImportJobUntilSettled(jobId, (job) => {
-        if (job.stage) setItemState(taskId, { kind: 'sending', stage: job.stage });
+        if (job.stage) setItemState(taskId, { kind: 'sending', stage: importStageLabel(job.stage, t) });
       });
       if (finalJob.status === 'ok') {
         setItemState(taskId, {

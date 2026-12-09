@@ -352,6 +352,7 @@
   "pendingImport.painterConflict": "A project is already open in Substance 3D Painter. Choose how to continue:",
   "pendingImport.stage.preparing": "Preparing import…",
   "pendingImport.stage.importing": "Importing into DCC…",
+  "pendingImport.stage.meshyPreparing": "Meshy is preparing the file…",
   "pendingImport.imported": "Imported “{asset}” into {app}",
   "pendingImport.failed": "Import did not finish.",
   "pendingImport.checkScene": "The asset may already be in {app}. Check the scene before importing it again.",

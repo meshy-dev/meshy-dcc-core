@@ -12,11 +12,17 @@
 //! connector imports, in its order of preference, and Meshy answers with the
 //! one it chose and whether the file carries animation.
 //!
+//! A redeem asks once. Meshy may answer that it is still preparing the file
+//! (converting it, exporting its animation) and when to ask again; the
+//! import job asks again, with the same ticket and formats, and tries again
+//! after a temporary failure.
+//!
 //! Every outcome maps to one [`RedeemFailure`] with a fixed message: nothing
 //! from the server's answer or the HTTP client reaches the caller.
 
 use std::fmt;
 use std::future::Future;
+use std::ops::RangeInclusive;
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -34,8 +40,20 @@ use crate::token_store::{LocalAccount, ResolvedCredential, StoredAuth, TokenStor
 /// Most formats a redeem request sends.
 pub const MAX_REDEEM_FORMATS: usize = 16;
 
-/// The longest `Retry-After` a rate-limited redeem waits for, once.
+/// How long one redeem request may take. Meshy holds a request up to about
+/// 20 seconds while it prepares the file.
+pub const REDEEM_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The longest `Retry-After` of a rate limit that is waited for.
 const MAX_RETRY_AFTER_SECS: u64 = 10;
+
+/// The `retry_after_ms` of a `preparing` answer that is waited for; any
+/// other value, or none, waits [`DEFAULT_PREPARING_WAIT`].
+const PREPARING_WAIT_MS: RangeInclusive<u64> = 1000..=10_000;
+
+/// The wait before asking again about a file Meshy is preparing, when it
+/// names no usable one.
+const DEFAULT_PREPARING_WAIT: Duration = Duration::from_secs(2);
 
 /// The most an answer may hold. The agreed ones are a few hundred bytes; a
 /// larger one is something else in the way and is not read.
@@ -68,6 +86,17 @@ impl fmt::Debug for RedeemedAsset {
             .field("url_expires_at", &self.url_expires_at)
             .finish()
     }
+}
+
+/// What Meshy answered a redeem with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RedeemAnswer {
+    /// The file is ready.
+    Ready(RedeemedAsset),
+    /// Meshy is still preparing the file (converting it, exporting its
+    /// animation): ask again, with the same ticket and formats, after
+    /// `retry_after`.
+    Preparing { retry_after: Duration },
 }
 
 /// Why Meshy would not hand over the download (`download_not_allowed`).
@@ -133,9 +162,13 @@ pub enum RedeemFailure {
         /// How long a rate limit still lasts, when Meshy said.
         retry_after_ms: Option<u64>,
     },
-    /// Temporary: rate limiting, a server error, the network, or an answer
-    /// that is not the agreed JSON.
+    /// Temporary: rate limiting, a server error, the network (no answer
+    /// within [`REDEEM_REQUEST_TIMEOUT`] included), or an answer that is not
+    /// the agreed JSON.
     Unavailable,
+    /// Temporary: rate limited (a 429 that is not `download_not_allowed`),
+    /// with a `Retry-After` of 1 to 10 seconds to wait before asking again.
+    Throttled { retry_after: Duration },
     /// Anything that retrying will not fix: a refused ticket or formats, a
     /// token that is not `meshy-dcc`'s, an unexpected answer (a format that
     /// was not asked for included), credential file I/O.
@@ -152,7 +185,7 @@ impl RedeemFailure {
             Self::TicketExpired => "ticket_expired",
             Self::NoCommonFormat { .. } => "no_common_format",
             Self::DownloadNotAllowed { .. } => "download_not_allowed",
-            Self::Unavailable => "download_failed",
+            Self::Unavailable | Self::Throttled { .. } => "download_failed",
             Self::Internal => "internal_error",
         }
     }
@@ -160,7 +193,25 @@ impl RedeemFailure {
     /// Whether the website may retry with a new ticket.
     #[must_use]
     pub const fn retryable(&self) -> bool {
-        matches!(self, Self::TicketExpired | Self::Unavailable)
+        matches!(
+            self,
+            Self::TicketExpired | Self::Unavailable | Self::Throttled { .. }
+        )
+    }
+
+    /// Whether asking again, with the same ticket, may succeed.
+    #[must_use]
+    pub const fn is_temporary(&self) -> bool {
+        matches!(self, Self::Unavailable | Self::Throttled { .. })
+    }
+
+    /// How long Meshy asked to wait before asking again, when it said.
+    #[must_use]
+    pub const fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Throttled { retry_after } => Some(*retry_after),
+            _ => None,
+        }
     }
 
     /// Fixed English wording for the job message.
@@ -178,7 +229,9 @@ impl RedeemFailure {
                 "Meshy has no format of this model that the connector imports"
             }
             Self::DownloadNotAllowed { .. } => "Meshy does not allow downloading this model now",
-            Self::Unavailable => "the Meshy service could not exchange the import ticket",
+            Self::Unavailable | Self::Throttled { .. } => {
+                "the Meshy service could not exchange the import ticket"
+            }
             Self::Internal => "Meshy DCC could not exchange the import ticket",
         }
     }
@@ -237,7 +290,7 @@ fn download_refusal(answer: Option<&Value>) -> Option<RedeemFailure> {
 
 /// A future returned by [`TicketRedeemer::redeem`].
 pub type RedeemFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<RedeemedAsset, RedeemFailure>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = Result<RedeemAnswer, RedeemFailure>> + Send + 'a>>;
 
 /// Exchanges import tickets for download URLs; a trait so the import service
 /// can run against a test double.
@@ -246,8 +299,8 @@ pub trait TicketRedeemer: Send + Sync {
     /// refresh, no lock.
     fn local_account(&self) -> LocalAccount;
 
-    /// Exchange `ticket` for its download URL, in one of `formats` (the
-    /// target connector's, in its order of preference).
+    /// Ask once to exchange `ticket` for its download URL, in one of
+    /// `formats` (the target connector's, in its order of preference).
     fn redeem<'a>(&'a self, ticket: &'a str, formats: &'a [String]) -> RedeemFuture<'a>;
 }
 
@@ -298,7 +351,7 @@ impl MeshyTicketRedeemer {
         &self,
         ticket: &str,
         formats: &[String],
-    ) -> Result<RedeemedAsset, RedeemFailure> {
+    ) -> Result<RedeemAnswer, RedeemFailure> {
         // Meshy refuses a malformed list as `invalid_formats`: never send one.
         if !are_redeem_formats(formats) {
             return Err(RedeemFailure::Internal);
@@ -306,7 +359,6 @@ impl MeshyTicketRedeemer {
         let auth = self.auth()?;
         let mut credential = auth.resolve_bearer_token().await.map_err(refresh_failure)?;
         let mut refreshed_after_401 = false;
-        let mut waited_for_rate_limit = false;
         loop {
             let endpoint = match &self.redeem_url {
                 Some(url) => url.as_str().to_string(),
@@ -317,6 +369,7 @@ impl MeshyTicketRedeemer {
                 .post(&endpoint)
                 .bearer_auth(&credential.bearer_token)
                 .header(http::header::ACCEPT, "application/json")
+                .timeout(REDEEM_REQUEST_TIMEOUT)
                 .json(&serde_json::json!({ "ticket": ticket, "formats": formats }))
                 .send()
                 .await
@@ -331,18 +384,24 @@ impl MeshyTicketRedeemer {
                 if let Some(refusal) = download_refusal(Some(&answer)) {
                     return Err(refusal);
                 }
-                // Only a `ready` answer hands over the file; any other is
-                // not the agreed answer, whatever else it holds.
-                if answer.get("status").and_then(Value::as_str) != Some("ready") {
-                    return Err(RedeemFailure::Unavailable);
-                }
-                let asset = serde_json::from_value::<RedeemedAsset>(answer)
-                    .map_err(|_| RedeemFailure::Unavailable)?;
-                // Meshy picks one of the formats asked for.
-                if !formats.contains(&asset.format) {
-                    return Err(RedeemFailure::Internal);
-                }
-                return Ok(asset);
+                return match answer.get("status").and_then(Value::as_str) {
+                    // Only a `ready` answer hands over the file.
+                    Some("ready") => {
+                        let asset = serde_json::from_value::<RedeemedAsset>(answer)
+                            .map_err(|_| RedeemFailure::Unavailable)?;
+                        // Meshy picks one of the formats asked for.
+                        if !formats.contains(&asset.format) {
+                            return Err(RedeemFailure::Internal);
+                        }
+                        Ok(RedeemAnswer::Ready(asset))
+                    }
+                    // Of a `preparing` answer only the wait is read.
+                    Some("preparing") => Ok(RedeemAnswer::Preparing {
+                        retry_after: preparing_wait(answer.get("retry_after_ms")),
+                    }),
+                    // Any other is not the agreed answer.
+                    _ => Err(RedeemFailure::Unavailable),
+                };
             }
             let challenge = resp
                 .headers()
@@ -376,13 +435,15 @@ impl MeshyTicketRedeemer {
                         .map_err(refresh_failure)?;
                     credential = ResolvedCredential::from_stored(refreshed);
                 }
-                429 => match rate_limit_wait {
-                    Some(secs) if !waited_for_rate_limit => {
-                        waited_for_rate_limit = true;
-                        tokio::time::sleep(Duration::from_secs(secs)).await;
-                    }
-                    _ => return Err(RedeemFailure::Unavailable),
-                },
+                // Temporary: the job asks again, after the wait named here
+                // when it is short.
+                429 => {
+                    return Err(rate_limit_wait.map_or(RedeemFailure::Unavailable, |secs| {
+                        RedeemFailure::Throttled {
+                            retry_after: Duration::from_secs(secs),
+                        }
+                    }));
+                }
                 400 | 403 | 404 | 422 => {
                     return Err(match (status.as_u16(), code) {
                         (403, Some("ticket_account_mismatch")) => RedeemFailure::AccountMismatch,
@@ -465,8 +526,17 @@ async fn read_answer(mut resp: reqwest::Response) -> Option<Vec<u8>> {
     Some(body)
 }
 
+/// The wait of a `preparing` answer: its `retry_after_ms` when that is an
+/// integer from 1000 to 10000, otherwise [`DEFAULT_PREPARING_WAIT`].
+fn preparing_wait(retry_after_ms: Option<&Value>) -> Duration {
+    retry_after_ms
+        .and_then(Value::as_u64)
+        .filter(|ms| PREPARING_WAIT_MS.contains(ms))
+        .map_or(DEFAULT_PREPARING_WAIT, Duration::from_millis)
+}
+
 /// `Retry-After` as whole seconds from 1 to 10; anything else (a date, a
-/// fraction, out of range, missing) means "do not wait".
+/// fraction, out of range, missing) names no wait.
 fn retry_after_secs(headers: &http::HeaderMap) -> Option<u64> {
     let raw = headers
         .get(http::header::RETRY_AFTER)?

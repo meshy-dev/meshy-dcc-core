@@ -571,6 +571,35 @@ test.describe('meshy-dcc ui', () => {
     expect(confirms.at(-1)?.new_attempt).toBeUndefined();
   });
 
+  test('a job whose file Meshy is still preparing says so until it is ready', async ({ page }) => {
+    let ready = false;
+    const jobs = await mockLinkImport(page, { format: 'glb' });
+    await page.route('**/admin/api/imports/import', (route) => {
+      const body = route.request().postDataJSON();
+      jobs.set(body.request_id, 'job-1');
+      return route.fulfill({
+        status: 202,
+        json: { job_id: 'job-1', request_id: body.request_id, status: 'running', stage: 'downloading' },
+      });
+    });
+    await page.route('**/admin/api/imports/jobs/job-1', (route) =>
+      route.fulfill({
+        json: ready
+          ? {
+            job_id: 'job-1', request_id: 'attempt-1', status: 'ok', stage: 'completed', duration_ms: 5,
+            format: 'glb', readback: { imported_nodes: ['Hero'], imported_count: 1, warnings: [] },
+          }
+          : { job_id: 'job-1', request_id: 'attempt-1', status: 'running', stage: 'preparing', duration_ms: 5 },
+      }));
+
+    await open(page, 'home');
+    const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+    await card.getByRole('button', { name: 'Confirm & Import' }).click();
+    await expect(card.getByText('Meshy is preparing the file…')).toBeVisible();
+    ready = true;
+    await expect(card.getByText('Imported “Hero” into Blender')).toBeVisible();
+  });
+
   test('a reloaded page decides a waiting job in its own instance, whatever the page selects', async ({ page }) => {
     const painterA = 'a1a1a1a1-0000-4000-8000-00000000000a';
     const painterB = 'b2b2b2b2-0000-4000-8000-00000000000b';

@@ -3,7 +3,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -34,6 +33,8 @@ struct Answer {
     status: u16,
     headers: Vec<(&'static str, String)>,
     body: String,
+    /// How long the endpoint takes to answer.
+    delay: Duration,
 }
 
 fn json_answer(status: u16, body: Value) -> Answer {
@@ -41,6 +42,7 @@ fn json_answer(status: u16, body: Value) -> Answer {
         status,
         headers: vec![("content-type", "application/json".to_string())],
         body: body.to_string(),
+        delay: Duration::ZERO,
     }
 }
 
@@ -49,11 +51,17 @@ fn text_answer(status: u16, body: &str) -> Answer {
         status,
         headers: vec![("content-type", "text/html".to_string())],
         body: body.to_string(),
+        delay: Duration::ZERO,
     }
 }
 
 fn with_header(mut answer: Answer, name: &'static str, value: &str) -> Answer {
     answer.headers.push((name, value.to_string()));
+    answer
+}
+
+fn after(delay: Duration, mut answer: Answer) -> Answer {
+    answer.delay = delay;
     answer
 }
 
@@ -137,6 +145,9 @@ async fn redeem_route(State(script): State<Script>, headers: HeaderMap, body: By
         body: serde_json::from_slice(&body).unwrap_or(Value::Null),
     });
     let answer = script.redeem.lock().pop_front();
+    if let Some(delay) = answer.as_ref().map(|answer| answer.delay) {
+        tokio::time::sleep(delay).await;
+    }
     respond(answer)
 }
 
@@ -225,14 +236,22 @@ impl MockMeshy {
             .unwrap();
     }
 
-    async fn redeem(&self) -> Result<RedeemedAsset, RedeemFailure> {
+    async fn redeem(&self) -> Result<RedeemAnswer, RedeemFailure> {
         self.redeem_with(&formats()).await
     }
 
-    async fn redeem_with(&self, formats: &[String]) -> Result<RedeemedAsset, RedeemFailure> {
+    async fn redeem_with(&self, formats: &[String]) -> Result<RedeemAnswer, RedeemFailure> {
         MeshyTicketRedeemer::new(self.store.clone())
             .redeem(TICKET, formats)
             .await
+    }
+}
+
+/// The file of a `ready` answer.
+fn ready_asset(outcome: Result<RedeemAnswer, RedeemFailure>) -> RedeemedAsset {
+    match outcome {
+        Ok(RedeemAnswer::Ready(asset)) => asset,
+        other => panic!("expected a ready answer, got {other:?}"),
     }
 }
 
@@ -266,7 +285,7 @@ async fn a_ticket_redeems_with_the_stored_meshy_dcc_token() {
     meshy.sign_in(3600);
     meshy.redeem_answers([redeemed()]);
 
-    let asset = meshy.redeem().await.unwrap();
+    let asset = ready_asset(meshy.redeem().await);
     assert_eq!(asset.url, CDN_URL);
     assert_eq!(asset.format, "glb");
     assert!(!asset.animation);
@@ -291,7 +310,7 @@ async fn the_answer_names_the_chosen_format_and_animation() {
     let meshy = MockMeshy::start().await;
     meshy.sign_in(3600);
     meshy.redeem_answers([json_answer(200, ready("fbx", true))]);
-    let asset = meshy.redeem().await.unwrap();
+    let asset = ready_asset(meshy.redeem().await);
     assert_eq!(asset.format, "fbx");
     assert!(asset.animation);
     assert_eq!(asset.file_name, "model.fbx");
@@ -322,17 +341,8 @@ async fn a_ready_answer_must_name_an_asked_format_and_animation() {
                    "file_name": "model.glb", "url_expires_at": "2026-12-08T12:00:00Z"}),
             Unavailable,
         ),
-        (
-            "preparing",
-            json!({"status": "preparing", "retry_after_ms": 2000}),
-            Unavailable,
-        ),
-        (
-            "preparing with the file",
-            with_status(json!("preparing")),
-            Unavailable,
-        ),
         ("another status", with_status(json!("done")), Unavailable),
+        ("status is not a string", with_status(json!(1)), Unavailable),
         ("no status", no_status, Unavailable),
     ] {
         let meshy = MockMeshy::start().await;
@@ -341,6 +351,96 @@ async fn a_ready_answer_must_name_an_asked_format_and_animation() {
         assert_eq!(meshy.redeem().await, Err(expected), "{name}");
         assert_eq!(meshy.redeem_calls().len(), 1, "{name}");
     }
+}
+
+/// `preparing` asks the job to ask again: core reads only `status` and
+/// `retry_after_ms`, which it takes from 1000 to 10000 and otherwise reads
+/// as 2000.
+#[tokio::test]
+async fn a_preparing_answer_says_when_to_ask_again() {
+    let preparing = |retry_after_ms: Option<Value>| {
+        let mut answer = json!({"status": "preparing"});
+        if let Some(ms) = retry_after_ms {
+            answer["retry_after_ms"] = ms;
+        }
+        answer
+    };
+    let mut with_the_file = ready("glb", false);
+    with_the_file["status"] = json!("preparing");
+    with_the_file["retry_after_ms"] = json!(1500);
+    for (name, body, wait_ms) in [
+        ("1500", preparing(Some(json!(1500))), 1500),
+        ("the shortest", preparing(Some(json!(1000))), 1000),
+        ("the longest", preparing(Some(json!(10_000))), 10_000),
+        ("missing", preparing(None), 2000),
+        ("0", preparing(Some(json!(0))), 2000),
+        ("999", preparing(Some(json!(999))), 2000),
+        ("10001", preparing(Some(json!(10_001))), 2000),
+        ("50000", preparing(Some(json!(50_000))), 2000),
+        ("negative", preparing(Some(json!(-1500))), 2000),
+        ("a fraction", preparing(Some(json!(1500.5))), 2000),
+        ("a string", preparing(Some(json!("1500"))), 2000),
+        ("null", preparing(Some(Value::Null)), 2000),
+        ("with the file's fields", with_the_file.clone(), 1500),
+    ] {
+        let meshy = MockMeshy::start().await;
+        meshy.sign_in(3600);
+        meshy.redeem_answers([json_answer(200, body)]);
+        assert_eq!(
+            meshy.redeem().await,
+            Ok(RedeemAnswer::Preparing {
+                retry_after: Duration::from_millis(wait_ms)
+            }),
+            "{name}"
+        );
+        assert_eq!(meshy.redeem_calls().len(), 1, "{name}: asked once");
+    }
+}
+
+/// Moves the paused test clock on in 1 ms steps. An answer written to a
+/// loopback socket reaches its reader a moment later; without the steps the
+/// clock could jump to the next deadline (a request timeout) first.
+struct ClockTicker(tokio::task::JoinHandle<()>);
+
+impl ClockTicker {
+    fn start() -> Self {
+        Self(tokio::spawn(async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }))
+    }
+}
+
+impl Drop for ClockTicker {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// One redeem request may take a minute: Meshy holds a request up to about
+/// 20 seconds while it prepares the file.
+#[tokio::test(start_paused = true)]
+async fn a_redeem_request_waits_a_minute_for_its_answer() {
+    let _ticker = ClockTicker::start();
+    let meshy = MockMeshy::start().await;
+    meshy.sign_in(3600);
+    meshy.redeem_answers([after(Duration::from_secs(45), redeemed())]);
+    let started = tokio::time::Instant::now();
+    assert_eq!(ready_asset(meshy.redeem().await).url, CDN_URL);
+    assert!(started.elapsed() >= Duration::from_secs(45));
+
+    let meshy = MockMeshy::start().await;
+    meshy.sign_in(3600);
+    meshy.redeem_answers([after(Duration::from_secs(61), redeemed())]);
+    let started = tokio::time::Instant::now();
+    assert_eq!(meshy.redeem().await, Err(RedeemFailure::Unavailable));
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_secs(60) && waited < Duration::from_secs(61),
+        "{waited:?}"
+    );
+    assert_eq!(meshy.redeem_calls().len(), 1);
 }
 
 /// Only a 200 hands over the file. Any other success status is an
@@ -791,32 +891,63 @@ async fn download_not_allowed_is_read_from_the_code_on_any_status() {
     );
 }
 
+/// A rate limit with a short `Retry-After` says how long to wait; the job
+/// asks again, not the redeem.
 #[tokio::test]
-async fn a_short_retry_after_waits_once() {
+async fn a_rate_limit_names_its_wait_and_is_asked_once() {
+    for secs in [1, 3, 10] {
+        let meshy = MockMeshy::start().await;
+        meshy.sign_in(3600);
+        meshy.redeem_answers([
+            with_header(
+                text_answer(429, "slow down"),
+                "retry-after",
+                &secs.to_string(),
+            ),
+            redeemed(),
+        ]);
+        let failure = meshy.redeem().await.unwrap_err();
+        assert_eq!(
+            failure,
+            RedeemFailure::Throttled {
+                retry_after: Duration::from_secs(secs)
+            }
+        );
+        assert_eq!(meshy.redeem_calls().len(), 1, "{secs}: asked once");
+        assert_eq!(failure.code(), "download_failed");
+        assert!(failure.retryable() && failure.is_temporary());
+        assert_eq!(failure.retry_after(), Some(Duration::from_secs(secs)));
+    }
+    // A 429 with any other `Retry-After`, or none, waits as the job does.
     let meshy = MockMeshy::start().await;
     meshy.sign_in(3600);
-    meshy.redeem_answers([
-        with_header(text_answer(429, "slow down"), "retry-after", "1"),
-        redeemed(),
-    ]);
-    let started = Instant::now();
-    assert_eq!(meshy.redeem().await.unwrap().url, CDN_URL);
-    assert!(started.elapsed() >= Duration::from_secs(1));
-    assert_eq!(meshy.redeem_calls().len(), 2);
-    // The same request again: the same ticket and formats.
-    let calls = meshy.redeem_calls();
-    assert_eq!(calls[0].body, calls[1].body);
-    assert_eq!(calls[1].body["formats"], json!(["fbx", "obj", "glb"]));
+    meshy.redeem_answers([json_answer(429, json!({"code": "rate_limited"}))]);
+    let failure = meshy.redeem().await.unwrap_err();
+    assert_eq!(failure, RedeemFailure::Unavailable);
+    assert_eq!(failure.retry_after(), None);
+    assert!(failure.is_temporary());
+}
 
-    let meshy = MockMeshy::start().await;
-    meshy.sign_in(3600);
-    meshy.redeem_answers([
-        with_header(text_answer(429, "slow down"), "retry-after", "1"),
-        with_header(text_answer(429, "slow down"), "retry-after", "1"),
-        redeemed(),
-    ]);
-    assert_eq!(meshy.redeem().await, Err(RedeemFailure::Unavailable));
-    assert_eq!(meshy.redeem_calls().len(), 2, "waits only once");
+/// What the job tries again: only temporary failures.
+#[test]
+fn only_temporary_failures_are_asked_again() {
+    use RedeemFailure::*;
+    for failure in [
+        ReauthRequired,
+        AccountMismatch,
+        TicketExpired,
+        NoCommonFormat {
+            available_formats: None,
+        },
+        DownloadNotAllowed {
+            reason: DownloadRefusal::RateLimited,
+            retry_after_ms: Some(1000),
+        },
+        Internal,
+    ] {
+        assert!(!failure.is_temporary(), "{failure:?}");
+        assert_eq!(failure.retry_after(), None, "{failure:?}");
+    }
 }
 
 #[tokio::test]
@@ -826,7 +957,7 @@ async fn a_401_refreshes_once_then_redeems_with_the_new_token() {
     meshy.redeem_answers([invalid_token(), redeemed()]);
     meshy.token_answers([renewed("access-2")]);
 
-    assert_eq!(meshy.redeem().await.unwrap().url, CDN_URL);
+    assert_eq!(ready_asset(meshy.redeem().await).url, CDN_URL);
     let calls = meshy.redeem_calls();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[1].authorization.as_deref(), Some("Bearer access-2"));
@@ -862,7 +993,7 @@ async fn a_401_after_a_new_sign_in_redeems_at_its_issuer() {
     first.store.save(&signed_in_again).unwrap();
     drop(lock);
 
-    assert_eq!(redeem.await.unwrap().unwrap().url, CDN_URL);
+    assert_eq!(ready_asset(redeem.await.unwrap()).url, CDN_URL);
     assert_eq!(first.redeem_calls().len(), 1);
     let calls = second.redeem_calls();
     assert_eq!(calls.len(), 1);
@@ -1077,11 +1208,12 @@ async fn a_redeem_url_takes_the_redeem_and_the_issuer_keeps_the_refresh() {
     issuer.token_answers([renewed("access-2")]);
     let url = RedeemUrl::parse(&format!("{}{REDEEM_PATH}", redeem_host.base)).unwrap();
 
-    let asset = MeshyTicketRedeemer::new(issuer.store.clone())
-        .with_redeem_url(Some(url))
-        .redeem(TICKET, &formats())
-        .await
-        .unwrap();
+    let asset = ready_asset(
+        MeshyTicketRedeemer::new(issuer.store.clone())
+            .with_redeem_url(Some(url))
+            .redeem(TICKET, &formats())
+            .await,
+    );
     assert_eq!(asset.url, CDN_URL);
     assert!(issuer.redeem_calls().is_empty());
     assert_eq!(issuer.token_calls(), 1);

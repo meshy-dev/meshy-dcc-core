@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use meshy_dcc_cloud::import_params::{
@@ -18,6 +18,7 @@ use meshy_dcc_gateway::gateway::import::{
     ImportOutcome, connector_install_command, parse_import_result,
 };
 use serde_json::{Map, Value, json};
+use tokio::time::Instant;
 
 use crate::application::control_plane::DccControlPlane;
 use crate::domain::refusal::{Refusal, RefusalKind};
@@ -300,9 +301,12 @@ pub async fn submit_and_poll_gateway_import(
     };
 
     let job_url = format!("{trimmed}{GATEWAY_IMPORTS_PATH}/jobs/{job_id}");
-    let deadline = Instant::now() + DEFAULT_IMPORT_POLL_TIMEOUT;
+    let mut deadline = Instant::now() + DEFAULT_IMPORT_POLL_TIMEOUT;
+    // Meshy preparing the file does not count toward the wait: the gateway
+    // gives it ten minutes of its own.
+    let mut preparing_since: Option<Instant> = None;
     loop {
-        if Instant::now() >= deadline {
+        if preparing_since.is_none() && Instant::now() >= deadline {
             anyhow::bail!("timed out waiting for import job '{job_id}'");
         }
         let poll = http
@@ -322,6 +326,11 @@ pub async fn submit_and_poll_gateway_import(
 
         match job.get("status").and_then(Value::as_str) {
             Some("running") | Some("pending") => {
+                if job.get("stage").and_then(Value::as_str) == Some("preparing") {
+                    preparing_since.get_or_insert_with(Instant::now);
+                } else if let Some(since) = preparing_since.take() {
+                    deadline += since.elapsed();
+                }
                 tokio::time::sleep(IMPORT_POLL_INTERVAL).await;
             }
             Some("ok") | Some("needs_action") => return Ok(job),
@@ -685,6 +694,72 @@ mod tests {
         assert_eq!(result["status"], "ok");
         assert_eq!(result["readback"]["mesh_imported"], true);
         assert_eq!(polls.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    /// The five minutes the CLI waits for a job stop while Meshy prepares
+    /// the file. (On the paused clock, moved on in 1 ms steps so that the
+    /// loopback answers arrive before the clock jumps to a request timeout.)
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_a_job_does_not_count_meshy_preparing_the_file() {
+        let ticker = tokio::spawn(async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        let started = Instant::now();
+        // Ten minutes preparing, then downloading for good.
+        let app = Router::new()
+            .route(
+                "/admin/api/imports/import",
+                post(|| async {
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(
+                            json!({"job_id": "job-9", "status": "running", "stage": "downloading"}),
+                        ),
+                    )
+                }),
+            )
+            .route(
+                "/admin/api/imports/jobs/job-9",
+                get(move || async move {
+                    let stage = if started.elapsed() < Duration::from_secs(600) {
+                        "preparing"
+                    } else {
+                        "downloading"
+                    };
+                    Json(json!({"job_id": "job-9", "status": "running", "stage": stage}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let error = submit_and_poll_gateway_import(
+            &format!("http://{addr}"),
+            GatewayImportRequest {
+                request_id: "req-9".to_string(),
+                dcc_type: "blender".to_string(),
+                instance_id: None,
+                source: GatewayImportSource::Ticket("mdt_test".to_string()),
+                format: "glb".to_string(),
+                name: None,
+                conflict_policy: None,
+                animation: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        let waited = started.elapsed();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(
+            waited >= Duration::from_secs(900) && waited < Duration::from_secs(910),
+            "{waited:?}"
+        );
+        ticker.abort();
         server.abort();
     }
 

@@ -21,6 +21,8 @@ mod installed;
 mod jobs;
 mod launch;
 #[cfg(test)]
+mod redeem_retry_tests;
+#[cfg(test)]
 mod scene_import_tests;
 mod scrub;
 mod service;

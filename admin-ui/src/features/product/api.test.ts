@@ -8,6 +8,7 @@ import {
   extractLibraryItems,
   fetchImportJob,
   fetchImportTargets,
+  pollImportJobUntilSettled,
   resolveImportJob,
   submitImport,
   waitForVersion,
@@ -117,6 +118,36 @@ describe('imports', () => {
       { url: `${API_BASE}/imports/jobs/job-1/resolve`, method: 'POST' },
     ]);
     expect(calls.some(({ url }) => url.includes('/webapp/'))).toBe(false);
+  });
+  it('wait for a job without counting the time Meshy prepares its file', async () => {
+    vi.useFakeTimers();
+    try {
+      const start = Date.now();
+      // Ten minutes preparing, then downloading for good.
+      vi.stubGlobal('fetch', async () => {
+        const stage = Date.now() - start < 600_000 ? 'preparing' : 'downloading';
+        return new Response(JSON.stringify({ job_id: 'job-1', request_id: 'req-1', status: 'running', stage }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      });
+      let settled: unknown;
+      const polled = pollImportJobUntilSettled('job-1', undefined, 180_000).then(
+        (job) => {
+          settled = job;
+        },
+        (err: unknown) => {
+          settled = err;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(770_000);
+      expect(settled).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(settled).toBeInstanceOf(Error);
+      await polled;
+    } finally {
+      vi.useRealTimers();
+    }
   });
   it('offer only the ways to continue a waiting job allows', () => {
     const job = (details?: Record<string, unknown>) => ({

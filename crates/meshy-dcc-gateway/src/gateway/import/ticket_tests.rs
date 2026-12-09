@@ -294,8 +294,9 @@ async fn idempotency_compares_the_ticket_before_the_account() {
 }
 
 /// How each redeem failure ends the job: the code, whether the website may
-/// retry, `details.stage` for `download_failed`, and fixed wording.
-#[tokio::test]
+/// retry, `details.stage` for `download_failed`, and fixed wording. (The
+/// temporary failure is tried twice more first, on the paused clock.)
+#[tokio::test(start_paused = true)]
 async fn every_redeem_failure_ends_the_job_with_its_code() {
     let s = setup().await;
     for (n, failure) in [

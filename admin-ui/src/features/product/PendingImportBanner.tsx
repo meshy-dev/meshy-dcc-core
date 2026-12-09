@@ -23,6 +23,7 @@ import {
   allowedResolvePolicies,
 } from './api';
 import { dccName } from './catalog';
+import { importStageLabel } from './model';
 import { DccLogo, Tag, type T } from './ui';
 
 type ImportPhase =
@@ -244,14 +245,19 @@ function PendingImportCard(props: {
           setPhase(refused ?? { kind: 'error', message: conflict.message, checkScene });
           return;
         }
-        setPhase({ kind: 'running', stage: submission.accepted.stage || t('product.pendingImport.stage.importing') });
+        setPhase({
+          kind: 'running',
+          stage: submission.accepted.stage
+            ? importStageLabel(submission.accepted.stage, t)
+            : t('product.pendingImport.stage.importing'),
+        });
         jobId = submission.accepted.job_id;
       }
 
       const finalJob: ImportJobStatus = await pollImportJobUntilSettled(
         jobId,
         (job) => {
-          if (job.stage) setPhase({ kind: 'running', stage: job.stage });
+          if (job.stage) setPhase({ kind: 'running', stage: importStageLabel(job.stage, t) });
         },
       );
 
@@ -299,7 +305,7 @@ function PendingImportCard(props: {
     try {
       await resolveImportJob(jobId, policy);
       const finalJob = await pollImportJobUntilSettled(jobId, (job) => {
-        if (job.stage) setPhase({ kind: 'running', stage: job.stage });
+        if (job.stage) setPhase({ kind: 'running', stage: importStageLabel(job.stage, t) });
       });
       if (finalJob.status === 'ok') {
         await dismissMutation.mutateAsync(item.id);

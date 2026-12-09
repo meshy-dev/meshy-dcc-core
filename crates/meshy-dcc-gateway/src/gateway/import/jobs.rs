@@ -17,8 +17,10 @@ use serde_json::Value;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use meshy_dcc_cloud::asset::{AssetFetcher, STAGING_MARKER, StagedAsset};
-use meshy_dcc_cloud::redeem::{MAX_REDEEM_FORMATS, RedeemFailure, RedeemedAsset, TicketRedeemer};
+use meshy_dcc_cloud::asset::{AssetFetchError, AssetFetcher, STAGING_MARKER, StagedAsset};
+use meshy_dcc_cloud::redeem::{
+    MAX_REDEEM_FORMATS, RedeemAnswer, RedeemFailure, RedeemedAsset, TicketRedeemer,
+};
 use meshy_dcc_cloud::textures::meshy_texture_channels;
 
 use super::catalog::install_command;
@@ -29,8 +31,9 @@ use super::targets::{
     Declaration, build_target, in_declaration_grace, per_project, read_declaration,
 };
 use super::types::{
-    AssetSource, ConflictPolicy, ImportAcceptedResponse, ImportContract, ImportTarget, JobStatus,
-    JobStatusResponse, UnsupportedReason, ValidatedImportRequest, retryable_code,
+    AssetSource, ConflictPolicy, ImportAcceptedResponse, ImportContract, ImportTarget,
+    ImportTicket, JobStatus, JobStatusResponse, UnsupportedReason, ValidatedImportRequest,
+    retryable_code,
 };
 
 /// Most jobs kept in memory.
@@ -54,8 +57,17 @@ pub(crate) const LAUNCH_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(90)
 /// How often a job looks for an instance or its declaration.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// How long redeeming the ticket and downloading the asset may take together.
+/// How long redeeming the ticket and downloading the asset may take
+/// together, retries included. Meshy preparing the file does not count.
 pub(crate) const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How long Meshy may prepare a ticket's file, from its first `preparing`
+/// answer.
+pub(crate) const PREPARE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The waits before trying a temporary redeem or download failure again: a
+/// job tries twice more, the redeem and the download together.
+const RETRY_WAITS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(5)];
 
 /// What makes two requests with one request ID the same request: the
 /// target, and the source (a URL with its format, or the ticket's SHA-256,
@@ -221,6 +233,86 @@ impl JobRecord {
         }
         self.staged.take().map(|staged| staged.staging_dir)
     }
+}
+
+/// The time limits of redeeming a ticket and downloading its file: five
+/// minutes for both together, retries and their waits included, and ten
+/// minutes of Meshy preparing the file, counted from its first `preparing`
+/// answer. The five minutes stop while Meshy prepares.
+struct TicketClock {
+    /// When the five minutes run out; each spell of preparing moves it on.
+    download_deadline: Instant,
+    /// When preparing runs out, once Meshy first said it is preparing.
+    prepare_deadline: Option<Instant>,
+    /// When the current spell of preparing began.
+    preparing_since: Option<Instant>,
+}
+
+impl TicketClock {
+    fn new(now: Instant) -> Self {
+        Self {
+            download_deadline: now + DOWNLOAD_TIMEOUT,
+            prepare_deadline: None,
+            preparing_since: None,
+        }
+    }
+
+    /// When the current stage runs out of time.
+    fn deadline(&self) -> Instant {
+        self.preparing_since
+            .and(self.prepare_deadline)
+            .unwrap_or(self.download_deadline)
+    }
+
+    /// Meshy answered `preparing` at `now`. Returns whether that starts a
+    /// spell of preparing.
+    fn preparing(&mut self, now: Instant) -> bool {
+        self.prepare_deadline.get_or_insert(now + PREPARE_TIMEOUT);
+        if self.preparing_since.is_some() {
+            return false;
+        }
+        self.preparing_since = Some(now);
+        true
+    }
+
+    /// Meshy handed over the file at `now`: the five minutes run on.
+    fn ready(&mut self, now: Instant) {
+        if let Some(since) = self.preparing_since.take() {
+            self.download_deadline += now.saturating_duration_since(since);
+        }
+    }
+
+    /// How the job ends when the current stage runs out of time in `step`.
+    fn timed_out(&self, step: &str) -> JobFailure {
+        if self.preparing_since.is_none() {
+            return download_timed_out(step);
+        }
+        JobFailure::new(
+            "download_failed",
+            format!(
+                "Meshy did not prepare the file within {} minutes",
+                PREPARE_TIMEOUT.as_secs() / 60
+            ),
+        )
+        .download_step("redeem")
+    }
+}
+
+/// Sleep `wait`, unless `deadline` comes first. Returns whether the wait
+/// ended before the deadline.
+async fn sleep_within(deadline: Instant, wait: Duration) -> bool {
+    tokio::time::timeout_at(deadline, tokio::time::sleep(wait))
+        .await
+        .is_ok()
+}
+
+/// How a failed download ends the job.
+fn fetch_failure(error: &AssetFetchError) -> JobFailure {
+    let mut failure = JobFailure::new(error.error_code(), error.to_string())
+        .download_step("fetch")
+        .at("downloading");
+    failure.retryable = Some(error.is_retryable());
+    failure
 }
 
 /// The redeem and download ran out of time in `step`.
@@ -892,48 +984,33 @@ impl JobContext {
             job.instance_id = Some(target.instance_id.clone());
             job.target = Some(target.clone());
         });
-        // One deadline for the redeem and the download together.
-        let deadline = Instant::now() + DOWNLOAD_TIMEOUT;
-        let (url, format, animation) = match &request.source {
-            AssetSource::Url { url, format } => (url.clone(), format.clone(), request.animation),
-            AssetSource::Ticket(ticket) => {
-                let formats = self.jobs.redeem_formats(job_id, &contract.formats);
-                let redeemed = match self.redeem(ticket.take(), &formats, deadline).await {
-                    Ok(asset) => redeemed_for(asset, &formats, &target, &contract),
-                    Err(failure) => Err(failure),
-                };
-                match redeemed {
-                    Ok(asset) => (asset.url, asset.format, Some(asset.animation)),
-                    Err(failure) => {
-                        self.jobs.fail(job_id, failure.at("downloading"));
-                        return;
-                    }
+        let downloaded = match &request.source {
+            AssetSource::Url { url, format } => {
+                self.jobs.update(job_id, |job| {
+                    job.format = Some(format.clone());
+                    job.animation = request.animation;
+                });
+                let deadline = Instant::now() + DOWNLOAD_TIMEOUT;
+                let fetch = self.fetch(url, format, &request, &contract);
+                match tokio::time::timeout_at(deadline, fetch).await {
+                    Ok(Ok(staged)) => Ok((staged, request.animation)),
+                    Ok(Err(error)) => Err(fetch_failure(&error)),
+                    Err(_) => Err(download_timed_out("fetch")),
                 }
             }
-        };
-        self.jobs.update(job_id, |job| {
-            job.format = Some(format.clone());
-            job.animation = animation;
-        });
-        let fetch = self.fetcher.fetch_and_stage(
-            &url,
-            &request.request_id,
-            &format,
-            request.name.as_deref(),
-            Some(contract.max_file_size_mb),
-        );
-        let staged = match tokio::time::timeout_at(deadline, fetch).await {
-            Ok(Ok(staged)) => staged,
-            Ok(Err(error)) => {
-                let mut failure = JobFailure::new(error.error_code(), error.to_string())
-                    .download_step("fetch")
-                    .at("downloading");
-                failure.retryable = Some(error.is_retryable());
-                self.jobs.fail(job_id, failure);
-                return;
+            AssetSource::Ticket(ticket) => {
+                let downloaded = self
+                    .download_ticket(job_id, ticket, &request, &target, &contract)
+                    .await;
+                // The job is done with its ticket.
+                drop(ticket.take());
+                downloaded.map(|(staged, animation)| (staged, Some(animation)))
             }
-            Err(_) => {
-                self.jobs.fail(job_id, download_timed_out("fetch"));
+        };
+        let (staged, animation) = match downloaded {
+            Ok(downloaded) => downloaded,
+            Err(failure) => {
+                self.jobs.fail(job_id, failure);
                 return;
             }
         };
@@ -951,30 +1028,124 @@ impl JobContext {
             .await;
     }
 
-    /// Exchange the ticket (`None` once taken) for its download in one of
-    /// `formats`, before `deadline`. The ticket is dropped when this returns.
-    async fn redeem(
+    /// Download and stage `url` in `format` for `request`.
+    async fn fetch(
         &self,
-        ticket: Option<String>,
-        formats: &[String],
-        deadline: Instant,
-    ) -> Result<RedeemedAsset, JobFailure> {
-        let Some(ticket) = ticket else {
-            return Err(JobFailure::new(
-                "internal_error",
-                "the import ticket was already used",
-            ));
-        };
+        url: &str,
+        format: &str,
+        request: &ValidatedImportRequest,
+        contract: &ImportContract,
+    ) -> Result<StagedAsset, AssetFetchError> {
+        self.fetcher
+            .fetch_and_stage(
+                url,
+                &request.request_id,
+                format,
+                request.name.as_deref(),
+                Some(contract.max_file_size_mb),
+            )
+            .await
+    }
+
+    /// Redeem the ticket and download its file. While Meshy prepares the
+    /// file the job is in the `preparing` stage and asks again after the
+    /// wait Meshy names. A temporary failure of the redeem or the download
+    /// is tried again, up to [`RETRY_WAITS`] more times in all; every redeem
+    /// sends the same ticket and formats. [`TicketClock`] keeps the time
+    /// limits. Returns the staged files and whether they carry animation.
+    async fn download_ticket(
+        &self,
+        job_id: &str,
+        ticket: &ImportTicket,
+        request: &ValidatedImportRequest,
+        target: &ImportTarget,
+        contract: &ImportContract,
+    ) -> Result<(StagedAsset, bool), JobFailure> {
         let Some(redeemer) = self.redeemer.as_ref() else {
             return Err(JobFailure::new(
                 "account_not_linked",
                 "Meshy DCC is not connected to a Meshy account",
             ));
         };
-        match tokio::time::timeout_at(deadline, redeemer.redeem(&ticket, formats)).await {
-            Ok(Ok(asset)) => Ok(asset),
-            Ok(Err(failure)) => Err(JobFailure::redeem(failure, formats)),
-            Err(_) => Err(download_timed_out("redeem")),
+        let formats = self.jobs.redeem_formats(job_id, &contract.formats);
+        let mut clock = TicketClock::new(Instant::now());
+        let mut retry_waits = RETRY_WAITS.into_iter();
+        let mut redeemed: Option<RedeemedAsset> = None;
+        loop {
+            let (failure, retry_after) = match &redeemed {
+                None => {
+                    // An ended job holds no ticket: it asks nothing more.
+                    // Asking again with the same ticket is safe: Meshy
+                    // charges a ticket once, when it first hands over the
+                    // file.
+                    let Some(raw) = ticket.peek() else {
+                        return Err(JobFailure::new(
+                            "internal_error",
+                            "the import ticket was already used",
+                        ));
+                    };
+                    let answer =
+                        tokio::time::timeout_at(clock.deadline(), redeemer.redeem(&raw, &formats))
+                            .await;
+                    drop(raw);
+                    match answer {
+                        Err(_) => return Err(clock.timed_out("redeem")),
+                        Ok(Ok(RedeemAnswer::Preparing { retry_after })) => {
+                            if clock.preparing(Instant::now()) {
+                                self.jobs.update(job_id, |job| {
+                                    job.stage = "preparing".to_string();
+                                });
+                            }
+                            if !sleep_within(clock.deadline(), retry_after).await {
+                                return Err(clock.timed_out("redeem"));
+                            }
+                            continue;
+                        }
+                        Ok(Ok(RedeemAnswer::Ready(asset))) => {
+                            clock.ready(Instant::now());
+                            drop(ticket.take());
+                            self.jobs.update(job_id, |job| {
+                                job.stage = "downloading".to_string();
+                            });
+                            let asset = redeemed_for(asset, &formats, target, contract)?;
+                            self.jobs.update(job_id, |job| {
+                                job.format = Some(asset.format.clone());
+                                job.animation = Some(asset.animation);
+                            });
+                            redeemed = Some(asset);
+                            continue;
+                        }
+                        Ok(Err(failure)) if failure.is_temporary() => {
+                            let retry_after = failure.retry_after();
+                            (JobFailure::redeem(failure, &formats), retry_after)
+                        }
+                        Ok(Err(failure)) => return Err(JobFailure::redeem(failure, &formats)),
+                    }
+                }
+                Some(asset) => {
+                    let fetch = self.fetch(&asset.url, &asset.format, request, contract);
+                    match tokio::time::timeout_at(clock.deadline(), fetch).await {
+                        Ok(Ok(staged)) => return Ok((staged, asset.animation)),
+                        // The network, or a CDN server error.
+                        Ok(Err(error)) if error.is_transient() => (fetch_failure(&error), None),
+                        // The CDN or the download rules refused the file.
+                        Ok(Err(error)) => return Err(fetch_failure(&error)),
+                        Err(_) => return Err(clock.timed_out("fetch")),
+                    }
+                }
+            };
+            let Some(wait) = retry_waits.next() else {
+                return Err(failure);
+            };
+            tracing::info!(
+                step = if redeemed.is_some() { "fetch" } else { "redeem" },
+                code = %failure.code,
+                "temporary import download failure; trying again"
+            );
+            // Out of time before trying again: the failure ends the job.
+            if !sleep_within(clock.deadline(), retry_after.unwrap_or(wait)).await {
+                return Err(failure);
+            }
         }
     }
 

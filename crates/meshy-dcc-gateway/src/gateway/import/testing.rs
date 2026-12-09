@@ -10,7 +10,7 @@
 //! (ports, job ids, staging paths, durations) are masked. Set
 //! `UPDATE_IMPORT_CONTRACT=1` to rewrite a golden file.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,7 +28,9 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use meshy_dcc_cloud::LocalAccount;
-use meshy_dcc_cloud::redeem::{RedeemFailure, RedeemFuture, RedeemedAsset, TicketRedeemer};
+use meshy_dcc_cloud::redeem::{
+    RedeemAnswer, RedeemFailure, RedeemFuture, RedeemedAsset, TicketRedeemer,
+};
 use meshy_dcc_transport::discovery::file_registry::FileRegistry;
 use meshy_dcc_transport::discovery::types::ServiceEntry;
 
@@ -67,18 +69,31 @@ pub enum MockAnswer {
         format: String,
         animation: bool,
     },
+    /// Meshy is still preparing the file: ask again after this long.
+    Preparing(Duration),
     Fail(RedeemFailure),
+    /// This answer, after this long.
+    After(Duration, Box<MockAnswer>),
     /// Never answers.
     Hang,
 }
 
-/// A [`TicketRedeemer`] for tests: a settable local account and a fixed
-/// answer per ticket (an unknown ticket has expired). Records every ticket
-/// it was asked to redeem, with the formats asked for.
+/// One redeem [`MockRedeemer`] was asked for.
+#[derive(Debug, Clone)]
+pub struct MockRedeem {
+    pub ticket: String,
+    pub formats: Vec<String>,
+    /// When it was asked (the test clock).
+    pub at: tokio::time::Instant,
+}
+
+/// A [`TicketRedeemer`] for tests: a settable local account and scripted
+/// answers per ticket (an unknown ticket has expired). Records every redeem
+/// it was asked for.
 pub struct MockRedeemer {
     account: parking_lot::Mutex<LocalAccount>,
-    answers: parking_lot::Mutex<HashMap<String, MockAnswer>>,
-    redeemed: parking_lot::Mutex<Vec<(String, Vec<String>)>>,
+    answers: parking_lot::Mutex<HashMap<String, VecDeque<MockAnswer>>>,
+    redeemed: parking_lot::Mutex<Vec<MockRedeem>>,
 }
 
 impl MockRedeemer {
@@ -99,28 +114,74 @@ impl MockRedeemer {
         *self.account.lock() = account;
     }
 
+    /// Answer every redeem of `ticket` with `answer`.
     pub fn answer(&self, ticket: &str, answer: MockAnswer) {
-        self.answers.lock().insert(ticket.to_string(), answer);
+        self.script(ticket, [answer]);
+    }
+
+    /// Answer the redeems of `ticket` with `answers`, in order; the last one
+    /// answers every redeem after it.
+    pub fn script(&self, ticket: &str, answers: impl IntoIterator<Item = MockAnswer>) {
+        self.answers
+            .lock()
+            .insert(ticket.to_string(), answers.into_iter().collect());
+    }
+
+    /// Every redeem so far, in order.
+    #[must_use]
+    pub fn redeems(&self) -> Vec<MockRedeem> {
+        self.redeemed.lock().clone()
     }
 
     /// The tickets redeemed so far, in order.
     #[must_use]
     pub fn redeemed(&self) -> Vec<String> {
-        self.redeemed
-            .lock()
-            .iter()
-            .map(|(ticket, _)| ticket.clone())
-            .collect()
+        self.redeems().into_iter().map(|r| r.ticket).collect()
     }
 
     /// The formats each redeem so far asked for, in order.
     #[must_use]
     pub fn formats_sent(&self) -> Vec<Vec<String>> {
-        self.redeemed
-            .lock()
-            .iter()
-            .map(|(_, formats)| formats.clone())
-            .collect()
+        self.redeems().into_iter().map(|r| r.formats).collect()
+    }
+
+    fn next_answer(&self, ticket: &str) -> Option<MockAnswer> {
+        let mut answers = self.answers.lock();
+        let script = answers.get_mut(ticket)?;
+        if script.len() > 1 {
+            script.pop_front()
+        } else {
+            script.front().cloned()
+        }
+    }
+}
+
+async fn mock_answer(mut answer: Option<MockAnswer>) -> Result<RedeemAnswer, RedeemFailure> {
+    while let Some(MockAnswer::After(delay, then)) = answer {
+        tokio::time::sleep(delay).await;
+        answer = Some(*then);
+    }
+    let ready = |url: String, format: &str, animation: bool| {
+        Ok(RedeemAnswer::Ready(RedeemedAsset {
+            url,
+            format: format.to_string(),
+            animation,
+            file_name: format!("model.{format}"),
+            url_expires_at: "2026-12-08T12:00:00Z".to_string(),
+        }))
+    };
+    match answer {
+        Some(MockAnswer::Url(url)) => ready(url, "glb", false),
+        Some(MockAnswer::Asset {
+            url,
+            format,
+            animation,
+        }) => ready(url, &format, animation),
+        Some(MockAnswer::Preparing(retry_after)) => Ok(RedeemAnswer::Preparing { retry_after }),
+        Some(MockAnswer::Fail(failure)) => Err(failure),
+        Some(MockAnswer::Hang) => std::future::pending().await,
+        Some(MockAnswer::After(..)) => unreachable!("waited for above"),
+        None => Err(RedeemFailure::TicketExpired),
     }
 }
 
@@ -130,30 +191,13 @@ impl TicketRedeemer for MockRedeemer {
     }
 
     fn redeem<'a>(&'a self, ticket: &'a str, formats: &'a [String]) -> RedeemFuture<'a> {
-        self.redeemed
-            .lock()
-            .push((ticket.to_string(), formats.to_vec()));
-        let answer = self.answers.lock().get(ticket).cloned();
-        let asset = |url: String, format: &str, animation: bool| RedeemedAsset {
-            url,
-            format: format.to_string(),
-            animation,
-            file_name: format!("model.{format}"),
-            url_expires_at: "2026-12-08T12:00:00Z".to_string(),
-        };
-        Box::pin(async move {
-            match answer {
-                Some(MockAnswer::Url(url)) => Ok(asset(url, "glb", false)),
-                Some(MockAnswer::Asset {
-                    url,
-                    format,
-                    animation,
-                }) => Ok(asset(url, &format, animation)),
-                Some(MockAnswer::Fail(failure)) => Err(failure),
-                Some(MockAnswer::Hang) => std::future::pending().await,
-                None => Err(RedeemFailure::TicketExpired),
-            }
-        })
+        self.redeemed.lock().push(MockRedeem {
+            ticket: ticket.to_string(),
+            formats: formats.to_vec(),
+            at: tokio::time::Instant::now(),
+        });
+        let answer = self.next_answer(ticket);
+        Box::pin(mock_answer(answer))
     }
 }
 
@@ -243,20 +287,37 @@ pub async fn spawn(router: Router) -> (u16, tokio::sync::oneshot::Sender<()>) {
     (port, tx)
 }
 
-/// Count a request to the mock CDN.
+/// Record the path of a request to the mock CDN.
 async fn count_request(
-    axum::extract::State(count): axum::extract::State<Arc<AtomicUsize>>,
+    axum::extract::State(paths): axum::extract::State<Arc<parking_lot::Mutex<Vec<String>>>>,
     request: Request<Body>,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    count.fetch_add(1, Ordering::SeqCst);
+    paths.lock().push(request.uri().path().to_string());
     next.run(request).await
+}
+
+/// A zip holding `entries` (name, bytes), compressed.
+fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::Write;
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut buf);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, bytes) in entries {
+            zip.start_file(*name, opts).expect("zip entry");
+            zip.write_all(bytes).expect("zip write");
+        }
+        zip.finish().expect("zip finish");
+    }
+    buf.into_inner()
 }
 
 /// Mock CDN, mock adapters and the arguments the adapters received.
 pub struct ContractFixture {
     cdn_port: u16,
-    cdn_requests: Arc<AtomicUsize>,
+    cdn_paths: Arc<parking_lot::Mutex<Vec<String>>>,
     adapter_ports: Vec<u16>,
     staging_root: PathBuf,
     seen: Arc<parking_lot::Mutex<Vec<Value>>>,
@@ -435,8 +496,12 @@ impl ContractFixture {
     pub async fn start(gs: &GatewayState) -> Self {
         let staging = tempfile::tempdir().expect("staging dir");
         let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let cdn_requests = Arc::new(AtomicUsize::new(0));
+        let cdn_paths = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let zip_bytes = zip_with_textures();
+        let flaky_count = Arc::new(AtomicUsize::new(0));
+        let glb = |tail: &str| [&b"glTF\x02\x00\x00\x00"[..], tail.as_bytes()].concat();
+        let traversal = zip_of(&[("../escape.glb", &glb("escape"))]);
+        let bomb = zip_of(&[("model.glb", &[0u8; 3 * 1024 * 1024])]);
         let (cdn_port, cdn_stop) = spawn(
             Router::new()
                 .route(
@@ -454,8 +519,50 @@ impl ContractFixture {
                     "/missing.glb",
                     get(|| async { axum::http::StatusCode::NOT_FOUND }),
                 )
+                // Fails twice, then serves the model.
+                .route(
+                    "/flaky.glb",
+                    get(move || {
+                        let failed = flaky_count.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            if failed < 2 {
+                                Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+                            } else {
+                                Ok(b"glTF\x02\x00\x00\x00flaky-bytes".to_vec())
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/down.glb",
+                    get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+                )
+                .route("/hang.glb", get(std::future::pending::<Vec<u8>>))
+                // Larger than the fetcher's 1 MiB.
+                .route("/huge.glb", get(|| async { vec![0u8; 1536 * 1024] }))
+                .route(
+                    "/redirect.glb",
+                    get(|| async {
+                        axum::response::Redirect::temporary("https://evil.example/model.glb")
+                    }),
+                )
+                .route(
+                    "/traversal.zip",
+                    get(move || {
+                        let bytes = traversal.clone();
+                        async move { bytes }
+                    }),
+                )
+                // Unpacks to more than the fetcher's 2 MiB.
+                .route(
+                    "/bomb.zip",
+                    get(move || {
+                        let bytes = bomb.clone();
+                        async move { bytes }
+                    }),
+                )
                 .layer(axum::middleware::from_fn_with_state(
-                    cdn_requests.clone(),
+                    cdn_paths.clone(),
                     count_request,
                 )),
         )
@@ -485,7 +592,7 @@ impl ContractFixture {
 
         Self {
             cdn_port,
-            cdn_requests,
+            cdn_paths,
             adapter_ports: vec![blender_port, painter_port],
             staging_root: staging.path().to_path_buf(),
             seen,
@@ -513,7 +620,13 @@ impl ContractFixture {
     /// How many requests the mock CDN received.
     #[must_use]
     pub fn cdn_requests(&self) -> usize {
-        self.cdn_requests.load(Ordering::SeqCst)
+        self.cdn_paths.lock().len()
+    }
+
+    /// How many requests the mock CDN received for `path`.
+    #[must_use]
+    pub fn cdn_requests_to(&self, path: &str) -> usize {
+        self.cdn_paths.lock().iter().filter(|p| *p == path).count()
     }
 
     /// URL of `path` (e.g. `"/hero.glb"`) on the mock CDN.

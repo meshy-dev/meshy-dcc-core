@@ -101,6 +101,8 @@ pub enum AssetFetchError {
     FileTooLarge { limit_bytes: u64 },
     #[error("asset download failed: {0}")]
     DownloadFailed(String),
+    #[error("asset download failed: CDN returned HTTP {0}")]
+    CdnStatus(reqwest::StatusCode),
     #[error("unsafe archive rejected: {0}")]
     UnsafeArchive(String),
     #[error("archive exceeded decompression size limit ({limit_bytes} bytes)")]
@@ -118,7 +120,7 @@ impl AssetFetchError {
             Self::InvalidUrl(_) | Self::DisallowedUrl(_) => "invalid_url",
             Self::BlockedRedirect(_) => "blocked_redirect",
             Self::FileTooLarge { .. } => "file_too_large",
-            Self::DownloadFailed(_) => "download_failed",
+            Self::DownloadFailed(_) | Self::CdnStatus(_) => "download_failed",
             Self::UnsafeArchive(_) => "unsafe_archive",
             Self::DecompressionBomb { .. } => "decompression_bomb",
             Self::Io(_) => "staging_io_error",
@@ -128,7 +130,22 @@ impl AssetFetchError {
 
     #[must_use]
     pub const fn is_retryable(&self) -> bool {
-        matches!(self, Self::DownloadFailed(_))
+        matches!(self, Self::DownloadFailed(_) | Self::CdnStatus(_))
+    }
+
+    /// Whether fetching the same URL again may succeed: the network failed,
+    /// or the CDN answered with a server error, a timeout or a rate limit.
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::DownloadFailed(_) => true,
+            Self::CdnStatus(status) => {
+                status.is_server_error()
+                    || *status == reqwest::StatusCode::REQUEST_TIMEOUT
+                    || *status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            }
+            _ => false,
+        }
     }
 }
 
@@ -514,10 +531,7 @@ impl AssetFetcher {
         }
 
         if !response.status().is_success() {
-            return Err(AssetFetchError::DownloadFailed(format!(
-                "CDN returned HTTP {}",
-                response.status()
-            )));
+            return Err(AssetFetchError::CdnStatus(response.status()));
         }
 
         if let Some(content_len) = response.content_length()
@@ -981,6 +995,36 @@ mod tests {
             fetcher.validate_url("https://198.18.0.1/m.glb"),
             Err(AssetFetchError::DisallowedUrl(_))
         ));
+    }
+
+    /// Fetching the same URL again may help only after a network failure or
+    /// a CDN server error, timeout or rate limit. Either way the job may be
+    /// retried, and the message names the status.
+    #[test]
+    fn only_network_failures_and_cdn_server_errors_are_transient() {
+        use reqwest::StatusCode;
+        for (status, transient) in [
+            (StatusCode::INTERNAL_SERVER_ERROR, true),
+            (StatusCode::BAD_GATEWAY, true),
+            (StatusCode::SERVICE_UNAVAILABLE, true),
+            (StatusCode::GATEWAY_TIMEOUT, true),
+            (StatusCode::REQUEST_TIMEOUT, true),
+            (StatusCode::TOO_MANY_REQUESTS, true),
+            (StatusCode::FORBIDDEN, false),
+            (StatusCode::NOT_FOUND, false),
+            (StatusCode::GONE, false),
+        ] {
+            let error = AssetFetchError::CdnStatus(status);
+            assert_eq!(error.is_transient(), transient, "{status}");
+            assert!(error.is_retryable(), "{status}");
+            assert_eq!(error.error_code(), "download_failed");
+            assert_eq!(
+                error.to_string(),
+                format!("asset download failed: CDN returned HTTP {status}")
+            );
+        }
+        assert!(AssetFetchError::DownloadFailed("connection reset".into()).is_transient());
+        assert!(!AssetFetchError::FileTooLarge { limit_bytes: 1 }.is_transient());
     }
 
     #[tokio::test]

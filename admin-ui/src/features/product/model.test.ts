@@ -6,6 +6,7 @@ import {
   connectedInstances,
   connectorViews,
   guessHome,
+  importStageLabel,
   instanceTone,
   isNewer,
   onePerFolder,
@@ -136,5 +137,14 @@ describe('skills', () => {
   it('writes the prompt for an open app and its default folder', () => {
     expect(skillPromptTarget(library)).toEqual({ dccType: 'blender', folder: '~/.meshy-dcc/blender/skills' });
     expect(skillPromptTarget(undefined)).toEqual({ dccType: 'blender', folder: '~/.meshy-dcc/blender/skills' });
+  });
+});
+
+describe('importStageLabel', () => {
+  it('words Meshy preparing the file and shows other stages as they are', () => {
+    const t = (key: string) => `<${key}>`;
+    expect(importStageLabel('preparing', t)).toBe('<product.pendingImport.stage.meshyPreparing>');
+    expect(importStageLabel('downloading', t)).toBe('downloading');
+    expect(importStageLabel('importing', t)).toBe('importing');
   });
 });
