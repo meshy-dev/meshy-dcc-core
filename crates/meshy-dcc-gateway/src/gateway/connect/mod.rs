@@ -94,6 +94,13 @@ pub fn router(state: ConnectState) -> Router {
         .with_state(state)
 }
 
+/// Whether `path` is the page's path or under it, where the page answers
+/// every request itself.
+pub fn is_under_page_path(path: &str) -> bool {
+    path.strip_prefix(CONNECT_PAGE_PATH)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 async fn not_found() -> StatusCode {
     StatusCode::NOT_FOUND
 }
@@ -276,14 +283,11 @@ fn forbidden(code: &str, message: &str) -> Response {
 }
 
 /// Route layer: `Host` must be `127.0.0.1`, `localhost` or `[::1]` with a
-/// port, so a page that reached the gateway through DNS rebinding cannot
-/// load the page or press its buttons.
+/// port, sent once, so a page that reached the gateway through DNS rebinding
+/// cannot load the page or press its buttons.
 async fn host_guard(req: Request<Body>, next: Next) -> Response {
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok());
-    if !host.is_some_and(is_exact_loopback_authority) {
+    let host = single(req.headers(), header::HOST.as_str());
+    if !host.is_ok_and(|host| host.is_some_and(is_exact_loopback_authority)) {
         return forbidden(
             "host_not_allowed",
             "open this page at http://127.0.0.1 on the computer Meshy DCC runs on",

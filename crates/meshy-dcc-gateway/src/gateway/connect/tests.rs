@@ -606,6 +606,56 @@ async fn the_page_is_for_this_computer_only() {
     gw.link_untouched("after the requests");
 }
 
+/// A request that names its host twice is refused, whichever name comes
+/// first: the page does not guess which one was meant.
+#[tokio::test]
+async fn a_request_that_names_two_hosts_is_refused() {
+    let gw = Gateway::new();
+    for (first, second) in [(HOST, "evil.example:19765"), ("evil.example:19765", HOST)] {
+        let name = format!("{first} then {second}");
+        let page = get(
+            &gw.router,
+            "/connect?region=global",
+            &[("host", first), ("host", second)],
+        )
+        .await;
+        assert_eq!(page.status, StatusCode::FORBIDDEN, "{name}");
+        assert_eq!(page.error(), "host_not_allowed", "{name}");
+        page.assert_unframeable(&name);
+        let form = [&[("host", first), ("host", second)], &OWN_FORM[1..]].concat();
+        for button in ["/connect/sign-in", "/connect/imports/job-1/cancel"] {
+            let answer = post_form(&gw.router, button, &form, "region=global").await;
+            assert_eq!(answer.status, StatusCode::FORBIDDEN, "{name} {button}");
+            assert_eq!(answer.error(), "host_not_allowed", "{name} {button}");
+            answer.assert_unframeable(&name);
+        }
+    }
+    gw.link_untouched("after the requests");
+}
+
+/// A management page configured at the connect page's path keeps that path,
+/// and the gateway still starts: the connect page is left out instead.
+#[tokio::test]
+async fn a_management_page_at_the_connect_path_keeps_it() {
+    for admin_path in ["/connect", "/connect/", "/connect/ui"] {
+        let registry = tempfile::tempdir().unwrap();
+        let gs = gateway_state(registry.path());
+        let admin = AdminState::new(gs.clone());
+        let router = build_gateway_router_with_admin(gs, Some(admin), admin_path);
+        let base = admin_path.trim_end_matches('/');
+        let health = get(&router, &format!("{base}/api/health"), PROGRAM).await;
+        assert_eq!(health.status, StatusCode::OK, "{admin_path}");
+        let root = get(&router, "/", PROGRAM).await;
+        assert_eq!(root.location(), base, "{admin_path}");
+        // Only the connect page's answers carry its framing headers.
+        let button = post_form(&router, "/connect/sign-in", OWN_FORM, "region=global").await;
+        assert!(
+            !button.headers.contains_key(header::X_FRAME_OPTIONS),
+            "{admin_path}"
+        );
+    }
+}
+
 /// A gateway without the management page serves no connect page, and its
 /// origin guard checks `/connect` as any other path.
 #[tokio::test]

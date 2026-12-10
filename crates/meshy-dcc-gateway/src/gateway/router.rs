@@ -131,9 +131,17 @@ pub fn build_gateway_router_with_admin(
     let router = if let Some(admin_st) = admin_state {
         let debug_router = super::admin::build_v1_debug_router(admin_st.clone());
         let admin_router = super::admin::build_admin_router(admin_st.clone());
-        connect = Some(super::connect::router(
-            super::connect::ConnectState::for_admin(&admin_st),
-        ));
+        // A management page configured at the connect page's path keeps it,
+        // as before there was a connect page; the connect page is left out.
+        if super::connect::is_under_page_path(admin_path) {
+            tracing::warn!(
+                "Admin UI is mounted at {admin_path}, the connect page's path: the connect page is off"
+            );
+        } else {
+            connect = Some(super::connect::router(
+                super::connect::ConnectState::for_admin(&admin_st),
+            ));
+        }
         let redirect_target = admin_path.trim_end_matches('/').to_string();
         // nest adds the prefix; requests to e.g. `/admin/api/health` are
         // forwarded to the sub-router as `/api/health`.
