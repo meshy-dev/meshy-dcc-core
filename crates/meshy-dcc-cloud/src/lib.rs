@@ -47,6 +47,27 @@ pub use token_store::{
 /// First-party public OAuth 2.1 client identifier for Meshy DCC Core.
 pub const OAUTH_CLIENT_ID: &str = "meshy-dcc";
 
+/// The longest `Retry-After` of a rate limit that is waited for.
+const MAX_RETRY_AFTER_SECS: u64 = 10;
+
+/// The wait a rate-limited answer names in `Retry-After`: whole seconds from
+/// 1 to 10. Anything else (a date, a fraction, out of range, missing) names
+/// no wait.
+pub(crate) fn short_retry_after(headers: &http::HeaderMap) -> Option<std::time::Duration> {
+    let raw = headers
+        .get(http::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u64>()
+        .ok()
+        .filter(|secs| (1..=MAX_RETRY_AFTER_SECS).contains(secs))
+        .map(std::time::Duration::from_secs)
+}
+
 /// Optional environment variable for API key authentication in CI/automation.
 pub const ENV_MESHY_API_KEY: &str = "MESHY_API_KEY";
 
@@ -97,6 +118,9 @@ pub enum CloudError {
         endpoint: String,
         status: u16,
         message: String,
+        /// For a 429, the wait its `Retry-After` names when that is 1 to 10
+        /// whole seconds.
+        retry_after: Option<std::time::Duration>,
     },
 
     #[error("Hosted MCP error ({code}): {message}")]

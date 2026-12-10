@@ -352,6 +352,7 @@
   "pendingImport.painterConflict": "Substance 3D Painter 中已有打开的工程，请选择处理方式：",
   "pendingImport.stage.preparing": "正在准备导入…",
   "pendingImport.stage.importing": "正在导入到 DCC…",
+  "pendingImport.stage.meshyPreparing": "Meshy 正在准备文件…",
   "pendingImport.imported": "已将“{asset}”导入到 {app}",
   "pendingImport.failed": "导入未完成。",
   "pendingImport.checkScene": "资产可能已经导入了 {app}。再次导入前请先检查场景。",

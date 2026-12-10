@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use meshy_dcc_cloud::import_params::{
@@ -15,16 +15,27 @@ use meshy_dcc_cloud::{
     validate_meshy_cdn_url,
 };
 use meshy_dcc_gateway::gateway::import::{
-    ImportOutcome, connector_install_command, parse_import_result,
+    ImportOutcome, JOB_LIMIT_WITHOUT_PREPARING, PREPARE_LIMIT, connector_install_command,
+    parse_import_result,
 };
 use serde_json::{Map, Value, json};
+use tokio::time::Instant;
 
 use crate::application::control_plane::DccControlPlane;
 use crate::domain::refusal::{Refusal, RefusalKind};
 use crate::domain::rest::LoadSkillRequest;
 
-const DEFAULT_IMPORT_POLL_TIMEOUT: Duration = Duration::from_secs(300);
+/// How much longer than the gateway's own limits the CLI waits for a job.
+const WAIT_MARGIN: Duration = Duration::from_secs(30);
+/// How long the CLI waits for a job apart from Meshy preparing the file: the
+/// gateway's limits for the rest of the job, and a little more. The gateway
+/// ends every job by then, so the CLI never reports a timeout for a job that
+/// still runs, which the user could send again.
+const IMPORT_POLL_TIMEOUT: Duration = JOB_LIMIT_WITHOUT_PREPARING.saturating_add(WAIT_MARGIN);
 const IMPORT_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// How long waiting for a job stops while Meshy prepares the file: the
+/// gateway's ten minutes of preparing, and a little more.
+const MAX_PREPARING_WAIT: Duration = PREPARE_LIMIT.saturating_add(WAIT_MARGIN);
 const LOCAL_IMPORT_TOOL_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Input source for `meshy-dcc import`.
@@ -300,9 +311,20 @@ pub async fn submit_and_poll_gateway_import(
     };
 
     let job_url = format!("{trimmed}{GATEWAY_IMPORTS_PATH}/jobs/{job_id}");
-    let deadline = Instant::now() + DEFAULT_IMPORT_POLL_TIMEOUT;
+    let started = Instant::now();
+    // Meshy preparing the file does not count toward the wait: the gateway
+    // gives it ten minutes of its own. A job that keeps saying `preparing`
+    // past them does not keep the CLI waiting.
+    let mut prepared = Duration::ZERO;
+    let mut preparing_since: Option<Instant> = None;
     loop {
-        if Instant::now() >= deadline {
+        let preparing = prepared + preparing_since.map_or(Duration::ZERO, |since| since.elapsed());
+        if preparing > MAX_PREPARING_WAIT {
+            anyhow::bail!(
+                "timed out waiting for import job '{job_id}': Meshy was still preparing the file after 10 minutes"
+            );
+        }
+        if preparing_since.is_none() && started.elapsed() >= IMPORT_POLL_TIMEOUT + prepared {
             anyhow::bail!("timed out waiting for import job '{job_id}'");
         }
         let poll = http
@@ -322,6 +344,11 @@ pub async fn submit_and_poll_gateway_import(
 
         match job.get("status").and_then(Value::as_str) {
             Some("running") | Some("pending") => {
+                if job.get("stage").and_then(Value::as_str) == Some("preparing") {
+                    preparing_since.get_or_insert_with(Instant::now);
+                } else if let Some(since) = preparing_since.take() {
+                    prepared += since.elapsed();
+                }
                 tokio::time::sleep(IMPORT_POLL_INTERVAL).await;
             }
             Some("ok") | Some("needs_action") => return Ok(job),
@@ -686,6 +713,289 @@ mod tests {
         assert_eq!(result["readback"]["mesh_imported"], true);
         assert_eq!(polls.load(Ordering::SeqCst), 2);
         server.abort();
+    }
+
+    /// The five minutes the CLI waits for a job stop while Meshy prepares
+    /// the file. (On the paused clock, moved on in 1 ms steps so that the
+    /// loopback answers arrive before the clock jumps to a request timeout.)
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_a_job_does_not_count_meshy_preparing_the_file() {
+        let ticker = tokio::spawn(async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        let started = Instant::now();
+        // Ten minutes preparing, then downloading for good.
+        let app = Router::new()
+            .route(
+                "/admin/api/imports/import",
+                post(|| async {
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(
+                            json!({"job_id": "job-9", "status": "running", "stage": "downloading"}),
+                        ),
+                    )
+                }),
+            )
+            .route(
+                "/admin/api/imports/jobs/job-9",
+                get(move || async move {
+                    let stage = if started.elapsed() < Duration::from_secs(600) {
+                        "preparing"
+                    } else {
+                        "downloading"
+                    };
+                    Json(json!({"job_id": "job-9", "status": "running", "stage": stage}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let error = submit_and_poll_gateway_import(
+            &format!("http://{addr}"),
+            GatewayImportRequest {
+                request_id: "req-9".to_string(),
+                dcc_type: "blender".to_string(),
+                instance_id: None,
+                source: GatewayImportSource::Ticket("mdt_test".to_string()),
+                format: "glb".to_string(),
+                name: None,
+                conflict_policy: None,
+                animation: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        let waited = started.elapsed();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        // Ten minutes preparing, then the wait for the rest of the job.
+        assert!(
+            waited >= Duration::from_secs(1230) && waited < Duration::from_secs(1240),
+            "{waited:?}"
+        );
+        ticker.abort();
+        server.abort();
+    }
+
+    /// The CLI waits as long as the gateway may run a job: a job that starts
+    /// its host, retries a download past the old five minutes and imports
+    /// ends as the gateway says, not with a timeout that would let the user
+    /// send it again while it runs.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_the_gateway_still_runs_is_waited_for() {
+        let ticker = tokio::spawn(async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        let started = Instant::now();
+        // Close to every limit of the gateway: 170 s starting the host,
+        // 290 s downloading with retries, 110 s importing.
+        let app = Router::new()
+            .route(
+                "/admin/api/imports/import",
+                post(|| async {
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(json!({"job_id": "job-5", "status": "running", "stage": "launching_host"})),
+                    )
+                }),
+            )
+            .route(
+                "/admin/api/imports/jobs/job-5",
+                get(move || async move {
+                    let elapsed = started.elapsed();
+                    let stage = if elapsed < Duration::from_secs(170) {
+                        "launching_host"
+                    } else if elapsed < Duration::from_secs(460) {
+                        "downloading"
+                    } else if elapsed < Duration::from_secs(570) {
+                        "importing"
+                    } else {
+                        return Json(json!({
+                            "job_id": "job-5", "status": "ok", "stage": "completed",
+                            "readback": {"imported_nodes": ["Hero"], "imported_count": 1, "warnings": []},
+                        }));
+                    };
+                    Json(json!({"job_id": "job-5", "status": "running", "stage": stage}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let result = submit_and_poll_gateway_import(
+            &format!("http://{addr}"),
+            GatewayImportRequest {
+                request_id: "req-5".to_string(),
+                dcc_type: "blender".to_string(),
+                instance_id: None,
+                source: GatewayImportSource::Url(
+                    "https://assets.meshy.ai/models/1/hero.glb".to_string(),
+                ),
+                format: "glb".to_string(),
+                name: None,
+                conflict_policy: None,
+                animation: None,
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("after {:?}: {error}", started.elapsed()));
+        assert_eq!(result["status"], "ok");
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_secs(570) && waited < Duration::from_secs(580),
+            "{waited:?}"
+        );
+        ticker.abort();
+        server.abort();
+    }
+
+    /// A job that never ends still stops the wait, a little after the
+    /// gateway's own limits.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_never_ends_still_times_out() {
+        let ticker = tokio::spawn(async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        let app = Router::new()
+            .route(
+                "/admin/api/imports/import",
+                post(|| async {
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(
+                            json!({"job_id": "job-6", "status": "running", "stage": "downloading"}),
+                        ),
+                    )
+                }),
+            )
+            .route(
+                "/admin/api/imports/jobs/job-6",
+                get(|| async {
+                    Json(json!({"job_id": "job-6", "status": "running", "stage": "downloading"}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let started = Instant::now();
+        let error = tokio::time::timeout(
+            Duration::from_secs(3000),
+            submit_and_poll_gateway_import(
+                &format!("http://{addr}"),
+                GatewayImportRequest {
+                    request_id: "req-6".to_string(),
+                    dcc_type: "blender".to_string(),
+                    instance_id: None,
+                    source: GatewayImportSource::Ticket("mdt_test".to_string()),
+                    format: "glb".to_string(),
+                    name: None,
+                    conflict_policy: None,
+                    animation: None,
+                },
+            ),
+        )
+        .await
+        .expect("still waiting")
+        .unwrap_err();
+        let waited = started.elapsed();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(
+            waited >= Duration::from_secs(630) && waited < Duration::from_secs(640),
+            "{waited:?}"
+        );
+        ticker.abort();
+        server.abort();
+    }
+
+    /// A gateway that keeps answering `preparing`, or nearly always does,
+    /// cannot keep the CLI waiting: preparing stops the wait for about ten
+    /// minutes at most, then the CLI says Meshy was still preparing.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_never_stops_preparing_still_times_out() {
+        let ticker = tokio::spawn(async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        // `downloading` for one answer in every `every` (0: never).
+        for (name, every) in [("always preparing", 0), ("short breaks", 20)] {
+            let polls = Arc::new(AtomicUsize::new(0));
+            let app = Router::new()
+                .route(
+                    "/admin/api/imports/import",
+                    post(|| async {
+                        (
+                            StatusCode::ACCEPTED,
+                            Json(json!({"job_id": "job-9", "status": "running", "stage": "downloading"})),
+                        )
+                    }),
+                )
+                .route(
+                    "/admin/api/imports/jobs/job-9",
+                    get(move |State(polls): State<Arc<AtomicUsize>>| async move {
+                        let n = polls.fetch_add(1, Ordering::SeqCst) + 1;
+                        let stage = if every > 0 && n % every == 0 {
+                            "downloading"
+                        } else {
+                            "preparing"
+                        };
+                        Json(json!({"job_id": "job-9", "status": "running", "stage": stage}))
+                    }),
+                )
+                .with_state(polls);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let started = Instant::now();
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(3000),
+                submit_and_poll_gateway_import(
+                    &format!("http://{addr}"),
+                    GatewayImportRequest {
+                        request_id: "req-9".to_string(),
+                        dcc_type: "blender".to_string(),
+                        instance_id: None,
+                        source: GatewayImportSource::Ticket("mdt_test".to_string()),
+                        format: "glb".to_string(),
+                        name: None,
+                        conflict_policy: None,
+                        animation: None,
+                    },
+                ),
+            )
+            .await;
+            let waited = started.elapsed();
+            let error = outcome
+                .unwrap_or_else(|_| panic!("{name}: still waiting after {waited:?}"))
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("still preparing"),
+                "{name}: {error}"
+            );
+            assert!(
+                waited >= Duration::from_secs(630) && waited < Duration::from_secs(700),
+                "{name}: {waited:?}"
+            );
+            server.abort();
+        }
+        ticker.abort();
     }
 
     /// A gateway started without `MESHY_DCC_WEBAPP_IMPORT` refuses website

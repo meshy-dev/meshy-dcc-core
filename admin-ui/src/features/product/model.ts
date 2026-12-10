@@ -1,6 +1,7 @@
 /// Pure view logic for the user-facing pages; no React, no fetch.
 
 import type { InstanceRow } from '../../admin-types';
+import type { MessageKey } from '../../i18n';
 import { DCC_NAMES, dccName } from './catalog';
 
 // ── API payloads (CLI JSON passed through the admin endpoints) ────────────────
@@ -300,4 +301,10 @@ export function skillPromptTarget(library: SkillLibrary | undefined): { dccType:
   const dccType = library?.instances[0]?.dcc_type ?? library?.folders.find((f) => f.dcc_type)?.dcc_type ?? 'blender';
   const folder = library?.folders.find((f) => f.dcc_type === dccType)?.path ?? `~/.meshy-dcc/${dccType}/skills`;
   return { dccType, folder };
+}
+
+/// How the import banners show a job's stage: Meshy preparing the file has
+/// its own words; the other stages show as the job names them.
+export function importStageLabel(stage: string, t: (key: MessageKey) => string): string {
+  return stage === 'preparing' ? t('product.pendingImport.stage.meshyPreparing') : stage;
 }

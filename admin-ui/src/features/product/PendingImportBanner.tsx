@@ -4,6 +4,7 @@ import type { Panel } from '../../admin-types';
 import { readPendingImportIdFromUrl } from '../../navigation';
 import {
   cloudSessionUsable,
+  errorCode,
   errorMessage,
   pollImportJobUntilSettled,
   resolveImportJob,
@@ -23,6 +24,7 @@ import {
   allowedResolvePolicies,
 } from './api';
 import { dccName } from './catalog';
+import { importStageLabel } from './model';
 import { DccLogo, Tag, type T } from './ui';
 
 type ImportPhase =
@@ -244,14 +246,19 @@ function PendingImportCard(props: {
           setPhase(refused ?? { kind: 'error', message: conflict.message, checkScene });
           return;
         }
-        setPhase({ kind: 'running', stage: submission.accepted.stage || t('product.pendingImport.stage.importing') });
+        setPhase({
+          kind: 'running',
+          stage: submission.accepted.stage
+            ? importStageLabel(submission.accepted.stage, t)
+            : t('product.pendingImport.stage.importing'),
+        });
         jobId = submission.accepted.job_id;
       }
 
       const finalJob: ImportJobStatus = await pollImportJobUntilSettled(
         jobId,
         (job) => {
-          if (job.stage) setPhase({ kind: 'running', stage: job.stage });
+          if (job.stage) setPhase({ kind: 'running', stage: importStageLabel(job.stage, t) });
         },
       );
 
@@ -278,7 +285,11 @@ function PendingImportCard(props: {
       }
       endAttempt(finalJob);
     } catch (err) {
-      setPhase({ kind: 'error', message: errorMessage(err) });
+      // A link past its fifteen minutes is kept only to follow the import it
+      // started: the gateway refuses a new one (`ticket_expired`).
+      const refused = ticketPhase(errorCode(err) ?? undefined);
+      if (refused) void authQuery.refetch();
+      setPhase(refused ?? { kind: 'error', message: errorMessage(err) });
     }
   }
 
@@ -299,7 +310,7 @@ function PendingImportCard(props: {
     try {
       await resolveImportJob(jobId, policy);
       const finalJob = await pollImportJobUntilSettled(jobId, (job) => {
-        if (job.stage) setPhase({ kind: 'running', stage: job.stage });
+        if (job.stage) setPhase({ kind: 'running', stage: importStageLabel(job.stage, t) });
       });
       if (finalJob.status === 'ok') {
         await dismissMutation.mutateAsync(item.id);

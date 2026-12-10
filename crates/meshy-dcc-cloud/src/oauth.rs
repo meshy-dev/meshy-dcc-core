@@ -748,6 +748,7 @@ impl AuthManager {
                 endpoint: metadata.device_authorization_endpoint,
                 status: status.as_u16(),
                 message: truncate_error_body(&body),
+                retry_after: None,
             });
         }
 
@@ -832,6 +833,7 @@ impl AuthManager {
                 endpoint: metadata.token_endpoint,
                 status: poll_status.as_u16(),
                 message: truncate_error_body(&poll_body),
+                retry_after: None,
             });
         }
     }
@@ -1089,6 +1091,9 @@ impl AuthManager {
         if status.is_redirection() {
             return Err(redirect_refused(endpoint, status));
         }
+        let retry_after = (status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+            .then(|| crate::short_retry_after(resp.headers()))
+            .flatten();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
             // OAuth errors are 4xx answers (RFC 6749 §5.2). A 5xx is a server
@@ -1111,6 +1116,7 @@ impl AuthManager {
                 endpoint: endpoint.to_string(),
                 status: status.as_u16(),
                 message: truncate_error_body(&text),
+                retry_after,
             });
         }
 
@@ -1130,6 +1136,7 @@ pub(crate) fn redirect_refused(endpoint: &str, status: reqwest::StatusCode) -> C
         status: status.as_u16(),
         message: "redirect refused: OAuth and Hosted MCP endpoints must answer directly"
             .to_string(),
+        retry_after: None,
     }
 }
 

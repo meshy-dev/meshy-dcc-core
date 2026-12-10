@@ -8,6 +8,7 @@ import {
   extractLibraryItems,
   fetchImportJob,
   fetchImportTargets,
+  pollImportJobUntilSettled,
   resolveImportJob,
   submitImport,
   waitForVersion,
@@ -117,6 +118,132 @@ describe('imports', () => {
       { url: `${API_BASE}/imports/jobs/job-1/resolve`, method: 'POST' },
     ]);
     expect(calls.some(({ url }) => url.includes('/webapp/'))).toBe(false);
+  });
+  it('wait for a job without counting the time Meshy prepares its file', async () => {
+    vi.useFakeTimers();
+    try {
+      const start = Date.now();
+      // Ten minutes preparing, then downloading for good.
+      vi.stubGlobal('fetch', async () => {
+        const stage = Date.now() - start < 600_000 ? 'preparing' : 'downloading';
+        return new Response(JSON.stringify({ job_id: 'job-1', request_id: 'req-1', status: 'running', stage }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      });
+      let settled: unknown;
+      const polled = pollImportJobUntilSettled('job-1', undefined, 180_000).then(
+        (job) => {
+          settled = job;
+        },
+        (err: unknown) => {
+          settled = err;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(770_000);
+      expect(settled).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(settled).toBeInstanceOf(Error);
+      await polled;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it('wait for a job as long as the gateway may run it', async () => {
+    vi.useFakeTimers();
+    try {
+      const start = Date.now();
+      // Close to every limit of the gateway: 170 s starting the app, 290 s
+      // downloading with retries, 110 s importing.
+      vi.stubGlobal('fetch', async () => {
+        const elapsed = Date.now() - start;
+        const body =
+          elapsed < 570_000
+            ? {
+              job_id: 'job-1', request_id: 'req-1', status: 'running',
+              stage: elapsed < 170_000 ? 'launching_host' : elapsed < 460_000 ? 'downloading' : 'importing',
+            }
+            : { job_id: 'job-1', request_id: 'req-1', status: 'ok', stage: 'completed' };
+        return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      });
+      let settled: unknown;
+      const polled = pollImportJobUntilSettled('job-1').then(
+        (job) => {
+          settled = job;
+        },
+        (err: unknown) => {
+          settled = err;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(569_000);
+      expect(settled).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(settled).toMatchObject({ status: 'ok' });
+      await polled;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it('stop waiting for a job that never ends, a little after the gateway would end it', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal('fetch', async () =>
+        new Response(JSON.stringify({ job_id: 'job-1', request_id: 'req-1', status: 'running', stage: 'downloading' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }));
+      let settled: unknown;
+      const polled = pollImportJobUntilSettled('job-1').then(
+        (job) => {
+          settled = job;
+        },
+        (err: unknown) => {
+          settled = err;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(629_000);
+      expect(settled).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(settled).toBeInstanceOf(Error);
+      await polled;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it('stop waiting for a job that never stops preparing', async () => {
+    // `downloading` for one answer in every `every` (0: never).
+    for (const every of [0, 20]) {
+      vi.useFakeTimers();
+      try {
+        let polls = 0;
+        vi.stubGlobal('fetch', async () => {
+          polls += 1;
+          const stage = every > 0 && polls % every === 0 ? 'downloading' : 'preparing';
+          return new Response(JSON.stringify({ job_id: 'job-1', request_id: 'req-1', status: 'running', stage }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        });
+        let settled: unknown;
+        const polled = pollImportJobUntilSettled('job-1', undefined, 180_000).then(
+          (job) => {
+            settled = job;
+          },
+          (err: unknown) => {
+            settled = err;
+          },
+        );
+        await vi.advanceTimersByTimeAsync(620_000);
+        expect(settled, `every ${every}`).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(80_000);
+        expect(settled, `every ${every}`).toBeInstanceOf(Error);
+        expect((settled as Error).message, `every ${every}`).toMatch(/still preparing/);
+        await polled;
+      } finally {
+        vi.useRealTimers();
+        vi.unstubAllGlobals();
+      }
+    }
   });
   it('offer only the ways to continue a waiting job allows', () => {
     const job = (details?: Record<string, unknown>) => ({

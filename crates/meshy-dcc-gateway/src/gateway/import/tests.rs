@@ -191,7 +191,8 @@ mod admin_surface {
         let dir = tempfile::tempdir().unwrap();
         let gs = gateway_state(dir.path());
         let admin = AdminState::new(gs.clone());
-        let jobs = admin.imports().jobs().clone();
+        let imports = admin.imports().clone();
+        let jobs = imports.jobs().clone();
         let pending = admin.pending_imports.clone();
         let account = admin.account.clone();
         let app = build_gateway_router_with_admin(gs, Some(admin), "/admin");
@@ -231,17 +232,20 @@ mod admin_surface {
 
         // A link waiting for confirmation counts too, website imports off or on.
         pending
-            .enqueue(EnqueuePendingImportBody {
-                request_id: None,
-                dcc_type: "blender".into(),
-                ticket: Some("mdt_BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSY".into()),
-                region: Some("global".into()),
-                format: Some("glb".into()),
-                name: None,
-                instance_id: None,
-                conflict_policy: None,
-                animation: None,
-            })
+            .enqueue(
+                EnqueuePendingImportBody {
+                    request_id: None,
+                    dcc_type: "blender".into(),
+                    ticket: Some("mdt_BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSY".into()),
+                    region: Some("global".into()),
+                    format: Some("glb".into()),
+                    name: None,
+                    instance_id: None,
+                    conflict_policy: None,
+                    animation: None,
+                },
+                &imports,
+            )
             .unwrap();
         assert_eq!(assert_activity_parity(&app, false).await["state"], "busy");
     }
@@ -253,41 +257,104 @@ mod admin_surface {
         use super::*;
         use crate::gateway::admin::application::cloud::{
             ConfirmPendingImportBody, EnqueuePendingImportBody, PendingImportStatus,
-            handle_pending_imports_confirm,
+            handle_pending_imports_confirm, handle_pending_imports_dismiss,
+            handle_pending_imports_list,
         };
         use crate::gateway::import::jobs::{Admission, JobRecord};
-        use crate::gateway::import::types::{AssetSource, ImportTicket, ValidatedImportRequest};
+        use crate::gateway::import::types::{
+            AssetSource, ImportTicket, JobStatus, ValidatedImportRequest,
+        };
 
         const TICKET: &str = "mdt_BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSY";
+        const OTHER_TICKET: &str = "mdt_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
         fn enqueue(admin: &AdminState, request_id: &str) -> String {
+            enqueue_ticket(admin, request_id, TICKET)
+        }
+
+        fn enqueue_ticket(admin: &AdminState, request_id: &str, ticket: &str) -> String {
             admin
                 .pending_imports
-                .enqueue(EnqueuePendingImportBody {
-                    request_id: Some(request_id.into()),
-                    dcc_type: "blender".into(),
-                    ticket: Some(TICKET.into()),
-                    region: Some("global".into()),
-                    format: Some("glb".into()),
-                    name: None,
-                    instance_id: None,
-                    conflict_policy: None,
-                    animation: None,
-                })
+                .enqueue(
+                    EnqueuePendingImportBody {
+                        request_id: Some(request_id.into()),
+                        dcc_type: "blender".into(),
+                        ticket: Some(ticket.into()),
+                        region: Some("global".into()),
+                        format: Some("glb".into()),
+                        name: None,
+                        instance_id: None,
+                        conflict_policy: None,
+                        animation: None,
+                    },
+                    admin.imports(),
+                )
                 .unwrap()
                 .id
         }
 
-        async fn confirm(admin: &AdminState, id: &str, body: ConfirmPendingImportBody) -> Value {
-            let response = handle_pending_imports_confirm(
-                State(admin.clone()),
-                Path(id.into()),
-                Some(Json(body)),
-            )
-            .await;
-            assert_eq!(response.status(), StatusCode::OK);
+        async fn read(response: axum::response::Response) -> (StatusCode, Value) {
+            let status = response.status();
             let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-            serde_json::from_slice(&bytes).unwrap()
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+
+        async fn try_confirm(
+            admin: &AdminState,
+            id: &str,
+            body: ConfirmPendingImportBody,
+        ) -> (StatusCode, Value) {
+            read(
+                handle_pending_imports_confirm(
+                    State(admin.clone()),
+                    Path(id.into()),
+                    Some(Json(body)),
+                )
+                .await,
+            )
+            .await
+        }
+
+        async fn confirm(admin: &AdminState, id: &str, body: ConfirmPendingImportBody) -> Value {
+            let (status, answer) = try_confirm(admin, id, body).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            answer
+        }
+
+        /// The IDs of the links the page lists.
+        async fn listed(admin: &AdminState) -> Vec<String> {
+            let (status, list) =
+                read(handle_pending_imports_list(State(admin.clone())).await).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!list.to_string().contains(TICKET), "{list}");
+            list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["id"].as_str().unwrap().to_string())
+                .collect()
+        }
+
+        /// End job `job_id` now, as its work would.
+        fn end(admin: &AdminState, job_id: &str) {
+            end_at(admin, job_id, std::time::SystemTime::now());
+        }
+
+        /// End job `job_id` as if its work ended at `ended`.
+        fn end_at(admin: &AdminState, job_id: &str, ended: std::time::SystemTime) {
+            let ago = std::time::SystemTime::now()
+                .duration_since(ended)
+                .unwrap_or_default();
+            admin.imports().jobs().update(job_id, |job| {
+                job.status = JobStatus::Error;
+                job.code = Some("download_failed".into());
+                job.finished_at = tokio::time::Instant::now().checked_sub(ago);
+            });
+        }
+
+        /// The start of Unix second `second`.
+        fn unix(second: u64) -> std::time::SystemTime {
+            std::time::UNIX_EPOCH + Duration::from_secs(second)
         }
 
         /// Admit a job for a confirmation's import request, as submitting it would.
@@ -375,9 +442,11 @@ mod admin_surface {
             let job_id = admit(&admin, &first);
             let again = confirm(&admin, &first_card, body(None, Some("aaaa1111"), false)).await;
             assert_eq!(again["job_id"], job_id.as_str(), "{again}");
-            admin
-                .pending_imports
-                .set_status(&first_card, PendingImportStatus::Dismissed);
+            admin.pending_imports.set_status(
+                &first_card,
+                PendingImportStatus::Dismissed,
+                admin.imports(),
+            );
 
             let second_card = enqueue(&admin, "send-7");
             assert_ne!(second_card, first_card);
@@ -388,6 +457,117 @@ mod admin_surface {
             let own_job = admit(&admin, &reopened);
             let followed = confirm(&admin, &second_card, body(None, None, false)).await;
             assert_eq!(followed["job_id"], own_job.as_str(), "{followed}");
+        }
+
+        /// The fifteen minutes to confirm a link limit starting its import,
+        /// not following it: a link whose window closes while its import
+        /// runs or waits for a decision stays listed, also for a reloaded
+        /// page, until the user dismisses it. Its ticket starts no new
+        /// import.
+        #[tokio::test]
+        async fn a_link_whose_window_closes_while_its_import_runs_stays_listed() {
+            let dir = tempfile::tempdir().unwrap();
+            let admin = AdminState::new(gateway_state(dir.path()));
+            let id = enqueue(&admin, "send-90");
+            let first = confirm(&admin, &id, body(None, None, false)).await;
+            let job_id = admit(&admin, &first);
+            admin.pending_imports.expire(&id, 1);
+
+            assert_eq!(listed(&admin).await, [id.as_str()]);
+            let followed = confirm(&admin, &id, body(None, None, false)).await;
+            assert_eq!(followed["job_id"], job_id.as_str(), "{followed}");
+            assert_eq!(request_id(&followed), request_id(&first));
+
+            let (status, refused) = try_confirm(&admin, &id, body(None, None, true)).await;
+            assert_eq!(status, StatusCode::GONE, "{refused}");
+            assert_eq!(refused["error"], "ticket_expired", "{refused}");
+            assert!(!refused.to_string().contains(TICKET), "{refused}");
+            let still = confirm(&admin, &id, body(None, None, false)).await;
+            assert_eq!(still["job_id"], job_id.as_str(), "{still}");
+
+            // Opening the same link again finds this card; a link with that
+            // request ID and a new ticket is a new card with its own window.
+            assert_eq!(enqueue(&admin, "send-90"), id);
+            let fresh = enqueue_ticket(&admin, "send-90", OTHER_TICKET);
+            assert_ne!(fresh, id);
+            assert_eq!(listed(&admin).await, [fresh.as_str(), id.as_str()]);
+            admin.pending_imports.set_status(
+                &fresh,
+                PendingImportStatus::Dismissed,
+                admin.imports(),
+            );
+
+            // Waiting for the user's decision (a Painter project, say).
+            admin.imports().jobs().update(&job_id, |job| {
+                job.status = JobStatus::NeedsAction;
+            });
+            assert_eq!(listed(&admin).await, [id.as_str()]);
+            let waiting = confirm(&admin, &id, body(None, None, false)).await;
+            assert_eq!(waiting["job_id"], job_id.as_str(), "{waiting}");
+
+            // It ended after the window closed: the page still finds the
+            // link, to show how its import ended, until it is dismissed.
+            end(&admin, &job_id);
+            assert_eq!(listed(&admin).await, [id.as_str()]);
+            let ended = confirm(&admin, &id, body(None, None, false)).await;
+            assert_eq!(ended["job_id"], job_id.as_str(), "{ended}");
+            let (status, _) = try_confirm(&admin, &id, body(None, None, true)).await;
+            assert_eq!(status, StatusCode::GONE);
+            let (status, dismissed) =
+                read(handle_pending_imports_dismiss(State(admin.clone()), Path(id.clone())).await)
+                    .await;
+            assert_eq!(status, StatusCode::OK, "{dismissed}");
+            assert!(listed(&admin).await.is_empty());
+        }
+
+        /// An import that ends within the second its link's window closes
+        /// still ran when it closed: the link stays to show how it ended.
+        #[tokio::test]
+        async fn a_link_whose_import_ends_just_after_its_window_closes_stays_listed() {
+            let dir = tempfile::tempdir().unwrap();
+            let admin = AdminState::new(gateway_state(dir.path()));
+
+            let id = enqueue(&admin, "send-94");
+            let job_id = admit(&admin, &confirm(&admin, &id, body(None, None, false)).await);
+            let closed = admin.pending_imports.expire(&id, 1);
+            end_at(&admin, &job_id, unix(closed) + Duration::from_millis(400));
+
+            assert_eq!(listed(&admin).await, [id.as_str()]);
+            let (status, answer) = try_confirm(&admin, &id, body(None, None, true)).await;
+            assert_eq!(status, StatusCode::GONE, "{answer}");
+        }
+
+        /// A link with no import running when its window closes goes away
+        /// as before: one never confirmed, one whose import was refused at
+        /// once, and one whose import ended in time.
+        #[tokio::test]
+        async fn a_link_with_no_import_running_goes_when_its_window_closes() {
+            let dir = tempfile::tempdir().unwrap();
+            let admin = AdminState::new(gateway_state(dir.path()));
+
+            let unconfirmed = enqueue(&admin, "send-91");
+            let refused = enqueue(&admin, "send-92");
+            confirm(&admin, &refused, body(None, None, false)).await;
+            let ended = enqueue(&admin, "send-93");
+            let job_id = admit(
+                &admin,
+                &confirm(&admin, &ended, body(None, None, false)).await,
+            );
+            for id in [&unconfirmed, &refused, &ended] {
+                admin.pending_imports.expire(id, 0);
+            }
+            let closed = admin.pending_imports.expire(&ended, 0);
+            end_at(&admin, &job_id, unix(closed) - Duration::from_millis(300));
+
+            assert!(listed(&admin).await.is_empty());
+            for id in [&unconfirmed, &refused, &ended] {
+                for new_attempt in [false, true] {
+                    let (status, answer) =
+                        try_confirm(&admin, id, body(None, None, new_attempt)).await;
+                    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+                    assert!(!answer.to_string().contains(TICKET), "{answer}");
+                }
+            }
         }
     }
 

@@ -551,6 +551,78 @@ async fn unfinished_website_imports_keep_the_gateway_busy() {
     }
 }
 
+/// A website import whose file Meshy is still preparing is unfinished work:
+/// the gateway stays busy, so a temporary gateway does not exit.
+#[tokio::test]
+async fn a_website_import_being_prepared_keeps_the_gateway_busy() {
+    // The adapter reports no work of its own, so the gateway's activity
+    // check reaches the import probe.
+    let health = json!({"activity": {"pending_jobs": 0, "running_jobs": 0}});
+    let (adapter_port, _stop_adapter) =
+        spawn(Router::new().route("/health", get(move || async move { axum::Json(health) }))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+    let gs = gateway_state(dir.path());
+    let mut entry = meshy_dcc_transport::discovery::types::ServiceEntry::new(
+        "blender",
+        "127.0.0.1",
+        adapter_port,
+    );
+    entry.extras.insert(
+        "capabilities".into(),
+        json!({"scene_import": {
+            "version": 1,
+            "skill": "blender-import-to-scene",
+            "tool": "blender_import_to_scene__import_to_scene",
+            "formats": ["glb"]
+        }}),
+    );
+    gs.registry.register(entry).unwrap();
+    let redeemer = MockRedeemer::signed_in();
+    let t = ticket(30);
+    redeemer.answer(&t, MockAnswer::Preparing(Duration::from_secs(2)));
+    let service = ImportService::new(
+        Arc::new(GatewayImportHost::new(gs.clone()).with_installed_hosts(Arc::new(Vec::new))),
+        AssetFetcher::for_loopback_test(
+            vec!["127.0.0.1".to_string()],
+            None,
+            staging.path().to_path_buf(),
+            1024 * 1024,
+            2 * 1024 * 1024,
+        ),
+    )
+    .with_ticket_redeemer(redeemer);
+    let app = loopback_router(&gs, WebappBridge::new(true).with_import_service(service));
+    let activity = || async {
+        let request = Request::get("/v1/activity").body(Body::empty()).unwrap();
+        let (status, _, body) = read(&app, request).await;
+        assert_eq!(status, StatusCode::OK);
+        body["state"].as_str().unwrap().to_string()
+    };
+    assert_eq!(activity().await, "idle");
+
+    let (status, accepted) = send(
+        &app,
+        Method::POST,
+        "/webapp/v1/import",
+        Some(&json!({"dcc_type": "blender", "ticket": t})),
+    )
+    .await;
+    assert_eq!(status, 202, "{accepted}");
+    let path = format!("/webapp/v1/jobs/{}", accepted["job_id"].as_str().unwrap());
+    let mut job = Value::Null;
+    for _ in 0..250 {
+        job = send(&app, Method::GET, &path, None).await.1;
+        if job["stage"] == "preparing" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(job["status"], "running", "{job}");
+    assert_eq!(job["stage"], "preparing", "{job}");
+    assert_eq!(activity().await, "busy");
+}
+
 #[tokio::test]
 async fn dropping_the_router_releases_the_gateway_state() {
     let dir = tempfile::tempdir().unwrap();

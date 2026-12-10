@@ -631,21 +631,54 @@ export async function resolveImportJob(
   return adminJsonResponse<ImportAccepted>(res, path);
 }
 
+/** How much longer than the gateway's own limits the page waits for a job. */
+const WAIT_MARGIN_MS = 30_000;
+
+/** How long the page waits for a job apart from Meshy preparing the file:
+ * the gateway's limits for the rest of the job (starting the app and
+ * waiting for it to connect, 90 s each; redeeming and downloading with
+ * retries, 5 min; the import call, 2 min), and a little more. The gateway
+ * ends every job by then, so the page never gives up on a job that still
+ * runs and lets the user send it again. The gateway's `import` module has
+ * these limits as `JOB_LIMIT_WITHOUT_PREPARING`. */
+const JOB_WAIT_MS = (90 + 90 + 300 + 120) * 1000 + WAIT_MARGIN_MS;
+
+/** How long waiting for a job stops while Meshy prepares the file: the
+ * gateway's ten minutes of preparing, and a little more. */
+const MAX_PREPARING_WAIT_MS = 600_000 + WAIT_MARGIN_MS;
+
 export async function pollImportJobUntilSettled(
   jobId: string,
   onProgress?: (job: ImportJobStatus) => void,
-  timeoutMs = 180_000,
+  timeoutMs = JOB_WAIT_MS,
 ): Promise<ImportJobStatus> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  const started = Date.now();
+  // Meshy preparing the file does not count toward the wait: the gateway
+  // gives it ten minutes of its own. A job that keeps saying `preparing`
+  // past them does not keep the page waiting.
+  let prepared = 0;
+  let preparingSince: number | undefined;
+  for (;;) {
+    const now = Date.now();
+    if (prepared + (preparingSince === undefined ? 0 : now - preparingSince) > MAX_PREPARING_WAIT_MS) {
+      throw new Error('Timed out waiting for import job to finish: Meshy was still preparing the file after 10 minutes');
+    }
+    if (preparingSince === undefined && now >= started + timeoutMs + prepared) {
+      throw new Error('Timed out waiting for import job to finish');
+    }
     const job = await fetchImportJob(jobId);
     onProgress?.(job);
     if (job.status !== 'running') {
       return job;
     }
+    if (job.stage === 'preparing') {
+      preparingSince ??= Date.now();
+    } else if (preparingSince !== undefined) {
+      prepared += Date.now() - preparingSince;
+      preparingSince = undefined;
+    }
     await new Promise((resolve) => setTimeout(resolve, 600));
   }
-  throw new Error('Timed out waiting for import job to finish');
 }
 
 export function usePendingImportsQuery(enabled = true) {
