@@ -1217,12 +1217,13 @@ async fn an_account_problem_while_preparing_waits_then_prepares_on_what_is_left(
     for (name, refusal, ready_after) in [
         ("mismatch", vec![mismatch()], None),
         ("401", vec![unauthorized(), unauthorized()], None),
-        ("mismatch, then ready", vec![mismatch()], Some(50)),
+        ("mismatch, then ready", vec![mismatch()], Some(10)),
     ] {
         let meshy = Meshy::start().await;
         meshy.sign_in("a", 1);
-        // Eight minutes of preparing, then the refusal.
-        meshy.redeem_answers(std::iter::repeat_n(preparing(2000), 240));
+        // Eight minutes of preparing, then the refusal. Ten seconds between
+        // answers, the longest Meshy may ask for, keeps the round trips few.
+        meshy.redeem_answers(std::iter::repeat_n(preparing(10_000), 48));
         meshy.redeem_answers(refusal);
         meshy.token_answers([renewed("access-a2")]);
         let job_id = meshy.submit(9, "Hero").await;
@@ -1240,10 +1241,10 @@ async fn an_account_problem_while_preparing_waits_then_prepares_on_what_is_left(
         meshy.script.redeem.lock().clear();
         match ready_after {
             Some(answers) => {
-                meshy.redeem_answers(std::iter::repeat_n(preparing(2000), answers));
+                meshy.redeem_answers(std::iter::repeat_n(preparing(10_000), answers));
                 meshy.redeem_answers([meshy.ready("/hero.glb")]);
             }
-            None => meshy.redeem_answers([preparing(2000)]),
+            None => meshy.redeem_answers([preparing(10_000)]),
         }
         tokio::time::sleep(secs(60)).await;
         meshy.sign_in("b", 3);
@@ -1257,20 +1258,21 @@ async fn an_account_problem_while_preparing_waits_then_prepares_on_what_is_left(
         assert!(redeems.iter().all(|r| r.ticket == ticket(9)), "{name}");
         if ready_after.is_some() {
             assert_eq!(job["status"], "ok", "{name}: {job}");
-            assert_eq!(redeems.len(), before + 51, "{name}");
+            assert_eq!(redeems.len(), before + 11, "{name}");
             continue;
         }
         assert_eq!(job["code"], "download_failed", "{name}: {job}");
         assert_eq!(job["stage"], "preparing", "{name}: {job}");
         assert_eq!(job["details"], json!({"stage": "redeem"}), "{name}: {job}");
         assert_eq!(job["retryable"], true, "{name}: {job}");
-        // About two minutes after the new sign-in, ten in all. Each round
-        // trip to the stand-in moves the test clock on a little, so the
-        // first eight minutes are measured, not assumed.
+        // What was left of the ten minutes after the new sign-in, ten in
+        // all. Each round trip to the stand-in moves the test clock on a
+        // little, by more on an idle machine, so the first eight minutes
+        // are measured, not assumed, and only the sum is exact.
         let before_wait = redeems[before - 1].at - redeems[0].at;
         let after_wait = ended - redeems[before].at;
         assert!(
-            after_wait > secs(100) && after_wait < secs(121),
+            after_wait < secs(121),
             "{name}: Meshy prepared {after_wait:?} more after the new sign-in"
         );
         let prepared = before_wait + after_wait;
