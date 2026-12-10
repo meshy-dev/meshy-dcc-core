@@ -592,8 +592,9 @@ mod tests {
     /// own, never the link's; a new attempt gets another. Later
     /// confirmations (a second click, a reloaded page) return the current
     /// one. Reopening the link still finds its item by the link's own
-    /// request ID.
-    #[tokio::test]
+    /// request ID. (No page submits these imports: each new attempt comes
+    /// after the earlier one's hand-out lapsed.)
+    #[tokio::test(start_paused = true)]
     async fn a_new_attempt_keeps_its_request_id_for_later_confirmations() {
         let dir = tempfile::tempdir().unwrap();
         let router = build_admin_router(enabled_admin_state(dir.path()));
@@ -637,6 +638,7 @@ mod tests {
             first,
             "a second click is the same attempt"
         );
+        tokio::time::advance(crate::gateway::import::SUBMIT_HOLD).await;
         let (status, retried) = confirm(json!({"new_attempt": true})).await;
         assert_eq!(status, StatusCode::OK, "{retried}");
         let retry = request_id(&retried);
@@ -659,11 +661,12 @@ mod tests {
         assert_eq!(listed["items"].as_array().unwrap().len(), 1, "{listed}");
         let (_, after_reopen) = confirm(json!({})).await;
         assert_eq!(request_id(&after_reopen), retry);
+        tokio::time::advance(crate::gateway::import::SUBMIT_HOLD).await;
         let (_, another) = confirm(json!({"new_attempt": true})).await;
         assert_ne!(request_id(&another), retry);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn pending_imports_validate_v2_links_and_never_list_the_ticket() {
         let dir = tempfile::tempdir().unwrap();
         let router = build_admin_router(enabled_admin_state(dir.path()));
@@ -760,6 +763,10 @@ mod tests {
         // gets another.
         let mut request_ids = Vec::new();
         for new_attempt in [false, false, true] {
+            if new_attempt {
+                // The page did not submit the earlier attempt.
+                tokio::time::advance(crate::gateway::import::SUBMIT_HOLD).await;
+            }
             let (status, confirmed) = send_json(
                 router.clone(),
                 local_peer(),
@@ -787,6 +794,15 @@ mod tests {
         }
         assert_eq!(request_ids[0], request_ids[1]);
         assert_ne!(request_ids[1], request_ids[2]);
+
+        // The page submits the import it was handed: until then the link
+        // stays. Never submitted, it is held only a short while.
+        let dismiss = format!("/api/pending-imports/{id}/dismiss");
+        let (status, held) =
+            send_json(router.clone(), local_peer(), Method::POST, &dismiss, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{held}");
+        assert_eq!(held["error"], "import_running", "{held}");
+        tokio::time::advance(crate::gateway::import::SUBMIT_HOLD).await;
 
         // Dismiss removes it from the pending list.
         let (status, dismissed) = send_json(

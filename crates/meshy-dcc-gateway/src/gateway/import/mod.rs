@@ -50,6 +50,8 @@ pub use http::{
     json_object,
 };
 pub use installed::dcc_key;
+#[cfg(test)]
+pub(crate) use service::SUBMIT_HOLD;
 pub use service::{ImportRejection, ImportService, ResolveOutcome};
 pub use types::*;
 

@@ -33,8 +33,8 @@ use super::staging::spawn_staging_sweeper;
 use super::targets::discover_targets;
 use super::types::{
     AssetSource, CandidateInstance, ConflictPolicy, IMPORT_PROTOCOL_VERSION,
-    ImportAcceptedResponse, ImportErrorResponse, ImportTarget, ImportTicket, JobStatusResponse,
-    TargetsResponse, ValidatedImportRequest,
+    ImportAcceptedResponse, ImportErrorResponse, ImportTarget, ImportTicket, JobStatus,
+    JobStatusResponse, TargetsResponse, ValidatedImportRequest,
 };
 
 const ALLOWED_IMPORT_KEYS: &[&str] = &[
@@ -117,6 +117,87 @@ pub enum ResolveOutcome {
     Cancelled(JobStatusResponse),
 }
 
+/// How long a request a link's confirmation handed to a page counts as an
+/// import that may still start, when the page does not submit it. The page
+/// submits it at once, and admitting an import takes a few seconds at most.
+pub(crate) const SUBMIT_HOLD: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Requests handed to a page to submit (see
+/// [`ImportService::expect_submission`]), by request ID.
+#[derive(Clone, Default)]
+struct HandedOut(Arc<Mutex<HashMap<String, Handout>>>);
+
+struct Handout {
+    /// Hand-outs no submission has taken up yet.
+    expected: usize,
+    /// Submissions under way.
+    submitting: usize,
+    /// When the hand-outs not taken up lapse.
+    until: tokio::time::Instant,
+}
+
+impl Handout {
+    fn holds(&self, now: tokio::time::Instant) -> bool {
+        self.submitting > 0 || (self.expected > 0 && self.until > now)
+    }
+}
+
+impl HandedOut {
+    fn expect(&self, request_id: &str) {
+        let now = tokio::time::Instant::now();
+        let mut handed = self.0.lock();
+        handed.retain(|_, handout| handout.holds(now));
+        let handout = handed.entry(request_id.to_string()).or_insert(Handout {
+            expected: 0,
+            submitting: 0,
+            until: now,
+        });
+        handout.expected += 1;
+        handout.until = now + SUBMIT_HOLD;
+    }
+
+    /// Take up a hand-out of `request_id`, if it has one, until the
+    /// returned guard drops.
+    fn submit(&self, request_id: &str) -> Option<Submission> {
+        let mut handed = self.0.lock();
+        let handout = handed.get_mut(request_id)?;
+        handout.expected = handout.expected.saturating_sub(1);
+        handout.submitting += 1;
+        Some(Submission {
+            handed: self.clone(),
+            request_id: request_id.to_string(),
+        })
+    }
+
+    fn holds(&self, request_id: &str) -> bool {
+        let now = tokio::time::Instant::now();
+        self.0
+            .lock()
+            .get(request_id)
+            .is_some_and(|handout| handout.holds(now))
+    }
+}
+
+/// A submission of a handed-out request, until it has its job or was
+/// refused.
+struct Submission {
+    handed: HandedOut,
+    request_id: String,
+}
+
+impl Drop for Submission {
+    fn drop(&mut self) {
+        let now = tokio::time::Instant::now();
+        let mut handed = self.handed.0.lock();
+        if let Some(handout) = handed.get_mut(&self.request_id) {
+            handout.submitting = handout.submitting.saturating_sub(1);
+            if !handout.holds(now) {
+                handed.remove(&self.request_id);
+            }
+        }
+    }
+}
+
 /// Imports a Meshy CDN asset into one exact live DCC instance, as a tracked
 /// job. Clones share the same jobs.
 ///
@@ -133,6 +214,7 @@ pub struct ImportService {
     redeemer: Option<Arc<dyn TicketRedeemer>>,
     accept_urls: bool,
     expect_tickets: bool,
+    handed_out: HandedOut,
 }
 
 /// The launches shared by the import services of the gateway whose registry
@@ -163,6 +245,7 @@ impl ImportService {
             redeemer: None,
             accept_urls: true,
             expect_tickets: false,
+            handed_out: HandedOut::default(),
         }
     }
 
@@ -282,6 +365,9 @@ impl ImportService {
         surface: &str,
     ) -> Result<ImportAcceptedResponse, ImportRejection> {
         let (validated, client_request_id) = self.validate_import_payload(raw, surface)?;
+        // A request handed to the page counts as an import that may start
+        // until this submission ends: by then it has its job, or none.
+        let _submission = self.handed_out.submit(&validated.request_id);
 
         if client_request_id && let Some(existing) = self.jobs.by_request(&validated.request_id) {
             let candidate = JobRecord::running(&validated, "downloading");
@@ -335,6 +421,25 @@ impl ImportService {
                 err.candidates = Some(matching.iter().map(CandidateInstance::from).collect());
                 Err(ImportRejection::new(StatusCode::CONFLICT, err))
             }
+        }
+    }
+
+    /// Expect a page to submit `request_id` soon: a link's confirmation
+    /// handed the page that request. Until the page's submission of it ends,
+    /// or [`SUBMIT_HOLD`] passes without one, [`Self::import_unsettled`]
+    /// counts it as an import that may still start.
+    pub fn expect_submission(&self, request_id: &str) {
+        self.handed_out.expect(request_id);
+    }
+
+    /// Whether the import of `request_id` has not ended: its job runs or
+    /// waits for the user, or it has no job yet and a page it was handed to
+    /// may still submit it (see [`Self::expect_submission`]).
+    #[must_use]
+    pub fn import_unsettled(&self, request_id: &str) -> bool {
+        match self.jobs.by_request(request_id) {
+            Some(job) => matches!(job.status, JobStatus::Running | JobStatus::NeedsAction),
+            None => self.handed_out.holds(request_id),
         }
     }
 
