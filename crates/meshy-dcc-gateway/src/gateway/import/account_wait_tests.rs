@@ -1092,6 +1092,63 @@ async fn with_the_five_minutes_used_up_nothing_is_redeemed_after_a_wait() {
     assert_eq!(redeemer.redeems().len(), 1, "a redeem with no time left");
 }
 
+/// The two retries after temporary redeem or download failures are the
+/// job's too: a new sign-in does not give them back. Two 503s use them up,
+/// then the ticket is another account's; after the new sign-in one more 503
+/// ends the job, and Meshy is not asked again.
+#[tokio::test(start_paused = true)]
+async fn a_new_sign_in_does_not_give_back_the_retries() {
+    let meshy = Meshy::start().await;
+    meshy.sign_in("a", 1);
+    let unavailable = json_answer(503, json!({"code": "unavailable"}));
+    meshy.redeem_answers([unavailable.clone(), unavailable.clone(), mismatch()]);
+    let job_id = meshy.submit(52, "Hero").await;
+    assert_waiting(
+        &meshy.awaiting(&job_id).await,
+        "account_mismatch",
+        "the wait",
+    );
+    assert_eq!(meshy.redeems().len(), 3);
+
+    meshy.script.redeem.lock().clear();
+    meshy.redeem_answers([unavailable, meshy.ready("/hero.glb")]);
+    meshy.sign_in("b", 2);
+    let job = meshy.settle(&job_id).await;
+    assert_eq!(job["code"], "download_failed", "{job}");
+    assert_eq!(job["details"], json!({"stage": "redeem"}), "{job}");
+    let redeems = meshy.redeems();
+    assert_eq!(redeems.len(), 4, "no retry after the new sign-in");
+    assert_eq!(redeems[3].bearer, "access-b");
+    assert_eq!(meshy.fx.cdn_requests_to("/hero.glb"), 0);
+}
+
+/// The download shares them: with both used up by the redeem before the
+/// wait, a CDN that fails once after the new sign-in ends the job at the
+/// fetch, without fetching again.
+#[tokio::test(start_paused = true)]
+async fn a_new_sign_in_does_not_give_back_the_retries_for_the_download() {
+    let meshy = Meshy::start().await;
+    meshy.sign_in("a", 1);
+    let unavailable = json_answer(503, json!({"code": "unavailable"}));
+    meshy.redeem_answers([unavailable.clone(), unavailable, mismatch()]);
+    let job_id = meshy.submit(53, "Hero").await;
+    assert_waiting(
+        &meshy.awaiting(&job_id).await,
+        "account_mismatch",
+        "the wait",
+    );
+
+    meshy.script.redeem.lock().clear();
+    // The CDN fails twice, then serves the file.
+    meshy.redeem_answers([meshy.ready("/flaky.glb")]);
+    meshy.sign_in("b", 2);
+    let job = meshy.settle(&job_id).await;
+    assert_eq!(job["code"], "download_failed", "{job}");
+    assert_eq!(job["details"], json!({"stage": "fetch"}), "{job}");
+    assert_eq!(meshy.redeems().len(), 4);
+    assert_eq!(meshy.fx.cdn_requests_to("/flaky.glb"), 1);
+}
+
 /// A sign-in made after the last look at the credentials, just before the
 /// ten minutes run out, is still redeemed.
 #[tokio::test(start_paused = true)]

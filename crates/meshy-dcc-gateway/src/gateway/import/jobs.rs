@@ -366,7 +366,7 @@ async fn sleep_within(deadline: Instant, wait: Duration) -> bool {
 }
 
 /// The retries of a job's redeem and download after temporary failures:
-/// [`RETRY_WAITS`], shared by both.
+/// [`RETRY_WAITS`], shared by both, also across waits for an account.
 struct Retries(std::array::IntoIter<Duration, 2>);
 
 impl Retries {
@@ -1418,7 +1418,8 @@ impl JobContext {
     /// another account), the job waits in the `awaiting_account` stage for a
     /// new sign-in, then redeems again from the start. [`AccountClock`]
     /// limits the waits to [`ACCOUNT_TIMEOUT`] in all; [`TicketClock`] keeps
-    /// the job's [`DOWNLOAD_TIMEOUT`] and [`PREPARE_TIMEOUT`] across them.
+    /// the job's [`DOWNLOAD_TIMEOUT`] and [`PREPARE_TIMEOUT`] across them,
+    /// and the job's [`Retries`] are not given back by a new sign-in.
     /// Returns the staged files and whether they carry animation.
     async fn download_ticket(
         &self,
@@ -1437,6 +1438,7 @@ impl JobContext {
         let formats = self.jobs.redeem_formats(job_id, &contract.formats);
         let mut account = AccountClock::new();
         let mut clock = TicketClock::new(Instant::now());
+        let mut retries = Retries::new();
         loop {
             let redeemed = self
                 .redeem_and_fetch(
@@ -1449,6 +1451,7 @@ impl JobContext {
                     contract,
                     &mut account,
                     &mut clock,
+                    &mut retries,
                 )
                 .await;
             let (failure, seen) = match redeemed {
@@ -1490,9 +1493,9 @@ impl JobContext {
     /// Redeem the ticket from the start and download its file. While Meshy
     /// prepares the file the job is in the `preparing` stage and asks again
     /// after the wait Meshy names; `account` stops meanwhile. A temporary
-    /// failure of the redeem or the download is tried again, up to
-    /// [`RETRY_WAITS`] more times in all; every redeem sends the same ticket
-    /// and formats. [`TicketClock`] keeps the time limits.
+    /// failure of the redeem or the download is tried again while the job's
+    /// `retries` last; every redeem sends the same ticket and formats.
+    /// [`TicketClock`] keeps the time limits.
     #[allow(clippy::too_many_arguments)]
     async fn redeem_and_fetch(
         &self,
@@ -1505,8 +1508,8 @@ impl JobContext {
         contract: &ImportContract,
         account: &mut AccountClock,
         clock: &mut TicketClock,
+        retries: &mut Retries,
     ) -> Result<(StagedAsset, bool), NotRedeemed> {
-        let mut retries = Retries::new();
         let asset = loop {
             // An ended job holds no ticket: it asks nothing more. Asking
             // again with the same ticket is safe: Meshy charges a ticket
@@ -1588,7 +1591,7 @@ impl JobContext {
                 request,
                 contract,
                 clock.deadline(),
-                &mut retries,
+                retries,
             )
             .await?;
         Ok((staged, asset.animation))
