@@ -966,11 +966,30 @@ pub async fn handle_pending_imports_confirm(
     Json(answer).into_response()
 }
 
-/// `POST /admin/api/pending-imports/{id}/dismiss`
+/// `POST /admin/api/pending-imports/{id}/dismiss`. Dismissing a link
+/// abandons it: the import its current attempt started is cancelled too,
+/// also when the page has not seen that import. An import that has reached
+/// the application cannot be cancelled, and the link stays.
 pub async fn handle_pending_imports_dismiss(
     State(state): State<AdminState>,
     Path(id): Path<String>,
 ) -> Response {
+    let imports = state.imports();
+    let job_id = state
+        .pending_imports
+        .get(&id, imports)
+        .and_then(|item| item.attempt_request_id)
+        .and_then(|request_id| imports.job_id_for_request(&request_id));
+    if let Some(job_id) = job_id
+        && let Err(refused) = imports.cancel(&job_id)
+        && refused.status == StatusCode::CONFLICT
+    {
+        return error_response(
+            StatusCode::CONFLICT,
+            &refused.body.code,
+            "the import has started in the application and cannot be cancelled",
+        );
+    }
     match state
         .pending_imports
         .set_status(&id, PendingImportStatus::Dismissed, state.imports())

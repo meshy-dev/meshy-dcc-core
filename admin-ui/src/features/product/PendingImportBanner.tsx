@@ -270,8 +270,14 @@ function PendingImportCard(props: {
     setPhase(refused ?? { kind: 'error', message: job.message || t('product.pendingImport.failed'), checkScene });
   }
 
+  // The last job the card followed, and whether a confirmation is starting
+  // one: the list's job is then the card's own.
+  const followed = useRef<string | null>(null);
+  const confirming = useRef(false);
+
   /** Show job `jobId` until it ends or waits for a decision. */
   async function followJob(jobId: string) {
+    followed.current = jobId;
     const finalJob: ImportJobStatus = await pollImportJobUntilSettled(jobId, showRunning);
 
     if (finalJob.status === 'needs_action') {
@@ -298,18 +304,18 @@ function PendingImportCard(props: {
     endAttempt(finalJob);
   }
 
-  // A job the link's current attempt started before this page loaded: follow
-  // it, so the card shows its wait for an account and its cancel stops the
-  // job, not only the card. Once per card, also in StrictMode.
-  const followedListedJob = useRef(false);
+  // A job the link's current attempt started that this card did not start:
+  // before the page loaded, or in another window. Follow it, so the card
+  // shows its wait for an account and its cancel stops the job, not only the
+  // card.
   useEffect(() => {
-    if (!item.job_id || followedListedJob.current) return;
-    followedListedJob.current = true;
+    if (!item.job_id || item.job_id === followed.current || confirming.current) return;
     followJob(item.job_id).catch((err) => setPhase({ kind: 'error', message: errorMessage(err) }));
-  }, []);
+  }, [item.job_id, phase.kind]);
 
   async function runImport(overrides?: { instanceId?: string; autoLaunchConfirmed?: boolean; newAttempt?: boolean }) {
     setPhase({ kind: 'running', stage: t('product.pendingImport.stage.preparing') });
+    confirming.current = true;
     try {
       const effectiveInstanceId = overrides?.instanceId ?? (selectedInstance || undefined);
       const effectiveAutoLaunch = overrides?.autoLaunchConfirmed ?? autoLaunch;
@@ -365,6 +371,8 @@ function PendingImportCard(props: {
       const refused = ticketPhase(errorCode(err) ?? undefined);
       if (refused) void authQuery.refetch();
       setPhase(refused ?? { kind: 'error', message: errorMessage(err) });
+    } finally {
+      confirming.current = false;
     }
   }
 

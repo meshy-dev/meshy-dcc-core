@@ -549,6 +549,62 @@ mod admin_surface {
             assert_eq!(listed_job(&list().await), None);
         }
 
+        /// Dismissing a link abandons it: a job its current attempt started
+        /// that has not reached the application is cancelled with it, also
+        /// when the page that dismisses has not seen the job. One that has
+        /// reached the application is refused, and the link stays.
+        #[tokio::test]
+        async fn dismissing_a_link_cancels_the_import_its_attempt_started() {
+            let dir = tempfile::tempdir().unwrap();
+            let admin = AdminState::new(gateway_state(dir.path()));
+            let dismiss = |id: &str| {
+                let (admin, id) = (admin.clone(), id.to_string());
+                async move { read(handle_pending_imports_dismiss(State(admin), Path(id)).await).await }
+            };
+
+            let waiting = enqueue(&admin, "send-97");
+            let job_id = admit(
+                &admin,
+                &confirm(&admin, &waiting, body(None, None, false)).await,
+            );
+            admin.imports().jobs().update(&job_id, |job| {
+                job.stage = "awaiting_account".into();
+            });
+            let (status, answer) = dismiss(&waiting).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let cancelled = admin.imports().job(&job_id).unwrap();
+            assert_eq!(cancelled.status, JobStatus::Error);
+            assert_eq!(cancelled.code.as_deref(), Some("cancelled"));
+            assert!(listed(&admin).await.is_empty());
+
+            let importing = enqueue(&admin, "send-98");
+            let job_id = admit(
+                &admin,
+                &confirm(&admin, &importing, body(None, None, false)).await,
+            );
+            admin.imports().jobs().update(&job_id, |job| {
+                job.stage = "importing".into();
+            });
+            let (status, answer) = dismiss(&importing).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+            assert_eq!(answer["error"], "job_not_cancellable", "{answer}");
+            assert_eq!(
+                admin.imports().job(&job_id).unwrap().status,
+                JobStatus::Running
+            );
+            assert_eq!(listed(&admin).await, [importing.as_str()]);
+
+            // Once it has ended, the link is dismissed.
+            end(&admin, &job_id);
+            let (status, answer) = dismiss(&importing).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!(
+                admin.imports().job(&job_id).unwrap().code.as_deref(),
+                Some("download_failed")
+            );
+            assert!(listed(&admin).await.is_empty());
+        }
+
         /// A link whose import waits for a Meshy account when the link's
         /// window closes stays listed, so its card goes on offering to
         /// connect the account and to cancel. Cancelled, the import ends and
