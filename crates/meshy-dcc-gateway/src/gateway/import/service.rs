@@ -437,9 +437,19 @@ impl ImportService {
     /// may still submit it (see [`Self::expect_submission`]).
     #[must_use]
     pub fn import_unsettled(&self, request_id: &str) -> bool {
+        self.import_unsettled_around(request_id, || {})
+    }
+
+    /// [`Self::import_unsettled`], running `meanwhile` between its two
+    /// reads, where a test lets a submission admit its job.
+    fn import_unsettled_around(&self, request_id: &str, meanwhile: impl FnOnce()) -> bool {
+        // The hand-out first: a submission records its job before it lets
+        // the hand-out go, so this order sees one of them.
+        let handed_out = self.handed_out.holds(request_id);
+        meanwhile();
         match self.jobs.by_request(request_id) {
             Some(job) => matches!(job.status, JobStatus::Running | JobStatus::NeedsAction),
-            None => self.handed_out.holds(request_id),
+            None => handed_out,
         }
     }
 
@@ -888,6 +898,46 @@ fn bad_request(code: &str, message: impl Into<String>) -> ImportRejection {
 
 fn gateway_ui_url(port: u16) -> Option<String> {
     (port != 0).then(|| format!("http://127.0.0.1:{port}/admin"))
+}
+
+#[cfg(test)]
+mod hand_out_tests {
+    use super::*;
+    use crate::gateway::import::jobs::Admission;
+
+    /// A submission records its job before it lets the hand-out go, so a
+    /// check that a submission's admission overtakes still sees one of them.
+    #[test]
+    fn an_import_admitted_during_a_check_is_still_unsettled() {
+        let dir = tempfile::tempdir().unwrap();
+        let gs = crate::gateway::import::testing::gateway_state(dir.path());
+        let service = ImportService::for_gateway(&gs);
+        let request = ValidatedImportRequest {
+            request_id: "attempt-1".into(),
+            dcc_type: "blender".into(),
+            instance_id: None,
+            source: AssetSource::Ticket(ImportTicket::new(
+                "mdt_BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSY".into(),
+            )),
+            name: None,
+            animation: None,
+            conflict_policy: ConflictPolicy::default(),
+            auto_launch_confirmed: false,
+        };
+        service.expect_submission(&request.request_id);
+        let submission = service.handed_out.submit(&request.request_id);
+        assert!(submission.is_some());
+
+        let unsettled = service.import_unsettled_around(&request.request_id, || {
+            let admitted = service
+                .jobs
+                .admit(JobRecord::running(&request, "downloading"));
+            assert!(matches!(admitted, Admission::Inserted(_)));
+            drop(submission);
+        });
+        assert!(unsettled);
+        assert!(service.import_unsettled(&request.request_id));
+    }
 }
 
 #[cfg(test)]
