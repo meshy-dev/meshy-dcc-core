@@ -675,10 +675,15 @@ const STAGES_WITH_THEIR_OWN_LIMIT = new Map([
   ],
 ]);
 
+/**
+ * Poll `jobId` until it no longer runs. Aborting `signal` stops the polls:
+ * the promise rejects, and `onProgress` sees no answer after that.
+ */
 export async function pollImportJobUntilSettled(
   jobId: string,
   onProgress?: (job: ImportJobStatus) => void,
   timeoutMs = JOB_WAIT_MS,
+  signal?: AbortSignal,
 ): Promise<ImportJobStatus> {
   // Meshy preparing the file and the job waiting for a Meshy account do
   // not count toward the wait: the gateway gives each ten minutes of its
@@ -699,7 +704,9 @@ export async function pollImportJobUntilSettled(
     } else if ((spent.get(current.stage) ?? 0) + (now - current.since) > own.limitMs) {
       throw new Error(`Timed out waiting for import job to finish: ${own.why}`);
     }
+    signal?.throwIfAborted();
     const job = await fetchImportJob(jobId);
+    signal?.throwIfAborted();
     onProgress?.(job);
     if (job.status !== 'running') {
       return job;
@@ -713,7 +720,15 @@ export async function pollImportJobUntilSettled(
       }
       current = stage === undefined ? undefined : { stage, since: seen };
     }
-    await new Promise((resolve) => setTimeout(resolve, 600));
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', done);
+        resolve();
+      };
+      const timer = setTimeout(done, 600);
+      signal?.addEventListener('abort', done, { once: true });
+    });
   }
 }
 

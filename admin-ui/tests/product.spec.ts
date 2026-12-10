@@ -3,7 +3,7 @@
 
 import path from 'node:path';
 
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type Route } from '@playwright/test';
 
 import { SUPPORTED_LOCALES } from '../src/i18n';
 
@@ -1377,6 +1377,104 @@ test.describe('meshy-dcc ui', () => {
       await expect(card.getByRole('button', { name: 'Confirm & Import' })).toBeEnabled();
       expect(cancels).toEqual(['POST']);
       expect(calls.dismissed).toBe(0);
+      expect(calls.confirm).toBe(0);
+      expect(calls.imports).toHaveLength(0);
+    });
+
+    test('a card that leaves the page stops following its import, and follows it again on return', async ({ page }) => {
+      const calls = await linkWaiting(page, { auth: () => signedOut });
+      await page.addInitScript(() => localStorage.setItem('meshy-dcc-ui-developer', '1'));
+      await page.route('**/admin/api/pending-imports', (route) =>
+        route.fulfill({
+          json: {
+            ok: true,
+            items: calls.dismissed
+              ? []
+              : [{
+                  id: 'pend-1', request_id: 'link-req', dcc_type: 'blender', region: 'global', format: 'fbx',
+                  name: 'Crate', created_at_unix: 1, expires_at_unix: 4102444800, status: 'pending', job_id: 'job-1',
+                }],
+          },
+        }));
+      let job: Record<string, unknown> = { status: 'running', stage: 'awaiting_account', account_issue: 'account_not_linked' };
+      let polls = 0;
+      await page.route('**/admin/api/imports/jobs/job-1', (route) => {
+        polls += 1;
+        return route.fulfill({ json: { job_id: 'job-1', request_id: 'attempt-1', duration_ms: 5, ...job } });
+      });
+      await open(page, 'home');
+      const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+      await expect(card).toContainText('Waiting for a Meshy account');
+
+      // A developer page has no cards: nothing polls the job meanwhile.
+      const nav = page.locator('.pd-sidebar');
+      await nav.getByRole('button', { name: 'Developer' }).click();
+      await nav.getByRole('button', { name: 'Logs', exact: true }).click();
+      await expect(card).toHaveCount(0);
+      const away = polls;
+      await page.waitForTimeout(2_500);
+      expect(polls - away).toBeLessThanOrEqual(1);
+
+      await nav.getByRole('button', { name: 'Overview', exact: true }).click();
+      await expect(card).toContainText('Waiting for a Meshy account');
+      // One card follows the job: its end clears the link once.
+      job = { status: 'ok', stage: 'completed' };
+      await expect(card).toHaveCount(0);
+      await page.waitForTimeout(1_500);
+      expect(calls.dismissed).toBe(1);
+    });
+
+    test('a card that follows a newer attempt ignores how the older one ends', async ({ page }) => {
+      const calls = await linkWaiting(page, { auth: () => signedOut });
+      let listedJob = 'job-1';
+      await page.route('**/admin/api/pending-imports', (route) =>
+        route.fulfill({
+          json: {
+            ok: true,
+            items: [{
+              id: 'pend-1', request_id: 'link-req', dcc_type: 'blender', region: 'global', format: 'fbx',
+              name: 'Crate', created_at_unix: 1, expires_at_unix: 4102444800, status: 'pending', job_id: listedJob,
+            }],
+          },
+        }));
+      // The first job's last poll gets its answer only after the card
+      // follows the newer job, which waits for a decision.
+      let holdFirst = false;
+      const held: Route[] = [];
+      await page.route('**/admin/api/imports/jobs/job-1', (route) => {
+        if (holdFirst) {
+          held.push(route);
+          return;
+        }
+        return route.fulfill({
+          json: { job_id: 'job-1', request_id: 'attempt-1', status: 'running', stage: 'awaiting_account', account_issue: 'account_not_linked', duration_ms: 5 },
+        });
+      });
+      await page.route('**/admin/api/imports/jobs/job-2', (route) =>
+        route.fulfill({
+          json: {
+            job_id: 'job-2', request_id: 'attempt-2', status: 'needs_action', stage: 'awaiting_resolution', duration_ms: 5,
+            code: 'project_open', message: 'A project is open.', details: { dirty: true, allowed_policies: ['import_resource'] },
+          },
+        }));
+      await open(page, 'home');
+      const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+      await expect(card).toContainText('Waiting for a Meshy account');
+
+      holdFirst = true;
+      await expect.poll(() => held.length).toBeGreaterThan(0);
+      listedJob = 'job-2';
+      const decide = card.locator('.pd-pending-alert').getByRole('button', { name: 'Import as Resource' });
+      await expect(decide).toBeVisible({ timeout: 10_000 });
+
+      for (const route of held.splice(0)) {
+        await route.fulfill({
+          json: { job_id: 'job-1', request_id: 'attempt-1', status: 'error', stage: 'awaiting_account', code: 'cancelled', retryable: true, message: 'Cancelled by the user', duration_ms: 5 },
+        });
+      }
+      await page.waitForTimeout(1_500);
+      await expect(decide).toBeVisible();
+      await expect(card).toContainText('A project is open.');
       expect(calls.confirm).toBe(0);
       expect(calls.imports).toHaveLength(0);
     });

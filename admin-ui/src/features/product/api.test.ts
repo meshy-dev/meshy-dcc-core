@@ -397,6 +397,37 @@ describe('imports', () => {
       vi.unstubAllGlobals();
     }
   });
+  it('stop polling a job once the page no longer follows it', async () => {
+    const running = { job_id: 'job-1', request_id: 'req-1', status: 'running', stage: 'awaiting_account' };
+    let fetches = 0;
+    let answer: (() => void) | undefined;
+    vi.stubGlobal('fetch', async () => {
+      fetches += 1;
+      // The second poll gets its answer only when the test says so.
+      if (fetches === 2) await new Promise<void>((resolve) => (answer = resolve));
+      return new Response(JSON.stringify(running), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+    const seen: string[] = [];
+
+    // Between polls: it stops at once, without another poll.
+    const between = new AbortController();
+    let polled = pollImportJobUntilSettled('job-1', (job) => seen.push(job.job_id), undefined, between.signal);
+    await vi.waitFor(() => expect(seen).toHaveLength(1));
+    between.abort();
+    await expect(polled).rejects.toThrow();
+    expect(fetches).toBe(1);
+
+    // During a poll: its answer is not shown.
+    const during = new AbortController();
+    polled = pollImportJobUntilSettled('job-1', (job) => seen.push(job.job_id), undefined, during.signal);
+    await vi.waitFor(() => expect(answer).toBeDefined());
+    during.abort();
+    answer!();
+    await expect(polled).rejects.toThrow();
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    expect(fetches).toBe(2);
+    expect(seen).toEqual(['job-1']);
+  });
   it('offer only the ways to continue a waiting job allows', () => {
     const job = (details?: Record<string, unknown>) => ({
       job_id: 'job-1',

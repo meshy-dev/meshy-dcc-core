@@ -274,6 +274,32 @@ function PendingImportCard(props: {
   // one: the list's job is then the card's own.
   const followed = useRef<string | null>(null);
   const confirming = useRef(false);
+  // Stops the polls of the job the card follows: following another job, or
+  // the card leaving the page (another panel), ends them.
+  const following = useRef<AbortController | null>(null);
+  useEffect(
+    () => () => {
+      following.current?.abort();
+      // Shown again, the card follows the list's job anew.
+      followed.current = null;
+    },
+    [],
+  );
+
+  /** Poll job `jobId` until it settles, showing its progress. Null when
+   * the card followed another job meanwhile, or left the page. */
+  async function pollFollowed(jobId: string): Promise<ImportJobStatus | null> {
+    following.current?.abort();
+    const controller = new AbortController();
+    following.current = controller;
+    followed.current = jobId;
+    try {
+      return await pollImportJobUntilSettled(jobId, showRunning, undefined, controller.signal);
+    } catch (err) {
+      if (controller.signal.aborted) return null;
+      throw err;
+    }
+  }
 
   /** Clear the link once its import is in the scene. A newer attempt from
    * another window keeps the link (the gateway refuses): the card then
@@ -284,8 +310,8 @@ function PendingImportCard(props: {
 
   /** Show job `jobId` until it ends or waits for a decision. */
   async function followJob(jobId: string) {
-    followed.current = jobId;
-    const finalJob: ImportJobStatus = await pollImportJobUntilSettled(jobId, showRunning);
+    const finalJob = await pollFollowed(jobId);
+    if (!finalJob) return;
 
     if (finalJob.status === 'needs_action') {
       // The decision applies to the job's own instance: show that one.
@@ -399,7 +425,8 @@ function PendingImportCard(props: {
     setPhase({ kind: 'running', stage: t('product.pendingImport.stage.importing') });
     try {
       await resolveImportJob(jobId, policy);
-      const finalJob = await pollImportJobUntilSettled(jobId, showRunning);
+      const finalJob = await pollFollowed(jobId);
+      if (!finalJob) return;
       if (finalJob.status === 'ok') {
         await clearImportedLink();
         setPhase({
