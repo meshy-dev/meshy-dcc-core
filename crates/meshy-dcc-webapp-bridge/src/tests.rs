@@ -1,6 +1,6 @@
-//! `/webapp/v1/*` through the gateway's loopback extension mount: the shared
-//! import contract, the switch, origin isolation, preflight, the loopback-only
-//! listener and activity reporting.
+//! `/webapp/v1/*` through the gateway's loopback extension mount: the
+//! website's golden contract, the switch, origin isolation, preflight, the
+//! loopback-only listener and activity reporting.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,22 +12,26 @@ use axum::routing::{get, post};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+use meshy_dcc_cloud::redeem::{DownloadRefusal, RedeemFailure};
 use meshy_dcc_gateway::GatewayState;
+use meshy_dcc_gateway::account::Region;
 use meshy_dcc_gateway::account::{AccountConfig, GatewayAccount};
 use meshy_dcc_gateway::build_gateway_router;
 use meshy_dcc_gateway::extension::mount_loopback_extensions;
 use meshy_dcc_gateway::import::testing::{
-    ContractFixture, IMPORT_CONTRACT_GOLDEN, MockAnswer, MockRedeemer, Recorder, assert_golden,
-    gateway_state, run_shared_cases, send, spawn, ticket,
+    ContractFixture, MockAnswer, MockRedeemer, Recorder, assert_golden, gateway_state, send, spawn,
+    ticket,
 };
 use meshy_dcc_gateway::import::{
-    AssetFetcher, GatewayImportHost, IMPORT_PROTOCOL_VERSION, ImportService, InstallCommand,
-    InstalledDccInfo,
+    AssetFetcher, GatewayImportHost, ImportService, InstallCommand, InstalledDccInfo,
 };
 use meshy_dcc_transport::discovery::types::ServiceEntry;
 
-use super::{AccountLinkResponse, WEBAPP_PROTOCOL_VERSION, WebappBridge, import_enabled_from};
+use super::api_tests::{BLENDER_ID, HOUDINI_A_ID, PAINTER_ID, Site, assert_error};
+use super::{WEBAPP_PROTOCOL_VERSION, WebappBridge, import_enabled_from};
 
+/// The website's samples of every `/webapp/v1` route: the contract both the
+/// website and Meshy DCC test against.
 const SWITCH_GOLDEN: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/webapp-v1-switch-contract.json"
@@ -38,7 +42,7 @@ pub(crate) fn loopback_router(gs: &GatewayState, bridge: WebappBridge) -> Router
     mount_loopback_extensions(build_gateway_router(gs.clone()), gs, &[Arc::new(bridge)])
 }
 
-async fn read(app: &Router, request: Request<Body>) -> (StatusCode, HeaderMap, Value) {
+pub(crate) async fn read(app: &Router, request: Request<Body>) -> (StatusCode, HeaderMap, Value) {
     let resp = app.clone().oneshot(request).await.unwrap();
     let status = resp.status();
     let headers = resp.headers().clone();
@@ -52,7 +56,7 @@ async fn read(app: &Router, request: Request<Body>) -> (StatusCode, HeaderMap, V
     (status, headers, value)
 }
 
-fn browser(method: Method, uri: &str, origin: &str, body: &str) -> Request<Body> {
+pub(crate) fn browser(method: Method, uri: &str, origin: &str, body: &str) -> Request<Body> {
     Request::builder()
         .method(method)
         .uri(uri)
@@ -79,36 +83,6 @@ fn website_imports_are_off_unless_turned_on() {
     for on in ["1", "true", "TRUE", "yes", "on", " On "] {
         assert!(import_enabled_from(Some(on)), "{on}");
     }
-}
-
-#[tokio::test]
-async fn webapp_v1_import_routes_match_the_golden_contract() {
-    let dir = tempfile::tempdir().unwrap();
-    let gs = gateway_state(dir.path());
-    let fx = ContractFixture::start(&gs).await;
-    // The URL form, which the development exception allows.
-    let app = loopback_router(
-        &gs,
-        WebappBridge::new(true)
-            .allowing_urls(true)
-            .with_import_service(fx.import_service(&gs)),
-    );
-    let mut records = run_shared_cases(&app, "/webapp/v1", &fx).await;
-    // The one difference from the local routes: a website import's source is
-    // a ticket, so a request without a source is missing its ticket.
-    let missing = records
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|record| record["case"] == "import/missing-source")
-        .unwrap();
-    assert_eq!(
-        missing["response"],
-        json!({"status": "error", "code": "missing_ticket", "message": "ticket is required", "retryable": false})
-    );
-    missing["response"]["code"] = json!("missing_source");
-    missing["response"]["message"] = json!("ticket or url is required");
-    assert_golden(IMPORT_CONTRACT_GOLDEN, &records);
 }
 
 /// The instance of the contract's `/status` example.
@@ -190,64 +164,315 @@ fn contract_example(dir: &std::path::Path, enabled: bool) -> Router {
     )
 }
 
+/// Every `/webapp/v1` route, recorded as the website's samples: `/status`
+/// for the contract's example, an import through each of its stages and
+/// endings, cancelling, the request errors, and all of it with website
+/// imports off.
 #[tokio::test]
-async fn webapp_v1_switch_and_status_match_the_golden_contract() {
-    let dir = tempfile::tempdir().unwrap();
-    let gs = gateway_state(dir.path());
-    let fx = ContractFixture::start(&gs).await;
+async fn webapp_v1_matches_the_golden_contract() {
+    let site = Site::start().await;
+    let fx = &site.fx;
+    let redeemer = &site.redeemer;
     let mut records = Vec::new();
-    let account_dir = tempfile::tempdir().unwrap();
-    for enabled in [true, false] {
-        let tag = if enabled { "on" } else { "off" };
-        // The contract's `/status` example, as it is.
-        let example_dir = tempfile::tempdir().unwrap();
-        let example = contract_example(example_dir.path(), enabled);
-        let mut r = Recorder::new(&example, "/webapp/v1", &fx);
-        r.case(&format!("{tag}/status"), Method::GET, "/status", None)
-            .await;
-        records.extend(r.into_records());
+    let example_dir = tempfile::tempdir().unwrap();
+    let example = contract_example(example_dir.path(), true);
+    let mut r = Recorder::new(&example, "/webapp/v1", fx);
+    r.case("on/status", Method::GET, "/status", None).await;
+    records.extend(r.into_records());
 
-        let app = loopback_router(
-            &gs,
-            WebappBridge::new(enabled)
-                .with_import_service(fx.import_service(&gs))
-                .with_account(signed_out_account(account_dir.path())),
-        );
-        let mut r = Recorder::new(&app, "/webapp/v1", &fx);
-        if !enabled {
-            r.case(
-                "off/import",
-                Method::POST,
-                "/import",
-                Some(
-                    json!({"dcc_type": "blender", "url": fx.cdn_url("/hero.glb"), "format": "glb"}),
-                ),
-            )
+    redeemer.answer(
+        &ticket(1),
+        MockAnswer::Asset {
+            url: fx.cdn_url("/bundle.zip"),
+            format: "fbx".into(),
+            animation: false,
+        },
+    );
+    redeemer.answer(&ticket(3), MockAnswer::Preparing(Duration::from_secs(5)));
+    redeemer.answer(
+        &ticket(5),
+        MockAnswer::Fail(RedeemFailure::NoCommonFormat {
+            available_formats: Some(vec!["usdz".into()]),
+        }),
+    );
+    redeemer.answer(
+        &ticket(6),
+        MockAnswer::Fail(RedeemFailure::DownloadNotAllowed {
+            reason: DownloadRefusal::QuotaExhausted,
+            retry_after_ms: None,
+        }),
+    );
+    redeemer.answer(
+        &ticket(7),
+        MockAnswer::Fail(RedeemFailure::DownloadNotAllowed {
+            reason: DownloadRefusal::RateLimited,
+            retry_after_ms: Some(60_000),
+        }),
+    );
+    for n in [8, 9] {
+        redeemer.answer(&ticket(n), MockAnswer::Url(fx.cdn_url("/hero.glb")));
+    }
+    let blender = |request_id: &str, n: u32, name: &str| {
+        json!({
+            "request_id": request_id, "dcc_type": "blender", "instance_id": BLENDER_ID,
+            "ticket": ticket(n), "name": name
+        })
+    };
+    let job_id = |accepted: &Value| accepted["job_id"].as_str().unwrap().to_string();
+
+    let mut r = Recorder::new(&site.app, "/webapp/v1", fx);
+    let request = blender("7b1e6a40-3c1f-4c8e-a0e3-2a9d1f2b7c55", 1, "Stone Golem");
+    let ok = job_id(
+        &r.case("on/import", Method::POST, "/import", Some(request.clone()))
+            .await,
+    );
+    site.ended(&ok).await;
+    r.case("on/jobs/ok", Method::GET, &format!("/jobs/{ok}"), None)
+        .await;
+    r.case(
+        "on/import/same-request-id",
+        Method::POST,
+        "/import",
+        Some(request.clone()),
+    )
+    .await;
+    let mut other = request.clone();
+    other["ticket"] = json!(ticket(2));
+    r.case(
+        "on/import/request-id-conflict",
+        Method::POST,
+        "/import",
+        Some(other),
+    )
+    .await;
+
+    let (_, accepted) = site
+        .import(&blender("req-preparing", 3, "Stone Golem"))
+        .await;
+    let preparing = job_id(&accepted);
+    site.in_stage(&preparing, "preparing").await;
+    r.case(
+        "on/jobs/preparing",
+        Method::GET,
+        &format!("/jobs/{preparing}"),
+        None,
+    )
+    .await;
+    r.case(
+        "on/cancel/preparing",
+        Method::POST,
+        &format!("/jobs/{preparing}/cancel"),
+        None,
+    )
+    .await;
+
+    redeemer.set_sign_in(meshy_dcc_cloud::SignIn::SignedOut);
+    let (_, accepted) = site.import(&blender("req-account", 4, "Stone Golem")).await;
+    let waiting = job_id(&accepted);
+    site.in_stage(&waiting, "awaiting_account").await;
+    r.case(
+        "on/jobs/awaiting-account",
+        Method::GET,
+        &format!("/jobs/{waiting}"),
+        None,
+    )
+    .await;
+    r.case(
+        "on/cancel/awaiting-account",
+        Method::POST,
+        &format!("/jobs/{waiting}/cancel"),
+        Some(json!({})),
+    )
+    .await;
+    redeemer.set_sign_in(meshy_dcc_cloud::SignIn::SignedIn {
+        id: "sign-in-1".into(),
+    });
+
+    for (case, request_id, n) in [
+        ("on/jobs/no-common-format", "req-formats", 5),
+        (
+            "on/jobs/download-not-allowed/quota-exhausted",
+            "req-quota",
+            6,
+        ),
+        ("on/jobs/download-not-allowed/rate-limited", "req-rate", 7),
+    ] {
+        let (_, accepted) = site.import(&blender(request_id, n, "Stone Golem")).await;
+        let id = job_id(&accepted);
+        site.ended(&id).await;
+        r.case(case, Method::GET, &format!("/jobs/{id}"), None)
             .await;
-            r.case(
-                "off/account-link",
-                Method::POST,
-                "/account/link",
-                Some(json!({"region": "global"})),
-            )
-            .await;
-            r.case(
-                "off/resolve",
-                Method::POST,
-                "/jobs/job-unknown/resolve",
-                Some(json!({"conflict_policy": "close_and_new"})),
-            )
-            .await;
-            r.case("off/jobs", Method::GET, "/jobs/job-unknown", None)
-                .await;
-            r.case("off/targets-instance-count", Method::GET, "/targets", None)
-                .await;
-            // Keep only the count: the full targets body is in the shared golden file.
-            let last = r.records_mut().last_mut().unwrap();
-            let count = last["response"]["instances"].as_array().map_or(0, Vec::len);
-            last["response"] = json!({"instances": count});
+    }
+    let (_, accepted) = site
+        .import(&json!({
+            "request_id": "req-painter", "dcc_type": "substance3d-painter",
+            "instance_id": PAINTER_ID, "ticket": ticket(8), "name": "Stone Golem"
+        }))
+        .await;
+    let painter = job_id(&accepted);
+    site.ended(&painter).await;
+    r.case(
+        "on/jobs/project-already-open",
+        Method::GET,
+        &format!("/jobs/{painter}"),
+        None,
+    )
+    .await;
+
+    // The mock Blender takes three seconds to import `Slow`.
+    let (_, accepted) = site.import(&blender("req-slow", 9, "Slow")).await;
+    let slow = job_id(&accepted);
+    site.in_stage(&slow, "importing").await;
+    r.case(
+        "on/cancel/importing",
+        Method::POST,
+        &format!("/jobs/{slow}/cancel"),
+        None,
+    )
+    .await;
+    site.ended(&slow).await;
+    r.case(
+        "on/cancel/ended",
+        Method::POST,
+        &format!("/jobs/{ok}/cancel"),
+        None,
+    )
+    .await;
+    r.case(
+        "on/cancel/invalid-payload",
+        Method::POST,
+        &format!("/jobs/{ok}/cancel"),
+        Some(json!({"reason": "user"})),
+    )
+    .await;
+    r.case(
+        "on/cancel/job-not-found",
+        Method::POST,
+        "/jobs/job-unknown/cancel",
+        None,
+    )
+    .await;
+    r.case(
+        "on/jobs/job-not-found",
+        Method::GET,
+        "/jobs/job-unknown",
+        None,
+    )
+    .await;
+
+    let launching = job_id(
+        &r.case(
+            "on/import/launching-host",
+            Method::POST,
+            "/import",
+            Some(json!({
+                "request_id": "req-launch", "dcc_type": "testhost",
+                "ticket": ticket(10), "auto_launch_confirmed": true
+            })),
+        )
+        .await,
+    );
+    site.ended(&launching).await;
+    r.case(
+        "on/jobs/launch-failed",
+        Method::GET,
+        &format!("/jobs/{launching}"),
+        None,
+    )
+    .await;
+
+    let with_ticket = |extra: Value| {
+        let mut body = json!({"dcc_type": "blender", "ticket": ticket(11)});
+        for (key, value) in extra.as_object().unwrap() {
+            body[key] = value.clone();
         }
-        records.extend(r.into_records());
+        body
+    };
+    for (case, body) in [
+        (
+            "on/import/unknown-field",
+            with_ticket(json!({"format": "glb"})),
+        ),
+        (
+            "on/import/forbidden-field",
+            json!({"dcc_type": "blender", "url": "https://assets.meshy.ai/a.glb"}),
+        ),
+        ("on/import/missing-ticket", json!({"dcc_type": "blender"})),
+        (
+            "on/import/invalid-ticket",
+            json!({"dcc_type": "blender", "ticket": "mdt_short"}),
+        ),
+        ("on/import/invalid-payload", json!("not json")),
+        (
+            "on/import/instance-not-found",
+            with_ticket(json!({"instance_id": "deadbeef"})),
+        ),
+        (
+            "on/import/ambiguous-instance",
+            json!({"dcc_type": "houdini", "ticket": ticket(11)}),
+        ),
+        (
+            "on/import/adapter-upgrade-required",
+            json!({"dcc_type": "houdini", "instance_id": HOUDINI_A_ID, "ticket": ticket(11)}),
+        ),
+        (
+            "on/import/host-not-running",
+            json!({"dcc_type": "maya", "ticket": ticket(11)}),
+        ),
+        (
+            "on/import/host-not-running/cannot-start",
+            json!({"dcc_type": "zbrush", "ticket": ticket(11)}),
+        ),
+        (
+            "on/import/project-host-not-running",
+            json!({"dcc_type": "unity", "ticket": ticket(11)}),
+        ),
+        (
+            "on/import/adapter-not-installed",
+            json!({"dcc_type": "godot", "ticket": ticket(11)}),
+        ),
+    ] {
+        r.case(case, Method::POST, "/import", Some(body)).await;
+    }
+    records.extend(r.into_records());
+
+    // A registry of its own: the first example still holds its instances.
+    let off_dir = tempfile::tempdir().unwrap();
+    let example = contract_example(off_dir.path(), false);
+    let mut r = Recorder::new(&example, "/webapp/v1", fx);
+    r.case("off/status", Method::GET, "/status", None).await;
+    records.extend(r.into_records());
+    let off = site.app(false);
+    let mut r = Recorder::new(&off, "/webapp/v1", fx);
+    r.case(
+        "off/import",
+        Method::POST,
+        "/import",
+        Some(blender("req-off", 12, "Stone Golem")),
+    )
+    .await;
+    r.case("off/jobs", Method::GET, &format!("/jobs/{ok}"), None)
+        .await;
+    r.case(
+        "off/cancel",
+        Method::POST,
+        &format!("/jobs/{ok}/cancel"),
+        None,
+    )
+    .await;
+    records.extend(r.into_records());
+
+    // Every error sample has the contract's status, `retryable` and
+    // `legacy_fallback`.
+    for record in &records {
+        let response = &record["response"];
+        if record["status"].as_u64().unwrap() >= 400 {
+            assert_error(
+                u16::try_from(record["status"].as_u64().unwrap()).unwrap(),
+                response,
+                response["code"].as_str().unwrap(),
+            );
+        }
     }
     assert_golden(SWITCH_GOLDEN, &Value::Array(records));
 }
@@ -300,10 +525,9 @@ async fn webapp_routes_answer_only_on_the_loopback_listener() {
     assert_eq!(status, StatusCode::OK);
     for (method, uri) in [
         (Method::GET, "/webapp/v1/status"),
-        (Method::GET, "/webapp/v1/targets"),
         (Method::POST, "/webapp/v1/import"),
         (Method::GET, "/webapp/v1/jobs/job-1"),
-        (Method::POST, "/webapp/v1/jobs/job-1/resolve"),
+        (Method::POST, "/webapp/v1/jobs/job-1/cancel"),
     ] {
         let (status, _, _) = read(&remote, request(method.clone(), uri)).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
@@ -354,11 +578,15 @@ async fn origin_isolation_blocks_meshy_origin_on_core_routes_and_allows_webapp_r
         assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
     }
 
-    // ... and 200 with CORS and Private Network Access headers on `/webapp/v1`.
-    for uri in ["/webapp/v1/status", "/webapp/v1/targets"] {
+    // ... and its answer with CORS and Private Network Access headers on
+    // `/webapp/v1`.
+    for (uri, expected) in [
+        ("/webapp/v1/status", StatusCode::OK),
+        ("/webapp/v1/jobs/job-unknown", StatusCode::NOT_FOUND),
+    ] {
         let (status, headers, body) =
             read(&app, browser(Method::GET, uri, "https://www.meshy.ai", "")).await;
-        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert_eq!(status, expected, "{uri}: {body}");
         assert_eq!(
             headers
                 .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
@@ -371,23 +599,21 @@ async fn origin_isolation_blocks_meshy_origin_on_core_routes_and_allows_webapp_r
                 .and_then(|v| v.to_str().ok()),
             Some("true")
         );
-        // `/status` has the website's own version; the import routes shared
-        // with the management page keep theirs.
-        let version = if uri.ends_with("/status") {
-            WEBAPP_PROTOCOL_VERSION
+        if uri.ends_with("/status") {
+            assert_eq!(body["protocol_version"], WEBAPP_PROTOCOL_VERSION);
         } else {
-            IMPORT_PROTOCOL_VERSION
-        };
-        assert_eq!(body["protocol_version"], version, "{uri}");
+            assert_error(status.as_u16(), &body, "job_not_found");
+        }
     }
-    assert_eq!((WEBAPP_PROTOCOL_VERSION, IMPORT_PROTOCOL_VERSION), (3, 2));
+    assert_eq!(WEBAPP_PROTOCOL_VERSION, 3);
 
     // Any other origin gets 403 everywhere and no CORS header.
     for (method, uri) in [
         (Method::POST, "/v1/call"),
         (Method::POST, "/mcp"),
         (Method::GET, "/webapp/v1/status"),
-        (Method::GET, "/webapp/v1/targets"),
+        (Method::GET, "/webapp/v1/jobs/job-1"),
+        (Method::POST, "/webapp/v1/jobs/job-1/cancel"),
         (Method::OPTIONS, "/webapp/v1/import"),
     ] {
         let (status, headers, body) =
@@ -398,7 +624,7 @@ async fn origin_isolation_blocks_meshy_origin_on_core_routes_and_allows_webapp_r
             "{uri}"
         );
         if uri.starts_with("/webapp/") {
-            assert_eq!(body["retryable"], false, "{uri}: {body}");
+            assert_error(status.as_u16(), &body, "origin_not_allowed");
         }
     }
 
@@ -409,8 +635,8 @@ async fn origin_isolation_blocks_meshy_origin_on_core_routes_and_allows_webapp_r
         .header(header::ORIGIN, "https://www.meshy.ai")
         .body(Body::empty())
         .unwrap();
-    let (status, _, _) = read(&app, rebind).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, body) = read(&app, rebind).await;
+    assert_error(status.as_u16(), &body, "host_not_allowed");
 }
 
 #[tokio::test]
@@ -663,79 +889,6 @@ async fn settled(app: &Router, job_id: &str) -> Value {
     panic!("job {job_id} did not settle");
 }
 
-/// A resolve the bridge refuses (website imports off, or a foreign origin)
-/// leaves the waiting job as it was.
-#[tokio::test]
-async fn a_refused_resolve_leaves_the_job_waiting() {
-    let dir = tempfile::tempdir().unwrap();
-    let gs = gateway_state(dir.path());
-    let fx = ContractFixture::start(&gs).await;
-    let redeemer = MockRedeemer::signed_in();
-    redeemer.answer(&ticket(1), MockAnswer::Url(fx.cdn_url("/hero.glb")));
-    let service = fx.import_service(&gs).with_ticket_redeemer(redeemer);
-    let on = loopback_router(
-        &gs,
-        WebappBridge::new(true).with_import_service(service.clone()),
-    );
-    let off = loopback_router(&gs, WebappBridge::new(false).with_import_service(service));
-
-    let (status, accepted) = send(
-        &on,
-        Method::POST,
-        "/webapp/v1/import",
-        Some(&json!({
-            "dcc_type": "substance3d-painter", "ticket": ticket(1), "format": "glb"
-        })),
-    )
-    .await;
-    assert_eq!(status, 202, "{accepted}");
-    let job_id = accepted["job_id"].as_str().unwrap().to_string();
-    let waiting = settled(&on, &job_id).await;
-    assert_eq!(waiting["status"], "needs_action", "{waiting}");
-    let staged = fx.staged_dirs();
-    assert_eq!(staged.len(), 1, "{staged:?}");
-    let resolve = format!("/webapp/v1/jobs/{job_id}/resolve");
-
-    let (status, error) = send(
-        &off,
-        Method::POST,
-        &resolve,
-        Some(&json!({"conflict_policy": "import_resource"})),
-    )
-    .await;
-    assert_eq!(status, 403, "{error}");
-    assert_eq!(error["code"], "import_not_enabled");
-    assert_eq!(error["retryable"], false);
-    let (status, _, body) = read(
-        &on,
-        browser(
-            Method::POST,
-            &resolve,
-            "https://evil.example",
-            r#"{"conflict_policy":"cancel"}"#,
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-
-    let (_, job) = send(&on, Method::GET, &format!("/webapp/v1/jobs/{job_id}"), None).await;
-    assert_eq!(job["status"], "needs_action", "{job}");
-    assert_eq!(job["details"], waiting["details"]);
-    assert_eq!(fx.adapter_calls().len(), 1, "nothing was imported");
-    assert!(staged[0].exists(), "the staged files are kept");
-
-    let (status, job) = send(
-        &on,
-        Method::POST,
-        &resolve,
-        Some(&json!({"conflict_policy": "cancel"})),
-    )
-    .await;
-    assert_eq!(status, 200, "{job}");
-    assert_eq!(job["code"], "cancelled");
-    assert!(!staged[0].exists(), "a cancelled job's files are removed");
-}
-
 /// Website imports name a Meshy archive's textures by channel for the
 /// connector.
 #[tokio::test]
@@ -761,9 +914,7 @@ async fn website_imports_pass_archive_textures_by_channel() {
         &app,
         Method::POST,
         "/webapp/v1/import",
-        Some(&json!({
-            "dcc_type": "blender", "ticket": ticket(2), "format": "fbx"
-        })),
+        Some(&json!({"dcc_type": "blender", "ticket": ticket(2)})),
     )
     .await;
     assert_eq!(status, 202, "{accepted}");
@@ -788,7 +939,7 @@ async fn website_imports_pass_archive_textures_by_channel() {
 }
 
 /// An account with its credentials in `dir` (none yet).
-fn signed_out_account(dir: &std::path::Path) -> GatewayAccount {
+pub(crate) fn signed_out_account(dir: &std::path::Path) -> GatewayAccount {
     GatewayAccount::new(AccountConfig {
         token_store_dir: Some(dir.to_path_buf()),
         disable_env_api_key: true,
@@ -798,8 +949,8 @@ fn signed_out_account(dir: &std::path::Path) -> GatewayAccount {
 
 const USER: &str = "3f2c9d0e-8a7b-4c1d-9e2f-3a4b5c6d7e8f";
 
-/// A refused renewal and a sign-in declined on the website's sign-in page
-/// both leave the account unconnected.
+/// A refused renewal and a declined sign-in both leave the account
+/// unconnected.
 #[tokio::test]
 async fn a_refused_renewal_and_a_declined_sign_in_leave_the_account_unconnected() {
     let dir = tempfile::tempdir().unwrap();
@@ -810,7 +961,7 @@ async fn a_refused_renewal_and_a_declined_sign_in_leave_the_account_unconnected(
 
     let marker = meshy_dcc_cloud::ReauthMarker {
         reauth_required: true,
-        region: meshy_dcc_gateway::account::Region::Global,
+        region: Region::Global,
         user_id: Some(USER.to_string()),
         generation: 2,
     };
@@ -824,23 +975,17 @@ async fn a_refused_renewal_and_a_declined_sign_in_leave_the_account_unconnected(
     assert!(!body.to_string().contains(USER));
 
     // Declined on the authorization page.
-    let (status, link) = send(
-        &app,
-        Method::POST,
-        "/webapp/v1/account/link",
-        Some(&json!({"region": "global"})),
-    )
-    .await;
-    assert_eq!(status, 200, "{link}");
-    let address = link["redirect_uri"]
-        .as_str()
-        .and_then(|uri| uri.strip_prefix("http://"))
+    let link = account.start_link(Region::Global).await.unwrap();
+    let address = link
+        .params
+        .redirect_uri
+        .strip_prefix("http://")
         .and_then(|rest| rest.strip_suffix("/callback"))
         .unwrap()
         .to_string();
     let query = format!(
         "error=access_denied&state={}&iss=https%3A%2F%2Fapi.meshy.ai",
-        link["state"].as_str().unwrap()
+        link.params.state
     );
     tokio::task::spawn_blocking(move || {
         use std::io::{Read, Write};
@@ -868,8 +1013,7 @@ async fn a_refused_renewal_and_a_declined_sign_in_leave_the_account_unconnected(
 }
 
 /// `/webapp/v1/import` takes a ticket, also while no account is connected:
-/// the job waits for one. A download URL only under the development
-/// exception, without the account.
+/// the job waits for one. A download URL is refused in every environment.
 #[tokio::test]
 async fn website_imports_take_tickets_and_refuse_urls() {
     let dir = tempfile::tempdir().unwrap();
@@ -884,14 +1028,18 @@ async fn website_imports_take_tickets_and_refuse_urls() {
         &gs,
         WebappBridge::new(true).with_import_service(service.clone()),
     );
-    let url_body = json!({"dcc_type": "blender", "url": fx.cdn_url("/hero.glb"), "format": "glb"});
-
-    let (status, error) = send(&app, Method::POST, "/webapp/v1/import", Some(&url_body)).await;
-    assert_eq!(status, 400, "{error}");
-    assert_eq!(error["code"], "forbidden_field");
+    for url_body in [
+        json!({"dcc_type": "blender", "url": fx.cdn_url("/hero.glb")}),
+        json!({"dcc_type": "blender", "url": fx.cdn_url("/hero.glb"), "format": "glb"}),
+        json!({"dcc_type": "blender", "url": fx.cdn_url("/hero.glb"), "ticket": ticket(3)}),
+    ] {
+        let (status, error) = send(&app, Method::POST, "/webapp/v1/import", Some(&url_body)).await;
+        assert_error(status, &error, "forbidden_field");
+    }
+    assert!(!service.is_busy());
 
     redeemer.set_sign_in(meshy_dcc_cloud::SignIn::SignedOut);
-    let ticket_body = json!({"dcc_type": "blender", "ticket": ticket(3), "format": "glb"});
+    let ticket_body = json!({"dcc_type": "blender", "ticket": ticket(3)});
     let (status, accepted) =
         send(&app, Method::POST, "/webapp/v1/import", Some(&ticket_body)).await;
     assert_eq!(status, 202, "{accepted}");
@@ -916,26 +1064,9 @@ async fn website_imports_take_tickets_and_refuse_urls() {
     assert_eq!(job["status"], "ok", "{job}");
     assert!(!job.to_string().contains("mdt_"));
     assert_eq!(redeemer.redeemed(), vec![ticket(3)]);
-
-    // The development exception: URLs too, and no account needed for them.
-    redeemer.set_sign_in(meshy_dcc_cloud::SignIn::SignedOut);
-    let dev = loopback_router(
-        &gs,
-        WebappBridge::new(true)
-            .allowing_urls(true)
-            .with_import_service(service),
-    );
-    let (status, accepted) = send(&dev, Method::POST, "/webapp/v1/import", Some(&url_body)).await;
-    assert_eq!(status, 202, "{accepted}");
-    let mut both = url_body.clone();
-    both["ticket"] = json!(ticket(3));
-    let (status, error) = send(&dev, Method::POST, "/webapp/v1/import", Some(&both)).await;
-    assert_eq!(status, 400);
-    assert_eq!(error["code"], "invalid_payload");
 }
 
-/// A website import without a source is missing its ticket, also under the
-/// development exception that accepts URLs.
+/// A website import without a ticket is missing its ticket.
 #[tokio::test]
 async fn a_website_import_without_a_source_misses_its_ticket() {
     let dir = tempfile::tempdir().unwrap();
@@ -944,31 +1075,22 @@ async fn a_website_import_without_a_source_misses_its_ticket() {
     let service = fx
         .import_service(&gs)
         .with_ticket_redeemer(MockRedeemer::signed_in());
-    for allow_url in [false, true] {
-        let app = loopback_router(
-            &gs,
-            WebappBridge::new(true)
-                .allowing_urls(allow_url)
-                .with_import_service(service.clone()),
-        );
-        for body in [
-            json!({"dcc_type": "blender"}),
-            json!({"dcc_type": "blender", "ticket": null}),
-            json!({"dcc_type": "blender", "format": "glb"}),
-            json!({"dcc_type": "blender", "format": "glb", "ticket": null}),
-        ] {
-            let (status, error) = send(&app, Method::POST, "/webapp/v1/import", Some(&body)).await;
-            assert_eq!(status, 400, "allow_url={allow_url} {body}");
-            assert_eq!(
-                error["code"], "missing_ticket",
-                "allow_url={allow_url} {body}"
-            );
-        }
+    let app = loopback_router(
+        &gs,
+        WebappBridge::new(true).with_import_service(service.clone()),
+    );
+    for body in [
+        json!({"dcc_type": "blender"}),
+        json!({"dcc_type": "blender", "ticket": null}),
+        json!({"dcc_type": "blender", "name": "Hero", "request_id": "req-1"}),
+    ] {
+        let (status, error) = send(&app, Method::POST, "/webapp/v1/import", Some(&body)).await;
+        assert_error(status, &error, "missing_ticket");
     }
 }
 
-/// The website's `format` is still accepted, but a ticket's format is the
-/// one Meshy picks from the connector's when the job redeems it.
+/// The website sends no `format`: a ticket's format is the one Meshy picks
+/// from the connector's when the job redeems it. A `format` is refused.
 #[tokio::test]
 async fn a_website_ticket_import_uses_the_redeemed_format() {
     let dir = tempfile::tempdir().unwrap();
@@ -979,8 +1101,13 @@ async fn a_website_ticket_import_uses_the_redeemed_format() {
         .import_service(&gs)
         .with_ticket_redeemer(redeemer.clone());
     let app = loopback_router(&gs, WebappBridge::new(true).with_import_service(service));
-    for (n, format) in [None, Some("obj"), Some("glb")].into_iter().enumerate() {
-        let t = ticket(20 + n as u32);
+    for format in ["obj", "glb", "fbx"] {
+        let body = json!({"dcc_type": "blender", "ticket": ticket(19), "format": format});
+        let (status, error) = send(&app, Method::POST, "/webapp/v1/import", Some(&body)).await;
+        assert_error(status, &error, "unknown_field");
+    }
+    for n in 20..23 {
+        let t = ticket(n);
         redeemer.answer(
             &t,
             MockAnswer::Asset {
@@ -989,139 +1116,15 @@ async fn a_website_ticket_import_uses_the_redeemed_format() {
                 animation: false,
             },
         );
-        let mut body = json!({"dcc_type": "blender", "ticket": t});
-        if let Some(format) = format {
-            body["format"] = json!(format);
-        }
+        let body = json!({"dcc_type": "blender", "ticket": t});
         let (status, accepted) = send(&app, Method::POST, "/webapp/v1/import", Some(&body)).await;
-        assert_eq!(status, 202, "{format:?}: {accepted}");
+        assert_eq!(status, 202, "{accepted}");
         let job = settled(&app, accepted["job_id"].as_str().unwrap()).await;
-        assert_eq!(job["status"], "ok", "{format:?}: {job}");
-        assert_eq!(job["format"], "fbx", "{format:?}");
+        assert_eq!(job["status"], "ok", "{job}");
+        assert_eq!(job["format"], "fbx");
     }
     assert_eq!(
         redeemer.formats_sent(),
         vec![vec!["glb".to_string(), "fbx".to_string()]; 3]
     );
-}
-
-/// `POST /webapp/v1/account/link`: off when website imports are off, strict about its
-/// body, answering at once with what the website's sign-in page needs.
-#[tokio::test]
-async fn account_link_starts_or_reuses_a_sign_in() {
-    let dir = tempfile::tempdir().unwrap();
-    let gs = gateway_state(dir.path());
-    let creds = tempfile::tempdir().unwrap();
-    let account = signed_out_account(creds.path());
-    let off = loopback_router(&gs, WebappBridge::new(false).with_account(account.clone()));
-    let on = loopback_router(&gs, WebappBridge::new(true).with_account(account.clone()));
-
-    let (status, error) = send(
-        &off,
-        Method::POST,
-        "/webapp/v1/account/link",
-        Some(&json!({"region": "global"})),
-    )
-    .await;
-    assert_eq!(status, 403);
-    assert_eq!(error["code"], "import_not_enabled");
-    assert!(!account.link_pending());
-
-    for (body, code) in [
-        (json!({}), "invalid_region"),
-        (json!({"region": null}), "invalid_region"),
-        (json!({"region": 1}), "invalid_region"),
-        (json!({"region": "Global"}), "invalid_region"),
-        (json!({"region": "us"}), "invalid_region"),
-        (json!({"region": "china"}), "invalid_region"),
-        (json!({"region": "global", "extra": 1}), "unknown_field"),
-        (json!(["global"]), "invalid_payload"),
-    ] {
-        let (status, error) = send(&on, Method::POST, "/webapp/v1/account/link", Some(&body)).await;
-        assert_eq!(status, 400, "{body}");
-        assert_eq!(error["code"], code, "{body}");
-    }
-    let (status, _, error) = read(
-        &on,
-        Request::builder()
-            .method(Method::POST)
-            .uri("/webapp/v1/account/link")
-            .header(header::HOST, "127.0.0.1:19765")
-            .header(header::CONTENT_TYPE, "text/plain")
-            .body(Body::from(r#"{"region":"global"}"#))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(error["code"], "invalid_payload");
-    assert!(!account.link_pending());
-
-    let started = std::time::Instant::now();
-    let (status, link) = send(
-        &on,
-        Method::POST,
-        "/webapp/v1/account/link",
-        Some(&json!({"region": "cn"})),
-    )
-    .await;
-    assert!(started.elapsed() < Duration::from_secs(1));
-    assert_eq!(status, 200, "{link}");
-    let b64url_43 = |v: &Value| {
-        v.as_str().is_some_and(|s| {
-            s.len() == 43
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        })
-    };
-    assert!(b64url_43(&link["state"]), "{link}");
-    assert!(b64url_43(&link["code_challenge"]), "{link}");
-    let port: u16 = link["redirect_uri"]
-        .as_str()
-        .and_then(|uri| uri.strip_prefix("http://127.0.0.1:"))
-        .and_then(|rest| rest.strip_suffix("/callback"))
-        .and_then(|port| port.parse().ok())
-        .unwrap();
-    assert!(port > 0);
-    assert_eq!(link["expires_in"], 600);
-    assert_eq!(link.as_object().unwrap().len(), 4, "{link}");
-
-    assert!(account.link_pending());
-
-    // The same region again: the same sign-in.
-    let (_, again) = send(
-        &on,
-        Method::POST,
-        "/webapp/v1/account/link",
-        Some(&json!({"region": "cn"})),
-    )
-    .await;
-    assert_eq!(again["state"], link["state"]);
-    assert_eq!(again["redirect_uri"], link["redirect_uri"]);
-
-    // Another website may not start one.
-    let (status, _, _) = read(
-        &on,
-        browser(
-            Method::POST,
-            "/webapp/v1/account/link",
-            "https://evil.example",
-            r#"{"region":"global"}"#,
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    account.cancel_link();
-}
-
-#[test]
-fn a_link_response_never_prints_its_state() {
-    let response = AccountLinkResponse {
-        state: "state-secret-0123456789".to_string(),
-        code_challenge: "challenge".to_string(),
-        redirect_uri: "http://127.0.0.1:1/callback".to_string(),
-        expires_in: 600,
-    };
-    let printed = format!("{response:?}");
-    assert!(!printed.contains("state-secret"), "{printed}");
-    assert!(printed.contains("challenge"), "{printed}");
 }

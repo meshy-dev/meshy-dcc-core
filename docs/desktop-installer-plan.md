@@ -167,7 +167,7 @@ Signed Desktop Shell (Menu Bar / System Tray + Native URL Handler)
 - [ ] Add `crates/meshy-dcc-tray` workspace crate (no new unvetted network listeners; talks strictly to local gateway HTTP endpoints).
 - [ ] Implement macOS `NSStatusItem` + `NSAppleEventManager` (`kAEGetURL`) handler delegating `meshy-dcc://` to `handle-url` / `/admin/api/pending-imports`.
 - [ ] Implement Windows `Shell_NotifyIconW` tray host + single-instance named mutex (`Local\MeshyDccTray`) + `CREATE_NO_WINDOW` gateway supervision.
-- [ ] Add tray icon live polling (`GET /admin/api/health` and `GET /webapp/v1/targets`) and clean shutdown.
+- [ ] Add tray icon live polling (`GET /admin/api/health` and `GET /webapp/v1/status`) and clean shutdown.
 
 ### Milestone P3-B: Signed Packaging & CI Automation
 - [x] Add `scripts/release/build_macos_app.sh` (`.app` assembly, `codesign`, `.dmg`, `notarytool`, `stapler`, `spctl` gate). Notarization runs when credentials are given; it has not run with real credentials yet.

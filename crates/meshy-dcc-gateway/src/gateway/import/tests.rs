@@ -376,6 +376,7 @@ mod admin_surface {
             animation: None,
             conflict_policy: Default::default(),
             auto_launch_confirmed: true,
+            interactive: true,
         };
         let record = JobRecord::running(&request, "launching_host");
         let job_id = record.job_id.clone();
@@ -520,6 +521,7 @@ mod admin_surface {
                 animation: None,
                 conflict_policy: Default::default(),
                 auto_launch_confirmed: false,
+                interactive: true,
             };
             let record = JobRecord::running(&request, "downloading");
             let job_id = record.job_id.clone();

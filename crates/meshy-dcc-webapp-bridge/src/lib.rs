@@ -1,33 +1,38 @@
 //! The Meshy website's Send To entry point: `/webapp/v1/*` on the gateway's
 //! loopback listener.
 //!
-//! The website asks the local gateway for import targets and sends it an
+//! The website asks the local gateway what to do for each DCC and sends it an
 //! import ticket to import into one exact DCC instance; the gateway redeems
 //! the ticket with its own Meshy account. This crate owns only what is
 //! specific to that browser entry point:
 //!
-//! - the routes under `/webapp/v1`, `GET /webapp/v1/status` (the version,
-//!   whether a Meshy account is connected, and what to do for each DCC; see
-//!   [`StatusResponse`]) and `POST /webapp/v1/account/link` (connect one);
+//! - its four routes, with the website's own request and response shapes:
+//!   `GET /webapp/v1/status` (the version, whether a Meshy account is
+//!   connected, and what to do for each DCC; see [`StatusResponse`]),
+//!   `POST /webapp/v1/import`, `GET /webapp/v1/jobs/{job_id}` and
+//!   `POST /webapp/v1/jobs/{job_id}/cancel` (see [`api`]);
+//! - when the website falls back to its older Send To plugins
+//!   (`legacy_fallback`, `action: legacy`);
 //! - the website Origin, CORS and Private Network Access rules (`cors`);
-//! - the switch that turns website imports on (`MESHY_DCC_WEBAPP_IMPORT`),
-//!   and the development exception that lets the website send a download URL
-//!   instead of a ticket (`MESHY_DCC_WEBAPP_ALLOW_URL`).
+//! - the switch that turns website imports on (`MESHY_DCC_WEBAPP_IMPORT`).
 //!
 //! The import itself (targets, validation, redeem, download, the texture
-//! channels of Meshy asset packages, jobs, conflict resolution) is the
-//! gateway's import service, shared with the local entry points and reached
-//! through [`ExtensionContext::import_service`]. The account is the gateway's
-//! ([`ExtensionContext::account`]), shared with the management page. The
-//! import routes are served with the same request and response shapes as the
-//! management page's `/admin/api/imports`.
+//! channels of Meshy asset packages, jobs, cancelling) is the gateway's import
+//! service, shared with the local entry points and reached through
+//! [`ExtensionContext::import_service`]. The website's imports are
+//! non-interactive and take only tickets. The account is the gateway's
+//! ([`ExtensionContext::account`]), shared with the management page; the
+//! website connects it through the gateway's own connect page.
 //!
 //! A binary that wants the entry point calls [`register`] once at startup,
 //! before it starts a gateway.
 
+pub mod api;
 mod cors;
 mod status;
 
+#[cfg(test)]
+mod api_tests;
 #[cfg(test)]
 mod status_tests;
 #[cfg(test)]
@@ -35,19 +40,14 @@ mod tests;
 
 use std::sync::Arc;
 
-use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, middleware, routing};
-use serde::Serialize;
 use tower_http::limit::RequestBodyLimitLayer;
 
-use meshy_dcc_gateway::account::{AccountState, GatewayAccount, Region};
-use meshy_dcc_gateway::import::{
-    ImportErrorResponse, ImportGate, ImportService, InstallCommand, import_body_limit,
-    import_routes, json_object,
-};
+use meshy_dcc_gateway::account::{AccountState, GatewayAccount};
+use meshy_dcc_gateway::import::{ImportService, InstallCommand, import_body_limit};
 use meshy_dcc_gateway::{ExtensionContext, LoopbackExtension, register_loopback_extension};
 
 pub use cors::{BUILTIN_WEBAPP_ORIGINS, WEBAPP_ALLOWED_ORIGINS_ENV, webapp_origin_allowed};
@@ -62,11 +62,6 @@ pub const WEBAPP_MOUNT_PREFIX: &str = "/webapp/v1";
 /// Off unless set to `1`, `true`, `yes` or `on`.
 pub const WEBAPP_IMPORT_ENV: &str = "MESHY_DCC_WEBAPP_IMPORT";
 
-/// Lets `/webapp/v1/import` take a download `url` instead of a `ticket`, for
-/// development against a Meshy service that issues no tickets yet. Off unless
-/// set to `1`. Such imports need no Meshy account.
-pub const WEBAPP_ALLOW_URL_ENV: &str = "MESHY_DCC_WEBAPP_ALLOW_URL";
-
 /// Error code returned while website imports are off, and the `/status`
 /// `reason` of every DCC then.
 pub const IMPORT_NOT_ENABLED: &str = "import_not_enabled";
@@ -78,12 +73,6 @@ pub const IMPORT_NOT_ENABLED_MESSAGE: &str = "Importing from the Meshy website i
 #[must_use]
 pub fn webapp_import_enabled_from_env() -> bool {
     import_enabled_from(std::env::var(WEBAPP_IMPORT_ENV).ok().as_deref())
-}
-
-/// Whether [`WEBAPP_ALLOW_URL_ENV`] is `1`.
-#[must_use]
-pub fn webapp_allow_url_from_env() -> bool {
-    std::env::var(WEBAPP_ALLOW_URL_ENV).is_ok_and(|value| value.trim() == "1")
 }
 
 fn import_enabled_from(value: Option<&str>) -> bool {
@@ -105,40 +94,32 @@ pub fn register() {
 #[derive(Clone)]
 pub struct WebappBridge {
     import_enabled: bool,
-    allow_url: bool,
     import_service: Option<ImportService>,
     account: Option<GatewayAccount>,
     installable: Option<Vec<InstallCommand>>,
 }
 
 impl WebappBridge {
-    /// Website imports on or off as [`WEBAPP_IMPORT_ENV`] says, and download
-    /// URLs accepted as [`WEBAPP_ALLOW_URL_ENV`] says.
+    /// Website imports on or off as [`WEBAPP_IMPORT_ENV`] says.
     #[must_use]
     pub fn from_env() -> Self {
-        Self::new(webapp_import_enabled_from_env()).allowing_urls(webapp_allow_url_from_env())
+        Self::new(webapp_import_enabled_from_env())
     }
 
-    /// Website imports on (`true`) or off; tickets only.
+    /// Website imports on (`true`) or off. They take import tickets only, in
+    /// every environment.
     #[must_use]
     pub fn new(import_enabled: bool) -> Self {
         Self {
             import_enabled,
-            allow_url: false,
             import_service: None,
             account: None,
             installable: None,
         }
     }
 
-    /// Also accept a download `url` in place of a `ticket` (development).
-    #[must_use]
-    pub fn allowing_urls(mut self, allow_url: bool) -> Self {
-        self.allow_url = allow_url;
-        self
-    }
-
-    /// Import through `service` instead of a new import service of the
+    /// Import through `service` (as a non-interactive, ticket-only service)
+    /// instead of a new import service of the
     /// gateway that mounts the routes.
     #[must_use]
     pub fn with_import_service(mut self, service: ImportService) -> Self {
@@ -146,8 +127,8 @@ impl WebappBridge {
         self
     }
 
-    /// Report and connect `account` instead of the gateway's own, and
-    /// redeem tickets with it unless [`Self::with_import_service`] gives the
+    /// Report `account` instead of the gateway's own, and redeem tickets
+    /// with it unless [`Self::with_import_service`] gives the
     /// import service.
     #[must_use]
     pub fn with_account(mut self, account: GatewayAccount) -> Self {
@@ -177,16 +158,14 @@ impl LoopbackExtension for WebappBridge {
                 .with_ticket_redeemer(Arc::new(account.clone())),
             (None, None) => context.import_service(),
         }
-        .accepting_urls(self.allow_url)
-        .expecting_tickets();
+        .accepting_urls(false)
+        .expecting_tickets()
+        .non_interactive();
         let account = self.account.clone().unwrap_or_else(|| context.account());
-        let gate: Option<ImportGate> = if self.import_enabled {
+        if self.import_enabled {
             context.register_activity_probe(service.activity_probe());
             context.register_activity_probe(account.activity_probe());
-            None
-        } else {
-            Some(Arc::new(|| Some(import_not_enabled())))
-        };
+        }
         let status = StatusState {
             core_version: context.gateway_info().version,
             import_enabled: self.import_enabled,
@@ -196,9 +175,8 @@ impl LoopbackExtension for WebappBridge {
         };
         Router::new()
             .route("/status", routing::get(handle_status))
-            .route("/account/link", routing::post(handle_account_link))
             .with_state(status)
-            .merge(import_routes(service, WEBAPP_MOUNT_PREFIX, gate))
+            .merge(api::routes(service, self.import_enabled))
             .layer(RequestBodyLimitLayer::new(import_body_limit(
                 context.body_max_bytes(),
             )))
@@ -236,95 +214,4 @@ async fn handle_status(State(state): State<StatusState>) -> Response {
         dccs: dcc_statuses(state.import_enabled, &targets),
     };
     (StatusCode::OK, Json(payload)).into_response()
-}
-
-/// Response for `POST /webapp/v1/account/link`: what the website needs to
-/// send the user to its own sign-in page, which returns to the gateway.
-///
-/// The custom [`std::fmt::Debug`] implementation redacts `state`.
-#[derive(Clone, PartialEq, Eq, Serialize)]
-pub struct AccountLinkResponse {
-    pub state: String,
-    pub code_challenge: String,
-    pub redirect_uri: String,
-    pub expires_in: u64,
-}
-
-impl std::fmt::Debug for AccountLinkResponse {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AccountLinkResponse")
-            .field("state", &"[REDACTED]")
-            .field("code_challenge", &self.code_challenge)
-            .field("redirect_uri", &self.redirect_uri)
-            .field("expires_in", &self.expires_in)
-            .finish()
-    }
-}
-
-/// `POST /webapp/v1/account/link` with `{"region": "global" | "cn"}`: start
-/// (or hand out the waiting) sign-in that connects this gateway to the
-/// user's Meshy account. Answers without the network.
-async fn handle_account_link(
-    State(state): State<StatusState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if !state.import_enabled {
-        return import_not_enabled();
-    }
-    let object = match json_object(&headers, &body) {
-        Ok(object) => object,
-        Err(response) => return response,
-    };
-    if object.keys().any(|key| key != "region") {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "unknown_field",
-            "the only field is 'region'",
-        );
-    }
-    let Some(region) = object
-        .get("region")
-        .and_then(serde_json::Value::as_str)
-        .and_then(Region::parse_exact)
-    else {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "invalid_region",
-            "region must be 'global' or 'cn'",
-        );
-    };
-    match state.account.start_link(region).await {
-        Ok(start) => (
-            StatusCode::OK,
-            Json(AccountLinkResponse {
-                state: start.params.state,
-                code_challenge: start.params.code_challenge,
-                redirect_uri: start.params.redirect_uri,
-                expires_in: start.expires_in,
-            }),
-        )
-            .into_response(),
-        Err(_) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            "Meshy DCC could not start connecting the account",
-        ),
-    }
-}
-
-fn error(status: StatusCode, code: &str, message: &str) -> Response {
-    (status, Json(ImportErrorResponse::new(code, message))).into_response()
-}
-
-/// The response while website imports are off ([`WEBAPP_IMPORT_ENV`]).
-fn import_not_enabled() -> Response {
-    (
-        StatusCode::FORBIDDEN,
-        Json(ImportErrorResponse::new(
-            IMPORT_NOT_ENABLED,
-            IMPORT_NOT_ENABLED_MESSAGE,
-        )),
-    )
-        .into_response()
 }

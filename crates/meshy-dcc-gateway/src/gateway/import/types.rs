@@ -13,6 +13,19 @@ pub use meshy_dcc_cloud::import_params::ConflictPolicy;
 /// Version of the import routes' request and response shapes.
 pub const IMPORT_PROTOCOL_VERSION: u32 = 2;
 
+/// What a non-interactive import (nobody at this machine can answer a
+/// question mid-import, as for an import from the Meshy website) passes as
+/// `extra.conflict_policy` to a connector that declares
+/// `supports_project_open_options`.
+///
+/// `ask`: a connector with a project open answers `needs_action`, and the
+/// job ends with `project_already_open` (or `import_failed` for another
+/// question) instead of waiting. Importing the model into the open project
+/// as a resource (`import_resource`) is the alternative; a real host check
+/// found it does not work for meshes, so it is not used. Switching between
+/// the two changes only this constant.
+pub const NON_INTERACTIVE_CONFLICT_POLICY: ConflictPolicy = ConflictPolicy::Ask;
+
 /// Default and largest asset file size in megabytes (1 GiB).
 pub const DEFAULT_MAX_FILE_SIZE_MB: u64 = meshy_dcc_cloud::import_params::MAX_IMPORT_FILE_SIZE_MB;
 
@@ -255,6 +268,11 @@ pub struct ValidatedImportRequest {
     pub animation: Option<bool>,
     pub conflict_policy: ConflictPolicy,
     pub auto_launch_confirmed: bool,
+    /// Someone at this machine can answer a connector's question during the
+    /// import (the management page, a link's confirmation card): the job
+    /// then waits for the answer (`needs_action`). A non-interactive job
+    /// never waits; it ends instead.
+    pub interactive: bool,
 }
 
 impl fmt::Debug for ValidatedImportRequest {
@@ -268,6 +286,7 @@ impl fmt::Debug for ValidatedImportRequest {
             .field("animation", &self.animation)
             .field("conflict_policy", &self.conflict_policy)
             .field("auto_launch_confirmed", &self.auto_launch_confirmed)
+            .field("interactive", &self.interactive)
             .finish()
     }
 }
