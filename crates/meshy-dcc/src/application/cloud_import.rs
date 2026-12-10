@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, anyhow};
@@ -276,10 +276,21 @@ fn forget_one(waits: &mut Vec<String>, cancel_url: &str) {
     }
 }
 
+/// Set once an interrupt starts cancelling this command's imports.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether an interrupt is cancelling this command's imports. The interrupt
+/// ends the command as cancelled, so a failure the command sees meanwhile,
+/// such as its job ending as cancelled, must not end it with another code.
+pub fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::SeqCst)
+}
+
 /// Cancel the import jobs this command waits for, on an interrupt, also the
 /// jobs of imports the gateway has yet to answer. A job whose import has
 /// started in the application cannot be cancelled and finishes.
 pub async fn cancel_waiting_imports() {
+    INTERRUPTED.store(true, Ordering::SeqCst);
     let since = Instant::now();
     while SUBMITTING.load(Ordering::SeqCst) > 0 && since.elapsed() < SUBMIT_WAIT {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -864,10 +875,15 @@ mod tests {
         assert_eq!(waits, ["job-2"]);
     }
 
+    /// An interrupt cancels every import the process waits for: the tests
+    /// that interrupt run one at a time.
+    static INTERRUPTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// An interrupt cancels the job the command waits for; once the wait is
     /// over there is nothing left to cancel.
     #[tokio::test]
     async fn an_interrupt_cancels_the_job_the_command_waits_for() {
+        let _one_at_a_time = INTERRUPTS.lock().await;
         let cancels = Arc::new(AtomicUsize::new(0));
         let app = Router::new()
             .route(
@@ -933,6 +949,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         cancel_waiting_imports().await;
+        assert!(interrupted());
         let error = wait.await.unwrap().expect_err("cancelled");
         assert!(error.to_string().contains("(cancelled)"), "{error}");
         assert_eq!(cancels.load(Ordering::SeqCst), 1);
@@ -944,6 +961,7 @@ mod tests {
     /// it starts and cancels it: the job never goes on without the command.
     #[tokio::test]
     async fn an_interrupt_while_the_import_is_submitted_cancels_the_job_it_starts() {
+        let _one_at_a_time = INTERRUPTS.lock().await;
         #[derive(Default)]
         struct Gateway {
             received: tokio::sync::Notify,
