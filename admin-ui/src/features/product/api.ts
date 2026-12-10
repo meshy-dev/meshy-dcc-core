@@ -413,18 +413,17 @@ export type ImportJobStatus = {
   supported_formats?: string[];
 };
 
-/** A queued `meshy-dcc://import` link. The list never carries its ticket. */
+/**
+ * A queued `meshy-dcc://import` link. The list never carries its ticket. A
+ * link names no format: Meshy picks one when the ticket is redeemed.
+ */
 export type PendingImportItem = {
   id: string;
   request_id: string;
   dcc_type: string;
   /** The region of the Meshy website that sent the link. */
   region: CloudRegion;
-  format: string;
   name?: string | null;
-  instance_id?: string | null;
-  conflict_policy?: string | null;
-  animation?: boolean | null;
   created_at_unix: number;
   expires_at_unix: number;
   status: 'pending' | 'confirmed' | 'dismissed';

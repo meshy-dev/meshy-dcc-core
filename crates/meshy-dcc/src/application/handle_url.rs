@@ -7,8 +7,7 @@ use std::path::Path;
 
 use meshy_dcc_cloud::Region;
 use meshy_dcc_cloud::import_params::{
-    ALLOWED_CONFLICT_POLICIES, MAX_IDENTIFIER_LEN, is_format, is_import_ticket, is_printable_text,
-    is_safe_name, is_slug_chars,
+    MAX_IDENTIFIER_LEN, is_import_ticket, is_printable_text, is_safe_name, is_slug_chars,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -27,7 +26,7 @@ pub enum HandledUrl {
 ///
 /// `ticket` is the website's import ticket for the model. It is a secret: it
 /// is never serialized, and the custom [`fmt::Debug`] implementation redacts
-/// it.
+/// it. A link names no format: Meshy picks one when the ticket is redeemed.
 #[derive(Clone, PartialEq, Serialize)]
 pub struct ImportUriPayload {
     pub version: u32,
@@ -36,18 +35,11 @@ pub struct ImportUriPayload {
     pub ticket: String,
     /// The Meshy region of the website that sent the link.
     pub region: Region,
-    pub format: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Dedupes the confirmation queue. Each confirmed import is a new request
     /// with its own ID.
     pub request_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub instance_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub conflict_policy: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub animation: Option<bool>,
 }
 
 impl fmt::Debug for ImportUriPayload {
@@ -57,12 +49,8 @@ impl fmt::Debug for ImportUriPayload {
             .field("dcc", &self.dcc)
             .field("ticket", &"<redacted>")
             .field("region", &self.region)
-            .field("format", &self.format)
             .field("name", &self.name)
             .field("request_id", &self.request_id)
-            .field("instance_id", &self.instance_id)
-            .field("conflict_policy", &self.conflict_policy)
-            .field("animation", &self.animation)
             .finish()
     }
 }
@@ -82,8 +70,7 @@ pub struct OpenUriPayload {
 /// - non-`meshy-dcc://` schemes (`http://`, `https://`, `javascript:`, etc.)
 /// - unknown actions (anything other than `import` or `open`)
 /// - import links that are not `v=2`, carry a `url`, or lack a valid
-///   `ticket`, `region` or `format`
-/// - an invalid `conflict_policy`
+///   `ticket` or `region`
 ///
 /// No refusal repeats the ticket.
 pub fn parse_meshy_dcc_url(raw: &str) -> anyhow::Result<HandledUrl> {
@@ -188,45 +175,11 @@ fn parse_import_params(params: &BTreeMap<String, String>) -> anyhow::Result<Impo
         })?,
     };
 
-    // Links still name a format. A ticket import does not use it: Meshy
-    // picks the format when the ticket is redeemed.
-    let format = params
-        .get("format")
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            invalid_uri(
-                "missing_format",
-                "meshy-dcc://import requires 'format' parameter",
-            )
-        })?;
-    if !is_format(&format) || format == "zip" {
-        return Err(invalid_uri(
-            "invalid_format",
-            "parameter 'format' must be a model file extension of at most 16 letters or digits, not zip",
-        ));
-    }
-
-    let conflict_policy = params
-        .get("conflict_policy")
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-    if let Some(ref policy) = conflict_policy
-        && !ALLOWED_CONFLICT_POLICIES.contains(&policy.as_str())
-    {
-        return Err(invalid_uri(
-            "invalid_conflict_policy",
-            format!(
-                "invalid conflict_policy '{policy}'; expected one of: {}",
-                ALLOWED_CONFLICT_POLICIES.join(", ")
-            ),
-        ));
-    }
-
-    // Other parameters, such as the retired `task_id`, `frame_rate` and
-    // `sim_ready`, are ignored: later optional parameters need no new `v`.
-    let animation = parse_optional_bool(params.get("animation"), "animation")?;
-
+    // Other parameters are ignored: later optional parameters need no new
+    // `v`. That includes what earlier links carried: `format` (Meshy picks
+    // the format when the ticket is redeemed), `conflict_policy`,
+    // `animation` and `instance_id` (the confirmation card chooses), and the
+    // retired `task_id`, `frame_rate` and `sim_ready`.
     let request_id = params
         .get("request_id")
         .map(|s| s.trim().to_string())
@@ -248,22 +201,14 @@ fn parse_import_params(params: &BTreeMap<String, String>) -> anyhow::Result<Impo
             "parameter 'name' must not contain path separators or traversal sequences",
         ));
     }
-    let instance_id = params
-        .get("instance_id")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
 
     Ok(ImportUriPayload {
         version: 2,
         dcc,
         ticket,
         region,
-        format,
         name,
         request_id,
-        instance_id,
-        conflict_policy,
-        animation,
     })
 }
 
@@ -322,19 +267,6 @@ fn validate_printable(field: &str, value: &str) -> anyhow::Result<()> {
         ));
     }
     Ok(())
-}
-
-fn parse_optional_bool(raw: Option<&String>, field: &str) -> anyhow::Result<Option<bool>> {
-    match raw.map(|s| s.trim().to_ascii_lowercase()) {
-        None => Ok(None),
-        Some(ref s) if s.is_empty() => Ok(None),
-        Some(ref s) if matches!(s.as_str(), "1" | "true" | "yes") => Ok(Some(true)),
-        Some(ref s) if matches!(s.as_str(), "0" | "false" | "no") => Ok(Some(false)),
-        Some(other) => Err(invalid_uri(
-            "invalid_boolean",
-            format!("invalid boolean for '{field}': '{other}'"),
-        )),
-    }
 }
 
 fn invalid_uri(reason: &'static str, message: impl Into<String>) -> anyhow::Error {
@@ -493,11 +425,7 @@ pub async fn enqueue_pending_import(
         "dcc_type": payload.dcc,
         "ticket": payload.ticket,
         "region": payload.region,
-        "format": payload.format,
         "name": payload.name,
-        "instance_id": payload.instance_id,
-        "conflict_policy": payload.conflict_policy,
-        "animation": payload.animation,
     });
     let resp = http
         .post(&endpoint)
@@ -554,9 +482,7 @@ mod tests {
     const TICKET: &str = "mdt_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
 
     fn link(extra: &str) -> String {
-        format!(
-            "meshy-dcc://import?v=2&dcc=blender&ticket={TICKET}&region=global&format=glb{extra}"
-        )
+        format!("meshy-dcc://import?v=2&dcc=blender&ticket={TICKET}&region=global{extra}")
     }
 
     fn import_payload(raw: &str) -> ImportUriPayload {
@@ -580,17 +506,14 @@ mod tests {
     #[test]
     fn parses_a_ticket_link() {
         let payload = import_payload(&format!(
-            "meshy-dcc://import?v=2&dcc=substance3d_painter&ticket={TICKET}&region=cn&format=GLB&name=Hero%20Asset&request_id=req-42&conflict_policy=ask&animation=true"
+            "meshy-dcc://import?v=2&dcc=substance3d_painter&ticket={TICKET}&region=cn&name=Hero%20Asset&request_id=req-42"
         ));
         assert_eq!(payload.version, 2);
         assert_eq!(payload.dcc, "substance3d_painter");
         assert_eq!(payload.ticket, TICKET);
         assert_eq!(payload.region, Region::Cn);
-        assert_eq!(payload.format, "glb");
         assert_eq!(payload.name.as_deref(), Some("Hero Asset"));
         assert_eq!(payload.request_id, "req-42");
-        assert_eq!(payload.conflict_policy.as_deref(), Some("ask"));
-        assert_eq!(payload.animation, Some(true));
 
         // Without a request ID the link gets one, for the confirmation queue.
         assert!(!import_payload(&link("")).request_id.is_empty());
@@ -639,10 +562,16 @@ mod tests {
                 "missing_version",
             ),
             (
-                format!(
-                    "meshy-dcc://import?v=&dcc=blender&ticket={TICKET}&region=global&format=glb"
-                ),
+                format!("meshy-dcc://import?v=&dcc=blender&ticket={TICKET}&region=global"),
                 "missing_version",
+            ),
+            (
+                format!("meshy-dcc://import?dcc=blender&ticket={TICKET}&region=global"),
+                "missing_version",
+            ),
+            (
+                format!("meshy-dcc://import?v=1&dcc=blender&ticket={TICKET}&region=global"),
+                "unsupported_version",
             ),
             (
                 format!(
@@ -651,9 +580,7 @@ mod tests {
                 "unsupported_version",
             ),
             (
-                format!(
-                    "meshy-dcc://import?v=3&dcc=blender&ticket={TICKET}&region=global&format=glb"
-                ),
+                format!("meshy-dcc://import?v=3&dcc=blender&ticket={TICKET}&region=global"),
                 "unsupported_version",
             ),
             // A v2 link never carries a download URL, even next to a ticket.
@@ -661,92 +588,56 @@ mod tests {
             (link("&url="), "url_not_allowed"),
             // The ticket.
             (
-                "meshy-dcc://import?v=2&dcc=blender&region=global&format=glb".to_string(),
+                "meshy-dcc://import?v=2&dcc=blender&region=global".to_string(),
                 "missing_ticket",
             ),
             (
-                "meshy-dcc://import?v=2&dcc=blender&ticket=&region=global&format=glb".to_string(),
+                "meshy-dcc://import?v=2&dcc=blender&ticket=&region=global".to_string(),
                 "missing_ticket",
             ),
             (
                 format!(
-                    "meshy-dcc://import?v=2&dcc=blender&ticket={}&region=global&format=glb",
+                    "meshy-dcc://import?v=2&dcc=blender&ticket={}&region=global",
                     &TICKET[..46]
                 ),
                 "invalid_ticket",
             ),
             (
-                format!(
-                    "meshy-dcc://import?v=2&dcc=blender&ticket={TICKET}x&region=global&format=glb"
-                ),
+                format!("meshy-dcc://import?v=2&dcc=blender&ticket={TICKET}x&region=global"),
                 "invalid_ticket",
             ),
             (
                 format!(
-                    "meshy-dcc://import?v=2&dcc=blender&ticket=msy_{}&region=global&format=glb",
+                    "meshy-dcc://import?v=2&dcc=blender&ticket=msy_{}&region=global",
                     &TICKET[4..]
                 ),
                 "invalid_ticket",
             ),
             (
-                format!(
-                    "meshy-dcc://import?v=2&dcc=blender&ticket=%20{TICKET}&region=global&format=glb"
-                ),
+                format!("meshy-dcc://import?v=2&dcc=blender&ticket=%20{TICKET}&region=global"),
                 "invalid_ticket",
             ),
             // The region.
+            (
+                format!("meshy-dcc://import?v=2&dcc=blender&ticket={TICKET}"),
+                "missing_region",
+            ),
             (
                 format!("meshy-dcc://import?v=2&dcc=blender&ticket={TICKET}&format=glb"),
                 "missing_region",
             ),
             (
-                format!(
-                    "meshy-dcc://import?v=2&dcc=blender&ticket={TICKET}&region=Global&format=glb"
-                ),
+                format!("meshy-dcc://import?v=2&dcc=blender&ticket={TICKET}&region=Global"),
                 "invalid_region",
             ),
             (
-                format!("meshy-dcc://import?v=2&dcc=blender&ticket={TICKET}&region=eu&format=glb"),
+                format!("meshy-dcc://import?v=2&dcc=blender&ticket={TICKET}&region=eu"),
                 "invalid_region",
-            ),
-            // The format.
-            (
-                format!("meshy-dcc://import?v=2&dcc=blender&ticket={TICKET}&region=global"),
-                "missing_format",
-            ),
-            (
-                format!(
-                    "meshy-dcc://import?v=2&dcc=blender&ticket={TICKET}&region=global&format=zip"
-                ),
-                "invalid_format",
-            ),
-            (
-                format!(
-                    "meshy-dcc://import?v=2&dcc=blender&ticket={TICKET}&region=global&format=ZIP"
-                ),
-                "invalid_format",
-            ),
-            (
-                format!(
-                    "meshy-dcc://import?v=2&dcc=blender&ticket={TICKET}&region=global&format=gl-b"
-                ),
-                "invalid_format",
-            ),
-            (
-                format!(
-                    "meshy-dcc://import?v=2&dcc=blender&ticket={TICKET}&region=global&format={}",
-                    "a".repeat(17)
-                ),
-                "invalid_format",
             ),
             // The rest.
             (
-                format!("meshy-dcc://import?v=2&ticket={TICKET}&region=global&format=glb"),
+                format!("meshy-dcc://import?v=2&ticket={TICKET}&region=global"),
                 "missing_dcc",
-            ),
-            (
-                link("&conflict_policy=overwrite_all"),
-                "invalid_conflict_policy",
             ),
         ] {
             assert_eq!(refusal_reason(&raw), reason, "{raw}");
@@ -770,6 +661,31 @@ mod tests {
         }
     }
 
+    /// A link names no format: Meshy picks it when the ticket is redeemed.
+    /// The parameters earlier links carried (`format`, `conflict_policy`,
+    /// `animation`, `instance_id`) are ignored, whatever their values.
+    #[test]
+    fn a_link_needs_no_format_and_its_earlier_parameters_are_ignored() {
+        let bare = format!("meshy-dcc://import?v=2&dcc=blender&ticket={TICKET}&region=global");
+        let payload = import_payload(&bare);
+        assert_eq!(payload.dcc, "blender");
+        assert_eq!(payload.region, Region::Global);
+
+        for extra in [
+            "&format=glb&conflict_policy=close_and_new&animation=true&instance_id=inst-1234",
+            "&format=zip&conflict_policy=overwrite_all&animation=maybe&instance_id=",
+            "&format=&conflict_policy=&animation=",
+        ] {
+            let with_extra = import_payload(&format!("{bare}{extra}"));
+            assert_eq!(with_extra.dcc, payload.dcc, "{extra}");
+            assert_eq!(with_extra.ticket, payload.ticket, "{extra}");
+            let body = serde_json::to_value(&with_extra).unwrap();
+            for key in ["format", "conflict_policy", "animation", "instance_id"] {
+                assert!(body.get(key).is_none(), "{key}: {body}");
+            }
+        }
+    }
+
     #[test]
     fn link_parameters_follow_the_gateway_rules() {
         for (extra, reason) in [
@@ -781,13 +697,13 @@ mod tests {
         }
         assert_eq!(
             refusal_reason(&format!(
-                "meshy-dcc://import?v=2&dcc=_blender&ticket={TICKET}&region=global&format=glb"
+                "meshy-dcc://import?v=2&dcc=_blender&ticket={TICKET}&region=global"
             )),
             "invalid_parameter"
         );
         // The gateway lowercases the app; so does the link.
         let payload = import_payload(&format!(
-            "meshy-dcc://import?v=2&dcc=Blender&ticket={TICKET}&region=global&format=glb"
+            "meshy-dcc://import?v=2&dcc=Blender&ticket={TICKET}&region=global"
         ));
         assert_eq!(payload.dcc, "blender");
     }
@@ -960,13 +876,22 @@ mod tests {
             "/admin/api/pending-imports",
             post(|Json(body): Json<serde_json::Value>| async move {
                 assert_eq!(body["dcc_type"], "blender");
-                assert_eq!(body["format"], "glb");
                 assert_eq!(body["name"], "Sci-Fi Crate");
                 assert_eq!(body["ticket"], TICKET);
                 assert_eq!(body["region"], "global");
                 assert_eq!(body["request_id"], "req-55");
-                assert!(body.get("url").is_none(), "{body}");
-                assert!(body.get("task_id").is_none(), "{body}");
+                // Only the link's own parameters: an earlier link's format,
+                // conflict policy, target and animation stay behind.
+                for key in [
+                    "url",
+                    "task_id",
+                    "format",
+                    "conflict_policy",
+                    "instance_id",
+                    "animation",
+                ] {
+                    assert!(body.get(key).is_none(), "{key}: {body}");
+                }
                 (
                     StatusCode::CREATED,
                     Json(serde_json::json!({
@@ -985,7 +910,9 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let payload = import_payload(&link("&name=Sci-Fi%20Crate&request_id=req-55"));
+        let payload = import_payload(&link(
+            "&name=Sci-Fi%20Crate&request_id=req-55&format=glb&conflict_policy=ask&instance_id=inst-1234&animation=true",
+        ));
 
         let pending_id = enqueue_pending_import(&format!("http://{addr}"), &payload)
             .await

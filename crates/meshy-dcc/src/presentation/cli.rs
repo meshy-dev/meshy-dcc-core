@@ -1443,7 +1443,6 @@ async fn run_handle_url(
                     )
                     .with_details(serde_json::json!({
                         "dcc": payload.dcc,
-                        "format": payload.format,
                         "name": payload.name,
                         "request_id": payload.request_id,
                     }))
@@ -1468,7 +1467,6 @@ async fn run_handle_url(
                             "pending_id": pending_id,
                             "request_id": payload.request_id,
                             "dcc": payload.dcc,
-                            "format": payload.format,
                             "name": payload.name,
                             "ui_url": ui_url,
                             "opened": opened,
@@ -1490,20 +1488,14 @@ async fn run_handle_url(
                     )
                     .with_details(serde_json::json!({
                         "dcc": payload.dcc,
-                        "format": payload.format,
                         "name": payload.name,
                         "request_id": payload.request_id,
                     }))
                     .into());
                 }
 
-                let label = payload.name.as_deref().unwrap_or("Meshy asset");
                 let mut stderr = std::io::stderr().lock();
-                write!(
-                    stderr,
-                    "Import '{label}' ({}) into {}? [y/N]: ",
-                    payload.format, payload.dcc
-                )?;
+                write!(stderr, "{}", import_link_question(&payload))?;
                 stderr.flush()?;
                 drop(stderr);
 
@@ -1521,26 +1513,35 @@ async fn run_handle_url(
             }
 
             // The gateway redeems the ticket with this computer's Meshy
-            // sign-in. Each confirmed import is a new request: the link's ID
-            // only dedupes the confirmation queue, and reusing it would return
-            // the job of an earlier attempt (say, one refused for another
-            // account before the user connected the right one).
+            // sign-in, and Meshy picks the format then. Each confirmed import
+            // is a new request: the link's ID only dedupes the confirmation
+            // queue, and reusing it would return the job of an earlier
+            // attempt (say, one refused for another account before the user
+            // connected the right one). The link names no instance or
+            // conflict policy: the gateway imports into the app's only
+            // running instance (several are refused as ambiguous) and asks
+            // before replacing an open project.
             submit_and_poll_gateway_import(
                 resolved_base_url,
                 GatewayImportRequest {
                     request_id: uuid::Uuid::new_v4().to_string(),
                     dcc_type: payload.dcc,
-                    instance_id: payload.instance_id,
+                    instance_id: None,
                     source: GatewayImportSource::Ticket(payload.ticket),
-                    format: payload.format,
                     name: payload.name,
-                    conflict_policy: payload.conflict_policy,
-                    animation: payload.animation,
+                    conflict_policy: None,
                 },
             )
             .await
         }
     }
+}
+
+/// The terminal's question for an import link. It names no format: Meshy
+/// picks one when the ticket is redeemed.
+fn import_link_question(payload: &crate::application::handle_url::ImportUriPayload) -> String {
+    let label = payload.name.as_deref().unwrap_or("Meshy asset");
+    format!("Import '{label}' into {}? [y/N]: ", payload.dcc)
 }
 
 /// Give each suggested `meshy-dcc` command this invocation's global flags

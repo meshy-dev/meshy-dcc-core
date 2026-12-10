@@ -99,13 +99,13 @@ mod tests {
         state
     }
 
-    /// The parameters of a `meshy-dcc://import?v=2` link.
+    /// The parameters of a `meshy-dcc://import?v=2` link. It names no
+    /// format: Meshy picks one when the ticket is redeemed.
     fn link_import() -> Value {
         json!({
             "dcc_type": "blender",
             "ticket": TICKET,
-            "region": "global",
-            "format": "glb"
+            "region": "global"
         })
     }
 
@@ -603,7 +603,6 @@ mod tests {
             "dcc_type": "blender",
             "ticket": TICKET,
             "region": "global",
-            "format": "glb",
         });
         let enqueue = || {
             send_json(
@@ -675,36 +674,32 @@ mod tests {
         let bad_ticket = format!("{TICKET}x");
         for (body, code) in [
             (
-                json!({"dcc_type": "blender", "region": "global", "format": "glb"}),
+                json!({"dcc_type": "blender", "region": "global"}),
                 "invalid_ticket",
             ),
             (
-                json!({"dcc_type": "blender", "ticket": bad_ticket, "region": "global", "format": "glb"}),
+                json!({"dcc_type": "blender", "ticket": bad_ticket, "region": "global"}),
                 "invalid_ticket",
             ),
             (
-                json!({"dcc_type": "blender", "ticket": TICKET, "format": "glb"}),
+                json!({"dcc_type": "blender", "ticket": TICKET}),
                 "invalid_region",
             ),
             (
-                json!({"dcc_type": "blender", "ticket": TICKET, "region": "us", "format": "glb"}),
+                json!({"dcc_type": "blender", "ticket": TICKET, "region": "us"}),
                 "invalid_region",
             ),
             (
-                json!({"dcc_type": "blender", "ticket": TICKET, "region": "Global", "format": "glb"}),
+                json!({"dcc_type": "blender", "ticket": TICKET, "region": "Global"}),
                 "invalid_region",
             ),
             (
-                json!({"dcc_type": "blender", "ticket": TICKET, "region": "cn"}),
-                "invalid_format",
+                json!({"dcc_type": "_blender", "ticket": TICKET, "region": "global"}),
+                "invalid_dcc_type",
             ),
             (
-                json!({"dcc_type": "blender", "ticket": TICKET, "region": "cn", "format": "zip"}),
-                "invalid_format",
-            ),
-            (
-                json!({"dcc_type": "blender", "ticket": TICKET, "region": "cn", "format": "a".repeat(17)}),
-                "invalid_format",
+                json!({"dcc_type": "blender", "ticket": TICKET, "region": "global", "name": "../x"}),
+                "invalid_name",
             ),
         ] {
             let (status, err_body) = send_json(
@@ -720,6 +715,49 @@ mod tests {
             assert!(!err_body.to_string().contains("mdt_"), "{err_body}");
         }
 
+        // A link without a format is queued. So is one with the parameters
+        // earlier links carried, whatever their values: they are dropped.
+        for earlier in [
+            json!({}),
+            json!({
+                "format": "zip",
+                "conflict_policy": "overwrite_all",
+                "instance_id": "x",
+                "animation": "maybe"
+            }),
+        ] {
+            let mut link = json!({
+                "request_id": format!("req-earlier-{}", earlier.as_object().unwrap().len()),
+                "dcc_type": "blender",
+                "ticket": TICKET,
+                "region": "global"
+            });
+            link.as_object_mut()
+                .unwrap()
+                .extend(earlier.as_object().unwrap().clone());
+            let (status, queued) = send_json(
+                router.clone(),
+                local_peer(),
+                Method::POST,
+                "/api/pending-imports",
+                Some(link.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{link}: {queued}");
+            let (status, _) = send_json(
+                router.clone(),
+                local_peer(),
+                Method::POST,
+                &format!(
+                    "/api/pending-imports/{}/dismiss",
+                    queued["item"]["id"].as_str().unwrap()
+                ),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+
         let (status, created) = send_json(
             router.clone(),
             local_peer(),
@@ -732,16 +770,44 @@ mod tests {
                 "region": "cn",
                 "format": "FBX",
                 "name": "Hero Mesh",
-                "conflict_policy": "ask"
+                "conflict_policy": "close_and_new",
+                "instance_id": "inst-from-link",
+                "animation": true
             })),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED);
         let id = created["item"]["id"].as_str().unwrap().to_string();
         assert_eq!(created["item"]["region"], "cn");
-        assert_eq!(created["item"]["format"], "fbx");
+        assert_eq!(created["item"]["name"], "Hero Mesh");
+        // The card shows no format: the link's is not the one imported.
+        for key in ["format", "conflict_policy", "instance_id", "animation"] {
+            assert!(created["item"].get(key).is_none(), "{key}: {created}");
+        }
         assert!(created["item"].get("ticket").is_none());
         assert!(!created.to_string().contains(TICKET));
+
+        // Confirmed with the card's defaults, the import asks how to open
+        // a project and lets the gateway pick the instance; it sends no
+        // format, Meshy picks one when the ticket is redeemed.
+        let (status, defaults) = send_json(
+            router.clone(),
+            local_peer(),
+            Method::POST,
+            &format!("/api/pending-imports/{id}/confirm"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{defaults}");
+        let request = &defaults["import_request"];
+        assert_eq!(request["ticket"], TICKET);
+        assert_eq!(request["conflict_policy"], "ask", "{request}");
+        assert_eq!(request["name"], "Hero Mesh", "{request}");
+        for key in ["format", "instance_id", "animation"] {
+            assert!(request.get(key).is_none(), "{key}: {request}");
+        }
+        // The page did not submit it.
+        tokio::time::advance(crate::gateway::import::SUBMIT_HOLD).await;
 
         // The list shows the link without its ticket.
         let (status, list) = send_json(
@@ -784,7 +850,8 @@ mod tests {
             let request = &confirmed["import_request"];
             assert_eq!(request["dcc_type"], "substance3d_painter");
             assert_eq!(request["ticket"], TICKET);
-            assert_eq!(request["format"], "fbx");
+            assert!(request.get("format").is_none(), "{request}");
+            assert!(request.get("animation").is_none(), "{request}");
             assert_eq!(request["instance_id"], "inst-9999");
             assert_eq!(request["conflict_policy"], "import_resource");
             assert_eq!(request["auto_launch_confirmed"], true);

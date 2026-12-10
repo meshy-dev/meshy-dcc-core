@@ -181,6 +181,154 @@ mod admin_surface {
         }
     }
 
+    /// A link's ticket leaves the gateway only in the import request a
+    /// confirmation hands to the page: the list of links, every refusal and
+    /// the logs never show it, from queueing the link to its import. The
+    /// import of a link confirmed without a Meshy account waits for one,
+    /// then goes on by itself.
+    #[tokio::test]
+    async fn link_imports_show_and_log_no_ticket() {
+        use crate::gateway::import::test_logs::Logs;
+        use crate::gateway::import::testing::{MockAnswer, MockRedeemer, send, ticket};
+        use axum::http::Method;
+        use meshy_dcc_cloud::SignIn;
+
+        let (logs, guard) = Logs::capture();
+        let dir = tempfile::tempdir().unwrap();
+        let gs = gateway_state(dir.path());
+        let fx = ContractFixture::start(&gs).await;
+        let redeemer = MockRedeemer::signed_in();
+        redeemer.set_sign_in(SignIn::SignedOut);
+        let t = ticket(9);
+        redeemer.answer(&t, MockAnswer::Url(fx.cdn_url("/hero.glb")));
+        let admin = AdminState::new(gs.clone()).with_imports(
+            fx.import_service(&gs)
+                .with_ticket_redeemer(redeemer.clone()),
+        );
+        let app = build_gateway_router_with_admin(gs, Some(admin), "/admin");
+        let ticket_body = &t[4..];
+        let mut shown = Vec::new();
+        let mut call = async |method: Method, uri: &str, body: Option<Value>| {
+            let (status, answer) = send(&app, method, uri, body.as_ref()).await;
+            shown.push(format!("{uri} {status} {answer}"));
+            (status, answer)
+        };
+
+        // Refused links, an earlier link's parameters included.
+        for refused in [
+            json!({"dcc_type": "blender", "ticket": t, "region": "us"}),
+            json!({"dcc_type": "blender", "ticket": format!("{t}x"), "region": "global"}),
+            json!({"dcc_type": "_x", "ticket": t, "region": "global", "format": "glb"}),
+            json!({"dcc_type": "blender", "ticket": t, "region": "global", "name": "../x"}),
+        ] {
+            let (status, _) = call(Method::POST, "/admin/api/pending-imports", Some(refused)).await;
+            assert_eq!(status, 400);
+        }
+        let (status, queued) = call(
+            Method::POST,
+            "/admin/api/pending-imports",
+            Some(json!({
+                "request_id": "link-9",
+                "dcc_type": "blender",
+                "ticket": t,
+                "region": "global",
+                "name": "Hero",
+                "format": "fbx",
+                "conflict_policy": "close_and_new",
+            })),
+        )
+        .await;
+        assert_eq!(status, 201, "{queued}");
+        let id = queued["item"]["id"].as_str().unwrap().to_string();
+        call(Method::GET, "/admin/api/pending-imports", None).await;
+        let (status, _) = call(
+            Method::POST,
+            "/admin/api/pending-imports/no-such-link/confirm",
+            None,
+        )
+        .await;
+        assert_eq!(status, 404);
+        let (status, _) = call(
+            Method::POST,
+            &format!("/admin/api/pending-imports/{id}/confirm"),
+            Some(json!({"conflict_policy": "overwrite_all"})),
+        )
+        .await;
+        assert_eq!(status, 400);
+
+        // Only the confirmation's import request carries the ticket.
+        let (status, confirmed) = send(
+            &app,
+            Method::POST,
+            &format!("/admin/api/pending-imports/{id}/confirm"),
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(status, 200, "{confirmed}");
+        assert_eq!(confirmed["import_request"]["ticket"], t.as_str());
+        let request = confirmed["import_request"].clone();
+        let (status, accepted) = call(
+            Method::POST,
+            "/admin/api/imports/import",
+            Some(request.clone()),
+        )
+        .await;
+        assert_eq!(status, 202, "{accepted}");
+        let job_id = accepted["job_id"].as_str().unwrap().to_string();
+        let job_uri = format!("/admin/api/imports/jobs/{job_id}");
+        let mut job = Value::Null;
+        for _ in 0..500 {
+            job = call(Method::GET, &job_uri, None).await.1;
+            if job["stage"] == "awaiting_account" || job["status"] != "running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(job["stage"], "awaiting_account", "{job}");
+        assert_eq!(job["account_issue"], "account_not_linked", "{job}");
+        call(Method::GET, "/admin/api/pending-imports", None).await;
+        assert!(redeemer.redeems().is_empty(), "no account, no redeem");
+        redeemer.set_sign_in(SignIn::SignedIn {
+            id: "sign-in-2".into(),
+        });
+        for _ in 0..500 {
+            job = call(Method::GET, &job_uri, None).await.1;
+            if job["status"] != "running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(job["status"], "ok", "{job}");
+        assert_eq!(redeemer.redeemed(), std::slice::from_ref(&t));
+        call(Method::GET, "/admin/api/pending-imports", None).await;
+        // The same request again, and the link once its import ended.
+        let (status, _) = call(Method::POST, "/admin/api/imports/import", Some(request)).await;
+        assert_eq!(status, 202);
+        call(
+            Method::POST,
+            &format!("/admin/api/pending-imports/{id}/dismiss"),
+            None,
+        )
+        .await;
+        call(
+            Method::POST,
+            &format!("/admin/api/pending-imports/{id}/confirm"),
+            None,
+        )
+        .await;
+        drop(guard);
+
+        for answer in &shown {
+            assert!(!answer.contains(ticket_body), "{answer}");
+        }
+        let logged = logs.text();
+        assert!(
+            logged.contains("import waits for a Meshy account"),
+            "{logged}"
+        );
+        assert!(!logged.contains(ticket_body), "{logged}");
+    }
+
     #[tokio::test]
     async fn unfinished_admin_imports_and_pending_links_keep_the_gateway_busy() {
         use crate::gateway::admin::application::cloud::EnqueuePendingImportBody;
@@ -238,11 +386,7 @@ mod admin_surface {
                     dcc_type: "blender".into(),
                     ticket: Some("mdt_BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSY".into()),
                     region: Some("global".into()),
-                    format: Some("glb".into()),
                     name: None,
-                    instance_id: None,
-                    conflict_policy: None,
-                    animation: None,
                 },
                 &imports,
             )
@@ -282,11 +426,7 @@ mod admin_surface {
                         dcc_type: "blender".into(),
                         ticket: Some(ticket.into()),
                         region: Some("global".into()),
-                        format: Some("glb".into()),
                         name: None,
-                        instance_id: None,
-                        conflict_policy: None,
-                        animation: None,
                     },
                     admin.imports(),
                 )
