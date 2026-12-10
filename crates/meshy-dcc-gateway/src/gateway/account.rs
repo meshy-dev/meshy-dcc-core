@@ -127,6 +127,9 @@ pub struct LinkStart {
     pub params: LinkParams,
     /// Seconds the callback listener still waits.
     pub expires_in: u64,
+    /// The sign-in was already waiting, started by an earlier call (another
+    /// surface's, say), and stays that call's.
+    pub reused: bool,
 }
 
 /// The Meshy account of one gateway. Clones share everything.
@@ -243,6 +246,7 @@ impl GatewayAccount {
                 return Ok(LinkStart {
                     params: active.session.params().clone(),
                     expires_in: active.session.remaining().as_secs(),
+                    reused: true,
                 });
             }
             links.error = None;
@@ -264,6 +268,7 @@ impl GatewayAccount {
         let start = LinkStart {
             params: session.params().clone(),
             expires_in: LINK_TTL.as_secs(),
+            reused: false,
         };
         self.inner.links.lock().active = Some(ActiveLink {
             id,
@@ -288,6 +293,27 @@ impl GatewayAccount {
     /// Close the sign-in waiting for the browser, if any.
     pub fn cancel_link(&self) {
         let cancelled = self.inner.links.lock().active.take();
+        drop(cancelled);
+    }
+
+    /// Close the sign-in `start` started, if it started one (it did not
+    /// reuse another call's) and nothing has replaced it since.
+    pub fn cancel_started_link(&self, start: &LinkStart) {
+        if start.reused {
+            return;
+        }
+        let cancelled = {
+            let mut links = self.inner.links.lock();
+            if links
+                .active
+                .as_ref()
+                .is_some_and(|active| active.session.params().state == start.params.state)
+            {
+                links.active.take()
+            } else {
+                None
+            }
+        };
         drop(cancelled);
     }
 

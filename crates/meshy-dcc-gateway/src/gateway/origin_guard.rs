@@ -17,8 +17,9 @@
 //! `MESHY_DCC_GATEWAY_ALLOWED_HOSTS`. Both lists are comma-separated; `*`
 //! allows everything.
 //!
-//! The connect page (`GET /connect`) is mounted outside this guard: it checks
-//! its own requests, more strictly, and answers even its refusals with
+//! The connect page and its buttons (every path under `/connect`) are mounted
+//! outside this guard and the gateway's CORS: they check their own requests,
+//! more strictly, ignore both allowlists, and answer even their refusals with
 //! headers that forbid framing (`gateway::connect`).
 
 use std::net::IpAddr;
@@ -67,15 +68,17 @@ pub(crate) fn is_loopback_authority(authority: &str) -> bool {
 }
 
 /// Whether `authority` is `127.0.0.1:<port>`, `localhost:<port>` or
-/// `[::1]:<port>`: how a browser on this computer names the gateway. Neither
+/// `[::1]:<port>`, the port written as a browser writes one (1-65535, no
+/// leading zero): how a browser on this computer names the gateway. Neither
 /// other loopback names nor `MESHY_DCC_GATEWAY_ALLOWED_HOSTS` count.
 #[cfg(feature = "admin")]
 pub(crate) fn is_exact_loopback_authority(authority: &str) -> bool {
     let Some((host, port)) = authority.trim().rsplit_once(':') else {
         return false;
     };
-    !port.is_empty()
+    !port.starts_with('0')
         && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
         && (host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || host == "[::1]")
 }
 
@@ -202,6 +205,8 @@ mod tests {
             "localhost:19765",
             "LOCALHOST:29541",
             "[::1]:19765",
+            "127.0.0.1:1",
+            "127.0.0.1:65535",
         ] {
             assert!(is_exact_loopback_authority(allowed), "{allowed}");
         }
@@ -216,6 +221,12 @@ mod tests {
             "127.0.0.1:19765.evil.example",
             "127.0.0.1:x",
             "",
+            // Not a port.
+            "127.0.0.1:0",
+            "127.0.0.1:00",
+            "127.0.0.1:65536",
+            "127.0.0.1:999999",
+            "localhost:019765",
         ] {
             assert!(!is_exact_loopback_authority(refused), "{refused}");
         }

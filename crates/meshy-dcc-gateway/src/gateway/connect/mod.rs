@@ -11,14 +11,17 @@
 //!   that the link is not valid, without a button.
 //! - It is served to loopback peers only, named `127.0.0.1`, `localhost` or
 //!   `[::1]` in `Host`; `MESHY_DCC_GATEWAY_ALLOWED_HOSTS` does not apply.
-//! - Another site may reach the page only by a top-level navigation
-//!   (`Sec-Fetch-Mode: navigate`, `Sec-Fetch-Dest: document`), never by a
-//!   script or a frame, and no page may frame it.
-//! - Its buttons answer only the gateway's own pages ([`own_page_only`]).
+//! - A browser reaches the page only by a top-level navigation
+//!   (`Sec-Fetch-Mode: navigate`, `Sec-Fetch-Dest: document`), from any
+//!   site, never by a script or a frame, and no page may frame it.
+//! - Its buttons answer only the page's own forms ([`own_page_only`],
+//!   `Sec-Fetch-Site: same-origin`).
 //!
-//! The page answers every request itself, refusals included, so that no
-//! answer can be framed; its checks are stricter than the gateway's origin
-//! guard, and it is mounted outside that guard. The buttons are behind it.
+//! The page and its buttons answer every request themselves, refusals,
+//! preflights and wrong methods included, so that no answer can be framed
+//! and none carries CORS headers: no script needs to read them. Their checks
+//! are stricter than the gateway's origin guard, and they are mounted
+//! outside that guard and the gateway's CORS.
 
 mod page;
 #[cfg(test)]
@@ -30,7 +33,7 @@ use axum::extract::{DefaultBodyLimit, Path, RawQuery, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
+use axum::routing::{MethodRouter, any, get, post};
 use serde_json::json;
 
 use meshy_dcc_cloud::{PageLanguage, Region};
@@ -73,36 +76,44 @@ impl ConnectState {
     }
 }
 
-/// The page, to mount outside the gateway's origin guard: it checks every
-/// request itself and answers each one unframeable.
-pub fn page_router(state: ConnectState) -> Router {
-    checked(
-        Router::new()
-            .route(CONNECT_PAGE_PATH, get(handle_page))
-            .route_layer(from_fn(page_guard)),
-        state,
-    )
-}
-
-/// The page's buttons, to mount behind the gateway's origin guard.
-pub fn buttons_router(state: ConnectState) -> Router {
-    checked(
-        Router::new()
-            .route(SIGN_IN_PATH, post(handle_sign_in))
-            .route(CANCEL_ROUTE, post(handle_cancel))
-            .route_layer(from_fn(own_page_only))
-            .route_layer(DefaultBodyLimit::max(FORM_LIMIT)),
-        state,
-    )
-}
-
-/// `router` for this computer only, never framed or cached.
-fn checked(router: Router<ConnectState>, state: ConnectState) -> Router {
-    router
-        .route_layer(from_fn(host_guard))
-        .route_layer(from_fn(local_only))
-        .route_layer(from_fn(page_headers))
+/// The page and its buttons, to mount outside the gateway's origin guard and
+/// CORS: they check every request themselves and answer each one
+/// unframeable, without CORS headers.
+pub fn router(state: ConnectState) -> Router {
+    Router::new()
+        .route(
+            CONNECT_PAGE_PATH,
+            checked(get(handle_page).route_layer(from_fn(page_guard))),
+        )
+        .route(SIGN_IN_PATH, checked(button(post(handle_sign_in))))
+        .route(CANCEL_ROUTE, checked(button(post(handle_cancel))))
+        // Nothing else is under the page's path; these answer as the page
+        // does, not as the gateway's other paths.
+        .route("/connect/", checked(any(not_found)))
+        .route("/connect/{*rest}", checked(any(not_found)))
         .with_state(state)
+}
+
+async fn not_found() -> StatusCode {
+    StatusCode::NOT_FOUND
+}
+
+/// A button: the page's own forms only, a small form.
+fn button(route: MethodRouter<ConnectState>) -> MethodRouter<ConnectState> {
+    route
+        .route_layer(from_fn(button_guard))
+        .route_layer(DefaultBodyLimit::max(FORM_LIMIT))
+}
+
+/// `route` for this computer only, never framed or cached. These layers
+/// wrap every answer of the route, a wrong method's included. (On the
+/// router they would also wrap its fallback, which would then replace the
+/// gateway's own when merged into it.)
+fn checked(route: MethodRouter<ConnectState>) -> MethodRouter<ConnectState> {
+    route
+        .layer(from_fn(host_guard))
+        .layer(from_fn(local_only))
+        .layer(from_fn(page_headers))
 }
 
 /// The page for `region`.
@@ -165,16 +176,22 @@ async fn handle_sign_in(
             page::invalid_link(language),
         );
     };
-    let authorize_url = match state.account.start_link(region).await {
-        Ok(start) => state.account.authorize_url(region, &start.params),
-        Err(err) => Err(err),
-    };
-    match authorize_url {
+    let started = state.account.start_link(region).await.and_then(|start| {
+        state
+            .account
+            .authorize_url(region, &start.params)
+            .inspect_err(|_| {
+                // Nobody can finish a sign-in this button started without
+                // its authorization page: close it. A sign-in another surface
+                // started, which the button only reused or which has
+                // replaced this one since, stays.
+                state.account.cancel_started_link(&start);
+            })
+    });
+    match started {
         Ok(url) => Redirect::to(&url).into_response(),
         Err(err) => {
             tracing::debug!("could not start the Meshy sign-in: {err}");
-            // Nobody can finish a sign-in without its authorization page.
-            state.account.cancel_link();
             html(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 language,
@@ -221,14 +238,14 @@ fn language(headers: &HeaderMap) -> PageLanguage {
     )
 }
 
-/// The region a query or form names: one `region` field, spelled exactly
-/// `global` or `cn`. Other fields are ignored.
+/// The region a query or form names: one `region` field (and none named so
+/// in another case), spelled exactly `global` or `cn`. Other fields are
+/// ignored.
 fn named_region(encoded: &[u8]) -> Option<Region> {
-    let mut regions = url::form_urlencoded::parse(encoded)
-        .filter(|(key, _)| key == "region")
-        .map(|(_, value)| value);
-    let region = regions.next()?;
-    if regions.next().is_some() {
+    let mut regions =
+        url::form_urlencoded::parse(encoded).filter(|(key, _)| key.eq_ignore_ascii_case("region"));
+    let (key, region) = regions.next()?;
+    if key != "region" || regions.next().is_some() {
         return None;
     }
     Region::parse_exact(&region)
@@ -275,10 +292,11 @@ async fn host_guard(req: Request<Body>, next: Next) -> Response {
     next.run(req).await
 }
 
-/// Route layer of the page: a browser may load it from this site, by typing
-/// its address, or from another site by a top-level navigation only. A
-/// script's request (it carries `Origin` or another `Sec-Fetch-Mode`) or a
-/// frame's is refused. Programs that are not browsers send neither header.
+/// Route layer of the page: a browser may load it only by a top-level
+/// navigation, from this site, another site, or its address typed in. A
+/// script's request (it carries `Origin`, or another `Sec-Fetch-Mode`) or a
+/// frame's is refused, as is Fetch Metadata that is partial, repeated or
+/// unknown. Programs that are not browsers send none of these headers.
 async fn page_guard(req: Request<Body>, next: Next) -> Response {
     if !page_request_allowed(req.headers()) {
         return forbidden(
@@ -290,22 +308,72 @@ async fn page_guard(req: Request<Body>, next: Next) -> Response {
 }
 
 fn page_request_allowed(headers: &HeaderMap) -> bool {
-    let fetch = |name: &str| {
-        headers
-            .get(name)
-            .map(|value| value.to_str().unwrap_or_default())
-    };
     // A navigation carries no `Origin`: a request that does is a script's.
     if headers.contains_key(header::ORIGIN) && !from_own_page(headers) {
         return false;
     }
-    match fetch("sec-fetch-site") {
-        None | Some("same-origin" | "none") => true,
-        Some(_) => {
-            fetch("sec-fetch-mode") == Some("navigate")
-                && fetch("sec-fetch-dest") == Some("document")
-        }
+    matches!(fetched(headers), Fetched::Unmarked | Fetched::Navigation(_))
+}
+
+/// Route layer of the buttons: only the page's own forms may press them, or
+/// a program, as the management page's own routes allow.
+async fn button_guard(req: Request<Body>, next: Next) -> Response {
+    if !matches!(
+        fetched(req.headers()),
+        Fetched::Unmarked | Fetched::Navigation("same-origin")
+    ) {
+        return forbidden(
+            "origin_not_allowed",
+            "only this page, opened on the computer Meshy DCC runs on, can press this button",
+        );
     }
+    own_page_only(req, next).await
+}
+
+/// How a request was made, by its Fetch Metadata (`Sec-Fetch-Site`,
+/// `Sec-Fetch-Mode`, `Sec-Fetch-Dest`).
+enum Fetched<'a> {
+    /// None of them: a program, or a browser too old to send them. Opening
+    /// the page changes nothing, and no other page can frame it or read it.
+    Unmarked,
+    /// A browser's top-level navigation from `Sec-Fetch-Site`: a link or a
+    /// form on a page, or an address typed in (`none`).
+    Navigation(&'a str),
+    /// Anything else: a script's request, a frame's, or metadata that is
+    /// partial, repeated or unknown.
+    Other,
+}
+
+fn fetched(headers: &HeaderMap) -> Fetched<'_> {
+    let (Ok(site), Ok(mode), Ok(dest)) = (
+        single(headers, "sec-fetch-site"),
+        single(headers, "sec-fetch-mode"),
+        single(headers, "sec-fetch-dest"),
+    ) else {
+        return Fetched::Other;
+    };
+    match (site, mode, dest) {
+        (None, None, None) => Fetched::Unmarked,
+        (
+            Some(site @ ("same-origin" | "same-site" | "cross-site" | "none")),
+            Some("navigate"),
+            Some("document"),
+        ) => Fetched::Navigation(site),
+        _ => Fetched::Other,
+    }
+}
+
+/// Header `name`, if sent: once, as text. Sent more than once, or not as
+/// text, it is refused.
+fn single<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ()> {
+    let mut values = headers.get_all(name).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(());
+    }
+    value.to_str().map(Some).map_err(|_| ())
 }
 
 /// Route layer: no page may frame the page or its answers, and they are

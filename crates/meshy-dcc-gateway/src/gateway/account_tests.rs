@@ -191,6 +191,28 @@ async fn a_link_is_reused_per_region_and_replaced_for_another() {
     assert!(!account.view().link_pending);
 }
 
+/// Closing the sign-in a call started leaves alone one that has replaced
+/// it, and one the call only reused.
+#[tokio::test]
+async fn closing_a_started_link_leaves_other_calls_links_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let account = account_at(dir.path(), "http://127.0.0.1:9");
+    let first = account.start_link(Region::Global).await.unwrap();
+    assert!(!first.reused);
+    let cn = account.start_link(Region::Cn).await.unwrap();
+    account.cancel_started_link(&first);
+    assert!(account.link_pending(), "replaced since");
+
+    let again = account.start_link(Region::Cn).await.unwrap();
+    assert!(again.reused);
+    assert_eq!(again.params, cn.params);
+    account.cancel_started_link(&again);
+    assert!(account.link_pending(), "reused");
+
+    account.cancel_started_link(&cn);
+    assert!(!account.link_pending());
+}
+
 #[tokio::test]
 async fn a_finished_link_has_written_the_credentials() {
     let (issuer, server) = token_endpoint().await;

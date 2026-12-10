@@ -33,7 +33,7 @@ mod service;
 mod staging;
 mod targets;
 #[cfg(test)]
-mod test_logs;
+pub(crate) mod test_logs;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 #[cfg(test)]

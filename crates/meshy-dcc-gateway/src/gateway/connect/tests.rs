@@ -289,6 +289,8 @@ async fn the_region_is_exactly_global_or_cn() {
         "/connect?Region=global",
         "/connect?region=global&region=cn",
         "/connect?region=global&region=global",
+        "/connect?region=global&Region=cn",
+        "/connect?REGION=cn&region=global",
     ] {
         let page = get(&gw.router, uri, FROM_WEBSITE).await;
         assert_eq!(page.status, StatusCode::BAD_REQUEST, "{uri}");
@@ -346,10 +348,11 @@ async fn opening_the_page_changes_nothing() {
 
 // ── Who may load the page ────────────────────────────────────────────────────
 
-/// A program, the address typed in, the gateway's own pages and another
-/// site's top-level navigation load the page. Another site's scripts,
-/// `no-cors` requests and frames do not, nor does a page on another port.
-/// Every answer forbids framing.
+/// A program, the address typed in, a link on the gateway's own pages and
+/// another site's top-level navigation load the page. A browser's other
+/// requests do not, whatever site they come from: scripts, `no-cors`
+/// requests, frames, requests whose Fetch Metadata is partial, repeated or
+/// unknown. Every answer forbids framing.
 #[tokio::test]
 async fn another_site_reaches_the_page_only_by_navigating_to_it() {
     let gw = Gateway::new();
@@ -373,16 +376,18 @@ async fn another_site_reaches_the_page_only_by_navigating_to_it() {
         headers.push(("origin", origin));
         headers
     };
+    let and = |mut headers: Vec<(&'static str, &'static str)>,
+               name: &'static str,
+               value: &'static str| {
+        headers.push((name, value));
+        headers
+    };
     let loaded: Vec<(&str, Vec<(&str, &str)>)> = vec![
         ("a program", PROGRAM.to_vec()),
         ("the address typed in", navigation("none", HOST)),
         (
             "a link on the gateway's own page",
             navigation("same-origin", HOST),
-        ),
-        (
-            "the gateway's own script",
-            request("same-origin", "cors", "empty"),
         ),
         ("Meshy's website opening a tab", FROM_WEBSITE.to_vec()),
         (
@@ -462,6 +467,64 @@ async fn another_site_reaches_the_page_only_by_navigating_to_it() {
             "an unknown fetch site",
             request("elsewhere", "no-cors", "empty"),
         ),
+        (
+            "an unknown fetch site's navigation",
+            request("elsewhere", "navigate", "document"),
+        ),
+        (
+            "a fetch site that is not text",
+            request("cross-sit\u{e9}", "navigate", "document"),
+        ),
+        // Typed in, or with no site at all, a browser still only navigates.
+        (
+            "the address typed into a frame",
+            request("none", "navigate", "iframe"),
+        ),
+        (
+            "a no-cors request from no site",
+            request("none", "no-cors", "empty"),
+        ),
+        (
+            "the gateway's own script",
+            request("same-origin", "cors", "empty"),
+        ),
+        (
+            "the gateway's own frame",
+            request("same-origin", "navigate", "iframe"),
+        ),
+        (
+            "a frame without a fetch site",
+            and(PROGRAM.to_vec(), "sec-fetch-dest", "iframe"),
+        ),
+        (
+            "a no-cors request without a fetch site",
+            and(PROGRAM.to_vec(), "sec-fetch-mode", "no-cors"),
+        ),
+        (
+            "a navigation without a fetch site",
+            and(
+                and(PROGRAM.to_vec(), "sec-fetch-mode", "navigate"),
+                "sec-fetch-dest",
+                "document",
+            ),
+        ),
+        // Repeated Fetch Metadata is not a browser's.
+        (
+            "two fetch sites",
+            and(
+                navigation("same-origin", HOST),
+                "sec-fetch-site",
+                "cross-site",
+            ),
+        ),
+        (
+            "two fetch modes",
+            and(FROM_WEBSITE.to_vec(), "sec-fetch-mode", "no-cors"),
+        ),
+        (
+            "two destinations",
+            and(FROM_WEBSITE.to_vec(), "sec-fetch-dest", "iframe"),
+        ),
     ];
     for (name, headers) in refused {
         let page = get(&gw.router, "/connect?region=global", &headers).await;
@@ -518,11 +581,28 @@ async fn the_page_is_for_this_computer_only() {
             ("origin", origin.as_str()),
             ("sec-fetch-site", "same-origin"),
         ];
-        let answer = post_form(&gw.router, "/connect/sign-in", &form, "region=global").await;
-        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{host}");
+        for button in ["/connect/sign-in", "/connect/imports/job-1/cancel"] {
+            let answer = post_form(&gw.router, button, &form, "region=global").await;
+            assert_eq!(answer.status, StatusCode::FORBIDDEN, "{host} {button}");
+            assert_eq!(answer.error(), "host_not_allowed", "{host} {button}");
+            answer.assert_unframeable(host);
+        }
     }
     let page = get(&gw.router, "/connect?region=global", &[]).await;
     assert_eq!(page.status, StatusCode::FORBIDDEN, "no Host");
+    page.assert_unframeable("no Host");
+    let answer = send(
+        &gw.router,
+        Method::POST,
+        "/connect/sign-in",
+        OWN_FORM,
+        "region=global",
+        remote,
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::FORBIDDEN, "remote button");
+    assert_eq!(answer.error(), "local_only");
+    answer.assert_unframeable("remote button");
     gw.link_untouched("after the requests");
 }
 
@@ -544,6 +624,158 @@ async fn without_the_page_the_connect_path_stays_behind_the_origin_guard() {
     assert_eq!(answer.error(), "origin_not_allowed");
     let answer = get(&router, "/connect?region=global", FROM_WEBSITE).await;
     assert_eq!(answer.status, StatusCode::NOT_FOUND);
+}
+
+/// No answer of the page or its buttons can be framed or read by another
+/// page, however it is asked and however it is refused: preflights, another
+/// page on this computer, a rebound name, a wrong method, a form too large,
+/// a path the page does not have. The page is a navigation and its buttons
+/// are forms: neither answers CORS.
+#[tokio::test]
+async fn no_answer_of_the_page_can_be_framed_or_read_by_another_page() {
+    let gw = Gateway::new();
+    let page = "/connect?region=global";
+    let sign_in = "/connect/sign-in";
+    let cancel = "/connect/imports/job-1/cancel";
+    let closed = |answer: &Answer, name: &str| {
+        let cors: Vec<_> = answer
+            .headers
+            .keys()
+            .filter(|key| key.as_str().starts_with("access-control-"))
+            .collect();
+        assert!(cors.is_empty(), "{name}: {cors:?}");
+        answer.assert_unframeable(name);
+    };
+
+    // A page on another port of this computer passes the gateway's CORS.
+    let other_page = [
+        ("host", HOST),
+        ("origin", "http://127.0.0.1:5173"),
+        ("sec-fetch-site", "same-site"),
+        ("sec-fetch-mode", "cors"),
+        ("sec-fetch-dest", "empty"),
+        ("content-type", "application/x-www-form-urlencoded"),
+    ];
+    let preflight = [
+        &other_page[..5],
+        &[
+            ("access-control-request-method", "POST"),
+            ("access-control-request-headers", "content-type"),
+        ],
+    ]
+    .concat();
+    for (uri, status) in [
+        (page, 405),
+        (sign_in, 405),
+        (cancel, 405),
+        ("/connect/imports/job-1", 404),
+    ] {
+        let answer = send(
+            &gw.router,
+            Method::OPTIONS,
+            uri,
+            &preflight,
+            "",
+            local_peer(),
+        )
+        .await;
+        assert_eq!(answer.status.as_u16(), status, "preflight {uri}");
+        closed(&answer, uri);
+    }
+    for (method, uri) in [
+        (Method::GET, page),
+        (Method::POST, sign_in),
+        (Method::POST, cancel),
+    ] {
+        let answer = send(
+            &gw.router,
+            method,
+            uri,
+            &other_page,
+            "region=global",
+            local_peer(),
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{uri}");
+        assert_eq!(answer.error(), "origin_not_allowed", "{uri}");
+        closed(&answer, uri);
+    }
+
+    // A page that rebound a name of its own to this computer.
+    let rebound = [
+        ("host", "evil.example:19765"),
+        ("origin", "http://evil.example:19765"),
+        ("sec-fetch-site", "same-origin"),
+        ("sec-fetch-mode", "navigate"),
+        ("sec-fetch-dest", "document"),
+        ("content-type", "application/x-www-form-urlencoded"),
+    ];
+    for (method, uri) in [
+        (Method::GET, page),
+        (Method::POST, sign_in),
+        (Method::POST, cancel),
+        (Method::GET, "/connect/elsewhere"),
+    ] {
+        let answer = send(
+            &gw.router,
+            method,
+            uri,
+            &rebound,
+            "region=global",
+            local_peer(),
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{uri}");
+        assert_eq!(answer.error(), "host_not_allowed", "{uri}");
+        closed(&answer, uri);
+    }
+
+    // Answers to the page's own requests, the wrong ones included.
+    let too_large = format!("region=global&padding={}", "x".repeat(2048));
+    for (name, method, uri, headers, body, status) in [
+        ("page", Method::GET, page, FROM_WEBSITE, "", 200),
+        ("head", Method::HEAD, page, FROM_WEBSITE, "", 200),
+        (
+            "other path",
+            Method::GET,
+            "/connect/elsewhere",
+            FROM_WEBSITE,
+            "",
+            404,
+        ),
+        ("slash", Method::GET, "/connect/", FROM_WEBSITE, "", 404),
+        ("delete", Method::DELETE, page, FROM_WEBSITE, "", 405),
+        ("put", Method::PUT, sign_in, OWN_FORM, "region=global", 405),
+        (
+            "too large",
+            Method::POST,
+            sign_in,
+            OWN_FORM,
+            &too_large,
+            413,
+        ),
+        (
+            "not waiting",
+            Method::POST,
+            cancel,
+            OWN_FORM,
+            "region=global",
+            409,
+        ),
+        (
+            "sign-in",
+            Method::POST,
+            sign_in,
+            OWN_FORM,
+            "region=global",
+            303,
+        ),
+    ] {
+        let answer = send(&gw.router, method, uri, headers, body, local_peer()).await;
+        assert_eq!(answer.status.as_u16(), status, "{name}: {}", answer.body);
+        closed(&answer, name);
+    }
+    gw.admin.account.cancel_link();
 }
 
 // ── The buttons ──────────────────────────────────────────────────────────────
@@ -620,11 +852,25 @@ async fn only_the_gateways_own_page_starts_a_sign_in() {
                 ("sec-fetch-mode", "navigate"),
             ],
         ),
+        // The page's own `Origin`, but not the page's own request.
+        (
+            "another site's request with this page's origin",
+            cross_site_form(OWN_ORIGIN, "cross-site"),
+        ),
+        (
+            "two fetch sites",
+            [OWN_FORM, &[("sec-fetch-site", "cross-site")][..]].concat(),
+        ),
+        (
+            "a fetch site that is not text",
+            cross_site_form(OWN_ORIGIN, "same-orig\u{ee}n"),
+        ),
     ] {
         let answer = post_form(&gw.router, "/connect/sign-in", &headers, "region=global").await;
         assert_eq!(answer.status, StatusCode::FORBIDDEN, "{name}");
         assert_eq!(answer.error(), "origin_not_allowed", "{name}");
         assert!(!answer.headers.contains_key(header::LOCATION), "{name}");
+        answer.assert_unframeable(name);
         gw.link_untouched(name);
     }
 
@@ -635,6 +881,7 @@ async fn only_the_gateways_own_page_starts_a_sign_in() {
         "region=CN",
         "region=xx",
         "region=global&region=cn",
+        "region=global&Region=cn",
         "{\"region\":\"global\"}",
     ] {
         let answer = post_form(&gw.router, "/connect/sign-in", OWN_FORM, form).await;
@@ -652,8 +899,10 @@ async fn only_the_gateways_own_page_starts_a_sign_in() {
     // The page takes `GET` only; the button `POST` only.
     let answer = post_form(&gw.router, "/connect?region=global", OWN_FORM, "").await;
     assert_eq!(answer.status, StatusCode::METHOD_NOT_ALLOWED);
+    answer.assert_unframeable("POST to the page");
     let answer = get(&gw.router, "/connect/sign-in", OWN_FORM).await;
     assert_eq!(answer.status, StatusCode::METHOD_NOT_ALLOWED);
+    answer.assert_unframeable("GET of the button");
     gw.link_untouched("after the wrong methods");
 }
 
@@ -681,6 +930,36 @@ async fn a_sign_in_that_cannot_start_leaves_nothing_waiting() {
     answer.assert_unframeable("failed");
     assert!(!gw.admin.account.view().link_pending);
     assert!(!gw.admin.account.link_pending());
+}
+
+/// A sign-in another surface started (the management page, the website)
+/// stays when the page's button fails: the button closes only a sign-in it
+/// started itself. The user may be on Meshy's authorization page for it.
+#[tokio::test]
+async fn a_failed_sign_in_leaves_another_surfaces_sign_in_waiting() {
+    let gw = Gateway::new();
+    let theirs = gw.admin.account.start_link(Region::Global).await.unwrap();
+    assert!(!theirs.reused);
+    // From now on, no authorization page can be named.
+    gw.admin.account.configure(account_config(
+        gw.credentials.path(),
+        Some("not an address"),
+    ));
+
+    let answer = post_form(&gw.router, "/connect/sign-in", OWN_FORM, "region=global").await;
+    assert_eq!(
+        answer.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        answer.body
+    );
+    assert!(gw.admin.account.link_pending(), "their sign-in was closed");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    assert!(
+        client.get(&theirs.params.redirect_uri).send().await.is_ok(),
+        "their callback listener was closed"
+    );
+    gw.admin.account.cancel_link();
 }
 
 // ── What the page shows ──────────────────────────────────────────────────────
@@ -1131,10 +1410,13 @@ async fn the_page_lists_and_cancels_waiting_imports_from_every_surface() {
     foreign[2] = ("sec-fetch-site", "cross-site");
     let answer = post_form(&gw.router, &cancel, &foreign, "region=global").await;
     assert_eq!(answer.status, StatusCode::FORBIDDEN);
+    assert_eq!(answer.error(), "origin_not_allowed");
+    answer.assert_unframeable("cancel from another site");
     surfaces.awaiting(&surfaces.website, &from_website).await;
     // Nor with a link that is not valid.
     let answer = post_form(&gw.router, &cancel, OWN_FORM, "region=xx").await;
     assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    answer.assert_unframeable("cancel with an invalid link");
     surfaces.awaiting(&surfaces.website, &from_website).await;
 
     // The page's own button: the job ends cancelled and the page shows again.
@@ -1216,6 +1498,66 @@ async fn signing_in_from_the_page_lets_a_waiting_import_go_on_within_two_seconds
     assert_eq!(gw.admin.account.view().state, AccountState::SignedIn);
     let page = get(&gw.router, "/connect?region=global", FROM_WEBSITE).await;
     assert!(!page.body.contains("<strong>Hero</strong>"));
+}
+
+/// The page, a sign-in from it, the import going on, a refused cancel and a
+/// sign-in that cannot start log no ticket, token, code, sign-in state or
+/// user.
+#[tokio::test]
+async fn the_page_logs_no_ticket_token_code_state_or_user() {
+    let fixture = Surfaces::fixture().await;
+    let meshy = Meshy::start(&fixture.2).await;
+    let surfaces = Surfaces::start(fixture, &meshy.url);
+    let gw = &surfaces.gw;
+    let admin = gw.admin.imports().clone();
+    let (logs, guard) = crate::gateway::import::test_logs::Logs::capture();
+
+    let job_id = surfaces.submit(&admin, 1, "Hero").await;
+    surfaces.awaiting(&admin, &job_id).await;
+    get(&gw.router, "/connect?region=global", FROM_WEBSITE).await;
+    // The sign-in the page starts, which the browser below finishes.
+    let answer = post_form(&gw.router, "/connect/sign-in", OWN_FORM, "region=global").await;
+    let authorize = url::Url::parse(answer.location()).unwrap();
+    let state = authorize
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    sign_in_from_the_page(gw, &meshy, "en").await;
+    let job = surfaces
+        .wait_for(&admin, &job_id, |job| job["status"] != "running")
+        .await;
+    assert_eq!(job["status"], "ok", "{job}");
+    let cancel = format!("/connect/imports/{job_id}/cancel");
+    let refused = post_form(&gw.router, &cancel, OWN_FORM, "region=global").await;
+    assert_eq!(refused.status, StatusCode::CONFLICT);
+    let broken = Gateway::build(Some("not an address"), |_, _| None);
+    let failed = post_form(
+        &broken.router,
+        "/connect/sign-in",
+        OWN_FORM,
+        "region=global",
+    )
+    .await;
+    assert_eq!(failed.status, StatusCode::INTERNAL_SERVER_ERROR);
+    drop(guard);
+
+    let logged = logs.text();
+    assert!(
+        logged.contains("could not start the Meshy sign-in"),
+        "{logged}"
+    );
+    for secret in [
+        ticket(1),
+        "access-1".to_string(),
+        "refresh-1".to_string(),
+        "code-1".to_string(),
+        "user-1".to_string(),
+        state,
+    ] {
+        assert!(!logged.contains(&secret), "{secret}: {logged}");
+    }
 }
 
 /// A page left open may list an import that has gone on since, signed in
