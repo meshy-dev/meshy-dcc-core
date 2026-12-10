@@ -549,12 +549,12 @@ mod admin_surface {
             assert_eq!(listed_job(&list().await), None);
         }
 
-        /// A link whose import still runs is not dismissed, so no page hides
-        /// an import that can still reach the scene: the page follows the
-        /// import and cancels it there. Dismissing never cancels a job, so a
+        /// A link whose import has not ended is not dismissed, so no page
+        /// hides an import that can still reach the scene: the page follows
+        /// the import and cancels it there, or decides (or cancels) a job
+        /// that waits for a decision. Dismissing never cancels a job, so a
         /// page that clears a link after its import ended cannot stop a newer
-        /// attempt. A job that waits for a decision imports nothing without
-        /// one, and its link can be dismissed.
+        /// attempt.
         #[tokio::test]
         async fn a_link_whose_import_runs_is_not_dismissed() {
             let dir = tempfile::tempdir().unwrap();
@@ -600,12 +600,13 @@ mod admin_surface {
                 job.status = JobStatus::NeedsAction;
             });
             let (status, answer) = dismiss(&deciding).await;
-            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+            assert_eq!(answer["error"], "import_running", "{answer}");
             assert_eq!(
                 admin.imports().job(&job_id).unwrap().status,
                 JobStatus::NeedsAction
             );
-            assert!(listed(&admin).await.is_empty());
+            assert_eq!(listed(&admin).await, [deciding.as_str()]);
         }
 
         /// A link whose import waits for a Meshy account when the link's

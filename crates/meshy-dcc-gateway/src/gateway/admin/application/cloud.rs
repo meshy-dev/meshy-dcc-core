@@ -967,9 +967,10 @@ pub async fn handle_pending_imports_confirm(
 }
 
 /// `POST /admin/api/pending-imports/{id}/dismiss`. A link whose current
-/// attempt's import still runs stays (`409 import_running`), so no page hides
-/// an import that can still reach the scene: the page follows that import and
-/// cancels it there. Dismissing never cancels an import.
+/// attempt's import has not ended stays (`409 import_running`), so no page
+/// hides an import that can still reach the scene: the page follows that
+/// import and cancels it there, or decides (or cancels) a job that waits for
+/// a decision. Dismissing never cancels an import.
 pub async fn handle_pending_imports_dismiss(
     State(state): State<AdminState>,
     Path(id): Path<String>,
@@ -981,12 +982,12 @@ pub async fn handle_pending_imports_dismiss(
         .and_then(|item| item.attempt_request_id)
         .and_then(|request_id| imports.job_id_for_request(&request_id))
         .and_then(|job_id| imports.job(&job_id).ok())
-        .is_some_and(|job| job.status == JobStatus::Running);
+        .is_some_and(|job| matches!(job.status, JobStatus::Running | JobStatus::NeedsAction));
     if running {
         return error_response(
             StatusCode::CONFLICT,
             "import_running",
-            "the link's import is still running; cancel the import instead",
+            "the link's import has not ended; cancel the import instead",
         );
     }
     match state

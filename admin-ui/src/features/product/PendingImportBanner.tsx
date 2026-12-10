@@ -446,10 +446,12 @@ function PendingImportCard(props: {
             </p>
           </div>
         </div>
+        {/* While a job runs or waits for a decision, the card's own Cancel
+            ends it; closing the card would leave it to go on. */}
         <button
           type="button"
           className="pd-btn sm secondary"
-          disabled={busy}
+          disabled={locked}
           onClick={() => dismissMutation.mutate(item.id)}
         >
           {t('product.action.cancel')}

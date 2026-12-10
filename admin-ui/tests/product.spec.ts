@@ -640,6 +640,8 @@ test.describe('meshy-dcc ui', () => {
     await target.selectOption(painterA);
     await card.getByRole('button', { name: 'Confirm & Import' }).click();
     await expect(card.getByText('A saved project is open.')).toBeVisible();
+    // The job waits for this decision: only the prompt's own Cancel ends it.
+    await expect(card.locator('.pd-pending-head').getByRole('button', { name: 'Cancel' })).toBeDisabled();
 
     await page.reload();
     await target.selectOption(painterB);
