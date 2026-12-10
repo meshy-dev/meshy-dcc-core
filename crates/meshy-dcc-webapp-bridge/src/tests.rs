@@ -555,6 +555,23 @@ async fn unfinished_website_imports_keep_the_gateway_busy() {
 /// the gateway stays busy, so a temporary gateway does not exit.
 #[tokio::test]
 async fn a_website_import_being_prepared_keeps_the_gateway_busy() {
+    let redeemer = MockRedeemer::signed_in();
+    redeemer.answer(&ticket(30), MockAnswer::Preparing(Duration::from_secs(2)));
+    assert_busy_in_stage(redeemer, "preparing").await;
+}
+
+/// So is a website import waiting for a Meshy account.
+#[tokio::test]
+async fn a_website_import_waiting_for_an_account_keeps_the_gateway_busy() {
+    let redeemer = MockRedeemer::signed_in();
+    redeemer.set_sign_in(meshy_dcc_cloud::SignIn::SignedOut);
+    assert_busy_in_stage(redeemer.clone(), "awaiting_account").await;
+    assert!(redeemer.redeemed().is_empty(), "Meshy was asked");
+}
+
+/// Import ticket 30 into a Blender instance through the website routes, with
+/// `redeemer`: once the job is in `stage`, the gateway is busy.
+async fn assert_busy_in_stage(redeemer: Arc<MockRedeemer>, stage: &str) {
     // The adapter reports no work of its own, so the gateway's activity
     // check reaches the import probe.
     let health = json!({"activity": {"pending_jobs": 0, "running_jobs": 0}});
@@ -578,9 +595,6 @@ async fn a_website_import_being_prepared_keeps_the_gateway_busy() {
         }}),
     );
     gs.registry.register(entry).unwrap();
-    let redeemer = MockRedeemer::signed_in();
-    let t = ticket(30);
-    redeemer.answer(&t, MockAnswer::Preparing(Duration::from_secs(2)));
     let service = ImportService::new(
         Arc::new(GatewayImportHost::new(gs.clone()).with_installed_hosts(Arc::new(Vec::new))),
         AssetFetcher::for_loopback_test(
@@ -605,7 +619,7 @@ async fn a_website_import_being_prepared_keeps_the_gateway_busy() {
         &app,
         Method::POST,
         "/webapp/v1/import",
-        Some(&json!({"dcc_type": "blender", "ticket": t})),
+        Some(&json!({"dcc_type": "blender", "ticket": ticket(30)})),
     )
     .await;
     assert_eq!(status, 202, "{accepted}");
@@ -613,13 +627,13 @@ async fn a_website_import_being_prepared_keeps_the_gateway_busy() {
     let mut job = Value::Null;
     for _ in 0..250 {
         job = send(&app, Method::GET, &path, None).await.1;
-        if job["stage"] == "preparing" {
+        if job["stage"] == stage {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(job["status"], "running", "{job}");
-    assert_eq!(job["stage"], "preparing", "{job}");
+    assert_eq!(job["stage"], stage, "{job}");
     assert_eq!(activity().await, "busy");
 }
 
@@ -853,8 +867,9 @@ async fn a_refused_renewal_and_a_declined_sign_in_leave_the_account_unconnected(
     assert_eq!(body["account_connected"], false, "{body}");
 }
 
-/// `/webapp/v1/import` takes a ticket and needs a connected account; a
-/// download URL only under the development exception, without the account.
+/// `/webapp/v1/import` takes a ticket, also while no account is connected:
+/// the job waits for one. A download URL only under the development
+/// exception, without the account.
 #[tokio::test]
 async fn website_imports_take_tickets_and_refuse_urls() {
     let dir = tempfile::tempdir().unwrap();
@@ -875,26 +890,35 @@ async fn website_imports_take_tickets_and_refuse_urls() {
     assert_eq!(status, 400, "{error}");
     assert_eq!(error["code"], "forbidden_field");
 
-    redeemer.set_account(meshy_dcc_cloud_local_signed_out());
+    redeemer.set_sign_in(meshy_dcc_cloud::SignIn::SignedOut);
     let ticket_body = json!({"dcc_type": "blender", "ticket": ticket(3), "format": "glb"});
-    let (status, error) = send(&app, Method::POST, "/webapp/v1/import", Some(&ticket_body)).await;
-    assert_eq!(status, 409, "{error}");
-    assert_eq!(error["code"], "account_not_linked");
-    assert_eq!(error["retryable"], false);
-
-    redeemer.set_account(meshy_dcc_cloud::LocalAccount::SignedIn {
-        region: meshy_dcc_cloud::Region::Global,
-        user_id: None,
-    });
     let (status, accepted) =
         send(&app, Method::POST, "/webapp/v1/import", Some(&ticket_body)).await;
     assert_eq!(status, 202, "{accepted}");
+    let path = format!("/webapp/v1/jobs/{}", accepted["job_id"].as_str().unwrap());
+    let mut job = Value::Null;
+    for _ in 0..250 {
+        job = send(&app, Method::GET, &path, None).await.1;
+        if job["stage"] == "awaiting_account" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(job["status"], "running", "{job}");
+    assert_eq!(job["account_issue"], "account_not_linked", "{job}");
+    assert!(redeemer.redeemed().is_empty(), "Meshy was asked");
+
+    // Signing in continues the same job.
+    redeemer.set_sign_in(meshy_dcc_cloud::SignIn::SignedIn {
+        id: "sign-in-2".to_string(),
+    });
     let job = settled(&app, accepted["job_id"].as_str().unwrap()).await;
     assert_eq!(job["status"], "ok", "{job}");
     assert!(!job.to_string().contains("mdt_"));
+    assert_eq!(redeemer.redeemed(), vec![ticket(3)]);
 
     // The development exception: URLs too, and no account needed for them.
-    redeemer.set_account(meshy_dcc_cloud_local_signed_out());
+    redeemer.set_sign_in(meshy_dcc_cloud::SignIn::SignedOut);
     let dev = loopback_router(
         &gs,
         WebappBridge::new(true)
@@ -979,10 +1003,6 @@ async fn a_website_ticket_import_uses_the_redeemed_format() {
         redeemer.formats_sent(),
         vec![vec!["glb".to_string(), "fbx".to_string()]; 3]
     );
-}
-
-fn meshy_dcc_cloud_local_signed_out() -> meshy_dcc_cloud::LocalAccount {
-    meshy_dcc_cloud::LocalAccount::SignedOut
 }
 
 /// `POST /webapp/v1/account/link`: off when website imports are off, strict about its

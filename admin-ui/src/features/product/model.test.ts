@@ -141,9 +141,10 @@ describe('skills', () => {
 });
 
 describe('importStageLabel', () => {
-  it('words Meshy preparing the file and shows other stages as they are', () => {
+  it('words Meshy preparing the file and the wait for an account, and shows other stages as they are', () => {
     const t = (key: string) => `<${key}>`;
     expect(importStageLabel('preparing', t)).toBe('<product.pendingImport.stage.meshyPreparing>');
+    expect(importStageLabel('awaiting_account', t)).toBe('<product.pendingImport.stage.awaitingAccount>');
     expect(importStageLabel('downloading', t)).toBe('downloading');
     expect(importStageLabel('importing', t)).toBe('importing');
   });

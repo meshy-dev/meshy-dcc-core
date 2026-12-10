@@ -3,7 +3,7 @@
 
 import path from 'node:path';
 
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type Route } from '@playwright/test';
 
 import { SUPPORTED_LOCALES } from '../src/i18n';
 
@@ -640,6 +640,8 @@ test.describe('meshy-dcc ui', () => {
     await target.selectOption(painterA);
     await card.getByRole('button', { name: 'Confirm & Import' }).click();
     await expect(card.getByText('A saved project is open.')).toBeVisible();
+    // The job waits for this decision: only the prompt's own Cancel ends it.
+    await expect(card.locator('.pd-pending-head').getByRole('button', { name: 'Cancel' })).toBeDisabled();
 
     await page.reload();
     await target.selectOption(painterB);
@@ -812,6 +814,76 @@ test.describe('meshy-dcc ui', () => {
     await card.getByRole('button', { name: 'Confirm & Import' }).click();
     await expect(card.getByText('A saved project is open.')).toBeVisible();
     await card.locator('.pd-pending-alert').getByRole('button', { name: 'Cancel' }).click();
+
+    // The expired ticket starts no new import.
+    await card.getByRole('button', { name: 'Confirm & Import' }).click();
+    await expect(card.getByText('This link has expired. Go back to meshy.ai and send the model again.')).toBeVisible();
+    await expect(card.getByRole('button', { name: 'Confirm & Import' })).toBeDisabled();
+    expect(submitted).toEqual(['attempt-1']);
+    expect(confirms.map((body) => Boolean(body.new_attempt))).toEqual([false, false, true]);
+  });
+
+  test('a confirmed link whose fifteen minutes run out while its import waits for an account still offers to connect and cancel', async ({ page }) => {
+    const confirms: Array<Record<string, unknown>> = [];
+    const jobs = await mockLinkImport(page, { format: 'glb' }, confirms);
+    // The gateway lists the link past its window while its import runs and
+    // refuses a new attempt with its ticket.
+    let expired = false;
+    await page.route('**/admin/api/pending-imports/link-item/confirm', (route) => {
+      const body = route.request().postDataJSON() ?? {};
+      if (expired && body.new_attempt) {
+        confirms.push(body);
+        return route.fulfill({
+          status: 410,
+          json: { ok: false, error: 'ticket_expired', message: 'This link expired; send the model from the Meshy website again.' },
+        });
+      }
+      return route.fallback();
+    });
+    const submitted: string[] = [];
+    await page.route('**/admin/api/imports/import', (route) => {
+      const body = route.request().postDataJSON();
+      submitted.push(body.request_id);
+      jobs.set(body.request_id, 'job-1');
+      return route.fulfill({
+        status: 202,
+        json: { job_id: 'job-1', request_id: body.request_id, status: 'running', stage: 'downloading' },
+      });
+    });
+    let job: Record<string, unknown> = { status: 'running', stage: 'awaiting_account', account_issue: 'account_not_linked' };
+    const cancels: string[] = [];
+    await page.route('**/admin/api/imports/jobs/job-1', (route) =>
+      route.fulfill({ json: { job_id: 'job-1', request_id: 'attempt-1', duration_ms: 5, ...job } }));
+    await page.route('**/admin/api/imports/jobs/job-1/cancel', (route) => {
+      cancels.push(route.request().method());
+      job = { status: 'error', stage: 'awaiting_account', code: 'cancelled', retryable: true, message: 'Cancelled by the user' };
+      return route.fulfill({ json: { job_id: 'job-1', request_id: 'attempt-1', duration_ms: 5, ...job } });
+    });
+
+    await page.clock.install();
+    await open(page, 'home');
+    const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+    await card.getByRole('button', { name: 'Confirm & Import' }).click();
+    await expect(card).toContainText('Waiting for a Meshy account');
+
+    // Eight minutes into the wait the link's fifteen minutes run out: the
+    // card stays and still offers to connect and to cancel.
+    expired = true;
+    await page.waitForTimeout(300);
+    await page.clock.fastForward('08:00');
+    await page.waitForTimeout(1_500);
+    await expect(card).toContainText('Waiting for a Meshy account');
+    await expect(card.getByRole('button', { name: 'Connect account' })).toBeEnabled();
+    await expect(card.getByRole('button', { name: 'Cancel import' })).toBeEnabled();
+
+    // So does a reloaded page once it follows the import again.
+    await page.reload();
+    await card.getByRole('button', { name: 'Confirm & Import' }).click();
+    await expect(card).toContainText('Waiting for a Meshy account');
+    await expect(card.getByRole('button', { name: 'Connect account' })).toBeEnabled();
+    await card.getByRole('button', { name: 'Cancel import' }).click();
+    await expect(card).not.toContainText('Waiting for a Meshy account');
+    expect(cancels).toEqual(['POST']);
 
     // The expired ticket starts no new import.
     await card.getByRole('button', { name: 'Confirm & Import' }).click();
@@ -1010,7 +1082,8 @@ test.describe('meshy-dcc ui', () => {
       auth = { ...signedOut, link_pending: false, link_error: 'access_denied' };
       await expect(card).toContainText('The sign-in did not finish. Connect again to continue.');
       await expect(card).not.toContainText('Finish signing in in your browser.');
-      await expect(card.getByRole('button', { name: 'Confirm & Import' })).toBeDisabled();
+      // Confirming still works: the import would wait for the account.
+      await expect(card.getByRole('button', { name: 'Confirm & Import' })).toBeEnabled();
 
       // Connecting again starts over.
       auth = { ...signedOut, link_pending: true };
@@ -1029,7 +1102,8 @@ test.describe('meshy-dcc ui', () => {
       await expect(card).toContainText('Connect your meshy.cn account');
       await expect(card).toContainText('Connect and confirm within 15 minutes.');
       const confirm = card.getByRole('button', { name: 'Confirm & Import' });
-      await expect(confirm).toBeDisabled();
+      // The import could wait for the account; connecting first is offered.
+      await expect(confirm).toBeEnabled();
       await shot(page, 'pending-import-signed-out-en');
 
       await card.getByRole('button', { name: 'Connect account' }).click();
@@ -1055,13 +1129,13 @@ test.describe('meshy-dcc ui', () => {
       const card = page.getByRole('region', { name: 'Confirm Send To Import' });
       await expect(card).toContainText('The Meshy account sign-in has expired. Reconnect your meshy.ai account');
       await expect(card.getByRole('button', { name: 'Reconnect account' })).toBeVisible();
-      await expect(card.getByRole('button', { name: 'Confirm & Import' })).toBeDisabled();
+      await expect(card.getByRole('button', { name: 'Confirm & Import' })).toBeEnabled();
 
       auth = { ok: true, signed_in: true, source: 'env_api_key', expired: false, has_refresh_token: false };
       await page.reload();
       await expect(card).toContainText('Meshy DCC only has an API key. Connect your meshy.ai account');
       await expect(card.getByRole('button', { name: 'Connect account' })).toBeVisible();
-      await expect(card.getByRole('button', { name: 'Confirm & Import' })).toBeDisabled();
+      await expect(card.getByRole('button', { name: 'Confirm & Import' })).toBeEnabled();
 
       auth = signedIn('cn');
       await page.reload();
@@ -1166,6 +1240,410 @@ test.describe('meshy-dcc ui', () => {
 
       auth = { ...signedIn('global', 1), link_pending: false, link_error: 'access_denied' };
       await expect(card).toContainText('The sign-in did not finish. Connect again to continue.');
+    });
+
+    test('an import waiting for an account offers to connect it and goes on once connected', async ({ page }) => {
+      let auth: Record<string, unknown> = signedIn('global', 1);
+      const calls = await linkWaiting(page, { auth: () => auth });
+      let job: Record<string, unknown> = { status: 'running', stage: 'awaiting_account', account_issue: 'account_mismatch' };
+      let polls = 0;
+      await page.route('**/admin/api/imports/jobs/*', (route) => {
+        polls += 1;
+        return route.fulfill({ json: { job_id: 'job-1', request_id: 'attempt-1', duration_ms: 5, ...job } });
+      });
+      await open(page, 'home');
+      const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+      await card.getByRole('button', { name: 'Confirm & Import' }).click();
+      await expect(card).toContainText(
+        'This model belongs to another Meshy account. Connect the meshy.ai account that sent it and the import continues on its own.',
+      );
+      await expect(card).toContainText('Waiting for a Meshy account…');
+      await expect(card.getByRole('button', { name: 'Cancel import' })).toBeEnabled();
+      await expect(card.getByRole('button', { name: 'Importing…' })).toBeDisabled();
+      await shot(page, 'pending-import-awaiting-account-en');
+
+      await card.getByRole('button', { name: 'Connect account' }).click();
+      expect(calls.login).toEqual([{ region: 'global' }]);
+      // The gateway goes on with the same job once the new sign-in is in.
+      auth = signedIn('global', 2);
+      const before = polls;
+      await expect.poll(() => polls).toBeGreaterThan(before);
+      job = { status: 'running', stage: 'importing' };
+      await expect(card).not.toContainText('Waiting for a Meshy account');
+      job = { status: 'ok' };
+      await expect(card).toHaveCount(0);
+      expect(calls.imports).toHaveLength(1);
+      expect(calls.dismissed).toBe(1);
+    });
+
+    test('an import waiting for an account can be cancelled, and confirming again is a new import', async ({ page }) => {
+      const calls = await linkWaiting(page, { auth: () => signedOut });
+      let job: Record<string, unknown> = { status: 'running', stage: 'awaiting_account', account_issue: 'account_not_linked' };
+      const cancels: string[] = [];
+      await page.route('**/admin/api/imports/jobs/*', (route) =>
+        route.fulfill({ json: { job_id: 'job-1', request_id: 'attempt-1', duration_ms: 5, ...job } }));
+      await page.route('**/admin/api/imports/jobs/*/cancel', (route) => {
+        cancels.push(route.request().method());
+        job = { status: 'error', stage: 'awaiting_account', code: 'cancelled', retryable: true, message: 'Cancelled by the user' };
+        return route.fulfill({ json: { job_id: 'job-1', request_id: 'attempt-1', duration_ms: 5, ...job } });
+      });
+      await open(page, 'home');
+      const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+      const confirm = card.getByRole('button', { name: 'Confirm & Import' });
+      await confirm.click();
+      await expect(card).toContainText('Waiting for a Meshy account. Connect your meshy.ai account and the import continues on its own.');
+      await expect(card.getByRole('button', { name: 'Connect account' })).toBeEnabled();
+
+      await card.getByRole('button', { name: 'Cancel import' }).click();
+      await expect(confirm).toBeEnabled();
+      expect(cancels).toEqual(['POST']);
+      await expect(card).not.toContainText('Cancelled by the user');
+      await expect(card).not.toContainText('Waiting for a Meshy account');
+
+      job = { status: 'ok' };
+      await confirm.click();
+      await expect(card).toHaveCount(0);
+      expect(calls.imports.map((body) => body.request_id)).toEqual(['attempt-1', 'attempt-2']);
+    });
+
+    test('a reloaded page follows an import that waits for an account, and its cancel stops the import', async ({ page }) => {
+      const calls = await linkWaiting(page, { auth: () => signedOut });
+      // The gateway lists the job the link's current attempt started.
+      await page.route('**/admin/api/pending-imports', (route) =>
+        route.fulfill({
+          json: {
+            ok: true,
+            items: [{
+              id: 'pend-1', request_id: 'link-req', dcc_type: 'blender', region: 'global', format: 'fbx',
+              name: 'Crate', created_at_unix: 1, expires_at_unix: 4102444800, status: 'pending', job_id: 'job-1',
+            }],
+          },
+        }));
+      let job: Record<string, unknown> = { status: 'running', stage: 'awaiting_account', account_issue: 'account_not_linked' };
+      const cancels: string[] = [];
+      await page.route('**/admin/api/imports/jobs/*', (route) =>
+        route.fulfill({ json: { job_id: 'job-1', request_id: 'attempt-1', duration_ms: 5, ...job } }));
+      await page.route('**/admin/api/imports/jobs/job-1/cancel', (route) => {
+        cancels.push(route.request().method());
+        job = { status: 'error', stage: 'awaiting_account', code: 'cancelled', retryable: true, message: 'Cancelled by the user' };
+        return route.fulfill({ json: { job_id: 'job-1', request_id: 'attempt-1', duration_ms: 5, ...job } });
+      });
+      await open(page, 'home');
+      const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+      await expect(card).toContainText('Waiting for a Meshy account');
+      // Only the job's own cancel ends the wait: closing the card would leave
+      // the import to go on at the next sign-in.
+      await expect(card.getByRole('button', { name: 'Cancel', exact: true })).toBeDisabled();
+
+      await card.getByRole('button', { name: 'Cancel import' }).click();
+      await expect(card.getByRole('button', { name: 'Confirm & Import' })).toBeEnabled();
+      expect(cancels).toEqual(['POST']);
+      expect(calls.dismissed).toBe(0);
+      expect(calls.confirm).toBe(0);
+      expect(calls.imports).toHaveLength(0);
+    });
+
+    test('an open card follows an import another window started, and its cancel stops the import', async ({ page }) => {
+      const calls = await linkWaiting(page, { auth: () => signedOut });
+      // Another window confirms the link: the next list names its job.
+      let listedJob: string | undefined;
+      await page.route('**/admin/api/pending-imports', (route) =>
+        route.fulfill({
+          json: {
+            ok: true,
+            items: [{
+              id: 'pend-1', request_id: 'link-req', dcc_type: 'blender', region: 'global', format: 'fbx',
+              name: 'Crate', created_at_unix: 1, expires_at_unix: 4102444800, status: 'pending', job_id: listedJob,
+            }],
+          },
+        }));
+      let job: Record<string, unknown> = { status: 'running', stage: 'awaiting_account', account_issue: 'account_not_linked' };
+      const cancels: string[] = [];
+      await page.route('**/admin/api/imports/jobs/*', (route) =>
+        route.fulfill({ json: { job_id: 'job-1', request_id: 'attempt-1', duration_ms: 5, ...job } }));
+      await page.route('**/admin/api/imports/jobs/job-1/cancel', (route) => {
+        cancels.push(route.request().method());
+        job = { status: 'error', stage: 'awaiting_account', code: 'cancelled', retryable: true, message: 'Cancelled by the user' };
+        return route.fulfill({ json: { job_id: 'job-1', request_id: 'attempt-1', duration_ms: 5, ...job } });
+      });
+      await open(page, 'home');
+      const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+      await expect(card.getByRole('button', { name: 'Confirm & Import' })).toBeEnabled();
+
+      listedJob = 'job-1';
+      await expect(card).toContainText('Waiting for a Meshy account', { timeout: 10_000 });
+      await expect(card.getByRole('button', { name: 'Cancel', exact: true })).toBeDisabled();
+      await card.getByRole('button', { name: 'Cancel import' }).click();
+      await expect(card.getByRole('button', { name: 'Confirm & Import' })).toBeEnabled();
+      expect(cancels).toEqual(['POST']);
+      expect(calls.dismissed).toBe(0);
+      expect(calls.confirm).toBe(0);
+      expect(calls.imports).toHaveLength(0);
+    });
+
+    test('a card that leaves the page stops following its import, and follows it again on return', async ({ page }) => {
+      const calls = await linkWaiting(page, { auth: () => signedOut });
+      await page.addInitScript(() => localStorage.setItem('meshy-dcc-ui-developer', '1'));
+      await page.route('**/admin/api/pending-imports', (route) =>
+        route.fulfill({
+          json: {
+            ok: true,
+            items: calls.dismissed
+              ? []
+              : [{
+                  id: 'pend-1', request_id: 'link-req', dcc_type: 'blender', region: 'global', format: 'fbx',
+                  name: 'Crate', created_at_unix: 1, expires_at_unix: 4102444800, status: 'pending', job_id: 'job-1',
+                }],
+          },
+        }));
+      let job: Record<string, unknown> = { status: 'running', stage: 'awaiting_account', account_issue: 'account_not_linked' };
+      let polls = 0;
+      await page.route('**/admin/api/imports/jobs/job-1', (route) => {
+        polls += 1;
+        return route.fulfill({ json: { job_id: 'job-1', request_id: 'attempt-1', duration_ms: 5, ...job } });
+      });
+      await open(page, 'home');
+      const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+      await expect(card).toContainText('Waiting for a Meshy account');
+
+      // A developer page has no cards: nothing polls the job meanwhile.
+      const nav = page.locator('.pd-sidebar');
+      await nav.getByRole('button', { name: 'Developer' }).click();
+      await nav.getByRole('button', { name: 'Logs', exact: true }).click();
+      await expect(card).toHaveCount(0);
+      const away = polls;
+      await page.waitForTimeout(2_500);
+      expect(polls - away).toBeLessThanOrEqual(1);
+
+      await nav.getByRole('button', { name: 'Overview', exact: true }).click();
+      await expect(card).toContainText('Waiting for a Meshy account');
+      // One card follows the job: its end clears the link once.
+      job = { status: 'ok', stage: 'completed' };
+      await expect(card).toHaveCount(0);
+      await page.waitForTimeout(1_500);
+      expect(calls.dismissed).toBe(1);
+    });
+
+    test('a card that follows a newer attempt ignores how the older one ends', async ({ page }) => {
+      const calls = await linkWaiting(page, { auth: () => signedOut });
+      let listedJob = 'job-1';
+      await page.route('**/admin/api/pending-imports', (route) =>
+        route.fulfill({
+          json: {
+            ok: true,
+            items: [{
+              id: 'pend-1', request_id: 'link-req', dcc_type: 'blender', region: 'global', format: 'fbx',
+              name: 'Crate', created_at_unix: 1, expires_at_unix: 4102444800, status: 'pending', job_id: listedJob,
+            }],
+          },
+        }));
+      // The first job's last poll gets its answer only after the card
+      // follows the newer job, which waits for a decision.
+      let holdFirst = false;
+      const held: Route[] = [];
+      await page.route('**/admin/api/imports/jobs/job-1', (route) => {
+        if (holdFirst) {
+          held.push(route);
+          return;
+        }
+        return route.fulfill({
+          json: { job_id: 'job-1', request_id: 'attempt-1', status: 'running', stage: 'awaiting_account', account_issue: 'account_not_linked', duration_ms: 5 },
+        });
+      });
+      await page.route('**/admin/api/imports/jobs/job-2', (route) =>
+        route.fulfill({
+          json: {
+            job_id: 'job-2', request_id: 'attempt-2', status: 'needs_action', stage: 'awaiting_resolution', duration_ms: 5,
+            code: 'project_open', message: 'A project is open.', details: { dirty: true, allowed_policies: ['import_resource'] },
+          },
+        }));
+      await open(page, 'home');
+      const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+      await expect(card).toContainText('Waiting for a Meshy account');
+
+      holdFirst = true;
+      await expect.poll(() => held.length).toBeGreaterThan(0);
+      listedJob = 'job-2';
+      const decide = card.locator('.pd-pending-alert').getByRole('button', { name: 'Import as Resource' });
+      await expect(decide).toBeVisible({ timeout: 10_000 });
+
+      for (const route of held.splice(0)) {
+        await route.fulfill({
+          json: { job_id: 'job-1', request_id: 'attempt-1', status: 'error', stage: 'awaiting_account', code: 'cancelled', retryable: true, message: 'Cancelled by the user', duration_ms: 5 },
+        });
+      }
+      await page.waitForTimeout(1_500);
+      await expect(decide).toBeVisible();
+      await expect(card).toContainText('A project is open.');
+      expect(calls.confirm).toBe(0);
+      expect(calls.imports).toHaveLength(0);
+    });
+
+    test('an import that ends while another window runs a newer attempt still says it imported', async ({ page }) => {
+      const calls = await linkWaiting(page, { auth: () => signedIn('global') });
+      // The newer attempt keeps the link: the gateway refuses to dismiss it.
+      await page.route('**/admin/api/pending-imports/pend-1/dismiss', (route) =>
+        route.fulfill({ status: 409, json: { ok: false, error: 'import_running', message: 'the link’s import is still running' } }));
+      await open(page, 'home');
+      const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+      await card.getByRole('button', { name: 'Confirm & Import' }).click();
+      await expect(card).toContainText('Imported “Crate” into Blender');
+      await expect(card).not.toContainText('still running');
+      expect(calls.imports).toHaveLength(1);
+    });
+
+    test('a cancel that fails keeps the card waiting and follows the job to its end', async ({ page }) => {
+      const calls = await linkWaiting(page, { auth: () => signedOut });
+      let job: Record<string, unknown> = { status: 'running', stage: 'awaiting_account', account_issue: 'account_not_linked' };
+      const cancels: string[] = [];
+      await page.route('**/admin/api/imports/jobs/*', (route) =>
+        route.fulfill({ json: { job_id: 'job-1', request_id: 'attempt-1', duration_ms: 5, ...job } }));
+      await page.route('**/admin/api/imports/jobs/*/cancel', (route) => {
+        cancels.push(route.request().method());
+        return route.fulfill({
+          status: 500,
+          json: { status: 'error', code: 'internal_error', message: 'the gateway stumbled', retryable: true },
+        });
+      });
+      await open(page, 'home');
+      const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+      const confirm = card.getByRole('button', { name: 'Confirm & Import' });
+      await confirm.click();
+      await expect(card).toContainText('Waiting for a Meshy account');
+
+      await card.getByRole('button', { name: 'Cancel import' }).click();
+      await expect(card).toContainText('Could not cancel the import. It is still waiting; try again.');
+      expect(cancels).toEqual(['POST']);
+      // The card still follows the job: nothing lets the user confirm a
+      // second import meanwhile, also across the polls that follow.
+      const importing = card.getByRole('button', { name: 'Importing…' });
+      for (let poll = 0; poll < 3; poll += 1) {
+        expect(await confirm.count()).toBe(0);
+        expect(await importing.isDisabled()).toBe(true);
+        expect(await card.getByRole('button', { name: 'Cancel', exact: true }).isDisabled()).toBe(true);
+        expect(await card.getByRole('button', { name: 'Cancel import' }).isVisible()).toBe(true);
+        await page.waitForTimeout(400);
+      }
+      await expect(card).toContainText('Waiting for a Meshy account');
+      await expect(card).not.toContainText('the gateway stumbled');
+
+      job = { status: 'ok' };
+      await expect(card).toHaveCount(0);
+      expect(calls.imports).toHaveLength(1);
+      expect(calls.confirm).toBe(1);
+    });
+
+    test('a cancel that gets no answer while the import waits for minutes never lets it be confirmed again', async ({ page }) => {
+      const calls = await linkWaiting(page, { auth: () => signedOut });
+      let job: Record<string, unknown> = { status: 'running', stage: 'awaiting_account', account_issue: 'account_not_linked' };
+      const cancels: string[] = [];
+      await page.route('**/admin/api/imports/jobs/*', (route) =>
+        route.fulfill({ json: { job_id: 'job-1', request_id: 'attempt-1', duration_ms: 5, ...job } }));
+      await page.route('**/admin/api/imports/jobs/*/cancel', (route) => {
+        cancels.push(route.request().method());
+        return route.abort('failed');
+      });
+      await page.clock.install();
+      await open(page, 'home');
+      const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+      const confirm = card.getByRole('button', { name: 'Confirm & Import' });
+      await confirm.click();
+      await expect(card).toContainText('Waiting for a Meshy account');
+      await card.getByRole('button', { name: 'Cancel import' }).click();
+      await expect(card).toContainText('Could not cancel the import. It is still waiting; try again.');
+
+      // Eight minutes pass, well past the three the page once waited for a
+      // job: the card follows the job and offers no second import.
+      for (let step = 0; step < 2; step += 1) {
+        await page.clock.fastForward('04:00');
+        await page.waitForTimeout(1_500);
+      }
+      await expect(card).toContainText('Waiting for a Meshy account');
+      await expect(card).not.toContainText('Timed out');
+      await expect(confirm).toHaveCount(0);
+      await expect(card.getByRole('button', { name: 'Importing…' })).toBeDisabled();
+      await expect(card.getByRole('button', { name: 'Cancel', exact: true })).toBeDisabled();
+
+      job = { status: 'running', stage: 'importing' };
+      await expect(card).not.toContainText('Waiting for a Meshy account');
+      await expect(card.getByRole('button', { name: 'Cancel import' })).toHaveCount(0);
+      job = { status: 'ok' };
+      await expect(card).toHaveCount(0);
+      expect(calls.imports).toHaveLength(1);
+      expect(calls.confirm).toBe(1);
+      expect(cancels).toEqual(['POST']);
+    });
+
+    test('a cancel that comes after the import started follows the import to its end', async ({ page }) => {
+      const calls = await linkWaiting(page, { auth: () => signedOut });
+      let job: Record<string, unknown> = { status: 'running', stage: 'awaiting_account', account_issue: 'account_not_linked' };
+      const cancels: string[] = [];
+      await page.route('**/admin/api/imports/jobs/*', (route) =>
+        route.fulfill({ json: { job_id: 'job-1', request_id: 'attempt-1', duration_ms: 5, ...job } }));
+      await page.route('**/admin/api/imports/jobs/*/cancel', (route) => {
+        cancels.push(route.request().method());
+        job = { status: 'running', stage: 'importing' };
+        return route.fulfill({
+          status: 409,
+          json: { status: 'error', code: 'job_not_cancellable', message: 'the import has started', retryable: false },
+        });
+      });
+      await open(page, 'home');
+      const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+      await card.getByRole('button', { name: 'Confirm & Import' }).click();
+      await expect(card).toContainText('Waiting for a Meshy account');
+
+      await card.getByRole('button', { name: 'Cancel import' }).click();
+      await expect(card).not.toContainText('Waiting for a Meshy account');
+      await expect(card.getByRole('button', { name: 'Cancel import' })).toHaveCount(0);
+      expect(cancels).toEqual(['POST']);
+
+      job = { status: 'ok' };
+      await expect(card).toHaveCount(0);
+      expect(calls.imports).toHaveLength(1);
+    });
+
+    test('a cancel answered only after the import ended leaves the card showing how it ended', async ({ page }) => {
+      const calls = await linkWaiting(page, { auth: () => signedOut });
+      let job: Record<string, unknown> = { status: 'running', stage: 'awaiting_account', account_issue: 'account_not_linked' };
+      let answerCancel = () => {};
+      const cancelAnswered = new Promise<void>((resolve) => {
+        answerCancel = resolve;
+      });
+      await page.route('**/admin/api/imports/jobs/*', (route) =>
+        route.fulfill({ json: { job_id: 'job-1', request_id: 'attempt-1', duration_ms: 5, ...job } }));
+      await page.route('**/admin/api/imports/jobs/*/cancel', async (route) => {
+        // The import starts, and fails, before the gateway's answer arrives.
+        job = {
+          status: 'error',
+          stage: 'importing',
+          code: 'import_failed',
+          message: 'Blender could not read the file.',
+          retryable: false,
+        };
+        await cancelAnswered;
+        return route.fulfill({
+          status: 409,
+          json: { status: 'error', code: 'job_not_cancellable', message: 'the import has started', retryable: false },
+        });
+      });
+      await open(page, 'home');
+      const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+      await card.getByRole('button', { name: 'Confirm & Import' }).click();
+      await expect(card).toContainText('Waiting for a Meshy account');
+
+      await card.getByRole('button', { name: 'Cancel import' }).click();
+      await expect(card).toContainText('Blender could not read the file.');
+      const answered = page.waitForResponse((response) => response.url().endsWith('/cancel'));
+      answerCancel();
+      expect((await answered).status()).toBe(409);
+      // Nothing follows the job any more: the late answer changes nothing.
+      for (let look = 0; look < 3; look += 1) {
+        await page.waitForTimeout(300);
+        expect(await card.getByRole('button', { name: 'Importing…' }).count()).toBe(0);
+        await expect(card).toContainText('Blender could not read the file.');
+      }
+      expect(calls.imports).toHaveLength(1);
     });
 
     test('an expired ticket sends the user back to the website', async ({ page }) => {

@@ -28,6 +28,7 @@ fn signed_in(profile: &CloudProfile) -> StoredCredentials {
         updated_at: now,
         user_id: Some("user-1".to_string()),
         token_endpoint: None,
+        sign_in_id: None,
     }
 }
 

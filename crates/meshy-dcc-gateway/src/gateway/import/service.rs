@@ -10,7 +10,6 @@ use axum::http::StatusCode;
 use serde_json::Value;
 use uuid::Uuid;
 
-use meshy_dcc_cloud::LocalAccount;
 use meshy_dcc_cloud::asset::AssetFetcher;
 use meshy_dcc_cloud::import_params::is_import_ticket;
 use meshy_dcc_cloud::import_params::{
@@ -26,16 +25,16 @@ use super::catalog::{catalog_host, install_command, install_commands};
 use super::host::{GatewayImportHost, ImportHost};
 use super::installed::{dcc_key, normalize_dcc};
 use super::jobs::{
-    Admission, ImportJobStore, JobContext, JobRecord, Launches, Resolution, ResolveRefusal,
-    check_request,
+    Admission, CancelRefusal, ImportJobStore, JobContext, JobRecord, Launches, Resolution,
+    ResolveRefusal, check_request,
 };
 use super::scrub::scrub_message;
 use super::staging::spawn_staging_sweeper;
 use super::targets::discover_targets;
 use super::types::{
     AssetSource, CandidateInstance, ConflictPolicy, IMPORT_PROTOCOL_VERSION,
-    ImportAcceptedResponse, ImportErrorResponse, ImportTarget, ImportTicket, JobStatusResponse,
-    TargetsResponse, ValidatedImportRequest,
+    ImportAcceptedResponse, ImportErrorResponse, ImportTarget, ImportTicket, JobStatus,
+    JobStatusResponse, TargetsResponse, ValidatedImportRequest,
 };
 
 const ALLOWED_IMPORT_KEYS: &[&str] = &[
@@ -118,11 +117,92 @@ pub enum ResolveOutcome {
     Cancelled(JobStatusResponse),
 }
 
+/// How long a request a link's confirmation handed to a page counts as an
+/// import that may still start, when the page does not submit it. The page
+/// submits it at once, and admitting an import takes a few seconds at most.
+pub(crate) const SUBMIT_HOLD: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Requests handed to a page to submit (see
+/// [`ImportService::expect_submission`]), by request ID.
+#[derive(Clone, Default)]
+struct HandedOut(Arc<Mutex<HashMap<String, Handout>>>);
+
+struct Handout {
+    /// Hand-outs no submission has taken up yet.
+    expected: usize,
+    /// Submissions under way.
+    submitting: usize,
+    /// When the hand-outs not taken up lapse.
+    until: tokio::time::Instant,
+}
+
+impl Handout {
+    fn holds(&self, now: tokio::time::Instant) -> bool {
+        self.submitting > 0 || (self.expected > 0 && self.until > now)
+    }
+}
+
+impl HandedOut {
+    fn expect(&self, request_id: &str) {
+        let now = tokio::time::Instant::now();
+        let mut handed = self.0.lock();
+        handed.retain(|_, handout| handout.holds(now));
+        let handout = handed.entry(request_id.to_string()).or_insert(Handout {
+            expected: 0,
+            submitting: 0,
+            until: now,
+        });
+        handout.expected += 1;
+        handout.until = now + SUBMIT_HOLD;
+    }
+
+    /// Take up a hand-out of `request_id`, if it has one, until the
+    /// returned guard drops.
+    fn submit(&self, request_id: &str) -> Option<Submission> {
+        let mut handed = self.0.lock();
+        let handout = handed.get_mut(request_id)?;
+        handout.expected = handout.expected.saturating_sub(1);
+        handout.submitting += 1;
+        Some(Submission {
+            handed: self.clone(),
+            request_id: request_id.to_string(),
+        })
+    }
+
+    fn holds(&self, request_id: &str) -> bool {
+        let now = tokio::time::Instant::now();
+        self.0
+            .lock()
+            .get(request_id)
+            .is_some_and(|handout| handout.holds(now))
+    }
+}
+
+/// A submission of a handed-out request, until it has its job or was
+/// refused.
+struct Submission {
+    handed: HandedOut,
+    request_id: String,
+}
+
+impl Drop for Submission {
+    fn drop(&mut self) {
+        let now = tokio::time::Instant::now();
+        let mut handed = self.handed.0.lock();
+        if let Some(handout) = handed.get_mut(&self.request_id) {
+            handout.submitting = handout.submitting.saturating_sub(1);
+            if !handout.holds(now) {
+                handed.remove(&self.request_id);
+            }
+        }
+    }
+}
+
 /// Imports a Meshy CDN asset into one exact live DCC instance, as a tracked
 /// job. Clones share the same jobs.
 ///
 /// The asset comes from an import ticket, which the job redeems with the
-/// local Meshy account (so a ticket import needs one), or from a URL where
+/// local Meshy account (waiting for one when it cannot), or from a URL where
 /// the service accepts URLs.
 #[derive(Clone)]
 pub struct ImportService {
@@ -134,6 +214,7 @@ pub struct ImportService {
     redeemer: Option<Arc<dyn TicketRedeemer>>,
     accept_urls: bool,
     expect_tickets: bool,
+    handed_out: HandedOut,
 }
 
 /// The launches shared by the import services of the gateway whose registry
@@ -164,6 +245,7 @@ impl ImportService {
             redeemer: None,
             accept_urls: true,
             expect_tickets: false,
+            handed_out: HandedOut::default(),
         }
     }
 
@@ -183,9 +265,9 @@ impl ImportService {
         service
     }
 
-    /// Redeem import tickets with `redeemer` (and check its account before
-    /// accepting one). Without a redeemer every ticket import is refused as
-    /// `account_not_linked`.
+    /// Redeem import tickets with `redeemer`, and wait for its sign-in when
+    /// it has none that redeems the ticket. Without a redeemer a ticket job
+    /// ends with `internal_error`.
     #[must_use]
     pub fn with_ticket_redeemer(mut self, redeemer: Arc<dyn TicketRedeemer>) -> Self {
         self.redeemer = Some(redeemer);
@@ -225,6 +307,11 @@ impl ImportService {
     #[cfg(test)]
     pub(crate) fn jobs(&self) -> &ImportJobStore {
         &self.jobs
+    }
+
+    #[cfg(test)]
+    pub(crate) fn job_context(&self) -> JobContext {
+        self.context()
     }
 
     /// Whether an accepted import is still running or waiting for the user.
@@ -268,16 +355,19 @@ impl ImportService {
     ///
     /// # Errors
     ///
-    /// The request is invalid, reuses a request ID for another request, sends
-    /// a ticket while no Meshy account is connected, names no single live
-    /// instance that can import it, or needs the user to start or confirm
-    /// the host first.
+    /// The request is invalid, reuses a request ID for another request, names
+    /// no single live instance that can import it, or needs the user to
+    /// start or confirm the host first. The account is not checked here: a
+    /// ticket job waits for one when it redeems the ticket.
     pub async fn submit(
         &self,
         raw: &Value,
         surface: &str,
     ) -> Result<ImportAcceptedResponse, ImportRejection> {
         let (validated, client_request_id) = self.validate_import_payload(raw, surface)?;
+        // A request handed to the page counts as an import that may start
+        // until this submission ends: by then it has its job, or none.
+        let _submission = self.handed_out.submit(&validated.request_id);
 
         if client_request_id && let Some(existing) = self.jobs.by_request(&validated.request_id) {
             let candidate = JobRecord::running(&validated, "downloading");
@@ -285,12 +375,6 @@ impl ImportService {
                 return Err(request_id_conflict());
             }
             return Ok(existing.accepted());
-        }
-
-        // A ticket is worth nothing without the account to redeem it with.
-        // Local credentials only: whose ticket it is, Meshy decides.
-        if matches!(validated.source, AssetSource::Ticket(_)) {
-            self.check_account()?;
         }
 
         // However the request and the connector spell the DCC type.
@@ -337,6 +421,35 @@ impl ImportService {
                 err.candidates = Some(matching.iter().map(CandidateInstance::from).collect());
                 Err(ImportRejection::new(StatusCode::CONFLICT, err))
             }
+        }
+    }
+
+    /// Expect a page to submit `request_id` soon: a link's confirmation
+    /// handed the page that request. Until the page's submission of it ends,
+    /// or [`SUBMIT_HOLD`] passes without one, [`Self::import_unsettled`]
+    /// counts it as an import that may still start.
+    pub fn expect_submission(&self, request_id: &str) {
+        self.handed_out.expect(request_id);
+    }
+
+    /// Whether the import of `request_id` has not ended: its job runs or
+    /// waits for the user, or it has no job yet and a page it was handed to
+    /// may still submit it (see [`Self::expect_submission`]).
+    #[must_use]
+    pub fn import_unsettled(&self, request_id: &str) -> bool {
+        self.import_unsettled_around(request_id, || {})
+    }
+
+    /// [`Self::import_unsettled`], running `meanwhile` between its two
+    /// reads, where a test lets a submission admit its job.
+    fn import_unsettled_around(&self, request_id: &str, meanwhile: impl FnOnce()) -> bool {
+        // The hand-out first: a submission records its job before it lets
+        // the hand-out go, so this order sees one of them.
+        let handed_out = self.handed_out.holds(request_id);
+        meanwhile();
+        match self.jobs.by_request(request_id) {
+            Some(job) => matches!(job.status, JobStatus::Running | JobStatus::NeedsAction),
+            None => handed_out,
         }
     }
 
@@ -431,22 +544,25 @@ impl ImportService {
         }
     }
 
-    fn check_account(&self) -> Result<(), ImportRejection> {
-        let account = self
-            .redeemer
-            .as_ref()
-            .map_or(LocalAccount::SignedOut, |redeemer| redeemer.local_account());
-        match account {
-            LocalAccount::SignedIn { .. } => Ok(()),
-            LocalAccount::SignedOut => Err(ImportRejection::conflict(
-                "account_not_linked",
-                "Meshy DCC is not connected to a Meshy account; connect it and send again",
-            )),
-            LocalAccount::ReauthRequired { .. } => Err(ImportRejection::conflict(
-                "account_reauth_required",
-                "the Meshy account sign-in of Meshy DCC is no longer valid; connect the account again",
-            )),
-        }
+    /// Cancel job `job_id` before its import call starts: it ends with
+    /// `cancelled` in the stage it was in, stops waiting, asking Meshy and
+    /// downloading, removes its staged files and drops its ticket. A host it
+    /// is starting keeps starting. A job that has ended is returned as it
+    /// is.
+    ///
+    /// # Errors
+    ///
+    /// No job with that ID is known (`job_not_found`), or its import call
+    /// has started (`job_not_cancellable`).
+    pub fn cancel(&self, job_id: &str) -> Result<JobStatusResponse, ImportRejection> {
+        self.jobs.cancel(job_id).map_err(|refusal| match refusal {
+            CancelRefusal::NotFound => ImportRejection::job_not_found(job_id),
+            CancelRefusal::ImportStarted => ImportRejection::conflict(
+                "job_not_cancellable",
+                "the import has started in the application and cannot be cancelled",
+            )
+            .named_job(job_id),
+        })
     }
 
     /// Add `record` as a new job and start `start` on it, or return the job
@@ -782,6 +898,46 @@ fn bad_request(code: &str, message: impl Into<String>) -> ImportRejection {
 
 fn gateway_ui_url(port: u16) -> Option<String> {
     (port != 0).then(|| format!("http://127.0.0.1:{port}/admin"))
+}
+
+#[cfg(test)]
+mod hand_out_tests {
+    use super::*;
+    use crate::gateway::import::jobs::Admission;
+
+    /// A submission records its job before it lets the hand-out go, so a
+    /// check that a submission's admission overtakes still sees one of them.
+    #[test]
+    fn an_import_admitted_during_a_check_is_still_unsettled() {
+        let dir = tempfile::tempdir().unwrap();
+        let gs = crate::gateway::import::testing::gateway_state(dir.path());
+        let service = ImportService::for_gateway(&gs);
+        let request = ValidatedImportRequest {
+            request_id: "attempt-1".into(),
+            dcc_type: "blender".into(),
+            instance_id: None,
+            source: AssetSource::Ticket(ImportTicket::new(
+                "mdt_BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSY".into(),
+            )),
+            name: None,
+            animation: None,
+            conflict_policy: ConflictPolicy::default(),
+            auto_launch_confirmed: false,
+        };
+        service.expect_submission(&request.request_id);
+        let submission = service.handed_out.submit(&request.request_id);
+        assert!(submission.is_some());
+
+        let unsettled = service.import_unsettled_around(&request.request_id, || {
+            let admitted = service
+                .jobs
+                .admit(JobRecord::running(&request, "downloading"));
+            assert!(matches!(admitted, Admission::Inserted(_)));
+            drop(submission);
+        });
+        assert!(unsettled);
+        assert!(service.import_unsettled(&request.request_id));
+    }
 }
 
 #[cfg(test)]

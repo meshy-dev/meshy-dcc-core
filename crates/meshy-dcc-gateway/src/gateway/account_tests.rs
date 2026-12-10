@@ -65,6 +65,7 @@ fn credentials(region: Region, user_id: Option<&str>) -> StoredCredentials {
         updated_at: 1,
         user_id: user_id.map(str::to_string),
         token_endpoint: None,
+        sign_in_id: None,
     }
 }
 

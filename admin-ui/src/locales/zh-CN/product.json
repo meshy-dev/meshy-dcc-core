@@ -353,6 +353,7 @@
   "pendingImport.stage.preparing": "正在准备导入…",
   "pendingImport.stage.importing": "正在导入到 DCC…",
   "pendingImport.stage.meshyPreparing": "Meshy 正在准备文件…",
+  "pendingImport.stage.awaitingAccount": "正在等待 Meshy 账号…",
   "pendingImport.imported": "已将“{asset}”导入到 {app}",
   "pendingImport.failed": "导入未完成。",
   "pendingImport.checkScene": "资产可能已经导入了 {app}。再次导入前请先检查场景。",
@@ -368,6 +369,11 @@
   "pendingImport.account.connect": "连接账号",
   "pendingImport.account.reconnect": "重新连接",
   "pendingImport.account.linkFailed": "登录没有完成。请重新连接后再继续。",
+  "pendingImport.awaiting.notLinked": "正在等待 Meshy 账号。连接你的 {site} 账号后，导入会自动继续。",
+  "pendingImport.awaiting.reauth": "Meshy 账号登录已失效。重新连接你的 {site} 账号后，导入会自动继续。",
+  "pendingImport.awaiting.mismatch": "这个模型属于另一个 Meshy 账号。连接发送它的 {site} 账号后，导入会自动继续。",
+  "pendingImport.awaiting.cancel": "取消导入",
+  "pendingImport.awaiting.cancelFailed": "未能取消导入，导入仍在等待。请再试一次。",
   "pendingImport.ticketExpired": "这个链接已过期，请回到 {site} 重新发送。",
   "pendingImport.timeLimit": "请在 15 分钟内完成连接并确认。"
 }

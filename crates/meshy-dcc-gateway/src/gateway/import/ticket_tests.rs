@@ -1,7 +1,6 @@
-//! Imports by ticket: validation, the account check and its place in the
-//! order of checks, idempotency by ticket, the redeem in the job (the
-//! formats it sends, the format and animation it answers with) and how its
-//! failures end the job.
+//! Imports by ticket: validation, no account check when one is submitted,
+//! idempotency by ticket, the redeem in the job (the formats it sends, the
+//! format and animation it answers with) and how its failures end the job.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -17,9 +16,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 
 use meshy_dcc_cloud::redeem::{DownloadRefusal, REDEEM_PATH, RedeemFailure};
-use meshy_dcc_cloud::{
-    LocalAccount, OAUTH_CLIENT_ID, RedeemUrl, Region, StoredCredentials, TokenStore,
-};
+use meshy_dcc_cloud::{OAUTH_CLIENT_ID, RedeemUrl, Region, SignIn, StoredCredentials, TokenStore};
 
 use crate::gateway::account::{AccountConfig, GatewayAccount};
 
@@ -222,32 +219,57 @@ async fn ticket_and_url_rules() {
     assert_eq!(error["code"], "missing_ticket");
 }
 
-/// The account is checked after the idempotency lookup and before an
-/// instance is picked, from local credentials only.
+/// Submitting a ticket does not check the account: the instance is picked
+/// as for any import, and the job waits for an account when it redeems.
 #[tokio::test]
-async fn a_ticket_needs_a_connected_account_before_an_instance_is_picked() {
+async fn submitting_a_ticket_does_not_check_the_account() {
     let s = setup().await;
-    // Two live Houdini instances: picking one would be `ambiguous_instance`,
-    // and nothing is installed for `maxwell`.
-    for dcc in ["houdini", "maxwell", "blender"] {
-        for (account, code) in [
-            (LocalAccount::SignedOut, "account_not_linked"),
-            (
-                LocalAccount::ReauthRequired {
-                    region: meshy_dcc_cloud::Region::Cn,
-                },
-                "account_reauth_required",
-            ),
-        ] {
-            s.redeemer.set_account(account);
-            let (status, error) = s
-                .import(json!({"dcc_type": dcc, "ticket": ticket(2), "format": "glb"}))
-                .await;
-            assert_eq!(status, 409, "{dcc} {error}");
-            assert_eq!(error["code"], code, "{dcc}");
-            assert_eq!(error["retryable"], false);
+    for (sign_in, issue) in [
+        (SignIn::SignedOut, "account_not_linked"),
+        (SignIn::ReauthRequired, "account_reauth_required"),
+    ] {
+        s.redeemer.set_sign_in(sign_in);
+        s.redeemer
+            .answer(&ticket(2), MockAnswer::Fail(RedeemFailure::ReauthRequired));
+        // Two live Houdini instances, and nothing installed for `maxwell`.
+        let (status, error) = s
+            .import(json!({"dcc_type": "houdini", "ticket": ticket(2)}))
+            .await;
+        assert_eq!(status, 409, "{error}");
+        assert_eq!(error["code"], "ambiguous_instance");
+        let (status, error) = s
+            .import(json!({"dcc_type": "maxwell", "ticket": ticket(2)}))
+            .await;
+        assert_eq!(status, 404, "{error}");
+        assert_eq!(error["code"], "adapter_not_installed");
+
+        let (status, accepted) = s.import(blender(&ticket(2))).await;
+        assert_eq!(status, 202, "{accepted}");
+        let job_id = accepted["job_id"].as_str().unwrap();
+        let mut job = Value::Null;
+        for _ in 0..200 {
+            job = send(
+                &s.app,
+                Method::GET,
+                &format!("{PREFIX}/jobs/{job_id}"),
+                None,
+            )
+            .await
+            .1;
+            if job["stage"] == "awaiting_account" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        assert_eq!(job["status"], "running", "{job}");
+        assert_eq!(job["account_issue"], issue, "{job}");
+        assert_eq!(
+            s.service.cancel(job_id).unwrap().code.as_deref(),
+            Some("cancelled")
+        );
     }
+    // Neither without credentials nor with a sign-in to renew was Meshy
+    // asked.
     assert!(s.redeemer.redeemed().is_empty());
 
     // A URL import needs no account.
@@ -256,18 +278,20 @@ async fn a_ticket_needs_a_connected_account_before_an_instance_is_picked() {
         .await;
     assert_eq!(status, 202, "{accepted}");
 
-    // No redeemer at all: no account.
+    // A service that cannot redeem tickets takes the import, and its job
+    // ends.
     let bare = s.fx.import_service(&gateway_state(s._dir.path()));
     let app = Router::new().nest(PREFIX, import_routes(bare, PREFIX, None));
-    let (status, error) = send(
+    let (status, accepted) = send(
         &app,
         Method::POST,
         &format!("{PREFIX}/import"),
         Some(&blender(&ticket(3))),
     )
     .await;
-    assert_eq!(status, 409);
-    assert_eq!(error["code"], "account_not_linked");
+    assert_eq!(status, 202, "{accepted}");
+    let job = settled(&app, accepted["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["code"], "internal_error", "{job}");
 }
 
 #[tokio::test]
@@ -280,7 +304,7 @@ async fn idempotency_compares_the_ticket_before_the_account() {
     assert_eq!(status, 202, "{accepted}");
 
     // The same request again finds its job, even once the account is gone.
-    s.redeemer.set_account(LocalAccount::SignedOut);
+    s.redeemer.set_sign_in(SignIn::SignedOut);
     let (status, again) = s.import(first.clone()).await;
     assert_eq!(status, 202, "{again}");
     assert_eq!(again["job_id"], accepted["job_id"]);
@@ -299,9 +323,8 @@ async fn idempotency_compares_the_ticket_before_the_account() {
 #[tokio::test(start_paused = true)]
 async fn every_redeem_failure_ends_the_job_with_its_code() {
     let s = setup().await;
+    // Account failures wait for a sign-in instead (`account_wait_tests`).
     for (n, failure) in [
-        RedeemFailure::ReauthRequired,
-        RedeemFailure::AccountMismatch,
         RedeemFailure::TicketExpired,
         RedeemFailure::Unavailable,
         RedeemFailure::Internal,
@@ -734,6 +757,7 @@ fn signed_in_account(
             updated_at: now,
             user_id: Some("user-1".to_string()),
             token_endpoint: None,
+            sign_in_id: None,
         })
         .unwrap();
     GatewayAccount::new(AccountConfig {

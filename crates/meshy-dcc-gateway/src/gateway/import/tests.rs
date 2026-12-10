@@ -262,8 +262,9 @@ mod admin_surface {
         };
         use crate::gateway::import::jobs::{Admission, JobRecord};
         use crate::gateway::import::types::{
-            AssetSource, ImportTicket, JobStatus, ValidatedImportRequest,
+            AssetSource, ImportTicket, InstalledDccInfo, JobStatus, ValidatedImportRequest,
         };
+        use crate::gateway::import::{HostError, ImportHost, IndexedTool};
 
         const TICKET: &str = "mdt_BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSY";
         const OTHER_TICKET: &str = "mdt_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
@@ -413,6 +414,7 @@ mod admin_surface {
             // policy.
             let first = confirm(&admin, &id, body(Some("ask"), None, false)).await;
             assert!(first.get("job_id").is_none(), "{first}");
+            end(&admin, &admit(&admin, &first));
             let retry = confirm(&admin, &id, body(Some("import_resource"), None, true)).await;
             assert!(retry.get("job_id").is_none(), "{retry}");
             assert_eq!(
@@ -425,8 +427,15 @@ mod admin_surface {
             let reloaded = confirm(&admin, &id, body(Some("ask"), None, false)).await;
             assert_eq!(reloaded["job_id"], job_id.as_str(), "{reloaded}");
             assert_eq!(request_id(&reloaded), request_id(&retry));
+            // A window that still offers a new attempt (its own job ended)
+            // gets the running one: a new attempt would hide it.
+            let stale = confirm(&admin, &id, body(Some("ask"), None, true)).await;
+            assert_eq!(stale["job_id"], job_id.as_str(), "{stale}");
+            assert_eq!(request_id(&stale), request_id(&retry));
+            end(&admin, &job_id);
             let next = confirm(&admin, &id, body(Some("ask"), None, true)).await;
             assert!(next.get("job_id").is_none(), "{next}");
+            assert_ne!(request_id(&next), request_id(&retry));
         }
 
         /// A link's import never runs under the link's own request ID, so a
@@ -520,6 +529,338 @@ mod admin_surface {
             assert!(listed(&admin).await.is_empty());
         }
 
+        /// The list names the job the link's current attempt started, so a
+        /// reloaded page follows it (and cancels the job, not only the card)
+        /// without confirming again.
+        #[tokio::test]
+        async fn the_list_names_the_job_of_the_links_current_attempt() {
+            let dir = tempfile::tempdir().unwrap();
+            let admin = AdminState::new(gateway_state(dir.path()));
+            let id = enqueue(&admin, "send-96");
+            let listed_job = |list: &Value| list["items"][0].get("job_id").cloned();
+            let list = || async {
+                read(handle_pending_imports_list(State(admin.clone())).await)
+                    .await
+                    .1
+            };
+
+            assert_eq!(listed_job(&list().await), None);
+            let first = confirm(&admin, &id, body(None, None, false)).await;
+            assert_eq!(listed_job(&list().await), None);
+            let job_id = admit(&admin, &first);
+            admin.imports().jobs().update(&job_id, |job| {
+                job.stage = "awaiting_account".into();
+            });
+            assert_eq!(listed_job(&list().await), Some(json!(job_id)));
+
+            // A new attempt, once that job ended, has no job until it is
+            // submitted.
+            end(&admin, &job_id);
+            confirm(&admin, &id, body(None, None, true)).await;
+            assert_eq!(listed_job(&list().await), None);
+        }
+
+        /// A link whose import has not ended is not dismissed, so no page
+        /// hides an import that can still reach the scene: the page follows
+        /// the import and cancels it there, or decides (or cancels) a job
+        /// that waits for a decision. Dismissing never cancels a job, so a
+        /// page that clears a link after its import ended cannot stop a newer
+        /// attempt.
+        #[tokio::test]
+        async fn a_link_whose_import_runs_is_not_dismissed() {
+            let dir = tempfile::tempdir().unwrap();
+            let admin = AdminState::new(gateway_state(dir.path()));
+            let dismiss = |id: &str| {
+                let (admin, id) = (admin.clone(), id.to_string());
+                async move { read(handle_pending_imports_dismiss(State(admin), Path(id)).await).await }
+            };
+
+            let waiting = enqueue(&admin, "send-97");
+            let job_id = admit(
+                &admin,
+                &confirm(&admin, &waiting, body(None, None, false)).await,
+            );
+            admin.imports().jobs().update(&job_id, |job| {
+                job.stage = "awaiting_account".into();
+            });
+            let (status, answer) = dismiss(&waiting).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+            assert_eq!(answer["error"], "import_running", "{answer}");
+            assert_eq!(
+                admin.imports().job(&job_id).unwrap().status,
+                JobStatus::Running
+            );
+            assert_eq!(listed(&admin).await, [waiting.as_str()]);
+
+            // Once it has ended, the link is dismissed.
+            end(&admin, &job_id);
+            let (status, answer) = dismiss(&waiting).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!(
+                admin.imports().job(&job_id).unwrap().code.as_deref(),
+                Some("download_failed")
+            );
+            assert!(listed(&admin).await.is_empty());
+
+            let deciding = enqueue(&admin, "send-98");
+            let job_id = admit(
+                &admin,
+                &confirm(&admin, &deciding, body(None, None, false)).await,
+            );
+            admin.imports().jobs().update(&job_id, |job| {
+                job.status = JobStatus::NeedsAction;
+            });
+            let (status, answer) = dismiss(&deciding).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+            assert_eq!(answer["error"], "import_running", "{answer}");
+            assert_eq!(
+                admin.imports().job(&job_id).unwrap().status,
+                JobStatus::NeedsAction
+            );
+            assert_eq!(listed(&admin).await, [deciding.as_str()]);
+        }
+
+        async fn dismiss(admin: &AdminState, id: &str) -> (StatusCode, Value) {
+            read(handle_pending_imports_dismiss(State(admin.clone()), Path(id.into())).await).await
+        }
+
+        /// An [`ImportHost`] with Blender installed and not running. Finding
+        /// the live instances waits for the test (`entered`, then
+        /// `release`), and starting Blender never ends.
+        #[derive(Default)]
+        struct SlowDiscovery {
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl ImportHost for SlowDiscovery {
+            async fn live_instances(&self) -> Vec<ServiceEntry> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Vec::new()
+            }
+            fn instance_status(&self, _: &ServiceEntry) -> String {
+                unreachable!()
+            }
+            fn is_safe_target(&self, _: &ServiceEntry) -> bool {
+                unreachable!()
+            }
+            fn indexed_tools(&self, _: uuid::Uuid) -> Vec<IndexedTool> {
+                unreachable!()
+            }
+            fn installed_hosts(&self) -> Vec<InstalledDccInfo> {
+                vec![InstalledDccInfo {
+                    dcc_type: "blender".into(),
+                    display_name: "Blender".into(),
+                    adapter_version: Some("0.1.4".into()),
+                    per_project: false,
+                    can_auto_launch: true,
+                    installed: true,
+                }]
+            }
+            async fn launch_host(&self, _: &str) -> Result<Option<String>, HostError> {
+                std::future::pending().await
+            }
+            async fn load_skill(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+            async fn call_tool(
+                &self,
+                _: &ServiceEntry,
+                _: &str,
+                _: &str,
+                _: Value,
+                _: &str,
+                _: Duration,
+            ) -> Result<Value, HostError> {
+                unreachable!()
+            }
+        }
+
+        fn slow_admin(dir: &std::path::Path) -> (AdminState, Arc<SlowDiscovery>) {
+            let host = Arc::new(SlowDiscovery::default());
+            let imports = ImportService::new(host.clone(), AssetFetcher::new());
+            (
+                AdminState::new(gateway_state(dir)).with_imports(imports),
+                host,
+            )
+        }
+
+        fn starting_blender() -> ConfirmPendingImportBody {
+            ConfirmPendingImportBody {
+                auto_launch_confirmed: Some(true),
+                ..Default::default()
+            }
+        }
+
+        /// A confirmation hands the page the import to submit, and admitting
+        /// it takes a moment (finding the live instances). Until the import
+        /// has a job, or is refused, its link stays, also when another window
+        /// dismisses it meanwhile: the link then names the job, so every
+        /// page follows the import, and opening the link again finds it
+        /// instead of offering the ticket a second time.
+        #[tokio::test]
+        async fn a_link_whose_import_is_being_submitted_is_not_dismissed() {
+            let dir = tempfile::tempdir().unwrap();
+            let (admin, host) = slow_admin(dir.path());
+            let id = enqueue(&admin, "send-80");
+            let confirmed = confirm(&admin, &id, starting_blender()).await;
+            assert!(confirmed.get("job_id").is_none(), "{confirmed}");
+
+            // Before the page submits it.
+            let (status, answer) = dismiss(&admin, &id).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+            assert_eq!(answer["error"], "import_running", "{answer}");
+            assert_eq!(listed(&admin).await, [id.as_str()]);
+
+            // While the gateway admits it.
+            let submitting = tokio::spawn({
+                let imports = admin.imports().clone();
+                let request = confirmed["import_request"].clone();
+                async move { imports.submit(&request, "/admin/api/imports").await }
+            });
+            host.entered.notified().await;
+            let (status, answer) = dismiss(&admin, &id).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+            assert_eq!(answer["error"], "import_running", "{answer}");
+            assert_eq!(enqueue(&admin, "send-80"), id);
+            // A window that still offers a new attempt gets this one.
+            let stale = confirm(&admin, &id, body(None, None, true)).await;
+            assert_eq!(request_id(&stale), request_id(&confirmed));
+
+            host.release.notify_one();
+            let accepted = submitting.await.unwrap().unwrap();
+            assert_eq!(accepted.request_id, request_id(&confirmed));
+            let (_, list) = read(handle_pending_imports_list(State(admin.clone())).await).await;
+            assert_eq!(list["items"][0]["id"], id.as_str(), "{list}");
+            assert_eq!(
+                list["items"][0]["job_id"],
+                accepted.job_id.as_str(),
+                "{list}"
+            );
+            let (status, answer) = dismiss(&admin, &id).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+            assert_eq!(enqueue(&admin, "send-80"), id);
+            let again = confirm(&admin, &id, starting_blender()).await;
+            assert_eq!(again["job_id"], accepted.job_id.as_str(), "{again}");
+
+            // It ended: the link stays until dismissed, and opening it again
+            // still finds it.
+            end(&admin, &accepted.job_id);
+            assert_eq!(enqueue(&admin, "send-80"), id);
+            let (status, answer) = dismiss(&admin, &id).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert!(listed(&admin).await.is_empty());
+        }
+
+        /// A link whose window closes while its import is being submitted
+        /// stays, so the page follows the job the import gets; its ticket
+        /// starts no other import.
+        #[tokio::test]
+        async fn a_link_whose_window_closes_while_its_import_is_submitted_stays_listed() {
+            let dir = tempfile::tempdir().unwrap();
+            let (admin, host) = slow_admin(dir.path());
+            let id = enqueue(&admin, "send-83");
+            let confirmed = confirm(&admin, &id, starting_blender()).await;
+            let submitting = tokio::spawn({
+                let imports = admin.imports().clone();
+                let request = confirmed["import_request"].clone();
+                async move { imports.submit(&request, "/admin/api/imports").await }
+            });
+            host.entered.notified().await;
+            admin.pending_imports.expire(&id, 1);
+            assert_eq!(listed(&admin).await, [id.as_str()]);
+            let (status, _) = try_confirm(&admin, &id, body(None, None, true)).await;
+            assert_eq!(status, StatusCode::GONE);
+
+            host.release.notify_one();
+            let accepted = submitting.await.unwrap().unwrap();
+            assert_eq!(listed(&admin).await, [id.as_str()]);
+            let followed = confirm(&admin, &id, body(None, None, false)).await;
+            assert_eq!(followed["job_id"], accepted.job_id.as_str(), "{followed}");
+        }
+
+        /// A confirmation whose import is refused (Blender is not running and
+        /// starting it was not confirmed) holds its link no longer.
+        #[tokio::test]
+        async fn a_link_whose_import_was_refused_is_dismissed() {
+            let dir = tempfile::tempdir().unwrap();
+            let (admin, host) = slow_admin(dir.path());
+            let id = enqueue(&admin, "send-81");
+            let confirmed = confirm(&admin, &id, ConfirmPendingImportBody::default()).await;
+            host.release.notify_one();
+            let refused = admin
+                .imports()
+                .submit(&confirmed["import_request"], "/admin/api/imports")
+                .await
+                .unwrap_err();
+            assert_eq!(refused.body.code, "host_not_running");
+
+            let (status, answer) = dismiss(&admin, &id).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert!(listed(&admin).await.is_empty());
+        }
+
+        /// A confirmation whose page never submits the import (it closed, or
+        /// lost the gateway) holds its link only a short while.
+        #[tokio::test(start_paused = true)]
+        async fn a_link_whose_import_is_never_submitted_is_dismissed_after_a_while() {
+            let dir = tempfile::tempdir().unwrap();
+            let admin = AdminState::new(gateway_state(dir.path()));
+            let id = enqueue(&admin, "send-82");
+            confirm(&admin, &id, body(None, None, false)).await;
+
+            let hold = crate::gateway::import::SUBMIT_HOLD;
+            assert!(hold <= Duration::from_secs(30), "{hold:?}");
+            tokio::time::advance(hold - Duration::from_secs(1)).await;
+            let (status, answer) = dismiss(&admin, &id).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+            assert_eq!(listed(&admin).await, [id.as_str()]);
+
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let (status, answer) = dismiss(&admin, &id).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert!(listed(&admin).await.is_empty());
+        }
+
+        /// A link whose import waits for a Meshy account when the link's
+        /// window closes stays listed, so its card goes on offering to
+        /// connect the account and to cancel. Cancelled, the import ends and
+        /// the link stays to show that; its ticket starts no new import.
+        #[tokio::test]
+        async fn a_link_whose_window_closes_while_its_import_waits_for_an_account_can_be_cancelled()
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let admin = AdminState::new(gateway_state(dir.path()));
+            let id = enqueue(&admin, "send-95");
+            let job_id = admit(&admin, &confirm(&admin, &id, body(None, None, false)).await);
+            admin.imports().jobs().update(&job_id, |job| {
+                job.stage = "awaiting_account".into();
+                job.account_issue = Some("account_not_linked".into());
+            });
+            admin.pending_imports.expire(&id, 1);
+
+            assert_eq!(listed(&admin).await, [id.as_str()]);
+            let followed = confirm(&admin, &id, body(None, None, false)).await;
+            assert_eq!(followed["job_id"], job_id.as_str(), "{followed}");
+            let waiting = admin.imports().job(&job_id).unwrap();
+            assert_eq!(waiting.stage, "awaiting_account");
+            assert_eq!(waiting.account_issue.as_deref(), Some("account_not_linked"));
+
+            let cancelled = admin.imports().cancel(&job_id).unwrap();
+            assert_eq!(cancelled.status, JobStatus::Error);
+            assert_eq!(cancelled.code.as_deref(), Some("cancelled"));
+            assert_eq!(cancelled.retryable, Some(true));
+
+            assert_eq!(listed(&admin).await, [id.as_str()]);
+            let ended = confirm(&admin, &id, body(None, None, false)).await;
+            assert_eq!(ended["job_id"], job_id.as_str(), "{ended}");
+            let (status, refused) = try_confirm(&admin, &id, body(None, None, true)).await;
+            assert_eq!(status, StatusCode::GONE, "{refused}");
+            assert_eq!(refused["error"], "ticket_expired", "{refused}");
+        }
+
         /// An import that ends within the second its link's window closes
         /// still ran when it closed: the link stays to show how it ended.
         #[tokio::test]
@@ -543,11 +884,17 @@ mod admin_surface {
         #[tokio::test]
         async fn a_link_with_no_import_running_goes_when_its_window_closes() {
             let dir = tempfile::tempdir().unwrap();
-            let admin = AdminState::new(gateway_state(dir.path()));
+            let (admin, host) = slow_admin(dir.path());
 
             let unconfirmed = enqueue(&admin, "send-91");
             let refused = enqueue(&admin, "send-92");
-            confirm(&admin, &refused, body(None, None, false)).await;
+            let confirmed = confirm(&admin, &refused, body(None, None, false)).await;
+            host.release.notify_one();
+            admin
+                .imports()
+                .submit(&confirmed["import_request"], "/admin/api/imports")
+                .await
+                .unwrap_err();
             let ended = enqueue(&admin, "send-93");
             let job_id = admit(
                 &admin,

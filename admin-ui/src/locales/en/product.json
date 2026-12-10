@@ -353,6 +353,7 @@
   "pendingImport.stage.preparing": "Preparing import…",
   "pendingImport.stage.importing": "Importing into DCC…",
   "pendingImport.stage.meshyPreparing": "Meshy is preparing the file…",
+  "pendingImport.stage.awaitingAccount": "Waiting for a Meshy account…",
   "pendingImport.imported": "Imported “{asset}” into {app}",
   "pendingImport.failed": "Import did not finish.",
   "pendingImport.checkScene": "The asset may already be in {app}. Check the scene before importing it again.",
@@ -368,6 +369,11 @@
   "pendingImport.account.connect": "Connect account",
   "pendingImport.account.reconnect": "Reconnect account",
   "pendingImport.account.linkFailed": "The sign-in did not finish. Connect again to continue.",
+  "pendingImport.awaiting.notLinked": "Waiting for a Meshy account. Connect your {site} account and the import continues on its own.",
+  "pendingImport.awaiting.reauth": "The Meshy account sign-in has expired. Reconnect your {site} account and the import continues on its own.",
+  "pendingImport.awaiting.mismatch": "This model belongs to another Meshy account. Connect the {site} account that sent it and the import continues on its own.",
+  "pendingImport.awaiting.cancel": "Cancel import",
+  "pendingImport.awaiting.cancelFailed": "Could not cancel the import. It is still waiting; try again.",
   "pendingImport.ticketExpired": "This link has expired. Go back to {site} and send the model again.",
   "pendingImport.timeLimit": "Connect and confirm within 15 minutes."
 }

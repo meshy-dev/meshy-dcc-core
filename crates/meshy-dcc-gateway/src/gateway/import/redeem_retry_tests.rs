@@ -411,8 +411,6 @@ async fn final_redeem_failures_are_asked_once() {
             available_formats: Some(vec!["usdz".into()]),
         },
         RedeemFailure::TicketExpired,
-        RedeemFailure::ReauthRequired,
-        RedeemFailure::AccountMismatch,
         RedeemFailure::Internal,
     ]
     .into_iter()
@@ -918,6 +916,7 @@ impl MeshyStub {
                 updated_at: now,
                 user_id: Some("user-1".to_string()),
                 token_endpoint: None,
+                sign_in_id: None,
             })
             .unwrap();
     }

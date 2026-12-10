@@ -94,6 +94,12 @@ pub struct StoredCredentials {
     /// issuer's known endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_endpoint: Option<String>,
+    /// Names the sign-in that stored these credentials: each sign-in gets a
+    /// new one and a token refresh keeps it, so it tells a new sign-in from
+    /// a refresh. Credentials stored before it was recorded have none until
+    /// their next refresh or sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in_id: Option<String>,
 }
 
 /// What `auth.json` holds once Meshy refused the refresh token: the user has
@@ -191,6 +197,47 @@ impl fmt::Debug for LocalAccount {
     }
 }
 
+/// Which sign-in `auth.json` holds, from the file only: no network, no
+/// lock, never `MESHY_API_KEY`. A token refresh keeps the sign-in; a new
+/// sign-in (in the browser, the management page or the terminal) replaces
+/// it.
+#[derive(Clone, PartialEq, Eq)]
+pub enum SignIn {
+    /// No credentials.
+    SignedOut,
+    /// Meshy refused the refresh token: the user has to sign in again.
+    ReauthRequired,
+    /// Signed in. `id` names the sign-in. Credentials stored without a
+    /// name (before sign-ins were named, or by an older writer) are named
+    /// by their generation and when they were stored: any new credentials
+    /// there may be a sign-in, so none is missed (also when signing out and
+    /// in again starts the generations over), and a refresh may pass for
+    /// one.
+    SignedIn { id: String },
+    /// `auth.json` cannot be read.
+    Unreadable,
+}
+
+impl SignIn {
+    /// Whether this is a sign-in that replaced `before`: signed in, and not
+    /// the sign-in `before` was.
+    #[must_use]
+    pub fn replaced(&self, before: &Self) -> bool {
+        matches!(self, Self::SignedIn { .. }) && self != before
+    }
+}
+
+impl fmt::Debug for SignIn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::SignedOut => "SignedOut",
+            Self::ReauthRequired => "ReauthRequired",
+            Self::SignedIn { .. } => "SignedIn",
+            Self::Unreadable => "Unreadable",
+        })
+    }
+}
+
 fn default_token_type() -> String {
     "Bearer".to_string()
 }
@@ -226,6 +273,10 @@ impl fmt::Debug for StoredCredentials {
             .field("updated_at", &self.updated_at)
             .field("user_id", &self.user_id.as_ref().map(|_| "[REDACTED]"))
             .field("token_endpoint", &self.token_endpoint)
+            .field(
+                "sign_in_id",
+                &self.sign_in_id.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -389,6 +440,22 @@ impl TokenStore {
                 region: marker.region,
             },
             Ok(None) | Err(_) => LocalAccount::SignedOut,
+        }
+    }
+
+    /// Which sign-in `auth.json` holds. Reads only this file, without the
+    /// lock.
+    #[must_use]
+    pub fn sign_in(&self) -> SignIn {
+        match self.load() {
+            Ok(None) => SignIn::SignedOut,
+            Ok(Some(StoredAuth::ReauthRequired(_))) => SignIn::ReauthRequired,
+            Ok(Some(StoredAuth::Credentials(creds))) => SignIn::SignedIn {
+                id: creds.sign_in_id.unwrap_or_else(|| {
+                    format!("unnamed-{}-{}", creds.generation, creds.updated_at)
+                }),
+            },
+            Err(_) => SignIn::Unreadable,
         }
     }
 
@@ -624,6 +691,7 @@ mod tests {
             updated_at: now_unix_secs(),
             user_id: Some("user-secret-id-4242".to_string()),
             token_endpoint: None,
+            sign_in_id: Some("sign-in-1".to_string()),
         }
     }
 
@@ -747,6 +815,75 @@ mod tests {
         assert_eq!(store.local_account(), LocalAccount::SignedOut);
         std::fs::write(store.auth_path(), r#"{"reauth_required": false}"#).unwrap();
         assert_eq!(store.local_account(), LocalAccount::SignedOut);
+    }
+
+    /// The sign-in is read from the file alone. Only another sign-in
+    /// replaces it: signing out or the reauth marker do not.
+    #[test]
+    fn the_sign_in_names_who_stored_the_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(dir.path());
+        assert_eq!(store.sign_in(), SignIn::SignedOut);
+
+        let first = sample_credentials();
+        store.save(&first).unwrap();
+        let signed_in = store.sign_in();
+        assert_eq!(
+            signed_in,
+            SignIn::SignedIn {
+                id: "sign-in-1".to_string()
+            }
+        );
+        assert!(!format!("{signed_in:?}").contains("sign-in-1"));
+        assert!(!format!("{first:?}").contains("sign-in-1"));
+        assert!(!signed_in.replaced(&signed_in));
+        assert!(signed_in.replaced(&SignIn::SignedOut));
+        assert!(signed_in.replaced(&SignIn::ReauthRequired));
+        assert!(!SignIn::SignedOut.replaced(&signed_in));
+        assert!(!SignIn::ReauthRequired.replaced(&signed_in));
+
+        // A refresh keeps the sign-in.
+        let mut refreshed = first.clone();
+        refreshed.access_token = "msy_refreshed".to_string();
+        refreshed.generation = 2;
+        store.save(&refreshed).unwrap();
+        assert!(!store.sign_in().replaced(&signed_in));
+
+        // Credentials stored without a name: each generation may be a new
+        // sign-in, whoever wrote it.
+        let mut legacy = first.clone();
+        legacy.sign_in_id = None;
+        legacy.generation = 3;
+        store.save(&legacy).unwrap();
+        let raw = std::fs::read_to_string(store.auth_path()).unwrap();
+        assert!(!raw.contains("sign_in_id"), "{raw}");
+        let unnamed = store.sign_in();
+        assert!(unnamed.replaced(&signed_in));
+        assert!(!store.sign_in().replaced(&unnamed));
+        legacy.generation = 4;
+        store.save(&legacy).unwrap();
+        assert!(store.sign_in().replaced(&unnamed));
+        // An older writer signing out and in again starts the generations
+        // over: the new credentials are still a new sign-in.
+        legacy.generation = 1;
+        legacy.updated_at = 1_700_000_000;
+        store.save(&legacy).unwrap();
+        let first_unnamed = store.sign_in();
+        legacy.updated_at = 1_700_000_100;
+        store.save(&legacy).unwrap();
+        assert!(store.sign_in().replaced(&first_unnamed));
+        // A named sign-in after them replaces them too.
+        store.save(&first).unwrap();
+        assert!(store.sign_in().replaced(&unnamed));
+
+        std::fs::write(
+            store.auth_path(),
+            r#"{"reauth_required": true, "region": "global", "generation": 3}"#,
+        )
+        .unwrap();
+        assert_eq!(store.sign_in(), SignIn::ReauthRequired);
+        std::fs::write(store.auth_path(), "{ not json").unwrap();
+        assert_eq!(store.sign_in(), SignIn::Unreadable);
     }
 
     #[test]

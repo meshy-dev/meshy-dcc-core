@@ -232,6 +232,32 @@ impl fmt::Debug for EnqueuePendingImportBody {
     }
 }
 
+/// The attempt a confirmation uses (see
+/// [`PendingImportStore::confirm_attempt`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConfirmedAttempt {
+    pub request_id: String,
+    /// The job the attempt already started: follow it instead of submitting.
+    pub job_id: Option<String>,
+}
+
+/// Why [`PendingImportStore::confirm_attempt`] gave no attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfirmRefusal {
+    NotFound,
+    /// The link's window closed: it is kept only to follow the import it
+    /// started, and its ticket starts no other.
+    Expired,
+}
+
+/// Why [`PendingImportStore::dismiss`] kept a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DismissRefusal {
+    NotFound,
+    /// Its current attempt's import has not ended.
+    ImportUnsettled,
+}
+
 /// Bounded in-memory queue for pending `meshy-dcc://import` confirmations.
 #[derive(Debug, Default)]
 pub struct PendingImportStore {
@@ -415,21 +441,86 @@ impl PendingImportStore {
         Some(item.clone())
     }
 
-    /// Give `id` a new request ID for a new import attempt. Later
-    /// confirmations return it, so a reloaded page finds that attempt's job.
-    /// The link keeps its own request ID, so reopening it finds this item.
-    /// Only a link whose confirmation window is open starts an attempt.
-    pub(crate) fn start_new_attempt(&self, id: &str) -> Option<String> {
+    /// The import attempt a confirmation of link `id` uses. The first
+    /// confirmation, and one asking for `new_attempt` once the current
+    /// attempt's import has ended, start an attempt with a new request ID;
+    /// later confirmations return it, so a reloaded page finds that
+    /// attempt's job. While the current attempt's import has not ended (see
+    /// [`ImportService::import_unsettled`]) it stays current, as a new
+    /// attempt would hide it. The link keeps its own request ID, so
+    /// reopening it finds this item.
+    ///
+    /// An attempt without a job yet is handed to the page to submit (see
+    /// [`ImportService::expect_submission`]), so the link stays until that
+    /// import has a job or none. Only a link whose confirmation window is
+    /// open starts or hands out an import. One lock covers the choice and
+    /// the hand-out, so a dismissal cannot come between them.
+    pub(crate) fn confirm_attempt(
+        &self,
+        id: &str,
+        new_attempt: bool,
+        imports: &ImportService,
+    ) -> Result<ConfirmedAttempt, ConfirmRefusal> {
         let now = now_unix_secs();
         let mut guard = self.items.lock();
-        let item = guard.iter_mut().find(|item| {
-            item.id == id
-                && item.status == PendingImportStatus::Pending
-                && item.expires_at_unix > now
-        })?;
-        let request_id = Uuid::new_v4().to_string();
-        item.attempt_request_id = Some(request_id.clone());
-        Some(request_id)
+        prune_expired(&mut guard, now, imports);
+        let item = guard
+            .iter_mut()
+            .find(|item| item.id == id && item.status == PendingImportStatus::Pending)
+            .ok_or(ConfirmRefusal::NotFound)?;
+        // A link kept past its window only shows the import it started.
+        let open = item.expires_at_unix > now;
+        if new_attempt && !open {
+            return Err(ConfirmRefusal::Expired);
+        }
+        let current = item
+            .attempt_request_id
+            .clone()
+            .filter(|request_id| !new_attempt || imports.import_unsettled(request_id));
+        let request_id = match current {
+            Some(request_id) => request_id,
+            None if open => {
+                let request_id = Uuid::new_v4().to_string();
+                item.attempt_request_id = Some(request_id.clone());
+                request_id
+            }
+            None => return Err(ConfirmRefusal::Expired),
+        };
+        let job_id = imports.job_id_for_request(&request_id);
+        if job_id.is_none() {
+            if !open {
+                return Err(ConfirmRefusal::Expired);
+            }
+            imports.expect_submission(&request_id);
+        }
+        Ok(ConfirmedAttempt { request_id, job_id })
+    }
+
+    /// Dismiss link `id`, unless its current attempt's import has not ended
+    /// (see [`ImportService::import_unsettled`]). One lock covers the check
+    /// and the dismissal, so a confirmation cannot hand the attempt out
+    /// between them.
+    pub(crate) fn dismiss(
+        &self,
+        id: &str,
+        imports: &ImportService,
+    ) -> Result<PendingImportItem, DismissRefusal> {
+        let now = now_unix_secs();
+        let mut guard = self.items.lock();
+        prune_expired(&mut guard, now, imports);
+        let item = guard
+            .iter_mut()
+            .find(|item| item.id == id)
+            .ok_or(DismissRefusal::NotFound)?;
+        if item
+            .attempt_request_id
+            .as_deref()
+            .is_some_and(|request_id| imports.import_unsettled(request_id))
+        {
+            return Err(DismissRefusal::ImportUnsettled);
+        }
+        item.status = PendingImportStatus::Dismissed;
+        Ok(item.clone())
     }
 }
 
@@ -450,8 +541,9 @@ impl PendingImportStore {
 /// Drop the links that were confirmed, dismissed, or whose confirmation
 /// window closed. The window limits starting an import, not following it: a
 /// link whose current attempt's import in `imports` still ran when the
-/// window closed stays, so the page can follow that import, also after a
-/// reload, and show how it ended. It starts no new attempt.
+/// window closed, or may still start (a page is submitting it), stays, so
+/// the page can follow that import, also after a reload, and show how it
+/// ended. It starts no new attempt.
 fn prune_expired(items: &mut VecDeque<PendingImportItem>, now: u64, imports: &ImportService) {
     items.retain(|item| {
         item.status == PendingImportStatus::Pending
@@ -459,7 +551,10 @@ fn prune_expired(items: &mut VecDeque<PendingImportItem>, now: u64, imports: &Im
                 || item
                     .attempt_request_id
                     .as_deref()
-                    .is_some_and(|request_id| imports.job_ran_at(request_id, item.expires_at_unix)))
+                    .is_some_and(|request_id| {
+                        imports.job_ran_at(request_id, item.expires_at_unix)
+                            || imports.import_unsettled(request_id)
+                    }))
     });
 }
 
@@ -787,9 +882,26 @@ pub async fn handle_cloud_resolve_download(
     }
 }
 
-/// `GET /admin/api/pending-imports`
+/// `GET /admin/api/pending-imports`. Each link names the job its current
+/// attempt started (`job_id`), so a reloaded page follows that job.
 pub async fn handle_pending_imports_list(State(state): State<AdminState>) -> Response {
-    let items = state.pending_imports.list_pending(state.imports());
+    let imports = state.imports();
+    let items: Vec<Value> = state
+        .pending_imports
+        .list_pending(imports)
+        .into_iter()
+        .map(|item| {
+            let job_id = item
+                .attempt_request_id
+                .as_deref()
+                .and_then(|request_id| imports.job_id_for_request(request_id));
+            let mut listed = json!(item);
+            if let Some(job_id) = job_id {
+                listed["job_id"] = json!(job_id);
+            }
+            listed
+        })
+        .collect();
     Json(json!({
         "ok": true,
         "items": items,
@@ -836,11 +948,13 @@ pub struct ConfirmPendingImportBody {
 /// Returns a ready-to-submit `/admin/api/imports/import` request for a
 /// pending link import: its ticket, which the import redeems only now that
 /// the user confirmed, and the request ID of the link's current attempt. The
-/// first confirmation, and one asking for `new_attempt`, start an attempt
-/// with a new request ID, so confirming after a refused import (another
-/// account, say) is a new import rather than the earlier one. When the
-/// current attempt already started a job, `job_id` names it: follow that job
-/// instead of submitting.
+/// first confirmation, and one asking for `new_attempt` once the current
+/// attempt's import has ended, start an attempt with a new request ID, so
+/// confirming after a refused import (another account, say) is a new import
+/// rather than the earlier one. When the current attempt already started a
+/// job, `job_id` names it: follow that job instead of submitting. Otherwise
+/// the link is not dismissed until the page's submission has its job or was
+/// refused, or for a few seconds when the page does not submit it.
 pub async fn handle_pending_imports_confirm(
     State(state): State<AdminState>,
     Path(id): Path<String>,
@@ -882,35 +996,31 @@ pub async fn handle_pending_imports_confirm(
         .filter(|s| !s.is_empty())
         .or(item.instance_id.clone());
 
-    let current_attempt = item
-        .attempt_request_id
-        .clone()
-        .filter(|_| !body.new_attempt.unwrap_or(false));
-    let request_id = if let Some(request_id) = current_attempt {
-        request_id
-    } else {
-        let Some(request_id) = state.pending_imports.start_new_attempt(&id) else {
-            if state.pending_imports.get(&id, state.imports()).is_none() {
-                return error_response(
-                    StatusCode::NOT_FOUND,
-                    "pending_import_not_found",
-                    format!("pending import '{id}' was not found or has expired"),
-                );
-            }
-            // The link's window closed: it is kept only to follow the import
-            // it started, and its ticket starts no other.
+    // A job this item's attempt already started answers a later confirmation
+    // (a reloaded page), whose choices may no longer match that job's request.
+    // The attempt's request ID is new, so no other import has used it.
+    // Otherwise the page submits the import, and the link stays meanwhile.
+    let ConfirmedAttempt { request_id, job_id } = match state.pending_imports.confirm_attempt(
+        &id,
+        body.new_attempt.unwrap_or(false),
+        state.imports(),
+    ) {
+        Ok(attempt) => attempt,
+        Err(ConfirmRefusal::NotFound) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "pending_import_not_found",
+                format!("pending import '{id}' was not found or has expired"),
+            );
+        }
+        Err(ConfirmRefusal::Expired) => {
             return error_response(
                 StatusCode::GONE,
                 "ticket_expired",
                 "this link has expired; send the model from the Meshy website again",
             );
-        };
-        request_id
+        }
     };
-    // A job this item's attempt already started answers a later confirmation
-    // (a reloaded page), whose choices may no longer match that job's request.
-    // The attempt's request ID is new, so no other import has used it.
-    let job_id = state.imports().job_id_for_request(&request_id);
 
     if body.mark_confirmed.unwrap_or(false) {
         let _ =
@@ -949,21 +1059,29 @@ pub async fn handle_pending_imports_confirm(
     Json(answer).into_response()
 }
 
-/// `POST /admin/api/pending-imports/{id}/dismiss`
+/// `POST /admin/api/pending-imports/{id}/dismiss`. A link whose current
+/// attempt's import has not ended stays (`409 import_running`), so no page
+/// hides an import that can still reach the scene: the page follows that
+/// import and cancels it there, or decides (or cancels) a job that waits for
+/// a decision. That includes an import a confirmation handed to a page that
+/// has not submitted it yet, or whose submission the gateway is still
+/// admitting. Dismissing never cancels an import.
 pub async fn handle_pending_imports_dismiss(
     State(state): State<AdminState>,
     Path(id): Path<String>,
 ) -> Response {
-    match state
-        .pending_imports
-        .set_status(&id, PendingImportStatus::Dismissed, state.imports())
-    {
-        Some(item) => Json(json!({
+    match state.pending_imports.dismiss(&id, state.imports()) {
+        Ok(item) => Json(json!({
             "ok": true,
             "item": item,
         }))
         .into_response(),
-        None => error_response(
+        Err(DismissRefusal::ImportUnsettled) => error_response(
+            StatusCode::CONFLICT,
+            "import_running",
+            "the link's import is starting or has not ended; cancel the import instead",
+        ),
+        Err(DismissRefusal::NotFound) => error_response(
             StatusCode::NOT_FOUND,
             "pending_import_not_found",
             format!("pending import '{id}' was not found"),

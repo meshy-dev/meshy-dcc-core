@@ -353,6 +353,7 @@
   "pendingImport.stage.preparing": "가져오기 준비 중…",
   "pendingImport.stage.importing": "DCC로 가져오는 중…",
   "pendingImport.stage.meshyPreparing": "Meshy에서 파일을 준비하는 중…",
+  "pendingImport.stage.awaitingAccount": "Meshy 계정을 기다리는 중…",
   "pendingImport.imported": "“{asset}”을(를) {app}(으)로 가져왔습니다",
   "pendingImport.failed": "가져오기를 완료하지 못했습니다.",
   "pendingImport.checkScene": "애셋이 이미 {app}에 들어갔을 수 있습니다. 다시 가져오기 전에 장면을 확인하세요.",
@@ -368,6 +369,11 @@
   "pendingImport.account.connect": "계정 연결",
   "pendingImport.account.reconnect": "다시 연결",
   "pendingImport.account.linkFailed": "로그인이 완료되지 않았습니다. 다시 연결한 후 계속하세요.",
+  "pendingImport.awaiting.notLinked": "Meshy 계정 연결을 기다리는 중입니다. {site} 계정을 연결하면 가져오기가 자동으로 계속됩니다.",
+  "pendingImport.awaiting.reauth": "Meshy 계정 로그인이 만료되었습니다. {site} 계정을 다시 연결하면 가져오기가 자동으로 계속됩니다.",
+  "pendingImport.awaiting.mismatch": "이 모델은 다른 Meshy 계정의 모델입니다. 모델을 보낸 {site} 계정을 연결하면 가져오기가 자동으로 계속됩니다.",
+  "pendingImport.awaiting.cancel": "가져오기 취소",
+  "pendingImport.awaiting.cancelFailed": "가져오기를 취소하지 못했습니다. 가져오기는 계속 기다리는 중입니다. 다시 시도해 주세요.",
   "pendingImport.ticketExpired": "이 링크가 만료되었습니다. {site}(으)로 돌아가 다시 보내세요.",
   "pendingImport.timeLimit": "15분 안에 연결과 확인을 마치세요."
 }

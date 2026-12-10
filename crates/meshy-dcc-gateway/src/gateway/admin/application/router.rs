@@ -207,6 +207,10 @@ pub fn build_admin_router(state: AdminState) -> Router {
                 ADMIN_IMPORTS_SURFACE,
                 None,
             )
+            .merge(crate::gateway::import::import_cancel_routes(
+                state.imports().clone(),
+                ADMIN_IMPORTS_SURFACE,
+            ))
             .route_layer(from_fn(own_page_only))
             .layer(RequestBodyLimitLayer::new(
                 crate::gateway::import::import_body_limit(

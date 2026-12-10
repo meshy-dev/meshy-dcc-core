@@ -27,7 +27,7 @@ use tokio::sync::{RwLock, broadcast, watch};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use meshy_dcc_cloud::LocalAccount;
+use meshy_dcc_cloud::SignIn;
 use meshy_dcc_cloud::redeem::{
     RedeemAnswer, RedeemFailure, RedeemFuture, RedeemedAsset, TicketRedeemer,
 };
@@ -47,7 +47,7 @@ pub const IMPORT_CONTRACT_GOLDEN: &str = concat!(
     "/tests/fixtures/import-http-contract.json"
 );
 
-const BLENDER_ID: &str = "11111111-1111-4111-8111-111111111111";
+pub(crate) const BLENDER_ID: &str = "11111111-1111-4111-8111-111111111111";
 const PAINTER_ID: &str = "22222222-2222-4222-8222-222222222222";
 const HOUDINI_A_ID: &str = "33330000-0000-4000-8000-000000000001";
 const HOUDINI_B_ID: &str = "33331111-0000-4000-8000-000000000002";
@@ -74,8 +74,20 @@ pub enum MockAnswer {
     Fail(RedeemFailure),
     /// This answer, after this long.
     After(Duration, Box<MockAnswer>),
+    /// Run the hook, then give this answer, within the same poll.
+    Hook(MockHook, Box<MockAnswer>),
     /// Never answers.
     Hang,
+}
+
+/// Something [`MockAnswer::Hook`] does while a redeem is answered.
+#[derive(Clone)]
+pub struct MockHook(pub Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for MockHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MockHook")
+    }
 }
 
 /// One redeem [`MockRedeemer`] was asked for.
@@ -87,31 +99,33 @@ pub struct MockRedeem {
     pub at: tokio::time::Instant,
 }
 
-/// A [`TicketRedeemer`] for tests: a settable local account and scripted
+/// A [`TicketRedeemer`] for tests: a settable local sign-in and scripted
 /// answers per ticket (an unknown ticket has expired). Records every redeem
 /// it was asked for.
 pub struct MockRedeemer {
-    account: parking_lot::Mutex<LocalAccount>,
+    sign_in: parking_lot::Mutex<SignIn>,
     answers: parking_lot::Mutex<HashMap<String, VecDeque<MockAnswer>>>,
     redeemed: parking_lot::Mutex<Vec<MockRedeem>>,
 }
 
 impl MockRedeemer {
-    /// Signed in to the global region.
+    /// Signed in.
     #[must_use]
     pub fn signed_in() -> Arc<Self> {
         Arc::new(Self {
-            account: parking_lot::Mutex::new(LocalAccount::SignedIn {
-                region: meshy_dcc_cloud::Region::Global,
-                user_id: Some("user-1".to_string()),
+            sign_in: parking_lot::Mutex::new(SignIn::SignedIn {
+                id: "sign-in-1".to_string(),
             }),
             answers: parking_lot::Mutex::default(),
             redeemed: parking_lot::Mutex::default(),
         })
     }
 
-    pub fn set_account(&self, account: LocalAccount) {
-        *self.account.lock() = account;
+    /// The local sign-in from now on: [`SignIn::SignedOut`] makes ticket
+    /// jobs wait without asking, another sign-in makes waiting jobs ask
+    /// again.
+    pub fn set_sign_in(&self, sign_in: SignIn) {
+        *self.sign_in.lock() = sign_in;
     }
 
     /// Answer every redeem of `ticket` with `answer`.
@@ -157,9 +171,18 @@ impl MockRedeemer {
 }
 
 async fn mock_answer(mut answer: Option<MockAnswer>) -> Result<RedeemAnswer, RedeemFailure> {
-    while let Some(MockAnswer::After(delay, then)) = answer {
-        tokio::time::sleep(delay).await;
-        answer = Some(*then);
+    loop {
+        match answer {
+            Some(MockAnswer::After(delay, then)) => {
+                tokio::time::sleep(delay).await;
+                answer = Some(*then);
+            }
+            Some(MockAnswer::Hook(hook, then)) => {
+                (hook.0)();
+                answer = Some(*then);
+            }
+            _ => break,
+        }
     }
     let ready = |url: String, format: &str, animation: bool| {
         Ok(RedeemAnswer::Ready(RedeemedAsset {
@@ -180,14 +203,14 @@ async fn mock_answer(mut answer: Option<MockAnswer>) -> Result<RedeemAnswer, Red
         Some(MockAnswer::Preparing(retry_after)) => Ok(RedeemAnswer::Preparing { retry_after }),
         Some(MockAnswer::Fail(failure)) => Err(failure),
         Some(MockAnswer::Hang) => std::future::pending().await,
-        Some(MockAnswer::After(..)) => unreachable!("waited for above"),
+        Some(MockAnswer::After(..) | MockAnswer::Hook(..)) => unreachable!("handled above"),
         None => Err(RedeemFailure::TicketExpired),
     }
 }
 
 impl TicketRedeemer for MockRedeemer {
-    fn local_account(&self) -> LocalAccount {
-        self.account.lock().clone()
+    fn sign_in(&self) -> SignIn {
+        self.sign_in.lock().clone()
     }
 
     fn redeem<'a>(&'a self, ticket: &'a str, formats: &'a [String]) -> RedeemFuture<'a> {
@@ -410,6 +433,10 @@ fn mock_adapter(
                                 } else {
                                     imported(json!(["Material_01"]))
                                 }
+                            } else if args["descriptor"]["asset_id"] == "Slow" {
+                                // An import that takes a while.
+                                tokio::time::sleep(Duration::from_secs(3)).await;
+                                imported(json!(["Slow"]))
                             } else if args["descriptor"]["asset_id"] == "Broken" {
                                 json!({
                                     "content": [{"type": "text", "text": json!({
@@ -579,6 +606,21 @@ impl ContractFixture {
                     }),
                 )
                 .route("/hang.glb", get(std::future::pending::<Vec<u8>>))
+                // Sends the start of the file, then nothing more.
+                .route(
+                    "/slow.glb",
+                    get(|| async {
+                        let start = futures::stream::once(async {
+                            Ok::<_, std::io::Error>(axum::body::Bytes::from_static(
+                                b"glTF\x02\x00\x00\x00slow",
+                            ))
+                        });
+                        Body::from_stream(futures::StreamExt::chain(
+                            start,
+                            futures::stream::pending(),
+                        ))
+                    }),
+                )
                 // Larger than the fetcher's 1 MiB.
                 .route("/huge.glb", get(|| async { vec![0u8; 1536 * 1024] }))
                 .route(

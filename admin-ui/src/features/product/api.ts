@@ -405,6 +405,8 @@ export type ImportJobStatus = {
     warnings: Array<{ code: string; message: string }>;
   };
   instance_id?: string;
+  /** Why the job waits for a Meshy account, while its stage is `awaiting_account`. */
+  account_issue?: string;
   duration_ms: number;
   retryable?: boolean;
   command?: string;
@@ -426,6 +428,8 @@ export type PendingImportItem = {
   created_at_unix: number;
   expires_at_unix: number;
   status: 'pending' | 'confirmed' | 'dismissed';
+  /** The job the link's current attempt started: a reloaded page follows it. */
+  job_id?: string;
 };
 
 /// Normalize Hosted MCP `list_tasks` responses into renderable library cards.
@@ -631,53 +635,100 @@ export async function resolveImportJob(
   return adminJsonResponse<ImportAccepted>(res, path);
 }
 
+/**
+ * Cancel an import job before its import call starts. Resolves with the job
+ * (cancelled, or as it ended), or `null` when the import has started and
+ * the job cannot be cancelled any more.
+ */
+export async function cancelImportJob(jobId: string): Promise<ImportJobStatus | null> {
+  const path = `${IMPORTS_PATH}/jobs/${encodeURIComponent(jobId)}/cancel`;
+  const res = await fetch(`${API_BASE}${path}`, {
+    method: 'POST',
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (res.status === 409) return null;
+  return adminJsonResponse<ImportJobStatus>(res, path);
+}
+
 /** How much longer than the gateway's own limits the page waits for a job. */
 const WAIT_MARGIN_MS = 30_000;
 
-/** How long the page waits for a job apart from Meshy preparing the file:
- * the gateway's limits for the rest of the job (starting the app and
- * waiting for it to connect, 90 s each; redeeming and downloading with
- * retries, 5 min; the import call, 2 min), and a little more. The gateway
- * ends every job by then, so the page never gives up on a job that still
- * runs and lets the user send it again. The gateway's `import` module has
- * these limits as `JOB_LIMIT_WITHOUT_PREPARING`. */
+/** How long the page waits for a job apart from Meshy preparing the file
+ * and the job waiting for a Meshy account: the gateway's limits for the
+ * rest of the job (starting the app and waiting for it to connect, 90 s
+ * each; redeeming and downloading with retries, 5 min in all; the import
+ * call, 2 min), and a little more. The gateway ends every job by then, so
+ * the page never gives up on a job that still runs and lets the user send
+ * it again. The gateway's `import` module has these limits as
+ * `JOB_LIMIT_WITHOUT_PREPARING`. */
 const JOB_WAIT_MS = (90 + 90 + 300 + 120) * 1000 + WAIT_MARGIN_MS;
 
-/** How long waiting for a job stops while Meshy prepares the file: the
- * gateway's ten minutes of preparing, and a little more. */
-const MAX_PREPARING_WAIT_MS = 600_000 + WAIT_MARGIN_MS;
+/** The stages the gateway limits on their own, how long waiting for a job
+ * stops in each (the gateway's ten minutes of each, `PREPARE_LIMIT` and
+ * `ACCOUNT_WAIT_LIMIT`, and a little more), and why. */
+const STAGES_WITH_THEIR_OWN_LIMIT = new Map([
+  ['preparing', { limitMs: 600_000 + WAIT_MARGIN_MS, why: 'Meshy was still preparing the file after 10 minutes' }],
+  [
+    'awaiting_account',
+    { limitMs: 600_000 + WAIT_MARGIN_MS, why: 'it was still waiting for a Meshy account after 10 minutes' },
+  ],
+]);
 
+/**
+ * Poll `jobId` until it no longer runs. Aborting `signal` stops the polls:
+ * the promise rejects, and `onProgress` sees no answer after that.
+ */
 export async function pollImportJobUntilSettled(
   jobId: string,
   onProgress?: (job: ImportJobStatus) => void,
   timeoutMs = JOB_WAIT_MS,
+  signal?: AbortSignal,
 ): Promise<ImportJobStatus> {
-  const started = Date.now();
-  // Meshy preparing the file does not count toward the wait: the gateway
-  // gives it ten minutes of its own. A job that keeps saying `preparing`
-  // past them does not keep the page waiting.
-  let prepared = 0;
-  let preparingSince: number | undefined;
+  // Meshy preparing the file and the job waiting for a Meshy account do
+  // not count toward the wait: the gateway gives each ten minutes of its
+  // own. A job that stays in one past them does not keep the page waiting.
+  // As at the gateway, each counts across the job: also when a new sign-in
+  // redeems the ticket from the start, and whether or not the page saw the
+  // wait for an account between.
+  let deadline = Date.now() + timeoutMs;
+  const spent = new Map<string, number>();
+  let current: { stage: string; since: number } | undefined;
   for (;;) {
     const now = Date.now();
-    if (prepared + (preparingSince === undefined ? 0 : now - preparingSince) > MAX_PREPARING_WAIT_MS) {
-      throw new Error('Timed out waiting for import job to finish: Meshy was still preparing the file after 10 minutes');
+    const own = current && STAGES_WITH_THEIR_OWN_LIMIT.get(current.stage);
+    if (current === undefined || own === undefined) {
+      if (now >= deadline) {
+        throw new Error('Timed out waiting for import job to finish');
+      }
+    } else if ((spent.get(current.stage) ?? 0) + (now - current.since) > own.limitMs) {
+      throw new Error(`Timed out waiting for import job to finish: ${own.why}`);
     }
-    if (preparingSince === undefined && now >= started + timeoutMs + prepared) {
-      throw new Error('Timed out waiting for import job to finish');
-    }
+    signal?.throwIfAborted();
     const job = await fetchImportJob(jobId);
+    signal?.throwIfAborted();
     onProgress?.(job);
     if (job.status !== 'running') {
       return job;
     }
-    if (job.stage === 'preparing') {
-      preparingSince ??= Date.now();
-    } else if (preparingSince !== undefined) {
-      prepared += Date.now() - preparingSince;
-      preparingSince = undefined;
+    const stage = STAGES_WITH_THEIR_OWN_LIMIT.has(job.stage) ? job.stage : undefined;
+    if (current?.stage !== stage) {
+      const seen = Date.now();
+      if (current !== undefined) {
+        deadline += seen - current.since;
+        spent.set(current.stage, (spent.get(current.stage) ?? 0) + seen - current.since);
+      }
+      current = stage === undefined ? undefined : { stage, since: seen };
     }
-    await new Promise((resolve) => setTimeout(resolve, 600));
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', done);
+        resolve();
+      };
+      const timer = setTimeout(done, 600);
+      signal?.addEventListener('abort', done, { once: true });
+    });
   }
 }
 

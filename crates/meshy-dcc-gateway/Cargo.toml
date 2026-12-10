@@ -107,6 +107,7 @@ otlp-export = []
 
 [dev-dependencies]
 tempfile.workspace = true
+tracing-subscriber.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 criterion = { version = "0.8", features = ["html_reports"] }
 tower = { workspace = true, features = ["util"] }

@@ -353,6 +353,7 @@
   "pendingImport.stage.preparing": "インポートを準備中…",
   "pendingImport.stage.importing": "DCC にインポート中…",
   "pendingImport.stage.meshyPreparing": "Meshy がファイルを準備中…",
+  "pendingImport.stage.awaitingAccount": "Meshy アカウントを待っています…",
   "pendingImport.imported": "「{asset}」を {app} にインポートしました",
   "pendingImport.failed": "インポートを完了できませんでした。",
   "pendingImport.checkScene": "アセットはすでに {app} に読み込まれている可能性があります。もう一度インポートする前にシーンを確認してください。",
@@ -368,6 +369,11 @@
   "pendingImport.account.connect": "アカウントを接続",
   "pendingImport.account.reconnect": "再接続",
   "pendingImport.account.linkFailed": "サインインが完了しませんでした。もう一度接続してから続けてください。",
+  "pendingImport.awaiting.notLinked": "Meshy アカウントの接続を待っています。{site} のアカウントを接続すると、インポートは自動で続行します。",
+  "pendingImport.awaiting.reauth": "Meshy アカウントのサインインが無効になりました。{site} のアカウントを再接続すると、インポートは自動で続行します。",
+  "pendingImport.awaiting.mismatch": "このモデルは別の Meshy アカウントのものです。送信した {site} のアカウントを接続すると、インポートは自動で続行します。",
+  "pendingImport.awaiting.cancel": "インポートをキャンセル",
+  "pendingImport.awaiting.cancelFailed": "インポートをキャンセルできませんでした。インポートは待機を続けています。もう一度お試しください。",
   "pendingImport.ticketExpired": "このリンクは有効期限が切れました。{site} に戻って、もう一度送信してください。",
   "pendingImport.timeLimit": "15 分以内に接続と確認を済ませてください。"
 }

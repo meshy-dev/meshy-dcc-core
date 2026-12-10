@@ -301,6 +301,11 @@ pub struct JobStatusResponse {
     pub duration_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<String>,
+    /// Why the job waits for a Meshy account, while its stage is
+    /// `awaiting_account`: `account_not_linked`, `account_reauth_required`
+    /// or `account_mismatch`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_issue: Option<String>,
     /// The format the job downloads and imports, once it starts downloading:
     /// the URL's, or the one Meshy chose when the ticket was redeemed.
     #[serde(skip_serializing_if = "Option::is_none")]

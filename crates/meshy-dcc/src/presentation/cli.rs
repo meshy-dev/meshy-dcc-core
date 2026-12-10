@@ -158,6 +158,10 @@ pub async fn run() -> anyhow::Result<()> {
     let args = parsed.unwrap_or_else(|error| error.exit());
     let format = output_format(&args.command, args.output);
     if let Err(error) = run_with_args(args).await {
+        // An interrupt cancelling the command's imports ends it as cancelled.
+        if crate::application::cloud_import::interrupted() {
+            std::future::pending::<()>().await;
+        }
         let envelope = error_envelope(&error);
         let exit_code = envelope.error.exit_code;
         OutputWriter::new(format.unwrap_or(OutputFormat::Human)).write_error(&envelope)?;
