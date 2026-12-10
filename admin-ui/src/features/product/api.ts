@@ -428,6 +428,8 @@ export type PendingImportItem = {
   created_at_unix: number;
   expires_at_unix: number;
   status: 'pending' | 'confirmed' | 'dismissed';
+  /** The job the link's current attempt started: a reloaded page follows it. */
+  job_id?: string;
 };
 
 /// Normalize Hosted MCP `list_tasks` responses into renderable library cards.

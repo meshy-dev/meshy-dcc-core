@@ -787,9 +787,26 @@ pub async fn handle_cloud_resolve_download(
     }
 }
 
-/// `GET /admin/api/pending-imports`
+/// `GET /admin/api/pending-imports`. Each link names the job its current
+/// attempt started (`job_id`), so a reloaded page follows that job.
 pub async fn handle_pending_imports_list(State(state): State<AdminState>) -> Response {
-    let items = state.pending_imports.list_pending(state.imports());
+    let imports = state.imports();
+    let items: Vec<Value> = state
+        .pending_imports
+        .list_pending(imports)
+        .into_iter()
+        .map(|item| {
+            let job_id = item
+                .attempt_request_id
+                .as_deref()
+                .and_then(|request_id| imports.job_id_for_request(request_id));
+            let mut listed = json!(item);
+            if let Some(job_id) = job_id {
+                listed["job_id"] = json!(job_id);
+            }
+            listed
+        })
+        .collect();
     Json(json!({
         "ok": true,
         "items": items,

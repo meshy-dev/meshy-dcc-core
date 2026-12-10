@@ -520,6 +520,35 @@ mod admin_surface {
             assert!(listed(&admin).await.is_empty());
         }
 
+        /// The list names the job the link's current attempt started, so a
+        /// reloaded page follows it (and cancels the job, not only the card)
+        /// without confirming again.
+        #[tokio::test]
+        async fn the_list_names_the_job_of_the_links_current_attempt() {
+            let dir = tempfile::tempdir().unwrap();
+            let admin = AdminState::new(gateway_state(dir.path()));
+            let id = enqueue(&admin, "send-96");
+            let listed_job = |list: &Value| list["items"][0].get("job_id").cloned();
+            let list = || async {
+                read(handle_pending_imports_list(State(admin.clone())).await)
+                    .await
+                    .1
+            };
+
+            assert_eq!(listed_job(&list().await), None);
+            let first = confirm(&admin, &id, body(None, None, false)).await;
+            assert_eq!(listed_job(&list().await), None);
+            let job_id = admit(&admin, &first);
+            admin.imports().jobs().update(&job_id, |job| {
+                job.stage = "awaiting_account".into();
+            });
+            assert_eq!(listed_job(&list().await), Some(json!(job_id)));
+
+            // A new attempt has no job until it is submitted.
+            confirm(&admin, &id, body(None, None, true)).await;
+            assert_eq!(listed_job(&list().await), None);
+        }
+
         /// A link whose import waits for a Meshy account when the link's
         /// window closes stays listed, so its card goes on offering to
         /// connect the account and to cancel. Cancelled, the import ends and

@@ -1304,6 +1304,43 @@ test.describe('meshy-dcc ui', () => {
       expect(calls.imports.map((body) => body.request_id)).toEqual(['attempt-1', 'attempt-2']);
     });
 
+    test('a reloaded page follows an import that waits for an account, and its cancel stops the import', async ({ page }) => {
+      const calls = await linkWaiting(page, { auth: () => signedOut });
+      // The gateway lists the job the link's current attempt started.
+      await page.route('**/admin/api/pending-imports', (route) =>
+        route.fulfill({
+          json: {
+            ok: true,
+            items: [{
+              id: 'pend-1', request_id: 'link-req', dcc_type: 'blender', region: 'global', format: 'fbx',
+              name: 'Crate', created_at_unix: 1, expires_at_unix: 4102444800, status: 'pending', job_id: 'job-1',
+            }],
+          },
+        }));
+      let job: Record<string, unknown> = { status: 'running', stage: 'awaiting_account', account_issue: 'account_not_linked' };
+      const cancels: string[] = [];
+      await page.route('**/admin/api/imports/jobs/*', (route) =>
+        route.fulfill({ json: { job_id: 'job-1', request_id: 'attempt-1', duration_ms: 5, ...job } }));
+      await page.route('**/admin/api/imports/jobs/job-1/cancel', (route) => {
+        cancels.push(route.request().method());
+        job = { status: 'error', stage: 'awaiting_account', code: 'cancelled', retryable: true, message: 'Cancelled by the user' };
+        return route.fulfill({ json: { job_id: 'job-1', request_id: 'attempt-1', duration_ms: 5, ...job } });
+      });
+      await open(page, 'home');
+      const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+      await expect(card).toContainText('Waiting for a Meshy account');
+      // Only the job's own cancel ends the wait: closing the card would leave
+      // the import to go on at the next sign-in.
+      await expect(card.getByRole('button', { name: 'Cancel', exact: true })).toBeDisabled();
+
+      await card.getByRole('button', { name: 'Cancel import' }).click();
+      await expect(card.getByRole('button', { name: 'Confirm & Import' })).toBeEnabled();
+      expect(cancels).toEqual(['POST']);
+      expect(calls.dismissed).toBe(0);
+      expect(calls.confirm).toBe(0);
+      expect(calls.imports).toHaveLength(0);
+    });
+
     test('a cancel that fails keeps the card waiting and follows the job to its end', async ({ page }) => {
       const calls = await linkWaiting(page, { auth: () => signedOut });
       let job: Record<string, unknown> = { status: 'running', stage: 'awaiting_account', account_issue: 'account_not_linked' };

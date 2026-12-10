@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 import type { Panel } from '../../admin-types';
 import { readPendingImportIdFromUrl } from '../../navigation';
@@ -102,7 +102,11 @@ function PendingImportCard(props: {
   const [selectedInstance, setSelectedInstance] = useState(item.instance_id ?? '');
   const [conflictPolicy, setConflictPolicy] = useState(item.conflict_policy ?? 'ask');
   const [autoLaunch, setAutoLaunch] = useState(false);
-  const [phase, setPhase] = useState<ImportPhase>({ kind: 'idle' });
+  // A job the link's current attempt started before the page loaded keeps
+  // the card busy until the card follows it (below).
+  const [phase, setPhase] = useState<ImportPhase>(() =>
+    item.job_id ? { kind: 'running', stage: t('product.pendingImport.stage.preparing') } : { kind: 'idle' },
+  );
   const [cancelling, setCancelling] = useState(false);
   // A cancel that failed. The job goes on and the card keeps following it.
   const [cancelFailed, setCancelFailed] = useState(false);
@@ -266,6 +270,44 @@ function PendingImportCard(props: {
     setPhase(refused ?? { kind: 'error', message: job.message || t('product.pendingImport.failed'), checkScene });
   }
 
+  /** Show job `jobId` until it ends or waits for a decision. */
+  async function followJob(jobId: string) {
+    const finalJob: ImportJobStatus = await pollImportJobUntilSettled(jobId, showRunning);
+
+    if (finalJob.status === 'needs_action') {
+      // The decision applies to the job's own instance: show that one.
+      if (matchingInstances.some((inst) => inst.instance_id === finalJob.instance_id)) {
+        setSelectedInstance(finalJob.instance_id ?? '');
+      }
+      setPhase({
+        kind: 'needs_action',
+        jobId: finalJob.job_id,
+        message: finalJob.message || t('product.pendingImport.painterConflict'),
+        policies: allowedResolvePolicies(finalJob),
+      });
+      return;
+    }
+    if (finalJob.status === 'ok') {
+      await dismissMutation.mutateAsync(item.id);
+      setPhase({
+        kind: 'ok',
+        message: t('product.pendingImport.imported', { asset: assetLabel, app: dccLabel }),
+      });
+      return;
+    }
+    endAttempt(finalJob);
+  }
+
+  // A job the link's current attempt started before this page loaded: follow
+  // it, so the card shows its wait for an account and its cancel stops the
+  // job, not only the card. Once per card, also in StrictMode.
+  const followedListedJob = useRef(false);
+  useEffect(() => {
+    if (!item.job_id || followedListedJob.current) return;
+    followedListedJob.current = true;
+    followJob(item.job_id).catch((err) => setPhase({ kind: 'error', message: errorMessage(err) }));
+  }, []);
+
   async function runImport(overrides?: { instanceId?: string; autoLaunchConfirmed?: boolean; newAttempt?: boolean }) {
     setPhase({ kind: 'running', stage: t('product.pendingImport.stage.preparing') });
     try {
@@ -316,31 +358,7 @@ function PendingImportCard(props: {
         });
         jobId = submission.accepted.job_id;
       }
-
-      const finalJob: ImportJobStatus = await pollImportJobUntilSettled(jobId, showRunning);
-
-      if (finalJob.status === 'needs_action') {
-        // The decision applies to the job's own instance: show that one.
-        if (matchingInstances.some((inst) => inst.instance_id === finalJob.instance_id)) {
-          setSelectedInstance(finalJob.instance_id ?? '');
-        }
-        setPhase({
-          kind: 'needs_action',
-          jobId: finalJob.job_id,
-          message: finalJob.message || t('product.pendingImport.painterConflict'),
-          policies: allowedResolvePolicies(finalJob),
-        });
-        return;
-      }
-      if (finalJob.status === 'ok') {
-        await dismissMutation.mutateAsync(item.id);
-        setPhase({
-          kind: 'ok',
-          message: t('product.pendingImport.imported', { asset: assetLabel, app: dccLabel }),
-        });
-        return;
-      }
-      endAttempt(finalJob);
+      await followJob(jobId);
     } catch (err) {
       // A link past its fifteen minutes is kept only to follow the import it
       // started: the gateway refuses a new one (`ticket_expired`).
