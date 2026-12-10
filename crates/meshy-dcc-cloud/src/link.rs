@@ -4,8 +4,10 @@
 //! [`AuthManager::start_link`] needs no network: it makes the PKCE pair and
 //! `state`, listens on `127.0.0.1:0` and returns at once. The code exchange
 //! happens when the browser comes back, after which the callback page shows
-//! the outcome in fixed wording. `meshy-dcc auth login`, the admin page and
-//! the website's account connection all use it.
+//! the outcome in fixed wording, in the browser's language when it is one of
+//! the management page's four ([`PageLanguage`]). `meshy-dcc auth login`, the
+//! admin page, the connect page and the website's account connection all use
+//! it.
 //!
 //! A callback is checked in this order: `state` (constant time), RFC 9207
 //! `iss`, then `error` or `code`. A request whose `state` does not match gets
@@ -20,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::{RawQuery, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use parking_lot::Mutex;
@@ -28,6 +30,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 
 use crate::CloudError;
+use crate::PageLanguage;
 use crate::oauth::{
     AuthManager, CallbackParams, DEFAULT_HTTP_TIMEOUT, OAuthMetadata, PkceChallenge,
     generate_state, state_matches, validate_callback_query,
@@ -290,18 +293,27 @@ async fn serve(
     shared.finish(outcome);
 }
 
-async fn callback(State(shared): State<Arc<Shared>>, RawQuery(query): RawQuery) -> Response {
+async fn callback(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let language = PageLanguage::from_accept_language(
+        headers
+            .get(header::ACCEPT_LANGUAGE)
+            .and_then(|value| value.to_str().ok()),
+    );
     // Duplicated parameters or the wrong `state`: not this sign-in's
     // callback. The session keeps waiting for the real one.
     let Some(params) = CallbackParams::from_query(query.as_deref().unwrap_or_default()) else {
-        return Page::NotThisSignIn.into_response();
+        return Page::NotThisSignIn.render(language);
     };
     if !state_matches(params.state.as_deref(), &shared.params.state) {
-        return Page::NotThisSignIn.into_response();
+        return Page::NotThisSignIn.render(language);
     }
     let verifier = shared.verifier.lock().take();
     let Some(verifier) = verifier else {
-        return Page::AlreadyFinished.into_response();
+        return Page::AlreadyFinished.render(language);
     };
     // The browser may close the connection at any moment, which drops this
     // handler: the exchange runs on its own task so the session always ends.
@@ -313,7 +325,7 @@ async fn callback(State(shared): State<Arc<Shared>>, RawQuery(query): RawQuery) 
     })
     .await
     .unwrap_or(Page::NotSaved);
-    page.into_response()
+    page.render(language)
 }
 
 /// Ends the session if the exchange task stops without reporting an outcome
@@ -439,53 +451,149 @@ impl Page {
         }
     }
 
-    fn text(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Connected => (
+    /// The heading and the sentence of the page in `language`.
+    fn text(self, language: PageLanguage) -> (&'static str, &'static str) {
+        use PageLanguage::{En, Ja, Ko, ZhCn};
+        match (self, language) {
+            (Self::Connected, En) => (
                 "Meshy account connected",
-                "You can close this tab and go back to Meshy.",
+                "Imports waiting for this account continue on their own. You can close this tab.",
             ),
-            Self::Denied => (
+            (Self::Connected, ZhCn) => (
+                "已连接 Meshy 账号",
+                "等待这个账号的导入会自动继续，可以关掉这个页面。",
+            ),
+            (Self::Connected, Ja) => (
+                "Meshy アカウントを接続しました",
+                "このアカウントを待っているインポートは自動的に続行されます。このタブは閉じてかまいません。",
+            ),
+            (Self::Connected, Ko) => (
+                "Meshy 계정을 연결했습니다",
+                "이 계정을 기다리던 가져오기는 자동으로 계속됩니다. 이 탭은 닫아도 됩니다.",
+            ),
+            (Self::Denied, En) => (
                 "Connection cancelled",
                 "Nothing changed on this computer. You can close this tab.",
             ),
-            Self::Network => (
+            (Self::Denied, ZhCn) => ("已取消连接", "本机没有任何改动，可以关掉这个页面。"),
+            (Self::Denied, Ja) => (
+                "接続をキャンセルしました",
+                "このコンピューターでは何も変更されていません。このタブは閉じてかまいません。",
+            ),
+            (Self::Denied, Ko) => (
+                "연결을 취소했습니다",
+                "이 컴퓨터에서는 아무것도 바뀌지 않았습니다. 이 탭은 닫아도 됩니다.",
+            ),
+            (Self::Network, En) => (
                 "Could not reach Meshy",
                 "Meshy DCC could not finish signing in. Check your network or proxy settings, then connect again.",
             ),
-            Self::Refused => (
+            (Self::Network, ZhCn) => (
+                "无法连上 Meshy",
+                "Meshy DCC 没能完成登录。请检查网络或代理设置，然后重新连接。",
+            ),
+            (Self::Network, Ja) => (
+                "Meshy に接続できませんでした",
+                "Meshy DCC はサインインを完了できませんでした。ネットワークまたはプロキシの設定を確認してから、もう一度接続してください。",
+            ),
+            (Self::Network, Ko) => (
+                "Meshy에 연결할 수 없습니다",
+                "Meshy DCC가 로그인을 완료하지 못했습니다. 네트워크 또는 프록시 설정을 확인한 다음 다시 연결하세요.",
+            ),
+            (Self::Refused, En) => (
                 "Meshy did not accept this sign-in",
                 "Close this tab and connect again.",
             ),
-            Self::TimedOut => (
+            (Self::Refused, ZhCn) => ("Meshy 没有接受这次登录", "请关掉这个页面，重新连接。"),
+            (Self::Refused, Ja) => (
+                "Meshy はこのサインインを受け付けませんでした",
+                "このタブを閉じて、もう一度接続してください。",
+            ),
+            (Self::Refused, Ko) => (
+                "Meshy가 이 로그인을 받아들이지 않았습니다",
+                "이 탭을 닫고 다시 연결하세요.",
+            ),
+            (Self::TimedOut, En) => (
                 "Meshy took too long to answer",
                 "Close this tab and connect again.",
             ),
-            Self::NotSaved => (
+            (Self::TimedOut, ZhCn) => ("Meshy 响应超时", "请关掉这个页面，重新连接。"),
+            (Self::TimedOut, Ja) => (
+                "Meshy からの応答がタイムアウトしました",
+                "このタブを閉じて、もう一度接続してください。",
+            ),
+            (Self::TimedOut, Ko) => (
+                "Meshy 응답 시간이 초과되었습니다",
+                "이 탭을 닫고 다시 연결하세요.",
+            ),
+            (Self::NotSaved, En) => (
                 "Could not save the sign-in",
                 "Meshy DCC could not save the sign-in on this computer. Close this tab and connect again.",
             ),
-            Self::NotThisSignIn => (
+            (Self::NotSaved, ZhCn) => (
+                "无法保存登录",
+                "Meshy DCC 没能在本机保存登录。请关掉这个页面，重新连接。",
+            ),
+            (Self::NotSaved, Ja) => (
+                "サインインを保存できませんでした",
+                "Meshy DCC はこのコンピューターにサインインを保存できませんでした。このタブを閉じて、もう一度接続してください。",
+            ),
+            (Self::NotSaved, Ko) => (
+                "로그인을 저장할 수 없습니다",
+                "Meshy DCC가 이 컴퓨터에 로그인을 저장하지 못했습니다. 이 탭을 닫고 다시 연결하세요.",
+            ),
+            (Self::NotThisSignIn, En) => (
                 "Not the sign-in Meshy DCC is waiting for",
                 "Start connecting again from Meshy.",
             ),
-            Self::AlreadyFinished => (
+            (Self::NotThisSignIn, ZhCn) => {
+                ("不是 Meshy DCC 正在等待的登录", "请从 Meshy 重新开始连接。")
+            }
+            (Self::NotThisSignIn, Ja) => (
+                "Meshy DCC が待っているサインインではありません",
+                "Meshy からもう一度接続を始めてください。",
+            ),
+            (Self::NotThisSignIn, Ko) => (
+                "Meshy DCC가 기다리는 로그인이 아닙니다",
+                "Meshy에서 다시 연결을 시작하세요.",
+            ),
+            (Self::AlreadyFinished, En) => (
                 "This sign-in has already finished",
                 "You can close this tab.",
             ),
-            Self::NoLongerWaiting => (
+            (Self::AlreadyFinished, ZhCn) => ("这次登录已经完成", "可以关掉这个页面。"),
+            (Self::AlreadyFinished, Ja) => (
+                "このサインインはすでに完了しています",
+                "このタブは閉じてかまいません。",
+            ),
+            (Self::AlreadyFinished, Ko) => {
+                ("이 로그인은 이미 완료되었습니다", "이 탭은 닫아도 됩니다.")
+            }
+            (Self::NoLongerWaiting, En) => (
                 "This sign-in is no longer waiting",
                 "A newer sign-in replaced it. Close this tab and use the newest one.",
             ),
+            (Self::NoLongerWaiting, ZhCn) => (
+                "这次登录已不再等待",
+                "它已被更新的登录取代。请关掉这个页面，使用最新的那次。",
+            ),
+            (Self::NoLongerWaiting, Ja) => (
+                "このサインインはもう待機していません",
+                "新しいサインインに置き換えられました。このタブを閉じて、最新のものを使ってください。",
+            ),
+            (Self::NoLongerWaiting, Ko) => (
+                "이 로그인은 더 이상 대기하지 않습니다",
+                "더 새로운 로그인으로 대체되었습니다. 이 탭을 닫고 가장 최근 로그인을 사용하세요.",
+            ),
         }
     }
-}
 
-impl IntoResponse for Page {
-    fn into_response(self) -> Response {
-        let (heading, body) = self.text();
+    /// The page in `language`. It cannot be framed.
+    fn render(self, language: PageLanguage) -> Response {
+        let (heading, body) = self.text(language);
+        let lang = language.tag();
         let html = format!(
-            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+            "<!doctype html><html lang=\"{lang}\"><head><meta charset=\"utf-8\">\
              <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
              <title>Meshy DCC</title><style>body{{font-family:system-ui,sans-serif;\
              max-width:32rem;margin:4rem auto;padding:0 1rem;line-height:1.5}}</style>\
@@ -501,8 +609,10 @@ impl IntoResponse for Page {
             (header::X_FRAME_OPTIONS, "DENY"),
             (
                 header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; style-src 'unsafe-inline'",
+                "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
             ),
+            (header::VARY, "Accept-Language"),
+            (header::CONTENT_LANGUAGE, lang),
         ] {
             headers.insert(name, HeaderValue::from_static(value));
         }
@@ -621,6 +731,30 @@ mod tests {
             .await
             .unwrap();
         (resp.status().as_u16(), resp.text().await.unwrap())
+    }
+
+    /// Call the listener as a browser asking for `language` would.
+    async fn call_in(
+        session: &LinkSession,
+        language: &str,
+        pairs: &[(&str, &str)],
+    ) -> (u16, axum::http::HeaderMap, String) {
+        let mut url = url::Url::parse(&session.params().redirect_uri).unwrap();
+        for (key, value) in pairs {
+            url.query_pairs_mut().append_pair(key, value);
+        }
+        let resp = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(url)
+            .header(header::ACCEPT_LANGUAGE, language)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
+        (status, headers, resp.text().await.unwrap())
     }
 
     fn is_b64url_43(value: &str) -> bool {
@@ -751,6 +885,12 @@ mod tests {
         .await;
         assert_eq!(status, 200);
         assert!(page.contains("Meshy account connected"), "{page}");
+        assert!(
+            page.contains(
+                "Imports waiting for this account continue on their own. You can close this tab."
+            ),
+            "{page}"
+        );
         let (outcome, stored_first) = rx.recv().await.unwrap();
         assert!(matches!(outcome, LinkOutcome::SignedIn(_)), "{outcome:?}");
         assert!(stored_first, "credentials are written before the outcome");
@@ -962,5 +1102,111 @@ mod tests {
             .send()
             .await;
         assert!(refused.is_err());
+    }
+
+    const PAGES: [Page; 9] = [
+        Page::Connected,
+        Page::Denied,
+        Page::Network,
+        Page::Refused,
+        Page::TimedOut,
+        Page::NotSaved,
+        Page::NotThisSignIn,
+        Page::AlreadyFinished,
+        Page::NoLongerWaiting,
+    ];
+
+    /// Every page is written in each of the four languages, says so in
+    /// `lang` and `Content-Language`, and cannot be framed. The connected
+    /// page says that imports waiting for the account go on.
+    #[test]
+    fn every_page_is_written_in_every_language() {
+        for page in PAGES {
+            let mut seen = std::collections::HashSet::new();
+            for language in PageLanguage::ALL {
+                let (heading, body) = page.text(language);
+                assert!(!heading.is_empty() && !body.is_empty(), "{page:?}");
+                assert!(
+                    seen.insert(heading),
+                    "{page:?} {language:?} repeats a heading"
+                );
+                let response = page.render(language);
+                let headers = response.headers();
+                assert_eq!(headers[header::CONTENT_LANGUAGE], language.tag());
+                assert_eq!(headers[header::VARY], "Accept-Language");
+                assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
+                assert!(
+                    headers[header::CONTENT_SECURITY_POLICY]
+                        .to_str()
+                        .unwrap()
+                        .contains("frame-ancestors 'none'")
+                );
+            }
+        }
+        let continues = [
+            (
+                PageLanguage::En,
+                "Imports waiting for this account continue on their own",
+            ),
+            (
+                PageLanguage::ZhCn,
+                "等待这个账号的导入会自动继续，可以关掉这个页面",
+            ),
+            (
+                PageLanguage::Ja,
+                "このアカウントを待っているインポートは自動的に続行されます",
+            ),
+            (
+                PageLanguage::Ko,
+                "이 계정을 기다리던 가져오기는 자동으로 계속됩니다",
+            ),
+        ];
+        for (language, words) in continues {
+            assert!(
+                Page::Connected.text(language).1.contains(words),
+                "{language:?}"
+            );
+        }
+    }
+
+    /// The callback answers in the browser's language: a refused callback
+    /// and the connected page alike.
+    #[tokio::test]
+    async fn the_callback_page_speaks_the_browsers_language() {
+        let issuer = issuer_signing_in().await;
+        let temp = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(temp.path());
+        let (session, mut rx) = start(&store, &issuer.url, LINK_TTL).await;
+        let state = session.params().state.clone();
+
+        let (status, headers, page) = call_in(
+            &session,
+            "ja-JP,ja;q=0.9,en;q=0.8",
+            &[("code", "c"), ("state", "nope"), ("iss", &issuer.url)],
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(headers[header::CONTENT_LANGUAGE], "ja");
+        assert!(page.contains("<html lang=\"ja\">"), "{page}");
+        assert!(
+            page.contains("Meshy DCC が待っているサインインではありません"),
+            "{page}"
+        );
+
+        let (status, headers, page) = call_in(
+            &session,
+            "zh-CN,zh;q=0.9",
+            &[("code", "c"), ("state", &state), ("iss", &issuer.url)],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(headers[header::CONTENT_LANGUAGE], "zh-CN");
+        assert!(page.contains("已连接 Meshy 账号"), "{page}");
+        assert!(
+            page.contains("等待这个账号的导入会自动继续，可以关掉这个页面。"),
+            "{page}"
+        );
+        let (outcome, _) = rx.recv().await.unwrap();
+        assert!(matches!(outcome, LinkOutcome::SignedIn(_)), "{outcome:?}");
     }
 }

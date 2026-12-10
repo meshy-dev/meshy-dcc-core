@@ -84,10 +84,12 @@ impl AdminState {
     }
 
     /// Serve `/admin/api/imports/*` from `imports` instead of a service for
-    /// this gateway.
+    /// this gateway. The gateway's pages see its jobs like those of a
+    /// service for this gateway.
     #[cfg(feature = "admin")]
     #[must_use]
     pub fn with_imports(mut self, imports: crate::gateway::import::ImportService) -> Self {
+        crate::gateway::import::GatewayImports::for_gateway(&self.gateway).add(&imports);
         self.imports = Arc::new(imports.into());
         self
     }

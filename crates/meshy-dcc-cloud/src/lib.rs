@@ -19,6 +19,7 @@ pub mod import_params;
 pub mod link;
 pub mod mcp;
 pub mod oauth;
+pub mod page_language;
 pub mod profile;
 mod proxy;
 #[cfg(feature = "asset-transfer")]
@@ -35,6 +36,7 @@ pub use oauth::{
     AuthManager, CallbackParams, DevicePrompt, OAuthMetadata, PkceChallenge,
     validate_callback_query,
 };
+pub use page_language::PageLanguage;
 pub use profile::{
     CDN_ALLOWED_HOSTS, CloudProfile, ENV_MCP_URL, ENV_OAUTH_ISSUER, ENV_REDEEM_URL, ENV_WEB_ORIGIN,
     RedeemUrl, Region, dcc_type_to_consumer, validate_meshy_cdn_url,

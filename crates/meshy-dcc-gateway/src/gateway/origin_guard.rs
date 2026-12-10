@@ -16,6 +16,10 @@
 //! and passes; one that uses a host name needs that name in
 //! `MESHY_DCC_GATEWAY_ALLOWED_HOSTS`. Both lists are comma-separated; `*`
 //! allows everything.
+//!
+//! The connect page (`GET /connect`) is mounted outside this guard: it checks
+//! its own requests, more strictly, and answers even its refusals with
+//! headers that forbid framing (`gateway::connect`).
 
 use std::net::IpAddr;
 
@@ -60,6 +64,19 @@ fn listed(env: &str, value: &str) -> bool {
 #[cfg(feature = "admin")]
 pub(crate) fn is_loopback_authority(authority: &str) -> bool {
     is_loopback_name(&host_name(authority))
+}
+
+/// Whether `authority` is `127.0.0.1:<port>`, `localhost:<port>` or
+/// `[::1]:<port>`: how a browser on this computer names the gateway. Neither
+/// other loopback names nor `MESHY_DCC_GATEWAY_ALLOWED_HOSTS` count.
+#[cfg(feature = "admin")]
+pub(crate) fn is_exact_loopback_authority(authority: &str) -> bool {
+    let Some((host, port)) = authority.trim().rsplit_once(':') else {
+        return false;
+    };
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && (host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || host == "[::1]")
 }
 
 /// Whether `authority` (`host[:port]`) may name this gateway: an IP literal, a
@@ -175,6 +192,33 @@ mod tests {
             Some("192.168.1.20:19765")
         ));
         assert!(!origin_allowed("http://127.0.0.1:19765", None));
+    }
+
+    #[cfg(feature = "admin")]
+    #[test]
+    fn only_the_exact_loopback_names_name_the_gateway_for_its_pages() {
+        for allowed in [
+            "127.0.0.1:19765",
+            "localhost:19765",
+            "LOCALHOST:29541",
+            "[::1]:19765",
+        ] {
+            assert!(is_exact_loopback_authority(allowed), "{allowed}");
+        }
+        for refused in [
+            "127.0.0.1",
+            "127.0.0.1:",
+            "127.0.0.2:19765",
+            "app.localhost:19765",
+            "192.168.1.20:19765",
+            "[::1]",
+            "evil.example:19765",
+            "127.0.0.1:19765.evil.example",
+            "127.0.0.1:x",
+            "",
+        ] {
+            assert!(!is_exact_loopback_authority(refused), "{refused}");
+        }
     }
 
     #[test]

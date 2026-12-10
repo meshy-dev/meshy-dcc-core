@@ -712,6 +712,18 @@ impl Jobs {
     }
 }
 
+/// An import waiting for a usable Meshy account, as the gateway's own
+/// pages show it: the application it goes to, the name its request gave it
+/// and why it waits. Never its ticket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AwaitingImport {
+    pub job_id: String,
+    pub dcc_type: String,
+    pub name: Option<String>,
+    /// `account_not_linked`, `account_reauth_required` or `account_mismatch`.
+    pub account_issue: String,
+}
+
 /// The jobs of one import service. Clones share the same jobs.
 #[derive(Clone, Default)]
 pub(crate) struct ImportJobStore {
@@ -849,6 +861,24 @@ impl ImportJobStore {
         })
     }
 
+    /// Cancel job `job_id` as [`Self::cancel`] does, but only while it waits
+    /// for an account. Returns whether it did: a job that has gone on, ended
+    /// or is unknown stays as it is.
+    pub(crate) fn cancel_awaiting_account(&self, job_id: &str) -> bool {
+        self.with(|jobs, removed| {
+            let Some(job) = jobs
+                .jobs
+                .get_mut(job_id)
+                .filter(|job| job.status == JobStatus::Running && job.stage == "awaiting_account")
+            else {
+                return false;
+            };
+            removed.extend(job.fail(JobFailure::new("cancelled", "Cancelled by the user")));
+            job.cancelled.cancel();
+            true
+        })
+    }
+
     /// What cancels the background work of job `job_id`.
     fn cancellation(&self, job_id: &str) -> Option<CancellationToken> {
         self.with(|jobs, _| jobs.jobs.get(job_id).map(|job| job.cancelled.clone()))
@@ -974,6 +1004,29 @@ impl ImportJobStore {
             jobs.jobs
                 .values()
                 .filter_map(|job| job.staged.as_ref().map(|s| s.staging_dir.clone()))
+                .collect()
+        })
+    }
+
+    /// The jobs waiting for a Meshy account, each with when it was
+    /// accepted.
+    pub(crate) fn awaiting_account(&self) -> Vec<(Instant, AwaitingImport)> {
+        self.with(|jobs, _| {
+            jobs.jobs
+                .values()
+                .filter(|job| job.status == JobStatus::Running && job.stage == "awaiting_account")
+                .map(|job| {
+                    let waiting = AwaitingImport {
+                        job_id: job.job_id.clone(),
+                        dcc_type: job.request.dcc_type.clone(),
+                        name: job.request.name.clone(),
+                        account_issue: job
+                            .account_issue
+                            .clone()
+                            .unwrap_or_else(|| "account_not_linked".to_string()),
+                    };
+                    (job.created_at, waiting)
+                })
                 .collect()
         })
     }

@@ -50,9 +50,10 @@ pub use http::{
     json_object,
 };
 pub use installed::dcc_key;
+pub use jobs::AwaitingImport;
 #[cfg(test)]
 pub(crate) use service::SUBMIT_HOLD;
-pub use service::{ImportRejection, ImportService, ResolveOutcome};
+pub use service::{GatewayImports, ImportRejection, ImportService, ResolveOutcome};
 pub use types::*;
 
 pub use meshy_dcc_cloud::asset::AssetFetcher;

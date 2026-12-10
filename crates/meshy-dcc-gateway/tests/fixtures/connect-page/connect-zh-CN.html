@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>连接 Meshy 账号 · Meshy DCC</title>
+<style>:root{color-scheme:light dark;--bg:#f4f4f5;--card:#fff;--text:#18181b;--muted:#52525b;--line:#e4e4e7;--accent:#18181b;--on-accent:#fff}@media (prefers-color-scheme:dark){:root{--bg:#09090b;--card:#18181b;--text:#f4f4f5;--muted:#a1a1aa;--line:#27272a;--accent:#f4f4f5;--on-accent:#18181b}}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}main{max-width:34rem;margin:4rem auto;padding:2rem;background:var(--card);border:1px solid var(--line);border-radius:12px}.brand{margin:0 0 .25rem;font-size:.875rem;font-weight:600;color:var(--muted)}h1{margin:0 0 1rem;font-size:1.5rem;line-height:1.3}h2{margin:2rem 0 .5rem;font-size:1rem}p{margin:0 0 1rem}.note{color:var(--muted);font-size:.875rem}form{margin:0}button,a.button{display:inline-block;font:inherit;font-weight:600;cursor:pointer;border-radius:8px;padding:.5rem 1rem;border:1px solid var(--accent);background:var(--accent);color:var(--on-accent);text-decoration:none}button.secondary{font-weight:400;background:transparent;color:var(--text);border-color:var(--line)}ul{list-style:none;margin:0;padding:0}li{display:flex;gap:1rem;align-items:center;justify-content:space-between;padding:.75rem 0;border-top:1px solid var(--line)}li strong{display:block;overflow-wrap:anywhere}li span{display:block;color:var(--muted);font-size:.875rem}@media (max-width:40rem){main{margin:0;min-height:100vh;border:0;border-radius:0;padding:1.5rem 1rem}}</style>
+</head>
+<body>
+<main>
+<p class="brand">Meshy DCC</p>
+<h1>连接 Meshy 账号</h1>
+<p>本机的 Meshy DCC 已连接 meshy.ai 的 Meshy 账号。</p>
+<p class="note">连接新账号会替换本机当前的登录，Meshy DCC 窗口和命令行也会换成新账号。</p>
+<form method="post" action="/connect/sign-in"><input type="hidden" name="region" value="global"><button type="submit">连接 Meshy 账号</button></form>
+<h2>等待账号的导入</h2>
+<ul>
+<li><div><strong>Hero</strong><span>Blender · 连接 Meshy 账号后会自动导入</span></div><form method="post" action="/connect/imports/job-0001/cancel"><input type="hidden" name="region" value="global"><button type="submit" class="secondary">取消</button></form></li>
+<li><div><strong>&lt;i&gt;Robot &amp; &#39;Co&#39;</strong><span>Maya · 从另一个 Meshy 账号发送，连接那个账号后会自动导入</span></div><form method="post" action="/connect/imports/job-0002/cancel"><input type="hidden" name="region" value="global"><button type="submit" class="secondary">取消</button></form></li>
+<li><div><strong>Meshy 模型</strong><span>Houdini · 重新连接后会自动导入</span></div><form method="post" action="/connect/imports/job-0003/cancel"><input type="hidden" name="region" value="global"><button type="submit" class="secondary">取消</button></form></li>
+<li><div><strong>Tree</strong><span>Blender · 连接 Meshy 账号后会自动导入</span></div><form method="post" action="/connect/imports/job-0004/cancel"><input type="hidden" name="region" value="global"><button type="submit" class="secondary">取消</button></form></li>
+</ul>
+</main>
+</body>
+</html>
