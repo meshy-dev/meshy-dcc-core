@@ -239,6 +239,11 @@ mod admin_surface {
         )
         .await;
         assert_eq!(status, 201, "{queued}");
+        // The queued link keeps neither the format nor the conflict policy
+        // an earlier link carried.
+        for key in ["format", "conflict_policy"] {
+            assert!(queued["item"].get(key).is_none(), "{key}: {queued}");
+        }
         let id = queued["item"]["id"].as_str().unwrap().to_string();
         call(Method::GET, "/admin/api/pending-imports", None).await;
         let (status, _) = call(
@@ -266,6 +271,10 @@ mod admin_surface {
         .await;
         assert_eq!(status, 200, "{confirmed}");
         assert_eq!(confirmed["import_request"]["ticket"], t.as_str());
+        assert!(
+            confirmed["import_request"].get("format").is_none(),
+            "{confirmed}"
+        );
         let request = confirmed["import_request"].clone();
         let (status, accepted) = call(
             Method::POST,

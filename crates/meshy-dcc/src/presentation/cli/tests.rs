@@ -166,7 +166,7 @@ fn a_link_after_the_separator_cannot_add_options() {
     let parsed = Args::try_parse_from(["meshy-dcc", "handle-url", "--", "--yes"]).unwrap();
     assert!(matches!(
         parsed.command,
-        Command::HandleUrl { ref uri, yes: false } if uri == "--yes"
+        Command::HandleUrl { ref uri, yes: false, .. } if uri == "--yes"
     ));
     let parsed = Args::try_parse_from(["meshy-dcc", "handle-url", "--", link]).unwrap();
     assert!(matches!(
@@ -198,6 +198,19 @@ async fn recording_gateway(
     std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>,
     tokio::task::JoinHandle<()>,
 ) {
+    answering_gateway(vec![("POST /admin/api/pending-imports", enqueue)]).await
+}
+
+/// A stand-in gateway that records every request it receives and answers
+/// each of `answers` (`"METHOD /path"`) as given, anything else with
+/// `{"status": "ok"}`.
+async fn answering_gateway(
+    answers: Vec<(&'static str, (u16, Value))>,
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+    tokio::task::JoinHandle<()>,
+) {
     use axum::Router;
     use axum::http::{Method, StatusCode, Uri};
 
@@ -205,16 +218,16 @@ async fn recording_gateway(
     let log = seen.clone();
     let app = Router::new().fallback(move |method: Method, uri: Uri, body: String| {
         let log = log.clone();
-        let enqueue = enqueue.clone();
+        let answers = answers.clone();
         async move {
             let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-            log.lock()
-                .unwrap()
-                .push((format!("{method} {}", uri.path()), body));
-            let (status, payload) = match uri.path() {
-                "/admin/api/pending-imports" => enqueue,
-                _ => (200, serde_json::json!({"status": "ok"})),
-            };
+            let request = format!("{method} {}", uri.path());
+            log.lock().unwrap().push((request.clone(), body));
+            let (status, payload) = answers
+                .into_iter()
+                .find(|(asked, _)| *asked == request)
+                .map(|(_, answer)| answer)
+                .unwrap_or((200, serde_json::json!({"status": "ok"})));
             (StatusCode::from_u16(status).unwrap(), axum::Json(payload))
         }
     });
@@ -233,11 +246,24 @@ async fn handle_link(
     gateway_url: &str,
     opened: &std::sync::Mutex<Vec<String>>,
 ) -> anyhow::Result<Value> {
+    handle_link_choosing(link, yes, None, non_interactive, gateway_url, opened).await
+}
+
+/// [`handle_link`] with `--conflict-policy`.
+async fn handle_link_choosing(
+    link: &str,
+    yes: bool,
+    conflict_policy: Option<&str>,
+    non_interactive: bool,
+    gateway_url: &str,
+    opened: &std::sync::Mutex<Vec<String>>,
+) -> anyhow::Result<Value> {
     let parsed = crate::application::handle_url::parse_meshy_dcc_url(link)?;
     run_handle_url(
         parsed,
         HandleUrlOptions {
             yes,
+            conflict_policy: conflict_policy.map(str::to_string),
             non_interactive,
             gateway_url,
             no_auto_gateway: true,
@@ -400,6 +426,120 @@ async fn only_the_yes_flag_imports_without_a_confirmation() {
         assert_ne!(body["request_id"], "link-req-1", "{body}");
     }
     assert_ne!(imports[0]["request_id"], imports[1]["request_id"]);
+    server.abort();
+}
+
+/// The project choice for `--yes` comes from `--conflict-policy`, which
+/// needs `--yes`; the link's own conflict policy stays ignored.
+#[tokio::test]
+async fn the_yes_flag_takes_the_project_choice_from_the_command_line() {
+    for argv in [
+        vec![
+            "meshy-dcc",
+            "handle-url",
+            IMPORT_LINK,
+            "--conflict-policy",
+            "import_resource",
+        ],
+        vec![
+            "meshy-dcc",
+            "handle-url",
+            IMPORT_LINK,
+            "--yes",
+            "--conflict-policy",
+            "overwrite_all",
+        ],
+    ] {
+        assert!(Args::try_parse_from(&argv).is_err(), "{argv:?}");
+    }
+    let parsed = Args::try_parse_from([
+        "meshy-dcc",
+        "handle-url",
+        IMPORT_LINK,
+        "--yes",
+        "--conflict-policy",
+        "import_resource",
+    ])
+    .expect("parse --conflict-policy");
+    assert!(matches!(
+        parsed.command,
+        Command::HandleUrl { yes: true, conflict_policy: Some(ref policy), .. }
+            if policy == "import_resource"
+    ));
+
+    let (url, seen, server) = answering_gateway(Vec::new()).await;
+    let opened = std::sync::Mutex::new(Vec::new());
+    let earlier = format!("{IMPORT_LINK}{EARLIER_LINK_PARAMETERS}");
+    handle_link_choosing(&earlier, true, Some("import_resource"), true, &url, &opened)
+        .await
+        .expect("imported");
+    let requests = seen.lock().unwrap().clone();
+    let (request, body) = requests.last().expect("an import request");
+    assert_eq!(request, "POST /admin/api/imports/import");
+    assert_eq!(body["conflict_policy"], "import_resource", "{body}");
+    assert!(body.get("instance_id").is_none(), "{body}");
+    server.abort();
+}
+
+/// With `--yes` nobody answers the app's question about its open project:
+/// the import is refused with the choices and how to make one, and its job
+/// is cancelled rather than left to expire.
+#[tokio::test]
+async fn a_yes_import_the_app_asks_about_is_refused_and_cancelled() {
+    let waiting = serde_json::json!({
+        "job_id": "job-1",
+        "status": "needs_action",
+        "stage": "awaiting_resolution",
+        "code": "project_already_open",
+        "message": "A project is open",
+        "details": {
+            "dirty": false,
+            "file_name": "hero.spp",
+            "allowed_policies": ["import_resource", "close_and_new"],
+        },
+    });
+    let (url, seen, server) = answering_gateway(vec![
+        (
+            "POST /admin/api/imports/import",
+            (
+                202,
+                serde_json::json!({"job_id": "job-1", "status": "running"}),
+            ),
+        ),
+        ("GET /admin/api/imports/jobs/job-1", (200, waiting)),
+    ])
+    .await;
+    let opened = std::sync::Mutex::new(Vec::new());
+
+    let err = handle_link(IMPORT_LINK, true, true, &url, &opened)
+        .await
+        .expect_err("the app's question has no answer");
+    let refusal = err
+        .downcast_ref::<crate::domain::refusal::Refusal>()
+        .expect("a refusal");
+    assert_eq!(refusal.reason, "needs_action");
+    assert!(refusal.message.contains("A project is open"), "{refusal:?}");
+    assert!(refusal.message.contains("--conflict-policy"), "{refusal:?}");
+    let details = refusal.details.clone().expect("details");
+    assert_eq!(details["code"], "project_already_open", "{details}");
+    assert_eq!(
+        details["allowed_policies"],
+        serde_json::json!(["import_resource", "close_and_new"]),
+        "{details}"
+    );
+    let shown = format!("{err} {err:?} {details}");
+    assert!(!shown.contains(&LINK_TICKET[4..]), "{shown}");
+    let requests: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(r, _)| r.clone())
+        .collect();
+    assert_eq!(
+        requests.last().map(String::as_str),
+        Some("POST /admin/api/imports/jobs/job-1/cancel"),
+        "{requests:?}"
+    );
     server.abort();
 }
 

@@ -365,7 +365,8 @@ export type ImportPayload = {
   url?: string;
   /** an import ticket the gateway redeems with the local Meshy sign-in. */
   ticket?: string;
-  format: string;
+  /** The model format of a `url`; a ticket names none, Meshy picks one when it is redeemed. */
+  format?: string;
   name?: string;
   conflict_policy?: 'ask' | 'close_and_new' | 'import_resource' | string;
   animation?: boolean;

@@ -312,6 +312,24 @@ pub async fn cancel_waiting_imports() {
     }
 }
 
+/// Cancel the gateway's import job `job_id` while it can still be
+/// cancelled. Best effort: a job left behind ends by itself.
+pub async fn cancel_gateway_import(base_url: &str, job_id: &str) {
+    let Ok(http) = meshy_dcc_gateway_ensure::local_client_builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+    else {
+        return;
+    };
+    let trimmed = base_url.trim_end_matches('/');
+    let _ = http
+        .post(format!(
+            "{trimmed}{GATEWAY_IMPORTS_PATH}/jobs/{job_id}/cancel"
+        ))
+        .send()
+        .await;
+}
+
 /// What to tell the user when the job starts waiting for a Meshy account
 /// because of `issue`.
 fn account_wait_notice(issue: &str) -> String {
