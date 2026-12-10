@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, anyhow};
@@ -243,6 +244,30 @@ impl Drop for WaitingJob {
     }
 }
 
+/// Imports this command has submitted whose job it does not know yet.
+static SUBMITTING: AtomicUsize = AtomicUsize::new(0);
+
+/// Longest an interrupt waits for the gateway to answer the imports being
+/// submitted, so it can cancel the jobs they start.
+const SUBMIT_WAIT: Duration = Duration::from_secs(5);
+
+/// An import being submitted, until its job is a [`WaitingJob`] or it has
+/// none.
+struct Submitting;
+
+impl Submitting {
+    fn new() -> Self {
+        SUBMITTING.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Submitting {
+    fn drop(&mut self) {
+        SUBMITTING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Forget one wait on the job cancelled at `cancel_url`: another wait may
 /// follow the same job.
 fn forget_one(waits: &mut Vec<String>, cancel_url: &str) {
@@ -251,10 +276,14 @@ fn forget_one(waits: &mut Vec<String>, cancel_url: &str) {
     }
 }
 
-/// Cancel the import jobs this command waits for, on an interrupt. A job
-/// whose import has started in the application cannot be cancelled and
-/// finishes.
+/// Cancel the import jobs this command waits for, on an interrupt, also the
+/// jobs of imports the gateway has yet to answer. A job whose import has
+/// started in the application cannot be cancelled and finishes.
 pub async fn cancel_waiting_imports() {
+    let since = Instant::now();
+    while SUBMITTING.load(Ordering::SeqCst) > 0 && since.elapsed() < SUBMIT_WAIT {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let urls = std::mem::take(&mut *waiting_jobs());
     if urls.is_empty() {
         return;
@@ -435,6 +464,7 @@ pub async fn submit_and_poll_gateway_import(
         body.insert("animation".to_string(), json!(animation));
     }
 
+    let submitting = Submitting::new();
     let response = http
         .post(&import_url)
         .header("content-type", "application/json")
@@ -497,6 +527,7 @@ pub async fn submit_and_poll_gateway_import(
 
     let job_url = format!("{trimmed}{GATEWAY_IMPORTS_PATH}/jobs/{job_id}");
     let _waiting = WaitingJob::new(format!("{job_url}/cancel"));
+    drop(submitting);
     let mut wait = JobWait::new(Instant::now());
     let mut notices = AccountWaitNotices::default();
     loop {
@@ -906,6 +937,99 @@ mod tests {
         assert!(error.to_string().contains("(cancelled)"), "{error}");
         assert_eq!(cancels.load(Ordering::SeqCst), 1);
         assert!(!waiting_jobs().contains(&cancel_url));
+        server.abort();
+    }
+
+    /// An interrupt while the gateway admits the import waits for the job
+    /// it starts and cancels it: the job never goes on without the command.
+    #[tokio::test]
+    async fn an_interrupt_while_the_import_is_submitted_cancels_the_job_it_starts() {
+        #[derive(Default)]
+        struct Gateway {
+            received: tokio::sync::Notify,
+            answer: tokio::sync::Notify,
+            cancels: AtomicUsize,
+        }
+        let gateway = Arc::new(Gateway::default());
+        let app = Router::new()
+            .route(
+                "/admin/api/imports/import",
+                post(|State(gateway): State<Arc<Gateway>>| async move {
+                    gateway.received.notify_one();
+                    gateway.answer.notified().await;
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(
+                            json!({"job_id": "job-6", "status": "running", "stage": "downloading"}),
+                        ),
+                    )
+                }),
+            )
+            .route(
+                "/admin/api/imports/jobs/job-6",
+                get(|State(gateway): State<Arc<Gateway>>| async move {
+                    if gateway.cancels.load(Ordering::SeqCst) == 0 {
+                        Json(json!({
+                            "job_id": "job-6", "status": "running",
+                            "stage": "awaiting_account", "account_issue": "account_not_linked"
+                        }))
+                    } else {
+                        Json(json!({
+                            "job_id": "job-6", "status": "error", "stage": "awaiting_account",
+                            "code": "cancelled", "message": "Cancelled by the user"
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/admin/api/imports/jobs/job-6/cancel",
+                post(|State(gateway): State<Arc<Gateway>>| async move {
+                    gateway.cancels.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"job_id": "job-6", "status": "error", "code": "cancelled"}))
+                }),
+            )
+            .with_state(gateway.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://{addr}");
+
+        let wait = tokio::spawn(async move {
+            submit_and_poll_gateway_import(
+                &base,
+                GatewayImportRequest {
+                    request_id: "r-6".to_string(),
+                    dcc_type: "blender".to_string(),
+                    instance_id: None,
+                    source: GatewayImportSource::Ticket("mdt_test".to_string()),
+                    format: "glb".to_string(),
+                    name: None,
+                    conflict_policy: None,
+                    animation: None,
+                },
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), gateway.received.notified())
+            .await
+            .expect("the import was submitted");
+        // The interrupt comes before the gateway's answer.
+        let interrupt = tokio::spawn(cancel_waiting_imports());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        gateway.answer.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), interrupt)
+            .await
+            .expect("the interrupt ends")
+            .unwrap();
+        assert_eq!(gateway.cancels.load(Ordering::SeqCst), 1);
+        let error = tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .expect("the wait ends")
+            .unwrap()
+            .expect_err("cancelled");
+        assert!(error.to_string().contains("(cancelled)"), "{error}");
         server.abort();
     }
 
