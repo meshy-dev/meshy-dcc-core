@@ -275,6 +275,13 @@ function PendingImportCard(props: {
   const followed = useRef<string | null>(null);
   const confirming = useRef(false);
 
+  /** Clear the link once its import is in the scene. A newer attempt from
+   * another window keeps the link (the gateway refuses): the card then
+   * follows that attempt. */
+  async function clearImportedLink() {
+    await dismissMutation.mutateAsync(item.id).catch(() => undefined);
+  }
+
   /** Show job `jobId` until it ends or waits for a decision. */
   async function followJob(jobId: string) {
     followed.current = jobId;
@@ -294,7 +301,7 @@ function PendingImportCard(props: {
       return;
     }
     if (finalJob.status === 'ok') {
-      await dismissMutation.mutateAsync(item.id);
+      await clearImportedLink();
       setPhase({
         kind: 'ok',
         message: t('product.pendingImport.imported', { asset: assetLabel, app: dccLabel }),
@@ -394,7 +401,7 @@ function PendingImportCard(props: {
       await resolveImportJob(jobId, policy);
       const finalJob = await pollImportJobUntilSettled(jobId, showRunning);
       if (finalJob.status === 'ok') {
-        await dismissMutation.mutateAsync(item.id);
+        await clearImportedLink();
         setPhase({
           kind: 'ok',
           message: t('product.pendingImport.imported', { asset: assetLabel, app: dccLabel }),

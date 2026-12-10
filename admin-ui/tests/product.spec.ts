@@ -1379,6 +1379,19 @@ test.describe('meshy-dcc ui', () => {
       expect(calls.imports).toHaveLength(0);
     });
 
+    test('an import that ends while another window runs a newer attempt still says it imported', async ({ page }) => {
+      const calls = await linkWaiting(page, { auth: () => signedIn('global') });
+      // The newer attempt keeps the link: the gateway refuses to dismiss it.
+      await page.route('**/admin/api/pending-imports/pend-1/dismiss', (route) =>
+        route.fulfill({ status: 409, json: { ok: false, error: 'import_running', message: 'the link’s import is still running' } }));
+      await open(page, 'home');
+      const card = page.getByRole('region', { name: 'Confirm Send To Import' });
+      await card.getByRole('button', { name: 'Confirm & Import' }).click();
+      await expect(card).toContainText('Imported “Crate” into Blender');
+      await expect(card).not.toContainText('still running');
+      expect(calls.imports).toHaveLength(1);
+    });
+
     test('a cancel that fails keeps the card waiting and follows the job to its end', async ({ page }) => {
       const calls = await linkWaiting(page, { auth: () => signedOut });
       let job: Record<string, unknown> = { status: 'running', stage: 'awaiting_account', account_issue: 'account_not_linked' };

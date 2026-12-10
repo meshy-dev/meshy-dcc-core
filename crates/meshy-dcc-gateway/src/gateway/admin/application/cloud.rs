@@ -41,7 +41,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::gateway::admin::state::AdminState;
-use crate::gateway::import::ImportService;
+use crate::gateway::import::{ImportService, JobStatus};
 use crate::gateway::origin_guard::is_loopback_authority;
 
 /// Maximum number of pending `meshy-dcc://import` items retained in memory.
@@ -966,28 +966,27 @@ pub async fn handle_pending_imports_confirm(
     Json(answer).into_response()
 }
 
-/// `POST /admin/api/pending-imports/{id}/dismiss`. Dismissing a link
-/// abandons it: the import its current attempt started is cancelled too,
-/// also when the page has not seen that import. An import that has reached
-/// the application cannot be cancelled, and the link stays.
+/// `POST /admin/api/pending-imports/{id}/dismiss`. A link whose current
+/// attempt's import still runs stays (`409 import_running`), so no page hides
+/// an import that can still reach the scene: the page follows that import and
+/// cancels it there. Dismissing never cancels an import.
 pub async fn handle_pending_imports_dismiss(
     State(state): State<AdminState>,
     Path(id): Path<String>,
 ) -> Response {
     let imports = state.imports();
-    let job_id = state
+    let running = state
         .pending_imports
         .get(&id, imports)
         .and_then(|item| item.attempt_request_id)
-        .and_then(|request_id| imports.job_id_for_request(&request_id));
-    if let Some(job_id) = job_id
-        && let Err(refused) = imports.cancel(&job_id)
-        && refused.status == StatusCode::CONFLICT
-    {
+        .and_then(|request_id| imports.job_id_for_request(&request_id))
+        .and_then(|job_id| imports.job(&job_id).ok())
+        .is_some_and(|job| job.status == JobStatus::Running);
+    if running {
         return error_response(
             StatusCode::CONFLICT,
-            &refused.body.code,
-            "the import has started in the application and cannot be cancelled",
+            "import_running",
+            "the link's import is still running; cancel the import instead",
         );
     }
     match state
