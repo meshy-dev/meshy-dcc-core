@@ -133,8 +133,10 @@ pub(super) fn texts(language: PageLanguage) -> &'static Texts {
 }
 
 /// The page's look, after Meshy's design tokens (named as they are there):
-/// dark first, with the light values when the system asks for them. Only
-/// system fonts: the page loads nothing.
+/// dark first, with the light values when the system asks for them. The
+/// page loads no font: it uses Inter when this computer has it, else the
+/// system's. No CJK font is named, so the browser picks one for the page's
+/// language.
 const STYLE: &str = ":root{color-scheme:dark;\
 --bg-strong:#0e0e0e;--bg-base:#181818;--bg-sub:#1e1e1e;\
 --bg-translucent:#ffffff0d;--bg-translucent-strong:#ffffff1a;--bg-translucent-strongest:#ffffff33;\
@@ -153,9 +155,7 @@ const STYLE: &str = ":root{color-scheme:dark;\
 body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;\
 padding:24px 16px;background:var(--bg-strong);color:var(--label-base);\
 font:400 14px/20px Inter,-apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,\
-\"Helvetica Neue\",Arial,\"PingFang SC\",\"Hiragino Sans\",\"Microsoft YaHei\",\
-\"Yu Gothic\",\"Apple SD Gothic Neo\",\"Malgun Gothic\",sans-serif;\
--webkit-font-smoothing:antialiased}\
+\"Helvetica Neue\",Arial,sans-serif;-webkit-font-smoothing:antialiased}\
 main{width:100%;max-width:30rem;padding:24px;background:var(--bg-base);\
 border:1px solid var(--bg-translucent);border-radius:24px;box-shadow:var(--shadow-lg)}\
 main>:last-child{margin-bottom:0}\
@@ -195,7 +195,8 @@ li span{display:block;margin-top:2px;color:var(--label-soft);font-size:12px;line
 li form{flex:none}\
 @media (max-width:30rem){body{display:block;padding:0}\
 main{max-width:none;min-height:100vh;padding:24px 16px;border:0;border-radius:0;\
-box-shadow:none}}";
+box-shadow:none}\
+button.secondary{height:32px;padding:0 12px}}";
 
 /// Meshy's logo, drawn in the page: an image the page loaded would need a
 /// looser policy.
