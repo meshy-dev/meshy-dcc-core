@@ -1,8 +1,6 @@
 //! End-to-end coverage for `meshy-dcc report`: the preview with findings from a
 //! gateway that is already running, and what a send does and reports.
 
-mod support;
-
 use std::collections::HashMap;
 
 use axum::Router;
@@ -13,7 +11,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 
-use support::*;
+use crate::support::*;
 
 /// Answers the feedback query (one finding and one legacy row, for `24h` only)
 /// and accepts reports at `/report`.

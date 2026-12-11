@@ -18,19 +18,28 @@ split-debuginfo = "packed"
 # for backtraces. On Windows this shrinks per-binary .pdb files ~70%, which
 # cuts link time significantly.
 codegen-units = 16
-debug = 1
+debug = "line-tables-only"
+# macOS/Linux: "unpacked" avoids dsymutil / embedding full DWARF into binaries.
+# Windows (MSVC): unsupported values are ignored by Cargo (falls back to PDB).
+split-debuginfo = "unpacked"
 
 [profile.dev]
-# debug=1 (line-tables-only): strips type/variable metadata but keeps file:line
-# info for backtraces. Reduces PDB/DWARF by ~70% which speeds up the linker.
+# debug="line-tables-only": strips type/variable metadata but keeps file:line
+# info for backtraces. Reduces PDB/DWARF significantly and speeds up linking.
 # Use `debug = 2` (or `CARGO_PROFILE_DEV_DEBUG=2`) when you need full
 # variable inspection in a debugger.
-debug = 1
-opt-level = 1
+debug = "line-tables-only"
+opt-level = 0
 codegen-units = 16
-# macOS: "packed" avoids dsymutil which is the #1 macOS link bottleneck.
-# Windows/Linux: ignored.
-split-debuginfo = "packed"
+# macOS/Linux: "unpacked" avoids dsymutil / embedding full DWARF into binaries.
+# Windows (MSVC): unsupported values are ignored by Cargo (falls back to PDB).
+split-debuginfo = "unpacked"
+
+# Optimize third-party dependencies lightly with no debuginfo so dev builds
+# keep small artifacts and avoid rebuilding deps with workspace debuginfo.
+[profile.dev.package."*"]
+opt-level = 1
+debug = 0
 
 # ── Faster linker for Windows (requires LLVM/LLD installed) ─────────────────
 # Install LLVM: winget install LLVM.LLVM

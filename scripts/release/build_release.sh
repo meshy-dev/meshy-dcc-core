@@ -8,6 +8,8 @@ set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo"
+# Isolate release builds so --remap-path-prefix RUSTFLAGS never invalidate dev caches.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target/release-build}"
 out="${1:-dist/release}"
 mkdir -p "$out"
 
@@ -54,7 +56,7 @@ if [[ -n "$exe" ]]; then
 fi
 cargo build --profile dist "${packages[@]}"
 for binary in "${binaries[@]}"; do
-    cp "target/dist/$binary$exe" "$out/"
+    cp "$CARGO_TARGET_DIR/dist/$binary$exe" "$out/"
 done
 
 "$python" scripts/release/scrub_artifacts.py "$repo" "$out"

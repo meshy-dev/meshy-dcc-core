@@ -2,8 +2,8 @@
 //! `HTTP_PROXY` and `HTTPS_PROXY` set and no `NO_PROXY`: the CLI's check that
 //! the gateway runs (`handle-url` makes it first), and the gateway's calls and
 //! health probes to a DCC instance. A gateway on another machine is still
-//! reached through the proxy. A test binary of its own, as it sets those
-//! variables.
+//! reached through the proxy. Runs the client assertions in a subprocess so
+//! setting proxy variables never affects sibling tests in the suite.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -85,28 +85,74 @@ fn free_port() -> u16 {
         .port()
 }
 
+const PROXY_CHILD_ENV: &str = "MESHY_DCC_TEST_PROXY_CHILD";
+
 #[test]
 fn requests_to_this_computer_skip_the_proxy() {
+    if std::env::var_os(PROXY_CHILD_ENV).is_some() {
+        run_proxy_child();
+        return;
+    }
+
     let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
-    // SAFETY: the only test in this binary, before it starts other threads.
-    unsafe {
-        for key in [
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-        ] {
-            std::env::set_var(key, &proxy_url);
-        }
-        std::env::remove_var("NO_PROXY");
-        std::env::remove_var("no_proxy");
-        std::env::set_var("MESHY_DCC_TELEMETRY", "0");
-    }
     let seen = serve_proxy(proxy);
 
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "local_requests_skip_the_proxy::requests_to_this_computer_skip_the_proxy",
+        "--nocapture",
+    ])
+    .env(PROXY_CHILD_ENV, "1")
+    .env_remove("NO_PROXY")
+    .env_remove("no_proxy")
+    .env("MESHY_DCC_TELEMETRY", "0");
+    for key in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        cmd.env(key, &proxy_url);
+    }
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "proxy subprocess failed ({}):\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let remote = "http://gateway.example.invalid/v1/readyz";
+    assert!(
+        seen.lock()
+            .unwrap()
+            .contains(&format!("GET {remote} HTTP/1.1")),
+        "the remote gateway was not reached through the proxy"
+    );
+
+    let local: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| {
+            ["127.0.0.1", "localhost", "[::1]"]
+                .iter()
+                .any(|host| line.contains(host))
+        })
+        .cloned()
+        .collect();
+    assert!(
+        local.is_empty(),
+        "requests to this computer went to the proxy: {local:?}"
+    );
+}
+
+fn run_proxy_child() {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -192,26 +238,6 @@ fn requests_to_this_computer_skip_the_proxy() {
             assert!(
                 matches!(refused, Err(meshy_dcc_lifecycle::infra::http::HttpError::Status { status, .. }) if status == 502),
                 "{refused:?}"
-            );
-            assert!(
-                seen.lock().unwrap().contains(&format!("GET {remote} HTTP/1.1")),
-                "the remote gateway was not reached through the proxy"
-            );
-
-            let local: Vec<String> = seen
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|line| {
-                    ["127.0.0.1", "localhost", "[::1]"]
-                        .iter()
-                        .any(|host| line.contains(host))
-                })
-                .cloned()
-                .collect();
-            assert!(
-                local.is_empty(),
-                "requests to this computer went to the proxy: {local:?}"
             );
 
             for task in [outcome.gateway_abort, outcome.challenger_abort]

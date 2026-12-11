@@ -1,7 +1,5 @@
 //! CLI process restarts recover launch ownership from Core's authoritative store.
 
-mod support;
-
 use meshy_dcc::application::instance_launch::LifecycleStore;
 use meshy_dcc::domain::start_instance::LifecycleOperation;
 use meshy_dcc_transport::discovery::file_registry::FileRegistry;
@@ -42,7 +40,8 @@ fn list_recovers_the_same_owned_launch_in_fresh_cli_processes() {
     let registry = root.path().to_string_lossy();
     let args = ["--no-auto-gateway", "--gateway", "local", "list"];
     for _ in 0..2 {
-        let inventory = support::run_json_with_env(&args, &[("MESHY_DCC_REGISTRY_DIR", &registry)]);
+        let inventory =
+            crate::support::run_json_with_env(&args, &[("MESHY_DCC_REGISTRY_DIR", &registry)]);
         assert_eq!(inventory["total"], 1);
         assert_eq!(
             inventory["instances"][0]["launch"],
@@ -54,7 +53,8 @@ fn list_recovers_the_same_owned_launch_in_fresh_cli_processes() {
 
     operation.pid = Some(std::process::id() + 1);
     store.save(&operation).unwrap();
-    let inventory = support::run_json_with_env(&args, &[("MESHY_DCC_REGISTRY_DIR", &registry)]);
+    let inventory =
+        crate::support::run_json_with_env(&args, &[("MESHY_DCC_REGISTRY_DIR", &registry)]);
     assert_eq!(inventory["total"], 1);
     assert!(inventory["instances"][0].get("launch").is_none());
 }
