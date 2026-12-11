@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use parking_lot::Mutex;
 
@@ -25,8 +25,8 @@ use super::catalog::{catalog_host, install_command, install_commands};
 use super::host::{GatewayImportHost, ImportHost};
 use super::installed::{dcc_key, normalize_dcc};
 use super::jobs::{
-    Admission, CancelRefusal, ImportJobStore, JobContext, JobRecord, Launches, Resolution,
-    ResolveRefusal, check_request,
+    Admission, AwaitingImport, CancelRefusal, ImportJobStore, JobContext, JobRecord, Jobs,
+    Launches, Resolution, ResolveRefusal, check_request,
 };
 use super::scrub::scrub_message;
 use super::staging::spawn_staging_sweeper;
@@ -217,6 +217,82 @@ pub struct ImportService {
     handed_out: HandedOut,
 }
 
+/// The import services of one gateway, for its own pages that show the
+/// imports of every surface: the connect page lists those waiting for a
+/// Meshy account, wherever they were sent from (the website or the
+/// management page), and cancels them. It holds the services' jobs weakly,
+/// so it keeps no service alive.
+#[derive(Clone, Default)]
+pub struct GatewayImports {
+    stores: Arc<Mutex<Vec<Weak<Mutex<Jobs>>>>>,
+}
+
+impl GatewayImports {
+    /// The import services of the gateway `state`, shared by registry
+    /// directory like its account and its host launches. Every service
+    /// [`ImportService::for_gateway`] builds is one of them.
+    #[must_use]
+    pub fn for_gateway(state: &GatewayState) -> Self {
+        static IMPORTS: OnceLock<Mutex<HashMap<PathBuf, GatewayImports>>> = OnceLock::new();
+        let mut gateways = IMPORTS.get_or_init(Mutex::default).lock();
+        // Forget the gateways nothing holds any more, so tests that build many
+        // do not pile them up.
+        gateways.retain(|_, imports| {
+            Arc::strong_count(&imports.stores) > 1
+                || imports
+                    .stores
+                    .lock()
+                    .iter()
+                    .any(|jobs| jobs.strong_count() > 0)
+        });
+        gateways
+            .entry(state.registry.registry_dir().to_path_buf())
+            .or_default()
+            .clone()
+    }
+
+    /// Count the jobs of `service` among this gateway's imports.
+    pub fn add(&self, service: &ImportService) {
+        let jobs = service.jobs.downgrade();
+        let mut stores = self.stores.lock();
+        stores.retain(|store| store.strong_count() > 0);
+        if !stores.iter().any(|store| store.ptr_eq(&jobs)) {
+            stores.push(jobs);
+        }
+    }
+
+    fn stores(&self) -> Vec<ImportJobStore> {
+        self.stores
+            .lock()
+            .iter()
+            .filter_map(ImportJobStore::upgrade)
+            .collect()
+    }
+
+    /// The imports waiting for a Meshy account, oldest first.
+    #[must_use]
+    pub fn awaiting_account(&self) -> Vec<AwaitingImport> {
+        let mut waiting: Vec<_> = self
+            .stores()
+            .iter()
+            .flat_map(ImportJobStore::awaiting_account)
+            .collect();
+        waiting.sort_by_key(|(accepted, _)| *accepted);
+        waiting.into_iter().map(|(_, import)| import).collect()
+    }
+
+    /// Cancel job `job_id` of whichever service has it, as
+    /// [`ImportService::cancel`] does, but only while it waits for an
+    /// account: a page that listed the job may show it after it went on.
+    /// Returns whether it did.
+    #[must_use]
+    pub fn cancel_awaiting_account(&self, job_id: &str) -> bool {
+        self.stores()
+            .iter()
+            .any(|jobs| jobs.cancel_awaiting_account(job_id))
+    }
+}
+
 /// The launches shared by the import services of the gateway whose registry
 /// is `registry_dir`.
 fn gateway_launches(registry_dir: &Path) -> Launches {
@@ -252,7 +328,8 @@ impl ImportService {
     /// A service for the gateway `state`, downloading only from the Meshy CDN
     /// and redeeming tickets with the gateway's Meshy account. The gateway's
     /// services share their host launches, so imports from the management
-    /// API and from an extension start a host once.
+    /// API and from an extension start a host once, and its pages see their
+    /// jobs ([`GatewayImports`]).
     #[must_use]
     pub fn for_gateway(state: &GatewayState) -> Self {
         let mut service = Self::new(
@@ -262,6 +339,7 @@ impl ImportService {
         .with_ui_url(gateway_ui_url(state.own_port))
         .with_ticket_redeemer(Arc::new(GatewayAccount::for_gateway(state)));
         service.launches = gateway_launches(state.registry.registry_dir());
+        GatewayImports::for_gateway(state).add(&service);
         service
     }
 

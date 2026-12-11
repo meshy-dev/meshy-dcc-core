@@ -55,6 +55,8 @@ use super::state::GatewayState;
 /// Admin UI (#772, `admin` feature):
 /// - `GET  /admin`              — HTML dashboard
 /// - `GET  /admin/api/*`        — JSON API endpoints
+/// - `GET  /connect`            — the connect page and, under it, its buttons
+///   (`gateway::connect`)
 pub fn build_gateway_router(mut state: GatewayState) -> Router {
     state.debug_routes_enabled = false;
     let ingress = state.ingress.clone();
@@ -124,9 +126,22 @@ pub fn build_gateway_router_with_admin(
 
     // ── #772 admin UI (opt-in feature + runtime flag) ─────────────────────
     #[cfg(feature = "admin")]
+    let mut connect = None;
+    #[cfg(feature = "admin")]
     let router = if let Some(admin_st) = admin_state {
         let debug_router = super::admin::build_v1_debug_router(admin_st.clone());
         let admin_router = super::admin::build_admin_router(admin_st.clone());
+        // A management page configured at the connect page's path keeps it,
+        // as before there was a connect page; the connect page is left out.
+        if super::connect::is_under_page_path(admin_path) {
+            tracing::warn!(
+                "Admin UI is mounted at {admin_path}, the connect page's path: the connect page is off"
+            );
+        } else {
+            connect = Some(super::connect::router(
+                super::connect::ConnectState::for_admin(&admin_st),
+            ));
+        }
         let redirect_target = admin_path.trim_end_matches('/').to_string();
         // nest adds the prefix; requests to e.g. `/admin/api/health` are
         // forwarded to the sub-router as `/api/health`.
@@ -154,10 +169,18 @@ pub fn build_gateway_router_with_admin(
         router
     };
 
-    router
+    let router = router
         .layer(middleware::from_fn(origin_guard))
-        .layer(cors_layer())
-        .layer(TraceLayer::new_for_http())
+        .layer(cors_layer());
+    // The connect page and its buttons check their own requests, more
+    // strictly than the origin guard, and answer even their refusals and
+    // preflights unframeable and without CORS.
+    #[cfg(feature = "admin")]
+    let router = match connect {
+        Some(connect) => router.merge(connect),
+        None => router,
+    };
+    router.layer(TraceLayer::new_for_http())
 }
 
 fn build_base_router(state: GatewayState) -> Router {

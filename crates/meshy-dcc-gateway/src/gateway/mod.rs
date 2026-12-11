@@ -42,6 +42,8 @@ pub mod capability;
 #[allow(clippy::result_large_err)]
 // ServiceError carries disambiguation candidates (#1076 backend attachment)
 pub mod capability_service;
+#[cfg(feature = "admin")]
+pub mod connect;
 pub mod discovery_file;
 pub mod event_log;
 pub mod extension;

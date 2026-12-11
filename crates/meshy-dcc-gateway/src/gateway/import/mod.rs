@@ -33,7 +33,7 @@ mod service;
 mod staging;
 mod targets;
 #[cfg(test)]
-mod test_logs;
+pub(crate) mod test_logs;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 #[cfg(test)]
@@ -50,9 +50,10 @@ pub use http::{
     json_object,
 };
 pub use installed::dcc_key;
+pub use jobs::AwaitingImport;
 #[cfg(test)]
 pub(crate) use service::SUBMIT_HOLD;
-pub use service::{ImportRejection, ImportService, ResolveOutcome};
+pub use service::{GatewayImports, ImportRejection, ImportService, ResolveOutcome};
 pub use types::*;
 
 pub use meshy_dcc_cloud::asset::AssetFetcher;
