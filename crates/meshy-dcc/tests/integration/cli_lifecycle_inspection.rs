@@ -1,7 +1,5 @@
 //! Read-only public observations run without gateway auto-start or project setup.
 
-mod support;
-
 use serde_json::json;
 
 #[test]
@@ -24,7 +22,7 @@ fn software_and_preparation_plan_are_project_free_and_do_not_create_runtime_stat
         ("MESHY_DCC_DATA_DIR", data.to_str().unwrap()),
         ("MESHY_DCC_INSTALL_CACHE", cache.to_str().unwrap()),
     ];
-    let software = support::run_json_with_env(
+    let software = crate::support::run_json_with_env(
         &["software", "--catalog", catalog.to_str().unwrap(), "--json"],
         &envs,
     );
@@ -32,7 +30,7 @@ fn software_and_preparation_plan_are_project_free_and_do_not_create_runtime_stat
     assert_eq!(software["software"][0]["detection"], "found");
     assert_eq!(software["software"][0]["adapter"]["prepared"], false);
     assert!(software["software"][0].get("project").is_none());
-    let plan = support::run_json_with_env(
+    let plan = crate::support::run_json_with_env(
         &[
             "prepare-adapter",
             "--dcc-type",
@@ -141,7 +139,7 @@ fn software_rejects_an_invalid_default_catalog_without_repairing_or_changing_sta
     let launch = registry.join("existing-launch.json");
     std::fs::write(&receipt, "existing installation").unwrap();
     std::fs::write(&launch, "existing launch state").unwrap();
-    let output = support::cli_command()
+    let output = crate::support::cli_command()
         .args(["software", "--json"])
         .env_remove("MESHY_DCC_CATALOG_PATH")
         .env("MESHY_DCC_INSTALL_CACHE", &cache)
@@ -172,7 +170,7 @@ fn software_rejects_an_invalid_default_catalog_without_repairing_or_changing_sta
 fn unavailable_gateway_activity_is_unknown_without_starting_services() {
     let root = tempfile::tempdir().unwrap();
     let registry = root.path().join("registry");
-    let output = support::run_json_with_env(
+    let output = crate::support::run_json_with_env(
         &[
             "--base-url",
             "http://127.0.0.1:1",

@@ -1,9 +1,7 @@
-mod support;
-
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use support::*;
+use crate::support::*;
 
 #[test]
 fn marketplace_add_list_search_and_inspect_local_source() {

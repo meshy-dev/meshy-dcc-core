@@ -1171,7 +1171,7 @@ pub(crate) const FIXTURE_CATALOG: &str = concat!(
 /// The catalog bundled into `meshy-dcc`; default-catalog tests derive their
 /// expectations from it rather than hard-coding its entries.
 pub(crate) fn bundled_catalog() -> Vec<meshy_dcc_catalog::CatalogEntry> {
-    meshy_dcc_catalog::load_from_str(include_str!("../../../../meshy-dcc-catalog.yml")).unwrap()
+    meshy_dcc_catalog::load_from_str(include_str!("../../../../../meshy-dcc-catalog.yml")).unwrap()
 }
 
 /// Sorted adapter names in the bundled catalog.

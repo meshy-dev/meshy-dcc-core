@@ -3,13 +3,11 @@
 //! Kept separate from `cli_e2e.rs` so that file stays under the repository's
 //! Rust test-file line limit.
 
-mod support;
-
 use meshy_dcc_transport::discovery::file_registry::FileRegistry;
 use meshy_dcc_transport::discovery::types::ServiceEntry;
 use tempfile::{NamedTempFile, TempDir};
 
-use support::*;
+use crate::support::*;
 
 /// A registered adapter with no configured interpreter must not be reported as
 /// broken: an unrun probe is not evidence of a failing adapter.

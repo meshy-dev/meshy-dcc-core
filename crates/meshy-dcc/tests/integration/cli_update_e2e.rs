@@ -1,9 +1,7 @@
-mod support;
-
 use serde_json::Value;
 use tempfile::TempDir;
 
-use support::*;
+use crate::support::*;
 
 #[test]
 fn update_check_supports_server_binary_versions() {
