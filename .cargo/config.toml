@@ -17,23 +17,23 @@ split-debuginfo = "packed"
 # Full DWARF (debug=2) is not needed to run tests; line tables are sufficient
 # for backtraces. On Windows this shrinks per-binary .pdb files ~70%, which
 # cuts link time significantly.
+# Omitting `split-debuginfo` uses Cargo's native per-platform defaults:
+# `unpacked` on macOS (skips dsymutil/.dSYM), `packed` PDB on Windows MSVC,
+# and `off` on Linux.
 codegen-units = 16
 debug = "line-tables-only"
-# macOS/Linux: "unpacked" avoids dsymutil / embedding full DWARF into binaries.
-# Windows (MSVC): unsupported values are ignored by Cargo (falls back to PDB).
-split-debuginfo = "unpacked"
 
 [profile.dev]
 # debug="line-tables-only": strips type/variable metadata but keeps file:line
 # info for backtraces. Reduces PDB/DWARF significantly and speeds up linking.
 # Use `debug = 2` (or `CARGO_PROFILE_DEV_DEBUG=2`) when you need full
 # variable inspection in a debugger.
+# Omitting `split-debuginfo` uses Cargo's native per-platform defaults:
+# `unpacked` on macOS (skips dsymutil/.dSYM), `packed` PDB on Windows MSVC,
+# and `off` on Linux.
 debug = "line-tables-only"
 opt-level = 0
 codegen-units = 16
-# macOS/Linux: "unpacked" avoids dsymutil / embedding full DWARF into binaries.
-# Windows (MSVC): unsupported values are ignored by Cargo (falls back to PDB).
-split-debuginfo = "unpacked"
 
 # Optimize third-party dependencies lightly with no debuginfo so dev builds
 # keep small artifacts and avoid rebuilding deps with workspace debuginfo.
