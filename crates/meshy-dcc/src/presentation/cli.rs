@@ -1298,7 +1298,11 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             .await?
         }
         Command::Service { action } => super::service_cmd::run(action, &base_url).await?,
-        Command::HandleUrl { uri, yes } => {
+        Command::HandleUrl {
+            uri,
+            yes,
+            conflict_policy,
+        } => {
             // Validate the URI and CDN allowlist strictly BEFORE starting any service.
             let parsed = crate::application::handle_url::parse_meshy_dcc_url(&uri)?;
             let gateway_url = crate::application::handle_url::discover_runtime_gateway_url(
@@ -1310,6 +1314,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 parsed,
                 HandleUrlOptions {
                     yes,
+                    conflict_policy,
                     non_interactive,
                     gateway_url: &gateway_url,
                     no_auto_gateway,
@@ -1374,6 +1379,9 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
 struct HandleUrlOptions<'a> {
     /// `--yes`: the only way to import without a confirmation.
     yes: bool,
+    /// `--conflict-policy`, which needs `--yes`: what to do when the app has
+    /// a project open. Never taken from the link.
+    conflict_policy: Option<String>,
     non_interactive: bool,
     /// The gateway to use: the running one from `gateway.json`, else `--base-url`.
     gateway_url: &'a str,
@@ -1401,6 +1409,7 @@ async fn run_handle_url(
 
     let HandleUrlOptions {
         yes,
+        conflict_policy,
         non_interactive,
         gateway_url: resolved_base_url,
         no_auto_gateway,
@@ -1443,7 +1452,6 @@ async fn run_handle_url(
                     )
                     .with_details(serde_json::json!({
                         "dcc": payload.dcc,
-                        "format": payload.format,
                         "name": payload.name,
                         "request_id": payload.request_id,
                     }))
@@ -1468,7 +1476,6 @@ async fn run_handle_url(
                             "pending_id": pending_id,
                             "request_id": payload.request_id,
                             "dcc": payload.dcc,
-                            "format": payload.format,
                             "name": payload.name,
                             "ui_url": ui_url,
                             "opened": opened,
@@ -1490,20 +1497,14 @@ async fn run_handle_url(
                     )
                     .with_details(serde_json::json!({
                         "dcc": payload.dcc,
-                        "format": payload.format,
                         "name": payload.name,
                         "request_id": payload.request_id,
                     }))
                     .into());
                 }
 
-                let label = payload.name.as_deref().unwrap_or("Meshy asset");
                 let mut stderr = std::io::stderr().lock();
-                write!(
-                    stderr,
-                    "Import '{label}' ({}) into {}? [y/N]: ",
-                    payload.format, payload.dcc
-                )?;
+                write!(stderr, "{}", import_link_question(&payload))?;
                 stderr.flush()?;
                 drop(stderr);
 
@@ -1521,26 +1522,77 @@ async fn run_handle_url(
             }
 
             // The gateway redeems the ticket with this computer's Meshy
-            // sign-in. Each confirmed import is a new request: the link's ID
-            // only dedupes the confirmation queue, and reusing it would return
-            // the job of an earlier attempt (say, one refused for another
-            // account before the user connected the right one).
-            submit_and_poll_gateway_import(
+            // sign-in, and Meshy picks the format then. Each confirmed import
+            // is a new request: the link's ID only dedupes the confirmation
+            // queue, and reusing it would return the job of an earlier
+            // attempt (say, one refused for another account before the user
+            // connected the right one). The link names no instance or
+            // conflict policy: the gateway imports into the app's only
+            // running instance (several are refused as ambiguous), and only
+            // `--conflict-policy` says what to do with an open project.
+            let job = submit_and_poll_gateway_import(
                 resolved_base_url,
                 GatewayImportRequest {
                     request_id: uuid::Uuid::new_v4().to_string(),
                     dcc_type: payload.dcc,
-                    instance_id: payload.instance_id,
+                    instance_id: None,
                     source: GatewayImportSource::Ticket(payload.ticket),
-                    format: payload.format,
                     name: payload.name,
-                    conflict_policy: payload.conflict_policy,
-                    animation: payload.animation,
+                    conflict_policy,
                 },
             )
-            .await
+            .await?;
+            if job.get("status").and_then(Value::as_str) == Some("needs_action") {
+                return Err(refuse_unanswered_question(resolved_base_url, &job).await);
+            }
+            Ok(job)
         }
     }
+}
+
+/// Refuse a link import whose app asks what to do with its open project.
+/// Nothing here answers it (`--yes` asks nothing, and no confirmation card
+/// follows the job), so cancel the job rather than leave it to expire, and
+/// name the choices `--conflict-policy` makes.
+async fn refuse_unanswered_question(base_url: &str, job: &Value) -> anyhow::Error {
+    use crate::domain::refusal::{Refusal, RefusalKind};
+
+    if let Some(job_id) = job.get("job_id").and_then(Value::as_str) {
+        crate::application::cloud_import::cancel_gateway_import(base_url, job_id).await;
+    }
+    let message = job
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("The application needs a decision before it imports");
+    let allowed: Vec<&str> = job
+        .pointer("/details/allowed_policies")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let choices = if allowed.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", allowed.join(" or "))
+    };
+    Refusal::new(
+        RefusalKind::Conflict,
+        "needs_action",
+        format!("{message}; run handle-url again with --yes --conflict-policy{choices}"),
+    )
+    .with_details(serde_json::json!({
+        "code": job.get("code"),
+        "allowed_policies": allowed,
+    }))
+    .into()
+}
+
+/// The terminal's question for an import link. It names no format: Meshy
+/// picks one when the ticket is redeemed.
+fn import_link_question(payload: &crate::application::handle_url::ImportUriPayload) -> String {
+    let label = payload.name.as_deref().unwrap_or("Meshy asset");
+    format!("Import '{label}' into {}? [y/N]: ", payload.dcc)
 }
 
 /// Give each suggested `meshy-dcc` command this invocation's global flags

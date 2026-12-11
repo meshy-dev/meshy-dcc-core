@@ -30,14 +30,14 @@ async function open(page: Page, panel: string, options: { locale?: string; start
 /// the test's import route to fill.
 async function mockLinkImport(
   page: Page,
-  link: { format: string; dcc?: string; instances?: string[] },
+  link: { dcc?: string; instances?: string[] },
   confirms: Array<Record<string, unknown>> = [],
 ): Promise<Map<string, string>> {
   const jobs = new Map<string, string>();
   const dcc = link.dcc ?? 'blender';
   const item = {
     id: 'link-item', request_id: 'link-req', dcc_type: dcc, name: 'Hero', region: 'global',
-    format: link.format, created_at_unix: 1, expires_at_unix: 4_000_000_000, status: 'pending',
+    created_at_unix: 1, expires_at_unix: 4_000_000_000, status: 'pending',
   };
   await page.route('**/admin/api/cloud/auth/status', (route) =>
     route.fulfill({
@@ -61,7 +61,7 @@ async function mockLinkImport(
         id: 'link-item',
         import_request: {
           request_id: requestId, dcc_type: dcc, ticket: 'mdt_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG',
-          format: link.format, conflict_policy: 'ask', instance_id: body.instance_id,
+          conflict_policy: 'ask', instance_id: body.instance_id,
         },
         job_id: jobs.get(requestId),
       },
@@ -415,7 +415,7 @@ test.describe('meshy-dcc ui', () => {
   test('a link import that was cancelled is sent again as a new import', async ({ page }) => {
     const submitted: string[] = [];
     const resolved: string[] = [];
-    const jobs = await mockLinkImport(page, { format: 'glb' });
+    const jobs = await mockLinkImport(page, {});
     await page.route('**/admin/api/imports/import', (route) => {
       const body = route.request().postDataJSON();
       submitted.push(body.request_id);
@@ -467,7 +467,7 @@ test.describe('meshy-dcc ui', () => {
     test(`a link import that may have reached the scene is sent again only on request (${route})`, async ({ page }) => {
       const submitted: string[] = [];
       let resolved = false;
-      const jobs = await mockLinkImport(page, { format: 'glb' });
+      const jobs = await mockLinkImport(page, {});
       await page.route('**/admin/api/imports/import', (route) => {
         const body = route.request().postDataJSON();
         submitted.push(body.request_id);
@@ -526,7 +526,7 @@ test.describe('meshy-dcc ui', () => {
     const submitted: string[] = [];
     let reloaded = false;
     let retryPolls = 0;
-    const jobs = await mockLinkImport(page, { format: 'glb' }, confirms);
+    const jobs = await mockLinkImport(page, {}, confirms);
     await page.route('**/admin/api/imports/import', (route) => {
       const body = route.request().postDataJSON();
       submitted.push(body.request_id);
@@ -573,7 +573,7 @@ test.describe('meshy-dcc ui', () => {
 
   test('a job whose file Meshy is still preparing says so until it is ready', async ({ page }) => {
     let ready = false;
-    const jobs = await mockLinkImport(page, { format: 'glb' });
+    const jobs = await mockLinkImport(page, {});
     await page.route('**/admin/api/imports/import', (route) => {
       const body = route.request().postDataJSON();
       jobs.set(body.request_id, 'job-1');
@@ -605,7 +605,7 @@ test.describe('meshy-dcc ui', () => {
     const painterB = 'b2b2b2b2-0000-4000-8000-00000000000b';
     const resolved: string[] = [];
     const jobs = await mockLinkImport(page, {
-      format: 'glb', dcc: 'substance3d_painter',
+      dcc: 'substance3d_painter',
       instances: [painterA, painterB],
     });
     const submitted: string[] = [];
@@ -657,7 +657,7 @@ test.describe('meshy-dcc ui', () => {
 
   test('a request ID the gateway says was used for another import is sent again only on request', async ({ page }) => {
     const submitted: string[] = [];
-    const jobs = await mockLinkImport(page, { format: 'glb' });
+    const jobs = await mockLinkImport(page, {});
     await page.route('**/admin/api/imports/import', (route) => {
       const body = route.request().postDataJSON();
       submitted.push(body.request_id);
@@ -756,7 +756,7 @@ test.describe('meshy-dcc ui', () => {
 
   test('a confirmed link whose fifteen minutes run out keeps its card while its import waits, and starts no other', async ({ page }) => {
     const confirms: Array<Record<string, unknown>> = [];
-    const jobs = await mockLinkImport(page, { format: 'glb', dcc: 'substance3d_painter' }, confirms);
+    const jobs = await mockLinkImport(page, { dcc: 'substance3d_painter' }, confirms);
     // The gateway lists the link past its window while its import runs and
     // refuses a new attempt with its ticket.
     let expired = false;
@@ -825,7 +825,7 @@ test.describe('meshy-dcc ui', () => {
 
   test('a confirmed link whose fifteen minutes run out while its import waits for an account still offers to connect and cancel', async ({ page }) => {
     const confirms: Array<Record<string, unknown>> = [];
-    const jobs = await mockLinkImport(page, { format: 'glb' }, confirms);
+    const jobs = await mockLinkImport(page, {}, confirms);
     // The gateway lists the link past its window while its import runs and
     // refuses a new attempt with its ticket.
     let expired = false;
@@ -992,7 +992,6 @@ test.describe('meshy-dcc ui', () => {
                   request_id: 'link-req',
                   dcc_type: 'blender',
                   region: options.region ?? 'global',
-                  format: 'fbx',
                   name: 'Crate',
                   created_at_unix: 1,
                   expires_at_unix: 4102444800,
@@ -1035,7 +1034,6 @@ test.describe('meshy-dcc ui', () => {
               request_id: `attempt-${attempts}`,
               dcc_type: 'blender',
               ticket: 'mdt_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG',
-              format: 'fbx',
               name: 'Crate',
               instance_id: 'inst-1',
             },
@@ -1099,6 +1097,9 @@ test.describe('meshy-dcc ui', () => {
       await open(page, 'home');
       const card = page.getByRole('region', { name: 'Confirm Send To Import' });
       await expect(card).toContainText('Import “Crate” into Blender, sent from meshy.cn.');
+      // The link names no format: Meshy picks one when the ticket is redeemed.
+      await expect(card.locator('.pd-pending-title .pd-tag')).toHaveCount(0);
+      await expect(card).not.toContainText(/\b(FBX|GLB)\b/);
       await expect(card).toContainText('Connect your meshy.cn account');
       await expect(card).toContainText('Connect and confirm within 15 minutes.');
       const confirm = card.getByRole('button', { name: 'Confirm & Import' });
@@ -1117,8 +1118,9 @@ test.describe('meshy-dcc ui', () => {
       // A finished import leaves the queue, and its card goes.
       await expect(card).toHaveCount(0);
       expect(calls.imports).toHaveLength(1);
-      expect(calls.imports[0]).toMatchObject({ ticket: 'mdt_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG', format: 'fbx', request_id: 'attempt-1' });
+      expect(calls.imports[0]).toMatchObject({ ticket: 'mdt_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG', request_id: 'attempt-1' });
       expect(calls.imports[0]).not.toHaveProperty('url');
+      expect(calls.imports[0]).not.toHaveProperty('format');
       expect(calls.dismissed).toBe(1);
     });
 
@@ -1314,7 +1316,7 @@ test.describe('meshy-dcc ui', () => {
           json: {
             ok: true,
             items: [{
-              id: 'pend-1', request_id: 'link-req', dcc_type: 'blender', region: 'global', format: 'fbx',
+              id: 'pend-1', request_id: 'link-req', dcc_type: 'blender', region: 'global',
               name: 'Crate', created_at_unix: 1, expires_at_unix: 4102444800, status: 'pending', job_id: 'job-1',
             }],
           },
@@ -1352,7 +1354,7 @@ test.describe('meshy-dcc ui', () => {
           json: {
             ok: true,
             items: [{
-              id: 'pend-1', request_id: 'link-req', dcc_type: 'blender', region: 'global', format: 'fbx',
+              id: 'pend-1', request_id: 'link-req', dcc_type: 'blender', region: 'global',
               name: 'Crate', created_at_unix: 1, expires_at_unix: 4102444800, status: 'pending', job_id: listedJob,
             }],
           },
@@ -1391,7 +1393,7 @@ test.describe('meshy-dcc ui', () => {
             items: calls.dismissed
               ? []
               : [{
-                  id: 'pend-1', request_id: 'link-req', dcc_type: 'blender', region: 'global', format: 'fbx',
+                  id: 'pend-1', request_id: 'link-req', dcc_type: 'blender', region: 'global',
                   name: 'Crate', created_at_unix: 1, expires_at_unix: 4102444800, status: 'pending', job_id: 'job-1',
                 }],
           },
@@ -1432,7 +1434,7 @@ test.describe('meshy-dcc ui', () => {
           json: {
             ok: true,
             items: [{
-              id: 'pend-1', request_id: 'link-req', dcc_type: 'blender', region: 'global', format: 'fbx',
+              id: 'pend-1', request_id: 'link-req', dcc_type: 'blender', region: 'global',
               name: 'Crate', created_at_unix: 1, expires_at_unix: 4102444800, status: 'pending', job_id: listedJob,
             }],
           },

@@ -99,8 +99,8 @@ function PendingImportCard(props: {
     [targetsQuery.data?.installed_dccs, item.dcc_type],
   );
 
-  const [selectedInstance, setSelectedInstance] = useState(item.instance_id ?? '');
-  const [conflictPolicy, setConflictPolicy] = useState(item.conflict_policy ?? 'ask');
+  const [selectedInstance, setSelectedInstance] = useState('');
+  const [conflictPolicy, setConflictPolicy] = useState('ask');
   const [autoLaunch, setAutoLaunch] = useState(false);
   // A job the link's current attempt started before the page loaded keeps
   // the card busy until the card follows it (below).
@@ -186,12 +186,10 @@ function PendingImportCard(props: {
 
   const showConflictPolicy =
     item.dcc_type === 'substance3d_painter' ||
-    matchingInstances.some((inst) => inst.import_contract?.supports_project_open_options) ||
-    Boolean(item.conflict_policy);
+    matchingInstances.some((inst) => inst.import_contract?.supports_project_open_options);
 
   const dccLabel = dccName(item.dcc_type);
   const assetLabel = item.name || t('product.pendingImport.unnamedAsset');
-  const formatLabel = item.format.toUpperCase();
 
   /** What the card says while the job waits for an account with `issue`. */
   function awaitingPrompt(issue: string): { message: string; reconnect: boolean } {
@@ -464,10 +462,8 @@ function PendingImportCard(props: {
         <div className="pd-pending-title-wrap">
           <DccLogo dccType={item.dcc_type} name={dccLabel} size={24} />
           <div>
-            <div className="pd-pending-title">
-              {t('product.pendingImport.title')}
-              <Tag tone="info">{formatLabel}</Tag>
-            </div>
+            {/* No format: Meshy picks one when the import redeems the ticket. */}
+            <div className="pd-pending-title">{t('product.pendingImport.title')}</div>
             <p className="pd-note">
               {t('product.pendingImport.summary', { asset: assetLabel, app: dccLabel, site })}
             </p>

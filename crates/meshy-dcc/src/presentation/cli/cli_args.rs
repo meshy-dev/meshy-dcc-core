@@ -440,6 +440,14 @@ pub(crate) enum Command {
         /// Confirm execution without interactive prompting.
         #[arg(long)]
         yes: bool,
+        /// With `--yes`: what to do when the target application has a project
+        /// open. Without it the import stops and is refused with the choices.
+        #[arg(
+            long,
+            requires = "yes",
+            value_parser = ["ask", "close_and_new", "import_resource"]
+        )]
+        conflict_policy: Option<String>,
     },
 }
 

@@ -13,6 +13,9 @@
 //!   `meshy_dcc_cloud::validate_meshy_cdn_url`.
 //! - Lists queued `meshy-dcc://import` links without their import tickets: a
 //!   ticket leaves only in the import request the confirmation hands back.
+//!   A link names no format (Meshy picks one when the ticket is redeemed),
+//!   and the confirmation card, not the link, chooses the instance and how
+//!   to open a project.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -162,15 +165,8 @@ pub struct PendingImportItem {
     ticket: String,
     /// The website's region: sign in there before confirming.
     pub region: Region,
-    pub format: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub instance_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub conflict_policy: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub animation: Option<bool>,
     pub created_at_unix: u64,
     pub expires_at_unix: u64,
     pub status: PendingImportStatus,
@@ -185,18 +181,16 @@ impl fmt::Debug for PendingImportItem {
             .field("dcc_type", &self.dcc_type)
             .field("ticket", &"[REDACTED]")
             .field("region", &self.region)
-            .field("format", &self.format)
             .field("name", &self.name)
-            .field("instance_id", &self.instance_id)
-            .field("conflict_policy", &self.conflict_policy)
-            .field("animation", &self.animation)
             .field("status", &self.status)
             .finish_non_exhaustive()
     }
 }
 
 /// Request payload for `POST /admin/api/pending-imports`: the parameters of
-/// a `meshy-dcc://import?v=2` link.
+/// a `meshy-dcc://import?v=2` link. Other fields are ignored, among them
+/// what earlier links carried (`format`, `conflict_policy`, `instance_id`,
+/// `animation`).
 ///
 /// The custom [`fmt::Debug`] implementation redacts the ticket.
 #[derive(Clone, Deserialize)]
@@ -210,15 +204,7 @@ pub struct EnqueuePendingImportBody {
     #[serde(default)]
     pub region: Option<String>,
     #[serde(default)]
-    pub format: Option<String>,
-    #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
-    pub instance_id: Option<String>,
-    #[serde(default)]
-    pub conflict_policy: Option<String>,
-    #[serde(default)]
-    pub animation: Option<bool>,
 }
 
 impl fmt::Debug for EnqueuePendingImportBody {
@@ -227,7 +213,6 @@ impl fmt::Debug for EnqueuePendingImportBody {
             .field("dcc_type", &self.dcc_type)
             .field("ticket", &self.ticket.as_ref().map(|_| "[REDACTED]"))
             .field("region", &self.region)
-            .field("format", &self.format)
             .finish_non_exhaustive()
     }
 }
@@ -315,48 +300,8 @@ impl PendingImportStore {
                 )
             })?;
 
-        // Links still name a format. A ticket import does not use it: Meshy
-        // picks the format when the ticket is redeemed.
-        let format = body
-            .format
-            .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|fmt| is_format(fmt) && fmt != "zip")
-            .ok_or_else(|| {
-                (
-                    "invalid_format".to_string(),
-                    "format is required and names the model format (not zip)".to_string(),
-                )
-            })?;
-
-        let conflict_policy = match body
-            .conflict_policy
-            .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-        {
-            Some(policy) => {
-                if !ALLOWED_CONFLICT_POLICIES.contains(&policy.as_str()) {
-                    return Err((
-                        "invalid_conflict_policy".to_string(),
-                        format!(
-                            "conflict_policy must be one of: {}",
-                            ALLOWED_CONFLICT_POLICIES.join(", ")
-                        ),
-                    ));
-                }
-                Some(policy)
-            }
-            None => None,
-        };
-
         let name =
             validate_optional_name(body.name).map_err(|msg| ("invalid_name".to_string(), msg))?;
-
-        let instance_id = body
-            .instance_id
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
 
         let request_id = body
             .request_id
@@ -390,11 +335,7 @@ impl PendingImportStore {
             dcc_type,
             ticket,
             region,
-            format,
             name,
-            instance_id,
-            conflict_policy,
-            animation: body.animation,
             created_at_unix: now,
             expires_at_unix: now.saturating_add(PENDING_IMPORT_TTL_SECS),
             status: PendingImportStatus::Pending,
@@ -969,10 +910,7 @@ pub async fn handle_pending_imports_confirm(
         );
     };
 
-    let conflict_policy = match body
-        .conflict_policy
-        .or_else(|| item.conflict_policy.clone())
-    {
+    let conflict_policy = match body.conflict_policy {
         Some(policy) => {
             let norm = policy.trim().to_ascii_lowercase();
             if !ALLOWED_CONFLICT_POLICIES.contains(&norm.as_str()) {
@@ -993,8 +931,7 @@ pub async fn handle_pending_imports_confirm(
     let instance_id = body
         .instance_id
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or(item.instance_id.clone());
+        .filter(|s| !s.is_empty());
 
     // A job this item's attempt already started answers a later confirmation
     // (a reloaded page), whose choices may no longer match that job's request.
@@ -1032,17 +969,14 @@ pub async fn handle_pending_imports_confirm(
     let mut import_request = serde_json::Map::new();
     import_request.insert("request_id".into(), json!(request_id));
     import_request.insert("dcc_type".into(), json!(item.dcc_type));
+    // No format: Meshy picks it when the import redeems the ticket.
     import_request.insert("ticket".into(), json!(item.ticket));
-    import_request.insert("format".into(), json!(item.format));
     import_request.insert("conflict_policy".into(), json!(conflict_policy));
     if let Some(inst) = instance_id {
         import_request.insert("instance_id".into(), json!(inst));
     }
     if let Some(name) = item.name {
         import_request.insert("name".into(), json!(name));
-    }
-    if let Some(animation) = item.animation {
-        import_request.insert("animation".into(), json!(animation));
     }
     if let Some(auto_launch) = body.auto_launch_confirmed {
         import_request.insert("auto_launch_confirmed".into(), json!(auto_launch));

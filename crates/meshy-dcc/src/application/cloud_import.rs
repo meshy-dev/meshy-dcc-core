@@ -81,26 +81,26 @@ pub struct GatewayImportRequest {
     pub dcc_type: String,
     pub instance_id: Option<String>,
     pub source: GatewayImportSource,
-    pub format: String,
     pub name: Option<String>,
     pub conflict_policy: Option<String>,
-    pub animation: Option<bool>,
 }
 
-/// Where the gateway gets the model: a Meshy CDN URL, or an import ticket it
-/// redeems with the local Meshy sign-in.
+/// Where the gateway gets the model: a Meshy CDN URL in `format`, or an
+/// import ticket it redeems with the local Meshy sign-in (Meshy picks the
+/// format then).
 ///
-/// The custom [`std::fmt::Debug`] implementation redacts both.
+/// The custom [`std::fmt::Debug`] implementation redacts the URL and the
+/// ticket.
 #[derive(Clone, PartialEq, Eq)]
 pub enum GatewayImportSource {
-    Url(String),
+    Url { url: String, format: String },
     Ticket(String),
 }
 
 impl std::fmt::Debug for GatewayImportSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Url(_) => f.write_str("Url(<redacted>)"),
+            Self::Url { format, .. } => write!(f, "Url(<redacted>, {format})"),
             Self::Ticket(_) => f.write_str("Ticket(<redacted>)"),
         }
     }
@@ -153,11 +153,12 @@ pub async fn run_cli_import(
                     request_id: uuid::Uuid::new_v4().to_string(),
                     dcc_type: instance.dcc_type,
                     instance_id: Some(instance.instance_id),
-                    source: GatewayImportSource::Url(validated.to_string()),
-                    format: resolved_format,
+                    source: GatewayImportSource::Url {
+                        url: validated.to_string(),
+                        format: resolved_format,
+                    },
                     name: req.name,
                     conflict_policy: Some(req.conflict_policy),
-                    animation: None,
                 },
             )
             .await
@@ -173,11 +174,12 @@ pub async fn run_cli_import(
                     request_id: uuid::Uuid::new_v4().to_string(),
                     dcc_type: instance.dcc_type,
                     instance_id: Some(instance.instance_id),
-                    source: GatewayImportSource::Url(signed_url),
-                    format,
+                    source: GatewayImportSource::Url {
+                        url: signed_url,
+                        format,
+                    },
                     name: req.name,
                     conflict_policy: Some(req.conflict_policy),
-                    animation: None,
                 },
             )
             .await
@@ -308,6 +310,24 @@ pub async fn cancel_waiting_imports() {
     for url in urls {
         let _ = http.post(&url).send().await;
     }
+}
+
+/// Cancel the gateway's import job `job_id` while it can still be
+/// cancelled. Best effort: a job left behind ends by itself.
+pub async fn cancel_gateway_import(base_url: &str, job_id: &str) {
+    let Ok(http) = meshy_dcc_gateway_ensure::local_client_builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+    else {
+        return;
+    };
+    let trimmed = base_url.trim_end_matches('/');
+    let _ = http
+        .post(format!(
+            "{trimmed}{GATEWAY_IMPORTS_PATH}/jobs/{job_id}/cancel"
+        ))
+        .send()
+        .await;
 }
 
 /// What to tell the user when the job starts waiting for a Meshy account
@@ -458,10 +478,14 @@ pub async fn submit_and_poll_gateway_import(
     body.insert("request_id".to_string(), json!(req.request_id));
     body.insert("dcc_type".to_string(), json!(req.dcc_type));
     match req.source {
-        GatewayImportSource::Url(url) => body.insert("url".to_string(), json!(url)),
-        GatewayImportSource::Ticket(ticket) => body.insert("ticket".to_string(), json!(ticket)),
-    };
-    body.insert("format".to_string(), json!(req.format));
+        GatewayImportSource::Url { url, format } => {
+            body.insert("url".to_string(), json!(url));
+            body.insert("format".to_string(), json!(format));
+        }
+        GatewayImportSource::Ticket(ticket) => {
+            body.insert("ticket".to_string(), json!(ticket));
+        }
+    }
     if let Some(instance_id) = req.instance_id {
         body.insert("instance_id".to_string(), json!(instance_id));
     }
@@ -470,9 +494,6 @@ pub async fn submit_and_poll_gateway_import(
     }
     if let Some(conflict_policy) = req.conflict_policy {
         body.insert("conflict_policy".to_string(), json!(conflict_policy));
-    }
-    if let Some(animation) = req.animation {
-        body.insert("animation".to_string(), json!(animation));
     }
 
     let submitting = Submitting::new();
@@ -937,10 +958,8 @@ mod tests {
                     dcc_type: "blender".to_string(),
                     instance_id: None,
                     source: GatewayImportSource::Ticket("mdt_test".to_string()),
-                    format: "glb".to_string(),
                     name: None,
                     conflict_policy: None,
-                    animation: None,
                 },
             )
             .await
@@ -1022,10 +1041,8 @@ mod tests {
                     dcc_type: "blender".to_string(),
                     instance_id: None,
                     source: GatewayImportSource::Ticket("mdt_test".to_string()),
-                    format: "glb".to_string(),
                     name: None,
                     conflict_policy: None,
-                    animation: None,
                 },
             )
             .await
@@ -1121,13 +1138,12 @@ mod tests {
                 request_id: "req-77".to_string(),
                 dcc_type: "substance3d_painter".to_string(),
                 instance_id: Some("inst-1234".to_string()),
-                source: GatewayImportSource::Url(
-                    "https://assets.meshy.ai/models/task-1/model.glb".to_string(),
-                ),
-                format: "glb".to_string(),
+                source: GatewayImportSource::Url {
+                    url: "https://assets.meshy.ai/models/task-1/model.glb".to_string(),
+                    format: "glb".to_string(),
+                },
                 name: Some("Hero".to_string()),
                 conflict_policy: Some("ask".to_string()),
-                animation: None,
             },
         )
         .await
@@ -1199,10 +1215,8 @@ mod tests {
                 dcc_type: "blender".to_string(),
                 instance_id: None,
                 source: GatewayImportSource::Ticket("mdt_test".to_string()),
-                format: "glb".to_string(),
                 name: None,
                 conflict_policy: None,
-                animation: None,
             },
         )
         .await
@@ -1274,13 +1288,12 @@ mod tests {
                 request_id: "req-5".to_string(),
                 dcc_type: "blender".to_string(),
                 instance_id: None,
-                source: GatewayImportSource::Url(
-                    "https://assets.meshy.ai/models/1/hero.glb".to_string(),
-                ),
-                format: "glb".to_string(),
+                source: GatewayImportSource::Url {
+                    url: "https://assets.meshy.ai/models/1/hero.glb".to_string(),
+                    format: "glb".to_string(),
+                },
                 name: None,
                 conflict_policy: None,
-                animation: None,
             },
         )
         .await
@@ -1361,10 +1374,8 @@ mod tests {
                 dcc_type: "blender".to_string(),
                 instance_id: None,
                 source: GatewayImportSource::Ticket("mdt_test".to_string()),
-                format: "glb".to_string(),
                 name: None,
                 conflict_policy: None,
-                animation: None,
             },
         )
         .await
@@ -1422,10 +1433,8 @@ mod tests {
                     dcc_type: "blender".to_string(),
                     instance_id: None,
                     source: GatewayImportSource::Ticket("mdt_test".to_string()),
-                    format: "glb".to_string(),
                     name: None,
                     conflict_policy: None,
-                    animation: None,
                 },
             ),
         )
@@ -1582,10 +1591,8 @@ mod tests {
                     dcc_type: "blender".to_string(),
                     instance_id: None,
                     source: GatewayImportSource::Ticket("mdt_test".to_string()),
-                    format: "glb".to_string(),
                     name: None,
                     conflict_policy: None,
-                    animation: None,
                 },
             ),
         )
@@ -1670,10 +1677,8 @@ mod tests {
                         dcc_type: "blender".to_string(),
                         instance_id: None,
                         source: GatewayImportSource::Ticket("mdt_test".to_string()),
-                        format: "glb".to_string(),
                         name: None,
                         conflict_policy: None,
-                        animation: None,
                     },
                 ),
             )
@@ -1767,13 +1772,12 @@ mod tests {
                 request_id: "req-1".to_string(),
                 dcc_type: "blender".to_string(),
                 instance_id: Some("inst-1234".to_string()),
-                source: GatewayImportSource::Url(
-                    "https://assets.meshy.ai/models/task-1/model.glb".to_string(),
-                ),
-                format: "glb".to_string(),
+                source: GatewayImportSource::Url {
+                    url: "https://assets.meshy.ai/models/task-1/model.glb".to_string(),
+                    format: "glb".to_string(),
+                },
                 name: Some("Hero".to_string()),
                 conflict_policy: Some("ask".to_string()),
-                animation: None,
             },
         )
         .await
@@ -1799,13 +1803,12 @@ mod tests {
                 request_id: "req-1".to_string(),
                 dcc_type: "blender".to_string(),
                 instance_id: Some("inst-1234".to_string()),
-                source: GatewayImportSource::Url(
-                    "https://assets.meshy.ai/models/task-1/model.glb".to_string(),
-                ),
-                format: "glb".to_string(),
+                source: GatewayImportSource::Url {
+                    url: "https://assets.meshy.ai/models/task-1/model.glb".to_string(),
+                    format: "glb".to_string(),
+                },
                 name: None,
                 conflict_policy: None,
-                animation: None,
             },
         )
         .await
@@ -1864,13 +1867,12 @@ mod tests {
             request_id: "r".to_string(),
             dcc_type: "blender".to_string(),
             instance_id: None,
-            source: GatewayImportSource::Url(
-                "https://assets.meshy.ai/models/task-1/model.glb".to_string(),
-            ),
-            format: format.to_string(),
+            source: GatewayImportSource::Url {
+                url: "https://assets.meshy.ai/models/task-1/model.glb".to_string(),
+                format: format.to_string(),
+            },
             name: None,
             conflict_policy: None,
-            animation: None,
         };
 
         let error = submit_and_poll_gateway_import(&format!("http://{addr}"), request("obj"))

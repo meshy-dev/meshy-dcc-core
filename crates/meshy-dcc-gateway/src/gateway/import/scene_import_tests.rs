@@ -1892,6 +1892,177 @@ async fn concurrent_resolves_import_once() {
     }
 }
 
+// ── A link's confirmation card stays interactive ────────────────────────────
+
+/// Queue a link import of `ticket(7)` to Substance 3D Painter, carrying the
+/// parameters earlier links did (a format, `close_and_new`, an instance and
+/// animation), confirm it with the card's defaults, submit the import the
+/// confirmation hands back and wait for it to stop for a decision.
+#[cfg(feature = "admin")]
+async fn confirmed_link_conflict(dirty: bool) -> (Conflict, Arc<MockRedeemer>) {
+    use axum::extract::{Path as Id, State};
+
+    use crate::gateway::admin::application::cloud::{
+        EnqueuePendingImportBody, handle_pending_imports_confirm,
+    };
+    use crate::gateway::admin::state::AdminState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+    let gs = gateway_state(dir.path());
+    let cdn = cdn().await;
+    let adapter = adapter(project_host("project_already_open", dirty), None).await;
+    register(
+        &gs,
+        "substance3d_painter",
+        adapter.port,
+        Some(declaration("painter", &["glb"], false, true)),
+        OLD,
+    );
+    let redeemer = MockRedeemer::signed_in();
+    redeemer.answer(&ticket(7), MockAnswer::Url(cdn.url("/hero.glb")));
+    let service = service_for(&gs, &cdn, staging.path()).with_ticket_redeemer(redeemer.clone());
+    let admin = AdminState::new(gs).with_imports(service.clone());
+
+    let link: EnqueuePendingImportBody = serde_json::from_value(json!({
+        "request_id": "link-7",
+        "dcc_type": "substance3d_painter",
+        "ticket": ticket(7),
+        "region": "global",
+        "format": "fbx",
+        "conflict_policy": "close_and_new",
+        "instance_id": Uuid::new_v4().to_string(),
+        "animation": true
+    }))
+    .unwrap();
+    let item = admin
+        .pending_imports
+        .enqueue(link, admin.imports())
+        .unwrap();
+    let response = handle_pending_imports_confirm(State(admin.clone()), Id(item.id), None).await;
+    assert_eq!(response.status(), 200);
+    let confirmed: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let request = confirmed["import_request"].clone();
+    assert_eq!(request["conflict_policy"], "ask", "{confirmed}");
+
+    let app = routes(&service);
+    let (status, accepted) = post_import(&app, request).await;
+    assert_eq!(status, 202, "{accepted}");
+    let job_id = accepted["job_id"].as_str().unwrap().to_string();
+    let job = settle(&app, &job_id).await;
+    assert_eq!(job["status"], "needs_action", "{job}");
+    assert_eq!(job["code"], "project_already_open", "{job}");
+    assert_eq!(job["stage"], "awaiting_resolution", "{job}");
+    // Meshy picked the format from the connector's, not the link's.
+    assert_eq!(redeemer.formats_sent(), vec![vec!["glb".to_string()]]);
+    let calls = adapter.import_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["extra"]["conflict_policy"], "ask");
+    assert_eq!(
+        calls[0]["descriptor"]["variants"][0]["format"], "glb",
+        "{}",
+        calls[0]
+    );
+    (
+        Conflict {
+            app,
+            job_id,
+            adapter,
+            staging,
+            _dir: dir,
+            _cdn: cdn,
+            service,
+        },
+        redeemer,
+    )
+}
+
+/// An import a link's confirmation card starts is interactive, whatever the
+/// link carried: it stops at `needs_action` for an open project, `resolve`
+/// decides it with the staged file (no second redeem or download), and a
+/// project with unsaved changes is never offered `close_and_new`.
+#[cfg(feature = "admin")]
+#[tokio::test]
+async fn a_confirmed_link_asks_before_replacing_an_open_project() {
+    let (c, redeemer) = confirmed_link_conflict(false).await;
+    let (_, job) = get_job(&c.app, &c.job_id).await;
+    assert_eq!(
+        job["details"]["allowed_policies"],
+        json!(["close_and_new", "import_resource"]),
+        "{job}"
+    );
+    let (status, accepted) = resolve(
+        &c.app,
+        &c.job_id,
+        json!({"conflict_policy": "close_and_new"}),
+    )
+    .await;
+    assert_eq!(status, 202, "{accepted}");
+    let job = settle(&c.app, &c.job_id).await;
+    assert_eq!(job["status"], "ok", "{job}");
+    assert_eq!(job["format"], "glb", "{job}");
+    let calls = c.adapter.import_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1]["extra"]["conflict_policy"], "close_and_new");
+    assert_eq!(redeemer.redeems().len(), 1, "resolve redeems nothing");
+    assert!(staged_dirs(c.staging.path()).is_empty());
+
+    let (c, _) = confirmed_link_conflict(true).await;
+    let (_, job) = get_job(&c.app, &c.job_id).await;
+    assert_eq!(
+        job["details"],
+        json!({"dirty": true, "file_name": "orb.spp", "allowed_policies": ["import_resource"]}),
+        "unsaved changes are never offered close_and_new"
+    );
+    let (status, error) = resolve(
+        &c.app,
+        &c.job_id,
+        json!({"conflict_policy": "close_and_new"}),
+    )
+    .await;
+    assert_eq!(status, 409, "{error}");
+    assert_eq!(error["code"], "policy_not_allowed");
+    let (status, accepted) = resolve(
+        &c.app,
+        &c.job_id,
+        json!({"conflict_policy": "import_resource"}),
+    )
+    .await;
+    assert_eq!(status, 202, "{accepted}");
+    assert_eq!(settle(&c.app, &c.job_id).await["status"], "ok");
+}
+
+/// A decision a link's import waits for expires after ten minutes.
+#[cfg(feature = "admin")]
+#[tokio::test]
+async fn a_confirmed_links_decision_expires_after_ten_minutes() {
+    let (c, _) = confirmed_link_conflict(false).await;
+    assert!(c.service.is_busy());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(9 * 60)).await;
+    let (_, job) = get_job(&c.app, &c.job_id).await;
+    assert_eq!(job["status"], "needs_action", "{job}");
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let (_, job) = get_job(&c.app, &c.job_id).await;
+    assert_eq!(job["status"], "error", "{job}");
+    assert_eq!(job["code"], "action_expired");
+    assert_eq!(job["retryable"], true);
+    assert!(!c.service.is_busy());
+    assert!(staged_dirs(c.staging.path()).is_empty());
+    let (status, error) = resolve(
+        &c.app,
+        &c.job_id,
+        json!({"conflict_policy": "import_resource"}),
+    )
+    .await;
+    assert_eq!(
+        (status, error["code"].clone()),
+        (409, json!("job_not_awaiting_action"))
+    );
+}
+
 // ── Staging cleanup ─────────────────────────────────────────────────────────
 
 #[tokio::test]
