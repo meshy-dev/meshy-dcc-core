@@ -267,7 +267,11 @@ async fn the_region_is_exactly_global_or_cn() {
             "{query}: {}",
             page.body
         );
-        assert!(page.body.contains("Connect Meshy account"), "{query}");
+        assert!(
+            page.body
+                .contains("<button type=\"submit\">Connect</button>"),
+            "{query}"
+        );
         page.assert_unframeable(query);
     }
     for uri in [
@@ -1071,8 +1075,9 @@ fn text_nodes(html: &str) -> Vec<String> {
         .collect()
 }
 
-/// The page in each language, signed in, with waiting imports: golden, so
-/// any word or element added to it shows up here.
+/// The page in each language, signed in, with waiting imports, and the
+/// pages for a link that is not valid and a sign-in that could not start:
+/// golden, so any word or element added to them shows up here.
 #[test]
 fn the_page_matches_its_golden_copy_in_each_language() {
     for language in PageLanguage::ALL {
@@ -1088,7 +1093,330 @@ fn the_page_matches_its_golden_copy_in_each_language() {
             &format!("invalid-link-{}.html", language.tag()),
             &page::invalid_link(language),
         );
+        assert_golden(
+            &format!("sign-in-failed-{}.html", language.tag()),
+            &page::sign_in_failed(language, Region::Global),
+        );
     }
+}
+
+/// The page in each account state: golden too, so a change to how one state
+/// looks shows up here.
+#[test]
+fn each_account_state_matches_its_golden_copy() {
+    let en = PageLanguage::En;
+    for (name, html) in [
+        (
+            "connect-signed-out-en.html",
+            page::connect(
+                en,
+                Region::Global,
+                &view(AccountState::SignedOut, None),
+                &[],
+                false,
+            ),
+        ),
+        (
+            "connect-reauth-en.html",
+            page::connect(
+                en,
+                Region::Cn,
+                &view(AccountState::ReauthRequired, Some(Region::Cn)),
+                &[],
+                false,
+            ),
+        ),
+        (
+            "connect-not-cancelled-en.html",
+            page::connect(
+                en,
+                Region::Cn,
+                &view(AccountState::SignedIn, Some(Region::Cn)),
+                &waiting_imports()[..1],
+                true,
+            ),
+        ),
+    ] {
+        assert_golden(name, &html);
+    }
+}
+
+/// Every page the connect page can show, in `language`: each account state
+/// for each region, with and without waiting imports and the note that a
+/// cancel came too late, and the pages for a link that is not valid and a
+/// sign-in that could not start.
+fn every_page(language: PageLanguage) -> Vec<String> {
+    let states = [
+        view(AccountState::SignedOut, None),
+        view(AccountState::SignedIn, Some(Region::Global)),
+        view(AccountState::SignedIn, Some(Region::Cn)),
+        view(AccountState::ReauthRequired, Some(Region::Cn)),
+    ];
+    let mut pages = vec![
+        page::invalid_link(language),
+        page::sign_in_failed(language, Region::Global),
+        page::sign_in_failed(language, Region::Cn),
+    ];
+    for state in &states {
+        for region in [Region::Global, Region::Cn] {
+            pages.push(page::connect(language, region, state, &[], false));
+            pages.push(page::connect(language, region, state, &[], true));
+            pages.push(page::connect(
+                language,
+                region,
+                state,
+                &waiting_imports(),
+                false,
+            ));
+        }
+    }
+    pages
+}
+
+/// The page works offline and under its policy: its one style sheet is in
+/// the page, its logo is drawn in the page, and it names nothing to load:
+/// no font, image, style sheet, script, frame or address elsewhere.
+#[test]
+fn the_page_loads_nothing_from_elsewhere() {
+    for language in PageLanguage::ALL {
+        for html in every_page(language) {
+            for needle in [
+                "://",
+                "url(",
+                "@import",
+                "@font-face",
+                "<link",
+                "<img",
+                "<image",
+                "<use",
+                "<script",
+                "<iframe",
+                "<object",
+                "<embed",
+                "src=",
+                "srcset=",
+                "xlink:",
+                " style=",
+            ] {
+                assert!(!html.contains(needle), "{needle} in {html}");
+            }
+            assert_eq!(html.matches("<style>").count(), 1, "{html}");
+            assert!(
+                html.find("<style>") < html.find("</head>"),
+                "the style sheet is not in the head: {html}"
+            );
+        }
+    }
+}
+
+/// Every page has a dark and a light scheme: dark first, and the light
+/// values of the shared tokens and of the page's own colours when the
+/// system asks for light.
+#[test]
+fn every_page_has_a_dark_and_a_light_scheme() {
+    for language in PageLanguage::ALL {
+        for html in every_page(language) {
+            let dark = html.find(":root{color-scheme:dark;").expect("dark");
+            let light = html
+                .find("@media (prefers-color-scheme:light){:root{color-scheme:light;")
+                .expect("light");
+            assert!(dark < light, "{html}");
+            assert!(
+                html.contains(
+                    "@media (prefers-color-scheme:light){:root{--warning-text:var(--label-base);"
+                ),
+                "{html}"
+            );
+        }
+    }
+}
+
+/// The card's symbol: a plug on the connect page, a red cross when the
+/// link is not valid or the sign-in could not start.
+const CONNECT_SYMBOL: &str = "<div class=\"symbol connect\">";
+const ERROR_SYMBOL: &str = "<div class=\"symbol error\">";
+
+/// Each state shows what it needs and nothing twice: the symbol, the
+/// account state when there is one to tell (a signed-out page has none, its
+/// title says it), the button that connects at the link's region, each
+/// waiting import with its application, why it waits only when it came
+/// from another account, its cancel button, and the note that a cancel
+/// came too late. The forms are the page's own, unchanged.
+#[test]
+fn each_state_shows_the_elements_it_needs() {
+    for language in PageLanguage::ALL {
+        let t = page::texts(language);
+        for region in [Region::Global, Region::Cn] {
+            let r = region.as_str();
+            let connect_form = format!(
+                "<form method=\"post\" action=\"/connect/sign-in\">\
+                 <input type=\"hidden\" name=\"region\" value=\"{r}\">\
+                 <button type=\"submit\">{}</button></form>",
+                t.connect
+            );
+            for (state, status) in [
+                (view(AccountState::SignedOut, None), None),
+                (
+                    view(AccountState::SignedIn, Some(Region::Global)),
+                    Some(format!(
+                        "<p class=\"status signed-in\">{} <span>{}</span></p>",
+                        t.signed_in_global, t.replaces
+                    )),
+                ),
+                (
+                    view(AccountState::SignedIn, Some(Region::Cn)),
+                    Some(format!(
+                        "<p class=\"status signed-in\">{} <span>{}</span></p>",
+                        t.signed_in_cn, t.replaces
+                    )),
+                ),
+                (
+                    view(AccountState::ReauthRequired, Some(Region::Global)),
+                    Some(format!("<p class=\"status reauth\">{}</p>", t.reauth)),
+                ),
+            ] {
+                let html = page::connect(language, region, &state, &[], false);
+                assert!(html.contains(&format!("<h1>{}</h1>", t.title)), "{html}");
+                assert!(html.contains(CONNECT_SYMBOL), "{html}");
+                match &status {
+                    Some(status) => assert!(html.contains(status), "{html}"),
+                    None => assert!(!html.contains("class=\"status"), "{html}"),
+                }
+                assert_eq!(
+                    html.matches(t.replaces).count(),
+                    usize::from(state.state == AccountState::SignedIn),
+                    "{html}"
+                );
+                assert!(!html.contains("<p class=\"lead\">"), "{html}");
+                assert!(html.contains(&connect_form), "{html}");
+                assert!(!html.contains("<ul>"), "{html}");
+                assert!(!html.contains(t.not_cancelled), "{html}");
+
+                let html = page::connect(language, region, &state, &waiting_imports(), true);
+                assert!(html.contains(&connect_form), "{html}");
+                let note = html.find(t.not_cancelled).expect("the note");
+                assert!(
+                    html[..note].ends_with("role=\"status\">"),
+                    "the note is not announced: {html}"
+                );
+                assert!(note < html.find(&connect_form).unwrap(), "{html}");
+                if let Some(status) = &status {
+                    assert!(note < html.find(status.as_str()).unwrap(), "{html}");
+                }
+                assert!(html.contains(&format!("<h2>{}</h2>", t.waiting)), "{html}");
+                assert_eq!(html.matches("<li>").count(), 4, "{html}");
+                assert_eq!(html.matches(t.mismatch).count(), 1, "{html}");
+                for (job, name, line) in [
+                    ("job-0001", "Hero", "Blender".to_string()),
+                    (
+                        "job-0002",
+                        "&lt;i&gt;Robot &amp; &#39;Co&#39;",
+                        format!("Maya · {}", t.mismatch),
+                    ),
+                    ("job-0003", t.unnamed, "Houdini".to_string()),
+                    ("job-0004", "Tree", "Blender".to_string()),
+                ] {
+                    assert!(
+                        html.contains(&format!("<strong>{name}</strong><span>{line}</span>")),
+                        "{line}: {html}"
+                    );
+                    assert!(
+                        html.contains(&format!(
+                            "<form method=\"post\" action=\"/connect/imports/{job}/cancel\">\
+                             <input type=\"hidden\" name=\"region\" value=\"{r}\">\
+                             <button type=\"submit\" class=\"secondary\">{}</button></form>",
+                            t.cancel
+                        )),
+                        "{job}: {html}"
+                    );
+                }
+            }
+
+            let failed = page::sign_in_failed(language, region);
+            assert!(failed.contains(&format!("<h1>{}</h1>", t.failed_title)));
+            assert!(failed.contains(ERROR_SYMBOL), "{failed}");
+            assert!(failed.contains(&format!("<p class=\"lead\">{}</p>", t.failed_body)));
+            assert!(failed.contains(&format!(
+                "<a class=\"button\" href=\"/connect?region={r}\">{}</a>",
+                t.back
+            )));
+            assert!(!failed.contains("<form"), "{failed}");
+        }
+
+        let invalid = page::invalid_link(language);
+        assert!(invalid.contains(&format!("<h1>{}</h1>", t.invalid_title)));
+        assert!(invalid.contains(ERROR_SYMBOL), "{invalid}");
+        assert!(invalid.contains(&format!("<p class=\"lead\">{}</p>", t.invalid_body)));
+        assert!(!invalid.contains("<form"), "{invalid}");
+        assert!(!invalid.contains("<button"), "{invalid}");
+        assert!(!invalid.contains("href="), "{invalid}");
+    }
+}
+
+/// Every page the gateway answers keeps the page's policy exactly: nothing
+/// may load but the page's own style sheet, no page may frame it, and none
+/// is cached.
+#[tokio::test]
+async fn every_page_answer_keeps_its_security_headers() {
+    let gw = Gateway::new();
+    let failing = Gateway::build(Some("not an address"), |_, _| None);
+    for (name, answer, status) in [
+        (
+            "page",
+            get(&gw.router, "/connect?region=global", FROM_WEBSITE).await,
+            200,
+        ),
+        (
+            "cn",
+            get(&gw.router, "/connect?region=cn", FROM_WEBSITE).await,
+            200,
+        ),
+        (
+            "invalid",
+            get(&gw.router, "/connect?region=xx", FROM_WEBSITE).await,
+            400,
+        ),
+        (
+            "not waiting",
+            post_form(
+                &gw.router,
+                "/connect/imports/job-1/cancel",
+                OWN_FORM,
+                "region=global",
+            )
+            .await,
+            409,
+        ),
+        (
+            "failed",
+            post_form(
+                &failing.router,
+                "/connect/sign-in",
+                OWN_FORM,
+                "region=global",
+            )
+            .await,
+            500,
+        ),
+    ] {
+        assert_eq!(answer.status.as_u16(), status, "{name}: {}", answer.body);
+        for (header, value) in [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; \
+                 frame-ancestors 'none'",
+            ),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::REFERRER_POLICY, "same-origin"),
+            (header::CACHE_CONTROL, "no-store"),
+        ] {
+            let values: Vec<_> = answer.headers.get_all(&header).iter().collect();
+            assert_eq!(values, [value], "{name}: {header}");
+        }
+    }
+    assert!(!failing.admin.account.link_pending());
 }
 
 /// Every text on the page, in every state and language, is the page's own
@@ -1097,17 +1425,10 @@ fn the_page_matches_its_golden_copy_in_each_language() {
 /// page.
 #[test]
 fn the_page_shows_its_own_wording_only() {
-    let states = [
-        view(AccountState::SignedOut, None),
-        view(AccountState::SignedIn, Some(Region::Global)),
-        view(AccountState::SignedIn, Some(Region::Cn)),
-        view(AccountState::ReauthRequired, Some(Region::Cn)),
-    ];
     for language in PageLanguage::ALL {
         let t = page::texts(language);
         let mut allowed: HashSet<String> = [
             t.title,
-            t.signed_out,
             t.signed_in_global,
             t.signed_in_cn,
             t.reauth,
@@ -1122,7 +1443,6 @@ fn the_page_shows_its_own_wording_only() {
             t.failed_title,
             t.failed_body,
             t.back,
-            "Meshy DCC",
         ]
         .into_iter()
         .map(str::to_string)
@@ -1131,30 +1451,12 @@ fn the_page_shows_its_own_wording_only() {
             allowed.insert(format!("{title} · Meshy DCC"));
         }
         for application in ["Blender", "Maya", "Houdini"] {
-            for issue in [t.not_linked, t.reauth_required, t.mismatch] {
-                allowed.insert(format!("{application} · {issue}"));
-            }
+            allowed.insert(application.to_string());
+            allowed.insert(format!("{application} · {}", t.mismatch));
         }
         allowed.extend(["Hero", "&lt;i&gt;Robot &amp; &#39;Co&#39;", "Tree"].map(str::to_string));
 
-        let mut pages = vec![
-            page::invalid_link(language),
-            page::sign_in_failed(language, Region::Cn),
-        ];
-        for state in &states {
-            for region in [Region::Global, Region::Cn] {
-                pages.push(page::connect(language, region, state, &[], false));
-                pages.push(page::connect(language, region, state, &[], true));
-                pages.push(page::connect(
-                    language,
-                    region,
-                    state,
-                    &waiting_imports(),
-                    false,
-                ));
-            }
-        }
-        for html in pages {
+        for html in every_page(language) {
             for text in text_nodes(&html) {
                 assert!(allowed.contains(&text), "{language:?}: {text:?} in {html}");
             }
@@ -1178,7 +1480,7 @@ fn the_page_shows_its_own_wording_only() {
 async fn the_page_shows_the_account_state_but_no_account_details() {
     let gw = Gateway::new();
     let page = get(&gw.router, "/connect?region=global", FROM_WEBSITE).await;
-    assert!(page.body.contains(page::texts(PageLanguage::En).signed_out));
+    assert!(!page.body.contains("class=\"status"));
     assert!(!page.body.contains(page::texts(PageLanguage::En).replaces));
 
     gw.sign_in("cn");
@@ -1446,10 +1748,7 @@ async fn the_page_lists_and_cancels_waiting_imports_from_every_surface() {
         .find("<strong>Robot</strong>")
         .expect("the management page's import");
     assert!(hero < robot, "oldest first");
-    assert!(
-        page.body
-            .contains(&format!("<span>Blender · {}</span>", t.not_linked))
-    );
+    assert!(page.body.contains("<span>Blender</span>"));
     let cancel = format!("/connect/imports/{from_website}/cancel");
     assert!(page.body.contains(&format!("action=\"{cancel}\"")));
     assert!(!page.body.contains(&ticket(1)), "the ticket is shown");

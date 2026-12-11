@@ -19,6 +19,7 @@ pub mod import_params;
 pub mod link;
 pub mod mcp;
 pub mod oauth;
+pub mod page_frame;
 pub mod page_language;
 pub mod profile;
 mod proxy;

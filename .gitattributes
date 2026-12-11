@@ -1,6 +1,11 @@
 .githooks/* text eol=lf
 python/meshy_dcc_core/schemas/*.schema.json text eol=lf
 config/*.json text eol=lf
+# The browser pages' golden copies and the wordmark they draw are compared
+# byte for byte with the pages.
+crates/meshy-dcc-gateway/tests/fixtures/connect-page/*.html text eol=lf
+crates/meshy-dcc-cloud/tests/fixtures/callback-page/*.html text eol=lf
+crates/meshy-dcc-cloud/src/meshy-dcc-wordmark.svg text eol=lf
 
 # Python sources: normalize to LF on check-in and check out with LF.
 # Path.read_text()/Path.write_text() round trips rewrite LF files as CRLF on

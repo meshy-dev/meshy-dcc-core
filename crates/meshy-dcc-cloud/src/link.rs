@@ -35,6 +35,7 @@ use crate::oauth::{
     AuthManager, CallbackParams, DEFAULT_HTTP_TIMEOUT, OAuthMetadata, PkceChallenge,
     generate_state, state_matches, validate_callback_query,
 };
+use crate::page_frame::{Frame, Symbol};
 use crate::token_store::StoredCredentials;
 
 /// How long a sign-in waits for the browser.
@@ -486,19 +487,16 @@ impl Page {
             ),
             (Self::Network, En) => (
                 "Could not reach Meshy",
-                "Meshy DCC could not finish signing in. Check your network or proxy settings, then connect again.",
+                "Check your network or proxy settings, then connect again.",
             ),
-            (Self::Network, ZhCn) => (
-                "无法连上 Meshy",
-                "Meshy DCC 没能完成登录。请检查网络或代理设置，然后重新连接。",
-            ),
+            (Self::Network, ZhCn) => ("无法连上 Meshy", "请检查网络或代理设置，然后重新连接。"),
             (Self::Network, Ja) => (
                 "Meshy に接続できませんでした",
-                "Meshy DCC はサインインを完了できませんでした。ネットワークまたはプロキシの設定を確認してから、もう一度接続してください。",
+                "ネットワークまたはプロキシの設定を確認してから、もう一度接続してください。",
             ),
             (Self::Network, Ko) => (
                 "Meshy에 연결할 수 없습니다",
-                "Meshy DCC가 로그인을 완료하지 못했습니다. 네트워크 또는 프록시 설정을 확인한 다음 다시 연결하세요.",
+                "네트워크 또는 프록시 설정을 확인한 다음 다시 연결하세요.",
             ),
             (Self::Refused, En) => (
                 "Meshy did not accept this sign-in",
@@ -528,19 +526,16 @@ impl Page {
             ),
             (Self::NotSaved, En) => (
                 "Could not save the sign-in",
-                "Meshy DCC could not save the sign-in on this computer. Close this tab and connect again.",
+                "Close this tab and connect again.",
             ),
-            (Self::NotSaved, ZhCn) => (
-                "无法保存登录",
-                "Meshy DCC 没能在本机保存登录。请关掉这个页面，重新连接。",
-            ),
+            (Self::NotSaved, ZhCn) => ("无法保存登录", "请关掉这个页面，重新连接。"),
             (Self::NotSaved, Ja) => (
                 "サインインを保存できませんでした",
-                "Meshy DCC はこのコンピューターにサインインを保存できませんでした。このタブを閉じて、もう一度接続してください。",
+                "このタブを閉じて、もう一度接続してください。",
             ),
             (Self::NotSaved, Ko) => (
                 "로그인을 저장할 수 없습니다",
-                "Meshy DCC가 이 컴퓨터에 로그인을 저장하지 못했습니다. 이 탭을 닫고 다시 연결하세요.",
+                "이 탭을 닫고 다시 연결하세요.",
             ),
             (Self::NotThisSignIn, En) => (
                 "Not the sign-in Meshy DCC is waiting for",
@@ -588,18 +583,41 @@ impl Page {
         }
     }
 
+    /// The symbol on the page's card: a check once connected, a grey "i"
+    /// when the sign-in ended earlier (which way is not known here), a grey
+    /// cross when it was declined or replaced, a red one when it failed.
+    fn symbol(self) -> Symbol {
+        match self {
+            Self::Connected => Symbol::Success,
+            Self::AlreadyFinished => Symbol::Finished,
+            Self::Denied | Self::NoLongerWaiting => Symbol::Canceled,
+            Self::Network
+            | Self::Refused
+            | Self::TimedOut
+            | Self::NotSaved
+            | Self::NotThisSignIn => Symbol::Error,
+        }
+    }
+
+    /// The page's HTML in `language`.
+    fn html(self, language: PageLanguage) -> String {
+        let (heading, body) = self.text(language);
+        Frame {
+            language,
+            title: "Meshy DCC",
+            style: "",
+            symbol: self.symbol(),
+            heading,
+            lead: Some(body),
+            body: "",
+        }
+        .render()
+    }
+
     /// The page in `language`. It cannot be framed.
     fn render(self, language: PageLanguage) -> Response {
-        let (heading, body) = self.text(language);
         let lang = language.tag();
-        let html = format!(
-            "<!doctype html><html lang=\"{lang}\"><head><meta charset=\"utf-8\">\
-             <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-             <title>Meshy DCC</title><style>body{{font-family:system-ui,sans-serif;\
-             max-width:32rem;margin:4rem auto;padding:0 1rem;line-height:1.5}}</style>\
-             </head><body><h1>{heading}</h1><p>{body}</p></body></html>"
-        );
-        let mut response = (self.status(), html).into_response();
+        let mut response = (self.status(), self.html(language)).into_response();
         let headers = response.headers_mut();
         for (name, value) in [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
@@ -619,6 +637,10 @@ impl Page {
         response
     }
 }
+
+#[cfg(test)]
+#[path = "link_page_tests.rs"]
+mod page_tests;
 
 #[cfg(test)]
 mod tests {
