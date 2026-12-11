@@ -55,6 +55,7 @@ color:var(--error-highlight)}\
 background:var(--bg-base-hover);color:var(--label-soft)}\
 h1{margin:24px 0 0;color:var(--label-title);font-size:24px;line-height:1.25;\
 font-weight:600;letter-spacing:-.025em;text-wrap:balance}\
+:is(:lang(zh),:lang(ja),:lang(ko)) h1{letter-spacing:0}\
 .lead{margin-top:12px;color:var(--label-soft);text-wrap:pretty}\
 @media (max-width:767px){.head{padding:32px 24px 0}.head:last-child{padding-bottom:32px}\
 .body{padding:28px 24px 32px}}";
@@ -72,7 +73,7 @@ pub enum Symbol {
     Success,
     /// A grey cross: nothing happened, or this sign-in was replaced.
     Canceled,
-    /// A grey check mark: done earlier, however it ended.
+    /// A grey "i" in a circle: done earlier, however it ended.
     Finished,
     /// A red cross: something went wrong.
     Error,
@@ -98,11 +99,18 @@ impl Symbol {
                  stroke-linejoin=\"round\" aria-hidden=\"true\" focusable=\"false\">\
                  <path d=\"M9 3v4M15 3v4M6 7h12v3a6 6 0 0 1-12 0zM12 16v5\"/></svg>"
             }
-            Self::Success | Self::Finished => {
+            Self::Success => {
                 "<svg viewBox=\"0 0 24 24\" width=\"30\" height=\"30\" fill=\"none\" \
                  stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" \
                  stroke-linejoin=\"round\" aria-hidden=\"true\" focusable=\"false\">\
                  <path d=\"M5 12.5l4.5 4.5L19 7.5\"/></svg>"
+            }
+            // Not a check: the earlier sign-in may have been declined.
+            Self::Finished => {
+                "<svg viewBox=\"0 0 24 24\" width=\"28\" height=\"28\" fill=\"none\" \
+                 stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" \
+                 stroke-linejoin=\"round\" aria-hidden=\"true\" focusable=\"false\">\
+                 <path d=\"M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0M12 8h.01M11 12h1v4h1\"/></svg>"
             }
             Self::Canceled | Self::Error => {
                 "<svg viewBox=\"0 0 24 24\" width=\"28\" height=\"28\" fill=\"none\" \

@@ -7,6 +7,7 @@ use super::*;
 
 const GOLDEN_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/callback-page");
 
+/// Every page with the name of its golden copy.
 const PAGES: [(Page, &str); 9] = [
     (Page::Connected, "connected"),
     (Page::Denied, "denied"),
@@ -18,6 +19,31 @@ const PAGES: [(Page, &str); 9] = [
     (Page::AlreadyFinished, "already-finished"),
     (Page::NoLongerWaiting, "no-longer-waiting"),
 ];
+
+/// The symbol class and the status `page` should answer with. Every page
+/// is named, so a new one does not build until it is added here, and to
+/// `PAGES` above.
+fn expected(page: Page) -> (&'static str, u16) {
+    match page {
+        Page::Connected => ("success", 200),
+        Page::Denied => ("canceled", 200),
+        Page::Network | Page::Refused | Page::TimedOut | Page::NotSaved => ("error", 200),
+        Page::NotThisSignIn => ("error", 400),
+        Page::AlreadyFinished => ("finished", 400),
+        Page::NoLongerWaiting => ("canceled", 410),
+    }
+}
+
+/// `PAGES` lists each page once.
+#[test]
+fn the_page_list_names_every_page_once() {
+    for (i, (page, name)) in PAGES.iter().enumerate() {
+        for (other, other_name) in &PAGES[i + 1..] {
+            assert_ne!(page, other, "{name} is listed twice");
+            assert_ne!(name, other_name, "{name} is listed twice");
+        }
+    }
+}
 
 /// Compare `actual` with the golden page `name`, or rewrite it when
 /// `UPDATE_CALLBACK_PAGE` is set.
@@ -66,12 +92,7 @@ fn every_callback_page_matches_its_golden_copy() {
 #[test]
 fn each_callback_page_shows_its_symbol_and_words_only() {
     for (page, _) in PAGES {
-        let symbol = match page {
-            Page::Connected => "success",
-            Page::AlreadyFinished => "finished",
-            Page::Denied | Page::NoLongerWaiting => "canceled",
-            _ => "error",
-        };
+        let (symbol, _) = expected(page);
         for language in PageLanguage::ALL {
             let (heading, body) = page.text(language);
             let html = page.html(language);
@@ -140,11 +161,7 @@ fn the_callback_page_loads_nothing_from_elsewhere() {
 #[test]
 fn every_callback_page_keeps_its_security_headers() {
     for (page, name) in PAGES {
-        let status = match page {
-            Page::NotThisSignIn | Page::AlreadyFinished => 400,
-            Page::NoLongerWaiting => 410,
-            _ => 200,
-        };
+        let (_, status) = expected(page);
         for language in PageLanguage::ALL {
             let response = page.render(language);
             assert_eq!(response.status().as_u16(), status, "{name}");

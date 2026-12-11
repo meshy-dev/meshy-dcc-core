@@ -589,7 +589,7 @@ impl Page {
         }
     }
 
-    /// The symbol on the page's card: a check once connected, a grey one
+    /// The symbol on the page's card: a check once connected, a grey "i"
     /// when the sign-in ended earlier (which way is not known here), a grey
     /// cross when it was declined or replaced, a red one when it failed.
     fn symbol(self) -> Symbol {
