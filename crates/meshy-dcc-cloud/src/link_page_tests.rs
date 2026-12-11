@@ -106,11 +106,7 @@ fn each_callback_page_shows_its_symbol_and_words_only() {
                 html.contains(&format!("<p class=\"lead\">{body}</p>")),
                 "{html}"
             );
-            assert_eq!(
-                text_nodes(&html),
-                ["DCC", heading, body],
-                "{page:?} {language:?}"
-            );
+            assert_eq!(text_nodes(&html), [heading, body], "{page:?} {language:?}");
             for needle in ["<form", "<button", "<a ", "href=", "<input"] {
                 assert!(!html.contains(needle), "{needle} in {html}");
             }
