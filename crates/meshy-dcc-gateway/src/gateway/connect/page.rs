@@ -4,6 +4,7 @@
 //! account, the name its request gave it and the application it goes to:
 //! nothing from Meshy or the network, and never a user ID.
 
+use meshy_dcc_cloud::page_frame::{Frame, Symbol};
 use meshy_dcc_cloud::{PageLanguage, Region};
 
 use crate::gateway::account::{AccountState, AccountView};
@@ -132,87 +133,69 @@ pub(super) fn texts(language: PageLanguage) -> &'static Texts {
     }
 }
 
-/// The page's look, after Meshy's design tokens (named as they are there):
-/// dark first, with the light values when the system asks for them. The
-/// page loads no font: it uses Inter when this computer has it, else the
-/// system's. No CJK font is named, so the browser picks one for the page's
-/// language.
-const STYLE: &str = ":root{color-scheme:dark;\
---bg-strong:#0e0e0e;--bg-base:#181818;--bg-sub:#1e1e1e;\
---bg-translucent:#ffffff0d;--bg-translucent-strong:#ffffff1a;--bg-translucent-strongest:#ffffff33;\
---label-title:#fff;--label-base:#dedede;--label-soft:#9b9b9b;--label-muted:#696969;\
---accent-base:#c5f955;--accent-base-hover:#a8e328;--accent-label:#000;\
---success-highlight:#69ee77;--warning-highlight:#f5ad57;--warning-border:#68461d;\
---warning-bg:#282119;--shadow-lg:0 12px 24px rgba(0,0,0,.2),0 4px 16px rgba(0,0,0,.12)}\
-@media (prefers-color-scheme:light){:root{color-scheme:light;\
---bg-strong:#fff;--bg-base:#fbfbfb;--bg-sub:#f8f8f8;\
---bg-translucent:#0000000d;--bg-translucent-strong:#0000001a;--bg-translucent-strongest:#00000026;\
---label-title:#000;--label-base:#2e2e2e;--label-soft:#5b5b5b;--label-muted:#757575;\
---accent-base:#beef54;--accent-base-hover:#b1ed30;\
---success-highlight:#2bbf3a;--warning-highlight:#ffca2e;--warning-border:#f5e3ac;\
---warning-bg:#fdf9f0;--shadow-lg:0 12px 24px rgba(0,0,0,.12),0 4px 16px rgba(0,0,0,.02)}}\
-*{box-sizing:border-box}\
-body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;\
-padding:24px 16px;background:var(--bg-strong);color:var(--label-base);\
-font:400 14px/20px Inter,-apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,\
-\"Helvetica Neue\",Arial,sans-serif;-webkit-font-smoothing:antialiased}\
-main{width:100%;max-width:30rem;padding:24px;background:var(--bg-base);\
-border:1px solid var(--bg-translucent);border-radius:24px;box-shadow:var(--shadow-lg)}\
-main>:last-child{margin-bottom:0}\
-.brand{display:flex;align-items:center;gap:8px;margin:0 0 24px;color:var(--label-title);\
-font-weight:600}\
-.brand svg{flex:none;width:28px;height:28px}\
-h1{margin:0 0 16px;color:var(--label-title);font-size:24px;line-height:32px;font-weight:600}\
-h2{margin:24px 0 8px;color:var(--label-title);font-size:14px;line-height:20px;font-weight:600}\
-p{margin:0 0 16px}\
-.status,.notice{display:flex;gap:12px;align-items:flex-start;padding:12px 16px;\
-border:1px solid var(--bg-translucent);border-radius:12px;background:var(--bg-sub)}\
-.status::before,.notice::before{content:\"\";flex:none;width:8px;height:8px;margin-top:6px;\
-border-radius:999px;background:var(--label-muted)}\
+/// The connect page's own look, on top of the shared one: the account
+/// state in a recessed box, a full-width Meshy button, and the imports
+/// waiting for an account in a list with a small cancel button each.
+const STYLE: &str = ".notice{margin-bottom:24px;padding:12px 16px;\
+border:1px solid var(--warning-border);border-radius:12px;background:var(--warning-bg);\
+color:var(--warning-highlight);overflow-wrap:anywhere}\
+.status{padding:14px 16px;border-radius:16px;background:var(--bg-base);\
+color:var(--label-title);text-align:center;text-wrap:pretty}\
+.status::before{content:\"\";display:inline-block;width:8px;height:8px;margin:0 8px 1px 0;\
+border-radius:50%;background:var(--label-muted);vertical-align:middle}\
 .status.signed-in::before{background:var(--success-highlight)}\
-.status.reauth,.notice{border-color:var(--warning-border);background:var(--warning-bg)}\
-.status.reauth::before,.notice::before{background:var(--warning-highlight)}\
-.note{margin-top:-8px;color:var(--label-soft);font-size:12px;line-height:16px}\
+.status.reauth{border:1px solid var(--warning-border);background:var(--warning-bg);\
+color:var(--warning-highlight)}\
+.status.reauth::before{background:var(--warning-highlight)}\
+.note{margin-top:20px}\
+.body>form{margin-top:28px}\
 form{margin:0}\
-button,.button{display:inline-flex;align-items:center;justify-content:center;height:40px;\
-padding:0 16px;border:0;border-radius:12px;background:var(--accent-base);\
-color:var(--accent-label);font:inherit;font-weight:600;text-decoration:none;cursor:pointer;\
-transition:background-color .2s cubic-bezier(.25,1,.5,1)}\
-button:hover,.button:hover{background:var(--accent-base-hover)}\
+button,.button{display:flex;align-items:center;justify-content:center;width:100%;\
+min-height:44px;padding:12px 16px;border:0;border-radius:12px;\
+background:linear-gradient(to bottom,#d2ff6f,#b3ff1d);box-shadow:inset 0 1px 0 #fff;\
+color:#000;font:inherit;font-size:16px;line-height:20px;font-weight:600;text-align:center;\
+text-decoration:none;cursor:pointer;\
+transition:filter .5s cubic-bezier(.22,1,.36,1),box-shadow .5s cubic-bezier(.22,1,.36,1)}\
+button:hover,.button:hover{background:linear-gradient(to bottom,#c4ff6a,#9aff2e);\
+filter:brightness(1.2);box-shadow:inset 0 1px 0 #fff,0 0 8px #a5ff4666}\
 button:focus-visible,.button:focus-visible{outline:2px solid var(--label-title);\
 outline-offset:2px}\
-main>form button,.button{width:100%}\
-button.secondary{height:28px;padding:0 10px;border-radius:8px;\
-background:var(--bg-translucent-strong);color:var(--label-base);font-size:12px;\
-line-height:16px;font-weight:500}\
-button.secondary:hover{background:var(--bg-translucent-strongest)}\
-ul{list-style:none;margin:0;padding:0;border:1px solid var(--bg-translucent);\
-border-radius:16px;background:var(--bg-sub);overflow:hidden}\
+.button,button.secondary{background:#9191911f;box-shadow:inset 0 0 0 1px #ffffff0f;\
+color:var(--label-base);font-weight:500}\
+.button:hover,button.secondary:hover{background:#9191912e;filter:none;\
+box-shadow:inset 0 0 0 1px #ffffff1f}\
+button.secondary{width:auto;min-height:28px;padding:4px 10px;border-radius:8px;\
+font-size:12px;line-height:16px}\
+h2{margin:32px 0 12px;color:var(--label-title);font-size:14px;line-height:20px;\
+font-weight:600}\
+ul{list-style:none;margin:0;padding:0;border-radius:16px;background:var(--bg-base)}\
 li{display:flex;gap:12px;align-items:center;justify-content:space-between;padding:12px 16px}\
-li+li{border-top:1px solid var(--bg-translucent-strong)}\
-li strong{display:block;color:var(--label-title);font-weight:600;overflow-wrap:anywhere}\
+li+li{border-top:1px solid var(--bg-sub)}\
+li div{min-width:0}\
+li strong{display:block;color:var(--label-title);font-weight:500;overflow-wrap:anywhere}\
 li span{display:block;margin-top:2px;color:var(--label-soft);font-size:12px;line-height:16px}\
 li form{flex:none}\
-@media (max-width:30rem){body{display:block;padding:0}\
-main{max-width:none;min-height:100vh;padding:24px 16px;border:0;border-radius:0;\
-box-shadow:none}\
-button.secondary{height:32px;padding:0 12px}}";
+@media (max-width:30rem){button.secondary{min-height:32px;padding:6px 12px}}";
 
-/// Meshy's logo, drawn in the page: an image the page loaded would need a
-/// looser policy.
-const LOGO: &str = include_str!("meshy-icon.svg");
-
-/// A whole page: `title` in the head and `body` in `<main>`.
-fn document(language: PageLanguage, title: &str, body: &str) -> String {
-    format!(
-        "<!doctype html>\n<html lang=\"{lang}\">\n<head>\n<meta charset=\"utf-8\">\n\
-         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n\
-         <title>{title} · Meshy DCC</title>\n<style>{STYLE}</style>\n</head>\n<body>\n<main>\n\
-         <p class=\"brand\">{logo}Meshy DCC</p>\n<h1>{title}</h1>\n{body}</main>\n\
-         </body>\n</html>\n",
-        lang = language.tag(),
-        logo = LOGO.trim_end(),
-    )
+/// A whole page: `title` in the tab and the card, under it `lead` and
+/// `body`.
+fn document(
+    language: PageLanguage,
+    symbol: Symbol,
+    title: &str,
+    lead: Option<&str>,
+    body: &str,
+) -> String {
+    Frame {
+        language,
+        title: &format!("{title} · Meshy DCC"),
+        style: STYLE,
+        symbol,
+        heading: title,
+        lead,
+        body,
+    }
+    .render()
 }
 
 /// The page for a link whose `region` is missing or not exactly `global` or
@@ -221,8 +204,10 @@ pub(super) fn invalid_link(language: PageLanguage) -> String {
     let t = texts(language);
     document(
         language,
+        Symbol::Error,
         t.invalid_title,
-        &format!("<p>{}</p>\n", t.invalid_body),
+        Some(t.invalid_body),
+        "",
     )
 }
 
@@ -231,10 +216,11 @@ pub(super) fn sign_in_failed(language: PageLanguage, region: Region) -> String {
     let t = texts(language);
     document(
         language,
+        Symbol::Error,
         t.failed_title,
+        Some(t.failed_body),
         &format!(
-            "<p>{}</p>\n<p><a class=\"button\" href=\"{}\">{}</a></p>\n",
-            t.failed_body,
+            "<a class=\"button\" href=\"{}\">{}</a>\n",
             super::page_url(region),
             t.back,
         ),
@@ -302,7 +288,7 @@ pub(super) fn connect(
         }
         body.push_str("</ul>\n");
     }
-    document(language, t.title, &body)
+    document(language, Symbol::Connect, t.title, None, &body)
 }
 
 /// `text` as HTML text or a quoted attribute value.

@@ -1205,10 +1205,15 @@ fn the_page_loads_nothing_from_elsewhere() {
     }
 }
 
-/// Each state shows what it needs: the account state, the button that
-/// connects at the link's region, each waiting import with its application,
-/// what it waits for and its cancel button, and the note that a cancel came
-/// too late. The forms are the page's own, unchanged.
+/// The card's symbol: a plug on the connect page, a red cross when the
+/// link is not valid or the sign-in could not start.
+const CONNECT_SYMBOL: &str = "<div class=\"symbol connect\">";
+const ERROR_SYMBOL: &str = "<div class=\"symbol error\">";
+
+/// Each state shows what it needs: the symbol, the account state, the
+/// button that connects at the link's region, each waiting import with its
+/// application, what it waits for and its cancel button, and the note that
+/// a cancel came too late. The forms are the page's own, unchanged.
 #[test]
 fn each_state_shows_the_elements_it_needs() {
     for language in PageLanguage::ALL {
@@ -1241,6 +1246,7 @@ fn each_state_shows_the_elements_it_needs() {
             ] {
                 let html = page::connect(language, region, &state, &[], false);
                 assert!(html.contains(&format!("<h1>{}</h1>", t.title)), "{html}");
+                assert!(html.contains(CONNECT_SYMBOL), "{html}");
                 assert!(html.contains(status), "{html}");
                 assert_eq!(html.contains(t.replaces), replaces, "{html}");
                 assert!(html.contains(&connect_form), "{html}");
@@ -1287,7 +1293,8 @@ fn each_state_shows_the_elements_it_needs() {
 
             let failed = page::sign_in_failed(language, region);
             assert!(failed.contains(&format!("<h1>{}</h1>", t.failed_title)));
-            assert!(failed.contains(t.failed_body));
+            assert!(failed.contains(ERROR_SYMBOL), "{failed}");
+            assert!(failed.contains(&format!("<p class=\"lead\">{}</p>", t.failed_body)));
             assert!(failed.contains(&format!(
                 "<a class=\"button\" href=\"/connect?region={r}\">{}</a>",
                 t.back
@@ -1297,7 +1304,8 @@ fn each_state_shows_the_elements_it_needs() {
 
         let invalid = page::invalid_link(language);
         assert!(invalid.contains(&format!("<h1>{}</h1>", t.invalid_title)));
-        assert!(invalid.contains(t.invalid_body));
+        assert!(invalid.contains(ERROR_SYMBOL), "{invalid}");
+        assert!(invalid.contains(&format!("<p class=\"lead\">{}</p>", t.invalid_body)));
         assert!(!invalid.contains("<form"), "{invalid}");
         assert!(!invalid.contains("<button"), "{invalid}");
         assert!(!invalid.contains("href="), "{invalid}");
@@ -1395,7 +1403,7 @@ fn the_page_shows_its_own_wording_only() {
             t.failed_title,
             t.failed_body,
             t.back,
-            "Meshy DCC",
+            "DCC",
         ]
         .into_iter()
         .map(str::to_string)

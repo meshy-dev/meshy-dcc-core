@@ -35,6 +35,7 @@ use crate::oauth::{
     AuthManager, CallbackParams, DEFAULT_HTTP_TIMEOUT, OAuthMetadata, PkceChallenge,
     generate_state, state_matches, validate_callback_query,
 };
+use crate::page_frame::{Frame, Symbol};
 use crate::token_store::StoredCredentials;
 
 /// How long a sign-in waits for the browser.
@@ -588,18 +589,41 @@ impl Page {
         }
     }
 
+    /// The symbol on the page's card: a check once connected, a grey one
+    /// when the sign-in ended earlier (which way is not known here), a grey
+    /// cross when it was declined or replaced, a red one when it failed.
+    fn symbol(self) -> Symbol {
+        match self {
+            Self::Connected => Symbol::Success,
+            Self::AlreadyFinished => Symbol::Finished,
+            Self::Denied | Self::NoLongerWaiting => Symbol::Canceled,
+            Self::Network
+            | Self::Refused
+            | Self::TimedOut
+            | Self::NotSaved
+            | Self::NotThisSignIn => Symbol::Error,
+        }
+    }
+
+    /// The page's HTML in `language`.
+    fn html(self, language: PageLanguage) -> String {
+        let (heading, body) = self.text(language);
+        Frame {
+            language,
+            title: "Meshy DCC",
+            style: "",
+            symbol: self.symbol(),
+            heading,
+            lead: Some(body),
+            body: "",
+        }
+        .render()
+    }
+
     /// The page in `language`. It cannot be framed.
     fn render(self, language: PageLanguage) -> Response {
-        let (heading, body) = self.text(language);
         let lang = language.tag();
-        let html = format!(
-            "<!doctype html><html lang=\"{lang}\"><head><meta charset=\"utf-8\">\
-             <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-             <title>Meshy DCC</title><style>body{{font-family:system-ui,sans-serif;\
-             max-width:32rem;margin:4rem auto;padding:0 1rem;line-height:1.5}}</style>\
-             </head><body><h1>{heading}</h1><p>{body}</p></body></html>"
-        );
-        let mut response = (self.status(), html).into_response();
+        let mut response = (self.status(), self.html(language)).into_response();
         let headers = response.headers_mut();
         for (name, value) in [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
@@ -619,6 +643,10 @@ impl Page {
         response
     }
 }
+
+#[cfg(test)]
+#[path = "link_page_tests.rs"]
+mod page_tests;
 
 #[cfg(test)]
 mod tests {
