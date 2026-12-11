@@ -75,6 +75,565 @@
     }
   },
   {
+    "case": "on/import",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "request_id": "7b1e6a40-3c1f-4c8e-a0e3-2a9d1f2b7c55",
+      "dcc_type": "blender",
+      "instance_id": "11111111-1111-4111-8111-111111111111",
+      "ticket": "mdt_0000000000000000000000000000000000000000001",
+      "name": "Stone Golem"
+    },
+    "status": 202,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "7b1e6a40-3c1f-4c8e-a0e3-2a9d1f2b7c55",
+      "status": "running",
+      "stage": "downloading"
+    }
+  },
+  {
+    "case": "on/jobs/ok",
+    "method": "GET",
+    "path": "/jobs/<job>",
+    "status": 200,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "7b1e6a40-3c1f-4c8e-a0e3-2a9d1f2b7c55",
+      "status": "ok",
+      "stage": "completed",
+      "readback": {
+        "imported_nodes": [
+          "Stone Golem"
+        ],
+        "imported_count": 1,
+        "warnings": []
+      },
+      "instance_id": "11111111-1111-4111-8111-111111111111",
+      "format": "fbx",
+      "message": "imported"
+    }
+  },
+  {
+    "case": "on/import/same-request-id",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "request_id": "7b1e6a40-3c1f-4c8e-a0e3-2a9d1f2b7c55",
+      "dcc_type": "blender",
+      "instance_id": "11111111-1111-4111-8111-111111111111",
+      "ticket": "mdt_0000000000000000000000000000000000000000001",
+      "name": "Stone Golem"
+    },
+    "status": 202,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "7b1e6a40-3c1f-4c8e-a0e3-2a9d1f2b7c55",
+      "status": "ok",
+      "stage": "completed"
+    }
+  },
+  {
+    "case": "on/import/request-id-conflict",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "request_id": "7b1e6a40-3c1f-4c8e-a0e3-2a9d1f2b7c55",
+      "dcc_type": "blender",
+      "instance_id": "11111111-1111-4111-8111-111111111111",
+      "ticket": "mdt_0000000000000000000000000000000000000000002",
+      "name": "Stone Golem"
+    },
+    "status": 409,
+    "response": {
+      "status": "error",
+      "code": "request_id_conflict",
+      "message": "this request_id was already used for a different import",
+      "retryable": false,
+      "legacy_fallback": false
+    }
+  },
+  {
+    "case": "on/jobs/preparing",
+    "method": "GET",
+    "path": "/jobs/<job>",
+    "status": 200,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "req-preparing",
+      "status": "running",
+      "stage": "preparing",
+      "instance_id": "11111111-1111-4111-8111-111111111111"
+    }
+  },
+  {
+    "case": "on/cancel/preparing",
+    "method": "POST",
+    "path": "/jobs/<job>/cancel",
+    "status": 200,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "req-preparing",
+      "status": "error",
+      "stage": "preparing",
+      "legacy_fallback": false,
+      "instance_id": "11111111-1111-4111-8111-111111111111",
+      "code": "cancelled",
+      "message": "Cancelled by the user",
+      "retryable": true
+    }
+  },
+  {
+    "case": "on/jobs/awaiting-account",
+    "method": "GET",
+    "path": "/jobs/<job>",
+    "status": 200,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "req-account",
+      "status": "running",
+      "stage": "awaiting_account",
+      "account_issue": "account_not_linked",
+      "instance_id": "11111111-1111-4111-8111-111111111111"
+    }
+  },
+  {
+    "case": "on/cancel/awaiting-account",
+    "method": "POST",
+    "path": "/jobs/<job>/cancel",
+    "request": {},
+    "status": 200,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "req-account",
+      "status": "error",
+      "stage": "awaiting_account",
+      "legacy_fallback": false,
+      "instance_id": "11111111-1111-4111-8111-111111111111",
+      "code": "cancelled",
+      "message": "Cancelled by the user",
+      "retryable": true
+    }
+  },
+  {
+    "case": "on/jobs/no-common-format",
+    "method": "GET",
+    "path": "/jobs/<job>",
+    "status": 200,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "req-formats",
+      "status": "error",
+      "stage": "downloading",
+      "available_formats": [
+        "usdz"
+      ],
+      "instance_id": "11111111-1111-4111-8111-111111111111",
+      "code": "no_common_format",
+      "message": "Meshy has no format of this model that the connector imports",
+      "retryable": false,
+      "legacy_fallback": false,
+      "supported_formats": [
+        "glb",
+        "fbx"
+      ]
+    }
+  },
+  {
+    "case": "on/jobs/download-not-allowed/quota-exhausted",
+    "method": "GET",
+    "path": "/jobs/<job>",
+    "status": 200,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "req-quota",
+      "status": "error",
+      "stage": "downloading",
+      "details": {
+        "reason": "quota_exhausted"
+      },
+      "instance_id": "11111111-1111-4111-8111-111111111111",
+      "code": "download_not_allowed",
+      "message": "Meshy does not allow downloading this model now",
+      "retryable": false,
+      "legacy_fallback": false
+    }
+  },
+  {
+    "case": "on/jobs/download-not-allowed/rate-limited",
+    "method": "GET",
+    "path": "/jobs/<job>",
+    "status": 200,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "req-rate",
+      "status": "error",
+      "stage": "downloading",
+      "details": {
+        "reason": "rate_limited",
+        "retry_after_ms": 60000
+      },
+      "instance_id": "11111111-1111-4111-8111-111111111111",
+      "code": "download_not_allowed",
+      "message": "Meshy does not allow downloading this model now",
+      "retryable": false,
+      "legacy_fallback": false
+    }
+  },
+  {
+    "case": "on/jobs/project-already-open",
+    "method": "GET",
+    "path": "/jobs/<job>",
+    "status": 200,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "req-painter",
+      "status": "error",
+      "stage": "importing",
+      "legacy_fallback": false,
+      "instance_id": "22222222-2222-4222-8222-222222222222",
+      "format": "glb",
+      "code": "project_already_open",
+      "message": "Painter-Hero has a project open; save and close it, then send again",
+      "retryable": false
+    }
+  },
+  {
+    "case": "on/cancel/importing",
+    "method": "POST",
+    "path": "/jobs/<job>/cancel",
+    "status": 409,
+    "response": {
+      "status": "error",
+      "code": "job_not_cancellable",
+      "message": "job '<job>': the import has started in the application and cannot be cancelled",
+      "retryable": false,
+      "legacy_fallback": false
+    }
+  },
+  {
+    "case": "on/cancel/ended",
+    "method": "POST",
+    "path": "/jobs/<job>/cancel",
+    "status": 200,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "7b1e6a40-3c1f-4c8e-a0e3-2a9d1f2b7c55",
+      "status": "ok",
+      "stage": "completed",
+      "readback": {
+        "imported_nodes": [
+          "Stone Golem"
+        ],
+        "imported_count": 1,
+        "warnings": []
+      },
+      "instance_id": "11111111-1111-4111-8111-111111111111",
+      "format": "fbx",
+      "message": "imported"
+    }
+  },
+  {
+    "case": "on/cancel/invalid-payload",
+    "method": "POST",
+    "path": "/jobs/<job>/cancel",
+    "request": {
+      "reason": "user"
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "invalid_payload",
+      "message": "the body must be empty or {}",
+      "retryable": false,
+      "legacy_fallback": false
+    }
+  },
+  {
+    "case": "on/cancel/job-not-found",
+    "method": "POST",
+    "path": "/jobs/job-unknown/cancel",
+    "status": 404,
+    "response": {
+      "status": "error",
+      "code": "job_not_found",
+      "message": "job 'job-unknown': the job does not exist or has expired",
+      "retryable": false,
+      "legacy_fallback": false
+    }
+  },
+  {
+    "case": "on/jobs/job-not-found",
+    "method": "GET",
+    "path": "/jobs/job-unknown",
+    "status": 404,
+    "response": {
+      "status": "error",
+      "code": "job_not_found",
+      "message": "job 'job-unknown': the job does not exist or has expired",
+      "retryable": false,
+      "legacy_fallback": false
+    }
+  },
+  {
+    "case": "on/import/launching-host",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "request_id": "req-launch",
+      "dcc_type": "testhost",
+      "ticket": "mdt_0000000000000000000000000000000000000000010",
+      "auto_launch_confirmed": true
+    },
+    "status": 202,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "req-launch",
+      "status": "running",
+      "stage": "launching_host"
+    }
+  },
+  {
+    "case": "on/jobs/launch-failed",
+    "method": "GET",
+    "path": "/jobs/<job>",
+    "status": 200,
+    "response": {
+      "job_id": "<job>",
+      "request_id": "req-launch",
+      "status": "error",
+      "stage": "launching_host",
+      "legacy_fallback": false,
+      "code": "launch_failed",
+      "message": "no launch plan is recorded for testhost; install its connector again",
+      "retryable": false
+    }
+  },
+  {
+    "case": "on/import/unknown-field",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "ticket": "mdt_0000000000000000000000000000000000000000011",
+      "format": "glb"
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "unknown_field",
+      "message": "unknown field 'format'",
+      "retryable": false,
+      "legacy_fallback": false
+    }
+  },
+  {
+    "case": "on/import/forbidden-field",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "url": "https://assets.meshy.ai/a.glb"
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "forbidden_field",
+      "message": "field 'url' is not permitted; send an import ticket",
+      "retryable": false,
+      "legacy_fallback": false
+    }
+  },
+  {
+    "case": "on/import/missing-ticket",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender"
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "missing_ticket",
+      "message": "ticket is required",
+      "retryable": false,
+      "legacy_fallback": false
+    }
+  },
+  {
+    "case": "on/import/invalid-ticket",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "ticket": "mdt_short"
+    },
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "invalid_ticket",
+      "message": "ticket is not a Meshy import ticket",
+      "retryable": false,
+      "legacy_fallback": false
+    }
+  },
+  {
+    "case": "on/import/invalid-payload",
+    "method": "POST",
+    "path": "/import",
+    "request": "not json",
+    "status": 400,
+    "response": {
+      "status": "error",
+      "code": "invalid_payload",
+      "message": "the body must be a JSON object sent as Content-Type: application/json",
+      "retryable": false,
+      "legacy_fallback": false
+    }
+  },
+  {
+    "case": "on/import/instance-not-found",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "blender",
+      "ticket": "mdt_0000000000000000000000000000000000000000011",
+      "instance_id": "deadbeef"
+    },
+    "status": 404,
+    "response": {
+      "status": "error",
+      "code": "instance_not_found",
+      "message": "no live blender instance matches the requested instance_id",
+      "retryable": true,
+      "legacy_fallback": false
+    }
+  },
+  {
+    "case": "on/import/ambiguous-instance",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "houdini",
+      "ticket": "mdt_0000000000000000000000000000000000000000011"
+    },
+    "status": 409,
+    "response": {
+      "status": "error",
+      "code": "ambiguous_instance",
+      "message": "several houdini instances match; send the instance_id of one",
+      "retryable": true,
+      "legacy_fallback": false,
+      "candidates": [
+        {
+          "instance_id": "33330000-0000-4000-8000-000000000001",
+          "instance_short": "33330000",
+          "display_name": "Houdini-A",
+          "host_version": "1.0",
+          "status": "available"
+        },
+        {
+          "instance_id": "33331111-0000-4000-8000-000000000002",
+          "instance_short": "33331111",
+          "display_name": "Houdini-B",
+          "host_version": "1.0",
+          "status": "available"
+        }
+      ]
+    }
+  },
+  {
+    "case": "on/import/adapter-upgrade-required",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "houdini",
+      "instance_id": "33330000-0000-4000-8000-000000000001",
+      "ticket": "mdt_0000000000000000000000000000000000000000011"
+    },
+    "status": 409,
+    "response": {
+      "status": "error",
+      "code": "adapter_upgrade_required",
+      "message": "the Houdini-A connector does not declare scene import; upgrade it and restart Houdini-A",
+      "retryable": false,
+      "legacy_fallback": true,
+      "command": "meshy-dcc install --dcc-type houdini --execute"
+    }
+  },
+  {
+    "case": "on/import/host-not-running",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "maya",
+      "ticket": "mdt_0000000000000000000000000000000000000000011"
+    },
+    "status": 409,
+    "response": {
+      "status": "error",
+      "code": "host_not_running",
+      "message": "Maya is not running; confirm to start it",
+      "retryable": true,
+      "legacy_fallback": false,
+      "can_auto_launch": true
+    }
+  },
+  {
+    "case": "on/import/host-not-running/cannot-start",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "zbrush",
+      "ticket": "mdt_0000000000000000000000000000000000000000011"
+    },
+    "status": 409,
+    "response": {
+      "status": "error",
+      "code": "host_not_running",
+      "message": "ZBrush is not running; open it and send again",
+      "retryable": false,
+      "legacy_fallback": false,
+      "can_auto_launch": false
+    }
+  },
+  {
+    "case": "on/import/project-host-not-running",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "unity",
+      "ticket": "mdt_0000000000000000000000000000000000000000011"
+    },
+    "status": 409,
+    "response": {
+      "status": "error",
+      "code": "project_host_not_running",
+      "message": "Unity is not running; open the project that has the connector installed",
+      "retryable": false,
+      "legacy_fallback": false
+    }
+  },
+  {
+    "case": "on/import/adapter-not-installed",
+    "method": "POST",
+    "path": "/import",
+    "request": {
+      "dcc_type": "godot",
+      "ticket": "mdt_0000000000000000000000000000000000000000011"
+    },
+    "status": 404,
+    "response": {
+      "status": "error",
+      "code": "adapter_not_installed",
+      "message": "no godot connector is installed",
+      "retryable": false,
+      "legacy_fallback": true,
+      "command": "meshy-dcc install --dcc-type godot --project <project-folder> --execute"
+    }
+  },
+  {
     "case": "off/status",
     "method": "GET",
     "path": "/status",
@@ -142,67 +701,63 @@
     "method": "POST",
     "path": "/import",
     "request": {
+      "request_id": "req-off",
       "dcc_type": "blender",
-      "url": "http://127.0.0.1:<cdn>/hero.glb",
-      "format": "glb"
+      "instance_id": "11111111-1111-4111-8111-111111111111",
+      "ticket": "mdt_0000000000000000000000000000000000000000012",
+      "name": "Stone Golem"
     },
     "status": 403,
     "response": {
       "status": "error",
       "code": "import_not_enabled",
       "message": "Importing from the Meshy website is turned off in this version of Meshy DCC. To turn it on, start the gateway with MESHY_DCC_WEBAPP_IMPORT=1.",
-      "retryable": false
-    }
-  },
-  {
-    "case": "off/account-link",
-    "method": "POST",
-    "path": "/account/link",
-    "request": {
-      "region": "global"
-    },
-    "status": 403,
-    "response": {
-      "status": "error",
-      "code": "import_not_enabled",
-      "message": "Importing from the Meshy website is turned off in this version of Meshy DCC. To turn it on, start the gateway with MESHY_DCC_WEBAPP_IMPORT=1.",
-      "retryable": false
-    }
-  },
-  {
-    "case": "off/resolve",
-    "method": "POST",
-    "path": "/jobs/job-unknown/resolve",
-    "request": {
-      "conflict_policy": "close_and_new"
-    },
-    "status": 403,
-    "response": {
-      "status": "error",
-      "code": "import_not_enabled",
-      "message": "Importing from the Meshy website is turned off in this version of Meshy DCC. To turn it on, start the gateway with MESHY_DCC_WEBAPP_IMPORT=1.",
-      "retryable": false
+      "retryable": false,
+      "legacy_fallback": true
     }
   },
   {
     "case": "off/jobs",
     "method": "GET",
-    "path": "/jobs/job-unknown",
-    "status": 404,
+    "path": "/jobs/<job>",
+    "status": 200,
     "response": {
-      "status": "error",
-      "code": "job_not_found",
-      "message": "job 'job-unknown': the job does not exist or has expired",
-      "retryable": false
+      "job_id": "<job>",
+      "request_id": "7b1e6a40-3c1f-4c8e-a0e3-2a9d1f2b7c55",
+      "status": "ok",
+      "stage": "completed",
+      "readback": {
+        "imported_nodes": [
+          "Stone Golem"
+        ],
+        "imported_count": 1,
+        "warnings": []
+      },
+      "instance_id": "11111111-1111-4111-8111-111111111111",
+      "format": "fbx",
+      "message": "imported"
     }
   },
   {
-    "case": "off/targets-instance-count",
-    "method": "GET",
-    "path": "/targets",
+    "case": "off/cancel",
+    "method": "POST",
+    "path": "/jobs/<job>/cancel",
     "status": 200,
     "response": {
-      "instances": 4
+      "job_id": "<job>",
+      "request_id": "7b1e6a40-3c1f-4c8e-a0e3-2a9d1f2b7c55",
+      "status": "ok",
+      "stage": "completed",
+      "readback": {
+        "imported_nodes": [
+          "Stone Golem"
+        ],
+        "imported_count": 1,
+        "warnings": []
+      },
+      "instance_id": "11111111-1111-4111-8111-111111111111",
+      "format": "fbx",
+      "message": "imported"
     }
   }
 ]

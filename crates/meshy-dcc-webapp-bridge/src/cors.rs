@@ -134,6 +134,7 @@ fn forbidden(code: &str, message: String) -> Response {
             "code": code,
             "message": message,
             "retryable": false,
+            "legacy_fallback": false,
         })),
     )
         .into_response()

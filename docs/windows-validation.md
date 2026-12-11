@@ -222,13 +222,13 @@ python -m http.server 8765 --bind 127.0.0.1 --directory <builds>     # 另一个
 
 ### C. 多宿主 `meshy-import` 与 `/webapp/v1/import` Windows 真机检查表
 
-除继续走第 5 节的 6 步基本验收外，对以下 8 个宿主逐一验证 `capabilities.meshy_import` 声明、`GET /webapp/v1/targets` 发现结果与 `POST /webapp/v1/import`（含 Unicode 文件名与导入读回）：
+除继续走第 5 节的 6 步基本验收外，对以下 8 个宿主逐一验证 `capabilities.meshy_import` 声明、`GET /webapp/v1/status` 发现结果与 `POST /webapp/v1/import`（含 Unicode 文件名与导入读回）：
 
 `/webapp/v1/*` 只由 `meshy-dcc` 或 `meshy-dcc-server` 运行的 gateway 提供；DCC 里由 Python wheel 启动的 gateway 不提供，请求返回 404。检查前先用 `meshy-dcc gateway status` 确认当前 gateway 是常驻 gateway。
 
-| 宿主 | `GET /webapp/v1/targets` 与 `meshy-import` 重点检查项 | 专项回归点 |
+| 宿主 | `GET /webapp/v1/status` 与 `meshy-import` 重点检查项 | 专项回归点 |
 |---|---|---|
-| **Substance 3D Painter** | 声明 `supports_project_open_options: true`，支持 `glb`/`fbx`/`obj` | 1) 空会话导入 GLB/FBX 成功并读回；2) 已有打开工程且 `conflict_policy: "ask"` 时，`/webapp/v1/jobs/{id}` 返回 `status: "needs_action"`，通过 `POST /webapp/v1/jobs/{id}/resolve` 分别验证 `close_and_new` 与 `import_resource`（无需重下资产）；3) 中文文件名导入后材质与层栈读回正确 |
+| **Substance 3D Painter** | 声明 `supports_project_open_options: true`，支持 `glb`/`fbx`/`obj` | 1) 空会话导入 GLB/FBX 成功并读回；2) 已有打开工程时，网站导入的任务以 `project_already_open` 结束（`/webapp/v1/jobs/{id}` 返回 `status: "error"`，不等待、不留暂存）；管理页导入带 `conflict_policy: "ask"` 时 `/admin/api/imports/jobs/{id}` 返回 `status: "needs_action"`，通过 `POST /admin/api/imports/jobs/{id}/resolve` 分别验证 `close_and_new` 与 `import_resource`（无需重下资产）；3) 中文文件名导入后材质与层栈读回正确 |
 | **3ds Max** | 声明 `fbx`/`obj`、`accepts_animation: true` | Physical Material PBR 贴图接线核对 glTF ORM 通道（G=roughness、B=metalness），OCIO 数据贴图 Raw/gamma 1.0，法线强度 1.0；Unicode 节点命名安全；读回 `imported_objects` 与 `materials` |
 | **Maya** | 声明 `fbx`/`glb`/`obj`、`accepts_animation: true` | `standardSurface` PBR 材质接线核对（G=roughness、B=metalness，BaseColor sRGB，Normal Raw）；Unicode 节点命名安全；场景读回 `imported_objects` 与 `materials` |
 | **ZBrush** | 声明 `obj`、`accepts_animation: false` | 1) 静态 OBJ 导入建 SubTool 并读回；2) 传入 `animation: true` 时显式拒绝并返回清晰错误（不静默降级）；3) 记录启动模态 Note / 签名状态 |

@@ -1657,3 +1657,76 @@ async fn a_page_left_open_does_not_cancel_an_import_that_went_on() {
     assert_eq!(job["stage"], "preparing", "{job}");
     assert!(!meshy.redeems.lock().is_empty());
 }
+
+/// A website import (non-interactive) waiting for each account issue is
+/// listed by name and application only: the page shows neither its ticket
+/// nor anything of the signed-in account.
+#[tokio::test]
+async fn the_page_shows_no_ticket_or_account_details_of_a_website_import() {
+    use crate::gateway::import::testing::{MockAnswer, MockRedeemer};
+    use meshy_dcc_cloud::SignIn;
+    use meshy_dcc_cloud::redeem::RedeemFailure;
+
+    let (registry, gs, fx) = Surfaces::fixture().await;
+    let gw = Gateway::build_on(registry, gs, Some("http://127.0.0.1:9"), |_, _| None);
+    gw.sign_in("global");
+    for (issue, sign_in, failure) in [
+        ("account_not_linked", SignIn::SignedOut, None),
+        (
+            "account_reauth_required",
+            SignIn::ReauthRequired,
+            Some(RedeemFailure::ReauthRequired),
+        ),
+        (
+            "account_mismatch",
+            SignIn::SignedIn {
+                id: "sign-in-58d1aa".into(),
+            },
+            Some(RedeemFailure::AccountMismatch),
+        ),
+    ] {
+        let redeemer = MockRedeemer::signed_in();
+        redeemer.set_sign_in(sign_in);
+        if let Some(failure) = failure {
+            redeemer.answer(&ticket(7), MockAnswer::Fail(failure));
+        }
+        let website = fx
+            .import_service(&gw.gs)
+            .with_ticket_redeemer(redeemer)
+            .non_interactive();
+        GatewayImports::for_gateway(&gw.gs).add(&website);
+        let accepted = website
+            .submit(
+                &json!({"dcc_type": "blender", "ticket": ticket(7), "name": "Hero"}),
+                "/webapp/v1",
+            )
+            .await
+            .unwrap();
+        let give_up = Instant::now() + Duration::from_secs(20);
+        let job = loop {
+            let job = serde_json::to_value(website.job(&accepted.job_id).unwrap()).unwrap();
+            if job["stage"] == "awaiting_account" || Instant::now() > give_up {
+                break job;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(job["account_issue"], issue, "{job}");
+
+        let page = get(&gw.router, "/connect?region=global", FROM_WEBSITE).await;
+        assert_eq!(page.status, StatusCode::OK);
+        assert!(page.body.contains("<strong>Hero</strong>"), "{issue}");
+        for secret in [
+            ticket(7).as_str(),
+            "mdt_",
+            "user-7f3a9c2e",
+            "sign-in-58d1aa",
+            "access-61b0d7",
+            "refresh-93c4e2",
+            "issuer.example.test",
+            "hero.glb",
+        ] {
+            assert!(!page.body.contains(secret), "{issue}: {secret}");
+        }
+        website.cancel(&accepted.job_id).unwrap();
+    }
+}

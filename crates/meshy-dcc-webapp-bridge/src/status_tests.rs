@@ -95,7 +95,6 @@ impl Scenario {
         let app = loopback_router(
             &gs,
             WebappBridge::new(self.enabled)
-                .allowing_urls(true)
                 .with_import_service(service)
                 .with_account(account_at(creds.path()))
                 .with_installable_connectors(self.catalog.clone()),
@@ -717,8 +716,7 @@ async fn an_entrys_dcc_type_is_what_import_takes() {
     let import = |dcc_type: &Value, instance_id: Option<&str>| {
         let mut body = json!({
             "dcc_type": dcc_type,
-            "url": "http://127.0.0.1:9/model.glb",
-            "format": "glb"
+            "ticket": "mdt_BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSY"
         });
         if let Some(id) = instance_id {
             body["instance_id"] = json!(id);

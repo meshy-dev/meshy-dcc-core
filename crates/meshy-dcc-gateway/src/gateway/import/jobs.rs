@@ -914,6 +914,12 @@ impl ImportJobStore {
                     removed.extend(job.finish());
                     None
                 }
+                // Nobody can answer a non-interactive job's question: it ends,
+                // its staged files go, and the host was left as it was.
+                ImportOutcome::NeedsAction { code, .. } if !job.request.interactive => {
+                    removed.extend(job.fail(unanswerable(&code, job).at("importing")));
+                    None
+                }
                 ImportOutcome::NeedsAction {
                     code,
                     message,
@@ -1765,6 +1771,29 @@ pub(crate) fn check_request(
     Ok(())
 }
 
+/// How a non-interactive job ends when its connector asks `code` instead of
+/// importing: `project_already_open` for an open project, `import_failed`
+/// for any other question. The messages are core's own.
+fn unanswerable(code: &str, job: &JobRecord) -> JobFailure {
+    let name = job
+        .target
+        .as_ref()
+        .map_or(job.request.dcc_type.as_str(), |target| {
+            target.display_name.as_str()
+        });
+    if code == "project_already_open" {
+        JobFailure::new(
+            "project_already_open",
+            format!("{name} has a project open; save and close it, then send again"),
+        )
+    } else {
+        JobFailure::new(
+            "import_failed",
+            format!("{name} asked a question this import cannot answer; nothing was imported"),
+        )
+    }
+}
+
 fn animation_not_supported(target: &ImportTarget) -> JobFailure {
     JobFailure::new(
         "animation_not_supported",
@@ -1836,6 +1865,7 @@ mod tests {
             animation: None,
             conflict_policy: ConflictPolicy::Ask,
             auto_launch_confirmed: false,
+            interactive: true,
         }
     }
 
@@ -1863,6 +1893,80 @@ mod tests {
         job.staged = staging_dir.map(staged);
         let _ = job.fail(JobFailure::new(code, "ended"));
         job
+    }
+
+    /// The connector's question at the end of an import, as it asked it.
+    fn question(code: &str) -> ImportOutcome {
+        ImportOutcome::NeedsAction {
+            code: code.to_string(),
+            message: "A project is open at /Users/artist/hero.spp".to_string(),
+            details: serde_json::json!({
+                "dirty": false, "file_name": "hero.spp",
+                "allowed_policies": ["close_and_new", "import_resource"]
+            }),
+        }
+    }
+
+    /// An importing job of `request` with its files staged in `dir`.
+    fn importing(store: &ImportJobStore, request: &ValidatedImportRequest, dir: &Path) -> String {
+        let mut record = JobRecord::running(request, "importing");
+        record.staged = Some(staged(dir));
+        let job_id = record.job_id.clone();
+        assert!(matches!(store.admit(record), Admission::Inserted(_)));
+        job_id
+    }
+
+    /// Nobody answers a non-interactive job's question: an open project ends
+    /// it with `project_already_open`, any other question with
+    /// `import_failed`. It does not wait, and its staged files go at once.
+    #[test]
+    fn a_non_interactive_job_ends_when_its_connector_asks() {
+        for (asked, code) in [
+            ("project_already_open", "project_already_open"),
+            ("save_required", "import_failed"),
+            ("needs_action", "import_failed"),
+        ] {
+            let store = ImportJobStore::new();
+            let dir = tempfile::tempdir().unwrap();
+            let staging = dir.path().join("job");
+            std::fs::create_dir(&staging).unwrap();
+            let mut request = request(1);
+            request.interactive = false;
+            let job_id = importing(&store, &request, &staging);
+
+            assert_eq!(store.apply(&job_id, question(asked)), None, "{asked}");
+            let job = store.get(&job_id).unwrap();
+            assert_eq!(job.status, JobStatus::Error, "{asked}");
+            assert_eq!(job.code.as_deref(), Some(code), "{asked}");
+            assert_eq!(job.stage, "importing", "{asked}");
+            assert_eq!(job.retryable, Some(false), "{asked}");
+            assert_eq!(job.action_deadline, None, "{asked}");
+            assert_eq!(job.details, None, "{asked}");
+            let message = job.message.unwrap();
+            assert!(!message.contains("artist"), "{asked}: {message}");
+            assert!(job.staged.is_none(), "{asked}");
+            assert!(!staging.exists(), "{asked}: the staged files are kept");
+            assert!(!store.has_unfinished(), "{asked}");
+        }
+    }
+
+    /// An interactive job (the management page, a link's confirmation card)
+    /// still waits for the user's answer, its staged files kept.
+    #[test]
+    fn an_interactive_job_waits_for_an_answer() {
+        let store = ImportJobStore::new();
+        let dir = tempfile::tempdir().unwrap();
+        let job_id = importing(&store, &request(1), dir.path());
+
+        let deadline = store.apply(&job_id, question("project_already_open"));
+        assert!(deadline.is_some());
+        let job = store.get(&job_id).unwrap();
+        assert_eq!(job.status, JobStatus::NeedsAction);
+        assert_eq!(job.stage, "awaiting_resolution");
+        assert_eq!(job.code.as_deref(), Some("project_already_open"));
+        assert!(job.staged.is_some());
+        assert!(dir.path().exists());
+        assert!(store.has_unfinished());
     }
 
     /// A job's first redeem fixes the formats every later redeem sends,

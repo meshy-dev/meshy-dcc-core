@@ -34,7 +34,7 @@ use super::targets::discover_targets;
 use super::types::{
     AssetSource, CandidateInstance, ConflictPolicy, IMPORT_PROTOCOL_VERSION,
     ImportAcceptedResponse, ImportErrorResponse, ImportTarget, ImportTicket, JobStatus,
-    JobStatusResponse, TargetsResponse, ValidatedImportRequest,
+    JobStatusResponse, NON_INTERACTIVE_CONFLICT_POLICY, TargetsResponse, ValidatedImportRequest,
 };
 
 const ALLOWED_IMPORT_KEYS: &[&str] = &[
@@ -214,6 +214,10 @@ pub struct ImportService {
     redeemer: Option<Arc<dyn TicketRedeemer>>,
     accept_urls: bool,
     expect_tickets: bool,
+    /// Whether someone can answer a connector's question during an import.
+    interactive: bool,
+    /// What a non-interactive import passes as its conflict policy.
+    non_interactive_policy: ConflictPolicy,
     handed_out: HandedOut,
 }
 
@@ -321,6 +325,8 @@ impl ImportService {
             redeemer: None,
             accept_urls: true,
             expect_tickets: false,
+            interactive: true,
+            non_interactive_policy: NON_INTERACTIVE_CONFLICT_POLICY,
             handed_out: HandedOut::default(),
         }
     }
@@ -366,6 +372,28 @@ impl ImportService {
     #[must_use]
     pub fn expecting_tickets(mut self) -> Self {
         self.expect_tickets = true;
+        self
+    }
+
+    /// Submit non-interactive imports: nobody can answer a connector's
+    /// question during them, as for imports from the Meshy website. A
+    /// request's `conflict_policy` is not used: a connector that declares
+    /// `supports_project_open_options` gets
+    /// [`NON_INTERACTIVE_CONFLICT_POLICY`], and a job whose connector still
+    /// answers `needs_action` ends (`project_already_open`, or
+    /// `import_failed` for another question) instead of waiting.
+    #[must_use]
+    pub fn non_interactive(mut self) -> Self {
+        self.interactive = false;
+        self
+    }
+
+    /// Pass `policy` instead of [`NON_INTERACTIVE_CONFLICT_POLICY`] on
+    /// non-interactive imports, to test the other choice.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_non_interactive_policy(mut self, policy: ConflictPolicy) -> Self {
+        self.non_interactive_policy = policy;
         self
     }
 
@@ -914,7 +942,7 @@ impl ImportService {
             }
         };
 
-        let conflict_policy = match obj.get("conflict_policy") {
+        let requested_policy = match obj.get("conflict_policy") {
             None | Some(Value::Null) => ConflictPolicy::Ask,
             Some(Value::String(s)) => ConflictPolicy::parse_str(s).ok_or_else(|| {
                 bad_request(
@@ -928,6 +956,13 @@ impl ImportService {
                     "conflict_policy must be a string",
                 ));
             }
+        };
+        // A non-interactive import still checks the field, then uses its own
+        // policy: nobody is there to answer a question.
+        let conflict_policy = if self.interactive {
+            requested_policy
+        } else {
+            self.non_interactive_policy
         };
 
         let auto_launch_confirmed = match obj.get("auto_launch_confirmed") {
@@ -951,6 +986,7 @@ impl ImportService {
                 animation,
                 conflict_policy,
                 auto_launch_confirmed,
+                interactive: self.interactive,
             },
             client_request_id,
         ))
@@ -1001,6 +1037,7 @@ mod hand_out_tests {
             animation: None,
             conflict_policy: ConflictPolicy::default(),
             auto_launch_confirmed: false,
+            interactive: true,
         };
         service.expect_submission(&request.request_id);
         let submission = service.handed_out.submit(&request.request_id);
@@ -1015,6 +1052,36 @@ mod hand_out_tests {
         });
         assert!(unsettled);
         assert!(service.import_unsettled(&request.request_id));
+    }
+
+    /// A non-interactive service checks `conflict_policy` like any other,
+    /// then imports with its own policy.
+    #[test]
+    fn a_non_interactive_import_still_checks_its_conflict_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let gs = crate::gateway::import::testing::gateway_state(dir.path());
+        let service = ImportService::for_gateway(&gs)
+            .expecting_tickets()
+            .non_interactive();
+        let body = |policy: Value| {
+            serde_json::json!({
+                "dcc_type": "blender",
+                "ticket": "mdt_BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSY",
+                "conflict_policy": policy,
+            })
+        };
+        for policy in [serde_json::json!(42), serde_json::json!("bogus")] {
+            let refused = service
+                .validate_import_payload(&body(policy.clone()), "/test")
+                .unwrap_err();
+            assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{policy}");
+            assert_eq!(refused.body.code, "invalid_conflict_policy", "{policy}");
+        }
+        let (request, _) = service
+            .validate_import_payload(&body(serde_json::json!("close_and_new")), "/test")
+            .unwrap();
+        assert_eq!(request.conflict_policy, NON_INTERACTIVE_CONFLICT_POLICY);
+        assert!(!request.interactive);
     }
 }
 

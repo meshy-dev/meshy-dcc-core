@@ -626,6 +626,7 @@ fn requests_and_tickets_never_show_the_ticket_or_url() {
         animation: None,
         conflict_policy: ConflictPolicy::Ask,
         auto_launch_confirmed: false,
+        interactive: true,
     };
     let shown = format!("{request:?}");
     assert!(!shown.contains(&t), "{shown}");
