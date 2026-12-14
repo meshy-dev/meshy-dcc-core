@@ -1724,6 +1724,10 @@ mod tests {
         assert_eq!(reader.pool.open_count(), 1);
     }
 
+    // Windows SQLite opens the database without delete sharing, so removing a
+    // file while `reader` retains an idle pooled connection fails with a
+    // sharing violation; Unix `(dev, ino)` identity tracks unlink-and-recreate.
+    #[cfg(unix)]
     #[test]
     fn reader_recovers_when_database_file_is_replaced() {
         let dir = tempdir().unwrap();

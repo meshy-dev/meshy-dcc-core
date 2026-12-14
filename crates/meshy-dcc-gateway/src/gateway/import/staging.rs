@@ -84,13 +84,29 @@ pub(crate) fn sweep(root: &Path, referenced: &[PathBuf], now: SystemTime) {
 }
 
 #[cfg(test)]
+pub(super) fn set_mtime(path: &Path, age: Duration) {
+    let target = SystemTime::now() - age;
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_WRITE_ATTRIBUTES (0x0100) + FILE_FLAG_BACKUP_SEMANTICS (0x0200_0000)
+        // permits SetFileTime/set_modified on both files and directories on Windows.
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap()
+    };
+    #[cfg(not(windows))]
+    let file = std::fs::File::open(path).unwrap();
+    file.set_modified(target).unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    fn set_mtime(path: &Path, age: Duration) {
-        let file = std::fs::File::open(path).unwrap();
-        file.set_modified(SystemTime::now() - age).unwrap();
-    }
 
     #[test]
     fn a_refreshed_marker_keeps_a_directory_for_another_hour() {

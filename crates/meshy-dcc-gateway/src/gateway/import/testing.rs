@@ -758,8 +758,13 @@ impl ContractFixture {
     /// A staged file's path, without the unique directory of its job.
     fn mask_staged(&self, raw: &str) -> Option<String> {
         let rel = Path::new(raw).strip_prefix(&self.staging_root).ok()?;
-        let rel: PathBuf = rel.components().skip(1).collect();
-        Some(format!("<staging>/{}", rel.display()))
+        let rel = rel
+            .components()
+            .skip(1)
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        Some(format!("<staging>/{rel}"))
     }
 
     fn mask_str(&self, raw: &str) -> String {
