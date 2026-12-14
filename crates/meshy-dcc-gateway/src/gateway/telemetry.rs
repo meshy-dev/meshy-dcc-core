@@ -123,8 +123,23 @@ pub fn destination_url() -> String {
     format!("{}/v1/log_event", host.trim_end_matches('/'))
 }
 
+/// Bumped whenever telemetry is disabled or reset in-process so any in-flight
+/// `send()` that passed `can_send_async` before opt-out aborts before `post()`.
+static OPT_OUT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn opt_out_generation() -> u64 {
+    OPT_OUT_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub(crate) fn note_opt_out() {
+    OPT_OUT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Turn telemetry on or off. Off also drops anything not yet sent.
 pub fn set_enabled(on: bool) -> anyhow::Result<()> {
+    if !on {
+        note_opt_out();
+    }
     meshy_dcc_updater::settings::set_bool(SETTING, on)?;
     if !on {
         let _ = std::fs::remove_file(dir().join(COUNTERS));
@@ -173,6 +188,7 @@ fn read_install_id() -> Option<String> {
 /// A new install ID next time; unsent rollups (which carry the old one) and
 /// pending counts are dropped.
 pub fn reset() -> String {
+    note_opt_out();
     let _ = std::fs::remove_file(dir().join(INSTALL_ID));
     let _ = std::fs::remove_file(dir().join(COUNTERS));
     let _ = std::fs::remove_file(dir().join(SENDING));
@@ -906,12 +922,16 @@ mod gateway_side {
         state: &AdminState,
         known: &BTreeSet<String>,
     ) -> BTreeSet<String> {
-        let mut found: BTreeSet<String> =
-            crate::gateway::admin::application::skill_library::marketplace_skill_names()
-                .iter()
-                .map(|n| normalize_skill(n))
-                .collect();
-        let packages = package_dirs();
+        let (mut found, packages) = tokio::task::spawn_blocking(|| {
+            let found: BTreeSet<String> =
+                crate::gateway::admin::application::skill_library::marketplace_skill_names()
+                    .iter()
+                    .map(|n| normalize_skill(n))
+                    .collect();
+            (found, package_dirs())
+        })
+        .await
+        .unwrap_or_default();
         if packages.is_empty() {
             return found;
         }
@@ -936,21 +956,19 @@ mod gateway_side {
             .zip(folders)
             .filter_map(|((_, name), folder)| Some((name, folder?)))
             .collect();
-        found.extend(connector_skill_names(&skills, &packages));
+        let connector_skills =
+            tokio::task::spawn_blocking(move || connector_skill_names(&skills, &packages))
+                .await
+                .unwrap_or_default();
+        found.extend(connector_skills);
         found
     }
 
-    async fn input(
-        state: &AdminState,
-        known: BTreeSet<String>,
-        since_ms: u64,
-        now: u64,
-        counters: Counters,
-    ) -> RollupInput {
-        let cutoff = UNIX_EPOCH + Duration::from_millis(since_ms);
-        let calls = state
-            .stats
-            .as_ref()
+    fn collect_call_samples(
+        stats: Option<&crate::gateway::admin::infra::StatsAggregator>,
+        cutoff: SystemTime,
+    ) -> Vec<CallSample> {
+        stats
             .map(|stats| stats.traces_since(Some(cutoff)))
             .unwrap_or_default()
             .into_iter()
@@ -975,7 +993,26 @@ mod gateway_side {
                     total_ms: t.total_ms,
                 })
             })
-            .collect();
+            .collect()
+    }
+
+    async fn input(
+        state: &AdminState,
+        known: BTreeSet<String>,
+        since_ms: u64,
+        now: u64,
+        counters: Counters,
+    ) -> RollupInput {
+        let cutoff = UNIX_EPOCH + Duration::from_millis(since_ms);
+        let stats = state.stats.clone();
+        let (calls, connectors) = tokio::task::spawn_blocking(move || {
+            (
+                collect_call_samples(stats.as_deref(), cutoff),
+                installed_connectors(),
+            )
+        })
+        .await
+        .unwrap_or_default();
         let instances = state
             .gateway
             .live_instances_async()
@@ -987,7 +1024,7 @@ mod gateway_side {
         RollupInput {
             calls,
             instances,
-            connectors: installed_connectors(),
+            connectors,
             known_skills: known,
             counters,
             window_hours: now.saturating_sub(since_ms).div_ceil(3_600_000),
@@ -1061,20 +1098,21 @@ mod gateway_side {
 
     /// What the next send would post, without changing anything.
     pub async fn preview(state: &AdminState, now: u64) -> Vec<Value> {
-        let mut st = State::load();
+        let mut st = tokio::task::spawn_blocking(State::load)
+            .await
+            .unwrap_or_default();
         if !rolled_up_today(&st, now) {
             let mut known = st.known_skills.clone();
             known.extend(current_known_skills(state, &st.known_skills).await);
-            let input = input(
-                state,
-                known,
-                window_start(&st, now),
-                now,
-                read_counters(false),
-            )
-            .await;
+            let counters = tokio::task::spawn_blocking(|| read_counters(false))
+                .await
+                .unwrap_or_default();
+            let input = input(state, known, window_start(&st, now), now, counters).await;
             let today = today_events(&st, &input);
-            enqueue(&mut st, &today, &install_id(), now);
+            let id = tokio::task::spawn_blocking(install_id)
+                .await
+                .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string());
+            enqueue(&mut st, &today, &id, now);
         }
         if st.queues.statsig.is_empty() {
             return Vec::new();
@@ -1086,20 +1124,85 @@ mod gateway_side {
         enabled() && read_install_id().as_deref() == Some(install_id)
     }
 
+    async fn can_send_async(install_id: String) -> bool {
+        tokio::task::spawn_blocking(move || can_send(&install_id))
+            .await
+            .unwrap_or(false)
+    }
+
+    fn clear_sent_queue_if_unchanged(expected_queue: &[Vec<Value>], install_id: &str) {
+        let mut current = State::load();
+        // The settings or queue may have changed during the request.
+        if current.queues.statsig == expected_queue && can_send(install_id) {
+            current.queues.statsig.clear();
+            current.save();
+        }
+    }
+
     async fn send(st: &State, install_id: &str, clock: impl FnOnce() -> u64) -> Option<Vec<Value>> {
-        if st.queues.statsig.is_empty() || !can_send(install_id) {
+        send_with_gate(st, install_id, clock, async {}).await
+    }
+
+    pub(super) async fn send_with_gate(
+        st: &State,
+        install_id: &str,
+        clock: impl FnOnce() -> u64,
+        after_can_send: impl std::future::Future<Output = ()>,
+    ) -> Option<Vec<Value>> {
+        if st.queues.statsig.is_empty() {
+            return None;
+        }
+        let generation = opt_out_generation();
+        if !can_send_async(install_id.to_string()).await || opt_out_generation() != generation {
+            return None;
+        }
+        after_can_send.await;
+        if opt_out_generation() != generation {
             return None;
         }
         let request = build_request(st, clock());
         if post(&request).await {
-            let mut current = State::load();
-            // The settings or queue may have changed during the request.
-            if current.queues.statsig == st.queues.statsig && can_send(install_id) {
-                current.queues.statsig.clear();
-                current.save();
-            }
+            let expected_queue = st.queues.statsig.clone();
+            let id = install_id.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                clear_sent_queue_if_unchanged(&expected_queue, &id);
+            })
+            .await;
         }
         Some(vec![request])
+    }
+
+    fn prepare_tick_state() -> Option<(String, State)> {
+        if !enabled() {
+            return None;
+        }
+        Some((install_id(), State::load()))
+    }
+
+    fn commit_tick_state(
+        install_id: &str,
+        known_skills: BTreeSet<String>,
+        expected_last_rollup_ms: Option<u64>,
+        rollup: Option<RollupInput>,
+        now: u64,
+    ) -> Option<State> {
+        let mut current = State::load();
+        if !can_send(install_id) {
+            return None;
+        }
+        let previous_known_count = current.known_skills.len();
+        current.known_skills.extend(known_skills);
+        if let Some(mut rollup) = rollup
+            && current.last_rollup_ms == expected_last_rollup_ms
+        {
+            rollup.counters = read_counters(true);
+            let today = today_events(&current, &rollup);
+            enqueue(&mut current, &today, install_id, now);
+            current.save();
+        } else if current.known_skills.len() != previous_known_count {
+            current.save();
+        }
+        Some(current)
     }
 
     /// Roll up once per UTC day and retry pending events on every check.
@@ -1107,12 +1210,10 @@ mod gateway_side {
         state: &AdminState,
         mut clock: impl FnMut() -> u64,
     ) -> Option<Vec<Value>> {
-        if !enabled() {
-            return None;
-        }
         let now = clock();
-        let install_id = install_id();
-        let mut st = State::load();
+        let (install_id, mut st) = tokio::task::spawn_blocking(prepare_tick_state)
+            .await
+            .ok()??;
         let found = current_known_skills(state, &st.known_skills).await;
         st.known_skills.extend(found);
         let rollup = if rolled_up_today(&st, now) {
@@ -1129,23 +1230,33 @@ mod gateway_side {
                 .await,
             )
         };
-        let mut current = State::load();
-        if !can_send(&install_id) {
+        let id_for_commit = install_id.clone();
+        let known_skills = st.known_skills;
+        let expected_last_rollup_ms = st.last_rollup_ms;
+        let current = tokio::task::spawn_blocking(move || {
+            commit_tick_state(
+                &id_for_commit,
+                known_skills,
+                expected_last_rollup_ms,
+                rollup,
+                now,
+            )
+        })
+        .await
+        .ok()??;
+        send(&current, &install_id, clock).await
+    }
+
+    fn pending_startup_state() -> Option<(State, String)> {
+        if !enabled() {
             return None;
         }
-        let previous_known_count = current.known_skills.len();
-        current.known_skills.extend(st.known_skills);
-        if let Some(mut rollup) = rollup
-            && current.last_rollup_ms == st.last_rollup_ms
-        {
-            rollup.counters = read_counters(true);
-            let today = today_events(&current, &rollup);
-            enqueue(&mut current, &today, &install_id, now);
-            current.save();
-        } else if current.known_skills.len() != previous_known_count {
-            current.save();
+        let state = State::load();
+        if state.queues.statsig.is_empty() {
+            return None;
         }
-        send(&current, &install_id, clock).await
+        let id = install_id();
+        Some((State::load(), id))
     }
 
     /// Retry pending events at startup, then roll up after a delay and check hourly.
@@ -1160,9 +1271,10 @@ mod gateway_side {
             if *yield_rx.borrow() {
                 return;
             }
-            if enabled() && !State::load().queues.statsig.is_empty() {
-                let install_id = install_id();
-                send(&State::load(), &install_id, now_ms).await;
+            if let Ok(Some((pending_state, id))) =
+                tokio::task::spawn_blocking(pending_startup_state).await
+            {
+                send(&pending_state, &id, now_ms).await;
             }
             let mut wait = delay;
             loop {
@@ -2165,6 +2277,48 @@ mod tests {
                 [true, true],
                 "opt-out and reset clear the queue"
             );
+        }
+
+        #[tokio::test]
+        async fn opt_out_after_can_send_prevents_http_post() {
+            use super::super::gateway_side::send_with_gate;
+            use crate::gateway::admin::application::product::{
+                SettingsBody, handle_settings_update,
+            };
+
+            let Some(_admin) =
+                isolated("opt_out_after_can_send_prevents_http_post", &[], false).await
+            else {
+                return;
+            };
+            let id = install_id();
+            let queued = events(&today_events(&State::default(), &seeded()), &id, NOW);
+            let st = State {
+                last_day: Some(day(NOW)),
+                last_rollup_ms: Some(NOW),
+                queues: Queues {
+                    statsig: vec![queued],
+                },
+                ..State::default()
+            };
+            st.save();
+
+            let sent = send_with_gate(&st, &id, || NOW, async {
+                let resp = handle_settings_update(axum::Json(SettingsBody {
+                    update_check: None,
+                    telemetry: Some(false),
+                    telemetry_notice_seen: Some(true),
+                }))
+                .await;
+                assert_eq!(resp.status(), StatusCode::OK);
+            })
+            .await;
+            assert!(
+                sent.is_none(),
+                "send must abort when telemetry is disabled after can_send_async"
+            );
+            assert!(received().await.is_empty(), "no HTTP POST may be sent");
+            assert!(State::load().queues.statsig.is_empty());
         }
     }
 }
