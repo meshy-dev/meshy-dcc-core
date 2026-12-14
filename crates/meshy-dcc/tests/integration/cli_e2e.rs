@@ -1,5 +1,3 @@
-mod support;
-
 use meshy_dcc_transport::discovery::file_registry::FileRegistry;
 use meshy_dcc_transport::discovery::types::{ServiceEntry, ServiceStatus};
 use serde_json::Value;
@@ -8,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tempfile::{NamedTempFile, TempDir};
 
-use support::*;
+use crate::support::*;
 
 #[test]
 fn global_timeout_does_not_warn_for_an_implicit_command_default() {
@@ -1889,7 +1887,10 @@ fn dcc_types_lists_release_catalog_without_a_gateway() {
         .unwrap();
     assert_eq!(blender["adapters"][0]["name"], "meshy-dcc-blender");
     assert_eq!(blender["adapters"][0]["catalog_install_available"], true);
-    let c4d = types.iter().find(|entry| entry["dcc_type"] == "c4d").unwrap();
+    let c4d = types
+        .iter()
+        .find(|entry| entry["dcc_type"] == "c4d")
+        .unwrap();
     assert_eq!(c4d["adapters"][0]["catalog_install_available"], false);
 }
 

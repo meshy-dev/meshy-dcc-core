@@ -1,15 +1,12 @@
 //! `install` for `host-package` catalog entries: download, verify, run host commands.
-#![cfg(unix)]
-
-mod support;
 
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
+use crate::support::*;
 use serde_json::Value;
-use support::*;
 use tempfile::TempDir;
 
 /// Serve `bytes` for every request on a loopback port.

@@ -1,11 +1,9 @@
-mod support;
-
 use std::io::ErrorKind;
 use std::net::TcpListener;
 
 use serde_json::{Value, json};
 
-use support::*;
+use crate::support::*;
 
 #[test]
 fn feedback_is_disabled() {
@@ -432,7 +430,7 @@ fn feedback_bundle_accepts_schema_additive_install_report_shapes() {
     )
     .unwrap();
     let mut report: Value = serde_json::from_str(include_str!(
-        "../../../tests/fixtures/install-execution-report-v1-failed.json"
+        "../../../../tests/fixtures/install-execution-report-v1-failed.json"
     ))
     .unwrap();
     report["rollback"] = json!({

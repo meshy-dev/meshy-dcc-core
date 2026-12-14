@@ -1,14 +1,12 @@
 //! Marketplace install lifecycle end-to-end tests — install, uninstall,
 //! update, and the per-host/shared install landing spots.
 
-mod support;
-
 use meshy_dcc_transport::discovery::file_registry::FileRegistry;
 use meshy_dcc_transport::discovery::types::ServiceEntry;
 use serde_json::json;
 use tempfile::TempDir;
 
-use support::*;
+use crate::support::*;
 
 #[test]
 fn marketplace_install_list_and_uninstall_path_package() {

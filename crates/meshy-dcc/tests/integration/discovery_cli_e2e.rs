@@ -1,14 +1,12 @@
-mod support;
-
 use meshy_dcc_transport::discovery::file_registry::FileRegistry;
 use meshy_dcc_transport::discovery::types::{ServiceEntry, ServiceStatus};
 use serde_json::Value;
 use tempfile::{NamedTempFile, TempDir};
 
-use support::*;
+use crate::support::*;
 
 const DISCOVERY_DECISION_SCHEMA: &str =
-    include_str!("../../../contracts/dcc-discovery-decision-v1.schema.json");
+    include_str!("../../../../contracts/dcc-discovery-decision-v1.schema.json");
 
 fn validate_decision(value: &Value) {
     let schema: Value = serde_json::from_str(DISCOVERY_DECISION_SCHEMA).unwrap();

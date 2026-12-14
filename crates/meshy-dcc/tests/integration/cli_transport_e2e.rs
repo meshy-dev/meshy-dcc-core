@@ -1,6 +1,4 @@
-mod support;
-
-use support::{run_failure_with_env, run_json, spawn_gateway_fixture};
+use crate::support::{run_failure_with_env, run_json, spawn_gateway_fixture};
 
 #[test]
 fn selectable_cli_transport_uses_mcp_or_strict_rest() {

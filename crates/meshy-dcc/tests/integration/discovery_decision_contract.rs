@@ -1,14 +1,12 @@
-mod support;
-
 use serde_json::Value;
 use tempfile::TempDir;
 
-use support::{bundled_catalog, run_json, run_json_with_env};
+use crate::support::{bundled_catalog, run_json, run_json_with_env};
 
 const DECISION_SCHEMA: &str =
-    include_str!("../../../contracts/dcc-discovery-decision-v1.schema.json");
+    include_str!("../../../../contracts/dcc-discovery-decision-v1.schema.json");
 const GAME_ENGINE_FIXTURES: &str =
-    include_str!("../../../tests/fixtures/discovery-decision/game-engines.json");
+    include_str!("../../../../tests/fixtures/discovery-decision/game-engines.json");
 
 #[test]
 fn game_engine_decisions_match_v1_schema_and_preserve_unknowns() {

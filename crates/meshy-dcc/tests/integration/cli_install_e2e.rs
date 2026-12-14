@@ -1,9 +1,7 @@
-mod support;
-
 use serde_json::json;
 use tempfile::{NamedTempFile, TempDir};
 
-use support::*;
+use crate::support::*;
 
 fn fake_pip(temp: &TempDir, version: &str) -> std::path::PathBuf {
     let package = temp.path().join("pip");

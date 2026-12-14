@@ -508,7 +508,11 @@ fn a_host_launched_by_a_requested_gateway_does_not_inherit_the_request() {
     std::fs::create_dir_all(&project).unwrap();
     let recorded = root.join("host-environment.txt");
     let host = root.join("fake-host.sh");
-    std::fs::write(&host, "#!/bin/sh\nenv > \"$1\"\n").unwrap();
+    std::fs::write(
+        &host,
+        "#!/bin/sh\nenv > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"\n",
+    )
+    .unwrap();
     std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o755)).unwrap();
     let plans = fixture.registry().join("launch-plans");
     std::fs::create_dir_all(&plans).unwrap();
@@ -693,7 +697,7 @@ fn assert_server_symlink_applies_stage(link_name: &str, target_name: &str) {
 
     // Stage in a child process so the updater sees only this installation's data directory.
     const STAGE_LINK: &str = "MESHY_DCC_TEST_STAGE_SERVER_LINK";
-    const TEST: &str = "a_named_server_symlink_applies_the_stage_bound_to_its_versioned_target";
+    const TEST: &str = "cli_read_only_staged_update::a_named_server_symlink_applies_the_stage_bound_to_its_versioned_target";
     if let Some(link) = std::env::var_os(STAGE_LINK).map(PathBuf::from) {
         let replacement = link.with_file_name("replacement");
         let digest = hex::encode(Sha256::digest(std::fs::read(&replacement).unwrap()));

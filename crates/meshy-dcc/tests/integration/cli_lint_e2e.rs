@@ -1,9 +1,7 @@
-mod support;
-
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use support::{cli_command, write_skill};
+use crate::support::{cli_command, write_skill};
 
 #[test]
 fn lint_recurses_two_levels_and_reports_validation_errors() {

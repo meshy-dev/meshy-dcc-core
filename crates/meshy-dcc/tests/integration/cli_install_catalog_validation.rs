@@ -1,9 +1,7 @@
 //! A local `--catalog` is checked like the signed one before anything runs.
 
-mod support;
-
+use crate::support::cli_command;
 use serde_json::{Value, json};
-use support::cli_command;
 use tempfile::TempDir;
 
 fn host_package_entry(name: &str, dcc_type: &str) -> Value {

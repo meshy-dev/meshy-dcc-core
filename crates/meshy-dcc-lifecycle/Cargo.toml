@@ -28,6 +28,7 @@ tokio.workspace = true
 toon-format.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+workspace-hack = { version = "0.1", path = "../workspace-hack" }
 glob = "0.3"
 # Deflate backend for zip: flate2's default (miniz_oxide).
 flate2 = "1"

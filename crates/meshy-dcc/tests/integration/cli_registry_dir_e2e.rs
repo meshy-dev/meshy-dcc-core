@@ -2,8 +2,6 @@
 //! different temp directories share it. The temp-dir registry that earlier
 //! releases used stays readable, and is never written, during the transition.
 
-mod support;
-
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -14,7 +12,7 @@ use meshy_dcc_transport::discovery::types::ServiceEntry;
 use serde_json::Value;
 use tempfile::TempDir;
 
-use support::*;
+use crate::support::*;
 
 const LEGACY_DIR_NAME: &str = "meshy-dcc-registry";
 
