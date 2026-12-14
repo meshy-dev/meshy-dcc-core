@@ -13,8 +13,8 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 from typing import Callable
-from typing import Literal
 
+from meshy_dcc_core._typing import Literal
 from meshy_dcc_core.errors import MeshyDccError
 
 __all__ = [

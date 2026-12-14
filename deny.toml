@@ -34,9 +34,10 @@ ignore = [
     # Workspace enables only `transport-streamable-http-server` (server-side); no
     # rmcp HTTP client feature is enabled.
     "RUSTSEC-2026-0462",
-    # chrono 0.4.x: marked unmaintained in RustSec with no drop-in replacement.
-    # Migration to `time`/`jiff` is tracked separately from CI gating.
+    # chrono / chrono-tz 0.4.x / 0.10.x: marked unmaintained in RustSec with no
+    # drop-in replacement. Migration to `time`/`jiff` is tracked separately from CI gating.
     "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0555",
 ]
 
 [licenses]

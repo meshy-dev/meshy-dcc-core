@@ -676,7 +676,7 @@ fn main() -> anyhow::Result<()> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(async_main())
+        .block_on(Box::pin(async_main()))
 }
 
 async fn async_main() -> anyhow::Result<()> {
@@ -745,24 +745,26 @@ async fn async_main() -> anyhow::Result<()> {
         }
     }
     match args.command {
-        Some(SubCmd::Auto(server_args)) => run_server(server_args).await,
-        Some(SubCmd::Serve(serve_args)) => run_server(serve_args.into_server_args()).await,
-        Some(SubCmd::Translate(translate_args)) => translate::run(translate_args).await,
+        Some(SubCmd::Auto(server_args)) => Box::pin(run_server(server_args)).await,
+        Some(SubCmd::Serve(serve_args)) => {
+            Box::pin(run_server(serve_args.into_server_args())).await
+        }
+        Some(SubCmd::Translate(translate_args)) => Box::pin(translate::run(translate_args)).await,
         Some(SubCmd::Catalog { action }) => run_catalog_cmd(&action),
         #[cfg(feature = "gateway-auto")]
-        Some(SubCmd::Sidecar(sidecar_args)) => meshy_dcc_sidecar::run(sidecar_args).await,
+        Some(SubCmd::Sidecar(sidecar_args)) => Box::pin(meshy_dcc_sidecar::run(sidecar_args)).await,
         #[cfg(feature = "gateway-daemon")]
         Some(SubCmd::Gateway(gateway_args)) => {
             if gateway_args.restart {
-                return gateway_daemon::restart_gateway(&gateway_args).await;
+                return Box::pin(gateway_daemon::restart_gateway(&gateway_args)).await;
             }
-            gateway_daemon::run(gateway_args).await
+            Box::pin(gateway_daemon::run(gateway_args)).await
         }
         Some(SubCmd::Update { action }) => {
-            update::run_update_cmd(_update_gateway_port, action).await
+            Box::pin(update::run_update_cmd(_update_gateway_port, action)).await
         }
-        Some(SubCmd::Capture { action }) => capture::run(action).await,
-        None => run_server(args.server).await,
+        Some(SubCmd::Capture { action }) => Box::pin(capture::run(action)).await,
+        None => Box::pin(run_server(args.server)).await,
     }
 }
 

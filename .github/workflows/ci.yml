@@ -55,6 +55,9 @@ jobs:
   rust-windows:
     runs-on: windows-latest
     timeout-minutes: 60
+    env:
+      # Match macOS/Linux 8 MiB test thread stacks in unoptimized Windows debug builds.
+      RUST_MIN_STACK: "8388608"
     defaults:
       run:
         shell: bash
@@ -112,7 +115,10 @@ jobs:
       - name: cargo hakari verify
         run: cargo hakari verify
       - name: cargo deny check
-        run: cargo deny check
+        run: |
+          cargo deny check
+          wheel_features="$(python3 -c 'import re; t = open("justfile", encoding="utf-8").read(); opt = re.search(r"^OPT_FEATURES\s*:=\s*\"([^\"]+)\"", t, re.M).group(1); wheel = re.search(r"^WHEEL_FEATURES\s*:=\s*\"([^\"]+)\"\s*\+\s*OPT_FEATURES", t, re.M).group(1); print(wheel + opt)')"
+          cargo deny --features "$wheel_features" check
 
   rust-clippy:
     runs-on: ubuntu-latest
