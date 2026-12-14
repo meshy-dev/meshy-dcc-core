@@ -123,8 +123,23 @@ pub fn destination_url() -> String {
     format!("{}/v1/log_event", host.trim_end_matches('/'))
 }
 
+/// Bumped whenever telemetry is disabled or reset in-process so any in-flight
+/// `send()` that passed `can_send_async` before opt-out aborts before `post()`.
+static OPT_OUT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn opt_out_generation() -> u64 {
+    OPT_OUT_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub(crate) fn note_opt_out() {
+    OPT_OUT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Turn telemetry on or off. Off also drops anything not yet sent.
 pub fn set_enabled(on: bool) -> anyhow::Result<()> {
+    if !on {
+        note_opt_out();
+    }
     meshy_dcc_updater::settings::set_bool(SETTING, on)?;
     if !on {
         let _ = std::fs::remove_file(dir().join(COUNTERS));
@@ -173,6 +188,7 @@ fn read_install_id() -> Option<String> {
 /// A new install ID next time; unsent rollups (which carry the old one) and
 /// pending counts are dropped.
 pub fn reset() -> String {
+    note_opt_out();
     let _ = std::fs::remove_file(dir().join(INSTALL_ID));
     let _ = std::fs::remove_file(dir().join(COUNTERS));
     let _ = std::fs::remove_file(dir().join(SENDING));
@@ -1124,7 +1140,24 @@ mod gateway_side {
     }
 
     async fn send(st: &State, install_id: &str, clock: impl FnOnce() -> u64) -> Option<Vec<Value>> {
-        if st.queues.statsig.is_empty() || !can_send_async(install_id.to_string()).await {
+        send_with_gate(st, install_id, clock, async {}).await
+    }
+
+    pub(super) async fn send_with_gate(
+        st: &State,
+        install_id: &str,
+        clock: impl FnOnce() -> u64,
+        after_can_send: impl std::future::Future<Output = ()>,
+    ) -> Option<Vec<Value>> {
+        if st.queues.statsig.is_empty() {
+            return None;
+        }
+        let generation = opt_out_generation();
+        if !can_send_async(install_id.to_string()).await || opt_out_generation() != generation {
+            return None;
+        }
+        after_can_send.await;
+        if opt_out_generation() != generation {
             return None;
         }
         let request = build_request(st, clock());
@@ -2244,6 +2277,48 @@ mod tests {
                 [true, true],
                 "opt-out and reset clear the queue"
             );
+        }
+
+        #[tokio::test]
+        async fn opt_out_after_can_send_prevents_http_post() {
+            use super::super::gateway_side::send_with_gate;
+            use crate::gateway::admin::application::product::{
+                SettingsBody, handle_settings_update,
+            };
+
+            let Some(_admin) =
+                isolated("opt_out_after_can_send_prevents_http_post", &[], false).await
+            else {
+                return;
+            };
+            let id = install_id();
+            let queued = events(&today_events(&State::default(), &seeded()), &id, NOW);
+            let st = State {
+                last_day: Some(day(NOW)),
+                last_rollup_ms: Some(NOW),
+                queues: Queues {
+                    statsig: vec![queued],
+                },
+                ..State::default()
+            };
+            st.save();
+
+            let sent = send_with_gate(&st, &id, || NOW, async {
+                let resp = handle_settings_update(axum::Json(SettingsBody {
+                    update_check: None,
+                    telemetry: Some(false),
+                    telemetry_notice_seen: Some(true),
+                }))
+                .await;
+                assert_eq!(resp.status(), StatusCode::OK);
+            })
+            .await;
+            assert!(
+                sent.is_none(),
+                "send must abort when telemetry is disabled after can_send_async"
+            );
+            assert!(received().await.is_empty(), "no HTTP POST may be sent");
+            assert!(State::load().queues.statsig.is_empty());
         }
     }
 }

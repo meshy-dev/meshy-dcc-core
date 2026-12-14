@@ -480,6 +480,9 @@ pub async fn handle_settings() -> Response {
 
 /// `PUT /admin/api/settings`
 pub async fn handle_settings_update(Json(body): Json<SettingsBody>) -> Response {
+    if body.telemetry == Some(false) {
+        crate::gateway::telemetry::note_opt_out();
+    }
     let result = tokio::task::spawn_blocking(move || {
         use crate::gateway::telemetry;
         let mut result = Ok(());
