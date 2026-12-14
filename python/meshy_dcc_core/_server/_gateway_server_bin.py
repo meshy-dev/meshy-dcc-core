@@ -8,14 +8,20 @@ a separate concern and lives here.
 
 from __future__ import annotations
 
-from functools import lru_cache
 import importlib
 import logging
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
+from typing import TYPE_CHECKING
 from typing import Any
+from typing import Optional
+
+if TYPE_CHECKING:
+    _BinaryIdentity = tuple[str, int, int, int, int]
 
 from meshy_dcc_core._version_util import parse_semver as _parse_semver
 from meshy_dcc_core.constants import ENV_CORE_VERSION
@@ -91,15 +97,34 @@ def _server_module_version() -> str:
     return str(getattr(module, "__version__", "") or "")
 
 
-@lru_cache(maxsize=32)
-def _probe_server_binary(binary: str) -> tuple[str, bool]:
-    """Probe a PATH binary once for `(version, server_capable)`.
+_PROBE_CACHE_MAX_ENTRIES = 32
+_PROBE_CACHE_LOCK = threading.Lock()
+_PROBE_CACHE: dict[str, tuple[_BinaryIdentity, tuple[str, bool]]] = {}
 
-    Sets ``MESHY_DCC_LEAVE_STAGED_UPDATE=1`` so read-only capability checks
-    never apply a staged update. Returns ``(version, False)`` when the binary
-    identifies itself as a ``client-only`` build (without embedded gateway
-    support) so resolution can fall back to ``meshy-dcc-server``.
-    """
+
+def _binary_file_identity(binary: str) -> Optional[_BinaryIdentity]:
+    """Return ``(resolved_path, st_dev, st_ino, st_size, st_mtime_ns)`` or ``None``."""
+    try:
+        resolved = Path(binary).resolve(strict=True)
+        stat_result = resolved.stat()
+    except OSError:
+        return None
+    return (
+        str(resolved),
+        stat_result.st_dev,
+        stat_result.st_ino,
+        stat_result.st_size,
+        stat_result.st_mtime_ns,
+    )
+
+
+def _clear_probe_cache() -> None:
+    """Clear the cached binary probe results (used by tests)."""
+    with _PROBE_CACHE_LOCK:
+        _PROBE_CACHE.clear()
+
+
+def _run_server_binary_probe(binary: str) -> tuple[str, bool]:
     probe_env = dict(os.environ)
     probe_env[_ENV_LEAVE_STAGED_UPDATE] = "1"
     try:
@@ -122,9 +147,39 @@ def _probe_server_binary(binary: str) -> tuple[str, bool]:
     return version, not is_client_only
 
 
-@lru_cache(maxsize=32)
+def _probe_server_binary(binary: str) -> tuple[str, bool]:
+    """Probe a PATH binary for ``(version, server_capable)``, keyed by file identity.
+
+    Sets ``MESHY_DCC_LEAVE_STAGED_UPDATE=1`` so read-only capability checks
+    never apply a staged update. Returns ``(version, False)`` when the binary
+    identifies itself as a ``client-only`` build (without embedded gateway
+    support) so resolution can fall back to ``meshy-dcc-server``.
+
+    Each cached entry binds ``binary`` to ``(resolved_path, st_dev, st_ino,
+    st_size, st_mtime_ns)`` so replacing a ``client-only`` binary in place with
+    a desktop Multi-Call build invalidates the cached result immediately. When
+    ``os.stat`` fails, any stale entry for ``binary`` is evicted and the probe
+    runs uncached.
+    """
+    identity = _binary_file_identity(binary)
+    if identity is None:
+        with _PROBE_CACHE_LOCK:
+            _PROBE_CACHE.pop(binary, None)
+        return _run_server_binary_probe(binary)
+    with _PROBE_CACHE_LOCK:
+        cached = _PROBE_CACHE.get(binary)
+        if cached is not None and cached[0] == identity:
+            return cached[1]
+    result = _run_server_binary_probe(binary)
+    with _PROBE_CACHE_LOCK:
+        if binary not in _PROBE_CACHE and len(_PROBE_CACHE) >= _PROBE_CACHE_MAX_ENTRIES:
+            _PROBE_CACHE.pop(next(iter(_PROBE_CACHE)))
+        _PROBE_CACHE[binary] = (identity, result)
+    return result
+
+
 def _probe_server_version(binary: str) -> str:
-    """Probe a PATH binary once so failed lookups do not slow guardian patrols."""
+    """Probe a PATH binary once per file identity so guardian patrols stay fast."""
     version, _server_capable = _probe_server_binary(binary)
     return version
 
