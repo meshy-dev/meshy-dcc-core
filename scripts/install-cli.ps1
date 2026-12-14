@@ -120,6 +120,21 @@ function Get-VerifiedBinaries([string] $source) {
     $listed = @($optionalBinaries | Where-Object {
         [regex]::Matches($manifestText, '"' + $_ + '"\s*:').Count -gt 0
     })
+    # Transitional Multi-Call manifests keep a `meshy-dcc-server` entry pointing
+    # at the exact same `meshy-dcc` asset URL and SHA-256 so older 0.3.x
+    # installs can self-update. Skip installing a duplicate file when aliased.
+    if ($listed -contains "meshy-dcc-server" `
+        -and [regex]::Matches($manifestText, '"meshy-dcc-server"\s*:').Count -eq 1 `
+        -and [regex]::Matches($manifestText, '"meshy-dcc"\s*:').Count -eq 1) {
+        $cliEntry = $manifest."meshy-dcc"
+        $srvEntry = $manifest."meshy-dcc-server"
+        $expectedCliUrl = Get-ReleaseUrl $source "meshy-dcc" ".exe"
+        if ([string] $srvEntry.version -eq $requestedVersion `
+            -and [string] $srvEntry.url -ceq $expectedCliUrl `
+            -and [string] $srvEntry.sha256 -ieq [string] $cliEntry.sha256) {
+            $listed = @($listed | Where-Object { $_ -ne "meshy-dcc-server" })
+        }
+    }
     $script:fetched = @($binaries) + $listed
     foreach ($binary in $script:fetched) {
         if ([regex]::Matches($manifestText, '"' + $binary + '"\s*:').Count -ne 1) {

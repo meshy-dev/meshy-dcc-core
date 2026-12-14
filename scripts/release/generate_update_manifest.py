@@ -50,7 +50,13 @@ def cdn_version_dir(version: str) -> str:
 
 
 def generate(
-    *, version: str, platform: str, binaries: dict[str, Path], out_dir: Path, source: str = "cdn"
+    *,
+    version: str,
+    platform: str,
+    binaries: dict[str, Path],
+    out_dir: Path,
+    source: str = "cdn",
+    server_compat_alias: bool = True,
 ) -> Path:
     if platform not in PLATFORMS:
         raise SystemExit(f"unsupported platform {platform!r}; expected one of {', '.join(PLATFORMS)}")
@@ -77,6 +83,16 @@ def generate(
                 f"{CDN_CN}{manifest[name]['url'][len(CDN):]}",
                 f"{GITHUB}/v{version}/{name}-{platform}{ext}",
             ]
+    # Transitional compatibility alias for older dual-binary clients (0.3.x):
+    # `meshy-dcc-server` points at the exact same Multi-Call `meshy-dcc` asset
+    # URL and SHA-256 (no duplicate binary is copied or uploaded). Because the
+    # Multi-Call binary supports `argv[0] == "meshy-dcc-server"`, legacy
+    # `update apply` upgrades both slots cleanly and restarts onto the new build.
+    if server_compat_alias and "meshy-dcc-server" not in manifest and "meshy-dcc" in manifest:
+        entry = dict(manifest["meshy-dcc"])
+        if "mirrors" in entry:
+            entry["mirrors"] = list(entry["mirrors"])
+        manifest["meshy-dcc-server"] = entry
     manifest_path = out_dir / f"meshy-dcc-update-manifest-{label}.json"
     # Bytes, not text: Path.write_text() would write CRLF on Windows, and the
     # manifest is signed and compared as published bytes.
@@ -95,6 +111,11 @@ def main() -> int:
         default=None,
         help="Optional legacy standalone meshy-dcc-server binary (omitted in Multi-Call releases)",
     )
+    parser.add_argument(
+        "--no-server-compat-alias",
+        action="store_true",
+        help="Omit the transitional meshy-dcc-server compatibility alias entry in single-binary manifests",
+    )
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--launcher-bin", type=Path, help="Windows only: meshy-dcc-launcher.exe")
     parser.add_argument("--source", choices=SOURCES, default="cdn")
@@ -112,6 +133,7 @@ def main() -> int:
         binaries=binaries,
         out_dir=args.out_dir,
         source=args.source,
+        server_compat_alias=not args.no_server_compat_alias,
     )
     print(path.as_posix())
     return 0

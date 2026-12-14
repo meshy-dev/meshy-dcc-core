@@ -263,9 +263,27 @@ fetch_verified() {
     chmod 0755 "$output"
 }
 
+# is_multicall_server_alias <source>: true when the manifest's meshy-dcc-server
+# entry is a transitional compatibility alias pointing at the exact same
+# Multi-Call meshy-dcc asset (same version, URL, and SHA-256).
+is_multicall_server_alias() {
+    source="$1"
+    srv_count="$(grep -Ec "^[[:space:]]*\"meshy-dcc-server\"[[:space:]]*:[[:space:]]*\\{" "$MANIFEST_TMP" || true)"
+    [ "$srv_count" = "1" ] || return 1
+    srv_version="$(manifest_field meshy-dcc-server version)"
+    srv_url="$(manifest_field meshy-dcc-server url)"
+    srv_sha="$(manifest_field meshy-dcc-server sha256 | tr 'A-F' 'a-f')"
+    cli_url="$(release_url "$source" meshy-dcc)"
+    cli_sha="$(manifest_field meshy-dcc sha256 | tr 'A-F' 'a-f')"
+    [ "$srv_version" = "$REQUESTED_VERSION" ] \
+        && [ "$srv_url" = "$cli_url" ] \
+        && [ "$srv_sha" = "$cli_sha" ]
+}
+
 # Verify all listed binaries before replacing any installed file.
-# Releases >= 0.4.0 ship the single Multi-Call `meshy-dcc` binary and omit
-# `meshy-dcc-server`; older releases list both and install both.
+# Releases >= 0.4.0 ship the single Multi-Call `meshy-dcc` binary (either
+# omitting `meshy-dcc-server` or aliasing it to the same `meshy-dcc` asset for
+# legacy 0.3.x upgraders); older releases ship a distinct `meshy-dcc-server`.
 FETCHED=""
 HAS_SERVER=0
 for SOURCE in cdn cdn-cn github; do
@@ -273,7 +291,10 @@ for SOURCE in cdn cdn-cn github; do
     if download_to "$(fetch_url "$SOURCE" "$(release_url "$SOURCE" meshy-dcc-update-manifest).json")" "$MANIFEST_TMP" \
         && fetch_verified "$SOURCE" meshy-dcc "$CLI_TMP"; then
         if manifest_has_binary meshy-dcc-server; then
-            if fetch_verified "$SOURCE" meshy-dcc-server "$SERVER_TMP"; then
+            if is_multicall_server_alias "$SOURCE"; then
+                FETCHED="$SOURCE"
+                break
+            elif fetch_verified "$SOURCE" meshy-dcc-server "$SERVER_TMP"; then
                 HAS_SERVER=1
                 FETCHED="$SOURCE"
                 break

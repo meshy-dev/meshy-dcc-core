@@ -307,7 +307,19 @@ pub async fn run_gateway_daemon(request: GatewayDaemonRequest) -> anyhow::Result
             start,
             stop_timeout_secs,
         } => {
-            let args = start.into_ctrl_args()?;
+            let mut args = start.into_ctrl_args()?;
+            // Preflight the replacement binary BEFORE stopping a healthy gateway so
+            // a client-only build or missing --gateway-bin never leaves a running
+            // gateway offline.
+            let configured_bin = args
+                .start_opts
+                .as_ref()
+                .and_then(|opts| opts.gateway_bin.as_ref());
+            let resolved_bin =
+                crate::application::gateway_discovery::resolve_gateway_bin(configured_bin).await?;
+            if let Some(opts) = args.start_opts.as_mut() {
+                opts.gateway_bin = Some(resolved_bin);
+            }
             let stopped = gateway_stop(&args, stop_timeout_secs).await?;
             let started = gateway_start(&args).await?;
             Ok(serde_json::json!({
@@ -1023,5 +1035,74 @@ mod tests {
         assert!(!sentinel_holds_in(&args, Some(&legacy), pid + 1));
         assert_eq!(tree(&legacy), before);
         assert!(!primary.exists());
+    }
+
+    #[tokio::test]
+    async fn restart_preflight_keeps_healthy_gateway_running_when_replacement_unavailable() {
+        use axum::{Json, Router, routing::get};
+
+        let app = Router::new().route(
+            "/health",
+            get(|| async { Json(serde_json::json!({"ok": true})) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = dir.path().join("registry");
+        std::fs::create_dir_all(&registry).unwrap();
+        let pid = std::process::id();
+        std::fs::write(default_pidfile(&registry), pid.to_string()).unwrap();
+        let file_registry = FileRegistry::new(registry.clone()).unwrap();
+        let mut entry = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", port);
+        entry.pid = Some(pid);
+        file_registry.register(entry).unwrap();
+
+        #[cfg(not(feature = "gateway"))]
+        let gateway_bin = None;
+        #[cfg(feature = "gateway")]
+        let gateway_bin = Some(dir.path().join("missing-gateway-binary"));
+
+        let err = run_gateway_daemon(GatewayDaemonRequest::Restart {
+            start: GatewayDaemonStartRequest {
+                host: "127.0.0.1".to_string(),
+                port,
+                name: None,
+                registry_dir: Some(registry.clone()),
+                remote_host: "127.0.0.1".to_string(),
+                remote_port: 0,
+                gateway_idle_timeout_secs: 0,
+                gateway_bin,
+                wait_timeout_secs: 5,
+            },
+            stop_timeout_secs: 5,
+        })
+        .await
+        .expect_err("restart must refuse when no replacement gateway binary is available");
+
+        #[cfg(not(feature = "gateway"))]
+        {
+            let refusal = err
+                .downcast_ref::<crate::domain::refusal::Refusal>()
+                .expect("client-only restart should return a structured Refusal");
+            assert_eq!(refusal.reason, "feature_disabled");
+        }
+        #[cfg(feature = "gateway")]
+        assert!(
+            err.to_string()
+                .contains("explicit gateway binary not found"),
+            "unexpected error: {err:#}"
+        );
+
+        // The healthy gateway was never stopped during the failed preflight.
+        assert!(
+            gateway_ensure::gateway_health_ok("127.0.0.1", port).await,
+            "healthy gateway must stay online after restart preflight failure"
+        );
+        assert!(default_pidfile(&registry).exists());
+        server.abort();
     }
 }

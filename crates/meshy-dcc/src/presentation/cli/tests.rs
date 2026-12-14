@@ -2231,6 +2231,7 @@ async fn client_only_build_refuses_gateway_and_server_subcommands_cleanly() {
         &["meshy-dcc", "translate", "--stdio", "echo"][..],
         &["meshy-dcc", "capture", "diff", "a", "b"][..],
         &["meshy-dcc", "gateway"][..],
+        &["meshy-dcc", "service", "install"][..],
     ] {
         let args = Args::try_parse_from(argv).expect("should parse in client-only build");
         let err = super::run_with_args(args)
@@ -2248,12 +2249,34 @@ async fn client_only_build_refuses_gateway_and_server_subcommands_cleanly() {
 
 #[cfg(not(feature = "meshy-cloud"))]
 #[tokio::test]
-async fn build_without_meshy_cloud_refuses_auth_and_assets_cleanly() {
+async fn build_without_meshy_cloud_refuses_auth_assets_and_cloud_imports_before_gateway() {
     use crate::domain::refusal::Refusal;
 
     for argv in [
         &["meshy-dcc", "auth", "status"][..],
         &["meshy-dcc", "assets", "list"][..],
+        &[
+            "meshy-dcc",
+            "--base-url",
+            "http://127.0.0.1:9",
+            "import",
+            "--instance-id",
+            "11111111",
+            "--url",
+            "https://assets.meshy.ai/models/1/hero.glb",
+        ][..],
+        &[
+            "meshy-dcc",
+            "--base-url",
+            "http://127.0.0.1:9",
+            "import",
+            "--instance-id",
+            "11111111",
+            "--task-id",
+            "task-1",
+            "--format",
+            "glb",
+        ][..],
     ] {
         let args = Args::try_parse_from(argv).expect("should parse without meshy-cloud");
         let err = super::run_with_args(args)

@@ -525,7 +525,18 @@ pub fn windows_reg_add_commands(plan: &WindowsServicePlan) -> Vec<Vec<String>> {
 }
 
 /// Install the background gateway service and `meshy-dcc://` URL handler for the current OS.
+#[cfg_attr(not(feature = "gateway"), allow(unreachable_code, unused_variables))]
 pub fn install_service(opts: &InstallOptions) -> anyhow::Result<serde_json::Value> {
+    #[cfg(not(feature = "gateway"))]
+    return Err(crate::domain::refusal::Refusal::new(
+        crate::domain::refusal::RefusalKind::Unavailable,
+        "feature_disabled",
+        "`meshy-dcc service install` is not available in this client-only build \
+         (compiled without the `gateway` feature); install the desktop Multi-Call \
+         build to register the local background gateway service",
+    )
+    .into());
+
     let exe = std::env::current_exe().context("resolving current meshy-dcc executable")?;
     #[cfg(not(windows))]
     let home = dirs::home_dir().context("could not determine user home directory")?;

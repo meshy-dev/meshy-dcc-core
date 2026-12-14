@@ -93,15 +93,33 @@ export function ProductApp({
     agentsQuery.isPending,
   ]);
 
+  const cloudKnown = health !== undefined;
+  const cloudEnabled = health?.service?.cloud_enabled ?? true;
+  const cloudQueriesEnabled = cloudKnown && cloudEnabled;
+
   return (
     <>
       <TelemetryBanner t={t} local={localPage} />
-      <PendingImportBanner t={t} local={localPage} onNavigate={onNavigate} />
+      <PendingImportBanner
+        t={t}
+        local={localPage}
+        cloudEnabled={cloudEnabled}
+        cloudQueriesEnabled={cloudQueriesEnabled}
+        onNavigate={onNavigate}
+      />
       <PanelBoundary key={activePanel} message={(message) => t('common.status.panelError', { message })}>
         {activePanel === 'home' && (
           <HomePanel t={t} data={homeData} onNavigate={onNavigate} onRecheck={onRecheckWorkers} />
         )}
-        {activePanel === 'library' && <LibraryPanel t={t} local={localPage} onNavigate={onNavigate} />}
+        {activePanel === 'library' && (
+          <LibraryPanel
+            t={t}
+            local={localPage}
+            cloudEnabled={cloudEnabled}
+            cloudQueriesEnabled={cloudQueriesEnabled}
+            onNavigate={onNavigate}
+          />
+        )}
         {activePanel === 'connectors' && <ConnectorsPanel t={t} local={localPage} />}
         {activePanel === 'skills' && <SkillsPanel t={t} local={localPage} rows={connectedRows} />}
         {activePanel === 'agents' && <AgentsPanel t={t} local={localPage} />}

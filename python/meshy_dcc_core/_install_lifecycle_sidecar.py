@@ -476,11 +476,50 @@ def _normalize_instance_id(value: Optional[Any]) -> Optional[str]:
         return None
 
 
+_ENV_LEAVE_STAGED_UPDATE = "MESHY_DCC_LEAVE_STAGED_UPDATE"
+
+
+def _cli_supports_sidecar(command: str, env: dict[str, str], *, has_fallback: bool) -> bool:
+    """Return False when a ``meshy-dcc`` binary is a client-only build or lacks ``sidecar``."""
+    probe_env = dict(env)
+    probe_env[_ENV_LEAVE_STAGED_UPDATE] = "1"
+    version_out, version_err = _probe_server_binary_version(command, probe_env)
+    if version_err is not None or version_out is None:
+        # Non-executable synthetic path (e.g. unit-test fixtures) or transient
+        # probe error: keep it unless a working fallback is needed.
+        return True
+    if "client-only" in version_out.lower():
+        return False
+    if not has_fallback:
+        return True
+    try:
+        result = subprocess.run(
+            [command, "sidecar", "--help"],
+            env=probe_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=SERVER_BINARY_VERSION_TIMEOUT_SECS,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
+    except Exception:
+        return True
+    return result.returncode == 0
+
+
 def _resolve_server_bin(server_bin: Optional[str], env: dict[str, str]) -> str:
     configured = _configured_server_bin(server_bin, env)
     if configured:
         return configured
-    return shutil.which("meshy-dcc") or shutil.which("meshy-dcc-server") or "meshy-dcc"
+    search_path = env.get("PATH")
+    cli_bin = shutil.which("meshy-dcc", path=search_path)
+    legacy_server = shutil.which("meshy-dcc-server", path=search_path)
+    if cli_bin:
+        if _cli_supports_sidecar(cli_bin, env, has_fallback=legacy_server is not None):
+            return cli_bin
+        if legacy_server:
+            return legacy_server
+    return legacy_server or "meshy-dcc"
 
 
 def _server_binary_diagnostic(server_bin: Optional[str], env: dict[str, str]) -> dict[str, Any]:
@@ -491,7 +530,9 @@ def _server_binary_diagnostic(server_bin: Optional[str], env: dict[str, str]) ->
     resolved_path = shutil.which(command, path=env.get("PATH"))
     if resolved_path is None and Path(command).is_file():
         resolved_path = str(_to_path(command) or command)
-    version, version_error = _probe_server_binary_version(command, env)
+    probe_env = dict(env)
+    probe_env[_ENV_LEAVE_STAGED_UPDATE] = "1"
+    version, version_error = _probe_server_binary_version(command, probe_env)
     source = "explicit" if explicit else ("env" if env_configured else "path")
     return {
         "command": command,

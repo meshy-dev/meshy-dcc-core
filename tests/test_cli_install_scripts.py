@@ -1029,6 +1029,46 @@ def test_sh_single_binary_multicall_manifest_installs_and_removes_legacy_server(
     assert not legacy_server.exists()
 
 
+def test_sh_multicall_compat_alias_manifest_skips_duplicate_server_and_cleans_legacy(
+    tmp_path: Path,
+) -> None:
+    install_dir = tmp_path / "install"
+    install_dir.mkdir()
+    legacy_server = install_dir / "meshy-dcc-server"
+    legacy_server.write_bytes(b"old-0.3-server")
+    binary = b'#!/bin/sh\necho "$*" >> "$ARG_LOG"\n'
+    manifest = _manifest(platform="macos-arm64", binary=binary)
+    # Transitional Multi-Call manifest: meshy-dcc-server aliases meshy-dcc.
+    manifest["meshy-dcc-server"] = dict(manifest["meshy-dcc"])
+    result = _run_sh_installer(tmp_path, manifest, binary)
+
+    assert result.returncode == 0, result.stderr
+    assert (install_dir / "meshy-dcc").read_bytes() == binary
+    assert not legacy_server.exists()
+    requests = (tmp_path / "requests.log").read_text(encoding="utf-8").splitlines()
+    assert not any("meshy-dcc-server-" in url for url in requests)
+
+
+def test_powershell_multicall_compat_alias_manifest_skips_duplicate_server_and_cleans_legacy(
+    tmp_path: Path,
+) -> None:
+    install_dir = tmp_path / "install"
+    install_dir.mkdir()
+    legacy_server = install_dir / "meshy-dcc-server.exe"
+    legacy_server.write_bytes(b"old-0.3-server")
+    binary = b"verified windows multicall cli"
+    manifest = _manifest(platform="windows-x86_64", binary=binary, launcher=True)
+    manifest["meshy-dcc-server"] = dict(manifest["meshy-dcc"])
+    result = _run_ps_installer(tmp_path, manifest, binary)
+
+    assert result.returncode == 0, result.stderr
+    assert (install_dir / "meshy-dcc.exe").read_bytes() == binary
+    assert (install_dir / "meshy-dcc-launcher.exe").read_bytes() == binary
+    assert not legacy_server.exists()
+    requests = (tmp_path / "requests.log").read_text(encoding="utf-8").splitlines()
+    assert not any("meshy-dcc-server-" in url for url in requests)
+
+
 def test_powershell_single_binary_multicall_manifest_installs_and_removes_legacy_server(tmp_path: Path) -> None:
     install_dir = tmp_path / "install"
     install_dir.mkdir()

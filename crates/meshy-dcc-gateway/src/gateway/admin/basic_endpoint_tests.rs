@@ -249,6 +249,11 @@ mod endpoint_contracts {
             Some("ok"),
             "expected status=ok, got {body}"
         );
+        assert_eq!(
+            body["service"]["cloud_enabled"].as_bool(),
+            Some(cfg!(feature = "import")),
+            "expected service.cloud_enabled to match compiled meshy-cloud/import feature, got {body}"
+        );
     }
 
     #[tokio::test]

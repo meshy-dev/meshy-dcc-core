@@ -137,6 +137,7 @@ export type HealthPayload = {
     started_by?: string | null;
     network_listener?: string | null;
     auth_enabled?: boolean;
+    cloud_enabled?: boolean;
     idle_timeout_secs?: number;
     persist?: boolean;
   };

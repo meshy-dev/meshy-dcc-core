@@ -23,7 +23,7 @@ use meshy_dcc_models::asset_staging::{
 use meshy_dcc_models::import_params::{
     SceneImport, SceneImportRefusal, SceneImportRequest, parse_scene_import, scene_import_value,
 };
-use meshy_dcc_models::textures::meshy_texture_channels;
+use meshy_dcc_models::textures::{loose_local_texture_channels, meshy_texture_channels};
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
@@ -124,12 +124,47 @@ struct ResolvedInstance {
     capabilities: Option<Value>,
 }
 
+#[cfg(not(feature = "meshy-cloud"))]
+pub(crate) fn cloud_url_import_disabled() -> anyhow::Error {
+    Refusal::new(
+        RefusalKind::Unavailable,
+        "feature_disabled",
+        "cloud URL imports (`meshy-dcc import --url`) require the `meshy-cloud` feature; \
+         use `--path <local-file-or-zip>` in builds without `meshy-cloud`",
+    )
+    .into()
+}
+
+#[cfg(not(feature = "meshy-cloud"))]
+pub(crate) fn cloud_task_import_disabled() -> anyhow::Error {
+    Refusal::new(
+        RefusalKind::Unavailable,
+        "feature_disabled",
+        "cloud task imports (`meshy-dcc import --task-id`) require the `meshy-cloud` feature; \
+         use `--path <local-file-or-zip>` in builds without `meshy-cloud`",
+    )
+    .into()
+}
+
 /// Execute `meshy-dcc import`.
 pub async fn run_cli_import(
     base_url: &str,
     control: &DccControlPlane,
     req: CliImportRequest,
 ) -> anyhow::Result<Value> {
+    #[cfg(not(feature = "meshy-cloud"))]
+    match &req.source {
+        ImportSource::Url { .. } => {
+            let _ = (base_url, control);
+            return Err(cloud_url_import_disabled());
+        }
+        ImportSource::TaskId { .. } => {
+            let _ = (base_url, control);
+            return Err(cloud_task_import_disabled());
+        }
+        ImportSource::Path { .. } => {}
+    }
+
     let instance = resolve_live_instance(control, &req.instance_id).await?;
 
     match req.source {
@@ -148,13 +183,7 @@ pub async fn run_cli_import(
             #[cfg(not(feature = "meshy-cloud"))]
             {
                 let _ = (base_url, url, format, req.name, req.conflict_policy);
-                Err(Refusal::new(
-                    RefusalKind::Unavailable,
-                    "feature_disabled",
-                    "cloud URL imports (`meshy-dcc import --url`) require the `meshy-cloud` feature; \
-                     use `--path <local-file-or-zip>` in builds without `meshy-cloud`",
-                )
-                .into())
+                Err(cloud_url_import_disabled())
             }
             #[cfg(feature = "meshy-cloud")]
             {
@@ -195,13 +224,7 @@ pub async fn run_cli_import(
                     req.conflict_policy,
                     req.region,
                 );
-                Err(Refusal::new(
-                    RefusalKind::Unavailable,
-                    "feature_disabled",
-                    "cloud task imports (`meshy-dcc import --task-id`) require the `meshy-cloud` feature; \
-                     use `--path <local-file-or-zip>` in builds without `meshy-cloud`",
-                )
-                .into())
+                Err(cloud_task_import_disabled())
             }
             #[cfg(feature = "meshy-cloud")]
             {
@@ -749,7 +772,7 @@ async fn import_local_path(
                 )
             })?;
         let siblings = sibling_texture_files(&canonical);
-        let textures = meshy_texture_channels(&canonical, &siblings);
+        let textures = loose_local_texture_channels(&canonical, &siblings);
         (None, canonical, format, textures)
     };
     if !declared.formats.contains(&format) {
@@ -2159,33 +2182,83 @@ mod tests {
         server.abort();
     }
 
-    #[cfg(not(feature = "meshy-cloud"))]
     #[tokio::test]
-    async fn cloud_url_and_task_imports_refuse_cleanly_without_meshy_cloud() {
+    async fn local_loose_file_import_matches_own_textures_and_ignores_other_model_prefixes() {
+        use std::sync::Mutex;
+
         use crate::application::gateway_profile::GatewayTarget;
         use crate::domain::rest::Endpoint;
 
         let dir = tempfile::tempdir().unwrap();
-        let app = Router::new().route(
-            "/v1/instances",
-            get(|| async {
-                Json(json!({
-                    "instances": [{
-                        "instance_id": "11111111-2222-3333-4444-555555555555",
-                        "dcc_type": "blender",
-                        "capabilities": {
-                            "scene_import": {
-                                "schema_version": 1,
-                                "supported": true,
-                                "skill": "blender_import_to_scene",
-                                "tool": "import_to_scene",
-                                "formats": ["glb", "fbx"]
+        let hero_path = dir.path().join("Hero.fbx");
+        let crate_normal = dir.path().join("Crate_normal.png");
+        let hero_normal = dir.path().join("Hero_normal.png");
+        std::fs::write(&hero_path, b"fbx-payload").unwrap();
+        std::fs::write(&crate_normal, b"crate-normal").unwrap();
+        std::fs::write(&hero_normal, b"hero-normal").unwrap();
+
+        let captured_call: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let captured_clone = Arc::clone(&captured_call);
+        let app = Router::new()
+            .route(
+                "/v1/instances",
+                get(|| async {
+                    Json(json!({
+                        "instances": [{
+                            "instance_id": "11111111-2222-3333-4444-555555555555",
+                            "dcc_type": "blender",
+                            "capabilities": {
+                                "scene_import": {
+                                    "schema_version": 1,
+                                    "supported": true,
+                                    "skill": "blender_import_to_scene",
+                                    "tool": "import_to_scene",
+                                    "formats": ["glb", "fbx"]
+                                }
                             }
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/load_skill",
+                post(|| async { Json(json!({"loaded": true})) }),
+            )
+            .route(
+                "/v1/dcc/blender/instances/11111111-2222-3333-4444-555555555555/call",
+                post(
+                    move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+                        let captured = Arc::clone(&captured_clone);
+                        async move {
+                            let req_id = headers
+                                .get("x-request-id")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("req-local-loose")
+                                .to_string();
+                            *captured.lock().unwrap() = Some(body["arguments"].clone());
+                            (
+                                [(
+                                    axum::http::header::HeaderName::from_static("x-request-id"),
+                                    req_id.clone(),
+                                )],
+                                Json(json!({
+                                    "slug": "blender_import_to_scene__import_to_scene",
+                                    "output": {
+                                        "success": true,
+                                        "message": "Imported",
+                                        "context": {
+                                            "success": true,
+                                            "imported_nodes": ["HeroMesh"]
+                                        }
+                                    },
+                                    "request_id": req_id
+                                })),
+                            )
                         }
-                    }]
-                }))
-            }),
-        );
+                    },
+                ),
+            );
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -2193,6 +2266,56 @@ mod tests {
         });
 
         let base_url = format!("http://{addr}");
+        let control = DccControlPlane::new(
+            GatewayTarget::Remote {
+                name: "test".to_string(),
+                endpoint: Endpoint::new(&base_url),
+            },
+            Endpoint::new(&base_url),
+            dir.path().to_path_buf(),
+            true,
+        )
+        .with_auto_gateway_enabled(false);
+
+        let result = run_cli_import(
+            &base_url,
+            &control,
+            CliImportRequest {
+                instance_id: "11111111".to_string(),
+                source: ImportSource::Path {
+                    path: hero_path,
+                    format: None,
+                },
+                name: None,
+                conflict_policy: "ask".to_string(),
+                region: None,
+            },
+        )
+        .await
+        .expect("loose local import should succeed");
+        assert_eq!(result["status"], "ok");
+
+        let captured = captured_call.lock().unwrap().clone().unwrap();
+        let bound_normal = PathBuf::from(
+            captured["descriptor"]["extra"]["textures"]["normal"]
+                .as_str()
+                .expect("Hero_normal.png should be attached"),
+        );
+        assert_eq!(bound_normal.file_name(), hero_normal.file_name());
+        assert_ne!(bound_normal.file_name(), crate_normal.file_name());
+        server.abort();
+    }
+
+    #[cfg(not(feature = "meshy-cloud"))]
+    #[tokio::test]
+    async fn cloud_url_and_task_imports_refuse_cleanly_without_meshy_cloud() {
+        use crate::application::gateway_profile::GatewayTarget;
+        use crate::domain::rest::Endpoint;
+
+        // No gateway and no live DCC instance at all — feature_disabled must
+        // refuse before resolving any live target.
+        let dir = tempfile::tempdir().unwrap();
+        let base_url = "http://127.0.0.1:9".to_string();
         let control = DccControlPlane::new(
             GatewayTarget::Remote {
                 name: "test".to_string(),
@@ -2255,6 +2378,5 @@ mod tests {
             "{}",
             refusal.message
         );
-        server.abort();
     }
 }

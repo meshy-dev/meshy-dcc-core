@@ -29,8 +29,10 @@ logger = logging.getLogger(__name__)
 # per host. One report is enough for an operator to act on.
 _WARN_NOT_ON_PATH = "not-on-path"
 _WARN_UNAVAILABLE = "unavailable"
+_WARN_CLIENT_ONLY = "client-only"
 _WARN_MODULE_BINARY_PATH_UNAVAILABLE = "module-binary-path-unavailable"
 _WARN_MODULE_BINARY_PATH_FAILED = "module-binary-path-failed"
+_ENV_LEAVE_STAGED_UPDATE = "MESHY_DCC_LEAVE_STAGED_UPDATE"
 
 # Already-reported ledgers, so the guardian's periodic re-ensure does not
 # flood logs: version pairs once per (server, core) pair, resolution outcomes
@@ -90,8 +92,16 @@ def _server_module_version() -> str:
 
 
 @lru_cache(maxsize=32)
-def _probe_server_version(binary: str) -> str:
-    """Probe a PATH binary once so failed lookups do not slow guardian patrols."""
+def _probe_server_binary(binary: str) -> tuple[str, bool]:
+    """Probe a PATH binary once for `(version, server_capable)`.
+
+    Sets ``MESHY_DCC_LEAVE_STAGED_UPDATE=1`` so read-only capability checks
+    never apply a staged update. Returns ``(version, False)`` when the binary
+    identifies itself as a ``client-only`` build (without embedded gateway
+    support) so resolution can fall back to ``meshy-dcc-server``.
+    """
+    probe_env = dict(os.environ)
+    probe_env[_ENV_LEAVE_STAGED_UPDATE] = "1"
     try:
         result = subprocess.run(
             [binary, "--version"],
@@ -100,14 +110,23 @@ def _probe_server_version(binary: str) -> str:
             text=True,
             errors="replace",
             timeout=1,
+            env=probe_env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError):
-        return ""
-    parts = result.stdout.split()
-    if len(parts) == 2 and parts[0] in ("meshy-dcc", "meshy-dcc-server"):
-        return parts[1]
-    return ""
+        return "", True
+    stdout = result.stdout.strip()
+    is_client_only = "client-only" in stdout.lower()
+    parts = stdout.split()
+    version = parts[1] if len(parts) >= 2 and parts[0] in ("meshy-dcc", "meshy-dcc-server") else ""
+    return version, not is_client_only
+
+
+@lru_cache(maxsize=32)
+def _probe_server_version(binary: str) -> str:
+    """Probe a PATH binary once so failed lookups do not slow guardian patrols."""
+    version, _server_capable = _probe_server_binary(binary)
+    return version
 
 
 def _warn_on_server_version_drift(server_version: str, source: str) -> None:
@@ -156,10 +175,22 @@ def _resolve_server_bin() -> str:
     explicit = (os.environ.get(ENV_SERVER_BIN) or "").strip()
     if explicit:
         return explicit
-    found = shutil.which("meshy-dcc") or shutil.which("meshy-dcc-server")
-    if found:
-        _warn_on_server_version_drift(_probe_server_version(found), "PATH")
-        return found
+    cli_found = shutil.which("meshy-dcc")
+    if cli_found:
+        version, server_capable = _probe_server_binary(cli_found)
+        if server_capable:
+            _warn_on_server_version_drift(version, "PATH")
+            return cli_found
+        _warn_once(
+            _WARN_CLIENT_ONLY,
+            "meshy-dcc on PATH (%s) is a client-only build without gateway support; "
+            "falling back to meshy-dcc-server.",
+            cli_found,
+        )
+    server_found = shutil.which("meshy-dcc-server")
+    if server_found:
+        _warn_on_server_version_drift(_probe_server_version(server_found), "PATH")
+        return server_found
     _warn_once(
         _WARN_NOT_ON_PATH,
         "meshy-dcc is not on PATH; falling back to the legacy meshy_dcc_server "

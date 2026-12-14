@@ -82,8 +82,13 @@ const DEFAULT_CALL_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_WAIT_READY_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_START_INSTANCE_TIMEOUT_SECS: u64 = 300;
 
+#[cfg(feature = "gateway")]
+const CLI_VERSION_STRING: &str = meshy_dcc_updater::meshy_release::PRODUCT_VERSION;
+#[cfg(not(feature = "gateway"))]
+const CLI_VERSION_STRING: &str = concat!(env!("CARGO_PKG_VERSION"), " (client-only)");
+
 #[derive(Debug, Parser)]
-#[command(name = "meshy-dcc", about, version = meshy_dcc_updater::meshy_release::PRODUCT_VERSION)]
+#[command(name = "meshy-dcc", about, version = CLI_VERSION_STRING)]
 pub struct Args {
     #[arg(long, global = true, env = "MESHY_DCC_BASE_URL")]
     base_url: Option<String>,
@@ -492,6 +497,22 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
         require_gateway,
         &endpoint,
     )?;
+    #[cfg(not(feature = "meshy-cloud"))]
+    if let Command::Import {
+        url, task_id, path, ..
+    } = &command
+    {
+        match (url.is_some(), task_id.is_some(), path.is_some()) {
+            (true, false, false) => {
+                return Err(crate::application::cloud_import::cloud_url_import_disabled());
+            }
+            (false, true, false) => {
+                return Err(crate::application::cloud_import::cloud_task_import_disabled());
+            }
+            _ => {}
+        }
+    }
+
     let direct_local_list = matches!(&command, Command::List) && control.uses_direct_local();
     if !no_auto_gateway && !direct_local_list {
         Box::pin(ensure_gateway_for_command(

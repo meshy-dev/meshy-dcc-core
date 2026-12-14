@@ -63,12 +63,19 @@ async fn async_main() {
     meshy_dcc_gateway_ensure::keep_std_handles_from_children();
 
     // Multi-call argv[0] dispatch: invoking the binary as `meshy-dcc-server`
-    // routes straight into the server CLI surface (preserving symlink/alias
-    // and upgrade compatibility).
+    // routes straight into the server CLI surface (preserving symlink,
+    // hardlink, alias, and upgrade compatibility). Because this executable is
+    // always the Multi-Call `meshy-dcc` binary, pass `"meshy-dcc"` explicitly
+    // as its update identity regardless of how `argv[0]` / `current_exe()`
+    // spells the link name.
     if is_server_multicall_argv0(std::env::args_os().next().as_deref()) {
         #[cfg(feature = "gateway")]
         {
-            match Box::pin(meshy_dcc_server::async_main()).await {
+            match Box::pin(meshy_dcc_server::async_main_for_binary(
+                meshy_dcc_server::update::MULTICALL_CLI_BINARY_NAME,
+            ))
+            .await
+            {
                 Ok(()) => std::process::exit(ExitCode::Success.as_i32()),
                 Err(e) => {
                     eprintln!("Error: {e:#}");

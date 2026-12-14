@@ -454,4 +454,51 @@ describe('App ProductApp / DeveloperOpsShell split', () => {
       expect(countAfterBack).toBeGreaterThanOrEqual(memoryRequestsBeforeBack);
     });
   });
+
+  it('hides cloud sign-in and skips cloud queries when service.cloud_enabled is false', async () => {
+    const cloudDisabledUrls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const urlStr = typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+        cloudDisabledUrls.push(urlStr);
+        const parsed = new URL(urlStr, 'http://127.0.0.1:19765');
+        if (parsed.pathname.endsWith('/health')) {
+          return jsonResponse({
+            status: 'ok',
+            instances_ready: 0,
+            instances_total: 0,
+            uptime_secs: 10,
+            version: '0.4.0',
+            service: { cloud_enabled: false },
+          });
+        }
+        if (parsed.pathname.endsWith('/workers')) {
+          return jsonResponse({ workers: [], summary: { live: 0, stale: 0, unhealthy: 0 } });
+        }
+        if (parsed.pathname.endsWith('/settings')) {
+          return jsonResponse({ update_check: false, telemetry: false });
+        }
+        return jsonResponse({});
+      }),
+    );
+
+    setUrl('?panel=settings');
+    renderApp();
+
+    expect(await screen.findByText('Unavailable')).toBeInTheDocument();
+    expect(screen.getByText(/compiled without the meshy-cloud feature/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Sign in with Meshy' })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Meshy Library' }));
+    expect(await screen.findByText(/compiled without the meshy-cloud feature/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Sign in with Meshy' })).not.toBeInTheDocument();
+
+    expect(cloudDisabledUrls.some((url) => url.includes('/api/cloud/'))).toBe(false);
+    expect(cloudDisabledUrls.some((url) => url.includes('/api/pending-imports'))).toBe(false);
+  });
 });

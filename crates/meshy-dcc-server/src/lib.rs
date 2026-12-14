@@ -733,12 +733,18 @@ pub fn init_server_runtime() -> ServerRuntimeGuard {
 
 // ── entry points ──────────────────────────────────────────────────────────────
 
-/// Parse process arguments as `meshy-dcc-server` and run the selected mode.
-/// Used by both the standalone `meshy-dcc-server` binary and Multi-Call
-/// `meshy-dcc` when invoked with an `argv[0]` stem of `"meshy-dcc-server"`.
+/// Parse process arguments as `meshy-dcc-server` and run the selected mode
+/// using the standalone `meshy-dcc-server` update identity.
 pub async fn async_main() -> anyhow::Result<()> {
+    async_main_for_binary(update::DEFAULT_SERVER_BINARY_NAME).await
+}
+
+/// Parse process arguments as `meshy-dcc-server` and run the selected mode
+/// with an explicit update binary identity (e.g. `"meshy-dcc"` when entered
+/// from the Multi-Call `meshy-dcc` binary via a symlink, hardlink, or alias).
+pub async fn async_main_for_binary(binary_name: &str) -> anyhow::Result<()> {
     let args = Args::parse();
-    async_main_with_args(args, update::active_binary_name()).await
+    async_main_with_args(args, binary_name).await
 }
 
 /// Run a parsed `meshy-dcc-server` invocation with an explicit update binary name.

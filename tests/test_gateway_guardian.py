@@ -27,8 +27,10 @@ def _reset_server_bin_state():
     saved_resolution = gsb._SERVER_BIN_WARNED
     gsb._SERVER_VERSION_DRIFT_WARNED = set()
     gsb._SERVER_BIN_WARNED = set()
+    gsb._probe_server_binary.cache_clear()
     gsb._probe_server_version.cache_clear()
     yield
+    gsb._probe_server_binary.cache_clear()
     gsb._probe_server_version.cache_clear()
     gsb._SERVER_VERSION_DRIFT_WARNED = saved_drift
     gsb._SERVER_BIN_WARNED = saved_resolution
@@ -238,6 +240,42 @@ def test_resolve_server_bin_prefers_explicit_env(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "meshy_dcc_server", module)
 
     assert gg._resolve_server_bin() == str(explicit)
+
+
+def test_resolve_server_bin_skips_client_only_cli_and_falls_back_to_server(
+    monkeypatch, tmp_path, caplog
+):
+    """A client-only ``meshy-dcc`` on PATH must not shadow a working ``meshy-dcc-server``."""
+    client_only = tmp_path / "meshy-dcc"
+    server = tmp_path / "meshy-dcc-server"
+    client_only.write_text("", encoding="utf-8")
+    server.write_text("", encoding="utf-8")
+
+    seen_probe_envs: list[dict[str, str]] = []
+
+    def _fake_which(name: str):
+        if name == "meshy-dcc":
+            return str(client_only)
+        if name == "meshy-dcc-server":
+            return str(server)
+        return None
+
+    def _fake_run(cmd, **kwargs):
+        seen_probe_envs.append(dict(kwargs.get("env") or {}))
+        if cmd[0] == str(client_only):
+            return types.SimpleNamespace(returncode=0, stdout="meshy-dcc 0.4.0 (client-only)\n", stderr="")
+        return types.SimpleNamespace(returncode=0, stdout="meshy-dcc-server 0.4.0\n", stderr="")
+
+    monkeypatch.delenv("MESHY_DCC_SERVER_BIN", raising=False)
+    monkeypatch.setattr(gsb.shutil, "which", _fake_which)
+    monkeypatch.setattr(gsb.subprocess, "run", _fake_run)
+
+    with caplog.at_level(logging.WARNING, logger=gsb.__name__):
+        resolved = gg._resolve_server_bin()
+
+    assert resolved == str(server)
+    assert any("client-only" in record.getMessage() for record in caplog.records)
+    assert all(env.get("MESHY_DCC_LEAVE_STAGED_UPDATE") == "1" for env in seen_probe_envs)
 
 
 def test_resolve_server_bin_prefers_path_over_python_import(monkeypatch, tmp_path):

@@ -3,19 +3,7 @@ use std::path::PathBuf;
 use crate::cli::{SubCmd, UpdateAction};
 
 pub const DEFAULT_SERVER_BINARY_NAME: &str = "meshy-dcc-server";
-
-/// Resolve the staged-update binary name for this process: `"meshy-dcc"` when
-/// running out of the Multi-Call `meshy-dcc` executable (even via a
-/// `meshy-dcc-server` symlink or alias), otherwise `"meshy-dcc-server"`.
-pub fn active_binary_name() -> &'static str {
-    let stem = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.file_stem().map(|s| s.to_string_lossy().into_owned()));
-    match stem.as_deref() {
-        Some(s) if s.eq_ignore_ascii_case("meshy-dcc") => "meshy-dcc",
-        _ => DEFAULT_SERVER_BINARY_NAME,
-    }
-}
+pub const MULTICALL_CLI_BINARY_NAME: &str = "meshy-dcc";
 
 /// Whether this launch applies a staged server update first. Every launch
 /// path does, the standalone gateway included, except `update` itself, which
@@ -122,6 +110,20 @@ pub(crate) fn apply_staged_update(binary_name: &str) -> anyhow::Result<bool> {
     if std::env::var(RELAUNCH_GUARD_ENV).ok().as_deref() == Some("1") {
         return Ok(false);
     }
+    if apply_staged_update_for_slot(binary_name)? {
+        return Ok(true);
+    }
+    // A Multi-Call binary launched through a legacy standalone `meshy-dcc-server`
+    // copy on disk checks `meshy-dcc` first (which covers symlinks to `meshy-dcc`),
+    // then falls back to any update staged specifically for that `meshy-dcc-server`
+    // executable path during a transitional dual-binary upgrade.
+    if binary_name != DEFAULT_SERVER_BINARY_NAME {
+        return apply_staged_update_for_slot(DEFAULT_SERVER_BINARY_NAME);
+    }
+    Ok(false)
+}
+
+fn apply_staged_update_for_slot(binary_name: &str) -> anyhow::Result<bool> {
     match meshy_dcc_updater::Updater::apply_staged_update(binary_name) {
         Ok(true) => {
             tracing::info!("staged server update applied; restarting into the new executable");
