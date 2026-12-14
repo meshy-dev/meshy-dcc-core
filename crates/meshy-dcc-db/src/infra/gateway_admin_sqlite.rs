@@ -25,7 +25,7 @@ use crate::infra::feedback_finding_sqlite as finding;
 use crate::infra::feedback_report_sqlite::{
     insert_feedback_report, list_feedback_reports_json, prune_feedback_reports,
 };
-use crate::infra::gateway_admin_ro_pool::ReadOnlyPool;
+use crate::infra::gateway_admin_ro_pool::{FileIdentity, ReadOnlyPool, current_file_identity};
 use crate::infra::gateway_admin_schema::GATEWAY_ADMIN_SQLITE_DDL;
 use crate::infra::gateway_admin_session_sqlite as session;
 use crate::infra::script_promotion_sqlite::{
@@ -462,6 +462,14 @@ impl Drop for StopOnExit {
     }
 }
 
+struct SyncWriterState {
+    conn: Option<Connection>,
+    /// File identity of the database `conn` (or the initial schema bootstrap)
+    /// targeted. If the path switches to a different inode/file, the writer
+    /// reopens and ensures the schema on the new database before writing.
+    file_id: Option<FileIdentity>,
+}
+
 struct LaneShared {
     reader: GatewayAdminSqliteReader,
     queue: Mutex<WriteQueue>,
@@ -472,8 +480,9 @@ struct LaneShared {
     /// every synchronous write.
     schema_initialized: AtomicBool,
     /// Persistent write connection reused by synchronous upserts (e.g.
-    /// `upsert_feedback_finding`), avoiding per-call open + DDL overhead.
-    sync_writer: Mutex<Option<Connection>>,
+    /// `upsert_feedback_finding`), tracked by file identity to follow path or
+    /// symlink switches without writing to a replaced database.
+    sync_writer: Mutex<SyncWriterState>,
     #[cfg(test)]
     ddl_runs: AtomicUsize,
 }
@@ -506,6 +515,7 @@ impl GatewayAdminSqliteLane {
             let _ = conn.busy_timeout(WRITER_BUSY_TIMEOUT);
             conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
         }
+        let init_file_id = current_file_identity(&path);
 
         let (tx, rx) = sync_channel::<PersistMsg>(QUEUE_CAPACITY);
         let progress = Arc::new(WriteProgress::default());
@@ -530,7 +540,10 @@ impl GatewayAdminSqliteLane {
                 join: Mutex::new(Some(join)),
                 last_flush_warning: Mutex::new(None),
                 schema_initialized: AtomicBool::new(true),
-                sync_writer: Mutex::new(None),
+                sync_writer: Mutex::new(SyncWriterState {
+                    conn: None,
+                    file_id: init_file_id,
+                }),
                 #[cfg(test)]
                 ddl_runs: AtomicUsize::new(1),
             }),
@@ -672,30 +685,38 @@ impl GatewayAdminSqliteLane {
         &self,
         row: &FeedbackFindingInsert,
     ) -> Result<FeedbackFindingRow, DbError> {
+        let path = self.path();
         let mut guard = self
             .inner
             .sync_writer
             .lock()
             .map_err(|_| DbError::Backend("sync writer lock poisoned".to_string()))?;
-        let need_ddl = !self.inner.schema_initialized.load(Ordering::Acquire);
-        if guard.is_none() {
-            let conn = open_sync_writer(self.path())?;
+        let current_id = current_file_identity(path);
+        let file_changed = current_id.is_none() || guard.file_id != current_id;
+        if file_changed {
+            guard.conn = None;
+        }
+        let need_ddl = file_changed || !self.inner.schema_initialized.load(Ordering::Acquire);
+        if guard.conn.is_none() {
+            let conn = open_sync_writer(path)?;
             if need_ddl {
                 self.run_schema_ddl(&conn)?;
             }
-            *guard = Some(conn);
+            guard.file_id = current_file_identity(path);
+            guard.conn = Some(conn);
         }
-        let conn = guard.as_mut().expect("sync writer initialized");
+        let conn = guard.conn.as_mut().expect("sync writer initialized");
         match finding::upsert_feedback_finding(conn, row) {
             Ok(persisted) => Ok(persisted),
             Err(_) => {
                 // Drop a potentially stale connection (e.g. replaced DB file),
                 // ensure schema once on the replacement, and retry once.
-                *guard = None;
-                let mut fresh = open_sync_writer(self.path())?;
+                guard.conn = None;
+                let mut fresh = open_sync_writer(path)?;
                 self.run_schema_ddl(&fresh)?;
                 let persisted = finding::upsert_feedback_finding(&mut fresh, row)?;
-                *guard = Some(fresh);
+                guard.file_id = current_file_identity(path);
+                guard.conn = Some(fresh);
                 Ok(persisted)
             }
         }
@@ -1789,5 +1810,72 @@ mod tests {
             "SCHEMA DDL must run only once at initialization"
         );
         assert_eq!(lane.list_feedback_findings(10).len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upsert_feedback_finding_follows_database_path_switch_while_old_file_stays_intact() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let db_a = dir.path().join("a.sqlite");
+        let db_b = dir.path().join("b.sqlite");
+        let active_link = dir.path().join("active.sqlite");
+        symlink(&db_a, &active_link).expect("symlink to db_a");
+
+        let lane = GatewayAdminSqliteLane::spawn(active_link.clone(), 30).expect("spawn");
+        let make_row = |fp_tail: &str, seen_ms: i64| FeedbackFindingInsert {
+            repo: "meshy-dev/meshy-dcc-core".to_string(),
+            fingerprint: format!(
+                "sha256:000000000000000000000000000000000000000000000000000000000000{fp_tail}"
+            ),
+            issues_url: None,
+            route_rationale: None,
+            dcc_type: "maya".to_string(),
+            phase: "call".to_string(),
+            severity: "degraded".to_string(),
+            observed_at_ms: seen_ms,
+            report_json: r#"{"summary":"switch-test"}"#.to_string(),
+        };
+
+        let before = make_row("0001", 1_700_000_000_001);
+        let persisted_before = lane.upsert_feedback_finding(&before).expect("upsert db_a");
+        assert_eq!(persisted_before.occurrence_count, 1);
+
+        // Retarget symlink from db_a -> db_b while keeping db_a intact on disk.
+        let tmp_link = dir.path().join("active.sqlite.next");
+        symlink(&db_b, &tmp_link).expect("symlink to db_b");
+        std::fs::rename(&tmp_link, &active_link).expect("atomic symlink swap");
+
+        let after = make_row("0002", 1_700_000_000_002);
+        let persisted_after = lane.upsert_feedback_finding(&after).expect("upsert db_b");
+        assert_eq!(persisted_after.occurrence_count, 1);
+
+        // The lane reader and direct reader on db_b must see the post-switch finding.
+        assert!(
+            lane.get_feedback_finding(&after.repo, &after.fingerprint)
+                .is_some(),
+            "lane reader must see finding written after path switch"
+        );
+        let reader_b = GatewayAdminSqliteReader::new(db_b);
+        assert!(
+            reader_b
+                .get_feedback_finding(&after.repo, &after.fingerprint)
+                .is_some(),
+            "new database file must contain the post-switch finding"
+        );
+        // The old database file must NOT have received the post-switch write.
+        let reader_a = GatewayAdminSqliteReader::new(db_a);
+        assert!(
+            reader_a
+                .get_feedback_finding(&after.repo, &after.fingerprint)
+                .is_none(),
+            "old database file must not receive writes after symlink retarget"
+        );
+        assert!(
+            reader_a
+                .get_feedback_finding(&before.repo, &before.fingerprint)
+                .is_some()
+        );
     }
 }

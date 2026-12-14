@@ -39,8 +39,9 @@ use crate::gateway::http_registration::{
 
 use super::admin::trace::AgentContext;
 use super::backend_client::{
-    BackendJsonRpcCallRequest, ForwardToolsCallRequest, call_backend_with_structured_error,
-    forward_tools_call_with_structured_error, try_describe_tool,
+    BackendJsonRpcCallRequest, ForwardToolsCallRequest,
+    call_backend_with_structured_error_and_readiness, forward_tools_call_with_structured_error,
+    try_describe_tool,
 };
 use super::capability::{
     CapabilityIndex, CapabilityRecord, IndexSnapshot, RANKER_VERSION, RefreshReason, SearchHit,
@@ -812,20 +813,18 @@ pub async fn call_service(
         host_ms,
     );
     let needs_readiness_check = !is_backend_job_tool(&record.backend_tool);
-    let mut probed_readiness = false;
     let call_result = if is_backend_job_tool(&record.backend_tool)
         || (entry_uses_sidecar_dispatch(&entry) && !use_discovery_dispatch)
     {
         let require_ready =
             needs_readiness_check && !gs.readiness_cache.is_fresh(entry.instance_id, &url);
-        probed_readiness = require_ready;
         // MCP metadata belongs beside arguments, never inside tool kwargs.
         let params = json!({
             "name": &record.callable_id,
             "arguments": arguments,
             "_meta": forwarded_meta,
         });
-        call_backend_with_structured_error(
+        call_backend_with_structured_error_and_readiness(
             &gs.http_client,
             &gs.resilience,
             &url,
@@ -856,12 +855,14 @@ pub async fn call_service(
             },
         )
         .await
+        .map(|result| (result, None))
     };
 
     match call_result {
-        Ok(mut result) => {
-            if probed_readiness {
-                gs.readiness_cache.mark_ready(entry.instance_id, &url);
+        Ok((mut result, readiness_verified_at)) => {
+            if let Some(verified_at) = readiness_verified_at {
+                gs.readiness_cache
+                    .mark_ready_at(entry.instance_id, &url, verified_at);
             }
             inject_call_instance_meta(&mut result, &entry);
             Ok(result)

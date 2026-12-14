@@ -2255,3 +2255,118 @@ async fn readiness_cache_evicts_immediately_on_backend_failure() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn readiness_cache_does_not_renew_expired_probe_after_long_call() {
+    use crate::gateway::capability::{CapabilityRecord, InstanceFingerprint};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let readyz_hits = Arc::new(AtomicUsize::new(0));
+    let call_hits = Arc::new(AtomicUsize::new(0));
+    let readyz_hits_srv = readyz_hits.clone();
+    let call_hits_srv = call_hits.clone();
+
+    let app = axum::Router::new()
+        .route(
+            "/v1/readyz",
+            axum::routing::get(move || {
+                let hits = readyz_hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({
+                        "process": true,
+                        "dispatcher": true,
+                        "dcc": true
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/mcp",
+            axum::routing::post(move |axum::Json(req): axum::Json<Value>| {
+                let hits = call_hits_srv.clone();
+                async move {
+                    let n = hits.fetch_add(1, Ordering::SeqCst);
+                    // First call runs longer than the 80 ms readiness TTL.
+                    if n == 0 {
+                        tokio::time::sleep(Duration::from_millis(140)).await;
+                    }
+                    axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": {
+                            "content": [{"type": "text", "text": "{\"ok\":true}"}],
+                            "isError": false
+                        }
+                    }))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let mut gs = test_gateway_state("1.2.3");
+    gs.readiness_cache = Arc::new(crate::gateway::state::ReadinessCache::new(
+        Duration::from_millis(80),
+    ));
+
+    let mut entry = ServiceEntry::new("maya", "127.0.0.1", port);
+    entry.metadata.insert(
+        crate::gateway::http_registration::ROLE_METADATA_KEY.into(),
+        crate::gateway::http_registration::ROLE_PER_DCC_SIDECAR.into(),
+    );
+    let iid = entry.instance_id;
+    gs.registry.register(entry).unwrap();
+
+    let slug = tool_slug("maya", &iid, "scene__slow_ping");
+    let rec = CapabilityRecord::new(
+        slug.clone(),
+        "scene__slow_ping".into(),
+        "scene__slow_ping".into(),
+        Some("scene".into()),
+        "slow ping",
+        vec![],
+        "maya".into(),
+        iid,
+        false,
+        true,
+        None,
+    );
+    gs.capability_index
+        .upsert_instance(iid, vec![rec], InstanceFingerprint(1));
+
+    // Call 1 probes readiness at t=0, then executes for 140ms (> 80ms TTL).
+    let (status, body) = response_json(
+        handle_v1_call(
+            State(gs.clone()),
+            HeaderMap::new(),
+            Json(json!({"tool_slug": slug, "arguments": {}})),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "unexpected response body: {body}");
+    assert_eq!(readyz_hits.load(Ordering::SeqCst), 1);
+
+    // Call 2 immediately follows Call 1: because the probe from Call 1 is
+    // already older than the 80ms TTL, Call 2 MUST issue a fresh probe.
+    let (status, body) = response_json(
+        handle_v1_call(
+            State(gs.clone()),
+            HeaderMap::new(),
+            Json(json!({"tool_slug": slug, "arguments": {}})),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "unexpected response body: {body}");
+    assert_eq!(call_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        readyz_hits.load(Ordering::SeqCst),
+        2,
+        "a long-running tool call must not extend an expired readiness probe"
+    );
+
+    server.abort();
+}

@@ -51,7 +51,8 @@ pub use ops::{
     try_fetch_prompts, try_fetch_resources, try_fetch_tools,
 };
 pub(crate) use ops::{
-    call_backend_with_structured_error, forward_tools_call_with_structured_error,
+    call_backend_with_structured_error, call_backend_with_structured_error_and_readiness,
+    forward_tools_call_with_structured_error,
 };
 
 #[cfg(test)]

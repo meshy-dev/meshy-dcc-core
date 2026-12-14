@@ -23,16 +23,16 @@ const RO_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileIdentity {
+pub(super) struct FileIdentity {
     dev: u64,
     ino: u64,
 }
 
 #[cfg(not(unix))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileIdentity;
+pub(super) struct FileIdentity;
 
-fn current_file_identity(path: &Path) -> Option<FileIdentity> {
+pub(super) fn current_file_identity(path: &Path) -> Option<FileIdentity> {
     let meta = std::fs::metadata(path).ok()?;
     #[cfg(unix)]
     {

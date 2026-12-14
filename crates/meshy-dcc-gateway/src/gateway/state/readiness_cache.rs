@@ -59,18 +59,33 @@ impl ReadinessCache {
     }
 
     /// Record a freshly verified readiness probe for `(instance_id, endpoint_url)`.
+    #[cfg(test)]
     pub fn mark_ready(&self, instance_id: Uuid, endpoint_url: impl Into<String>) {
         self.mark_ready_at(instance_id, endpoint_url, Instant::now());
     }
 
-    fn mark_ready_at(&self, instance_id: Uuid, endpoint_url: impl Into<String>, at: Instant) {
-        self.entries.insert(
-            instance_id,
-            CachedReadiness {
-                endpoint_url: endpoint_url.into(),
+    /// Record a verified readiness probe timestamped at `at` (when the probe
+    /// succeeded, not when a potentially long-running tool call completed).
+    ///
+    /// Ignores already-expired timestamps and avoids overwriting a newer
+    /// verification for the same endpoint URL.
+    pub fn mark_ready_at(&self, instance_id: Uuid, endpoint_url: impl Into<String>, at: Instant) {
+        if Instant::now().saturating_duration_since(at) >= self.ttl {
+            return;
+        }
+        let endpoint_url = endpoint_url.into();
+        self.entries
+            .entry(instance_id)
+            .and_modify(|existing| {
+                if existing.endpoint_url != endpoint_url || at >= existing.verified_at {
+                    existing.endpoint_url.clone_from(&endpoint_url);
+                    existing.verified_at = at;
+                }
+            })
+            .or_insert(CachedReadiness {
+                endpoint_url,
                 verified_at: at,
-            },
-        );
+            });
     }
 
     /// Immediately evict `instance_id` so the next call re-probes readiness.
@@ -116,5 +131,27 @@ mod tests {
         cache.evict(id);
         assert!(!cache.is_fresh(id, url));
         assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn mark_ready_at_ignores_expired_timestamp_and_preserves_newer_entry() {
+        let cache = ReadinessCache::new(Duration::from_millis(50));
+        let id = Uuid::new_v4();
+        let url = "http://127.0.0.1:18801/mcp";
+
+        let old = Instant::now();
+        std::thread::sleep(Duration::from_millis(70));
+        cache.mark_ready_at(id, url, old);
+        assert!(!cache.is_fresh(id, url));
+        assert_eq!(cache.len(), 0);
+
+        let cache = ReadinessCache::new(Duration::from_secs(10));
+        let t1 = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        let t2 = Instant::now();
+        cache.mark_ready_at(id, url, t2);
+        cache.mark_ready_at(id, url, t1);
+        assert!(cache.is_fresh_at(id, url, t2 + Duration::from_secs(9)));
+        assert!(!cache.is_fresh_at(id, url, t2 + Duration::from_secs(10)));
     }
 }
