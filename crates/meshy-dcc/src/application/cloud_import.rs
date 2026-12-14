@@ -64,6 +64,7 @@ pub enum ImportSource {
     Path {
         path: PathBuf,
         format: Option<String>,
+        sibling_textures: bool,
     },
 }
 
@@ -168,12 +169,17 @@ pub async fn run_cli_import(
     let instance = resolve_live_instance(control, &req.instance_id).await?;
 
     match req.source {
-        ImportSource::Path { path, format } => {
+        ImportSource::Path {
+            path,
+            format,
+            sibling_textures,
+        } => {
             import_local_path(
                 control,
                 &instance,
                 &path,
                 format.as_deref(),
+                sibling_textures,
                 req.name.as_deref(),
                 &req.conflict_policy,
             )
@@ -691,6 +697,7 @@ async fn import_local_path(
     instance: &ResolvedInstance,
     path: &Path,
     format: Option<&str>,
+    sibling_textures: bool,
     name: Option<&str>,
     conflict_policy: &str,
 ) -> anyhow::Result<Value> {
@@ -771,8 +778,13 @@ async fn import_local_path(
                     "could not infer the asset format from the file name; pass --format <glb|fbx|obj|...>",
                 )
             })?;
-        let siblings = sibling_texture_files(&canonical);
-        let textures = loose_local_texture_channels(&canonical, &siblings);
+        // A matching image can be a preview. Supplying a texture map tells
+        // connectors to replace materials that the native importer reads.
+        let textures = if sibling_textures {
+            loose_local_texture_channels(&canonical, &sibling_texture_files(&canonical))
+        } else {
+            Default::default()
+        };
         (None, canonical, format, textures)
     };
     if !declared.formats.contains(&format) {
@@ -2157,6 +2169,7 @@ mod tests {
                 source: ImportSource::Path {
                     path: archive_path,
                     format: Some("fbx".to_string()),
+                    sibling_textures: false,
                 },
                 name: Some("Hero".to_string()),
                 conflict_policy: "ask".to_string(),
@@ -2183,17 +2196,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_loose_file_import_matches_own_textures_and_ignores_other_model_prefixes() {
+    async fn local_loose_file_import_only_attaches_matching_textures_on_request() {
         use std::sync::Mutex;
 
         use crate::application::gateway_profile::GatewayTarget;
         use crate::domain::rest::Endpoint;
 
         let dir = tempfile::tempdir().unwrap();
-        let hero_path = dir.path().join("Hero.fbx");
+        let hero_path = dir.path().join("Hero.glb");
+        let preview = dir.path().join("Hero.png");
         let crate_normal = dir.path().join("Crate_normal.png");
         let hero_normal = dir.path().join("Hero_normal.png");
-        std::fs::write(&hero_path, b"fbx-payload").unwrap();
+        std::fs::write(&hero_path, b"glb-payload").unwrap();
+        std::fs::write(&preview, b"thumbnail").unwrap();
         std::fs::write(&crate_normal, b"crate-normal").unwrap();
         std::fs::write(&hero_normal, b"hero-normal").unwrap();
 
@@ -2277,32 +2292,41 @@ mod tests {
         )
         .with_auto_gateway_enabled(false);
 
-        let result = run_cli_import(
-            &base_url,
-            &control,
-            CliImportRequest {
-                instance_id: "11111111".to_string(),
-                source: ImportSource::Path {
-                    path: hero_path,
-                    format: None,
-                },
-                name: None,
-                conflict_policy: "ask".to_string(),
-                region: None,
+        let request = |sibling_textures| CliImportRequest {
+            instance_id: "11111111".to_string(),
+            source: ImportSource::Path {
+                path: hero_path.clone(),
+                format: None,
+                sibling_textures,
             },
-        )
-        .await
-        .expect("loose local import should succeed");
+            name: None,
+            conflict_policy: "ask".to_string(),
+            region: None,
+        };
+        let result = run_cli_import(&base_url, &control, request(false))
+            .await
+            .expect("loose local import should succeed");
         assert_eq!(result["status"], "ok");
-
-        let captured = captured_call.lock().unwrap().clone().unwrap();
-        let bound_normal = PathBuf::from(
-            captured["descriptor"]["extra"]["textures"]["normal"]
-                .as_str()
-                .expect("Hero_normal.png should be attached"),
+        let captured = captured_call.lock().unwrap().take().unwrap();
+        assert_eq!(captured["material_mode"], "as_authored");
+        assert_eq!(captured["descriptor"]["variants"][0]["format"], "glb");
+        assert!(
+            captured["descriptor"]["extra"].get("textures").is_none(),
+            "a preview or nearby channel map must not override native materials: {captured}"
         );
-        assert_eq!(bound_normal.file_name(), hero_normal.file_name());
-        assert_ne!(bound_normal.file_name(), crate_normal.file_name());
+
+        let result = run_cli_import(&base_url, &control, request(true))
+            .await
+            .expect("loose local import with sibling textures should succeed");
+        assert_eq!(result["status"], "ok");
+        let captured = captured_call.lock().unwrap().take().unwrap();
+        assert_eq!(
+            captured["descriptor"]["extra"]["textures"],
+            json!({
+                "base_color": preview.canonicalize().unwrap(),
+                "normal": hero_normal.canonicalize().unwrap(),
+            })
+        );
         server.abort();
     }
 

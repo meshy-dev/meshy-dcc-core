@@ -1335,6 +1335,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             url,
             task_id,
             path,
+            sibling_textures,
             format,
             name,
             conflict_policy,
@@ -1350,7 +1351,11 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                     task_id,
                     format: format.context("--task-id requires --format")?,
                 },
-                (None, None, Some(path)) => ImportSource::Path { path, format },
+                (None, None, Some(path)) => ImportSource::Path {
+                    path,
+                    format,
+                    sibling_textures,
+                },
                 _ => {
                     return Err(crate::domain::refusal::Refusal::new(
                         crate::domain::refusal::RefusalKind::InvalidInput,
