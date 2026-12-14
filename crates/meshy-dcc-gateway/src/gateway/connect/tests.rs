@@ -676,7 +676,21 @@ async fn without_the_page_the_connect_path_stays_behind_the_origin_guard() {
     let answer = get(&router, "/connect?region=global", &rebound).await;
     assert_eq!(answer.status, StatusCode::FORBIDDEN);
     assert_eq!(answer.error(), "origin_not_allowed");
+    // Cross-site requests without an allowed Origin are also refused by the
+    // gateway-wide origin guard when the connect page is not mounted.
     let answer = get(&router, "/connect?region=global", FROM_WEBSITE).await;
+    assert_eq!(answer.status, StatusCode::FORBIDDEN);
+    assert_eq!(answer.error(), "origin_not_allowed");
+    // A program or typed-in navigation reaches the fallback and gets 404.
+    let answer = get(&router, "/connect?region=global", PROGRAM).await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND);
+    let typed_in = [
+        ("host", HOST),
+        ("sec-fetch-site", "none"),
+        ("sec-fetch-mode", "navigate"),
+        ("sec-fetch-dest", "document"),
+    ];
+    let answer = get(&router, "/connect?region=global", &typed_in).await;
     assert_eq!(answer.status, StatusCode::NOT_FOUND);
 }
 
@@ -701,7 +715,7 @@ async fn no_answer_of_the_page_can_be_framed_or_read_by_another_page() {
         answer.assert_unframeable(name);
     };
 
-    // A page on another port of this computer passes the gateway's CORS.
+    // A page on another port of this computer is refused without CORS headers.
     let other_page = [
         ("host", HOST),
         ("origin", "http://127.0.0.1:5173"),

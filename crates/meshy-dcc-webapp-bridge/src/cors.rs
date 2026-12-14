@@ -1,10 +1,13 @@
 //! Scoped Origin and CORS guard exclusively for `/webapp/v1/*`.
 //!
 //! Global gateway routes (`/mcp`, `/v1/*`, `/admin/*`, `/marketplace/ws`) stay
-//! strictly loopback-only under the gateway's own origin guard. Only
-//! `/webapp/v1/*` mounts this middleware, which accepts the exact built-in
-//! Meshy webapp origins, loopback origins, and exact opt-in dev/staging origins
-//! from `MESHY_DCC_WEBAPP_ALLOWED_ORIGINS` (never wildcards).
+//! strictly same-origin under the gateway's own origin guard and
+//! `own_page_only`. Only `/webapp/v1/*` mounts this middleware, which accepts
+//! browser requests only on an exact loopback `Host` (`127.0.0.1:<port>`,
+//! `localhost:<port>`, or `[::1]:<port>`) and only from the exact built-in
+//! Meshy webapp origins, the gateway's own page on the same port, or exact
+//! opt-in dev/staging origins from `MESHY_DCC_WEBAPP_ALLOWED_ORIGINS` (never
+//! wildcards).
 
 use axum::body::Body;
 use axum::extract::State;
@@ -12,6 +15,9 @@ use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use meshy_dcc_gateway::ExtensionContext;
+use meshy_dcc_gateway::origin_guard::{
+    fetch_site_allowed_without_origin, is_exact_loopback_authority,
+};
 use serde_json::json;
 
 /// Environment variable for opt-in exact webapp origins (comma-separated, no wildcards).
@@ -30,8 +36,17 @@ const ALLOW_METHODS: &str = "GET, POST, OPTIONS";
 const ALLOW_HEADERS: &str = "Content-Type, Accept, X-Meshy-Request-Id";
 const ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK: &str = "access-control-allow-private-network";
 
-fn header_str(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
-    headers.get(name).and_then(|value| value.to_str().ok())
+/// Header `name`, if sent: once, as valid text. Sent more than once, or not
+/// valid text, it is rejected.
+fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ()> {
+    let mut values = headers.get_all(name).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(());
+    }
+    value.to_str().map(Some).map_err(|_| ())
 }
 
 /// Normalize an exact origin string (`scheme://host[:port]`) with no path/query/userinfo.
@@ -66,30 +81,36 @@ fn normalize_exact_origin(raw: &str) -> Option<String> {
     }
 }
 
-/// True for exact `http://localhost[:port]`, `http://127.0.0.1[:port]`, or `http://[::1][:port]`.
-fn is_loopback_http_origin(raw: &str) -> bool {
-    let trimmed = raw.trim().trim_end_matches('/');
-    let Ok(parsed) = url::Url::parse(trimmed) else {
+fn exact_loopback_parts(authority: &str) -> Option<(&str, &str)> {
+    let trimmed = authority.trim();
+    if !is_exact_loopback_authority(trimmed) {
+        return None;
+    }
+    trimmed.rsplit_once(':')
+}
+
+/// Whether `origin` is the gateway's own loopback page matching `host`'s port
+/// (`http://127.0.0.1:<port>`, `http://localhost:<port>`, or `http://[::1]:<port>`
+/// when `host` is `[::1]:<port>`). Different loopback ports (such as a local
+/// dev server on `http://localhost:3000`) are refused.
+fn is_gateway_own_origin(origin: &str, host: &str) -> bool {
+    let Some((req_host, req_port)) = exact_loopback_parts(host) else {
         return false;
     };
-    if parsed.scheme() != "http" {
+    let Some(origin_authority) = origin.trim().strip_prefix("http://") else {
+        return false;
+    };
+    let Some((origin_host, origin_port)) = exact_loopback_parts(origin_authority) else {
+        return false;
+    };
+    if origin_port != req_port {
         return false;
     }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return false;
+    if origin_host.eq_ignore_ascii_case(req_host) {
+        return true;
     }
-    if (parsed.path() != "/" && !parsed.path().is_empty())
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return false;
-    }
-    match parsed.host() {
-        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
-    }
+    let is_ipv4_or_localhost = |h: &str| h == "127.0.0.1" || h.eq_ignore_ascii_case("localhost");
+    is_ipv4_or_localhost(origin_host) && is_ipv4_or_localhost(req_host)
 }
 
 fn env_extra_origins(env_value: Option<&str>) -> Vec<String> {
@@ -99,17 +120,31 @@ fn env_extra_origins(env_value: Option<&str>) -> Vec<String> {
     raw.split(',').filter_map(normalize_exact_origin).collect()
 }
 
-/// Check whether `origin` is permitted to access `/webapp/v1/*`.
+/// Check whether `origin` is permitted to access `/webapp/v1/*` without a
+/// request `Host` context (checks built-in production origins and
+/// `MESHY_DCC_WEBAPP_ALLOWED_ORIGINS`).
 #[must_use]
 pub fn webapp_origin_allowed(origin: &str) -> bool {
-    let env_val = std::env::var(WEBAPP_ALLOWED_ORIGINS_ENV).ok();
-    webapp_origin_allowed_with_extra(origin, env_val.as_deref())
+    webapp_origin_allowed_for_host(origin, None)
 }
 
-/// Pure helper for testing exact origin matching with an explicit env value.
+/// Check whether `origin` is permitted to access `/webapp/v1/*` for a request
+/// naming `host` in its `Host` header.
 #[must_use]
-pub fn webapp_origin_allowed_with_extra(origin: &str, extra_env: Option<&str>) -> bool {
-    if is_loopback_http_origin(origin) {
+pub fn webapp_origin_allowed_for_host(origin: &str, host: Option<&str>) -> bool {
+    let env_val = std::env::var(WEBAPP_ALLOWED_ORIGINS_ENV).ok();
+    webapp_origin_allowed_with_extra(origin, host, env_val.as_deref())
+}
+
+/// Pure helper for testing exact origin matching with an explicit `Host` and
+/// env allowlist value.
+#[must_use]
+pub fn webapp_origin_allowed_with_extra(
+    origin: &str,
+    host: Option<&str>,
+    extra_env: Option<&str>,
+) -> bool {
+    if host.is_some_and(|h| is_gateway_own_origin(origin, h)) {
         return true;
     }
     let Some(normalized) = normalize_exact_origin(origin) else {
@@ -180,42 +215,76 @@ pub async fn webapp_origin_cors_middleware(
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    let origin = header_str(req.headers(), header::ORIGIN).map(str::to_owned);
-    let host = header_str(req.headers(), header::HOST).map(str::to_owned);
-    let from_browser = origin.is_some() || req.headers().contains_key("sec-fetch-site");
+    let has_origin = req.headers().contains_key(header::ORIGIN);
+    let has_fetch_site = req.headers().contains_key("sec-fetch-site");
+    let from_browser = has_origin || has_fetch_site;
 
+    let mut allowed_origin: Option<String> = None;
     if from_browser {
-        if !host
-            .as_deref()
-            .is_some_and(|host| context.host_allowed(host))
-        {
+        let Ok(Some(host)) = single_header(req.headers(), header::HOST.as_str()) else {
             return forbidden(
                 "host_not_allowed",
-                "this host header is not allowed from a browser; reach the gateway via localhost or a loopback IP"
+                "this host header is not allowed from a browser; reach the gateway via 127.0.0.1, localhost, or [::1] with a port"
+                    .to_string(),
+            );
+        };
+        let host = host.trim();
+        if !context.is_exact_loopback_host(host) {
+            return forbidden(
+                "host_not_allowed",
+                "this host header is not allowed from a browser; reach the gateway via 127.0.0.1, localhost, or [::1] with a port"
                     .to_string(),
             );
         }
-        if let Some(ref origin_val) = origin
-            && !webapp_origin_allowed(origin_val)
-        {
+        if single_header(req.headers(), "sec-fetch-site").is_err() {
             return forbidden(
                 "origin_not_allowed",
-                format!(
-                    "origin {origin_val} is not allowed on /webapp/v1/*; configure {WEBAPP_ALLOWED_ORIGINS_ENV} for local development origins"
-                ),
+                "invalid or repeated Sec-Fetch-Site header".to_string(),
             );
+        }
+        if has_origin {
+            let Ok(Some(origin_val)) = single_header(req.headers(), header::ORIGIN.as_str()) else {
+                return forbidden(
+                    "origin_not_allowed",
+                    "invalid or repeated Origin header".to_string(),
+                );
+            };
+            if !webapp_origin_allowed_for_host(origin_val, Some(host)) {
+                return forbidden(
+                    "origin_not_allowed",
+                    format!(
+                        "origin {origin_val} is not allowed on /webapp/v1/*; configure {WEBAPP_ALLOWED_ORIGINS_ENV} for local development origins"
+                    ),
+                );
+            }
+            allowed_origin = Some(origin_val.to_owned());
+        } else {
+            let Ok(Some(site)) = single_header(req.headers(), "sec-fetch-site") else {
+                return forbidden(
+                    "origin_not_allowed",
+                    "invalid or repeated Sec-Fetch-Site header".to_string(),
+                );
+            };
+            if !fetch_site_allowed_without_origin(site) {
+                return forbidden(
+                    "origin_not_allowed",
+                    format!(
+                        "cross-site browser requests without an allowed Origin are not allowed on /webapp/v1/* (Sec-Fetch-Site: {site})"
+                    ),
+                );
+            }
         }
     }
 
     if req.method() == Method::OPTIONS {
         let mut resp = StatusCode::NO_CONTENT.into_response();
-        attach_cors_headers(resp.headers_mut(), origin.as_deref(), true);
+        attach_cors_headers(resp.headers_mut(), allowed_origin.as_deref(), true);
         return resp;
     }
 
     let mut resp = next.run(req).await;
-    if origin.is_some() {
-        attach_cors_headers(resp.headers_mut(), origin.as_deref(), false);
+    if allowed_origin.is_some() {
+        attach_cors_headers(resp.headers_mut(), allowed_origin.as_deref(), false);
     }
     resp
 }
@@ -225,24 +294,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_and_loopback_origins_match_strictly() {
+    fn builtin_and_own_page_origins_match_strictly() {
+        let gateway_host = Some("127.0.0.1:19765");
         for ok in [
             "https://www.meshy.ai",
             "https://meshy.ai",
             "https://app.meshy.ai",
             "https://www.meshy.cn",
             "https://meshy.cn",
-            "http://localhost:3000",
-            "http://localhost",
-            "http://127.0.0.1:5173",
-            "http://127.0.0.1",
-            "http://[::1]:3000",
+            "http://127.0.0.1:19765",
+            "http://localhost:19765",
         ] {
             assert!(
-                webapp_origin_allowed_with_extra(ok, None),
+                webapp_origin_allowed_with_extra(ok, gateway_host, None),
                 "expected allowed: {ok}"
             );
         }
+        assert!(webapp_origin_allowed_with_extra(
+            "http://127.0.0.1:19765",
+            Some("localhost:19765"),
+            None
+        ));
+        assert!(webapp_origin_allowed_with_extra(
+            "http://localhost:19765",
+            Some("localhost:19765"),
+            None
+        ));
+        assert!(webapp_origin_allowed_with_extra(
+            "http://[::1]:19765",
+            Some("[::1]:19765"),
+            None
+        ));
 
         for bad in [
             "https://evil.example",
@@ -252,12 +334,21 @@ mod tests {
             "https://www.meshy.ai:8443",
             "https://www.meshy.ai/path",
             "http://192.168.1.5:3000",
+            // Arbitrary loopback ports and portless loopback origins must be refused.
+            "http://localhost:3000",
+            "http://localhost",
+            "http://127.0.0.1:5173",
+            "http://127.0.0.1",
+            "http://[::1]:3000",
+            "http://127.0.0.2:19765",
+            "http://sub.localhost:19765",
+            "https://127.0.0.1:19765",
             "null",
             "file:///tmp/index.html",
             "*",
         ] {
             assert!(
-                !webapp_origin_allowed_with_extra(bad, None),
+                !webapp_origin_allowed_with_extra(bad, gateway_host, None),
                 "expected rejected: {bad}"
             );
         }
@@ -265,22 +356,37 @@ mod tests {
 
     #[test]
     fn env_extra_origins_accept_exact_entries_and_ignore_wildcards() {
-        let extra =
-            Some("https://staging.example.com, *, https://*.example.com, http://10.0.0.2:3000");
+        let extra = Some(
+            "https://staging.example.com, *, https://*.example.com, http://10.0.0.2:3000, http://localhost:3000",
+        );
         assert!(webapp_origin_allowed_with_extra(
             "https://staging.example.com",
+            Some("127.0.0.1:19765"),
             extra
         ));
         assert!(webapp_origin_allowed_with_extra(
             "http://10.0.0.2:3000",
+            Some("127.0.0.1:19765"),
+            extra
+        ));
+        assert!(webapp_origin_allowed_with_extra(
+            "http://localhost:3000",
+            Some("127.0.0.1:19765"),
+            extra
+        ));
+        assert!(!webapp_origin_allowed_with_extra(
+            "http://localhost:4000",
+            Some("127.0.0.1:19765"),
             extra
         ));
         assert!(!webapp_origin_allowed_with_extra(
             "https://anything.example.com",
+            Some("127.0.0.1:19765"),
             extra
         ));
         assert!(!webapp_origin_allowed_with_extra(
             "https://evil.example",
+            Some("127.0.0.1:19765"),
             extra
         ));
     }

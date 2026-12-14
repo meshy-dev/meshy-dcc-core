@@ -164,11 +164,21 @@ pub async fn handle_admin_instances(
 }
 
 /// `POST /admin/api/instances/{instance_id}/update` — check an instance update.
+///
+/// Read-only checks (`apply: false`) are allowed from any same-origin dashboard
+/// (including LAN browsers permitted by `origin_guard`). Mutating/staging
+/// requests (`apply: true`) additionally require the gateway's own loopback
+/// page (`from_own_page`).
 pub async fn handle_admin_instance_update(
     State(s): State<AdminState>,
     Path(instance_filter): Path<String>,
+    headers: HeaderMap,
     Json(req): Json<AdminInstanceUpdateRequest>,
 ) -> Response {
+    let apply = req.apply.unwrap_or(false);
+    if apply && !crate::gateway::origin_guard::from_own_page(&headers) {
+        return crate::gateway::origin_guard::own_page_forbidden();
+    }
     let binary_name = req
         .binary
         .as_deref()
@@ -176,7 +186,6 @@ pub async fn handle_admin_instance_update(
         .filter(|value| !value.is_empty())
         .unwrap_or("meshy-dcc-server")
         .to_string();
-    let apply = req.apply.unwrap_or(false);
 
     let instance = match admin_find_instance_entry(&s, &instance_filter).await {
         Ok(entry) => entry,

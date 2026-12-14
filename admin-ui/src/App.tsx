@@ -106,6 +106,7 @@ function App() {
         ) : (
           <DeveloperOpsShell
             activePanel={nav.activePanel}
+            localPage={localPage}
             locale={localeDetection.locale}
             statsRange={nav.statsRange}
             onStatsRangeChange={nav.setStatsRange}

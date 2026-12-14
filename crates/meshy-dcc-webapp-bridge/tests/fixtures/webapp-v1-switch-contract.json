@@ -711,7 +711,7 @@
     "response": {
       "status": "error",
       "code": "import_not_enabled",
-      "message": "Importing from the Meshy website is turned off in this version of Meshy DCC. To turn it on, start the gateway with MESHY_DCC_WEBAPP_IMPORT=1.",
+      "message": "Importing from the Meshy website is disabled (MESHY_DCC_WEBAPP_IMPORT=0). Unset MESHY_DCC_WEBAPP_IMPORT or set MESHY_DCC_WEBAPP_IMPORT=1 and restart the gateway to turn it back on.",
       "retryable": false,
       "legacy_fallback": true
     }

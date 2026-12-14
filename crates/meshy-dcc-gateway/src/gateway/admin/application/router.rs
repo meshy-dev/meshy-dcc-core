@@ -117,7 +117,8 @@ const ADMIN_IMPORTS_SURFACE: &str = "/admin/api/imports";
 ///   → the gateway's import service (`gateway::import`), for this page only
 pub fn build_admin_router(state: AdminState) -> Router {
     // Changes to this computer (installs, code the apps will run, config
-    // files): loopback peers only. A remote viewer runs the CLI there instead.
+    // files, account, and imports): loopback peers and the gateway's own page
+    // only. A remote viewer runs the CLI there instead.
     let local_changes = Router::new()
         .route(
             "/api/connectors/install",
@@ -169,36 +170,32 @@ pub fn build_admin_router(state: AdminState) -> Router {
         )
         .route(
             "/api/cloud/auth/status",
-            routing::get(handle_cloud_auth_status.layer(from_fn(own_page_only))),
+            routing::get(handle_cloud_auth_status),
         )
         .route(
             "/api/cloud/auth/login",
-            routing::post(handle_cloud_auth_login.layer(from_fn(own_page_only))),
+            routing::post(handle_cloud_auth_login),
         )
         .route(
             "/api/cloud/auth/logout",
-            routing::post(handle_cloud_auth_logout.layer(from_fn(own_page_only))),
+            routing::post(handle_cloud_auth_logout),
         )
-        .route(
-            "/api/cloud/library",
-            routing::get(handle_cloud_library.layer(from_fn(own_page_only))),
-        )
+        .route("/api/cloud/library", routing::get(handle_cloud_library))
         .route(
             "/api/cloud/library/resolve-download",
-            routing::post(handle_cloud_resolve_download.layer(from_fn(own_page_only))),
+            routing::post(handle_cloud_resolve_download),
         )
         .route(
             "/api/pending-imports",
-            routing::get(handle_pending_imports_list.layer(from_fn(own_page_only)))
-                .post(handle_pending_imports_enqueue.layer(from_fn(own_page_only))),
+            routing::get(handle_pending_imports_list).post(handle_pending_imports_enqueue),
         )
         .route(
             "/api/pending-imports/{id}/confirm",
-            routing::post(handle_pending_imports_confirm.layer(from_fn(own_page_only))),
+            routing::post(handle_pending_imports_confirm),
         )
         .route(
             "/api/pending-imports/{id}/dismiss",
-            routing::post(handle_pending_imports_dismiss.layer(from_fn(own_page_only))),
+            routing::post(handle_pending_imports_dismiss),
         )
         .nest(
             "/api/imports",
@@ -211,13 +208,13 @@ pub fn build_admin_router(state: AdminState) -> Router {
                 state.imports().clone(),
                 ADMIN_IMPORTS_SURFACE,
             ))
-            .route_layer(from_fn(own_page_only))
             .layer(RequestBodyLimitLayer::new(
                 crate::gateway::import::import_body_limit(
                     state.gateway.ingress.limits().body_max_bytes,
                 ),
             )),
         )
+        .route_layer(from_fn(own_page_only))
         .route_layer(axum::middleware::from_fn(local_only));
     Router::new()
         .merge(local_changes)
@@ -262,7 +259,7 @@ pub fn build_admin_router(state: AdminState) -> Router {
         .route("/api/memory", routing::get(handle_admin_memory))
         .route(
             "/api/memory/forget",
-            routing::post(handle_admin_memory_forget),
+            routing::post(handle_admin_memory_forget.layer(from_fn(own_page_only))),
         )
         .route("/api/deregistered", routing::get(handle_admin_deregistered))
         .route("/api/sessions", routing::get(handle_admin_sessions))
@@ -328,7 +325,7 @@ pub fn build_admin_router(state: AdminState) -> Router {
 
 /// Build stable `/v1/debug/*` routes backed by the admin trace store.
 pub fn build_v1_debug_router(state: AdminState) -> Router {
-    Router::new()
+    let own_page_v1_routes = Router::new()
         .route(
             "/v1/recordings/start",
             routing::post(handle_recording_start),
@@ -351,20 +348,24 @@ pub fn build_v1_debug_router(state: AdminState) -> Router {
             routing::get(handle_recording_review),
         )
         .route(
-            "/v1/experiments",
-            routing::get(handle_experiments_list).post(handle_experiment_create),
-        )
-        .route(
-            "/v1/experiments/{experiment_id}",
-            routing::get(handle_experiment_detail),
-        )
-        .route(
             "/v1/experiments/{experiment_id}/runs",
             routing::post(handle_experiment_run),
         )
         .route(
             "/v1/experiments/{experiment_id}/judge-results",
             routing::post(handle_experiment_judge_result),
+        )
+        .route_layer(from_fn(own_page_only));
+    Router::new()
+        .merge(own_page_v1_routes)
+        .route(
+            "/v1/experiments",
+            routing::get(handle_experiments_list)
+                .post(handle_experiment_create.layer(from_fn(own_page_only))),
+        )
+        .route(
+            "/v1/experiments/{experiment_id}",
+            routing::get(handle_experiment_detail),
         )
         .route("/v1/debug/instances", routing::get(handle_admin_instances))
         .route("/v1/debug/activity", routing::get(handle_admin_activity))

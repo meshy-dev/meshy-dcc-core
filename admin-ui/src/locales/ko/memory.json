@@ -21,6 +21,7 @@
   "status.loading": "메모리 기록을 불러오는 중",
   "status.error": "메모리 데이터를 사용할 수 없습니다",
   "status.disabled": "Admin SQLite 지속성이 비활성화되어 있습니다.",
+  "status.localOnly": "메모리 삭제는 게이트웨이가 실행 중인 컴퓨터에서만 사용할 수 있습니다.",
   "empty.noData": "현재 필터와 일치하는 메모리 기록이 없습니다.",
   "table.created": "생성됨",
   "table.layer": "계층",

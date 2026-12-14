@@ -89,6 +89,15 @@ impl ExtensionContext {
         super::origin_guard::host_allowed(host)
     }
 
+    /// Whether `host` is an exact loopback authority (`127.0.0.1:<port>`,
+    /// `localhost:<port>`, or `[::1]:<port>` with a valid non-leading-zero
+    /// port 1..=65535). `MESHY_DCC_GATEWAY_ALLOWED_HOSTS`, other loopback
+    /// names, and non-loopback IPs are never accepted.
+    #[must_use]
+    pub fn is_exact_loopback_host(&self, host: &str) -> bool {
+        super::origin_guard::is_exact_loopback_authority(host)
+    }
+
     /// A new import service for this gateway, with its own jobs. Downloads
     /// only from the Meshy CDN allowlist and redeems import tickets with
     /// [`Self::account`].
