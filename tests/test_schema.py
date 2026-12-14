@@ -1,6 +1,6 @@
 """Tests for meshy_dcc_core.schema — zero-dep type → JSON Schema derivation (#242)."""
 
-# ruff: noqa: UP006, UP037, UP045
+# ruff: noqa: UP006, UP035, UP037
 
 from __future__ import annotations
 

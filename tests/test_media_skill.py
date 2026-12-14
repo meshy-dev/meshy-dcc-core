@@ -27,7 +27,7 @@ _SEQUENCE_SCRIPT = _SKILL_DIR / "scripts" / "sequence_to_mp4.py"
 _VX_FFMPEG_PROBE_TIMEOUT_SECS = 90
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _vx_ffmpeg_available():
     """Whether ``vx ffmpeg`` can be provisioned and executed on this host."""
     vx = shutil.which("vx")

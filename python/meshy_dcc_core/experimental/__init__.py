@@ -7,6 +7,8 @@ cycle but are intentionally excluded from its ``__all__``.
 
 from __future__ import annotations
 
+from typing import Any
+
 from meshy_dcc_core._exports import _EXPERIMENTAL_LAZY
 from meshy_dcc_core._lazy import lazy_dir
 from meshy_dcc_core._lazy import resolve_lazy_symbol
@@ -14,7 +16,7 @@ from meshy_dcc_core._lazy import resolve_lazy_symbol
 __all__ = sorted(_EXPERIMENTAL_LAZY)
 
 
-def __getattr__(name: str) -> object:
+def __getattr__(name: str) -> Any:
     return resolve_lazy_symbol(name, _EXPERIMENTAL_LAZY, module_name=__name__)
 
 

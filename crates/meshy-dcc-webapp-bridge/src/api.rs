@@ -266,7 +266,7 @@ pub(crate) fn error_response(status: StatusCode, error: WebappError) -> Response
 }
 
 fn rejection(rejection: ImportRejection) -> Response {
-    error_response(rejection.status, rejection.body.into())
+    error_response(rejection.status, (*rejection.body).into())
 }
 
 /// The response while website imports are off.

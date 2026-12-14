@@ -108,7 +108,8 @@ def query_runtime_state(
 
 
 def _normalise_entry(entry: dict[str, Any]) -> dict[str, Any]:
-    metadata = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+    raw_metadata = entry.get("metadata")
+    metadata: dict[str, Any] = raw_metadata if isinstance(raw_metadata, dict) else {}
     sidecar_pid = _parse_int(metadata.get("sidecar_pid"))
     parent_pid = _parse_int(entry.get("pid"))
     runtime_pid = sidecar_pid if sidecar_pid is not None else parent_pid

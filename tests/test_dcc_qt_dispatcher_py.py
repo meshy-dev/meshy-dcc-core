@@ -28,11 +28,11 @@ from __future__ import annotations
 
 # Import built-in modules
 import ast
+from collections.abc import Iterator
 import json
 from pathlib import Path
 import sys
 import types
-from typing import Iterator
 
 # Import third-party modules
 import pytest

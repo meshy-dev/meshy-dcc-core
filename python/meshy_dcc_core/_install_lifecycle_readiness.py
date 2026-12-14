@@ -292,7 +292,8 @@ def probe_sidecar_tool(
             response=parsed,
         )
     if parsed.get("error"):
-        error = parsed.get("error") if isinstance(parsed.get("error"), dict) else {"message": parsed.get("error")}
+        raw_error = parsed.get("error")
+        error: dict[str, Any] = raw_error if isinstance(raw_error, dict) else {"message": raw_error}
         return _probe_result(
             False,
             "probe_failed",
@@ -339,13 +340,15 @@ def probe_sidecar_tool(
 
 
 def _is_retryable_unavailable(result: dict[str, Any]) -> bool:
-    entry = result.get("entry") if isinstance(result.get("entry"), dict) else {}
+    raw_entry = result.get("entry")
+    entry: dict[str, Any] = raw_entry if isinstance(raw_entry, dict) else {}
     failure_stage = result.get("failure_stage") or entry.get("failure_stage")
     if failure_stage not in RETRYABLE_FAILURE_STAGES:
         return False
     scheme = entry.get("host_rpc_scheme") or _uri_scheme(entry.get("host_rpc_uri"))
     if not scheme:
-        selector = result.get("selector") if isinstance(result.get("selector"), dict) else {}
+        raw_selector = result.get("selector")
+        selector: dict[str, Any] = raw_selector if isinstance(raw_selector, dict) else {}
         scheme = _uri_scheme(selector.get("host_rpc"))
     return str(scheme).lower() in RETRYABLE_HOST_RPC_SCHEMES
 

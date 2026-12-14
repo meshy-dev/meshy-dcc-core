@@ -145,7 +145,9 @@ class CdpClient:
 
 def cdp_preset() -> str:
     raw = (
-        os.environ.get("MESHY_DCC_UI_CONTROL_CDP_PRESET") or os.environ.get("MESHY_DCC_UI_CONTROL_CHROME_PRESET") or "reuse"
+        os.environ.get("MESHY_DCC_UI_CONTROL_CDP_PRESET")
+        or os.environ.get("MESHY_DCC_UI_CONTROL_CHROME_PRESET")
+        or "reuse"
     )
     value = raw.strip().lower()
     if value in _REUSE_PRESETS:

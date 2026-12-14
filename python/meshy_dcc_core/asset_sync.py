@@ -125,7 +125,7 @@ def _exclusive_file_lock(path: Path, timeout_seconds: float = 10.0) -> Iterator[
                 if os.name == "nt":
                     import msvcrt
 
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
                 else:
                     import fcntl  # type: ignore[import-not-found]
 
@@ -142,7 +142,7 @@ def _exclusive_file_lock(path: Path, timeout_seconds: float = 10.0) -> Iterator[
             if os.name == "nt":
                 import msvcrt
 
-                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
             else:
                 import fcntl  # type: ignore[import-not-found]
 

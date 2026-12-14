@@ -3,6 +3,7 @@
 # Import built-in modules
 from __future__ import annotations
 
+from collections.abc import Mapping
 from concurrent.futures import FIRST_COMPLETED
 from concurrent.futures import Future
 from concurrent.futures import ThreadPoolExecutor
@@ -16,7 +17,6 @@ import time
 from types import SimpleNamespace
 from typing import Any
 from typing import Callable
-from typing import Mapping
 from unittest.mock import MagicMock
 from unittest.mock import patch
 

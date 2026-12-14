@@ -67,7 +67,9 @@ def _mb(value: int | None) -> float | None:
 def _build_command(args: argparse.Namespace) -> list[str]:
     server_exe = Path(args.server_exe) if args.server_exe else _default_server_exe()
     if server_exe is None:
-        raise SystemExit("meshy-dcc-server binary not found; pass --server-exe or run `vx cargo build -p meshy-dcc-server`")
+        raise SystemExit(
+            "meshy-dcc-server binary not found; pass --server-exe or run `cargo build -p meshy-dcc-server`"
+        )
     return [
         str(server_exe),
         "--app",

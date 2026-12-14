@@ -25,11 +25,11 @@ file carries CR bytes, ``2`` when git cannot answer the query.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from pathlib import Path
 import subprocess
 import sys
 from typing import NamedTuple
-from typing import Sequence
 
 DEFAULT_PATTERNS: tuple[str, ...] = ("*.py",)
 MAX_REPORTED = 25

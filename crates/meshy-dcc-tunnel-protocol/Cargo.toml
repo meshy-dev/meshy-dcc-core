@@ -1,3 +1,4 @@
+# Experimental: zero-config remote access tunnel wire protocol.
 [package]
 name = "meshy-dcc-tunnel-protocol"
 version.workspace = true
@@ -5,7 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Wire protocol shared by meshy-dcc-tunnel-relay (server) and meshy-dcc-tunnel-agent (client). Frame codec + JWT auth claims for the zero-config remote MCP relay (issue #504)."
+description = "Experimental: wire protocol shared by meshy-dcc-tunnel-relay (server) and meshy-dcc-tunnel-agent (client). Frame codec + JWT auth claims for the zero-config remote MCP relay."
 
 [dependencies]
 serde = { workspace = true }

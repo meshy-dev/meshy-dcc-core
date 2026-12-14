@@ -21,7 +21,6 @@ import threading
 import time
 from types import SimpleNamespace
 from typing import Any
-from typing import List
 from typing import Optional
 from unittest.mock import MagicMock
 from unittest.mock import patch

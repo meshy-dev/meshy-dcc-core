@@ -138,7 +138,8 @@ def _check_uv_coverage(scene: dict[str, Any], spec: dict[str, Any]) -> list[Scen
     for mesh in meshes:
         name = str(mesh.get("name", "<unnamed>"))
         try:
-            uv_sets = int(mesh.get("uv_sets", mesh.get("uv_count", 0)))
+            raw_uv = mesh.get("uv_sets", mesh.get("uv_count", 0))
+            uv_sets = int(raw_uv) if raw_uv is not None else 0
         except (TypeError, ValueError):
             uv_sets = 0
         if uv_sets > 0:

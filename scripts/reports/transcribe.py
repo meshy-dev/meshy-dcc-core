@@ -27,7 +27,8 @@ of the reports role.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime
+from datetime import timezone
 import json
 import os
 import re
@@ -84,9 +85,21 @@ PRIVATE_PATTERNS = [
     (re.compile(r"\\\\[^\\\s`'\"]+\\[^\\\s`'\"]+"), "<share>"),
     (re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+"), "<email>"),
     (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"), "<ip>"),
-    (re.compile(r"(?i)\b(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\b|\b(?:[0-9a-f]{1,4}:)+:(?:[0-9a-f]{1,4}:)*[0-9a-f]{1,4}\b"), "<ip>"),
+    (
+        re.compile(
+            r"(?i)\b(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\b"
+            r"|\b(?:[0-9a-f]{1,4}:)+:(?:[0-9a-f]{1,4}:)*[0-9a-f]{1,4}\b"
+        ),
+        "<ip>",
+    ),
     (re.compile(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"), "<id>"),
-    (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|cdnk_[A-Za-z0-9]{16,}|msy_[A-Za-z0-9_-]{16,})"), "<secret>"),
+    (
+        re.compile(
+            r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}"
+            r"|cdnk_[A-Za-z0-9]{16,}|msy_[A-Za-z0-9_-]{16,})"
+        ),
+        "<secret>",
+    ),
 ]
 # A zero-width space after "@" stops every mention, whatever surrounds it.
 MENTION = re.compile(r"@(?=[A-Za-z0-9])")

@@ -121,7 +121,7 @@ class _RecipeSchemaValidator:
             raise ValueError("instance size budget exceeded")
         errors: list[str] = []
         self._nodes = 0
-        self._annotations = {"properties": {}, "items": {}}
+        self._annotations: dict[str, dict[str, set[Any]]] = {"properties": {}, "items": {}}
         self._validate(instance, self.schema, "$", errors, set(), 0)
         return errors
 
@@ -452,6 +452,8 @@ class _RecipeSchemaValidator:
                 raise ValueError("multipleOf is not representable")
             left_sign, left_digits, left_exponent = left.as_tuple()
             right_sign, right_digits, right_exponent = right.as_tuple()
+            if not isinstance(left_exponent, int) or not isinstance(right_exponent, int):
+                raise ValueError("multipleOf is not representable")
             left_coefficient = (-1 if left_sign else 1) * int("".join(map(str, left_digits)) or "0")
             right_coefficient = (-1 if right_sign else 1) * int("".join(map(str, right_digits)) or "0")
             exponent_delta = left_exponent - right_exponent

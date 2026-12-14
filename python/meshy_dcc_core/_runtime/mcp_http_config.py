@@ -13,10 +13,7 @@ def _default_server_version() -> str:
     try:
         from importlib import metadata as importlib_metadata
     except ImportError:
-        try:
-            import importlib_metadata  # type: ignore[import-not-found]
-        except ImportError:
-            return "0.0.0-dev"
+        return "0.0.0-dev"
     try:
         return importlib_metadata.version("meshy-dcc-core")
     except Exception:

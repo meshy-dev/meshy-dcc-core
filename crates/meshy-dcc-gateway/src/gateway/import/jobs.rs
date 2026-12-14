@@ -596,16 +596,18 @@ pub(crate) enum Admission {
     Conflict,
 }
 
+pub(crate) struct ResumePlan {
+    pub(crate) record: JobRecord,
+    pub(crate) target: ImportTarget,
+    pub(crate) staged: StagedAsset,
+}
+
 /// Outcome of a resolution.
 pub(crate) enum Resolution {
     /// Resume the import with the staged files.
-    Resume {
-        record: JobRecord,
-        target: ImportTarget,
-        staged: StagedAsset,
-    },
+    Resume(Box<ResumePlan>),
     /// The job was cancelled; its response.
-    Cancelled(JobStatusResponse),
+    Cancelled(Box<JobStatusResponse>),
 }
 
 /// Why a resolution was refused.
@@ -960,7 +962,7 @@ impl ImportJobStore {
                 removed.extend(job.fail(
                     JobFailure::new("cancelled", "Cancelled by the user").at("awaiting_resolution"),
                 ));
-                return Ok(Resolution::Cancelled(job.to_response()));
+                return Ok(Resolution::Cancelled(Box::new(job.to_response())));
             }
             let details = job.details.clone().unwrap_or(Value::Null);
             let allowed = details
@@ -985,11 +987,11 @@ impl ImportJobStore {
             job.retryable = None;
             job.action_deadline = None;
             job.request.conflict_policy = policy;
-            Ok(Resolution::Resume {
+            Ok(Resolution::Resume(Box::new(ResumePlan {
                 record: job.clone(),
                 target,
                 staged,
-            })
+            })))
         })
     }
 

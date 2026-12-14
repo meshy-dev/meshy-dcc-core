@@ -297,12 +297,15 @@ class DccApiExecutor:
             script = normalize_file_backed_script_execution_params(
                 params,
                 dcc_type=self._dcc_name,
-                instance_id=_optional_string(params, "instance_id", default=self._instance_id),
-                session_id=_optional_string(params, "session_id", default=self._session_id),
-                policy=_optional_string(
-                    params,
-                    "script_materialization_policy",
-                    default=self._script_materialization_policy,
+                instance_id=_optional_string(params, "instance_id", default=self._instance_id) or self._instance_id,
+                session_id=_optional_string(params, "session_id", default=self._session_id) or self._session_id,
+                policy=(
+                    _optional_string(
+                        params,
+                        "script_materialization_policy",
+                        default=self._script_materialization_policy,
+                    )
+                    or self._script_materialization_policy
                 ),
                 trusted_roots=self._trusted_script_roots,
                 materialization_root=params.get("script_materialization_root") or self._script_materialization_root,

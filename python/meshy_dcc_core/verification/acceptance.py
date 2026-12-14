@@ -460,7 +460,9 @@ def _validate_product(product: Any) -> dict[str, Any]:
     out: dict[str, Any] = {
         "identifier": _required_str("product.identifier", product.get("identifier")),
         "entity": _required_str("product.entity", product.get("entity")),
-        "owner_repository": sanitize_evidence_link(product.get("owner_repository")),
+        "owner_repository": sanitize_evidence_link(
+            _required_str("product.owner_repository", product.get("owner_repository"))
+        ),
         "catalog_version": _required_str("product.catalog_version", product.get("catalog_version"), 64),
         "package_version": _required_str("product.package_version", product.get("package_version"), 64),
         "release_tag": _required_str("product.release_tag", product.get("release_tag"), 128),
@@ -765,7 +767,7 @@ def record_from_catalog_entry(
         checked_at = _now_utc()
     identifier = _required_str("name", entry.get("name"))
     entity = _required_str("maintainer", entry.get("maintainer") or entry.get("entity") or "meshy-dcc")
-    owner_repository = sanitize_evidence_link(entry.get("url"))
+    owner_repository = sanitize_evidence_link(_required_str("url", entry.get("url")))
     package_version = _required_str("version", entry.get("version") or "0.0.0", 64)
     install = entry.get("install")
     asset_name: str | None = None

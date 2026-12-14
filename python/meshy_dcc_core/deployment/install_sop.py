@@ -117,7 +117,7 @@ def _contains_control_character(value: str) -> bool:
 
 
 def _semantic_validation_errors(report: Mapping[str, Any]) -> list[str]:
-    errors = []
+    errors: list[str] = []
     truncated = False
 
     def add(code: str, path: str) -> None:

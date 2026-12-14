@@ -1431,6 +1431,26 @@ fn schema_contains_complex_keyword(schema: &Value) -> bool {
     }
 }
 
+fn attach_search_meta(
+    arguments: &mut Value,
+    search_id: Option<&str>,
+    index_generation: Option<&str>,
+) {
+    let Some(search_id) = search_id else {
+        return;
+    };
+    let mut meta = json!({
+        "search_id": search_id,
+        "ranker_version": crate::gateway::search_telemetry::RANKER_VERSION,
+    });
+    if let Some(generation) = index_generation.filter(|value| !value.is_empty()) {
+        meta["index_generation"] = json!(generation);
+    }
+    if let Some(obj) = arguments.as_object_mut() {
+        obj.insert("meta".to_string(), meta);
+    }
+}
+
 #[cfg(test)]
 mod compact_schema_tests {
     use super::*;
@@ -1472,25 +1492,5 @@ mod compact_schema_tests {
         assert!(!compact_schema_has_safety_hints(&schema));
         schema["annotations"]["idempotentHint"] = json!(true);
         assert!(compact_schema_has_safety_hints(&schema));
-    }
-}
-
-fn attach_search_meta(
-    arguments: &mut Value,
-    search_id: Option<&str>,
-    index_generation: Option<&str>,
-) {
-    let Some(search_id) = search_id else {
-        return;
-    };
-    let mut meta = json!({
-        "search_id": search_id,
-        "ranker_version": crate::gateway::search_telemetry::RANKER_VERSION,
-    });
-    if let Some(generation) = index_generation.filter(|value| !value.is_empty()) {
-        meta["index_generation"] = json!(generation);
-    }
-    if let Some(obj) = arguments.as_object_mut() {
-        obj.insert("meta".to_string(), meta);
     }
 }

@@ -123,7 +123,7 @@ def _subscript_string_key(node: ast.Subscript) -> str | None:
     if isinstance(slice_node, ast.Constant) and isinstance(slice_node.value, str):
         return slice_node.value
     if type(slice_node).__name__ == "Str":  # pragma: no cover - Python 3.7 AST
-        return slice_node.s
+        return getattr(slice_node, "s", None)
     return None
 
 

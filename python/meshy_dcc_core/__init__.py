@@ -16,6 +16,8 @@ and remove bundled native artifacts before opting into Rust-backed APIs.
 
 from __future__ import annotations
 
+from typing import Any
+
 from meshy_dcc_core._exports import _LAZY
 from meshy_dcc_core._exports import _OPTIONAL
 from meshy_dcc_core._exports import PUBLIC_EXPORTS as __all__
@@ -33,19 +35,13 @@ def _metadata_value(name: str, default: str) -> str:
     if core is not None:
         return str(getattr(core, name, default))
 
-    try:
-        from importlib import metadata as importlib_metadata
-    except ImportError:
-        try:
-            import importlib_metadata  # type: ignore[import-not-found]
-        except ImportError:
-            return default
+    from importlib import metadata as importlib_metadata
 
     try:
         if name == "__version__":
             return importlib_metadata.version("meshy-dcc-core")
         if name == "__author__":
-            meta = importlib_metadata.metadata("meshy-dcc-core")
+            meta: Any = importlib_metadata.metadata("meshy-dcc-core")
             author = meta.get("Author") or "unknown"
             email = meta.get("Author-email")
             return f"{author} <{email}>" if email else author
@@ -54,7 +50,7 @@ def _metadata_value(name: str, default: str) -> str:
     return default
 
 
-def __getattr__(name: str) -> object:
+def __getattr__(name: str) -> Any:
     """Lazily import public symbols on first access.
 
     This keeps ``import meshy_dcc_core`` import-light: the PyO3 extension is only

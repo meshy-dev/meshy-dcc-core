@@ -35,6 +35,7 @@ import os
 from pathlib import Path
 import tempfile
 import time
+from typing import Any
 
 from meshy_dcc_core import admin_sqlite_lane
 from meshy_dcc_core.env import meshy_dcc_state_root
@@ -308,7 +309,7 @@ def replay_args_from_state(state: PersistedCatalogState) -> dict[str, object]:
     return state.to_json()
 
 
-def replay_persisted(catalog: object, state: PersistedCatalogState, *, policy: str = "skip_on_drift") -> Sequence[str]:
+def replay_persisted(catalog: Any, state: PersistedCatalogState, *, policy: str = "skip_on_drift") -> Sequence[str]:
     """Best-effort Python-level replay shim.
 
     Walks the persisted records and calls ``catalog.load_skill`` for

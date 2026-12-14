@@ -14,16 +14,13 @@ Exit codes:
 """
 
 import argparse
+from collections.abc import Mapping
 import json
 from pathlib import Path
 import sys
 import time
 from typing import Any
-from typing import Dict
-from typing import List
-from typing import Mapping
 from typing import Optional
-from typing import Tuple
 import urllib.error
 import urllib.request
 
@@ -78,7 +75,7 @@ def _do_request(
     body: Optional[Any],
     extra_headers: Optional[Mapping[str, Any]],
     timeout: float,
-) -> Tuple[int, str, Any, Dict[str, str]]:
+) -> tuple[int, str, Any, dict[str, str]]:
     url = base.rstrip("/") + path
     data_bytes: Optional[bytes] = None
     headers = {"Accept": "application/json", "Content-Type": "application/json"}
@@ -155,10 +152,10 @@ def _check_expect_any(
     raw_body: str,
     parsed: Any,
     headers: Mapping[str, str],
-    alternatives: List[Mapping[str, Any]],
+    alternatives: list[Mapping[str, Any]],
 ) -> Optional[str]:
     """Return None if any alternative passes; otherwise aggregate error message."""
-    errs: List[str] = []
+    errs: list[str] = []
     for alt in alternatives:
         err = _check_expect(status, raw_body, parsed, headers, alt)
         if err is None:
@@ -225,13 +222,13 @@ def _run_skip_preflight(
 def run_trace(base_url: str, trace_path: str, dry_run: bool, verbose: bool) -> int:
     """Execute one trace file; return process exit code (0 or 1)."""
     timeout = float(__import__("os").environ.get("VRS_HTTP_TIMEOUT_SECS", "120"))
-    captures: Dict[str, str] = {}
+    captures: dict[str, str] = {}
 
     with Path(trace_path).open(encoding="utf-8") as fh:
         lines = [ln.strip() for ln in fh if ln.strip() and not ln.strip().startswith("#")]
 
-    records: List[Any] = []
-    header: Optional[Dict[str, Any]] = None
+    records: list[Any] = []
+    header: Optional[dict[str, Any]] = None
     for raw_line in lines:
         rec = json.loads(raw_line)
         if isinstance(rec, dict) and "_vrs" in rec:
@@ -327,7 +324,7 @@ def run_trace(base_url: str, trace_path: str, dry_run: bool, verbose: bool) -> i
     return 0
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: Optional[list[str]] = None) -> int:
     """CLI entry point."""
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--base-url", required=True, help="Gateway or per-DCC REST root (e.g. http://127.0.0.1:19765)")

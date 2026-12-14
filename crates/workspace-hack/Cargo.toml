@@ -31,7 +31,7 @@ digest-93f6ce9d446188ac = { package = "digest", version = "0.10.7", features = [
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11.3", features = ["alloc", "mac", "oid"] }
 either = { version = "1.16.0", features = ["use_std"] }
 flate2 = { version = "1.1.9" }
-form_urlencoded = { version = "1.2.2" }
+form_urlencoded = { version = "1.2.3" }
 futures-channel = { version = "0.3.32", features = ["sink"] }
 futures-core = { version = "0.3.32" }
 futures-executor = { version = "0.3.32" }
@@ -41,7 +41,7 @@ futures-util = { version = "0.3.32", features = ["channel", "io", "sink"] }
 generic-array = { version = "0.14.9", default-features = false, features = ["more_lengths", "zeroize"] }
 getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3.4", default-features = false, features = ["std"] }
 getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2.17", default-features = false, features = ["std"] }
-hashbrown = { version = "0.16.1" }
+hashbrown = { version = "0.17.1", default-features = false, features = ["default-hasher", "inline-more"] }
 hyper = { version = "1.10.1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1.20", features = ["client-legacy", "server-auto", "service"] }
 idna = { version = "1.1.0" }
@@ -71,10 +71,10 @@ regex-syntax = { version = "0.8.10" }
 reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "form", "json", "rustls", "stream"] }
 ring = { version = "0.17.14" }
 rustls-pki-types = { version = "1.14.1", features = ["std"] }
-rustls-webpki = { version = "0.103.15", default-features = false, features = ["aws-lc-rs", "ring", "std"] }
+rustls-webpki = { version = "0.103.17", default-features = false, features = ["aws-lc-rs", "ring", "std"] }
 serde = { version = "1.0.228", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1.0.228", features = ["alloc", "rc"] }
-serde_json = { version = "1.0.150", features = ["alloc", "float_roundtrip", "preserve_order", "raw_value"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip", "preserve_order", "raw_value"] }
 sha2 = { version = "0.10.9", features = ["oid"] }
 signature = { version = "2.2.0", default-features = false, features = ["digest", "rand_core", "std"] }
 simd-adler32 = { version = "0.3.9" }
@@ -84,7 +84,7 @@ spin = { version = "0.9.8" }
 subtle = { version = "2.6.1" }
 sync_wrapper = { version = "1.0.2", default-features = false, features = ["futures"] }
 time = { version = "0.3.47", features = ["formatting", "local-offset", "macros", "parsing"] }
-tokio = { version = "1.52.3", features = ["full", "test-util"] }
+tokio = { version = "1.54.2", features = ["full", "test-util"] }
 tokio-stream = { version = "0.1.18", features = ["net", "sync"] }
 tokio-util = { version = "0.7.18", features = ["codec", "io", "rt"] }
 toml_datetime = { version = "1.1.1", features = ["serde"] }
@@ -94,7 +94,7 @@ tracing = { version = "0.1.44", features = ["log"] }
 tracing-core = { version = "0.1.36" }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 typenum = { version = "1.20.1", default-features = false, features = ["const-generics"] }
-url = { version = "2.5.8", features = ["serde"] }
+url = { version = "2.5.9", features = ["serde"] }
 winnow = { version = "1.0.3" }
 zerocopy = { version = "0.8.50", default-features = false, features = ["derive", "simd"] }
 zeroize = { version = "1.9.1", features = ["derive"] }
@@ -117,7 +117,7 @@ digest-93f6ce9d446188ac = { package = "digest", version = "0.10.7", features = [
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11.3", features = ["alloc", "mac", "oid"] }
 either = { version = "1.16.0", features = ["use_std"] }
 flate2 = { version = "1.1.9" }
-form_urlencoded = { version = "1.2.2" }
+form_urlencoded = { version = "1.2.3" }
 futures-channel = { version = "0.3.32", features = ["sink"] }
 futures-core = { version = "0.3.32" }
 futures-executor = { version = "0.3.32" }
@@ -127,7 +127,7 @@ futures-util = { version = "0.3.32", features = ["channel", "io", "sink"] }
 generic-array = { version = "0.14.9", default-features = false, features = ["more_lengths", "zeroize"] }
 getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3.4", default-features = false, features = ["std"] }
 getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2.17", default-features = false, features = ["std"] }
-hashbrown = { version = "0.16.1" }
+hashbrown = { version = "0.17.1", default-features = false, features = ["default-hasher", "inline-more"] }
 hyper = { version = "1.10.1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1.20", features = ["client-legacy", "server-auto", "service"] }
 idna = { version = "1.1.0" }
@@ -159,10 +159,10 @@ regex-syntax = { version = "0.8.10" }
 reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "form", "json", "rustls", "stream"] }
 ring = { version = "0.17.14" }
 rustls-pki-types = { version = "1.14.1", features = ["std"] }
-rustls-webpki = { version = "0.103.15", default-features = false, features = ["aws-lc-rs", "ring", "std"] }
+rustls-webpki = { version = "0.103.17", default-features = false, features = ["aws-lc-rs", "ring", "std"] }
 serde = { version = "1.0.228", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1.0.228", features = ["alloc", "rc"] }
-serde_json = { version = "1.0.150", features = ["alloc", "float_roundtrip", "preserve_order", "raw_value"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip", "preserve_order", "raw_value"] }
 sha2 = { version = "0.10.9", features = ["oid"] }
 signature = { version = "2.2.0", default-features = false, features = ["digest", "rand_core", "std"] }
 simd-adler32 = { version = "0.3.9" }
@@ -173,7 +173,7 @@ subtle = { version = "2.6.1" }
 syn = { version = "2.0.117", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 sync_wrapper = { version = "1.0.2", default-features = false, features = ["futures"] }
 time = { version = "0.3.47", features = ["formatting", "local-offset", "macros", "parsing"] }
-tokio = { version = "1.52.3", features = ["full", "test-util"] }
+tokio = { version = "1.54.2", features = ["full", "test-util"] }
 tokio-stream = { version = "0.1.18", features = ["net", "sync"] }
 tokio-util = { version = "0.7.18", features = ["codec", "io", "rt"] }
 toml_datetime = { version = "1.1.1", features = ["serde"] }
@@ -183,7 +183,7 @@ tracing = { version = "0.1.44", features = ["log"] }
 tracing-core = { version = "0.1.36" }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 typenum = { version = "1.20.1", default-features = false, features = ["const-generics"] }
-url = { version = "2.5.8", features = ["serde"] }
+url = { version = "2.5.9", features = ["serde"] }
 winnow = { version = "1.0.3" }
 zerocopy = { version = "0.8.50", default-features = false, features = ["derive", "simd"] }
 zeroize = { version = "1.9.1", features = ["derive"] }

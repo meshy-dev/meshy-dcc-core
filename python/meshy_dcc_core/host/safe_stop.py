@@ -26,7 +26,7 @@ def serve_safe_stop(handler: SafeStopHandler) -> str:
     """
 
     class _Request(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:  # noqa: N802 - http.server naming
+        def do_POST(self) -> None:
             if not (self.headers.get("Content-Type") or "").startswith("application/json"):
                 status, reply = 415, {"stopping": False, "error": "expected application/json"}
             else:
@@ -34,7 +34,7 @@ def serve_safe_stop(handler: SafeStopHandler) -> str:
                     length = int(self.headers.get("Content-Length") or 0)
                     body = json.loads(self.rfile.read(length) or b"{}")
                     status, reply = handler(body if isinstance(body, dict) else {})
-                except Exception as exc:  # noqa: BLE001 - a bad request must not reach the host
+                except Exception as exc:
                     status, reply = 500, {"stopping": False, "error": str(exc)}
             payload = json.dumps(reply).encode("utf-8")
             self.send_response(status)
@@ -48,7 +48,7 @@ def serve_safe_stop(handler: SafeStopHandler) -> str:
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Request)
     threading.Thread(target=server.serve_forever, name="meshy-dcc-safe-stop", daemon=True).start()
-    return "http://127.0.0.1:{}/safe-stop".format(server.server_address[1])
+    return f"http://127.0.0.1:{server.server_address[1]}/safe-stop"
 
 
 __all__ = ["SafeStopHandler", "serve_safe_stop"]

@@ -17,6 +17,7 @@ the ``job-persist-sqlite`` Cargo feature — detected by trying to set
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 import contextlib
 import json
 from pathlib import Path
@@ -24,7 +25,6 @@ import shutil
 import tempfile
 import time
 from typing import Any
-from typing import Iterator
 import urllib.request
 
 import pytest

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the npm packages: `meshy-dcc` plus one binary package per platform.
+r"""Build the npm packages: `meshy-dcc` plus one binary package per platform.
 
   build_npm_packages.py --version 0.2.0 --out <dir> \\
       [--macos-arm64 <dir with meshy-dcc, meshy-dcc-server>] \\

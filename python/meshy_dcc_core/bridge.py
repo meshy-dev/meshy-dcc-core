@@ -652,7 +652,7 @@ class DccBridge:
     def _handle_response(self, msg: dict) -> None:
         req_id = msg.get("id")
         with self._pending_lock:
-            fut = self._pending.pop(req_id, None)
+            fut = self._pending.pop(req_id, None) if isinstance(req_id, (str, int)) else None
         if fut is None or fut.done():
             logger.warning("Received response for unknown id: %r", req_id)
             return

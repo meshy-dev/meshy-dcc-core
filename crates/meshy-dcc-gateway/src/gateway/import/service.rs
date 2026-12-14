@@ -66,13 +66,16 @@ const FORBIDDEN_IMPORT_KEYS: &[&str] = &[
 #[derive(Debug, Clone)]
 pub struct ImportRejection {
     pub status: StatusCode,
-    pub body: ImportErrorResponse,
+    pub body: Box<ImportErrorResponse>,
 }
 
 impl ImportRejection {
     #[must_use]
     pub fn new(status: StatusCode, body: ImportErrorResponse) -> Self {
-        Self { status, body }
+        Self {
+            status,
+            body: Box::new(body),
+        }
     }
 
     /// `400` with `code`.
@@ -114,7 +117,7 @@ pub enum ResolveOutcome {
     /// The import resumed (`202`).
     Resumed(ImportAcceptedResponse),
     /// The job was cancelled (`200` with the job).
-    Cancelled(JobStatusResponse),
+    Cancelled(Box<JobStatusResponse>),
 }
 
 /// How long a request a link's confirmation handed to a page counts as an
@@ -621,14 +624,14 @@ impl ImportService {
         };
         match self.jobs.resolve(job_id, policy, cancel) {
             Ok(Resolution::Cancelled(job)) => Ok(ResolveOutcome::Cancelled(job)),
-            Ok(Resolution::Resume {
-                record,
-                target,
-                staged,
-            }) => {
-                let accepted = record.accepted();
-                self.context()
-                    .spawn_resume(record.job_id.clone(), target, record, staged);
+            Ok(Resolution::Resume(plan)) => {
+                let accepted = plan.record.accepted();
+                self.context().spawn_resume(
+                    plan.record.job_id.clone(),
+                    plan.target,
+                    plan.record,
+                    plan.staged,
+                );
                 Ok(ResolveOutcome::Resumed(accepted))
             }
             Err(ResolveRefusal::NotFound) => Err(ImportRejection::job_not_found(job_id)),

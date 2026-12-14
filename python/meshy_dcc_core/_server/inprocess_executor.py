@@ -593,6 +593,7 @@ class HostExecutionBridge:
             )
 
         try:
+            assert self.sandbox_context is not None
             result = self.sandbox_context.execute_with_handler(
                 action_name,
                 params_json,
@@ -734,7 +735,7 @@ def _ensure_script_package(script_dir: Path, package_owner: str | None = None) -
             sys.modules[package_name] = package
         elif location not in tuple(getattr(package, "__path__", ())):
             raise ImportError(f"Private skill package collision for {location}")
-        package.__meshy_dcc_script_dir__ = location
+        package.__meshy_dcc_script_dir__ = location  # type: ignore[attr-defined]
     return package_name
 
 
@@ -784,6 +785,8 @@ def _stash_legacy_modules(package_name: str, script_dir: str, before: set[str]) 
         if name.startswith(f"{package_name}."):
             continue
         module = sys.modules.get(name)
+        if module is None:
+            continue
         module_file = getattr(module, "__file__", None)
         if not module_file:
             continue

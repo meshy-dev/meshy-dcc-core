@@ -151,7 +151,7 @@ class StandaloneHost:
         while not self._stop_event.is_set():
             # mypy: BlockingDispatcher.tick_blocking exists by
             # virtue of the `_use_blocking` feature flag we set in __init__.
-            dispatcher.tick_blocking(max_jobs, timeout_ms)  # type: ignore[attr-defined]
+            dispatcher.tick_blocking(max_jobs, timeout_ms)  # type: ignore[union-attr]
 
     def _run_polling(self) -> None:
         """Fallback loop for ``QueueDispatcher`` — poll + sleep."""

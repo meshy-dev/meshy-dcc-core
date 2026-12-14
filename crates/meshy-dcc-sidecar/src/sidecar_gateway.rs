@@ -280,6 +280,32 @@ fn readyz_body_is_healthy(body: &[u8]) -> bool {
         == Some(true)
 }
 
+fn apply_election_outcome(state: &mut FailoverHandles, outcome: ElectionOutcome) {
+    abort_failover_handles(state);
+    state.is_gateway = outcome.is_gateway;
+    state.gateway_abort = outcome.gateway_abort;
+    state.challenger_abort = outcome.challenger_abort;
+    state.gateway_supervisor = outcome.gateway_supervisor;
+    state.gateway_thread = outcome.gateway_thread;
+    state.sentinel_key = outcome.sentinel_key;
+}
+
+fn abort_failover_handles(state: &mut FailoverHandles) {
+    if let Some(abort) = state.gateway_abort.take() {
+        abort.abort();
+    }
+    if let Some(abort) = state.challenger_abort.take() {
+        abort.abort();
+    }
+    if let Some(handle) = state.gateway_supervisor.take() {
+        handle.abort();
+    }
+    if let Some(handle) = state.gateway_thread.take() {
+        drop(handle);
+    }
+    state.sentinel_key = None;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,30 +619,4 @@ mod tests {
             registry.deregister_async(key).await.unwrap();
         }
     }
-}
-
-fn apply_election_outcome(state: &mut FailoverHandles, outcome: ElectionOutcome) {
-    abort_failover_handles(state);
-    state.is_gateway = outcome.is_gateway;
-    state.gateway_abort = outcome.gateway_abort;
-    state.challenger_abort = outcome.challenger_abort;
-    state.gateway_supervisor = outcome.gateway_supervisor;
-    state.gateway_thread = outcome.gateway_thread;
-    state.sentinel_key = outcome.sentinel_key;
-}
-
-fn abort_failover_handles(state: &mut FailoverHandles) {
-    if let Some(abort) = state.gateway_abort.take() {
-        abort.abort();
-    }
-    if let Some(abort) = state.challenger_abort.take() {
-        abort.abort();
-    }
-    if let Some(handle) = state.gateway_supervisor.take() {
-        handle.abort();
-    }
-    if let Some(handle) = state.gateway_thread.take() {
-        drop(handle);
-    }
-    state.sentinel_key = None;
 }

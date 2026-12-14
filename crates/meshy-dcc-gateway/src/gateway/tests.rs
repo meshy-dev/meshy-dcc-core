@@ -808,9 +808,8 @@ async fn test_challenger_recovers_live_but_service_dead_port_holder() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(
+    assert!(
         gateway_initialize_version(port).await.is_ok(),
-        true,
         "the promoted challenger must answer on the recovered port"
     );
 

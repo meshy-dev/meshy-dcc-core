@@ -1,9 +1,9 @@
 """The release gate must load the native extension from the produced wheel."""
 
-import importlib.util
 import base64
 import csv
 import hashlib
+import importlib.util
 import io
 import os
 from pathlib import Path
@@ -11,7 +11,6 @@ import subprocess
 import tempfile
 import unittest
 import zipfile
-
 
 spec = importlib.util.spec_from_file_location(
     "scrub_artifacts", Path(__file__).resolve().parents[1] / "scripts/release/scrub_artifacts.py"
