@@ -35,6 +35,7 @@ pub async fn handle_v1_instances_register(
     };
     match outcome {
         Ok(outcome) => {
+            gs.readiness_cache.evict(outcome.entry.instance_id);
             broadcast_resource_list_changed(&gs);
             registration_ok_response(outcome, "registered")
         }
@@ -66,6 +67,7 @@ pub async fn handle_v1_instances_deregister(
     };
     match removed {
         Ok(Some(entry)) => {
+            gs.readiness_cache.evict(entry.instance_id);
             remove_instance_with_status(&gs.capability_index, entry.instance_id, "exited");
             broadcast_resource_list_changed(&gs);
             Json(json!({

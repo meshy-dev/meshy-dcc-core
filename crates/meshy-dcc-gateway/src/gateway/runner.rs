@@ -932,10 +932,11 @@ impl GatewayRunner {
                 // terminated.
                 failed_bind_attempts += 1;
                 if failed_bind_attempts >= RECOVERY_BIND_ATTEMPTS
-                    && probe_resident_gateway_health(
+                    && probe_resident_gateway_health_with_client(
+                        &yield_client,
                         &host,
                         port,
-                        Duration::from_secs(poll_interval_secs.clamp(1, 5)),
+                        yield_timeout,
                     )
                     .await
                         == ResidentGatewayHealth::Unhealthy
@@ -1083,13 +1084,22 @@ pub(crate) async fn probe_resident_gateway_health(
     port: u16,
     timeout: Duration,
 ) -> ResidentGatewayHealth {
-    let readiness_url = format!("http://{host}:{port}/v1/readyz");
     let client = meshy_dcc_gateway_ensure::local_client_builder()
         .connect_timeout(timeout)
         .timeout(timeout)
         .build()
         .unwrap_or_else(|_| meshy_dcc_gateway_ensure::local_client());
-    match client.get(&readiness_url).send().await {
+    probe_resident_gateway_health_with_client(&client, host, port, timeout).await
+}
+
+async fn probe_resident_gateway_health_with_client(
+    client: &reqwest::Client,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> ResidentGatewayHealth {
+    let readiness_url = format!("http://{host}:{port}/v1/readyz");
+    match client.get(&readiness_url).timeout(timeout).send().await {
         Ok(resp) if resp.status() == reqwest::StatusCode::OK => {
             let status = resp.status();
             match resp.bytes().await {
@@ -1107,7 +1117,7 @@ pub(crate) async fn probe_resident_gateway_health(
         Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
             // Pre-readiness gateways only expose /health.
             let health_url = format!("http://{host}:{port}/health");
-            match client.get(&health_url).send().await {
+            match client.get(&health_url).timeout(timeout).send().await {
                 // Keep the legacy fallback as strict as the application
                 // readiness probe: only an explicit 200 response proves the
                 // resident gateway is ready.  Other 2xx responses (for

@@ -48,6 +48,8 @@ fn test_gateway_state_with_own_and_unknown(
         own_host: own_host.to_string(),
         own_port,
         http_client: reqwest::Client::new(),
+        no_redirect_http_client: crate::gateway::state::default_no_redirect_http_client(),
+        readiness_cache: Arc::new(crate::gateway::state::ReadinessCache::default()),
         yield_tx: Arc::new(yield_tx),
         events_tx: Arc::new(events_tx),
         protocol_version: Arc::new(RwLock::new(None)),

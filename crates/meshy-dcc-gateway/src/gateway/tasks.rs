@@ -504,6 +504,8 @@ pub(crate) async fn start_gateway_tasks(
     // connection pooling is shared across all consumers.
     // A 30-second timeout is appropriate for regular request/response calls.
     let http_client = build_backend_http_client()?;
+    let no_redirect_http_client = crate::gateway::state::build_no_redirect_http_client()?;
+    let readiness_cache = Arc::new(crate::gateway::state::ReadinessCache::default());
     let gateway_limits = crate::gateway::resilience::GatewayLimits::from_env();
     let ingress = Arc::new(crate::gateway::http_limits::GatewayIngressState::new(
         gateway_limits.clone(),
@@ -1030,6 +1032,8 @@ pub(crate) async fn start_gateway_tasks(
         own_host: own_host.clone(),
         own_port,
         http_client: http_client.clone(),
+        no_redirect_http_client,
+        readiness_cache: readiness_cache.clone(),
         yield_tx: yield_tx.clone(),
         events_tx,
         protocol_version: Arc::new(RwLock::new(None)),
@@ -1317,6 +1321,7 @@ pub(crate) async fn start_gateway_tasks(
         own_port,
         health_check_interval_secs,
         health_check_failures,
+        readiness_cache,
         #[cfg(feature = "prometheus")]
         metrics: gateway_metrics.clone(),
     };

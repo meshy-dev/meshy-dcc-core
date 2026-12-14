@@ -39,8 +39,9 @@ use crate::gateway::http_registration::{
 
 use super::admin::trace::AgentContext;
 use super::backend_client::{
-    BackendJsonRpcCallRequest, ForwardToolsCallRequest, call_backend_with_structured_error,
-    forward_tools_call_with_structured_error, try_describe_tool,
+    BackendJsonRpcCallRequest, ForwardToolsCallRequest,
+    call_backend_with_structured_error_and_readiness, forward_tools_call_with_structured_error,
+    try_describe_tool,
 };
 use super::capability::{
     CapabilityIndex, CapabilityRecord, IndexSnapshot, RANKER_VERSION, RefreshReason, SearchHit,
@@ -811,16 +812,19 @@ pub async fn call_service(
         meta_with_agent_context(meta, agent_context),
         host_ms,
     );
+    let needs_readiness_check = !is_backend_job_tool(&record.backend_tool);
     let call_result = if is_backend_job_tool(&record.backend_tool)
         || (entry_uses_sidecar_dispatch(&entry) && !use_discovery_dispatch)
     {
+        let require_ready =
+            needs_readiness_check && !gs.readiness_cache.is_fresh(entry.instance_id, &url);
         // MCP metadata belongs beside arguments, never inside tool kwargs.
         let params = json!({
             "name": &record.callable_id,
             "arguments": arguments,
             "_meta": forwarded_meta,
         });
-        call_backend_with_structured_error(
+        call_backend_with_structured_error_and_readiness(
             &gs.http_client,
             &gs.resilience,
             &url,
@@ -828,7 +832,7 @@ pub async fn call_service(
                 method: "tools/call",
                 params: Some(params),
                 request_id: Some(request_id.clone()),
-                require_ready: !is_backend_job_tool(&record.backend_tool),
+                require_ready,
                 trace_context,
                 traffic_capture: Some(&gs.traffic_capture),
                 timeout,
@@ -851,14 +855,20 @@ pub async fn call_service(
             },
         )
         .await
+        .map(|result| (result, None))
     };
 
     match call_result {
-        Ok(mut result) => {
+        Ok((mut result, readiness_verified_at)) => {
+            if let Some(verified_at) = readiness_verified_at {
+                gs.readiness_cache
+                    .mark_ready_at(entry.instance_id, &url, verified_at);
+            }
             inject_call_instance_meta(&mut result, &entry);
             Ok(result)
         }
         Err(failure) => {
+            gs.readiness_cache.evict(entry.instance_id);
             let e = failure.message;
             let backend_body = failure.body;
             let kind = backend_failure_kind(&e, backend_body.as_ref(), failure.timed_out);
@@ -1398,6 +1408,7 @@ async fn remove_missing_capability_instances(
             None => Some("exited".to_string()),
         };
         if let Some(previous_status) = previous_status {
+            gs.readiness_cache.evict(instance_id);
             super::capability::remove_instance_with_status(
                 &gs.capability_index,
                 instance_id,

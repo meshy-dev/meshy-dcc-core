@@ -105,10 +105,7 @@ async fn collect_job_persistence_health(
     let timeout = gateway
         .backend_timeout
         .min(std::time::Duration::from_secs(2));
-    let probe_client = meshy_dcc_gateway_ensure::local_client_builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap_or_else(|_| gateway.http_client.clone());
+    let probe_client = &gateway.no_redirect_http_client;
     let reports = join_all(entries.iter().filter(|entry| entry.port != 0).map(|entry| {
         let client = probe_client.clone();
         let url = health_probe_url(entry);
@@ -485,45 +482,50 @@ pub async fn handle_admin_reliability(State(s): State<AdminState>) -> impl IntoR
             .as_millis() as i64
             - 86_400_000; // 24 hours
 
-        // Count sessions that ended abnormally in the last 24h
-        let all_sessions = reader.list_sessions(10_000, None, None);
-        let crashes = all_sessions
-            .iter()
-            .filter(|row| {
-                let status = row.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                let ended = row.get("ended_at_ms").and_then(|v| v.as_i64()).unwrap_or(0);
-                (status == "crashed" || status == "gpu_crashed" || status == "disconnected")
-                    && ended >= since_ms
-            })
-            .count();
-
-        // Count session_events with event_type = 'reconnect' in the last 24h
-        let reconnects = all_sessions
-            .iter()
-            .filter(|row| {
-                let session_id = row.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
-                let events = reader.list_session_events(session_id, 1000);
-                events.iter().any(|ev| {
-                    let event_type = ev.get("event_type").and_then(|v| v.as_str()).unwrap_or("");
-                    let created = ev
-                        .get("created_at_ms")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    event_type == "reconnect" && created >= since_ms
+        tokio::task::spawn_blocking(move || {
+            // Count sessions that ended abnormally in the last 24h
+            let all_sessions = reader.list_sessions(10_000, None, None);
+            let crashes = all_sessions
+                .iter()
+                .filter(|row| {
+                    let status = row.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                    let ended = row.get("ended_at_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+                    (status == "crashed" || status == "gpu_crashed" || status == "disconnected")
+                        && ended >= since_ms
                 })
-            })
-            .count();
+                .count();
 
-        // Active sessions now (recoveries)
-        let recoveries = all_sessions
-            .iter()
-            .filter(|row| {
-                let status = row.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                status == "active"
-            })
-            .count();
+            // Count session_events with event_type = 'reconnect' in the last 24h
+            let reconnects = all_sessions
+                .iter()
+                .filter(|row| {
+                    let session_id = row.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let events = reader.list_session_events(session_id, 1000);
+                    events.iter().any(|ev| {
+                        let event_type =
+                            ev.get("event_type").and_then(|v| v.as_str()).unwrap_or("");
+                        let created = ev
+                            .get("created_at_ms")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        event_type == "reconnect" && created >= since_ms
+                    })
+                })
+                .count();
 
-        (crashes as i64, reconnects as i64, recoveries as i64)
+            // Active sessions now (recoveries)
+            let recoveries = all_sessions
+                .iter()
+                .filter(|row| {
+                    let status = row.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                    status == "active"
+                })
+                .count();
+
+            (crashes as i64, reconnects as i64, recoveries as i64)
+        })
+        .await
+        .unwrap_or((0, 0, 0))
     } else {
         (0, 0, 0)
     };

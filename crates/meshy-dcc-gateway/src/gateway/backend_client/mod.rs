@@ -44,6 +44,8 @@ pub(crate) use probe::{
 #[allow(unused_imports)]
 pub(crate) use urls::{health_url_from_mcp_url, readyz_url_from_mcp_url, rest_base_from_mcp_url};
 
+#[cfg(test)]
+pub(crate) use ops::call_backend_with_structured_error;
 pub use ops::{
     BackendJsonRpcCallRequest, ForwardToolsCallRequest, UnloadedCapabilityHint, call_backend,
     call_backend_with_observability, fetch_prompts, fetch_resources, fetch_tools,
@@ -51,7 +53,7 @@ pub use ops::{
     try_fetch_prompts, try_fetch_resources, try_fetch_tools,
 };
 pub(crate) use ops::{
-    call_backend_with_structured_error, forward_tools_call_with_structured_error,
+    call_backend_with_structured_error_and_readiness, forward_tools_call_with_structured_error,
 };
 
 #[cfg(test)]

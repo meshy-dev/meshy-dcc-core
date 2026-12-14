@@ -316,12 +316,11 @@ pub async fn handle_skill_library(State(s): State<AdminState>) -> Response {
         .map(|(_, dcc_type, _)| dcc_type.clone())
         .filter(|dcc_type| !dcc_type.starts_with("__"))
         .collect();
-    let custom = s
-        .admin_sqlite_lane
-        .as_ref()
-        .map(|lane| lane.reader().list_custom_skill_paths())
-        .unwrap_or_default();
+    let reader = s.admin_sqlite_lane.as_ref().map(|lane| lane.reader());
     let payload = tokio::task::spawn_blocking(move || {
+        let custom = reader
+            .map(|r| r.list_custom_skill_paths())
+            .unwrap_or_default();
         let folders = user_folders(&open, custom);
         library_payload(per_instance, &folders, &marketplace_skills())
     })

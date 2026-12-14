@@ -116,7 +116,7 @@ pub async fn handle_recording_review(
             "A bounded x-meshy-dcc-agent-session-id header is required.",
         );
     };
-    match state.recording_for_caller(&session_id, &recording_id) {
+    match state.recording_for_caller(&session_id, &recording_id).await {
         Some(draft) => (StatusCode::OK, Json(json!(draft))).into_response(),
         None => error_response(
             StatusCode::NOT_FOUND,
@@ -139,7 +139,10 @@ pub async fn handle_recording_review_body(
             "A bounded x-meshy-dcc-agent-session-id header is required.",
         );
     };
-    match state.recording_for_caller(&session_id, &body.recording_id) {
+    match state
+        .recording_for_caller(&session_id, &body.recording_id)
+        .await
+    {
         Some(draft) => (StatusCode::OK, Json(json!(draft))).into_response(),
         None => error_response(
             StatusCode::NOT_FOUND,
@@ -169,7 +172,10 @@ pub async fn handle_recording_compile(
             "Review the stopped recording and set reviewed=true before compilation.",
         );
     }
-    let Some(draft) = state.recording_for_caller(&session_id, &body.recording_id) else {
+    let Some(draft) = state
+        .recording_for_caller(&session_id, &body.recording_id)
+        .await
+    else {
         return error_response(
             StatusCode::NOT_FOUND,
             "recording_not_found",

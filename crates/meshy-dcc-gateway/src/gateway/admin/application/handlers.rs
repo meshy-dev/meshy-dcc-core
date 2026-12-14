@@ -442,11 +442,14 @@ pub async fn handle_admin_deregistered(
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(100)
         .clamp(1, 100);
-    let rows = s
-        .admin_sqlite_lane
-        .as_ref()
-        .map(|lane| lane.reader().list_deregistered_instances(limit))
-        .unwrap_or_default();
+    let rows = if let Some(lane) = &s.admin_sqlite_lane {
+        let reader = lane.reader();
+        tokio::task::spawn_blocking(move || reader.list_deregistered_instances(limit))
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     Json(json!({
         "total": rows.len(),
@@ -758,7 +761,11 @@ pub async fn handle_admin_calls(
     let mut by_rid: HashMap<String, Value> = HashMap::new();
     if let Some(ref lane) = s.admin_sqlite_lane {
         let r = lane.reader();
-        for rec in r.list_audits_recent(limit.saturating_mul(4).max(500)) {
+        let fetch_limit = limit.saturating_mul(4).max(500);
+        let persisted = tokio::task::spawn_blocking(move || r.list_audits_recent(fetch_limit))
+            .await
+            .unwrap_or_default();
+        for rec in persisted {
             by_rid.insert(
                 rec.request_id.clone(),
                 admin_audit_row_json(&rec, links.clone()),
@@ -1098,7 +1105,7 @@ pub async fn handle_admin_stats(
                 obj.insert("p95_ms".to_string(), json!(stats.latency_ms.p95_ms));
                 obj.insert(
                     "governance".to_string(),
-                    super::governance::build_governance_stats(&s),
+                    super::governance::build_governance_stats(&s).await,
                 );
                 obj.insert(
                     "avg_tokens_per_call".to_string(),
@@ -1135,7 +1142,7 @@ pub async fn handle_admin_stats(
             "payload_token_estimator": TOKEN_ESTIMATOR,
             "payload_token_usage": meshy_dcc_gateway_admin::PayloadTokenUsageStats::empty(0),
             "token_usage": meshy_dcc_gateway_admin::TokenUsageStats::default(),
-            "governance": super::governance::build_governance_stats(&s),
+            "governance": super::governance::build_governance_stats(&s).await,
             });
             debug_response(&headers, &params, StatusCode::OK, root.clone(), Some(root))
         }

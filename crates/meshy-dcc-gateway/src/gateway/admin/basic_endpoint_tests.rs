@@ -47,6 +47,8 @@ mod endpoint_contracts {
             own_host: "127.0.0.1".into(),
             own_port: 19765,
             http_client: reqwest::Client::new(),
+            no_redirect_http_client: crate::gateway::state::default_no_redirect_http_client(),
+            readiness_cache: Arc::new(crate::gateway::state::ReadinessCache::default()),
             yield_tx: Arc::new(yield_tx),
             events_tx: Arc::new(events_tx),
             protocol_version: Arc::new(RwLock::new(None)),
@@ -953,10 +955,7 @@ mod endpoint_contracts {
         assert_eq!(body["status"], "staged");
         assert_eq!(body["target_version"], "99.0.0");
         let args = std::fs::read_to_string(&args_file).unwrap();
-        assert!(
-            args.ends_with("update apply --yes --no-restart"),
-            "{args}"
-        );
+        assert!(args.ends_with("update apply --yes --no-restart"), "{args}");
         assert!(args.contains("--base-url http://127.0.0.1:"), "{args}");
 
         std::fs::write(&fail_file, "").unwrap();

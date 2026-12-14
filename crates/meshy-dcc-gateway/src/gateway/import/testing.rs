@@ -256,6 +256,8 @@ pub fn gateway_state(registry_dir: &Path) -> GatewayState {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("test http client"),
+        no_redirect_http_client: crate::gateway::state::default_no_redirect_http_client(),
+        readiness_cache: Arc::new(crate::gateway::state::ReadinessCache::default()),
         yield_tx: Arc::new(yield_tx),
         events_tx: Arc::new(events_tx),
         protocol_version: Arc::new(RwLock::new(None)),

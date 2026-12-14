@@ -13,13 +13,10 @@
 //! 1 500-line production Rust limit enforced by
 //! `.github/workflows/check-file-size.yml`.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::domain::error::DbError;
 use crate::domain::feedback_finding::{FeedbackFindingInsert, FeedbackFindingRow};
-
-const FEEDBACK_FINDING_COLUMNS: &str = "id, repo, fingerprint, issues_url, route_rationale, dcc_type, \
-    phase, severity, first_seen_ms, last_seen_ms, occurrence_count, report_json";
 
 fn row_to_feedback_finding(row: &rusqlite::Row<'_>) -> rusqlite::Result<FeedbackFindingRow> {
     Ok(FeedbackFindingRow {
@@ -96,32 +93,45 @@ pub(super) fn select_feedback_finding(
     repo: &str,
     fingerprint: &str,
 ) -> Result<FeedbackFindingRow, DbError> {
-    conn.query_row(
-        &format!(
-            "SELECT {FEEDBACK_FINDING_COLUMNS} FROM feedback_findings \
-             WHERE repo = ?1 AND fingerprint = ?2"
-        ),
-        params![repo, fingerprint],
-        row_to_feedback_finding,
-    )
-    .map_err(|error| DbError::Backend(error.to_string()))
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT id, repo, fingerprint, issues_url, route_rationale, dcc_type, \
+             phase, severity, first_seen_ms, last_seen_ms, occurrence_count, report_json \
+             FROM feedback_findings WHERE repo = ?1 AND fingerprint = ?2",
+        )
+        .map_err(|error| DbError::Backend(error.to_string()))?;
+    stmt.query_row(params![repo, fingerprint], row_to_feedback_finding)
+        .map_err(|error| DbError::Backend(error.to_string()))
+}
+
+/// Optional read-only lookup by `(repo, fingerprint)` preserving SQLite errors
+/// so the connection pool can distinguish "not found" from broken connections.
+pub(super) fn select_feedback_finding_opt(
+    conn: &Connection,
+    repo: &str,
+    fingerprint: &str,
+) -> rusqlite::Result<Option<FeedbackFindingRow>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, repo, fingerprint, issues_url, route_rationale, dcc_type, \
+         phase, severity, first_seen_ms, last_seen_ms, occurrence_count, report_json \
+         FROM feedback_findings WHERE repo = ?1 AND fingerprint = ?2",
+    )?;
+    stmt.query_row(params![repo, fingerprint], row_to_feedback_finding)
+        .optional()
 }
 
 /// Most recently seen reports, newest first, bounded by `limit`.
-pub(super) fn list_feedback_findings(conn: &Connection, limit: usize) -> Vec<FeedbackFindingRow> {
-    let mut stmt = match conn.prepare_cached(
+pub(super) fn list_feedback_findings(
+    conn: &Connection,
+    limit: usize,
+) -> rusqlite::Result<Vec<FeedbackFindingRow>> {
+    let mut stmt = conn.prepare_cached(
         "SELECT id, repo, fingerprint, issues_url, route_rationale, dcc_type, phase, severity, \
          first_seen_ms, last_seen_ms, occurrence_count, report_json \
          FROM feedback_findings ORDER BY last_seen_ms DESC LIMIT ?1",
-    ) {
-        Ok(s) => s,
-        Err(_) => return Vec::new(),
-    };
-    let rows = stmt.query_map(params![limit as i64], row_to_feedback_finding);
-    let Ok(rows) = rows else {
-        return Vec::new();
-    };
-    rows.filter_map(|r| r.ok()).collect()
+    )?;
+    let rows = stmt.query_map(params![limit as i64], row_to_feedback_finding)?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
 }
 
 #[cfg(all(test, feature = "gateway-admin-sqlite"))]

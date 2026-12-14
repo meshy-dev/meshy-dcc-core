@@ -22,18 +22,18 @@ pub async fn build_governance_payload(state: &AdminState, limit: usize) -> Value
         serde_json::to_value(&traffic_capture)
             .expect("gateway traffic governance snapshot must serialize"),
         governance_middleware_state(&middleware),
-        collect_recent_audits(state, limit),
+        collect_recent_audits(state, limit).await,
         capture_decisions,
         limit,
     )
 }
 
 /// Compact governance counters that can be embedded in `/admin/api/stats`.
-pub fn build_governance_stats(state: &AdminState) -> Value {
+pub async fn build_governance_stats(state: &AdminState) -> Value {
     let middleware = state.gateway.middleware_chain.governance_snapshot();
     let traffic_capture = state.gateway.traffic_capture.governance_snapshot();
     governance_stats(
-        collect_recent_audits(state, 1_000),
+        collect_recent_audits(state, 1_000).await,
         governance_capture_decisions(&traffic_capture),
         &governance_middleware_state(&middleware),
         1_000,
@@ -59,13 +59,15 @@ fn policy_snapshot(policy: &crate::gateway::GatewayPolicy) -> Value {
     })
 }
 
-fn collect_recent_audits(state: &AdminState, limit: usize) -> Vec<AdminAuditRecord> {
+async fn collect_recent_audits(state: &AdminState, limit: usize) -> Vec<AdminAuditRecord> {
     let mut rows = BTreeMap::<String, AdminAuditRecord>::new();
     if let Some(lane) = &state.admin_sqlite_lane {
-        for row in lane
-            .reader()
-            .list_audits_recent(limit.saturating_mul(2).max(200))
-        {
+        let reader = lane.reader();
+        let fetch_limit = limit.saturating_mul(2).max(200);
+        let persisted = tokio::task::spawn_blocking(move || reader.list_audits_recent(fetch_limit))
+            .await
+            .unwrap_or_default();
+        for row in persisted {
             rows.insert(row.request_id.clone(), row);
         }
     }

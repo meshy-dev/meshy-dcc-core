@@ -185,8 +185,19 @@ pub(crate) async fn call_backend_with_structured_error(
     client: &reqwest::Client,
     resilience: &GatewayResilienceState,
     mcp_url: &str,
-    mut request: BackendJsonRpcCallRequest<'_>,
+    request: BackendJsonRpcCallRequest<'_>,
 ) -> Result<Value, BackendForwardError> {
+    call_backend_with_structured_error_and_readiness(client, resilience, mcp_url, request)
+        .await
+        .map(|(result, _)| result)
+}
+
+pub(crate) async fn call_backend_with_structured_error_and_readiness(
+    client: &reqwest::Client,
+    resilience: &GatewayResilienceState,
+    mcp_url: &str,
+    mut request: BackendJsonRpcCallRequest<'_>,
+) -> Result<(Value, Option<std::time::Instant>), BackendForwardError> {
     let started = std::time::Instant::now();
     let body = json!({
         "kind": "not-applied",
@@ -197,6 +208,7 @@ pub(crate) async fn call_backend_with_structured_error(
         timed_out: false,
         body: Some(body),
     };
+    let mut readiness_verified_at = None;
     if request.require_ready {
         match tokio::time::timeout(
             request.timeout,
@@ -205,7 +217,9 @@ pub(crate) async fn call_backend_with_structured_error(
         .await
         .map_err(|_| not_applied.clone())?
         {
-            ProbeOutcome::Ready => {}
+            ProbeOutcome::Ready => {
+                readiness_verified_at = Some(std::time::Instant::now());
+            }
             ProbeOutcome::Booting => {
                 return Err(BackendCallError::Booting {
                     mcp_url: mcp_url.to_string(),
@@ -286,7 +300,7 @@ pub(crate) async fn call_backend_with_structured_error(
                     result.clone(),
                 );
             }
-            Ok(result)
+            Ok((result, readiness_verified_at))
         }
         Err(err) => {
             if let Some(capture) = request.traffic_capture {
