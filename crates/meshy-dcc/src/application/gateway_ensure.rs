@@ -68,7 +68,7 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
             .await
             .is_none()
     {
-        server_update::note_previous_registry_gateway(args);
+        server_update::note_previous_registry_gateway(args, replacement_executable);
         return Ok(ensure_result(
             args,
             true,
@@ -87,7 +87,7 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
             if ensure::gateway_health_ok(&args.host, args.port).await
                 && !server_update::restart_left_behind_gateway(args, replacement_executable).await?
             {
-                server_update::note_previous_registry_gateway(args);
+                server_update::note_previous_registry_gateway(args, replacement_executable);
                 return Ok(ensure_result(
                     args,
                     true,

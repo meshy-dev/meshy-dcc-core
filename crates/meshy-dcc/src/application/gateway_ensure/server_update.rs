@@ -124,17 +124,63 @@ pub(super) async fn restart_left_behind_gateway(
 /// not say that it reads the user registry too, so hosts registered in
 /// `args.registry_dir` stay out of its list until it restarts. It keeps
 /// running; restarting it is the user's call.
-pub(super) fn note_previous_registry_gateway(args: &EnsureGatewayArgs) {
+pub(super) fn note_previous_registry_gateway(
+    args: &EnsureGatewayArgs,
+    replacement: Option<&GatewayExecutable>,
+) {
     let Some(previous) = previous_registry(&args.registry_dir) else {
         return;
     };
     let Some(pid) = previous_registry_gateway(args, &previous) else {
         return;
     };
-    let (notice, message) = previous_registry_notice(pid, &previous);
+    let command = registry_restart_command(
+        &args.host,
+        args.port,
+        replacement.map(|exe| exe.path.as_path()),
+    );
+    let (notice, message) = previous_registry_notice(pid, &previous, command.as_deref());
     if NOTICE.set(notice).is_ok() {
         eprintln!("info: {message}");
     }
+}
+
+// Reuse the discovery result. A read-only command must not launch a candidate
+// to probe it, and a client-only executable cannot replace the gateway itself.
+fn registry_restart_command(host: &str, port: u16, replacement: Option<&Path>) -> Option<String> {
+    if cfg!(feature = "gateway") {
+        return Some(RESTART_COMMAND.to_owned());
+    }
+    let server = replacement?;
+    let cli = crate::application::current_exe::current_exe().ok()?;
+    let metadata = server.metadata().ok()?;
+    if !metadata.is_file() || server == cli {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let client = cli.metadata().ok()?;
+        if metadata.mode() & 0o111 == 0
+            || (client.dev(), client.ino()) == (metadata.dev(), metadata.ino())
+        {
+            return None;
+        }
+    }
+    // Use the actual client and endpoint even when the CLI has been renamed
+    // or discovery used a one-off --auto-gateway-bin override. As with
+    // auto-start, allow 90 seconds for the old listener's port to free up.
+    #[cfg(not(windows))]
+    use crate::application::service::shell_single_quote as quote;
+    #[cfg(windows)]
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let invoke = if cfg!(windows) { "& " } else { "" };
+    Some(format!(
+        "{invoke}{} gateway restart --host {} --port {port} --gateway-bin {} --wait-timeout-secs 90",
+        quote(cli.to_str()?),
+        quote(host),
+        quote(server.to_str()?),
+    ))
 }
 
 /// The legacy temp-dir registry read alongside `registry_dir`, when it is
@@ -168,21 +214,27 @@ fn previous_registry_gateway(args: &EnsureGatewayArgs, previous: &Path) -> Optio
 
 /// The `gateway_restart_pending` notice and the message for the gateway `pid`
 /// of the `previous` registry.
-fn previous_registry_notice(pid: u32, previous: &Path) -> (Value, String) {
+fn previous_registry_notice(pid: u32, previous: &Path, command: Option<&str>) -> (Value, String) {
+    let action = match command {
+        Some(command) => format!("Run `{command}`."),
+        None => "Restart the gateway through the desktop installation that started it or through its original installation channel.".to_owned(),
+    };
     let message = format!(
         "the running gateway (pid {pid}) was started by an earlier release and reads only the \
          previous registry {}. Hosts started now appear in `meshy-dcc list` only after it \
-         restarts; run `{RESTART_COMMAND}`",
+         restarts. {action}",
         previous.display()
     );
-    let notice = json!({
+    let mut notice = json!({
         "status": "pending_restart",
         "reason": "legacy_registry_gateway",
         "pid": pid,
         "previous_registry": previous,
-        "restart_command": RESTART_COMMAND,
         "message": message,
     });
+    if let Some(command) = command {
+        notice["restart_command"] = json!(command);
+    }
     (notice, message)
 }
 
@@ -394,7 +446,11 @@ mod tests {
 
     #[test]
     fn the_previous_registry_notice_names_the_reason_and_the_restart() {
-        let (notice, message) = previous_registry_notice(42, Path::new("/tmp/meshy-dcc-registry"));
+        let (notice, message) = previous_registry_notice(
+            42,
+            Path::new("/tmp/meshy-dcc-registry"),
+            Some(RESTART_COMMAND),
+        );
         assert_eq!(notice["status"], "pending_restart");
         assert_eq!(notice["reason"], "legacy_registry_gateway");
         assert_eq!(notice["restart_command"], RESTART_COMMAND);
@@ -402,6 +458,34 @@ mod tests {
         for part in ["meshy-dcc gateway restart", "meshy-dcc list", "pid 42"] {
             assert!(message.contains(part), "{message}");
         }
+    }
+
+    #[cfg(not(feature = "gateway"))]
+    #[test]
+    fn client_only_restart_guidance_requires_a_launchable_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = dir.path().join(format!(
+            "{GATEWAY_BINARY_NAME}{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        let command = |replacement| registry_restart_command("127.0.0.1", 19876, replacement);
+        assert!(command(None).is_none());
+        assert!(command(Some(&server)).is_none());
+        assert!(command(Some(dir.path())).is_none());
+        let client = crate::application::current_exe::current_exe().unwrap();
+        assert!(command(Some(&client)).is_none());
+        std::fs::write(&server, b"server").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert!(command(Some(&server)).is_none());
+            std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let restart = command(Some(&server)).unwrap();
+        assert!(restart.contains("gateway restart"));
+        assert!(restart.contains("--port 19876"));
+        assert!(restart.contains("--gateway-bin"));
+        assert!(restart.contains(server.to_str().unwrap()));
     }
 
     #[cfg(unix)]
@@ -559,7 +643,17 @@ mod tests {
                 }
                 let notice = pending_server_update_notice().expect("a restart notice");
                 assert_eq!(notice["reason"], "legacy_registry_gateway", "{notice}");
-                assert_eq!(notice["restart_command"], RESTART_COMMAND, "{notice}");
+                if cfg!(feature = "gateway") {
+                    assert_eq!(notice["restart_command"], RESTART_COMMAND, "{notice}");
+                } else {
+                    assert!(notice.get("restart_command").is_none(), "{notice}");
+                    assert!(
+                        notice["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("desktop installation")
+                    );
+                }
                 let _ = gateway.kill();
                 let _ = gateway.wait();
                 return;

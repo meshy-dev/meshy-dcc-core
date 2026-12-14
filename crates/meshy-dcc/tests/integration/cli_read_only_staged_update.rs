@@ -256,13 +256,30 @@ async fn client_only_update_refuses_before_touching_the_gateway_or_desktop_stage
 
 #[cfg(all(unix, not(feature = "gateway")))]
 #[test]
-fn client_only_update_keeps_legacy_registry_restart_guidance_in_list_json() {
+fn client_only_update_directs_standalone_users_to_the_gateway_owner() {
+    check_legacy_restart_guidance(false);
+}
+
+#[cfg(all(unix, not(feature = "gateway")))]
+#[test]
+fn client_only_update_can_restart_a_sibling_server() {
+    check_legacy_restart_guidance(true);
+}
+
+#[cfg(all(unix, not(feature = "gateway")))]
+fn check_legacy_restart_guidance(sibling: bool) {
     use meshy_dcc_transport::discovery::{
         file_registry::FileRegistry,
         types::{GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry},
     };
 
     let fixture = Fixture::new(false);
+    if sibling {
+        use std::os::unix::fs::PermissionsExt;
+        let server = fixture.cli.with_file_name(SERVER_STAGE);
+        std::fs::write(&server, "#!/bin/sh\necho meshy-dcc-server 1.0.0\n").unwrap();
+        std::fs::set_permissions(server, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let gateway = crate::support::spawn_gateway_fixture();
     let endpoint: std::net::SocketAddr = gateway
         .base_url
@@ -280,19 +297,40 @@ fn client_only_update_keeps_legacy_registry_restart_guidance_in_list_json() {
     sentinel.pid = Some(std::process::id());
     legacy.register(sentinel).unwrap();
 
-    let output = fixture.run_with(
-        &["--output", "json", "list"],
-        &[
-            ("MESHY_DCC_BASE_URL", &gateway.base_url),
-            ("TMPDIR", temp.to_str().unwrap()),
-        ],
-        &["MESHY_DCC_CLI_NO_AUTO_GATEWAY", "MESHY_DCC_REGISTRY_DIR"],
-    );
+    let list = |format| {
+        fixture.run_with(
+            &["--output", format, "list"],
+            &[
+                ("MESHY_DCC_BASE_URL", &gateway.base_url),
+                ("TMPDIR", temp.to_str().unwrap()),
+            ],
+            &[
+                "MESHY_DCC_CLI_NO_AUTO_GATEWAY",
+                "MESHY_DCC_REGISTRY_DIR",
+                "MESHY_DCC_GATEWAY_BIN",
+            ],
+        )
+    };
+    let output = list("json");
+    let human = list("human");
+    assert!(human.status.success(), "{}", stderr(&human));
     assert!(output.status.success(), "{}", stderr(&output));
     let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let notice = &response["gateway_restart_pending"];
     assert_eq!(notice["reason"], "legacy_registry_gateway", "{response}");
-    assert_eq!(notice["restart_command"], "meshy-dcc gateway restart");
+    let message = notice["message"].as_str().unwrap();
+    assert!(stderr(&human).contains(message), "{}", stderr(&human));
+    if sibling {
+        let restart = notice["restart_command"].as_str().unwrap();
+        assert!(restart.contains("gateway restart"));
+        assert!(restart.contains(&format!("--port {}", endpoint.port())));
+        assert!(message.contains(restart));
+    } else {
+        assert!(notice.get("restart_command").is_none(), "{notice}");
+        assert!(!message.contains("gateway restart"));
+        assert!(message.contains("desktop installation"));
+        assert!(message.contains("original installation channel"));
+    }
     assert!(response.get("cli_update").is_none());
     assert!(fixture.staged(CLI_STAGE));
 }
