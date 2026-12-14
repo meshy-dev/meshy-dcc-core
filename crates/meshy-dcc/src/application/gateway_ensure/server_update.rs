@@ -134,11 +134,7 @@ pub(super) fn note_previous_registry_gateway(
     let Some(pid) = previous_registry_gateway(args, &previous) else {
         return;
     };
-    let command = registry_restart_command(
-        &args.host,
-        args.port,
-        replacement.map(|exe| exe.path.as_path()),
-    );
+    let command = registry_restart_command(args, &previous, pid, replacement);
     let (notice, message) = previous_registry_notice(pid, &previous, command.as_deref());
     if NOTICE.set(notice).is_ok() {
         eprintln!("info: {message}");
@@ -147,26 +143,58 @@ pub(super) fn note_previous_registry_gateway(
 
 // Reuse the discovery result. A read-only command must not launch a candidate
 // to probe it, and a client-only executable cannot replace the gateway itself.
-fn registry_restart_command(host: &str, port: u16, replacement: Option<&Path>) -> Option<String> {
+fn registry_restart_command(
+    args: &EnsureGatewayArgs,
+    previous: &Path,
+    pid: u32,
+    replacement: Option<&GatewayExecutable>,
+) -> Option<String> {
     if cfg!(feature = "gateway") {
         return Some(RESTART_COMMAND.to_owned());
     }
-    let server = replacement?;
+    let replacement = replacement?;
+    let server = &replacement.path;
     let cli = crate::application::current_exe::current_exe().ok()?;
     let metadata = server.metadata().ok()?;
-    if !metadata.is_file() || server == cli {
+    if !metadata.is_file() || *server == cli {
+        return None;
+    }
+    // A renamed copy of this client cannot serve the gateway either.
+    if metadata.len() == cli.metadata().ok()?.len()
+        && meshy_dcc_updater::sha256_file(server).ok()?
+            == meshy_dcc_updater::sha256_file(&cli).ok()?
+    {
         return None;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let client = cli.metadata().ok()?;
-        if metadata.mode() & 0o111 == 0
-            || (client.dev(), client.ino()) == (metadata.dev(), metadata.ino())
-        {
+        if metadata.mode() & 0o111 == 0 {
             return None;
         }
     }
+    // Only take settings from the matching live process. Older gateways
+    // without a launch record use the configured auto-start settings.
+    let launch = ensure::launch_manifest_path(previous, args.port);
+    let settings = meshy_dcc_paths::read_transition_file(previous, &launch)
+        .ok()
+        .and_then(|data| serde_json::from_str::<Value>(&data).ok())
+        .filter(|value| {
+            value["pid"] == pid && value["host"] == args.host && value["port"] == args.port
+        })
+        .unwrap_or_default();
+    let remote_host = settings["remote_host"]
+        .as_str()
+        .unwrap_or(&args.remote_host);
+    let remote_port = settings["remote_port"]
+        .as_u64()
+        .and_then(|v| u16::try_from(v).ok())
+        .unwrap_or(args.remote_port);
+    let idle = settings["gateway_idle_timeout_secs"]
+        .as_u64()
+        .unwrap_or(args.gateway_idle_timeout_secs);
+    // Keep the server link name so a versioned target retains its update slot.
+    let discovered = std::path::absolute(&replacement.discovered_path).ok()?;
     // Use the actual client and endpoint even when the CLI has been renamed
     // or discovery used a one-off --auto-gateway-bin override. As with
     // auto-start, allow 90 seconds for the old listener's port to free up.
@@ -176,10 +204,12 @@ fn registry_restart_command(host: &str, port: u16, replacement: Option<&Path>) -
     let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
     let invoke = if cfg!(windows) { "& " } else { "" };
     Some(format!(
-        "{invoke}{} gateway restart --host {} --port {port} --gateway-bin {} --wait-timeout-secs 90",
+        "{invoke}{} gateway restart --host {} --port {} --gateway-bin {} --remote-host {} --remote-port {remote_port} --gateway-idle-timeout-secs {idle} --wait-timeout-secs 90",
         quote(cli.to_str()?),
-        quote(host),
-        quote(server.to_str()?),
+        quote(&args.host),
+        args.port,
+        quote(discovered.to_str()?),
+        quote(remote_host),
     ))
 }
 
@@ -468,7 +498,27 @@ mod tests {
             "{GATEWAY_BINARY_NAME}{}",
             std::env::consts::EXE_SUFFIX
         ));
-        let command = |replacement| registry_restart_command("127.0.0.1", 19876, replacement);
+        let args = EnsureGatewayArgs {
+            host: "127.0.0.1".into(),
+            port: 19876,
+            name: None,
+            registry_dir: dir.path().into(),
+            remote_host: "127.0.0.1".into(),
+            remote_port: 0,
+            gateway_idle_timeout_secs: 0,
+            gateway_bin: None,
+            wait_timeout_secs: 0,
+            allow_staged_restart: true,
+            pidfile: None,
+        };
+        let command = |path: Option<&Path>| {
+            let replacement = path.map(|path| GatewayExecutable {
+                discovered_path: path.to_owned(),
+                path: path.to_owned(),
+                update_binary: None,
+            });
+            registry_restart_command(&args, dir.path(), std::process::id(), replacement.as_ref())
+        };
         assert!(command(None).is_none());
         assert!(command(Some(&server)).is_none());
         assert!(command(Some(dir.path())).is_none());
@@ -485,7 +535,9 @@ mod tests {
         assert!(restart.contains("gateway restart"));
         assert!(restart.contains("--port 19876"));
         assert!(restart.contains("--gateway-bin"));
-        assert!(restart.contains(server.to_str().unwrap()));
+        assert!(restart.contains(server.file_name().unwrap().to_str().unwrap()));
+        std::fs::copy(&client, &server).unwrap();
+        assert!(command(Some(&server)).is_none());
     }
 
     #[cfg(unix)]

@@ -217,6 +217,7 @@ fn ensure_result(
 // ── Binary resolution (CLI-specific: uses gateway_discovery) ────────────────
 
 struct GatewayExecutable {
+    discovered_path: PathBuf,
     path: PathBuf,
     update_binary: Option<&'static str>,
 }
@@ -236,6 +237,7 @@ async fn resolve_gateway_bin(args: &EnsureGatewayArgs) -> anyhow::Result<Gateway
         }
     });
     Ok(GatewayExecutable {
+        discovered_path: executable,
         path,
         update_binary,
     })

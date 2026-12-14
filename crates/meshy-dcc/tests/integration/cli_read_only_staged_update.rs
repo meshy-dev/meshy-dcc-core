@@ -257,28 +257,41 @@ async fn client_only_update_refuses_before_touching_the_gateway_or_desktop_stage
 #[cfg(all(unix, not(feature = "gateway")))]
 #[test]
 fn client_only_update_directs_standalone_users_to_the_gateway_owner() {
-    check_legacy_restart_guidance(false);
+    check_legacy_restart_guidance(false, false);
 }
 
 #[cfg(all(unix, not(feature = "gateway")))]
 #[test]
 fn client_only_update_can_restart_a_sibling_server() {
-    check_legacy_restart_guidance(true);
+    check_legacy_restart_guidance(true, false);
 }
 
 #[cfg(all(unix, not(feature = "gateway")))]
-fn check_legacy_restart_guidance(sibling: bool) {
+#[test]
+fn client_only_update_keeps_a_named_server_link_and_its_launch_settings() {
+    check_legacy_restart_guidance(true, true);
+}
+
+#[cfg(all(unix, not(feature = "gateway")))]
+fn check_legacy_restart_guidance(sibling: bool, linked: bool) {
     use meshy_dcc_transport::discovery::{
         file_registry::FileRegistry,
         types::{GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry},
     };
 
     let fixture = Fixture::new(false);
+    let server = fixture.cli.with_file_name(SERVER_STAGE);
     if sibling {
         use std::os::unix::fs::PermissionsExt;
-        let server = fixture.cli.with_file_name(SERVER_STAGE);
-        std::fs::write(&server, "#!/bin/sh\necho meshy-dcc-server 1.0.0\n").unwrap();
-        std::fs::set_permissions(server, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let target = if linked {
+            let versioned = server.with_file_name("versioned-server");
+            std::os::unix::fs::symlink(&versioned, &server).unwrap();
+            versioned
+        } else {
+            server.clone()
+        };
+        std::fs::write(&target, "#!/bin/sh\necho meshy-dcc-server 1.0.0\n").unwrap();
+        std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let gateway = crate::support::spawn_gateway_fixture();
     let endpoint: std::net::SocketAddr = gateway
@@ -296,6 +309,21 @@ fn check_legacy_restart_guidance(sibling: bool) {
     );
     sentinel.pid = Some(std::process::id());
     legacy.register(sentinel).unwrap();
+    if linked {
+        let manifest = meshy_dcc_gateway_ensure::launch_manifest_path(
+            &temp.join("meshy-dcc-registry"),
+            endpoint.port(),
+        );
+        std::fs::write(
+            manifest,
+            json!({
+                "pid": std::process::id(), "port": endpoint.port(), "host": endpoint.ip(),
+                "remote_host": "127.0.0.1", "remote_port": 51977, "gateway_idle_timeout_secs": 45
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
 
     let list = |format| {
         fixture.run_with(
@@ -303,6 +331,8 @@ fn check_legacy_restart_guidance(sibling: bool) {
             &[
                 ("MESHY_DCC_BASE_URL", &gateway.base_url),
                 ("TMPDIR", temp.to_str().unwrap()),
+                ("MESHY_DCC_GATEWAY_REMOTE_HOST", "127.0.0.1"),
+                ("MESHY_DCC_GATEWAY_REMOTE_PORT", "51978"),
             ],
             &[
                 "MESHY_DCC_CLI_NO_AUTO_GATEWAY",
@@ -324,6 +354,16 @@ fn check_legacy_restart_guidance(sibling: bool) {
         let restart = notice["restart_command"].as_str().unwrap();
         assert!(restart.contains("gateway restart"));
         assert!(restart.contains(&format!("--port {}", endpoint.port())));
+        assert!(
+            restart.contains(server.file_name().unwrap().to_str().unwrap()),
+            "{restart}"
+        );
+        let remote_port = if linked { 51977 } else { 51978 };
+        assert!(
+            restart.contains(&format!("--remote-port {remote_port}")),
+            "{restart}"
+        );
+        assert!(restart.contains("--remote-host '127.0.0.1'"), "{restart}");
         assert!(message.contains(restart));
     } else {
         assert!(notice.get("restart_command").is_none(), "{notice}");
@@ -332,6 +372,36 @@ fn check_legacy_restart_guidance(sibling: bool) {
         assert!(message.contains("original installation channel"));
     }
     assert!(response.get("cli_update").is_none());
+    assert!(fixture.staged(CLI_STAGE));
+}
+
+#[cfg(not(feature = "gateway"))]
+#[test]
+fn client_only_update_rejects_another_client_before_stopping_the_gateway() {
+    let fixture = Fixture::new(false);
+    let gateway = crate::support::spawn_gateway_fixture();
+    let other = fixture
+        .cli
+        .with_file_name(format!("other-client{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(&fixture.cli, &other).unwrap();
+    let output = fixture.run_with(
+        &[
+            "--output",
+            "json",
+            "gateway",
+            "restart",
+            "--gateway-bin",
+            other.to_str().unwrap(),
+        ],
+        &[("MESHY_DCC_BASE_URL", &gateway.base_url)],
+        &[],
+    );
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("cannot run gateway mode"),
+        "{}",
+        stderr(&output)
+    );
     assert!(fixture.staged(CLI_STAGE));
 }
 
@@ -502,6 +572,14 @@ fn read_only_commands_leave_a_staged_update_for_the_next_command() {
     assert!(
         fixture.staged(CLI_STAGE),
         "the version probe applied the stage"
+    );
+
+    // A replacement check must not apply a stage before the restart.
+    let probe = fixture.run_with(&["gateway", "--help"], &[LEAVE_REQUEST], &[]);
+    assert!(probe.status.success(), "{}", stderr(&probe));
+    assert!(
+        fixture.staged(CLI_STAGE),
+        "the gateway probe applied the stage"
     );
 
     // Commands that act still apply it, before they fail for want of a
