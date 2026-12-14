@@ -61,7 +61,7 @@ fn assert_editor_argument(plan: &InstallPlan, expected: &Path, package: &Path) {
             .windows(2)
             .find(|pair| pair[0] == "--dcc-path")
             .expect("the adapter installer must receive the selected editor");
-        assert_eq!(selected[1], expected.as_os_str());
+        assert_eq!(Path::new(selected[1]), expected);
     }
 }
 
