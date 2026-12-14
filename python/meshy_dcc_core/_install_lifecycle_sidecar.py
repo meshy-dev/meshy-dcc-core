@@ -24,6 +24,7 @@ from ._path_util import to_resolved_path as _to_path
 from .constants import ENV_GATEWAY_HOST
 from .constants import ENV_GATEWAY_NAME
 from .constants import ENV_GATEWAY_PORT
+from .constants import ENV_LEAVE_STAGED_UPDATE
 from .constants import ENV_PYTHON_EXECUTABLE
 from .constants import ENV_REGISTRY_DIR
 from .constants import ENV_SERVER_BIN
@@ -476,13 +477,10 @@ def _normalize_instance_id(value: Optional[Any]) -> Optional[str]:
         return None
 
 
-_ENV_LEAVE_STAGED_UPDATE = "MESHY_DCC_LEAVE_STAGED_UPDATE"
-
-
 def _cli_supports_sidecar(command: str, env: dict[str, str], *, has_fallback: bool) -> bool:
     """Return False when a ``meshy-dcc`` binary is a client-only build or lacks ``sidecar``."""
     probe_env = dict(env)
-    probe_env[_ENV_LEAVE_STAGED_UPDATE] = "1"
+    probe_env[ENV_LEAVE_STAGED_UPDATE] = "1"
     version_out, version_err = _probe_server_binary_version(command, probe_env)
     if version_err is not None or version_out is None:
         # Non-executable synthetic path (e.g. unit-test fixtures) or transient
@@ -531,7 +529,7 @@ def _server_binary_diagnostic(server_bin: Optional[str], env: dict[str, str]) ->
     if resolved_path is None and Path(command).is_file():
         resolved_path = str(_to_path(command) or command)
     probe_env = dict(env)
-    probe_env[_ENV_LEAVE_STAGED_UPDATE] = "1"
+    probe_env[ENV_LEAVE_STAGED_UPDATE] = "1"
     version, version_error = _probe_server_binary_version(command, probe_env)
     source = "explicit" if explicit else ("env" if env_configured else "path")
     return {

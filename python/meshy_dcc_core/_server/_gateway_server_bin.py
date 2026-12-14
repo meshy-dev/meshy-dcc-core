@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
 from meshy_dcc_core._version_util import parse_semver as _parse_semver
 from meshy_dcc_core.constants import ENV_CORE_VERSION
+from meshy_dcc_core.constants import ENV_LEAVE_STAGED_UPDATE
 from meshy_dcc_core.constants import ENV_SERVER_BIN
 
 logger = logging.getLogger(__name__)
@@ -38,7 +39,6 @@ _WARN_UNAVAILABLE = "unavailable"
 _WARN_CLIENT_ONLY = "client-only"
 _WARN_MODULE_BINARY_PATH_UNAVAILABLE = "module-binary-path-unavailable"
 _WARN_MODULE_BINARY_PATH_FAILED = "module-binary-path-failed"
-_ENV_LEAVE_STAGED_UPDATE = "MESHY_DCC_LEAVE_STAGED_UPDATE"
 
 # Already-reported ledgers, so the guardian's periodic re-ensure does not
 # flood logs: version pairs once per (server, core) pair, resolution outcomes
@@ -126,7 +126,7 @@ def _clear_probe_cache() -> None:
 
 def _run_server_binary_probe(binary: str) -> tuple[str, bool]:
     probe_env = dict(os.environ)
-    probe_env[_ENV_LEAVE_STAGED_UPDATE] = "1"
+    probe_env[ENV_LEAVE_STAGED_UPDATE] = "1"
     try:
         result = subprocess.run(
             [binary, "--version"],
