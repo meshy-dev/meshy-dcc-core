@@ -1067,6 +1067,28 @@ impl FileRegistry {
     /// The caller owns no sentinel handles, so a row owned by this very process
     /// is classified by its lock like any other. A missing registry is empty.
     pub fn read_snapshot(registry_dir: &Path) -> TransportResult<RegistrySnapshot> {
+        // On Windows, opening `<file>\services.json` returns ERROR_PATH_NOT_FOUND
+        // (`ErrorKind::NotFound`) instead of Unix's `ENOTDIR`. Inspect the
+        // registry directory first so a non-directory path fails consistently
+        // across platforms while a genuinely missing directory stays empty.
+        match fs::metadata(registry_dir) {
+            Ok(meta) if !meta.is_dir() => {
+                return Err(TransportError::RegistryFile(format!(
+                    "registry path {} is not a directory",
+                    registry_dir.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Ok(RegistrySnapshot::default());
+            }
+            Err(err) => {
+                return Err(TransportError::RegistryFile(format!(
+                    "failed to inspect registry directory {}: {err}",
+                    registry_dir.display()
+                )));
+            }
+        }
         let path = registry_dir.join(REGISTRY_FILE);
         let Some(content) = Self::read_with_retry(&path)? else {
             return Ok(RegistrySnapshot::default());

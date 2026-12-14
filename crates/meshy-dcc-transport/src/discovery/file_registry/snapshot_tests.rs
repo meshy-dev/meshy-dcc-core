@@ -100,3 +100,20 @@ fn heartbeat_keeps_the_registered_instance_visible_to_concurrent_readers() {
     assert_eq!(reloaded.list_all().len(), 1);
     assert!(reloaded.get(&key).is_some());
 }
+
+#[test]
+fn read_snapshot_rejects_regular_file_and_treats_missing_dir_as_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("does-not-exist");
+    let empty = FileRegistry::read_snapshot(&missing).unwrap();
+    assert!(empty.live.is_empty());
+    assert!(empty.dead.is_empty());
+
+    let file_path = dir.path().join("not-a-directory");
+    std::fs::write(&file_path, "not a directory").unwrap();
+    let err = FileRegistry::read_snapshot(&file_path).unwrap_err();
+    assert!(
+        matches!(err, TransportError::RegistryFile(_)),
+        "expected RegistryFile error for non-directory path, got: {err:?}"
+    );
+}

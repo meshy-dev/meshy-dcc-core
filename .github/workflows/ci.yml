@@ -44,13 +44,13 @@ jobs:
           key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
       - name: Test CLI, shared lifecycle, job attribution, Meshy sign-in and the Windows launcher
-        run: cargo test -p meshy-dcc -p meshy-dcc-updater -p meshy-dcc-lifecycle -p meshy-dcc-http-server -p meshy-dcc-job -p meshy-dcc-cloud -p meshy-dcc-launcher -p meshy-dcc-webapp-bridge --features meshy-dcc-job/job-persist-sqlite
+        run: cargo test --no-fail-fast -p meshy-dcc -p meshy-dcc-updater -p meshy-dcc-lifecycle -p meshy-dcc-http-server -p meshy-dcc-job -p meshy-dcc-cloud -p meshy-dcc-launcher -p meshy-dcc-webapp-bridge --features meshy-dcc-job/job-persist-sqlite
       - name: cargo test -p meshy-dcc-gateway --features admin
-        run: cargo test -p meshy-dcc-gateway --features admin
+        run: cargo test --no-fail-fast -p meshy-dcc-gateway --features admin
       - name: Test sidecar, host RPC, catalog, marketplace, attestation and experimental tunnel crates
-        run: cargo test -p meshy-dcc-sidecar -p meshy-dcc-host-rpc -p meshy-dcc-catalog -p meshy-dcc-marketplace -p meshy-dcc-attestation -p meshy-dcc-tunnel-protocol -p meshy-dcc-tunnel-relay -p meshy-dcc-tunnel-agent
+        run: cargo test --no-fail-fast -p meshy-dcc-sidecar -p meshy-dcc-host-rpc -p meshy-dcc-catalog -p meshy-dcc-marketplace -p meshy-dcc-attestation -p meshy-dcc-tunnel-protocol -p meshy-dcc-tunnel-relay -p meshy-dcc-tunnel-agent
       - name: cargo test -p meshy-dcc-db --all-features
-        run: cargo test -p meshy-dcc-db --all-features
+        run: cargo test --no-fail-fast -p meshy-dcc-db --all-features
 
   rust-windows:
     runs-on: windows-latest
@@ -83,13 +83,13 @@ jobs:
           key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
       - name: Test CLI, shared lifecycle, job attribution, Meshy sign-in and the Windows launcher
-        run: cargo test -p meshy-dcc -p meshy-dcc-updater -p meshy-dcc-lifecycle -p meshy-dcc-http-server -p meshy-dcc-job -p meshy-dcc-cloud -p meshy-dcc-launcher -p meshy-dcc-webapp-bridge --features meshy-dcc-job/job-persist-sqlite
+        run: cargo test --no-fail-fast -p meshy-dcc -p meshy-dcc-updater -p meshy-dcc-lifecycle -p meshy-dcc-http-server -p meshy-dcc-job -p meshy-dcc-cloud -p meshy-dcc-launcher -p meshy-dcc-webapp-bridge --features meshy-dcc-job/job-persist-sqlite
       - name: cargo test -p meshy-dcc-gateway --features admin
-        run: cargo test -p meshy-dcc-gateway --features admin
+        run: cargo test --no-fail-fast -p meshy-dcc-gateway --features admin
       - name: Test sidecar, host RPC, catalog, marketplace, attestation and experimental tunnel crates
-        run: cargo test -p meshy-dcc-sidecar -p meshy-dcc-host-rpc -p meshy-dcc-catalog -p meshy-dcc-marketplace -p meshy-dcc-attestation -p meshy-dcc-tunnel-protocol -p meshy-dcc-tunnel-relay -p meshy-dcc-tunnel-agent
+        run: cargo test --no-fail-fast -p meshy-dcc-sidecar -p meshy-dcc-host-rpc -p meshy-dcc-catalog -p meshy-dcc-marketplace -p meshy-dcc-attestation -p meshy-dcc-tunnel-protocol -p meshy-dcc-tunnel-relay -p meshy-dcc-tunnel-agent
       - name: cargo test -p meshy-dcc-db --all-features
-        run: cargo test -p meshy-dcc-db --all-features
+        run: cargo test --no-fail-fast -p meshy-dcc-db --all-features
 
   rust-checks:
     runs-on: ubuntu-latest
