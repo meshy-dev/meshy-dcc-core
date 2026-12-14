@@ -2254,7 +2254,6 @@ dependencies = [
  "percent-encoding",
  "referencing",
  "regex-syntax",
- "reqwest 0.12.28",
  "serde",
  "serde_json",
  "uuid-simd",
@@ -2637,6 +2636,7 @@ dependencies = [
 name = "meshy-dcc-core"
 version = "0.3.0"
 dependencies = [
+ "lz4_flex",
  "meshy-dcc-actions",
  "meshy-dcc-artefact",
  "meshy-dcc-capture",
@@ -2662,6 +2662,7 @@ dependencies = [
  "meshy-dcc-workflow",
  "pyo3",
  "pyo3-stub-gen",
+ "pyo3-stub-gen-derive",
  "reqwest 0.13.4",
  "serde_json",
  "workspace-hack",
@@ -2758,6 +2759,7 @@ dependencies = [
  "dunce",
  "meshy-dcc-catalog",
  "meshy-dcc-db",
+ "meshy-dcc-gateway-core",
  "meshy-dcc-models",
  "meshy-dcc-test-utils",
  "meshy-dcc-transport",
@@ -2776,6 +2778,7 @@ name = "meshy-dcc-gateway-core"
 version = "0.3.0"
 dependencies = [
  "chrono",
+ "http",
  "meshy-dcc-gateway-search",
  "meshy-dcc-jsonrpc",
  "meshy-dcc-naming",

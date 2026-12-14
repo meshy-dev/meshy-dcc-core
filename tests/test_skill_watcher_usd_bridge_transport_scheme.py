@@ -12,12 +12,15 @@ import tempfile
 
 import pytest
 
+import meshy_dcc_core
 from meshy_dcc_core import SkillWatcher
 from meshy_dcc_core import TransportAddress
 from meshy_dcc_core import TransportScheme
-from meshy_dcc_core import UsdStage
-from meshy_dcc_core import scene_info_json_to_stage
-from meshy_dcc_core import stage_to_scene_info_json
+
+UsdStage = getattr(meshy_dcc_core, "UsdStage", None)
+scene_info_json_to_stage = getattr(meshy_dcc_core, "scene_info_json_to_stage", None)
+stage_to_scene_info_json = getattr(meshy_dcc_core, "stage_to_scene_info_json", None)
+_SKIP_USD = pytest.mark.skipif(UsdStage is None, reason="Built without the `usd` Cargo feature")
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -220,6 +223,7 @@ class TestSkillWatcherSkillCount:
 # ===========================================================================
 
 
+@_SKIP_USD
 class TestUsdStageExportUsda:
     """Tests for UsdStage.export_usda."""
 
@@ -285,6 +289,7 @@ class TestUsdStageExportUsda:
 # ===========================================================================
 
 
+@_SKIP_USD
 class TestStageToSceneInfoJson:
     """Tests for stage_to_scene_info_json bridge function."""
 
@@ -356,6 +361,7 @@ class TestStageToSceneInfoJson:
 # ===========================================================================
 
 
+@_SKIP_USD
 class TestSceneInfoJsonToStage:
     """Tests for scene_info_json_to_stage bridge function."""
 

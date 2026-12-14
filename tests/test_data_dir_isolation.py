@@ -94,11 +94,19 @@ def test_adapter_server_writes_nothing_under_home(tmp_path):
         MESHY_DCC_REGISTRY_DIR=str(tmp_path / "registry"),
         MESHY_DCC_GATEWAY_PORT="0",
     )
-    subprocess.run([sys.executable, "-c", _SERVER, str(skills)], env=env, check=True, timeout=120)
+    proc = subprocess.run(
+        [sys.executable, "-c", _SERVER, str(skills)],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
 
     assert [p for p in home.rglob("*")] == []
     logs = sorted(p.name for p in (data / "log").iterdir())
     assert any(name.startswith("meshy-dcc-probe.") and name.endswith(".log") for name in logs), logs
-    assert any(name.endswith("-jobs.db") for name in logs), logs
+    if "job-persist-sqlite feature is unavailable" not in proc.stderr:
+        assert any(name.endswith("-jobs.db") for name in logs), logs
     assert any(name.endswith(".host-errors.log") for name in logs), logs
     assert (data / "probe" / "skills").is_dir()

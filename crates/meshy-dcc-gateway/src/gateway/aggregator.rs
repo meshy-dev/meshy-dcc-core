@@ -40,7 +40,9 @@ pub use prompts::{
 };
 pub use resources::aggregate_resources_list;
 pub(crate) use resources::compute_resources_fingerprint_with_own;
-pub(crate) use skill_mgmt::{list_skills_by_instance, skill_mgmt_dispatch};
+#[cfg(any(test, feature = "admin"))]
+pub(crate) use skill_mgmt::list_skills_by_instance;
+pub(crate) use skill_mgmt::skill_mgmt_dispatch;
 
 use std::time::Duration;
 

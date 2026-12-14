@@ -4,6 +4,8 @@
 //! All logic lives in workspace sub-crates; this crate only re-exports and registers.
 
 #[cfg(feature = "python-bindings")]
+mod lz4_codec;
+#[cfg(feature = "python-bindings")]
 mod scene_digest_custody;
 #[cfg(feature = "python-bindings")]
 mod skill_http;
@@ -23,10 +25,12 @@ pub use meshy_dcc_paths as paths;
 pub use meshy_dcc_process as process;
 pub use meshy_dcc_protocols as protocols;
 pub use meshy_dcc_sandbox as sandbox;
+#[cfg(feature = "shm")]
 pub use meshy_dcc_shm as shm;
 pub use meshy_dcc_skills as skills;
 pub use meshy_dcc_telemetry as telemetry;
 pub use meshy_dcc_transport as transport;
+#[cfg(feature = "usd")]
 pub use meshy_dcc_usd as usd;
 pub use meshy_dcc_wire as wire;
 
@@ -78,8 +82,11 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     register_process(m)?;
     register_telemetry(m)?;
     register_sandbox(m)?;
+    lz4_codec::register(m)?;
+    #[cfg(feature = "shm")]
     register_shm(m)?;
     register_capture(m)?;
+    #[cfg(feature = "usd")]
     register_usd(m)?;
     register_utils(m)?;
     register_http(m)?;
@@ -300,7 +307,7 @@ fn register_sandbox(m: &Bound<'_, PyModule>) -> PyResult<()> {
     meshy_dcc_sandbox::python::register_classes(m)
 }
 
-#[cfg(feature = "python-bindings")]
+#[cfg(all(feature = "python-bindings", feature = "shm"))]
 fn register_shm(m: &Bound<'_, PyModule>) -> PyResult<()> {
     meshy_dcc_shm::python::register_classes(m)
 }
@@ -310,7 +317,7 @@ fn register_capture(m: &Bound<'_, PyModule>) -> PyResult<()> {
     meshy_dcc_capture::python::register_classes(m)
 }
 
-#[cfg(feature = "python-bindings")]
+#[cfg(all(feature = "python-bindings", feature = "usd"))]
 fn register_usd(m: &Bound<'_, PyModule>) -> PyResult<()> {
     meshy_dcc_usd::python::register_classes(m)
 }
@@ -403,18 +410,24 @@ mod tests {
         // Verify sandbox types are accessible
         let policy = meshy_dcc_sandbox::SandboxPolicy::default();
         assert!(policy.check_action("anything").is_ok());
-        // Verify shm types are accessible
-        let buf = meshy_dcc_shm::SharedBuffer::create(256).unwrap();
-        assert_eq!(buf.capacity(), 256);
+        // Verify shm types are accessible when the `shm` feature is enabled
+        #[cfg(feature = "shm")]
+        {
+            let buf = meshy_dcc_shm::SharedBuffer::create(256).unwrap();
+            assert_eq!(buf.capacity(), 256);
+        }
         // Verify capture types are accessible
         let capturer = meshy_dcc_capture::Capturer::new_auto();
         let (count, _, _) = capturer.stats().snapshot();
         assert_eq!(count, 0);
-        // Verify USD types are accessible
-        let mut stage = meshy_dcc_usd::UsdStage::new("test");
-        stage.define_prim(meshy_dcc_usd::SdfPath::new("/World").unwrap(), "Xform");
-        assert!(stage.has_prim("/World"));
-        let m = stage.metrics();
-        assert_eq!(m.xform_count, 1);
+        // Verify USD types are accessible when the `usd` feature is enabled
+        #[cfg(feature = "usd")]
+        {
+            let mut stage = meshy_dcc_usd::UsdStage::new("test");
+            stage.define_prim(meshy_dcc_usd::SdfPath::new("/World").unwrap(), "Xform");
+            assert!(stage.has_prim("/World"));
+            let m = stage.metrics();
+            assert_eq!(m.xform_count, 1);
+        }
     }
 }

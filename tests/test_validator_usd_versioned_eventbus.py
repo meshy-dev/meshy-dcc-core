@@ -22,10 +22,12 @@ from meshy_dcc_core import EventBus
 from meshy_dcc_core import SemVer
 from meshy_dcc_core import ToolRegistry
 from meshy_dcc_core import ToolValidator
-from meshy_dcc_core import UsdStage
 from meshy_dcc_core import VersionConstraint
 from meshy_dcc_core import VersionedRegistry
-from meshy_dcc_core import VtValue
+
+UsdStage = getattr(meshy_dcc_core, "UsdStage", None)
+VtValue = getattr(meshy_dcc_core, "VtValue", None)
+_SKIP_USD = pytest.mark.skipif(UsdStage is None, reason="Built without the `usd` Cargo feature")
 
 
 # ---------------------------------------------------------------------------
@@ -236,6 +238,7 @@ class TestToolValidatorFromToolRegistry:
 # ---------------------------------------------------------------------------
 # TestUsdStageListTraverse
 # ---------------------------------------------------------------------------
+@_SKIP_USD
 class TestUsdStageListTraverse:
     """UsdStage.list_prims, traverse, prims_of_type, has_prim."""
 
@@ -318,6 +321,7 @@ class TestUsdStageListTraverse:
 # ---------------------------------------------------------------------------
 # TestUsdStageJsonRoundtrip
 # ---------------------------------------------------------------------------
+@_SKIP_USD
 class TestUsdStageJsonRoundtrip:
     """UsdStage.to_json, from_json, export_usda."""
 
@@ -411,6 +415,7 @@ class TestUsdStageJsonRoundtrip:
 # ---------------------------------------------------------------------------
 # TestUsdStageMetricsDefaultPrim
 # ---------------------------------------------------------------------------
+@_SKIP_USD
 class TestUsdStageMetricsDefaultPrim:
     """UsdStage.metrics(), default_prim, set_default_prim, id, name."""
 
@@ -487,6 +492,7 @@ class TestUsdStageMetricsDefaultPrim:
 # ---------------------------------------------------------------------------
 # TestUsdPrimAttributesDeep
 # ---------------------------------------------------------------------------
+@_SKIP_USD
 class TestUsdPrimAttributesDeep:
     """UsdPrim attribute access, names, summary, active, path, name, type_name."""
 
@@ -599,6 +605,7 @@ class TestUsdPrimAttributesDeep:
 # ---------------------------------------------------------------------------
 # TestUsdStageSetGetAttribute
 # ---------------------------------------------------------------------------
+@_SKIP_USD
 class TestUsdStageSetGetAttribute:
     """UsdStage-level set_attribute / get_attribute helpers."""
 

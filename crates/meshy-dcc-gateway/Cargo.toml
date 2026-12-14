@@ -9,18 +9,18 @@ repository.workspace = true
 description = "Multi-Meshy DCC gateway: aggregation, routing, capability index, REST/MCP dynamic-capability surface (#653/#654/#655) — extracted from meshy-dcc-http"
 
 [dependencies]
-meshy-dcc-lifecycle.workspace = true
+# Keep path overrides where this crate intentionally disables dependency defaults;
+# Cargo does not allow an inherited workspace dependency to override that setting.
+meshy-dcc-lifecycle = { path = "../meshy-dcc-lifecycle", default-features = false }
 meshy-dcc-ops = { workspace = true, optional = true }
 meshy-dcc-paths.workspace = true
 # Internal
-meshy-dcc-attestation = { workspace = true }
-# Keep path overrides where this crate intentionally disables dependency defaults;
-# Cargo does not allow an inherited workspace dependency to override that setting.
-meshy-dcc-db = { path = "../meshy-dcc-db", default-features = false }
+meshy-dcc-attestation = { workspace = true, optional = true }
+meshy-dcc-db = { path = "../meshy-dcc-db", default-features = false, optional = true }
 meshy-dcc-models = { workspace = true }
 meshy-dcc-actions = { workspace = true }
 meshy-dcc-gateway-core = { workspace = true }
-meshy-dcc-gateway-admin = { workspace = true }
+meshy-dcc-gateway-admin = { workspace = true, optional = true }
 # Port-holder resolution and process liveness primitives used by the
 # challenger loop when a resident gateway stays alive but stops serving
 # (issue #2405).
@@ -35,9 +35,9 @@ meshy-dcc-catalog = { workspace = true }
 # Only with the `import` feature, which `admin` turns on: asset download,
 # archive staging and the shared import parameter checks.
 meshy-dcc-cloud = { path = "../meshy-dcc-cloud", default-features = false, optional = true }
-meshy-dcc-marketplace = { workspace = true }
+meshy-dcc-marketplace = { workspace = true, optional = true }
 meshy-dcc-updater = { workspace = true }
-meshy-dcc-workflow = { workspace = true }
+meshy-dcc-workflow = { workspace = true, optional = true }
 opentelemetry = { version = "0.32", features = ["trace"], optional = true }
 prometheus = { version = "0.14", default-features = false, optional = true }
 
@@ -63,12 +63,12 @@ dashmap = { workspace = true }
 reqwest = { workspace = true }
 socket2 = { workspace = true }
 parking_lot = { workspace = true }
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, optional = true }
 chrono = { version = "0.4", features = ["serde"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 
 # HTTP server
-axum = { workspace = true, features = ["http1", "tokio", "ws"] }
+axum = { workspace = true, features = ["http1", "tokio"] }
 tower = { workspace = true, features = ["util"] }
 tower-http = { workspace = true, features = ["cors", "trace", "limit"] }
 sysinfo = { workspace = true }
@@ -86,20 +86,33 @@ lru = "0.18"
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
 
 [features]
-# No default features: the Prometheus exporter is opt-in via the root
-# `prometheus` feature (issue #2182). Keeping it out of `default` means the
-# default wheel path no longer compiles the Prometheus exporter. The OTel core
-# (opentelemetry / opentelemetry_sdk / opentelemetry-stdout) still compiles via
-# `meshy-dcc-telemetry`; opt-in gating of the OTel stack is a separate follow-up.
+# No default features: Prometheus, SQLite traffic-capture, OpenTelemetry SDK,
+# admin UI/persistence, and attested self-update are opt-in so the default
+# Python wheel builds lean with zero Prometheus, SQLite, OTel, or Sigstore code.
 default = []
-admin = ["meshy-dcc-gateway-admin/embed", "import", "dep:meshy-dcc-ops"]
+admin = [
+    "dep:meshy-dcc-db",
+    "dep:meshy-dcc-gateway-admin",
+    "meshy-dcc-gateway-admin/embed",
+    "dep:meshy-dcc-marketplace",
+    "dep:meshy-dcc-workflow",
+    "axum/ws",
+    "import",
+    "self-update",
+    "dep:meshy-dcc-ops",
+]
+# Attested self-update manifest fetching and verification (`/v1/update/*`) plus
+# signed install-catalog verification. Enabled by `admin` (CLI/server binaries);
+# kept out of the slim wheel so Sigstore verification crates stay absent.
+self-update = ["dep:meshy-dcc-attestation", "meshy-dcc-lifecycle/attestation"]
 # The import service (`gateway::import`): Meshy CDN download, archive staging
 # and import jobs on live DCC instances. The management API needs it.
 import = ["dep:meshy-dcc-cloud", "meshy-dcc-cloud/asset-transfer"]
 # Test helpers for other crates: the import routes' contract fixture.
 test-support = ["import", "meshy-dcc-cloud/test-support", "dep:zip"]
-admin-persist-sqlite = ["admin", "meshy-dcc-gateway-admin/persist-sqlite"]
-telemetry = ["dep:meshy-dcc-telemetry", "dep:opentelemetry"]
+traffic-capture-sqlite = ["dep:rusqlite"]
+admin-persist-sqlite = ["admin", "meshy-dcc-gateway-admin/persist-sqlite", "traffic-capture-sqlite"]
+telemetry = ["dep:meshy-dcc-telemetry", "meshy-dcc-telemetry/otel", "dep:opentelemetry"]
 prometheus = ["telemetry", "meshy-dcc-telemetry/prometheus", "dep:prometheus"]
 mdns = ["meshy-dcc-transport/mdns"]
 # Set by meshy-dcc-server's `otlp-exporter`. Without it the server cannot export

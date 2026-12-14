@@ -13,11 +13,14 @@ import os
 import pytest
 
 # Import local modules
-from meshy_dcc_core import PyBufferPool
+import meshy_dcc_core
 from meshy_dcc_core import PyDccLauncher
-from meshy_dcc_core import PySceneDataKind
 from meshy_dcc_core import TransportAddress
 from meshy_dcc_core import TransportScheme
+
+PyBufferPool = getattr(meshy_dcc_core, "PyBufferPool", None)
+PySceneDataKind = getattr(meshy_dcc_core, "PySceneDataKind", None)
+_SKIP_SHM = pytest.mark.skipif(PyBufferPool is None, reason="Built without the `shm` Cargo feature")
 
 # ===========================================================================
 # PyDccLauncher tests
@@ -298,6 +301,7 @@ class TestTransportSchemeSelectAddress:
 # ===========================================================================
 
 
+@_SKIP_SHM
 class TestPySceneDataKindVariants:
     """Tests for PySceneDataKind enum variants."""
 
@@ -347,6 +351,7 @@ class TestPySceneDataKindVariants:
 # ===========================================================================
 
 
+@_SKIP_SHM
 class TestPyBufferPoolConstruction:
     """Tests for PyBufferPool construction and basic properties."""
 
@@ -382,6 +387,7 @@ class TestPyBufferPoolConstruction:
         assert pool.available() == 1
 
 
+@_SKIP_SHM
 class TestPyBufferPoolAcquireRelease:
     """Tests for PyBufferPool acquire and release (via del) semantics."""
 
@@ -428,6 +434,7 @@ class TestPyBufferPoolAcquireRelease:
 # ===========================================================================
 
 
+@_SKIP_SHM
 class TestPySharedBufferOperations:
     """Tests for PySharedBuffer read/write/clear/metadata operations."""
 

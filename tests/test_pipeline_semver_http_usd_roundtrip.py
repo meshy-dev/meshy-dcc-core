@@ -23,6 +23,7 @@ import json
 # Import third-party modules
 import pytest
 
+import meshy_dcc_core
 from meshy_dcc_core import McpHttpConfig
 from meshy_dcc_core import McpHttpServer
 from meshy_dcc_core import McpServerHandle
@@ -32,9 +33,11 @@ from meshy_dcc_core import SemVer
 from meshy_dcc_core import ToolDispatcher
 from meshy_dcc_core import ToolPipeline
 from meshy_dcc_core import ToolRegistry
-from meshy_dcc_core import UsdStage
 from meshy_dcc_core import VersionConstraint
-from meshy_dcc_core import VtValue
+
+UsdStage = getattr(meshy_dcc_core, "UsdStage", None)
+VtValue = getattr(meshy_dcc_core, "VtValue", None)
+_SKIP_USD = pytest.mark.skipif(UsdStage is None, reason="Built without the `usd` Cargo feature")
 
 # ── fixtures ──────────────────────────────────────────────────────────────────
 
@@ -596,6 +599,7 @@ class TestMcpHttpServer:
 # ── UsdStage to_json / from_json ──────────────────────────────────────────────
 
 
+@_SKIP_USD
 class TestUsdStageJsonRoundTrip:
     """Tests for UsdStage.to_json() / UsdStage.from_json()."""
 

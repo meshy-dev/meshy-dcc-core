@@ -28,6 +28,7 @@ mod feedback;
 mod lifecycle_impl;
 #[cfg(feature = "admin")]
 mod marketplace_ws;
+#[cfg(feature = "admin")]
 pub(crate) mod marketplace_ws_protocol;
 mod mcp_impl;
 mod notification_impl;

@@ -129,6 +129,7 @@ fn unix_now() -> u64 {
 }
 
 /// Record that the admin page is open.
+#[cfg(any(test, feature = "admin"))]
 pub(crate) fn note_ui_presence() {
     UI_SEEN_UNIX.store(unix_now(), std::sync::atomic::Ordering::Relaxed);
 }

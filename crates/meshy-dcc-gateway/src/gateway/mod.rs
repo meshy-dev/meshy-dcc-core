@@ -63,6 +63,7 @@ pub mod openapi;
 pub mod origin_guard;
 pub(crate) mod port_recovery;
 pub mod proxy;
+#[cfg(feature = "admin")]
 pub mod record_replay;
 pub mod relay_registration;
 pub(crate) mod request_meta;
@@ -78,6 +79,7 @@ pub mod state;
 pub mod telemetry;
 pub mod tools;
 pub mod traffic;
+#[cfg(feature = "self-update")]
 pub(crate) mod update_manifest;
 
 pub use caller_attribution::ClientAttributionStore;

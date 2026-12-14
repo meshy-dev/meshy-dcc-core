@@ -351,6 +351,7 @@ Standalone `meshy-dcc-server` without `--app` registers as `dcc_type` from MESHY
 
 /// Every skill each live instance offers, in every field and unprojected, for
 /// the admin Skills page (the agent-facing projection pages and trims rows).
+#[cfg(any(test, feature = "admin"))]
 pub(crate) async fn list_skills_by_instance(
     gs: &GatewayState,
 ) -> Vec<(Uuid, String, Result<Vec<Value>, String>)> {

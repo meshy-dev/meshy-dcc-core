@@ -10,7 +10,7 @@ set shell := ["sh", "-cu"]
 # Opt-in Cargo features that must ship in every wheel. Add new features here
 # and every recipe below — as well as CI workflows invoking `just build-*` —
 # will pick them up automatically.
-OPT_FEATURES := "workflow,scheduler,prometheus,job-persist-sqlite,admin,mcp-2026-07-28"
+OPT_FEATURES := "workflow,mcp-2026-07-28"
 CLI_BIN := if os_family() == "windows" { ".\\target\\release\\meshy-dcc.exe" } else { "./target/release/meshy-dcc" }
 
 # Feature set for `maturin develop` (no abi3, extension-module linkage)
@@ -243,7 +243,7 @@ dev:
 # Build abi3-py38 release wheel and install it
 install:
     just stubgen
-    maturin build --release --out dist --features {{WHEEL_FEATURES}}
+    maturin build --release --compression-level 9 --out dist --features {{WHEEL_FEATURES}}
     pip install --force-reinstall --no-index --find-links dist meshy-dcc-core
 
 # Build abi3-py38 release wheel (dist/ only, no install).
@@ -251,7 +251,7 @@ install:
 # --find-interpreter, --target, etc. without duplicating feature flags.
 build *EXTRA:
     just stubgen
-    maturin build --release --out dist --features {{WHEEL_FEATURES}} {{EXTRA}}
+    maturin build --release --compression-level 9 --out dist --features {{WHEEL_FEATURES}} {{EXTRA}}
 
 # Install dev/test dependencies
 install-dev-deps:

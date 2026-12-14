@@ -5,9 +5,12 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use meshy_dcc_actions::events::EventEnvelope;
+#[cfg(feature = "traffic-capture-sqlite")]
 use rusqlite::{Connection, params};
+#[cfg(feature = "traffic-capture-sqlite")]
 use serde_json::{Value, json};
 
+#[cfg(feature = "traffic-capture-sqlite")]
 use super::TrafficCaptureError;
 
 pub(super) trait TrafficSink: Send + Sync + std::fmt::Debug {
@@ -83,11 +86,13 @@ impl TrafficSink for JsonlTrafficSink {
     }
 }
 
+#[cfg(feature = "traffic-capture-sqlite")]
 #[derive(Debug)]
 pub(super) struct SqliteTrafficSink {
     conn: Mutex<Connection>,
 }
 
+#[cfg(feature = "traffic-capture-sqlite")]
 impl SqliteTrafficSink {
     pub(super) fn open(path: &Path) -> Result<Self, TrafficCaptureError> {
         ensure_parent_dir(path)?;
@@ -99,6 +104,7 @@ impl SqliteTrafficSink {
     }
 }
 
+#[cfg(feature = "traffic-capture-sqlite")]
 impl TrafficSink for SqliteTrafficSink {
     fn record(&self, event: &EventEnvelope) {
         let envelope = event.to_value();
@@ -158,6 +164,7 @@ impl TrafficSink for SqliteTrafficSink {
     }
 }
 
+#[cfg(feature = "traffic-capture-sqlite")]
 const SQLITE_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS traffic_frames (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -192,6 +199,7 @@ fn ensure_parent_dir(path: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
 
+#[cfg(feature = "traffic-capture-sqlite")]
 fn attr_str(attrs: &Value, pointer: &str) -> Option<String> {
     attrs
         .pointer(pointer)
@@ -199,6 +207,7 @@ fn attr_str(attrs: &Value, pointer: &str) -> Option<String> {
         .map(ToString::to_string)
 }
 
+#[cfg(feature = "traffic-capture-sqlite")]
 fn attr_u64(attrs: &Value, pointer: &str) -> Option<u64> {
     attrs.pointer(pointer).and_then(Value::as_u64)
 }

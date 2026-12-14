@@ -20,7 +20,7 @@ mod debug;
 pub mod domain;
 mod durable_store;
 mod experiments;
-mod feedback_report;
+pub use meshy_dcc_gateway_core::feedback_report;
 mod governance;
 mod health;
 mod issue_report;

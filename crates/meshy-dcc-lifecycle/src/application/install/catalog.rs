@@ -5,14 +5,17 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "attestation")]
 use meshy_dcc_attestation::{GitHubAttestationPolicy, verify_attested_bytes};
 use meshy_dcc_catalog::CatalogEntry;
+#[cfg(feature = "attestation")]
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::domain::install_catalog::{CatalogProvenance, CatalogSource};
 
 const MAX_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(feature = "attestation")]
 const MAX_LIFETIME: u64 = 7 * 24 * 60 * 60;
 
 #[derive(Debug, Clone)]
@@ -41,6 +44,7 @@ pub(super) fn bundled_sha256() -> String {
         .collect()
 }
 
+#[cfg(feature = "attestation")]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {
@@ -48,6 +52,7 @@ struct Envelope {
     attestation: serde_json::Value,
 }
 
+#[cfg(feature = "attestation")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Payload {
@@ -62,6 +67,9 @@ struct Payload {
 pub(super) enum RefreshError {
     #[error("official installation catalog is unavailable")]
     Unavailable,
+    #[cfg(not(feature = "attestation"))]
+    #[error("signed install catalog verification is unavailable in this build")]
+    VerifierUnavailable,
     #[error("installation catalog rejected: {0}")]
     Invalid(String),
     #[error("installation catalog cache could not be persisted")]
@@ -229,7 +237,19 @@ fn read_verified_cache(path: &Path, now: u64) -> Result<Option<ResolvedCatalog>,
 }
 
 fn resolve_cached() -> Result<ResolvedCatalog, RefreshError> {
-    let cached = read_verified_cache(&cache_path()?, now_seconds()?)?;
+    let cached = match read_verified_cache(&cache_path()?, now_seconds()?) {
+        Ok(cached) => cached,
+        #[cfg(not(feature = "attestation"))]
+        Err(RefreshError::VerifierUnavailable) => {
+            tracing::warn!(
+                "signed install catalog cache present, but attestation verification is not \
+                 compiled into this build; falling back to bundled official catalog without \
+                 consuming unverified cache bytes"
+            );
+            return ResolvedCatalog::bundled().map_err(invalid);
+        }
+        Err(error) => return Err(error),
+    };
     cached_or_bundled(cached, now_seconds()?)
 }
 
@@ -337,6 +357,7 @@ async fn download_from(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, R
     Ok(bytes)
 }
 
+#[cfg(feature = "attestation")]
 fn verify(bytes: &[u8], now: u64, require_current: bool) -> Result<ResolvedCatalog, RefreshError> {
     if bytes.len() > MAX_BYTES {
         return Err(invalid("envelope exceeds size limit"));
@@ -375,6 +396,16 @@ fn verify(bytes: &[u8], now: u64, require_current: bool) -> Result<ResolvedCatal
     })
 }
 
+#[cfg(not(feature = "attestation"))]
+fn verify(
+    _bytes: &[u8],
+    _now: u64,
+    _require_current: bool,
+) -> Result<ResolvedCatalog, RefreshError> {
+    Err(RefreshError::VerifierUnavailable)
+}
+
+#[cfg(feature = "attestation")]
 fn validate_payload(
     payload: &Payload,
     now: u64,
@@ -473,5 +504,69 @@ fn persist_verified(
     persist(path, bytes)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "attestation"))]
 mod tests;
+
+#[cfg(all(test, not(feature = "attestation")))]
+mod slim_tests {
+    use super::*;
+    use meshy_dcc_test_utils::EnvVarsGuard;
+
+    #[test]
+    fn verify_reports_verifier_unavailable_distinct_from_invalid() {
+        let err = verify(b"{\"catalog\":\"{}\",\"attestation\":{}}", 1500, false).unwrap_err();
+        assert!(matches!(err, RefreshError::VerifierUnavailable));
+    }
+
+    #[test]
+    fn cached_observation_falls_back_to_bundled_without_consuming_unverified_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("install-catalog-v1.json");
+        let signed_like_cache = serde_json::json!({
+            "catalog": serde_json::json!({
+                "schema_version": 1,
+                "source_revision": "a".repeat(40),
+                "issued_at": 1_000,
+                "expires_at": 9_999_999_999u64,
+                "entries": [{
+                    "name": "meshy-dcc-unverified-sentinel",
+                    "description": "must never be consumed without attestation verification",
+                    "dcc": ["unverified-sentinel"]
+                }]
+            }).to_string(),
+            "attestation": {"mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json"}
+        });
+        std::fs::write(&cache, serde_json::to_vec(&signed_like_cache).unwrap()).unwrap();
+
+        let _env = EnvVarsGuard::set(&[("MESHY_DCC_INSTALL_CACHE", Some(cache.to_str().unwrap()))]);
+
+        let service = super::super::InstallService::cached();
+        let resolved = service.load_catalog(None).unwrap();
+        assert_eq!(resolved.provenance.source, CatalogSource::Bundled);
+        assert!(
+            !resolved
+                .entries
+                .iter()
+                .any(|entry| entry.name == "meshy-dcc-unverified-sentinel"),
+            "unverified cache entries must never be consumed"
+        );
+
+        let observed = super::super::observe_software(None).unwrap();
+        assert!(
+            observed.get("catalog").is_some() || observed.get("software").is_some(),
+            "software observation must succeed with bundled fallback: {observed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn online_refresh_still_rejects_when_verifier_is_unavailable() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("install-catalog-v1.json");
+        std::fs::write(&cache, b"{\"catalog\":\"{}\",\"attestation\":{}}").unwrap();
+
+        let _env = EnvVarsGuard::set(&[("MESHY_DCC_INSTALL_CACHE", Some(cache.to_str().unwrap()))]);
+
+        let err = resolve(false).await.unwrap_err();
+        assert!(matches!(err, RefreshError::VerifierUnavailable));
+    }
+}

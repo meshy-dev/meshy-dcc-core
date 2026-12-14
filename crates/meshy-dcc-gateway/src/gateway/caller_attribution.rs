@@ -14,7 +14,7 @@ use tokio::sync::RwLock;
 
 use super::http_limits::GatewayIngressState;
 use crate::gateway::admin::trace::AgentContext;
-pub(crate) use meshy_dcc_gateway_admin::{
+pub(crate) use meshy_dcc_gateway_core::domain::agent_context::{
     INTERNAL_AUTH_SUBJECT_HEADER, INTERNAL_FORWARDED_FOR_HEADER, INTERNAL_SOURCE_IP_HEADER,
 };
 

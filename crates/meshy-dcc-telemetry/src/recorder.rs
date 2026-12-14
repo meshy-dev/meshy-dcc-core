@@ -12,12 +12,16 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
+#[cfg(feature = "otel")]
 use opentelemetry::metrics::{Counter, Histogram};
+#[cfg(feature = "otel")]
 use opentelemetry::{KeyValue, global};
 use tracing::instrument;
 
 use crate::report::BenchReport;
-use crate::types::{ToolMetrics, span_keys};
+use crate::types::ToolMetrics;
+#[cfg(feature = "otel")]
+use crate::types::span_keys;
 
 // ── Duration store (in-memory) ────────────────────────────────────────────────
 
@@ -82,12 +86,16 @@ struct ActionState {
 #[derive(Clone)]
 pub struct ToolRecorder {
     /// OpenTelemetry counter for action invocations.
+    #[cfg(feature = "otel")]
     invocation_counter: Counter<u64>,
     /// OpenTelemetry counter for action successes.
+    #[cfg(feature = "otel")]
     success_counter: Counter<u64>,
     /// OpenTelemetry counter for action failures.
+    #[cfg(feature = "otel")]
     failure_counter: Counter<u64>,
     /// OpenTelemetry histogram for action execution duration.
+    #[cfg(feature = "otel")]
     duration_histogram: Histogram<f64>,
     /// In-memory per-action state for summary queries.
     state: Arc<Mutex<HashMap<String, ActionState>>>,
@@ -96,20 +104,27 @@ pub struct ToolRecorder {
 impl ToolRecorder {
     /// Create a new `ToolRecorder` using the global meter.
     pub fn new(scope: &'static str) -> Self {
+        #[cfg(not(feature = "otel"))]
+        let _ = scope;
+        #[cfg(feature = "otel")]
         let meter = global::meter(scope);
         ToolRecorder {
+            #[cfg(feature = "otel")]
             invocation_counter: meter
                 .u64_counter("meshy_dcc.action.invocations")
                 .with_description("Total number of action invocations")
                 .build(),
+            #[cfg(feature = "otel")]
             success_counter: meter
                 .u64_counter("meshy_dcc.action.successes")
                 .with_description("Number of successful action invocations")
                 .build(),
+            #[cfg(feature = "otel")]
             failure_counter: meter
                 .u64_counter("meshy_dcc.action.failures")
                 .with_description("Number of failed action invocations")
                 .build(),
+            #[cfg(feature = "otel")]
             duration_histogram: meter
                 .f64_histogram("meshy_dcc.action.duration_ms")
                 .with_description("Action execution duration in milliseconds")
@@ -125,11 +140,14 @@ impl ToolRecorder {
     /// [`RecordingGuard::finish`] to record the duration.
     #[instrument(skip(self), fields(action = action_name, dcc = dcc_name))]
     pub fn start(&self, action_name: &str, dcc_name: &str) -> RecordingGuard {
-        let attrs = vec![
-            KeyValue::new(span_keys::ACTION_NAME, action_name.to_string()),
-            KeyValue::new(span_keys::DCC_NAME, dcc_name.to_string()),
-        ];
-        self.invocation_counter.add(1, &attrs);
+        #[cfg(feature = "otel")]
+        {
+            let attrs = vec![
+                KeyValue::new(span_keys::ACTION_NAME, action_name.to_string()),
+                KeyValue::new(span_keys::DCC_NAME, dcc_name.to_string()),
+            ];
+            self.invocation_counter.add(1, &attrs);
+        }
 
         {
             let mut state = self.state.lock();
@@ -154,21 +172,26 @@ impl ToolRecorder {
         success: bool,
     ) {
         let ms = duration.as_secs_f64() * 1_000.0;
-        let attrs = vec![
-            KeyValue::new(span_keys::ACTION_NAME, action_name.to_string()),
-            KeyValue::new(span_keys::DCC_NAME, dcc_name.to_string()),
-            KeyValue::new(
-                span_keys::OPERATION_SUCCESS,
-                if success { "true" } else { "false" },
-            ),
-        ];
+        #[cfg(not(feature = "otel"))]
+        let _ = dcc_name;
+        #[cfg(feature = "otel")]
+        {
+            let attrs = vec![
+                KeyValue::new(span_keys::ACTION_NAME, action_name.to_string()),
+                KeyValue::new(span_keys::DCC_NAME, dcc_name.to_string()),
+                KeyValue::new(
+                    span_keys::OPERATION_SUCCESS,
+                    if success { "true" } else { "false" },
+                ),
+            ];
 
-        self.duration_histogram.record(ms, &attrs);
+            self.duration_histogram.record(ms, &attrs);
 
-        if success {
-            self.success_counter.add(1, &attrs);
-        } else {
-            self.failure_counter.add(1, &attrs);
+            if success {
+                self.success_counter.add(1, &attrs);
+            } else {
+                self.failure_counter.add(1, &attrs);
+            }
         }
 
         let mut state = self.state.lock();

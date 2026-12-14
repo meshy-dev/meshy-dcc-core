@@ -798,9 +798,45 @@ _EXPERIMENTAL_NAMES: frozenset[str] = frozenset(
         "resolve_lazy_symbol",
     }
 )
+# Opt-in Cargo-feature-gated symbols compiled into ``meshy_dcc_core._core`` only
+# when the corresponding Cargo feature is enabled (absent from the slim default
+# wheel). Accessing them on a slim build raises a clear ``AttributeError`` (or
+# ``ImportError`` on ``from meshy_dcc_core import ...``) naming the feature,
+# without affecting package import or ``__all__``.
+_OPTIONAL_FEATURE_SYMBOLS: dict[str, str] = {
+    # `scheduler` Cargo feature
+    "ScheduleSpec": "scheduler",
+    "TriggerSpec": "scheduler",
+    "hmac_sha256_hex": "scheduler",
+    "parse_schedules_yaml": "scheduler",
+    "verify_hub_signature_256": "scheduler",
+    # `shm` Cargo feature
+    "PyBufferPool": "shm",
+    "PySceneDataKind": "shm",
+    "PySharedBuffer": "shm",
+    "PySharedSceneBuffer": "shm",
+    "gc_orphans": "shm",
+    # `usd` Cargo feature
+    "SdfPath": "usd",
+    "UsdPrim": "usd",
+    "UsdStage": "usd",
+    "VtValue": "usd",
+    "mpu_to_units": "usd",
+    "scene_info_json_to_stage": "usd",
+    "stage_to_scene_info_json": "usd",
+    "units_to_mpu": "usd",
+}
+
 _EXPERIMENTAL_LAZY: dict[str, str] = {name: module for name, module in _ALL_LAZY.items() if name in _EXPERIMENTAL_NAMES}
-_STABLE_LAZY: dict[str, str] = {name: module for name, module in _ALL_LAZY.items() if name not in _EXPERIMENTAL_NAMES}
-_LAZY: dict[str, str] = {**_STABLE_LAZY, **_EXPERIMENTAL_LAZY}
+_FEATURE_LAZY: dict[str, str] = {
+    name: module for name, module in _ALL_LAZY.items() if name in _OPTIONAL_FEATURE_SYMBOLS
+}
+_STABLE_LAZY: dict[str, str] = {
+    name: module
+    for name, module in _ALL_LAZY.items()
+    if name not in _EXPERIMENTAL_NAMES and name not in _OPTIONAL_FEATURE_SYMBOLS
+}
+_LAZY: dict[str, str] = {**_STABLE_LAZY, **_EXPERIMENTAL_LAZY, **_FEATURE_LAZY}
 
 # Optional symbols that may not exist in all wheel builds; return None instead of AttributeError.
 _OPTIONAL: frozenset[str] = frozenset(
@@ -809,10 +845,8 @@ _OPTIONAL: frozenset[str] = frozenset(
         "OutputCapture",
         "PromptHandle",
         "ResourceHandle",
-        "ScheduleSpec",
         "SessionEventBuffer",
         "ToolSpec",
-        "TriggerSpec",
     }
 )
 

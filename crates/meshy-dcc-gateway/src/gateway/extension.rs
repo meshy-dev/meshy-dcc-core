@@ -116,7 +116,7 @@ impl ExtensionContext {
     }
 
     /// The middleware chain of the gateway that mounts the extension.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "admin"))]
     pub(crate) fn middleware_chain(&self) -> &super::middleware::MiddlewareChain {
         &self.state.middleware_chain
     }

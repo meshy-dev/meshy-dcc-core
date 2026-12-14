@@ -16,11 +16,9 @@
 use std::collections::HashMap;
 use std::time::SystemTime;
 
-use axum::http::HeaderMap;
+use http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-pub use crate::trace_log::TraceLog;
 
 // Re-export agent context types from the split module.
 pub use super::agent_context::{
@@ -375,7 +373,7 @@ impl TracePayload {
     }
 }
 
-pub(crate) const SENSITIVE_INPUT_PLACEHOLDER: &str = "[REDACTED_SENSITIVE_INPUT]";
+pub const SENSITIVE_INPUT_PLACEHOLDER: &str = "[REDACTED_SENSITIVE_INPUT]";
 
 pub(crate) fn redact_sensitive_input_fields(value: &mut Value) {
     match value {
@@ -726,7 +724,3 @@ mod timestamp_serde {
         Ok(UNIX_EPOCH + Duration::from_millis(ms))
     }
 }
-
-#[cfg(test)]
-#[path = "../trace_tests.rs"]
-mod tests;
