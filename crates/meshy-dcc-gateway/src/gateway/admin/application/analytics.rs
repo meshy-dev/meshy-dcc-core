@@ -23,7 +23,8 @@ pub async fn handle_admin_analytics_overview(
     let audits = fetch_audits(
         &state,
         now.checked_sub(analytics_range_duration(&query.range)),
-    );
+    )
+    .await;
     (
         StatusCode::OK,
         axum::Json(analytics_overview_payload(&audits, &query.range, now)),
@@ -38,7 +39,8 @@ pub async fn handle_admin_analytics_timeseries(
     let audits = fetch_audits(
         &state,
         SystemTime::now().checked_sub(analytics_range_duration(&query.range)),
-    );
+    )
+    .await;
     (
         StatusCode::OK,
         axum::Json(analytics_timeseries_payload(
@@ -57,7 +59,8 @@ pub async fn handle_admin_analytics_heatmap(
     let audits = fetch_audits(
         &state,
         SystemTime::now().checked_sub(analytics_range_duration(&query.range)),
-    );
+    )
+    .await;
     (
         StatusCode::OK,
         axum::Json(analytics_heatmap_payload(&audits, &query.range)),
@@ -72,7 +75,8 @@ pub async fn handle_admin_analytics_export(
     let audits = fetch_audits(
         &state,
         SystemTime::now().checked_sub(analytics_range_duration(&query.range)),
-    );
+    )
+    .await;
     let (body, content_type, extension) = if query.format == "csv" {
         (
             analytics_csv_export(&audits),
@@ -99,9 +103,12 @@ pub async fn handle_admin_analytics_export(
     response
 }
 
-fn fetch_audits(state: &AdminState, cutoff: Option<SystemTime>) -> Vec<AdminAuditRecord> {
+async fn fetch_audits(state: &AdminState, cutoff: Option<SystemTime>) -> Vec<AdminAuditRecord> {
     if let Some(ref lane) = state.admin_sqlite_lane {
-        lane.reader().list_audits_since(cutoff, 50_000)
+        let reader = lane.reader();
+        tokio::task::spawn_blocking(move || reader.list_audits_since(cutoff, 50_000))
+            .await
+            .unwrap_or_default()
     } else if let Some(ref log) = state.audit_log {
         log.lock()
             .iter()

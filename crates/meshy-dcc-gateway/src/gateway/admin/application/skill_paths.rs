@@ -22,12 +22,17 @@ async fn wait_for_custom_skill_path_visible(
     needle: &str,
 ) {
     for _ in 0..80 {
-        if lane
-            .reader()
-            .list_custom_skill_paths()
-            .iter()
-            .any(|(_, p)| p == needle)
-        {
+        let reader = lane.reader();
+        let needle_owned = needle.to_owned();
+        let visible = tokio::task::spawn_blocking(move || {
+            reader
+                .list_custom_skill_paths()
+                .iter()
+                .any(|(_, p)| p == &needle_owned)
+        })
+        .await
+        .unwrap_or(false);
+        if visible {
             return;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -40,12 +45,16 @@ async fn wait_until_custom_skill_path_id_removed(
     id: i64,
 ) {
     for _ in 0..80 {
-        if !lane
-            .reader()
-            .list_custom_skill_paths()
-            .iter()
-            .any(|(i, _)| *i == id)
-        {
+        let reader = lane.reader();
+        let still_present = tokio::task::spawn_blocking(move || {
+            reader
+                .list_custom_skill_paths()
+                .iter()
+                .any(|(i, _)| *i == id)
+        })
+        .await
+        .unwrap_or(false);
+        if !still_present {
             return;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -67,7 +76,7 @@ fn push_admin_operator_note(state: &AdminState, msg: String) {
 
 /// `GET /admin/api/skill-paths` — skill search paths (snapshot + SQLite custom).
 pub async fn handle_admin_skill_paths(State(s): State<AdminState>) -> impl IntoResponse {
-    Json(crate::gateway::admin::application::skill_health::build_skill_paths_payload(&s))
+    Json(crate::gateway::admin::application::skill_health::build_skill_paths_payload(&s).await)
 }
 
 /// `POST /admin/api/skill-paths` — enqueue a custom path; embedder hook may reload disk catalog.

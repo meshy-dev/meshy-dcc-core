@@ -81,12 +81,40 @@ use super::capability::search_cache::SearchCache;
 /// path working for the ~30 files that already import it.
 pub use meshy_dcc_gateway_core::PendingCall;
 
+mod readiness_cache;
 mod views;
+pub use readiness_cache::{DEFAULT_READINESS_CACHE_TTL, ReadinessCache};
 pub use views::{DiscoveryState, EventState, RoutingState, ServerState};
 pub(crate) use views::{
     merge_gateway_sources, retain_transition_statuses, set_transition_status,
     transition_live_rows_async,
 };
+
+/// Build the shared loopback-safe HTTP client that never follows redirects.
+///
+/// Uses [`meshy_dcc_gateway_ensure::local_client_builder`] so requests to this
+/// computer continue to bypass system proxy environment variables while remote
+/// targets still honor them.
+pub(crate) fn build_no_redirect_http_client() -> Result<reqwest::Client, reqwest::Error> {
+    meshy_dcc_gateway_ensure::local_client_builder()
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
+/// Build the shared no-redirect HTTP client, falling back to a plain
+/// no-redirect client if builder configuration fails.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub(crate) fn default_no_redirect_http_client() -> reqwest::Client {
+    build_no_redirect_http_client().unwrap_or_else(|_| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default()
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolveInstanceError {
@@ -182,6 +210,11 @@ pub struct GatewayState {
     /// Port the gateway's facade listens on (issue #419).
     pub own_port: u16,
     pub http_client: reqwest::Client,
+    /// Shared loopback-safe HTTP client that rejects redirects and has no
+    /// client-wide request timeout so callers apply per-request deadlines.
+    pub no_redirect_http_client: reqwest::Client,
+    /// Short-TTL per-instance readiness cache for steady-state backend calls.
+    pub readiness_cache: Arc<ReadinessCache>,
     /// Sending side of the voluntary-yield channel.
     ///
     /// Sending `true` causes the gateway's HTTP server to perform a
@@ -458,18 +491,21 @@ impl GatewayState {
                 .await;
             self.instance_diagnostics
                 .record_probe(entry.instance_id, report, failure);
-            if outcome.is_ready()
-                && self
+            if outcome.is_ready() {
+                if self
                     .registry
                     .update_status_if_unchanged_async(entry.clone(), ServiceStatus::Available)
                     .await
                     .unwrap_or(false)
-            {
-                tracing::info!(
-                    dcc_type = %entry.dcc_type,
-                    instance_id = %entry.instance_id,
-                    "Readiness probe green on request — marked Available"
-                );
+                {
+                    tracing::info!(
+                        dcc_type = %entry.dcc_type,
+                        instance_id = %entry.instance_id,
+                        "Readiness probe green on request — marked Available"
+                    );
+                }
+            } else {
+                self.readiness_cache.evict(entry.instance_id);
             }
         }));
         let _ = tokio::time::timeout(BOOTING_PROBE_BUDGET, probes).await;
@@ -575,6 +611,7 @@ impl GatewayState {
             .write()
             .prune_expired(std::time::SystemTime::now());
         for instance_id in expired {
+            self.readiness_cache.evict(instance_id);
             self.capability_index
                 .remove_instance_with_status(instance_id, "heartbeat-timeout");
         }

@@ -50,7 +50,10 @@ pub async fn handle_admin_artifacts(
 
     if let Some(ref lane) = s.admin_sqlite_lane {
         let reader = lane.reader();
-        for trace in reader.list_traces_since(None, limit) {
+        let persisted = tokio::task::spawn_blocking(move || reader.list_traces_since(None, limit))
+            .await
+            .unwrap_or_default();
+        for trace in persisted {
             if let Some(output) = &trace.output
                 && let Ok(parsed) = serde_json::from_str::<Value>(&output.content)
             {

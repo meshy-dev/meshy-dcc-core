@@ -57,10 +57,14 @@ pub async fn build_debug_bundle(state: &AdminState, lookup_id: &str) -> Option<V
     if !traces
         .iter()
         .any(|trace| trace.request_id == lookup_id || trace.trace_id == lookup_id)
-        && let Some(trace) =
-            recent_trace(state, lookup_id).or_else(|| persisted_trace(state, lookup_id))
     {
-        traces.push(trace);
+        let extra = match recent_trace(state, lookup_id) {
+            Some(trace) => Some(trace),
+            None => persisted_trace(state, lookup_id).await,
+        };
+        if let Some(trace) = extra {
+            traces.push(trace);
+        }
     }
     let gateway_events = state
         .gateway
@@ -75,10 +79,12 @@ pub async fn build_debug_bundle(state: &AdminState, lookup_id: &str) -> Option<V
 pub async fn collect_audits(state: &AdminState, limit: usize) -> Vec<AdminAuditRecord> {
     let mut by_id: HashMap<String, AdminAuditRecord> = HashMap::new();
     if let Some(lane) = &state.admin_sqlite_lane {
-        for rec in lane
-            .reader()
-            .list_audits_recent(limit.saturating_mul(4).max(500))
-        {
+        let reader = lane.reader();
+        let fetch_limit = limit.saturating_mul(4).max(500);
+        let persisted = tokio::task::spawn_blocking(move || reader.list_audits_recent(fetch_limit))
+            .await
+            .unwrap_or_default();
+        for rec in persisted {
             by_id.insert(rec.request_id.clone(), rec);
         }
     }
@@ -97,10 +103,13 @@ pub async fn collect_traces(state: &AdminState, limit: usize) -> Vec<DispatchTra
     flush_admin_sqlite(state).await;
     let mut by_id: HashMap<String, DispatchTrace> = HashMap::new();
     if let Some(lane) = &state.admin_sqlite_lane {
-        for trace in lane
-            .reader()
-            .list_traces_since(None, limit.saturating_mul(4).max(500))
-        {
+        let reader = lane.reader();
+        let fetch_limit = limit.saturating_mul(4).max(500);
+        let persisted =
+            tokio::task::spawn_blocking(move || reader.list_traces_since(None, fetch_limit))
+                .await
+                .unwrap_or_default();
+        for trace in persisted {
             by_id.insert(trace.request_id.clone(), trace);
         }
     }
@@ -120,7 +129,7 @@ pub(crate) async fn find_trace(state: &AdminState, request_id: &str) -> Option<D
         return Some(trace);
     }
     flush_admin_sqlite(state).await;
-    persisted_trace(state, request_id)
+    persisted_trace(state, request_id).await
 }
 
 fn recent_trace(state: &AdminState, request_id: &str) -> Option<DispatchTrace> {
@@ -128,11 +137,13 @@ fn recent_trace(state: &AdminState, request_id: &str) -> Option<DispatchTrace> {
 }
 
 /// The SQLite row for `request_id`, read without a barrier: the caller flushes.
-fn persisted_trace(state: &AdminState, request_id: &str) -> Option<DispatchTrace> {
-    state
-        .admin_sqlite_lane
-        .as_ref()
-        .and_then(|lane| lane.reader().get_trace(request_id))
+async fn persisted_trace(state: &AdminState, request_id: &str) -> Option<DispatchTrace> {
+    let reader = state.admin_sqlite_lane.as_ref()?.reader();
+    let request_id = request_id.to_owned();
+    tokio::task::spawn_blocking(move || reader.get_trace(&request_id))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Let the SQLite writer apply every queued row before a read, so a trace

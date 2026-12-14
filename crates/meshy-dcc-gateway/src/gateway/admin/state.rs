@@ -182,7 +182,7 @@ impl AdminState {
         self
     }
 
-    pub fn recording_for_caller(
+    pub async fn recording_for_caller(
         &self,
         session_id: &str,
         recording_id: &str,
@@ -191,11 +191,18 @@ impl AdminState {
             return Some(draft);
         }
         let lane = self.admin_sqlite_lane.as_ref()?;
-        let rows = lane.reader().list_recording_events(
-            session_id,
-            recording_id,
-            crate::gateway::record_replay::MAX_RECORDING_EVENTS * 2 + 4,
-        );
+        let reader = lane.reader();
+        let sid = session_id.to_owned();
+        let rid = recording_id.to_owned();
+        let rows = tokio::task::spawn_blocking(move || {
+            reader.list_recording_events(
+                &sid,
+                &rid,
+                crate::gateway::record_replay::MAX_RECORDING_EVENTS * 2 + 4,
+            )
+        })
+        .await
+        .ok()?;
         let (draft, newly_interrupted) =
             crate::gateway::record_replay::recover_recording(recording_id, &rows)?;
         if draft.session_id != session_id {

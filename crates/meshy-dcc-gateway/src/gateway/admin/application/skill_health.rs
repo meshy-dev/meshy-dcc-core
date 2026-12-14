@@ -65,7 +65,7 @@ pub(super) async fn build_skill_inventory_payload(
                 .collect(),
         })
         .collect::<Vec<_>>();
-    let path_rows = build_skill_path_rows(state);
+    let path_rows = build_skill_path_rows(state).await;
     let missing_path_count = path_rows
         .iter()
         .filter(|row| row.get("status").and_then(Value::as_str) == Some("missing"))
@@ -81,8 +81,8 @@ pub(super) async fn build_skill_inventory_payload(
     )
 }
 
-pub(in crate::gateway::admin) fn build_skill_paths_payload(state: &AdminState) -> Value {
-    let paths = build_skill_path_rows(state);
+pub(in crate::gateway::admin) async fn build_skill_paths_payload(state: &AdminState) -> Value {
+    let paths = build_skill_path_rows(state).await;
     let missing = paths
         .iter()
         .filter(|row| row.get("status").and_then(Value::as_str) == Some("missing"))
@@ -98,7 +98,7 @@ pub(in crate::gateway::admin) fn build_skill_paths_payload(state: &AdminState) -
     })
 }
 
-fn build_skill_path_rows(state: &AdminState) -> Vec<Value> {
+async fn build_skill_path_rows(state: &AdminState) -> Vec<Value> {
     let mut rows: Vec<Value> = state
         .skill_paths_snapshot
         .iter()
@@ -107,7 +107,10 @@ fn build_skill_path_rows(state: &AdminState) -> Vec<Value> {
         .collect();
     if let Some(ref lane) = state.admin_sqlite_lane {
         let reader = lane.reader();
-        for (id, path) in reader.list_custom_skill_paths() {
+        let custom = tokio::task::spawn_blocking(move || reader.list_custom_skill_paths())
+            .await
+            .unwrap_or_default();
+        for (id, path) in custom {
             if !rows.iter().any(|value| {
                 value.get("path_hash").and_then(Value::as_str)
                     == Some(skill_path_hash(&path).as_str())

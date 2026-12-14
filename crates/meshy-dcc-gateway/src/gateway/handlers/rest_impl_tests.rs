@@ -77,6 +77,8 @@ fn test_gateway_state_with_debug_routes(
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap(),
+        no_redirect_http_client: crate::gateway::state::default_no_redirect_http_client(),
+        readiness_cache: Arc::new(crate::gateway::state::ReadinessCache::default()),
         yield_tx: Arc::new(yield_tx),
         events_tx: Arc::new(events_tx),
         protocol_version: Arc::new(RwLock::new(None)),
@@ -2002,4 +2004,254 @@ async fn gateway_rest_v1_call_single_tool_slug_accepts_params_alias() {
     )
     .unwrap();
     assert_eq!(input["radius"], 3.0);
+}
+
+#[tokio::test]
+async fn readiness_cache_skips_redundant_probes_within_ttl_and_reprobes_after_expiry() {
+    use crate::gateway::capability::{CapabilityRecord, InstanceFingerprint};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let readyz_hits = Arc::new(AtomicUsize::new(0));
+    let call_hits = Arc::new(AtomicUsize::new(0));
+    let readyz_hits_srv = readyz_hits.clone();
+    let call_hits_srv = call_hits.clone();
+
+    let app = axum::Router::new()
+        .route(
+            "/v1/readyz",
+            axum::routing::get(move || {
+                let hits = readyz_hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({
+                        "process": true,
+                        "dispatcher": true,
+                        "dcc": true
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/mcp",
+            axum::routing::post(move |axum::Json(req): axum::Json<Value>| {
+                let hits = call_hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": {
+                            "content": [{"type": "text", "text": "{\"ok\":true}"}],
+                            "isError": false
+                        }
+                    }))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let mut gs = test_gateway_state("1.2.3");
+    gs.readiness_cache = Arc::new(crate::gateway::state::ReadinessCache::new(
+        Duration::from_millis(120),
+    ));
+
+    let mut entry = ServiceEntry::new("maya", "127.0.0.1", port);
+    entry.metadata.insert(
+        crate::gateway::http_registration::ROLE_METADATA_KEY.into(),
+        crate::gateway::http_registration::ROLE_PER_DCC_SIDECAR.into(),
+    );
+    let iid = entry.instance_id;
+    gs.registry.register(entry).unwrap();
+
+    let slug = tool_slug("maya", &iid, "scene__ping");
+    let rec = CapabilityRecord::new(
+        slug.clone(),
+        "scene__ping".into(),
+        "scene__ping".into(),
+        Some("scene".into()),
+        "ping",
+        vec![],
+        "maya".into(),
+        iid,
+        false,
+        true,
+        None,
+    );
+    gs.capability_index
+        .upsert_instance(iid, vec![rec], InstanceFingerprint(1));
+
+    // Back-to-back calls within TTL must issue only 1 readiness probe.
+    for _ in 0..3 {
+        let (status, body) = response_json(
+            handle_v1_call(
+                State(gs.clone()),
+                HeaderMap::new(),
+                Json(json!({"tool_slug": slug, "arguments": {}})),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "unexpected response body: {body}");
+    }
+    assert_eq!(call_hits.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        readyz_hits.load(Ordering::SeqCst),
+        1,
+        "back-to-back calls within TTL should reuse cached readiness"
+    );
+
+    // Wait past TTL expiry: the next call must re-probe readiness.
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let (status, _) = response_json(
+        handle_v1_call(
+            State(gs.clone()),
+            HeaderMap::new(),
+            Json(json!({"tool_slug": slug, "arguments": {}})),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(call_hits.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        readyz_hits.load(Ordering::SeqCst),
+        2,
+        "call after TTL expiry must issue a fresh readiness probe"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn readiness_cache_evicts_immediately_on_backend_failure() {
+    use crate::gateway::capability::{CapabilityRecord, InstanceFingerprint};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let readyz_hits = Arc::new(AtomicUsize::new(0));
+    let fail_next = Arc::new(AtomicBool::new(false));
+    let readyz_hits_srv = readyz_hits.clone();
+    let fail_next_srv = fail_next.clone();
+
+    let app = axum::Router::new()
+        .route(
+            "/v1/readyz",
+            axum::routing::get(move || {
+                let hits = readyz_hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({
+                        "process": true,
+                        "dispatcher": true,
+                        "dcc": true
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/mcp",
+            axum::routing::post(move |axum::Json(req): axum::Json<Value>| {
+                let fail = fail_next_srv.clone();
+                async move {
+                    if fail.swap(false, Ordering::SeqCst) {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(json!({"error": "injected failure"})),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "result": {
+                                "content": [{"type": "text", "text": "{\"ok\":true}"}],
+                                "isError": false
+                            }
+                        })),
+                    )
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let mut gs = test_gateway_state("1.2.3");
+    // Long TTL so only eviction can force a second probe.
+    gs.readiness_cache = Arc::new(crate::gateway::state::ReadinessCache::new(
+        Duration::from_secs(30),
+    ));
+
+    let mut entry = ServiceEntry::new("maya", "127.0.0.1", port);
+    entry.metadata.insert(
+        crate::gateway::http_registration::ROLE_METADATA_KEY.into(),
+        crate::gateway::http_registration::ROLE_PER_DCC_SIDECAR.into(),
+    );
+    let iid = entry.instance_id;
+    gs.registry.register(entry).unwrap();
+
+    let slug = tool_slug("maya", &iid, "scene__ping");
+    let rec = CapabilityRecord::new(
+        slug.clone(),
+        "scene__ping".into(),
+        "scene__ping".into(),
+        Some("scene".into()),
+        "ping",
+        vec![],
+        "maya".into(),
+        iid,
+        false,
+        true,
+        None,
+    );
+    gs.capability_index
+        .upsert_instance(iid, vec![rec], InstanceFingerprint(1));
+
+    // Call 1 populates cache (1 probe).
+    let (status, _) = response_json(
+        handle_v1_call(
+            State(gs.clone()),
+            HeaderMap::new(),
+            Json(json!({"tool_slug": slug, "arguments": {}})),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(readyz_hits.load(Ordering::SeqCst), 1);
+
+    // Call 2 hits cached readiness, fails on backend -> must evict cache immediately.
+    fail_next.store(true, Ordering::SeqCst);
+    let (status, _) = response_json(
+        handle_v1_call(
+            State(gs.clone()),
+            HeaderMap::new(),
+            Json(json!({"tool_slug": slug, "arguments": {}})),
+        )
+        .await,
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK);
+    assert_eq!(readyz_hits.load(Ordering::SeqCst), 1);
+
+    // Call 3 must re-probe readiness immediately despite the 30s TTL.
+    let (status, _) = response_json(
+        handle_v1_call(
+            State(gs.clone()),
+            HeaderMap::new(),
+            Json(json!({"tool_slug": slug, "arguments": {}})),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        readyz_hits.load(Ordering::SeqCst),
+        2,
+        "backend failure must immediately evict cached readiness"
+    );
+
+    server.abort();
 }

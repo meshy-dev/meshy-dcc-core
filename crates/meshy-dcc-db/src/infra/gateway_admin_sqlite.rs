@@ -4,12 +4,15 @@
 //! into its own trace/audit types.
 
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, ToSql, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, ToSql, params, params_from_iter};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -22,6 +25,7 @@ use crate::infra::feedback_finding_sqlite as finding;
 use crate::infra::feedback_report_sqlite::{
     insert_feedback_report, list_feedback_reports_json, prune_feedback_reports,
 };
+use crate::infra::gateway_admin_ro_pool::ReadOnlyPool;
 use crate::infra::gateway_admin_schema::GATEWAY_ADMIN_SQLITE_DDL;
 use crate::infra::gateway_admin_session_sqlite as session;
 use crate::infra::script_promotion_sqlite::{
@@ -30,6 +34,7 @@ use crate::infra::script_promotion_sqlite::{
 };
 
 const SCHEMA: &str = GATEWAY_ADMIN_SQLITE_DDL;
+const WRITER_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize)]
 struct TraceInsertMeta {
@@ -39,139 +44,112 @@ struct TraceInsertMeta {
 
 #[derive(Clone)]
 pub struct GatewayAdminSqliteReader {
-    path: PathBuf,
+    pool: Arc<ReadOnlyPool>,
 }
 
 impl GatewayAdminSqliteReader {
     #[must_use]
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            pool: Arc::new(ReadOnlyPool::new(path)),
+        }
     }
 
-    fn open_ro(&self) -> Option<Connection> {
-        Connection::open_with_flags(
-            &self.path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .ok()
+    fn path(&self) -> &Path {
+        self.pool.path()
     }
 
     /// Raw `trace_json` rows, newest first, bounded by `limit`.
     pub fn list_traces_since_json(&self, cutoff: Option<SystemTime>, limit: usize) -> Vec<String> {
-        let Some(conn) = self.open_ro() else {
-            return Vec::new();
-        };
         let cutoff_ms = cutoff
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let mut stmt = match conn.prepare_cached(
-            "SELECT trace_json FROM traces WHERE started_ms >= ?1 ORDER BY started_ms DESC LIMIT ?2",
-        ) {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        let rows = stmt.query_map(params![cutoff_ms, limit as i64], |row| {
-            let s: String = row.get(0)?;
-            Ok(s)
-        });
-        let Ok(rows) = rows else {
-            return Vec::new();
-        };
-        rows.filter_map(|r| r.ok()).collect()
+        self.pool
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT trace_json FROM traces WHERE started_ms >= ?1 ORDER BY started_ms DESC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![cutoff_ms, limit as i64], |row| {
+                    let s: String = row.get(0)?;
+                    Ok(s)
+                })?;
+                Ok(rows.filter_map(|r| r.ok()).collect())
+            })
+            .unwrap_or_default()
     }
 
     pub fn get_trace_json(&self, request_id: &str) -> Option<String> {
-        let conn = self.open_ro()?;
-        conn.query_row(
-            "SELECT trace_json FROM traces WHERE request_id = ?1",
-            params![request_id],
-            |row| row.get(0),
-        )
-        .ok()
+        self.pool
+            .with_conn(|conn| {
+                let mut stmt =
+                    conn.prepare_cached("SELECT trace_json FROM traces WHERE request_id = ?1")?;
+                stmt.query_row(params![request_id], |row| row.get(0))
+                    .optional()
+            })
+            .flatten()
     }
 
     pub fn list_audits_recent_json(&self, limit: usize) -> Vec<String> {
-        let Some(conn) = self.open_ro() else {
-            return Vec::new();
-        };
-        let mut stmt = match conn
-            .prepare_cached("SELECT audit_json FROM audits ORDER BY ts_ms DESC LIMIT ?1")
-        {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        let rows = stmt.query_map(params![limit as i64], |row| {
-            let s: String = row.get(0)?;
-            Ok(s)
-        });
-        let Ok(rows) = rows else {
-            return Vec::new();
-        };
-        rows.filter_map(|r| r.ok()).collect()
+        self.pool
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare_cached("SELECT audit_json FROM audits ORDER BY ts_ms DESC LIMIT ?1")?;
+                let rows = stmt.query_map(params![limit as i64], |row| {
+                    let s: String = row.get(0)?;
+                    Ok(s)
+                })?;
+                Ok(rows.filter_map(|r| r.ok()).collect())
+            })
+            .unwrap_or_default()
     }
 
     /// Raw `audit_json` rows with `ts_ms >= cutoff_ms`, newest first, bounded by `limit`.
     pub fn list_audits_since_json(&self, cutoff: Option<SystemTime>, limit: usize) -> Vec<String> {
-        let Some(conn) = self.open_ro() else {
-            return Vec::new();
-        };
         let cutoff_ms = cutoff
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let mut stmt = match conn.prepare_cached(
-            "SELECT audit_json FROM audits WHERE ts_ms >= ?1 ORDER BY ts_ms DESC LIMIT ?2",
-        ) {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        let rows = stmt.query_map(params![cutoff_ms, limit as i64], |row| {
-            let s: String = row.get(0)?;
-            Ok(s)
-        });
-        let Ok(rows) = rows else {
-            return Vec::new();
-        };
-        rows.filter_map(|r| r.ok()).collect()
+        self.pool
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT audit_json FROM audits WHERE ts_ms >= ?1 ORDER BY ts_ms DESC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![cutoff_ms, limit as i64], |row| {
+                    let s: String = row.get(0)?;
+                    Ok(s)
+                })?;
+                Ok(rows.filter_map(|r| r.ok()).collect())
+            })
+            .unwrap_or_default()
     }
 
     pub fn list_custom_skill_paths(&self) -> Vec<(i64, String)> {
-        let Some(conn) = self.open_ro() else {
-            return Vec::new();
-        };
-        let mut stmt =
-            match conn.prepare_cached("SELECT id, path FROM skill_paths_custom ORDER BY id ASC") {
-                Ok(s) => s,
-                Err(_) => return Vec::new(),
-            };
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        });
-        let Ok(rows) = rows else {
-            return Vec::new();
-        };
-        rows.filter_map(|r| r.ok()).collect()
+        self.pool
+            .with_conn(|conn| {
+                let mut stmt =
+                    conn.prepare_cached("SELECT id, path FROM skill_paths_custom ORDER BY id ASC")?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?;
+                Ok(rows.filter_map(|r| r.ok()).collect())
+            })
+            .unwrap_or_default()
     }
 
     pub fn list_deregistered_instances_json(&self, limit: usize) -> Vec<String> {
-        let Some(conn) = self.open_ro() else {
-            return Vec::new();
-        };
-        let mut stmt = match conn.prepare_cached(
-            "SELECT entry_json FROM deregistered_instances ORDER BY ts_ms DESC, id DESC LIMIT ?1",
-        ) {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        let rows = stmt.query_map(params![limit as i64], |row| {
-            let s: String = row.get(0)?;
-            Ok(s)
-        });
-        let Ok(rows) = rows else {
-            return Vec::new();
-        };
-        rows.filter_map(|r| r.ok()).collect()
+        self.pool
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT entry_json FROM deregistered_instances ORDER BY ts_ms DESC, id DESC LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![limit as i64], |row| {
+                    let s: String = row.get(0)?;
+                    Ok(s)
+                })?;
+                Ok(rows.filter_map(|r| r.ok()).collect())
+            })
+            .unwrap_or_default()
     }
 
     /// PIP-2751: List sessions, newest first, with optional filters.
@@ -181,24 +159,23 @@ impl GatewayAdminSqliteReader {
         dcc_type: Option<&str>,
         status: Option<&str>,
     ) -> Vec<String> {
-        let Some(conn) = self.open_ro() else {
-            return Vec::new();
-        };
-        session::list_sessions_json(&conn, limit, dcc_type, status)
+        self.pool
+            .with_conn(|conn| session::list_sessions_json(conn, limit, dcc_type, status))
+            .unwrap_or_default()
     }
 
     /// PIP-2751: Get a single session by id.
     pub fn get_session_json(&self, session_id: &str) -> Option<String> {
-        let conn = self.open_ro()?;
-        session::get_session_json(&conn, session_id)
+        self.pool
+            .with_conn(|conn| session::get_session_json(conn, session_id))
+            .flatten()
     }
 
     /// PIP-2751: List session events for a given session, newest first.
     pub fn list_session_events_json(&self, session_id: &str, limit: usize) -> Vec<String> {
-        let Some(conn) = self.open_ro() else {
-            return Vec::new();
-        };
-        session::list_session_events_json(&conn, session_id, limit)
+        self.pool
+            .with_conn(|conn| session::list_session_events_json(conn, session_id, limit))
+            .unwrap_or_default()
     }
 
     /// Read one recording's ordered projection from the shared session timeline.
@@ -208,50 +185,46 @@ impl GatewayAdminSqliteReader {
         recording_id: &str,
         limit: usize,
     ) -> Vec<String> {
-        let Some(conn) = self.open_ro() else {
-            return Vec::new();
-        };
-        session::list_recording_events_json(&conn, session_id, recording_id, limit)
+        self.pool
+            .with_conn(|conn| {
+                session::list_recording_events_json(conn, session_id, recording_id, limit)
+            })
+            .unwrap_or_default()
     }
 
     /// Return recording starts whose latest lifecycle event is still `started`.
     pub fn list_unfinished_recording_starts_json(&self, limit: usize) -> Vec<String> {
-        let Some(conn) = self.open_ro() else {
-            return Vec::new();
-        };
-        session::list_unfinished_recording_starts_json(&conn, limit)
+        self.pool
+            .with_conn(|conn| session::list_unfinished_recording_starts_json(conn, limit))
+            .unwrap_or_default()
     }
 
     /// List experiment definitions from the existing session event timeline.
     pub fn list_experiments_json(&self, limit: usize) -> Vec<String> {
-        let Some(conn) = self.open_ro() else {
-            return Vec::new();
-        };
-        session::list_experiments_json(&conn, limit)
+        self.pool
+            .with_conn(|conn| session::list_experiments_json(conn, limit))
+            .unwrap_or_default()
     }
 
     /// Project all events for one experiment from the shared session timeline.
     pub fn list_experiment_events_json(&self, experiment_id: &str, limit: usize) -> Vec<String> {
-        let Some(conn) = self.open_ro() else {
-            return Vec::new();
-        };
-        session::list_experiment_events_json(&conn, experiment_id, limit)
+        self.pool
+            .with_conn(|conn| session::list_experiment_events_json(conn, experiment_id, limit))
+            .unwrap_or_default()
     }
 
     /// PIP-2751: List tool calls for a given session, newest first.
     pub fn list_tool_calls_json(&self, session_id: &str, limit: usize) -> Vec<String> {
-        let Some(conn) = self.open_ro() else {
-            return Vec::new();
-        };
-        session::list_tool_calls_json(&conn, session_id, limit)
+        self.pool
+            .with_conn(|conn| session::list_tool_calls_json(conn, session_id, limit))
+            .unwrap_or_default()
     }
 
     /// PIP-2751: List all tool calls, newest first, with optional session filter.
     pub fn list_all_tool_calls_json(&self, limit: usize, session_id: Option<&str>) -> Vec<String> {
-        let Some(conn) = self.open_ro() else {
-            return Vec::new();
-        };
-        session::list_all_tool_calls_json(&conn, limit, session_id)
+        self.pool
+            .with_conn(|conn| session::list_all_tool_calls_json(conn, limit, session_id))
+            .unwrap_or_default()
     }
 
     /// Look up one report by its `(repo, fingerprint)` dedup key.
@@ -260,16 +233,16 @@ impl GatewayAdminSqliteReader {
         repo: &str,
         fingerprint: &str,
     ) -> Option<FeedbackFindingRow> {
-        let conn = self.open_ro()?;
-        finding::select_feedback_finding(&conn, repo, fingerprint).ok()
+        self.pool
+            .with_conn(|conn| finding::select_feedback_finding_opt(conn, repo, fingerprint))
+            .flatten()
     }
 
     /// Most recently seen reports, newest first, bounded by `limit`.
     pub fn list_feedback_findings(&self, limit: usize) -> Vec<FeedbackFindingRow> {
-        let Some(conn) = self.open_ro() else {
-            return Vec::new();
-        };
-        finding::list_feedback_findings(&conn, limit)
+        self.pool
+            .with_conn(|conn| finding::list_feedback_findings(conn, limit))
+            .unwrap_or_default()
     }
 
     pub fn list_agent_memory_json(
@@ -280,9 +253,6 @@ impl GatewayAdminSqliteReader {
         key_prefix: Option<&str>,
         limit: usize,
     ) -> Vec<String> {
-        let Some(conn) = self.open_ro() else {
-            return Vec::new();
-        };
         let mut sql = String::from(
             "SELECT id, layer, key, session_id, dcc_name, score, created_unix_secs, payload_json \
              FROM agent_memory WHERE 1 = 1",
@@ -306,31 +276,29 @@ impl GatewayAdminSqliteReader {
         }
         sql.push_str(" ORDER BY created_unix_secs DESC, score DESC, id DESC LIMIT ?");
         values.push(Box::new(limit.clamp(1, 1_000) as i64));
-        let refs: Vec<&dyn ToSql> = values.iter().map(|value| value.as_ref()).collect();
-        let mut stmt = match conn.prepare_cached(&sql) {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        let rows = stmt.query_map(params_from_iter(refs), |row| {
-            let payload_json: String = row.get(7)?;
-            let payload =
-                serde_json::from_str::<serde_json::Value>(&payload_json).unwrap_or_default();
-            Ok(json!({
-                "id": row.get::<_, i64>(0)?,
-                "layer": row.get::<_, String>(1)?,
-                "key": row.get::<_, String>(2)?,
-                "session_id": row.get::<_, String>(3)?,
-                "dcc_name": row.get::<_, String>(4)?,
-                "score": row.get::<_, f64>(5)?,
-                "created_unix_secs": row.get::<_, f64>(6)?,
-                "payload": payload,
+        self.pool
+            .with_conn(|conn| {
+                let refs: Vec<&dyn ToSql> = values.iter().map(|value| value.as_ref()).collect();
+                let mut stmt = conn.prepare_cached(&sql)?;
+                let rows = stmt.query_map(params_from_iter(refs), |row| {
+                    let payload_json: String = row.get(7)?;
+                    let payload = serde_json::from_str::<serde_json::Value>(&payload_json)
+                        .unwrap_or_default();
+                    Ok(json!({
+                        "id": row.get::<_, i64>(0)?,
+                        "layer": row.get::<_, String>(1)?,
+                        "key": row.get::<_, String>(2)?,
+                        "session_id": row.get::<_, String>(3)?,
+                        "dcc_name": row.get::<_, String>(4)?,
+                        "score": row.get::<_, f64>(5)?,
+                        "created_unix_secs": row.get::<_, f64>(6)?,
+                        "payload": payload,
+                    })
+                    .to_string())
+                })?;
+                Ok(rows.filter_map(|row| row.ok()).collect())
             })
-            .to_string())
-        });
-        let Ok(rows) = rows else {
-            return Vec::new();
-        };
-        rows.filter_map(|row| row.ok()).collect()
+            .unwrap_or_default()
     }
 
     /// #2297-A3: Read one persisted repeat counter as JSON.
@@ -341,19 +309,17 @@ impl GatewayAdminSqliteReader {
         dcc_type: &str,
         tool_name: &str,
     ) -> Option<String> {
-        let conn = self.open_ro()?;
-        get_script_promotion_counter_json(&conn, sha256, dcc_type, tool_name)
-            .ok()
+        self.pool
+            .with_conn(|conn| get_script_promotion_counter_json(conn, sha256, dcc_type, tool_name))
             .flatten()
     }
 
     /// #2297-A3: Read repeat counters as JSON, most recently bumped first.
     #[must_use]
     pub fn list_script_promotion_counters_json(&self, limit: usize) -> Vec<String> {
-        let Some(conn) = self.open_ro() else {
-            return Vec::new();
-        };
-        list_script_promotion_counters_json(&conn, limit).unwrap_or_default()
+        self.pool
+            .with_conn(|conn| list_script_promotion_counters_json(conn, limit))
+            .unwrap_or_default()
     }
     /// Raw `report_json` rows for persisted feedback, newest first, bounded by `limit`.
     ///
@@ -368,10 +334,9 @@ impl GatewayAdminSqliteReader {
         severity: Option<&str>,
         limit: usize,
     ) -> Vec<String> {
-        let Some(conn) = self.open_ro() else {
-            return Vec::new();
-        };
-        list_feedback_reports_json(&conn, cutoff_ms, dcc, severity, limit).unwrap_or_default()
+        self.pool
+            .with_conn(|conn| list_feedback_reports_json(conn, cutoff_ms, dcc, severity, limit))
+            .unwrap_or_default()
     }
 }
 
@@ -503,6 +468,14 @@ struct LaneShared {
     progress: Arc<WriteProgress>,
     join: Mutex<Option<JoinHandle<()>>>,
     last_flush_warning: Mutex<Option<Instant>>,
+    /// Ensures `SCHEMA` DDL executes once at DB initialization rather than on
+    /// every synchronous write.
+    schema_initialized: AtomicBool,
+    /// Persistent write connection reused by synchronous upserts (e.g.
+    /// `upsert_feedback_finding`), avoiding per-call open + DDL overhead.
+    sync_writer: Mutex<Option<Connection>>,
+    #[cfg(test)]
+    ddl_runs: AtomicUsize,
 }
 
 impl Drop for LaneShared {
@@ -530,6 +503,7 @@ impl GatewayAdminSqliteLane {
         }
         {
             let conn = Connection::open(&path).map_err(|e| e.to_string())?;
+            let _ = conn.busy_timeout(WRITER_BUSY_TIMEOUT);
             conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
         }
 
@@ -555,6 +529,10 @@ impl GatewayAdminSqliteLane {
                 progress,
                 join: Mutex::new(Some(join)),
                 last_flush_warning: Mutex::new(None),
+                schema_initialized: AtomicBool::new(true),
+                sync_writer: Mutex::new(None),
+                #[cfg(test)]
+                ddl_runs: AtomicUsize::new(1),
             }),
         })
     }
@@ -688,24 +666,54 @@ impl GatewayAdminSqliteLane {
     /// Unlike the `try_persist_*` helpers this is **synchronous**: the gateway
     /// needs `occurrence_count` and the row id to build its HTTP response, and
     /// reading them back over the async lane would race the writer thread.
-    /// Opens its own connection to the same file (WAL permits concurrent
-    /// writers; SQLite serialises them).
+    /// Reuses a dedicated WAL writer connection and relies on the one-time DDL
+    /// run at lane initialization instead of re-executing `SCHEMA` per call.
     pub fn upsert_feedback_finding(
         &self,
         row: &FeedbackFindingInsert,
     ) -> Result<FeedbackFindingRow, DbError> {
-        let path = self.path();
-        let mut conn =
-            Connection::open(path).map_err(|error| DbError::Backend(error.to_string()))?;
+        let mut guard = self
+            .inner
+            .sync_writer
+            .lock()
+            .map_err(|_| DbError::Backend("sync writer lock poisoned".to_string()))?;
+        let need_ddl = !self.inner.schema_initialized.load(Ordering::Acquire);
+        if guard.is_none() {
+            let conn = open_sync_writer(self.path())?;
+            if need_ddl {
+                self.run_schema_ddl(&conn)?;
+            }
+            *guard = Some(conn);
+        }
+        let conn = guard.as_mut().expect("sync writer initialized");
+        match finding::upsert_feedback_finding(conn, row) {
+            Ok(persisted) => Ok(persisted),
+            Err(_) => {
+                // Drop a potentially stale connection (e.g. replaced DB file),
+                // ensure schema once on the replacement, and retry once.
+                *guard = None;
+                let mut fresh = open_sync_writer(self.path())?;
+                self.run_schema_ddl(&fresh)?;
+                let persisted = finding::upsert_feedback_finding(&mut fresh, row)?;
+                *guard = Some(fresh);
+                Ok(persisted)
+            }
+        }
+    }
+
+    fn run_schema_ddl(&self, conn: &Connection) -> Result<(), DbError> {
         conn.execute_batch(SCHEMA)
             .map_err(|error| DbError::Backend(error.to_string()))?;
-        finding::upsert_feedback_finding(&mut conn, row)
+        self.inner.schema_initialized.store(true, Ordering::Release);
+        #[cfg(test)]
+        self.inner.ddl_runs.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Filesystem path of the admin SQLite database.
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.inner.reader.path
+        self.inner.reader.path()
     }
 
     /// Look up one report by its dedup key without writing.
@@ -725,6 +733,14 @@ impl GatewayAdminSqliteLane {
     }
 }
 
+fn open_sync_writer(path: &Path) -> Result<Connection, DbError> {
+    let conn = Connection::open(path).map_err(|error| DbError::Backend(error.to_string()))?;
+    let _ = conn.busy_timeout(WRITER_BUSY_TIMEOUT);
+    conn.execute_batch("PRAGMA synchronous=NORMAL;")
+        .map_err(|error| DbError::Backend(error.to_string()))?;
+    Ok(conn)
+}
+
 fn writer_main(
     path: PathBuf,
     retention_days: u32,
@@ -735,7 +751,8 @@ fn writer_main(
         tracing::error!(path = %path.display(), "admin sqlite writer: failed to open DB");
         return;
     };
-    let _ = conn.execute_batch(SCHEMA);
+    let _ = conn.busy_timeout(WRITER_BUSY_TIMEOUT);
+    let _ = conn.execute_batch("PRAGMA synchronous=NORMAL;");
     let mut n: u64 = 0;
     while let Ok(msg) = rx.recv() {
         #[cfg(test)]
@@ -1640,5 +1657,137 @@ mod tests {
             "an experiment must stay visible regardless of newer foreign events"
         );
         assert!(events[0].contains("exp-old"));
+    }
+
+    #[test]
+    fn reader_reuses_persistent_ro_connection_across_queries() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("reuse.sqlite");
+        let lane = GatewayAdminSqliteLane::spawn(db, 30).expect("spawn");
+        lane.try_persist_trace_json(&trace_json("reuse-1"));
+        assert!(lane.flush());
+
+        let reader = lane.reader();
+        assert_eq!(reader.pool.open_count(), 0, "pool must open lazily");
+
+        for _ in 0..10 {
+            let traces = reader.list_traces_since_json(None, 10);
+            assert_eq!(traces.len(), 1);
+            assert!(reader.get_trace_json("reuse-1").is_some());
+        }
+        assert_eq!(
+            reader.pool.open_count(),
+            1,
+            "sequential reads should reuse a single persistent RO connection"
+        );
+    }
+
+    #[test]
+    fn reader_opens_lazily_when_database_appears_later() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("lazy.sqlite");
+
+        // Reader created before the DB file exists.
+        let reader = GatewayAdminSqliteReader::new(db.clone());
+        assert!(reader.list_traces_since_json(None, 10).is_empty());
+        assert!(reader.get_trace_json("lazy-1").is_none());
+        assert_eq!(reader.pool.open_count(), 0);
+
+        // Database is created later by the lane.
+        let lane = GatewayAdminSqliteLane::spawn(db, 30).expect("spawn");
+        lane.try_persist_trace_json(&trace_json("lazy-1"));
+        assert!(lane.flush());
+
+        assert!(reader.get_trace_json("lazy-1").is_some());
+        assert_eq!(reader.list_traces_since_json(None, 10).len(), 1);
+        assert_eq!(reader.pool.open_count(), 1);
+    }
+
+    #[test]
+    fn reader_recovers_when_database_file_is_replaced() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("replaced.sqlite");
+
+        let lane1 = GatewayAdminSqliteLane::spawn(db.clone(), 30).expect("spawn 1");
+        lane1.try_persist_trace_json(&trace_json("before-replace"));
+        assert!(lane1.flush());
+        let reader = lane1.reader();
+        assert!(reader.get_trace_json("before-replace").is_some());
+        drop(lane1);
+
+        // Delete and recreate the DB file at the same path.
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", db.display(), suffix));
+        }
+        assert!(reader.list_traces_since_json(None, 10).is_empty());
+
+        let lane2 = GatewayAdminSqliteLane::spawn(db, 30).expect("spawn 2");
+        lane2.try_persist_trace_json(&trace_json("after-replace"));
+        assert!(lane2.flush());
+
+        assert!(reader.get_trace_json("before-replace").is_none());
+        assert!(reader.get_trace_json("after-replace").is_some());
+    }
+
+    #[test]
+    fn reader_supports_concurrent_threads_safely() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("concurrent.sqlite");
+        let lane = GatewayAdminSqliteLane::spawn(db, 30).expect("spawn");
+        for i in 0..20 {
+            lane.try_persist_trace_json(&trace_json(&format!("conc-{i}")));
+        }
+        assert!(lane.flush());
+
+        let reader = lane.reader();
+        let handles: Vec<_> = (0..8)
+            .map(|t| {
+                let r = reader.clone();
+                std::thread::spawn(move || {
+                    for i in 0..20 {
+                        let list = r.list_traces_since_json(None, 50);
+                        assert_eq!(list.len(), 20);
+                        let id = format!("conc-{}", (t + i) % 20);
+                        assert!(r.get_trace_json(&id).is_some());
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn upsert_feedback_finding_does_not_rerun_ddl_per_call() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("findings.sqlite");
+        let lane = GatewayAdminSqliteLane::spawn(db, 30).expect("spawn");
+        assert_eq!(lane.inner.ddl_runs.load(Ordering::Relaxed), 1);
+
+        for i in 0..5 {
+            let row = FeedbackFindingInsert {
+                repo: "meshy-dev/meshy-dcc-core".to_string(),
+                fingerprint:
+                    "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+                        .to_string(),
+                issues_url: None,
+                route_rationale: None,
+                dcc_type: "maya".to_string(),
+                phase: "call".to_string(),
+                severity: "degraded".to_string(),
+                observed_at_ms: 1_700_000_000_000 + i,
+                report_json: r#"{"summary":"test"}"#.to_string(),
+            };
+            let persisted = lane.upsert_feedback_finding(&row).expect("upsert");
+            assert_eq!(persisted.occurrence_count, i + 1);
+        }
+
+        assert_eq!(
+            lane.inner.ddl_runs.load(Ordering::Relaxed),
+            1,
+            "SCHEMA DDL must run only once at initialization"
+        );
+        assert_eq!(lane.list_feedback_findings(10).len(), 1);
     }
 }

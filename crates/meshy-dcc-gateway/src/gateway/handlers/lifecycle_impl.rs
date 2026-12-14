@@ -202,31 +202,21 @@ pub async fn handle_v1_dcc_instance_stop(
         "session": session,
         "discard_unsaved": body.discard_unsaved,
     });
-    let stop_client = match meshy_dcc_gateway_ensure::local_client_builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(gs.backend_timeout.min(std::time::Duration::from_secs(10)))
+    match gs
+        .no_redirect_http_client
+        .post(stop_url)
         .timeout(gs.backend_timeout)
-        .build()
+        .json(&request)
+        .send()
+        .await
     {
-        Ok(client) => client,
-        Err(error) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(service_error_to_json(&ServiceError::new(
-                    "backend-error",
-                    format!("safe_stop_url client setup failed: {error}"),
-                ))),
-            )
-                .into_response();
-        }
-    };
-    match stop_client.post(stop_url).json(&request).send().await {
         Ok(response) => {
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
             let backend_response =
                 serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!(text));
             if status.is_success() {
+                gs.readiness_cache.evict(entry.instance_id);
                 (
                     StatusCode::OK,
                     Json(json!({

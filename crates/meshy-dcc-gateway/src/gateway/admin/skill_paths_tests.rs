@@ -42,6 +42,8 @@ fn make_gateway_state() -> GatewayState {
         own_host: "127.0.0.1".into(),
         own_port: 19765,
         http_client: reqwest::Client::new(),
+        no_redirect_http_client: crate::gateway::state::default_no_redirect_http_client(),
+        readiness_cache: Arc::new(crate::gateway::state::ReadinessCache::default()),
         yield_tx: Arc::new(yield_tx),
         events_tx: Arc::new(events_tx),
         protocol_version: Arc::new(RwLock::new(None)),

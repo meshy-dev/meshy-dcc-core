@@ -8,6 +8,7 @@ use meshy_dcc_transport::discovery::types::{
 };
 
 use crate::gateway::instance_diagnostics::InstanceDiagnosticsStore;
+use crate::gateway::state::ReadinessCache;
 
 /// Configuration for the health-check task.
 pub(crate) struct HealthCheckConfig {
@@ -15,6 +16,7 @@ pub(crate) struct HealthCheckConfig {
     pub own_port: u16,
     pub health_check_interval_secs: u64,
     pub health_check_failures: u32,
+    pub readiness_cache: Arc<ReadinessCache>,
     #[cfg(feature = "prometheus")]
     pub metrics: Arc<crate::gateway::event_log::GatewayMetrics>,
 }
@@ -118,6 +120,7 @@ pub(crate) fn spawn_health_check_task(
                 let key = format!("{}:{}", entry.dcc_type, entry.instance_id);
                 let id8 = entry.instance_id.to_string()[..8].to_string();
                 if entry.port == 0 {
+                    cfg.readiness_cache.evict(entry.instance_id);
                     let first_seen = port_zero_seen.insert(key.clone());
                     failure_counts.remove(&key);
                     if !matches!(entry.status, ServiceStatus::Booting) {
@@ -178,6 +181,7 @@ pub(crate) fn spawn_health_check_task(
                 }
 
                 if outcome.is_alive() {
+                    cfg.readiness_cache.evict(entry.instance_id);
                     if !matches!(entry.status, ServiceStatus::Booting)
                         && set_status(entry, ServiceStatus::Booting).await
                     {
@@ -201,6 +205,7 @@ pub(crate) fn spawn_health_check_task(
                     continue;
                 }
 
+                cfg.readiness_cache.evict(entry.instance_id);
                 let count = {
                     let c = failure_counts.entry(key.clone()).or_insert(0);
                     *c = c.saturating_add(1);
@@ -268,6 +273,7 @@ mod tests {
                 own_port: 19765,
                 health_check_interval_secs: 60,
                 health_check_failures: 1,
+                readiness_cache: Arc::new(ReadinessCache::default()),
                 #[cfg(feature = "prometheus")]
                 metrics: Arc::new(crate::gateway::event_log::GatewayMetrics::new()),
             },
@@ -346,6 +352,7 @@ mod tests {
                 own_port: 19765,
                 health_check_interval_secs: 1,
                 health_check_failures: 2,
+                readiness_cache: Arc::new(ReadinessCache::default()),
                 #[cfg(feature = "prometheus")]
                 metrics: Arc::new(crate::gateway::event_log::GatewayMetrics::new()),
             },
@@ -384,6 +391,7 @@ mod tests {
                 own_port: 19765,
                 health_check_interval_secs: 1,
                 health_check_failures: 1,
+                readiness_cache: Arc::new(ReadinessCache::default()),
                 #[cfg(feature = "prometheus")]
                 metrics: Arc::new(crate::gateway::event_log::GatewayMetrics::new()),
             },
@@ -444,6 +452,7 @@ mod tests {
                     own_port: 19765,
                     health_check_interval_secs: 60,
                     health_check_failures: 1,
+                    readiness_cache: Arc::new(ReadinessCache::default()),
                     #[cfg(feature = "prometheus")]
                     metrics: Arc::new(crate::gateway::event_log::GatewayMetrics::new()),
                 },

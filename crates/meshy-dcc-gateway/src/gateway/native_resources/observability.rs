@@ -69,8 +69,10 @@ pub fn parse(uri: &str) -> Option<Query> {
 pub async fn build_payload(gs: &GatewayState, query: &Query) -> Result<Value, String> {
     let state = admin_state(gs);
     match query {
-        Query::Experiments { limit } => experiment_list_payload(&state, *limit),
-        Query::Experiment { experiment_id } => experiment_detail_payload(&state, experiment_id),
+        Query::Experiments { limit } => experiment_list_payload(&state, *limit).await,
+        Query::Experiment { experiment_id } => {
+            experiment_detail_payload(&state, experiment_id).await
+        }
         Query::Governance { limit } => return Ok(build_governance_payload(&state, *limit).await),
     }
     .map_err(|error| error.message().to_owned())

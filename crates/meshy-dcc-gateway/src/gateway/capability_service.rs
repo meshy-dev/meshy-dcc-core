@@ -811,9 +811,14 @@ pub async fn call_service(
         meta_with_agent_context(meta, agent_context),
         host_ms,
     );
+    let needs_readiness_check = !is_backend_job_tool(&record.backend_tool);
+    let mut probed_readiness = false;
     let call_result = if is_backend_job_tool(&record.backend_tool)
         || (entry_uses_sidecar_dispatch(&entry) && !use_discovery_dispatch)
     {
+        let require_ready =
+            needs_readiness_check && !gs.readiness_cache.is_fresh(entry.instance_id, &url);
+        probed_readiness = require_ready;
         // MCP metadata belongs beside arguments, never inside tool kwargs.
         let params = json!({
             "name": &record.callable_id,
@@ -828,7 +833,7 @@ pub async fn call_service(
                 method: "tools/call",
                 params: Some(params),
                 request_id: Some(request_id.clone()),
-                require_ready: !is_backend_job_tool(&record.backend_tool),
+                require_ready,
                 trace_context,
                 traffic_capture: Some(&gs.traffic_capture),
                 timeout,
@@ -855,10 +860,14 @@ pub async fn call_service(
 
     match call_result {
         Ok(mut result) => {
+            if probed_readiness {
+                gs.readiness_cache.mark_ready(entry.instance_id, &url);
+            }
             inject_call_instance_meta(&mut result, &entry);
             Ok(result)
         }
         Err(failure) => {
+            gs.readiness_cache.evict(entry.instance_id);
             let e = failure.message;
             let backend_body = failure.body;
             let kind = backend_failure_kind(&e, backend_body.as_ref(), failure.timed_out);
@@ -1398,6 +1407,7 @@ async fn remove_missing_capability_instances(
             None => Some("exited".to_string()),
         };
         if let Some(previous_status) = previous_status {
+            gs.readiness_cache.evict(instance_id);
             super::capability::remove_instance_with_status(
                 &gs.capability_index,
                 instance_id,

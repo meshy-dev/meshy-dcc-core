@@ -101,7 +101,7 @@ pub async fn handle_experiments_list(
     State(state): State<AdminState>,
     Query(query): Query<ExperimentListQuery>,
 ) -> impl IntoResponse {
-    match experiment_list_payload(&state, query.limit.unwrap_or(100)) {
+    match experiment_list_payload(&state, query.limit.unwrap_or(100)).await {
         Ok(payload) => Json(payload).into_response(),
         Err(ExperimentReadError::SqliteUnavailable) => sqlite_unavailable(),
         Err(error) => invalid_request(error.message()),
@@ -252,7 +252,7 @@ pub async fn handle_experiment_detail(
     State(state): State<AdminState>,
     Path(experiment_id): Path<String>,
 ) -> impl IntoResponse {
-    match experiment_detail_payload(&state, &experiment_id) {
+    match experiment_detail_payload(&state, &experiment_id).await {
         Ok(payload) => Json(payload).into_response(),
         Err(ExperimentReadError::InvalidId) => {
             invalid_request(ExperimentReadError::InvalidId.message())
@@ -266,18 +266,22 @@ pub async fn handle_experiment_detail(
     }
 }
 
-pub(crate) fn experiment_list_payload(
+pub(crate) async fn experiment_list_payload(
     state: &AdminState,
     limit: usize,
 ) -> Result<Value, ExperimentReadError> {
     let Some(lane) = &state.admin_sqlite_lane else {
         return Err(ExperimentReadError::SqliteUnavailable);
     };
-    let experiments = lane.reader().list_experiments(limit.clamp(1, 1_000));
+    let reader = lane.reader();
+    let clamped = limit.clamp(1, 1_000);
+    let experiments = tokio::task::spawn_blocking(move || reader.list_experiments(clamped))
+        .await
+        .unwrap_or_default();
     Ok(project_experiment_list(experiments))
 }
 
-pub(crate) fn experiment_detail_payload(
+pub(crate) async fn experiment_detail_payload(
     state: &AdminState,
     experiment_id: &str,
 ) -> Result<Value, ExperimentReadError> {
@@ -287,9 +291,12 @@ pub(crate) fn experiment_detail_payload(
     let Some(lane) = &state.admin_sqlite_lane else {
         return Err(ExperimentReadError::SqliteUnavailable);
     };
-    let events = lane
-        .reader()
-        .list_experiment_events(experiment_id, MAX_EVENTS);
+    let reader = lane.reader();
+    let id = experiment_id.to_owned();
+    let events =
+        tokio::task::spawn_blocking(move || reader.list_experiment_events(&id, MAX_EVENTS))
+            .await
+            .unwrap_or_default();
     project_experiment_detail(events).ok_or(ExperimentReadError::NotFound)
 }
 

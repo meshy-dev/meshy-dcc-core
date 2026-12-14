@@ -48,13 +48,18 @@ pub async fn handle_admin_memory(
     let dcc_name = clean(query.dcc_name);
     let session_id = clean(query.session_id);
     let key_prefix = clean(query.key_prefix);
-    let rows = lane.reader().list_agent_memory(
-        layer.as_deref(),
-        dcc_name.as_deref(),
-        session_id.as_deref(),
-        key_prefix.as_deref(),
-        limit,
-    );
+    let reader = lane.reader();
+    let rows = tokio::task::spawn_blocking(move || {
+        reader.list_agent_memory(
+            layer.as_deref(),
+            dcc_name.as_deref(),
+            session_id.as_deref(),
+            key_prefix.as_deref(),
+            limit,
+        )
+    })
+    .await
+    .unwrap_or_default();
     Json(json!({
         "enabled": true,
         "memory": rows,
@@ -104,12 +109,16 @@ async fn wait_until_agent_memory_id_removed(
     id: i64,
 ) {
     for _ in 0..80 {
-        if !lane
-            .reader()
-            .list_agent_memory(None, None, None, None, 1_000)
-            .iter()
-            .any(|row| row.get("id").and_then(Value::as_i64) == Some(id))
-        {
+        let reader = lane.reader();
+        let still_present = tokio::task::spawn_blocking(move || {
+            reader
+                .list_agent_memory(None, None, None, None, 1_000)
+                .iter()
+                .any(|row| row.get("id").and_then(Value::as_i64) == Some(id))
+        })
+        .await
+        .unwrap_or(false);
+        if !still_present {
             return;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
