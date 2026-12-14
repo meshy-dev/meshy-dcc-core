@@ -61,9 +61,9 @@ import {
   useWorkflowsQuery,
 } from '../hooks/queries';
 import type { SupportedLocale } from '../i18n';
-import { filterLogs, isProblemLog, normalizeLogRow, summarizeLogSeverity, type LogSeverityFilter } from '../logs';
+import { filterLogs, isProblemLog, normalizeLogRow, summarizeLogSeverity } from '../logs';
 import type { ReliabilityTab, SessionsTab } from '../navigation';
-import type { PushAdminUrlOptions, TracesTab } from './navigation';
+import type { OpsUiState, PushAdminUrlOptions, TracesTab } from './navigation';
 import {
   buildDebugSignals,
   buildFailureSignals,
@@ -114,6 +114,7 @@ export type DeveloperOpsShellProps = {
   tracesTab: TracesTab;
   sessionsTab: SessionsTab;
   reliabilityTab: ReliabilityTab;
+  opsUi: OpsUiState;
   healthQuery: SharedHealthQuery;
   workersQuery: SharedWorkersQuery;
   onPushAdminUrl: (panel: Panel, opts?: PushAdminUrlOptions) => void;
@@ -145,20 +146,31 @@ export function DeveloperOpsShell({
   tracesTab,
   sessionsTab,
   reliabilityTab,
+  opsUi,
   healthQuery,
   workersQuery,
   onPushAdminUrl,
   onGoToPanel,
   t,
 }: DeveloperOpsShellProps) {
-  const [selectedWorkflowId, setSelectedWorkflowId] = useState<string | null>(null);
-  const [logSeverityFilter, setLogSeverityFilter] = useState<LogSeverityFilter>('all');
+  const {
+    setupUrlMode,
+    setSetupUrlMode,
+    directInstanceId,
+    setDirectInstanceId,
+    memorySessionId,
+    setMemorySessionId,
+    selectedWorkflowId,
+    setSelectedWorkflowId,
+    logSeverityFilter,
+    setLogSeverityFilter,
+    slowOnly,
+    setSlowOnly,
+  } = opsUi;
   /// Filtered counts from the SkillsPanel for the cross-panel search-meta line.
   const [skillCounts, setSkillCounts] = useState({ skills: 0, paths: 0 });
-  const [memorySessionId, setMemorySessionId] = useState('');
   const [trafficDetail, setTrafficDetail] = useState<string>('Select a traffic frame row for detail.');
   const [callDetail, setCallDetail] = useState<string>('Select a call row for trace detail.');
-  const [slowOnly, setSlowOnly] = useState(false);
   const [copiedNotice, setCopiedNotice] = useState<string>('');
   const [listSearch, setListSearch] = useState('');
   const [instanceUpdateNotices, setInstanceUpdateNotices] = useState<Record<string, InstanceUpdateNotice>>({});
@@ -625,6 +637,10 @@ export function DeveloperOpsShell({
           health={health}
           instanceRows={instanceRows}
           instanceSummary={instanceSummary}
+          setupUrlMode={setupUrlMode}
+          onSetupUrlModeChange={setSetupUrlMode}
+          directInstanceId={directInstanceId}
+          onDirectInstanceIdChange={setDirectInstanceId}
           updatedAt={updatedAt.setup}
           error={errors.setup}
           copiedNotice={copiedNotice}

@@ -60,8 +60,54 @@ function createFetchMock() {
             mcp_url: 'http://127.0.0.1:8765/mcp',
             stale: false,
           },
+          {
+            instance_id: 'blender-inst-2',
+            display_name: 'Blender 5.0',
+            dcc_type: 'blender',
+            status: 'ready',
+            mcp_url: 'http://127.0.0.1:8766/mcp',
+            stale: false,
+          },
         ],
-        summary: { live: 1, stale: 0, unhealthy: 0 },
+        summary: { live: 2, stale: 0, unhealthy: 0 },
+      });
+    }
+    if (path.endsWith('/sessions')) {
+      return jsonResponse({
+        sessions: [
+          {
+            session_id: 'sess-alpha-001',
+            parent_session_id: null,
+            status: 'active',
+            dcc_type: 'maya',
+            instance_id: 'maya-inst-1',
+            started_at_ms: Date.parse('2026-05-18T07:00:00.000Z'),
+            last_activity_at_ms: Date.parse('2026-05-18T07:30:00.000Z'),
+            ended_at_ms: null,
+            end_reason_json: null,
+            tool_call_count: 12,
+            error_count: 0,
+            core_version: '0.3.0',
+            adapter_version: null,
+            build_sha: null,
+          },
+        ],
+        summary: { total: 1, active: 1, ended: 0, error_sessions: 0, total_calls: 12 },
+      });
+    }
+    if (path.endsWith('/memory')) {
+      return jsonResponse({
+        enabled: true,
+        memory: [],
+        summary: {
+          total: 0,
+          by_dcc: {},
+          positive: 0,
+          negative: 0,
+          ok_count: 0,
+          fail_count: 0,
+          hit_rate_pct: null,
+        },
       });
     }
     if (path.endsWith('/connectors')) {
@@ -316,5 +362,96 @@ describe('App ProductApp / DeveloperOpsShell split', () => {
     expect(container.querySelector('main.main-stage.pd-stage')).toBeInTheDocument();
     expect(container.querySelector('.discover-panel')).not.toBeInTheDocument();
     expect(vi.mocked(devShellModule.DeveloperOpsShell).mock.calls.length).toBe(opsCountBeforeReturn);
+  });
+
+  it('preserves Setup direct endpoint mode and selected instance across Instances and Product navigation', async () => {
+    window.localStorage.setItem('meshy-dcc-ui-developer', '1');
+    // Polyfill pointer/scroll methods used by Radix Select in jsdom.
+    if (!Element.prototype.hasPointerCapture) {
+      Element.prototype.hasPointerCapture = () => false;
+    }
+    if (!Element.prototype.releasePointerCapture) {
+      Element.prototype.releasePointerCapture = () => {};
+    }
+    if (!Element.prototype.scrollIntoView) {
+      Element.prototype.scrollIntoView = () => {};
+    }
+
+    setUrl('?panel=setup');
+    const { container } = renderApp();
+
+    // Wait for workers to load so Direct mode is enabled.
+    const directBtn = await screen.findByRole('button', { name: 'Direct' });
+    await waitFor(() => expect(directBtn).not.toBeDisabled());
+    fireEvent.click(directBtn);
+    expect(directBtn).toHaveAttribute('aria-pressed', 'true');
+
+    // Choose the second instance (Blender 5.0 -> :8766/mcp) in the Direct instance picker.
+    const picker = container.querySelector('#setup-instance-picker') as HTMLElement;
+    expect(picker).toBeInTheDocument();
+    fireEvent.click(picker);
+    const blenderOption = await screen.findByRole('option', { name: /Blender 5\.0/ });
+    fireEvent.click(blenderOption);
+
+    await waitFor(() => {
+      expect(container.querySelector('.setup-url-box code')).toHaveTextContent(/:8766\/mcp$/);
+    });
+
+    // Leave Setup via its Instances shortcut (unmounts SetupPanelSection), then return.
+    fireEvent.click(container.querySelector('.command-aside-runtime-link')!);
+    expect(container.querySelector('.instances-panel')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Command Center' }));
+    expect(container.querySelector('.setup-panel')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Direct' })).toHaveAttribute('aria-pressed', 'true');
+    expect(container.querySelector('.setup-url-box code')).toHaveTextContent(/:8766\/mcp$/);
+
+    // Leave Developer Mode completely to Settings (unmounts DeveloperOpsShell), then return to Setup.
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    expect(container.querySelector('main.main-stage.pd-stage')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Command Center' }));
+    expect(container.querySelector('.setup-panel')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Direct' })).toHaveAttribute('aria-pressed', 'true');
+    expect(container.querySelector('.setup-url-box code')).toHaveTextContent(/:8766\/mcp$/);
+  });
+
+  it('preserves Memory session filter across Settings navigation and browser Back', async () => {
+    window.localStorage.setItem('meshy-dcc-ui-developer', '1');
+    setUrl('?panel=sessions');
+    const { container } = renderApp();
+
+    // Expand the session row and open Memory for that session.
+    const sessionRow = await screen.findByTitle('sess-alpha-001');
+    fireEvent.click(sessionRow);
+    const viewMemoryBtn = await screen.findByRole('button', { name: 'View context' });
+    fireEvent.click(viewMemoryBtn);
+
+    expect(container.querySelector('.memory-panel')).toBeInTheDocument();
+    expect(screen.getByPlaceholderText('Session')).toHaveValue('sess-alpha-001');
+    await waitFor(() => {
+      expect(requestedUrls.some((url) => url.includes('/admin/api/memory') && url.includes('session_id=sess-alpha-001'))).toBe(true);
+    });
+
+    // Navigate to Settings (Product page -> unmounts DeveloperOpsShell).
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    expect(container.querySelector('main.main-stage.pd-stage')).toBeInTheDocument();
+    expect(container.querySelector('.memory-panel')).not.toBeInTheDocument();
+
+    // Simulate browser Back returning to ?panel=sessions&sessionsTab=memory.
+    const memoryRequestsBeforeBack = requestedUrls.filter(
+      (url) => url.includes('/admin/api/memory') && url.includes('session_id=sess-alpha-001'),
+    ).length;
+    setUrl('?panel=sessions&sessionsTab=memory');
+    fireEvent(window, new PopStateEvent('popstate'));
+
+    expect(container.querySelector('.memory-panel')).toBeInTheDocument();
+    expect(screen.getByPlaceholderText('Session')).toHaveValue('sess-alpha-001');
+    await waitFor(() => {
+      const countAfterBack = requestedUrls.filter(
+        (url) => url.includes('/admin/api/memory') && url.includes('session_id=sess-alpha-001'),
+      ).length;
+      expect(countAfterBack).toBeGreaterThanOrEqual(memoryRequestsBeforeBack);
+    });
   });
 });

@@ -44,6 +44,10 @@ export type SetupPanelSectionProps = {
   health: HealthPayload | null;
   instanceRows: InstanceRow[];
   instanceSummary: InstanceSummary;
+  setupUrlMode: SetupUrlMode;
+  onSetupUrlModeChange: (mode: SetupUrlMode) => void;
+  directInstanceId: string;
+  onDirectInstanceIdChange: (id: string) => void;
   updatedAt: string;
   error?: string;
   copiedNotice: string;
@@ -58,6 +62,10 @@ export function SetupPanelSection({
   health,
   instanceRows,
   instanceSummary,
+  setupUrlMode,
+  onSetupUrlModeChange,
+  directInstanceId,
+  onDirectInstanceIdChange,
   updatedAt,
   error,
   copiedNotice,
@@ -67,9 +75,7 @@ export function SetupPanelSection({
   onRefresh,
   t,
 }: SetupPanelSectionProps) {
-  const [setupUrlMode, setSetupUrlMode] = useState<SetupUrlMode>('local');
   const [clientPlatform] = useState<ClientPlatform>(() => detectClientPlatform());
-  const [directInstanceId, setDirectInstanceId] = useState<string>('');
 
   const directSetupInstanceRows = useMemo(
     () => instanceRows.filter((instance) => !instance.stale && instance.mcp_url && !instance.mcp_url.includes(':0/')),
@@ -96,9 +102,9 @@ export function SetupPanelSection({
 
   useEffect(() => {
     if (!directInstanceId && directSetupInstanceRows.length > 0) {
-      setDirectInstanceId(directSetupInstanceRows[0].instance_id);
+      onDirectInstanceIdChange(directSetupInstanceRows[0].instance_id);
     }
-  }, [directInstanceId, directSetupInstanceRows]);
+  }, [directInstanceId, directSetupInstanceRows, onDirectInstanceIdChange]);
 
   const openConfigLocation = useCallback((target: IdeTarget, configPath: string) => {
     const href = configPathFileUrl(configPath);
@@ -139,7 +145,7 @@ export function SetupPanelSection({
             className={setupUrlMode === 'local' ? 'setup-mode active' : 'setup-mode'}
             type="button"
             aria-pressed={setupUrlMode === 'local'}
-            onClick={() => setSetupUrlMode('local')}
+            onClick={() => onSetupUrlModeChange('local')}
           >
             {t('setup.mode.local')}
           </button>
@@ -148,7 +154,7 @@ export function SetupPanelSection({
             type="button"
             aria-pressed={setupUrlMode === 'lan'}
             disabled={!lanUrl}
-            onClick={() => lanUrl && setSetupUrlMode('lan')}
+            onClick={() => lanUrl && onSetupUrlModeChange('lan')}
           >
             {t('setup.mode.lan')}
           </button>
@@ -157,7 +163,7 @@ export function SetupPanelSection({
             type="button"
             aria-pressed={setupUrlMode === 'direct'}
             disabled={directSetupInstanceRows.length === 0}
-            onClick={() => directSetupInstanceRows.length > 0 && setSetupUrlMode('direct')}
+            onClick={() => directSetupInstanceRows.length > 0 && onSetupUrlModeChange('direct')}
           >
             {t('setup.mode.direct')}
           </button>
@@ -182,7 +188,7 @@ export function SetupPanelSection({
             <Select
               value={selectedDirectInstance?.instance_id ?? ''}
               disabled={directSetupInstanceRows.length === 0}
-              onValueChange={setDirectInstanceId}
+              onValueChange={onDirectInstanceIdChange}
             >
               <SelectTrigger
                 className="admin-select-trigger setup-instance-select-trigger"

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { NavigateOptions, OpenApiSource, Panel, Translator } from '../admin-types';
+import { useCallback, useEffect, useMemo, useState, type Dispatch, type SetStateAction } from 'react';
+import type { NavigateOptions, OpenApiSource, Panel, SetupUrlMode, Translator } from '../admin-types';
 import {
   gatewayOpenApiSource,
   NAVIGATION,
@@ -13,6 +13,7 @@ import type { DiscoverTab } from '../features/discover';
 import type { OverviewTab } from '../features/overview';
 import type { DevLink } from '../features/product';
 import type { MessageKey } from '../i18n';
+import type { LogSeverityFilter } from '../logs';
 import {
   canonicalAdminPanelTarget,
   readDiscoverTabFromUrl,
@@ -74,6 +75,51 @@ export const PRODUCT_PANELS = new Set<Panel>(['home', 'library', 'connectors', '
 
 export function isProductPanel(panel: Panel): boolean {
   return PRODUCT_PANELS.has(panel);
+}
+
+/// Lightweight Developer Mode UI selection/filter state that survives
+/// navigation across Product <-> Developer boundaries and sub-panel switches
+/// without mounting any ops queries on Product pages.
+export type OpsUiState = {
+  setupUrlMode: SetupUrlMode;
+  setSetupUrlMode: (mode: SetupUrlMode) => void;
+  directInstanceId: string;
+  setDirectInstanceId: (id: string) => void;
+  memorySessionId: string;
+  setMemorySessionId: (id: string) => void;
+  selectedWorkflowId: string | null;
+  setSelectedWorkflowId: (id: string | null) => void;
+  logSeverityFilter: LogSeverityFilter;
+  setLogSeverityFilter: (filter: LogSeverityFilter) => void;
+  slowOnly: boolean;
+  setSlowOnly: Dispatch<SetStateAction<boolean>>;
+};
+
+export function useOpsUiState(): OpsUiState {
+  const [setupUrlMode, setSetupUrlMode] = useState<SetupUrlMode>('local');
+  const [directInstanceId, setDirectInstanceId] = useState<string>('');
+  const [memorySessionId, setMemorySessionId] = useState<string>('');
+  const [selectedWorkflowId, setSelectedWorkflowId] = useState<string | null>(null);
+  const [logSeverityFilter, setLogSeverityFilter] = useState<LogSeverityFilter>('all');
+  const [slowOnly, setSlowOnly] = useState(false);
+
+  return useMemo(
+    () => ({
+      setupUrlMode,
+      setSetupUrlMode,
+      directInstanceId,
+      setDirectInstanceId,
+      memorySessionId,
+      setMemorySessionId,
+      selectedWorkflowId,
+      setSelectedWorkflowId,
+      logSeverityFilter,
+      setLogSeverityFilter,
+      slowOnly,
+      setSlowOnly,
+    }),
+    [setupUrlMode, directInstanceId, memorySessionId, selectedWorkflowId, logSeverityFilter, slowOnly],
+  );
 }
 
 export function useAdminNavigation(t: Translator) {

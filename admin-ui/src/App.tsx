@@ -8,7 +8,7 @@ import { useHealthQuery, useWorkersQuery } from './hooks/queries';
 import { createTranslator, detectBrowserLocale, type SupportedLocale } from './i18n';
 import { readLocaleOverride, storeLocaleOverride } from './locale';
 import { DeveloperOpsShell } from './shell/DeveloperOpsShell';
-import { isProductPanel, useAdminNavigation } from './shell/navigation';
+import { isProductPanel, useAdminNavigation, useOpsUiState } from './shell/navigation';
 import { ProductApp } from './shell/ProductApp';
 import { applyTheme, readThemeMode, resolveTheme, storeThemeMode, type ThemeMode } from './theme';
 
@@ -19,6 +19,7 @@ function App() {
   const t = useMemo(() => createTranslator(localeDetection.locale), [localeDetection.locale]);
 
   const nav = useAdminNavigation(t);
+  const opsUi = useOpsUiState();
 
   // The sidebar shows service status and open apps on every page.
   const healthQuery = useHealthQuery(true);
@@ -116,6 +117,7 @@ function App() {
             tracesTab={nav.tracesTab}
             sessionsTab={nav.sessionsTab}
             reliabilityTab={nav.reliabilityTab}
+            opsUi={opsUi}
             healthQuery={healthQuery}
             workersQuery={workersQuery}
             onPushAdminUrl={nav.pushAdminUrl}
