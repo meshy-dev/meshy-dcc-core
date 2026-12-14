@@ -102,18 +102,11 @@ pub(crate) fn build_no_redirect_http_client() -> Result<reqwest::Client, reqwest
         .build()
 }
 
-/// Build the shared no-redirect HTTP client, falling back to a plain
-/// no-redirect client if builder configuration fails.
+/// Build the shared no-redirect HTTP client for tests and test-support fixtures.
 #[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub(crate) fn default_no_redirect_http_client() -> reqwest::Client {
-    build_no_redirect_http_client().unwrap_or_else(|_| {
-        reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_default()
-    })
+    build_no_redirect_http_client().expect("local no-redirect HTTP client builder must succeed")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
