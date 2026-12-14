@@ -43,9 +43,8 @@ pub const MACOS_DESKTOP_BUNDLE_ID: &str = "ai.meshy.dcc.desktop";
 /// Windows launcher shipped next to `meshy-dcc.exe` by the installer: it runs
 /// `meshy-dcc.exe` without opening a console window.
 pub const WINDOWS_LAUNCHER_EXE: &str = "meshy-dcc-launcher.exe";
-/// Binaries the Meshy DCC app copies out of its bundle, server first so a new
-/// CLI never starts an old server.
-pub const RUNTIME_BINARIES: [&str; 2] = ["meshy-dcc-server", "meshy-dcc"];
+/// Binaries the Meshy DCC app copies out of its bundle (Multi-Call `meshy-dcc`).
+pub const RUNTIME_BINARIES: [&str; 1] = ["meshy-dcc"];
 
 /// What `service install` does.
 #[derive(Debug, Clone, Default)]
@@ -900,6 +899,11 @@ fn apply_runtime_copy(plan: &RuntimeCopyPlan) -> anyhow::Result<()> {
         }
         result?;
     }
+    // Remove any retired standalone `meshy-dcc-server` left over from a <= 0.3.x install.
+    let legacy_server = plan.to_dir.join("meshy-dcc-server");
+    if legacy_server.exists() {
+        let _ = std::fs::remove_file(&legacy_server);
+    }
     Ok(())
 }
 
@@ -1558,6 +1562,7 @@ mod tests {
         }
         std::fs::create_dir_all(&to).unwrap();
         std::fs::write(to.join("meshy-dcc"), "old").unwrap();
+        std::fs::write(to.join("meshy-dcc-server"), "legacy").unwrap();
 
         let plan = plan_runtime_copy(&from, &to);
         assert_eq!(plan.action, RuntimeCopyAction::Copy);
@@ -1569,13 +1574,13 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         names.sort();
-        assert_eq!(names, ["meshy-dcc", "meshy-dcc-server"]);
+        assert_eq!(names, ["meshy-dcc"]);
         assert_eq!(
             std::fs::read_to_string(to.join("meshy-dcc")).unwrap(),
             "new meshy-dcc"
         );
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(to.join("meshy-dcc-server"))
+        let mode = std::fs::metadata(to.join("meshy-dcc"))
             .unwrap()
             .permissions()
             .mode();

@@ -288,6 +288,7 @@ fn looks_like_path(word: &str) -> bool {
 /// An imported node name as the routes return it: a name under the user's
 /// home directory, `~`, a drive letter or a network share becomes its last
 /// component. Other names (including scene paths like `/World/Hero`) stay.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn node_name(name: &str, home: Option<&Path>) -> String {
     let bytes = name.as_bytes();

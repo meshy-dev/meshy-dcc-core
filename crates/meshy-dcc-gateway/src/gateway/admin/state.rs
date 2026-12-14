@@ -43,16 +43,16 @@ pub struct AdminState {
     /// Address of the LAN listener, when it is open.
     pub remote_listener: Option<std::net::SocketAddr>,
     /// Bounded queue of `meshy-dcc://import` requests awaiting local confirmation in `meshy-dcc ui`.
-    #[cfg(feature = "admin")]
+    #[cfg(all(feature = "admin", feature = "import"))]
     pub pending_imports: Arc<super::application::cloud::PendingImportStore>,
     /// The gateway's Meshy account: credential configuration and the
     /// browser sign-ins waiting for a callback, shared with the website
     /// routes and the import service.
-    #[cfg(feature = "admin")]
+    #[cfg(all(feature = "admin", feature = "import"))]
     pub account: crate::gateway::account::GatewayAccount,
     /// Imports started from the management page (`/admin/api/imports/*`),
     /// built when the admin router first asks for it; see [`Self::imports`].
-    #[cfg(feature = "admin")]
+    #[cfg(all(feature = "admin", feature = "import"))]
     imports: Arc<std::sync::OnceLock<crate::gateway::import::ImportService>>,
 }
 
@@ -73,11 +73,11 @@ impl AdminState {
             recordings: crate::gateway::record_replay::RecordReplayStore::default(),
             recording_subscription: Arc::new(Mutex::new(None)),
             remote_listener: None,
-            #[cfg(feature = "admin")]
+            #[cfg(all(feature = "admin", feature = "import"))]
             pending_imports: Arc::new(super::application::cloud::PendingImportStore::new()),
-            #[cfg(feature = "admin")]
+            #[cfg(all(feature = "admin", feature = "import"))]
             account: crate::gateway::account::GatewayAccount::for_gateway(&gateway),
-            #[cfg(feature = "admin")]
+            #[cfg(all(feature = "admin", feature = "import"))]
             imports: Arc::default(),
             gateway,
         }
@@ -86,7 +86,7 @@ impl AdminState {
     /// Serve `/admin/api/imports/*` from `imports` instead of a service for
     /// this gateway. The gateway's pages see its jobs like those of a
     /// service for this gateway.
-    #[cfg(feature = "admin")]
+    #[cfg(all(feature = "admin", feature = "import"))]
     #[must_use]
     pub fn with_imports(mut self, imports: crate::gateway::import::ImportService) -> Self {
         crate::gateway::import::GatewayImports::for_gateway(&self.gateway).add(&imports);
@@ -97,7 +97,7 @@ impl AdminState {
     /// The service behind `/admin/api/imports/*`, shared by every clone of
     /// this state. Built on first use, so a state that never serves the admin
     /// router (telemetry, resource reads) creates no import service.
-    #[cfg(feature = "admin")]
+    #[cfg(all(feature = "admin", feature = "import"))]
     #[must_use]
     pub fn imports(&self) -> &crate::gateway::import::ImportService {
         self.imports

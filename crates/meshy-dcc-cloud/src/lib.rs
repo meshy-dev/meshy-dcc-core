@@ -15,7 +15,7 @@
 
 #[cfg(feature = "asset-transfer")]
 pub mod asset;
-pub mod import_params;
+pub use meshy_dcc_models::import_params;
 pub mod link;
 pub mod mcp;
 pub mod oauth;
@@ -27,8 +27,7 @@ mod proxy;
 pub mod redeem;
 #[cfg(test)]
 mod test_logs;
-#[cfg(feature = "asset-transfer")]
-pub mod textures;
+pub use meshy_dcc_models::textures;
 pub mod token_store;
 
 pub use link::{LINK_TTL, LinkOutcome, LinkParams, LinkSession};

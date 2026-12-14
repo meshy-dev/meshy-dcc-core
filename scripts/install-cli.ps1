@@ -96,10 +96,12 @@ function Get-File([string] $uri, [string] $outFile) {
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 $manifestTmp = Join-Path $InstallDir (".meshy-dcc-manifest-" + [System.Guid]::NewGuid() + ".json")
-$binaries = @("meshy-dcc", "meshy-dcc-server")
-# meshy-dcc-launcher runs link and startup commands without a console window;
-# releases before 0.3.0 have none, so it is installed only when listed.
-$optionalBinaries = @("meshy-dcc-launcher")
+$binaries = @("meshy-dcc")
+# Releases >= 0.4.0 ship the single Multi-Call meshy-dcc binary and omit
+# meshy-dcc-server; meshy-dcc-launcher runs link and startup commands without a
+# console window (releases before 0.3.0 have none). Both are installed only when
+# listed in the release manifest.
+$optionalBinaries = @("meshy-dcc-server", "meshy-dcc-launcher")
 $fetched = @()
 $downloads = @{}
 foreach ($binary in $binaries + $optionalBinaries) {
@@ -165,12 +167,24 @@ try {
         throw "meshy-dcc could not be downloaded from the Meshy CDN (cdn.meshy.ai, cdn.meshy.cn) or GitHub"
     }
 
-    foreach ($binary in @("meshy-dcc-server", "meshy-dcc")) {
-        $target = Join-Path $InstallDir "$binary.exe"
-        if (Test-Path -LiteralPath $target) {
-            [System.IO.File]::Replace($downloads[$binary], $target, $null)
+    if ($fetched -contains "meshy-dcc-server") {
+        $serverTarget = Join-Path $InstallDir "meshy-dcc-server.exe"
+        if (Test-Path -LiteralPath $serverTarget) {
+            [System.IO.File]::Replace($downloads["meshy-dcc-server"], $serverTarget, $null)
         } else {
-            [System.IO.File]::Move($downloads[$binary], $target)
+            [System.IO.File]::Move($downloads["meshy-dcc-server"], $serverTarget)
+        }
+    }
+    $target = Join-Path $InstallDir "meshy-dcc.exe"
+    if (Test-Path -LiteralPath $target) {
+        [System.IO.File]::Replace($downloads["meshy-dcc"], $target, $null)
+    } else {
+        [System.IO.File]::Move($downloads["meshy-dcc"], $target)
+    }
+    if (-not ($fetched -contains "meshy-dcc-server")) {
+        $legacyServer = Join-Path $InstallDir "meshy-dcc-server.exe"
+        if (Test-Path -LiteralPath $legacyServer) {
+            Remove-Item -LiteralPath $legacyServer -Force -ErrorAction SilentlyContinue
         }
     }
     # Before `service install`, which registers the launcher when it is there.

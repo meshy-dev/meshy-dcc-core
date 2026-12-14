@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::Subcommand;
-use meshy_dcc_gateway::telemetry;
+use meshy_dcc_updater::telemetry;
 use serde_json::{Value, json};
 
 #[derive(Debug, Subcommand)]

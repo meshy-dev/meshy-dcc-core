@@ -57,25 +57,9 @@ pub use service::{GatewayImports, ImportRejection, ImportService, ResolveOutcome
 pub use types::*;
 
 pub use meshy_dcc_cloud::asset::AssetFetcher;
-
-/// The longest a job runs apart from Meshy preparing its file
-/// ([`PREPARE_LIMIT`]), waiting for a Meshy account ([`ACCOUNT_WAIT_LIMIT`])
-/// and a decision it waits for: starting the host and waiting for its
-/// declaration, redeeming and downloading with retries (also across waits for
-/// an account), and the import call. A client that waits for a job at least
-/// this long never gives up on a job the gateway still runs.
-pub const JOB_LIMIT_WITHOUT_PREPARING: std::time::Duration = jobs::LAUNCH_START_TIMEOUT
-    .saturating_add(jobs::LAUNCH_REGISTRATION_TIMEOUT)
-    .saturating_add(jobs::DOWNLOAD_TIMEOUT)
-    .saturating_add(executor::IMPORT_CALL_BUDGET);
-
-/// How long Meshy may prepare a ticket's file, from its first `preparing`
-/// answer, in all: a job that waited for an account redeems its ticket from
-/// the start and prepares on what is left; the wait does not count.
-pub const PREPARE_LIMIT: std::time::Duration = jobs::PREPARE_TIMEOUT;
-
-/// How long a job may wait for a usable Meshy account, in all.
-pub const ACCOUNT_WAIT_LIMIT: std::time::Duration = jobs::ACCOUNT_TIMEOUT;
+pub use meshy_dcc_lifecycle::application::scene_import::{
+    ACCOUNT_WAIT_LIMIT, JOB_LIMIT_WITHOUT_PREPARING, PREPARE_LIMIT,
+};
 
 #[cfg(test)]
 mod limit_tests {

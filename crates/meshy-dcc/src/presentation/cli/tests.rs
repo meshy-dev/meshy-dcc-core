@@ -2076,7 +2076,8 @@ fn start_instance_omits_instance_id_by_default() {
     assert_eq!(instance_id, None);
 }
 
-fn default_gateway_daemon_args() -> meshy_dcc_sidecar::gateway_daemon::GatewayArgs {
+#[cfg(feature = "gateway")]
+fn default_gateway_daemon_args() -> cli_args::GatewayDaemonCliArgs {
     meshy_dcc_sidecar::gateway_daemon::GatewayArgs {
         host: "127.0.0.1".to_string(),
         port: 19765,
@@ -2096,6 +2097,11 @@ fn default_gateway_daemon_args() -> meshy_dcc_sidecar::gateway_daemon::GatewayAr
         pidfile: None,
         restart: false,
     }
+}
+
+#[cfg(not(feature = "gateway"))]
+fn default_gateway_daemon_args() -> cli_args::GatewayDaemonCliArgs {
+    cli_args::GatewayDaemonCliArgs::default()
 }
 
 #[test]
@@ -2166,4 +2172,99 @@ fn cli_entry_futures_fit_comfortably_within_windows_stack_budget() {
         dispatch_size <= MAX_FUTURE_BYTES,
         "cli::run_with_args() future grew to {dispatch_size} bytes (limit {MAX_FUTURE_BYTES})"
     );
+}
+
+#[test]
+fn multicall_subcommands_parse_across_all_feature_builds() {
+    for argv in [
+        &[
+            "meshy-dcc",
+            "serve",
+            "--app",
+            "blender",
+            "--gateway-port",
+            "0",
+        ][..],
+        &[
+            "meshy-dcc",
+            "server",
+            "--app",
+            "maya",
+            "--gateway-port",
+            "0",
+        ][..],
+        &[
+            "meshy-dcc",
+            "auto",
+            "--app",
+            "houdini",
+            "--gateway-port",
+            "0",
+        ][..],
+        &[
+            "meshy-dcc",
+            "sidecar",
+            "--dcc",
+            "maya",
+            "--host-rpc",
+            "commandport://127.0.0.1:7001",
+            "--watch-pid",
+            "1",
+        ][..],
+        &["meshy-dcc", "translate", "--stdio", "echo hi"][..],
+        &["meshy-dcc", "capture", "diff", "a.jsonl", "b.jsonl"][..],
+        &["meshy-dcc", "catalog", "search", "--query", "blender"][..],
+    ] {
+        Args::try_parse_from(argv).unwrap_or_else(|err| panic!("failed to parse {argv:?}: {err}"));
+    }
+}
+
+#[cfg(not(feature = "gateway"))]
+#[tokio::test]
+async fn client_only_build_refuses_gateway_and_server_subcommands_cleanly() {
+    use crate::domain::refusal::Refusal;
+
+    for argv in [
+        &["meshy-dcc", "serve", "--app", "blender"][..],
+        &["meshy-dcc", "server"][..],
+        &["meshy-dcc", "sidecar", "--dcc", "maya"][..],
+        &["meshy-dcc", "translate", "--stdio", "echo"][..],
+        &["meshy-dcc", "capture", "diff", "a", "b"][..],
+        &["meshy-dcc", "gateway"][..],
+    ] {
+        let args = Args::try_parse_from(argv).expect("should parse in client-only build");
+        let err = super::run_with_args(args)
+            .await
+            .expect_err("should refuse in client-only build");
+        let refusal = err.downcast_ref::<Refusal>().expect("structured refusal");
+        assert_eq!(refusal.reason, "feature_disabled", "{argv:?}");
+        assert!(
+            refusal.message.contains("client-only"),
+            "{argv:?}: {}",
+            refusal.message
+        );
+    }
+}
+
+#[cfg(not(feature = "meshy-cloud"))]
+#[tokio::test]
+async fn build_without_meshy_cloud_refuses_auth_and_assets_cleanly() {
+    use crate::domain::refusal::Refusal;
+
+    for argv in [
+        &["meshy-dcc", "auth", "status"][..],
+        &["meshy-dcc", "assets", "list"][..],
+    ] {
+        let args = Args::try_parse_from(argv).expect("should parse without meshy-cloud");
+        let err = super::run_with_args(args)
+            .await
+            .expect_err("should refuse without meshy-cloud");
+        let refusal = err.downcast_ref::<Refusal>().expect("structured refusal");
+        assert_eq!(refusal.reason, "feature_disabled", "{argv:?}");
+        assert!(
+            refusal.message.contains("meshy-cloud"),
+            "{argv:?}: {}",
+            refusal.message
+        );
+    }
 }

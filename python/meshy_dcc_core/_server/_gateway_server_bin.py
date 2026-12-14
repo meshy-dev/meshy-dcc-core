@@ -105,7 +105,7 @@ def _probe_server_version(binary: str) -> str:
     except (OSError, subprocess.SubprocessError):
         return ""
     parts = result.stdout.split()
-    if len(parts) == 2 and parts[0] == "meshy-dcc-server":
+    if len(parts) == 2 and parts[0] in ("meshy-dcc", "meshy-dcc-server"):
         return parts[1]
     return ""
 
@@ -137,15 +137,16 @@ def _warn_on_server_version_drift(server_version: str, source: str) -> None:
 
 
 def _resolve_server_bin() -> str:
-    """Locate the ``meshy-dcc-server`` binary, preferring managed locations.
+    """Locate the Multi-Call ``meshy-dcc`` (or legacy ``meshy-dcc-server``) binary.
 
     Resolution order, deliberately putting the unmanaged lookup last:
 
     1. ``MESHY_DCC_SERVER_BIN`` — explicit operator override.
-    2. ``shutil.which("meshy-dcc-server")`` — the PATH of the current environment.
-       Under a managed (Rez/pip) deployment this is the resolved binary.
-    3. ``meshy_dcc_server.binary_path()`` — a Python import, which can silently
-       hit a copy that is not part of the resolve.
+    2. ``shutil.which("meshy-dcc")`` then ``shutil.which("meshy-dcc-server")``
+       — the PATH of the current environment. Under a managed (Rez/pip)
+       deployment this is the resolved binary.
+    3. ``meshy_dcc_server.binary_path()`` — a legacy Python import, which can
+       silently hit a copy that is not part of the resolve.
 
     Reaching step 3, or finding nothing at all, is logged at WARNING so the gap
     is observable instead of silent. The guardian re-runs this on every patrol
@@ -155,13 +156,13 @@ def _resolve_server_bin() -> str:
     explicit = (os.environ.get(ENV_SERVER_BIN) or "").strip()
     if explicit:
         return explicit
-    found = shutil.which("meshy-dcc-server")
+    found = shutil.which("meshy-dcc") or shutil.which("meshy-dcc-server")
     if found:
         _warn_on_server_version_drift(_probe_server_version(found), "PATH")
         return found
     _warn_once(
         _WARN_NOT_ON_PATH,
-        "meshy-dcc-server is not on PATH; falling back to the meshy_dcc_server "
+        "meshy-dcc is not on PATH; falling back to the legacy meshy_dcc_server "
         "Python package, which may resolve to an unmanaged install.",
     )
     from_module = _server_bin_from_module()
@@ -171,10 +172,10 @@ def _resolve_server_bin() -> str:
         return from_module
     _warn_once(
         _WARN_UNAVAILABLE,
-        "meshy-dcc-server binary unavailable; set %s to an explicit path.",
+        "meshy-dcc gateway binary unavailable; set %s to an explicit path.",
         ENV_SERVER_BIN,
     )
-    return "meshy-dcc-server"
+    return "meshy-dcc"
 
 
 def _get_core_version() -> str:

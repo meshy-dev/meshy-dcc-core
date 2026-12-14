@@ -19,15 +19,19 @@
 //!   excessive file counts, and decompression size bombs.
 //! - Stages assets into a unique directory and writes an atomic `handoff-receipt.json`.
 
-use std::fs::{self, File};
-use std::io::{self, Read};
+use std::fs;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
-use serde::{Deserialize, Serialize};
+use meshy_dcc_models::asset_staging::{
+    self, AssetStagingError, MAX_ZIP_ENTRIES, StagingCleanup, ZIP_CONTAINER_FORMATS,
+    default_staging_root, hex_encode, locate_extracted_assets, sanitize_filename_component,
+    write_receipt_atomic,
+};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use url::Url;
@@ -36,64 +40,13 @@ use uuid::Uuid;
 use crate::profile::{CDN_ALLOWED_HOSTS, ENV_ALLOWED_ASSET_HOSTS, extra_asset_hosts};
 use crate::proxy::ProxySettings;
 
-/// Default maximum asset download size (1 GiB).
-pub const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+pub use meshy_dcc_models::asset_staging::{HandoffReceipt, STAGING_MARKER, StagedAsset};
 
-/// Empty file that marks a staging directory this version created, so the
-/// cleanup of leftover directories never removes one an earlier release
-/// left for a scene that may still refer to it.
-pub const STAGING_MARKER: &str = ".import-staging";
+/// Default maximum asset download size (1 GiB).
+pub const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = asset_staging::DEFAULT_MAX_ASSET_BYTES;
 
 /// Maximum redirect hops permitted during an asset download.
 const MAX_REDIRECT_HOPS: usize = 5;
-
-/// Maximum files permitted inside a single zip archive.
-const MAX_ZIP_ENTRIES: usize = 1024;
-
-/// Formats whose files are zip archives themselves.
-const ZIP_CONTAINER_FORMATS: &[&str] = &["usdz", "3mf"];
-const TEXTURE_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "tga", "exr", "webp", "bmp", "tif", "tiff",
-];
-
-/// Removes a staging directory when staging into it fails.
-struct StagingCleanup(Option<PathBuf>);
-
-impl StagingCleanup {
-    /// Staging succeeded: keep the directory.
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for StagingCleanup {
-    fn drop(&mut self) {
-        if let Some(dir) = self.0.take() {
-            let _ = fs::remove_dir_all(dir);
-        }
-    }
-}
-
-/// Asset staged on disk by [`AssetFetcher`] with its verified SHA-256 digest.
-#[derive(Debug, Clone)]
-pub struct StagedAsset {
-    /// Directory containing the staged asset and `handoff-receipt.json`.
-    pub staging_dir: PathBuf,
-    /// Primary model file path passed to the adapter's import tool.
-    pub primary_file: PathBuf,
-    /// Optional directory containing extracted textures.
-    pub texture_dir: Option<PathBuf>,
-    /// Texture images extracted next to the model, sorted.
-    pub texture_files: Vec<PathBuf>,
-    /// Verified lowercase hex SHA-256 of the downloaded payload.
-    pub sha256: String,
-    /// Normalized format string (e.g. `"glb"`, `"fbx"`, `"obj"`).
-    pub format: String,
-    /// Total downloaded bytes.
-    pub bytes: u64,
-    /// Path to the written `handoff-receipt.json`.
-    pub receipt_path: PathBuf,
-}
 
 /// Structured error returned by [`AssetFetcher`].
 #[derive(Debug, thiserror::Error)]
@@ -169,18 +122,18 @@ impl AssetFetchError {
     }
 }
 
-/// Receipt written atomically into each unique staging directory.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HandoffReceipt {
-    pub schema_version: u32,
-    pub request_id: String,
-    pub sha256: String,
-    pub format: String,
-    pub primary_file: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub texture_dir: Option<String>,
-    pub bytes: u64,
-    pub staged_at_unix: u64,
+impl From<AssetStagingError> for AssetFetchError {
+    fn from(err: AssetStagingError) -> Self {
+        match err {
+            AssetStagingError::FileTooLarge { limit_bytes } => Self::FileTooLarge { limit_bytes },
+            AssetStagingError::UnsafeArchive(msg) => Self::UnsafeArchive(msg),
+            AssetStagingError::DecompressionBomb { limit_bytes } => {
+                Self::DecompressionBomb { limit_bytes }
+            }
+            AssetStagingError::Io(msg) => Self::Io(msg),
+            AssetStagingError::AssetFormatMismatch(msg) => Self::AssetFormatMismatch(msg),
+        }
+    }
 }
 
 /// Policy governing allowed asset URLs and redirects.
@@ -575,7 +528,7 @@ impl AssetFetcher {
             .join(format!("{safe_req}-{}", Uuid::new_v4().simple()));
         fs::create_dir_all(&staging_dir)
             .map_err(|err| AssetFetchError::Io(format!("create staging dir: {err}")))?;
-        let mut cleanup = StagingCleanup(Some(staging_dir.clone()));
+        let mut cleanup = StagingCleanup::new(staging_dir.clone());
         fs::write(staging_dir.join(STAGING_MARKER), b"")
             .map_err(|err| AssetFetchError::Io(format!("mark staging dir: {err}")))?;
 
@@ -643,7 +596,7 @@ impl AssetFetcher {
             // The unpacking holds the cleanup while it runs. Dropping this
             // fetch (a cancelled import) does not stop it, so the staging
             // directory is removed once it no longer writes there.
-            let unpacking_cleanup = std::mem::replace(&mut cleanup, StagingCleanup(None));
+            let unpacking_cleanup = std::mem::replace(&mut cleanup, StagingCleanup::empty());
             let (extract_res, returned_cleanup) = tokio::task::spawn_blocking(move || {
                 let found = extract_zip_safely(
                     &archive_path,
@@ -651,7 +604,10 @@ impl AssetFetcher {
                     max_uncompressed,
                     MAX_ZIP_ENTRIES,
                 )
-                .and_then(|()| locate_extracted_assets(&extracted_dir_clone, &requested_fmt));
+                .and_then(|()| {
+                    locate_extracted_assets(&extracted_dir_clone, &requested_fmt)
+                        .map_err(Into::into)
+                });
                 (found, unpacking_cleanup)
             })
             .await
@@ -745,32 +701,6 @@ impl Default for AssetFetcher {
     }
 }
 
-/// Directory name kept from earlier releases, so assets they staged stay in
-/// the directory this version uses.
-const STAGING_DIR_NAME: &str = "webapp-staging";
-
-fn default_staging_root() -> PathBuf {
-    if let Some(root) = std::env::var_os("MESHY_DCC_DATA_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(root).join(STAGING_DIR_NAME);
-    }
-    dirs::cache_dir()
-        .or_else(dirs::data_local_dir)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("meshy-dcc")
-        .join(STAGING_DIR_NAME)
-}
-
-fn write_receipt_atomic(path: &Path, receipt: &HandoffReceipt) -> Result<(), AssetFetchError> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)
-        .map_err(|err| AssetFetchError::Io(format!("create receipt temp file: {err}")))?;
-    serde_json::to_writer_pretty(&mut tmp, receipt)
-        .map_err(|err| AssetFetchError::Io(format!("serialize receipt: {err}")))?;
-    tmp.persist(path)
-        .map_err(|err| AssetFetchError::Io(format!("persist receipt: {}", err.error)))?;
-    Ok(())
-}
-
 /// Safely extract a zip archive into `dest_dir`, defending against zip-slip,
 /// symlinks, file count explosions, and decompression size bombs.
 pub fn extract_zip_safely(
@@ -779,200 +709,8 @@ pub fn extract_zip_safely(
     max_extracted_bytes: u64,
     max_entries: usize,
 ) -> Result<(), AssetFetchError> {
-    fs::create_dir_all(dest_dir)
-        .map_err(|err| AssetFetchError::Io(format!("create extract dir: {err}")))?;
-    let canonical_root = fs::canonicalize(dest_dir)
-        .map_err(|err| AssetFetchError::Io(format!("canonicalize extract dir: {err}")))?;
-
-    let file = File::open(archive_path)
-        .map_err(|err| AssetFetchError::Io(format!("open archive: {err}")))?;
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|err| AssetFetchError::UnsafeArchive(format!("invalid zip archive: {err}")))?;
-
-    if archive.len() > max_entries {
-        return Err(AssetFetchError::UnsafeArchive(format!(
-            "archive contains {} entries (limit {max_entries})",
-            archive.len()
-        )));
-    }
-
-    let mut total_written: u64 = 0;
-
-    for i in 0..archive.len() {
-        let entry = archive.by_index(i).map_err(|err| {
-            AssetFetchError::UnsafeArchive(format!("failed to read archive entry {i}: {err}"))
-        })?;
-
-        let raw_name = entry
-            .name()
-            .map_err(|err| {
-                AssetFetchError::UnsafeArchive(format!("invalid archive entry name at {i}: {err}"))
-            })?
-            .into_owned();
-        if raw_name.contains('\0')
-            || raw_name.starts_with('/')
-            || raw_name.starts_with('\\')
-            || raw_name.contains("..")
-            || raw_name.contains(':')
-        {
-            return Err(AssetFetchError::UnsafeArchive(format!(
-                "unsafe archive entry path: {raw_name}"
-            )));
-        }
-
-        // Reject symlink entries (Unix mode S_IFLNK = 0o120000 or zip crate helper).
-        if entry.is_symlink()
-            || entry
-                .unix_mode()
-                .is_some_and(|mode| (mode & 0o170000) == 0o120000)
-        {
-            return Err(AssetFetchError::UnsafeArchive(format!(
-                "symlink entry is not allowed: {raw_name}"
-            )));
-        }
-
-        let Some(rel_path) = entry.enclosed_name() else {
-            return Err(AssetFetchError::UnsafeArchive(format!(
-                "entry escapes archive root: {raw_name}"
-            )));
-        };
-
-        if !rel_path
-            .components()
-            .all(|component| matches!(component, Component::Normal(_)))
-        {
-            return Err(AssetFetchError::UnsafeArchive(format!(
-                "entry contains non-normal path component: {raw_name}"
-            )));
-        }
-
-        let out_path = canonical_root.join(&rel_path);
-
-        if entry.is_dir() {
-            fs::create_dir_all(&out_path)
-                .map_err(|err| AssetFetchError::Io(format!("create subdir: {err}")))?;
-            continue;
-        }
-
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| AssetFetchError::Io(format!("create parent dir: {err}")))?;
-            let canonical_parent = fs::canonicalize(parent)
-                .map_err(|err| AssetFetchError::Io(format!("canonicalize parent: {err}")))?;
-            if !canonical_parent.starts_with(&canonical_root) {
-                return Err(AssetFetchError::UnsafeArchive(format!(
-                    "resolved parent escapes staging root: {raw_name}"
-                )));
-            }
-        }
-
-        // Pre-check declared uncompressed size before decompressing.
-        if entry.size() > max_extracted_bytes.saturating_sub(total_written) {
-            return Err(AssetFetchError::DecompressionBomb {
-                limit_bytes: max_extracted_bytes,
-            });
-        }
-
-        let remaining = max_extracted_bytes.saturating_sub(total_written);
-        let mut out = File::create(&out_path)
-            .map_err(|err| AssetFetchError::Io(format!("create extracted file: {err}")))?;
-        let mut limited = entry.take(remaining.saturating_add(1));
-        let copied = io::copy(&mut limited, &mut out)
-            .map_err(|err| AssetFetchError::Io(format!("extract file bytes: {err}")))?;
-        if copied > remaining {
-            drop(out);
-            let _ = fs::remove_file(&out_path);
-            return Err(AssetFetchError::DecompressionBomb {
-                limit_bytes: max_extracted_bytes,
-            });
-        }
-        total_written = total_written.saturating_add(copied);
-    }
-
-    Ok(())
-}
-
-/// The one model file of `format` in `extracted_dir`, and the texture images
-/// beside it. Core does not pick a main file among several models.
-fn locate_extracted_assets(
-    extracted_dir: &Path,
-    format: &str,
-) -> Result<(PathBuf, Vec<PathBuf>, String), AssetFetchError> {
-    let mut files = Vec::new();
-    collect_files(extracted_dir, &mut files)?;
-    files.sort();
-    let has_extension = |path: &Path, extensions: &[&str]| {
-        path.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| extensions.iter().any(|want| want.eq_ignore_ascii_case(ext)))
-    };
-    let models: Vec<&PathBuf> = files
-        .iter()
-        .filter(|path| has_extension(path, &[format]))
-        .collect();
-    let [primary] = models.as_slice() else {
-        return Err(AssetFetchError::AssetFormatMismatch(format!(
-            "the archive holds {} .{format} files",
-            models.len()
-        )));
-    };
-    let textures = files
-        .iter()
-        .filter(|path| has_extension(path, TEXTURE_EXTENSIONS))
-        .cloned()
-        .collect();
-    Ok(((*primary).clone(), textures, format.to_string()))
-}
-
-fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), AssetFetchError> {
-    let entries = fs::read_dir(dir)
-        .map_err(|err| AssetFetchError::Io(format!("read extracted dir: {err}")))?;
-    for entry in entries {
-        let entry = entry.map_err(|err| AssetFetchError::Io(err.to_string()))?;
-        let path = entry.path();
-        let meta =
-            fs::symlink_metadata(&path).map_err(|err| AssetFetchError::Io(err.to_string()))?;
-        if meta.file_type().is_symlink() {
-            return Err(AssetFetchError::UnsafeArchive(
-                "extracted tree contains symlink".to_string(),
-            ));
-        }
-        if meta.is_dir() {
-            collect_files(&path, out)?;
-        } else if meta.is_file() {
-            out.push(path);
-        }
-    }
-    Ok(())
-}
-
-fn sanitize_filename_component(raw: &str, fallback: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|ch| {
-            if ch.is_alphanumeric() || ch == '-' || ch == '_' {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .take(64)
-        .collect();
-    let trimmed = cleaned.trim_matches('_');
-    if trimmed.is_empty() {
-        fallback.to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
+    asset_staging::extract_zip_safely(archive_path, dest_dir, max_extracted_bytes, max_entries)
+        .map_err(Into::into)
 }
 
 #[cfg(test)]

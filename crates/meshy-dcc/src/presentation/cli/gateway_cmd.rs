@@ -123,6 +123,11 @@ pub(crate) fn gateway_endpoint_for_command(
         | Command::Components { .. }
         | Command::Telemetry { .. }
         | Command::Gateway { .. }
+        | Command::Serve { .. }
+        | Command::Sidecar { .. }
+        | Command::Translate { .. }
+        | Command::Capture { .. }
+        | Command::Catalog { .. }
         | Command::Auth { .. }
         | Command::Assets { .. }
         | Command::Service { .. }

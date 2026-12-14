@@ -51,13 +51,13 @@ use record_replay::run_record_replay;
 use transport_args::TransportArgs;
 use ui_control_output::compact_ui_control_result;
 
-pub(crate) use cli_args::{Command, UiControlAction, UiControlArgs};
 use cli_args::{
-    GatewayAction, GatewayDaemonAction, build_load_skill_request,
+    CatalogAction, GatewayAction, GatewayDaemonAction, build_load_skill_request,
     command_has_configured_timeout_env, command_has_distinct_per_timeout, endpoint_for_mcp,
     parse_json_object, parse_marketplace_target, parse_output_format, read_batch_request,
     read_call_arguments, resolve_query,
 };
+pub(crate) use cli_args::{Command, UiControlAction, UiControlArgs};
 use gateway_cmd::{ensure_gateway_for_command, run_gateway_cmd};
 
 use super::marketplace_cmd::{self, MarketplaceAction};
@@ -427,14 +427,19 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
     // Usage telemetry: say once what is collected and how to turn it off.
     if !matches!(
         &command,
-        Command::Telemetry { .. } | Command::Gateway { action: None, .. }
+        Command::Telemetry { .. }
+            | Command::Gateway { action: None, .. }
+            | Command::Serve { .. }
+            | Command::Sidecar { .. }
+            | Command::Translate { .. }
+            | Command::Capture { .. }
     ) && !crate::application::update::is_background_refresh()
-        && meshy_dcc_gateway::telemetry::take_notice("cli")
+        && meshy_dcc_updater::telemetry::take_notice("cli")
     {
         let _ = writer.diagnostic(&format!(
             "{} {}",
-            meshy_dcc_gateway::telemetry::NOTICE,
-            meshy_dcc_gateway::telemetry::DOCS_URL
+            meshy_dcc_updater::telemetry::NOTICE,
+            meshy_dcc_updater::telemetry::DOCS_URL
         ));
     }
     let explicit_update_command = matches!(&command, Command::Update { .. });
@@ -609,7 +614,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
         Command::Report(args) => {
             let value = Box::pin(args.run(&control, &doctor)).await?;
             if value["status"] == "sent" {
-                meshy_dcc_gateway::telemetry::bump("bug_report");
+                meshy_dcc_updater::telemetry::bump("bug_report");
             }
             if super::report_cmd::did_not_send(&value) {
                 failed = true;
@@ -645,7 +650,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 instance_id,
                 limit,
             };
-            meshy_dcc_gateway::telemetry::bump("search");
+            meshy_dcc_updater::telemetry::bump("search");
             control.search(request).await?
         }
         Command::Describe { tool_slug } => control.describe(tool_slug).await?,
@@ -1214,7 +1219,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             if args.execute && !args.remove && !failed {
                 for agent in targets.iter().flat_map(|t| &t.agents) {
                     if agent != "custom" {
-                        meshy_dcc_gateway::telemetry::bump(&format!("agent:{agent}"));
+                        meshy_dcc_updater::telemetry::bump(&format!("agent:{agent}"));
                     }
                 }
             }
@@ -1241,17 +1246,67 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             if let Some(action) = action {
                 to_json(Box::pin(run_gateway_cmd(&base_url, action, &profile_path)).await?)?
             } else {
-                if daemon.restart {
-                    Box::pin(meshy_dcc_sidecar::gateway_daemon::restart_gateway(&daemon)).await?;
-                } else {
-                    // The login item keeps this process in the foreground and
-                    // sends stderr to its log file.
-                    meshy_dcc_logging::init_logging_with_default("info");
-                    Box::pin(meshy_dcc_sidecar::gateway_daemon::run(daemon)).await?;
+                #[cfg(feature = "gateway")]
+                {
+                    if daemon.restart {
+                        Box::pin(meshy_dcc_sidecar::gateway_daemon::restart_gateway(&daemon))
+                            .await?;
+                    } else {
+                        // The login item keeps this process in the foreground and
+                        // sends stderr to its log file.
+                        meshy_dcc_logging::init_logging_with_default("info");
+                        Box::pin(meshy_dcc_sidecar::gateway_daemon::run(daemon)).await?;
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+                #[cfg(not(feature = "gateway"))]
+                {
+                    let _ = daemon;
+                    return Err(gateway_feature_disabled("gateway"));
+                }
             }
         }
+        #[cfg(feature = "gateway")]
+        Command::Serve(serve_args) => {
+            let _runtime_guard = meshy_dcc_server::init_server_runtime();
+            Box::pin(meshy_dcc_server::run_server(serve_args.into_server_args())).await?;
+            return Ok(());
+        }
+        #[cfg(not(feature = "gateway"))]
+        Command::Serve { .. } => {
+            return Err(gateway_feature_disabled("serve"));
+        }
+        #[cfg(feature = "gateway")]
+        Command::Sidecar(sidecar_args) => {
+            let _runtime_guard = meshy_dcc_server::init_server_runtime();
+            Box::pin(meshy_dcc_sidecar::run(*sidecar_args)).await?;
+            return Ok(());
+        }
+        #[cfg(not(feature = "gateway"))]
+        Command::Sidecar { .. } => {
+            return Err(gateway_feature_disabled("sidecar"));
+        }
+        #[cfg(feature = "gateway")]
+        Command::Translate(translate_args) => {
+            let _runtime_guard = meshy_dcc_server::init_server_runtime();
+            Box::pin(meshy_dcc_server::translate::run(*translate_args)).await?;
+            return Ok(());
+        }
+        #[cfg(not(feature = "gateway"))]
+        Command::Translate { .. } => {
+            return Err(gateway_feature_disabled("translate"));
+        }
+        #[cfg(feature = "gateway")]
+        Command::Capture { action } => {
+            let _runtime_guard = meshy_dcc_server::init_server_runtime();
+            Box::pin(meshy_dcc_server::capture::run(action)).await?;
+            return Ok(());
+        }
+        #[cfg(not(feature = "gateway"))]
+        Command::Capture { .. } => {
+            return Err(gateway_feature_disabled("capture"));
+        }
+        Command::Catalog { action } => run_catalog_action(&action)?,
         Command::Auth { action } => Box::pin(super::auth_cmd::run_auth(action)).await?,
         Command::Assets { action } => Box::pin(super::auth_cmd::run_assets(action)).await?,
         Command::Import {
@@ -1267,7 +1322,6 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             use crate::application::cloud_import::{
                 CliImportRequest, ImportSource, run_cli_import,
             };
-            use std::str::FromStr;
 
             let source = match (url, task_id, path) {
                 (Some(url), None, None) => ImportSource::Url { url, format },
@@ -1285,9 +1339,22 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                     .into());
                 }
             };
+            #[cfg(feature = "meshy-cloud")]
+            let parsed_region = {
+                use std::str::FromStr;
+                region
+                    .as_deref()
+                    .map(meshy_dcc_cloud::Region::from_str)
+                    .transpose()?
+            };
+            #[cfg(not(feature = "meshy-cloud"))]
             let parsed_region = region
                 .as_deref()
-                .map(meshy_dcc_cloud::Region::from_str)
+                .map(|raw| {
+                    crate::application::handle_url::Region::parse_exact(raw).ok_or_else(|| {
+                        anyhow!("invalid cloud region '{raw}'; expected 'global' or 'cn'")
+                    })
+                })
                 .transpose()?;
             Box::pin(run_cli_import(
                 &base_url,
@@ -1312,7 +1379,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             let parsed = crate::application::handle_url::parse_meshy_dcc_url(&uri)?;
             let gateway_url = Box::pin(
                 crate::application::handle_url::discover_runtime_gateway_url(
-                    &meshy_dcc_cloud::token_store::default_store_dir(),
+                    &crate::application::handle_url::default_runtime_data_dir(),
                 ),
             )
             .await
@@ -1600,6 +1667,50 @@ async fn refuse_unanswered_question(base_url: &str, job: &Value) -> anyhow::Erro
 fn import_link_question(payload: &crate::application::handle_url::ImportUriPayload) -> String {
     let label = payload.name.as_deref().unwrap_or("Meshy asset");
     format!("Import '{label}' into {}? [y/N]: ", payload.dcc)
+}
+
+#[cfg(not(feature = "gateway"))]
+fn gateway_feature_disabled(subcommand: &str) -> anyhow::Error {
+    crate::domain::refusal::Refusal::new(
+        crate::domain::refusal::RefusalKind::Unavailable,
+        "feature_disabled",
+        format!(
+            "`meshy-dcc {subcommand}` is not available in this client-only build \
+             (compiled without the `gateway` feature); install the desktop Multi-Call \
+             build to run a local gateway/server, or point this client at an existing \
+             gateway with `--base-url`"
+        ),
+    )
+    .into()
+}
+
+fn run_catalog_action(action: &CatalogAction) -> anyhow::Result<Value> {
+    let entries = if let Some(path) = std::env::var_os("MESHY_DCC_CATALOG_PATH")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+    {
+        meshy_dcc_catalog::load_from_file(&path)?
+    } else if std::path::Path::new("meshy-dcc-catalog.yml").is_file() {
+        meshy_dcc_catalog::load_from_file(std::path::Path::new("meshy-dcc-catalog.yml"))?
+    } else {
+        meshy_dcc_lifecycle::application::scene_import::bundled_entries().to_vec()
+    };
+
+    match action {
+        CatalogAction::Search { query } => {
+            let hits = meshy_dcc_catalog::search(&entries, query);
+            to_json(hits)
+        }
+        CatalogAction::Describe { name } => match meshy_dcc_catalog::describe(&entries, name) {
+            Some(entry) => to_json(entry),
+            None => Err(crate::domain::refusal::Refusal::new(
+                crate::domain::refusal::RefusalKind::NotFound,
+                "catalog_entry_not_found",
+                format!("catalog entry '{name}' not found"),
+            )
+            .into()),
+        },
+    }
 }
 
 /// Give each suggested `meshy-dcc` command this invocation's global flags

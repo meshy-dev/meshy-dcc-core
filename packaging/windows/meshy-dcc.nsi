@@ -1,12 +1,13 @@
 ; Meshy DCC Windows installer: a per-user install that needs no
 ; administrator rights. Build it with scripts/release/build_windows_installer.sh.
 ;
-; It installs meshy-dcc.exe, meshy-dcc-server.exe and meshy-dcc-launcher.exe
-; to %LOCALAPPDATA%\Programs\Meshy DCC, runs `meshy-dcc service install` (the
-; meshy-dcc:// link handler and the startup entry, both through the launcher so
-; no console window opens), adds the folder to the user PATH, adds a Start menu
-; shortcut and an Add/Remove Programs entry, and starts the gateway. The
-; uninstaller reverses each step and keeps the user's data in ~\.meshy-dcc.
+; It installs the Multi-Call meshy-dcc.exe and meshy-dcc-launcher.exe to
+; %LOCALAPPDATA%\Programs\Meshy DCC (cleaning up any legacy meshy-dcc-server.exe
+; from earlier releases), runs `meshy-dcc service install` (the meshy-dcc://
+; link handler and the startup entry, both through the launcher so no console
+; window opens), adds the folder to the user PATH, adds a Start menu shortcut
+; and an Add/Remove Programs entry, and starts the gateway. The uninstaller
+; reverses each step and keeps the user's data in ~\.meshy-dcc.
 
 Unicode true
 ManifestDPIAware true
@@ -23,7 +24,7 @@ SetCompressor /SOLID lzma
   !error "Pass -DVI_VERSION=<x.y.z.0>"
 !endif
 !ifndef BIN_DIR
-  !error "Pass -DBIN_DIR=<folder with meshy-dcc.exe, meshy-dcc-server.exe and meshy-dcc-launcher.exe>"
+  !error "Pass -DBIN_DIR=<folder with meshy-dcc.exe and meshy-dcc-launcher.exe>"
 !endif
 !ifndef ICON
   !error "Pass -DICON=<path to meshy-dcc.ico>"
@@ -119,7 +120,7 @@ Section "Install"
     Pop $0
   ${EndIf}
 
-  !insertmacro InstallBinary "meshy-dcc-server.exe"
+  !insertmacro RemoveBinary "meshy-dcc-server.exe"
   !insertmacro InstallBinary "meshy-dcc.exe"
   !insertmacro InstallBinary "meshy-dcc-launcher.exe"
   File "/oname=meshy-dcc.ico" "${ICON}"

@@ -408,6 +408,12 @@ pub async fn stage_server_update_from_check(
 
     let info = match check_result {
         Ok(info) => info,
+        Err(UpdateError::Gateway { error, .. }) if error == "binary_not_found" => {
+            return json!({
+                "status": "retired",
+                "message": "Standalone meshy-dcc-server is retired in this release; meshy-dcc runs the gateway directly.",
+            });
+        }
         Err(error) => {
             return json!({
                 "status": "failed",

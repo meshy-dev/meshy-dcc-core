@@ -14,9 +14,8 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "release" / "generate_update_manifest.py"
 
 
-def _run(tmp_path: Path, platform: str, *extra: str) -> subprocess.CompletedProcess[str]:
+def _run(tmp_path: Path, platform: str, *extra: str, include_server: bool = False) -> subprocess.CompletedProcess[str]:
     (tmp_path / "cli").write_bytes(b"cli")
-    (tmp_path / "server").write_bytes(b"server")
     command = [
         sys.executable,
         str(SCRIPT),
@@ -26,12 +25,13 @@ def _run(tmp_path: Path, platform: str, *extra: str) -> subprocess.CompletedProc
         platform,
         "--cli-bin",
         str(tmp_path / "cli"),
-        "--server-bin",
-        str(tmp_path / "server"),
         "--out-dir",
         str(tmp_path / "dist"),
-        *extra,
     ]
+    if include_server:
+        (tmp_path / "server").write_bytes(b"server")
+        command.extend(["--server-bin", str(tmp_path / "server")])
+    command.extend(extra)
     return subprocess.run(command, capture_output=True, text=True, check=False)
 
 
@@ -44,8 +44,8 @@ def test_cdn_manifest_uses_cdn_names_in_a_version_dir(tmp_path: Path, platform: 
     assert result.returncode == 0, result.stderr
     dist = tmp_path / "dist"
     manifest = json.loads((dist / f"meshy-dcc-update-manifest-{label}.json").read_text())
-    assert set(manifest) == {"meshy-dcc", "meshy-dcc-server"}
-    for name, content in (("meshy-dcc", b"cli"), ("meshy-dcc-server", b"server")):
+    assert set(manifest) == {"meshy-dcc"}
+    for name, content in (("meshy-dcc", b"cli"),):
         asset = f"{name}-{label}{ext}"
         assert manifest[name]["url"] == f"https://cdn.meshy.ai/meshy-dcc-core/v1-2-3/{asset}"
         assert manifest[name]["mirrors"] == [
@@ -55,6 +55,14 @@ def test_cdn_manifest_uses_cdn_names_in_a_version_dir(tmp_path: Path, platform: 
         assert re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9]+)?", asset)
         assert manifest[name]["sha256"] == hashlib.sha256(content).hexdigest()
         assert (dist / asset).read_bytes() == content
+
+
+def test_optional_legacy_server_bin_is_still_supported(tmp_path: Path) -> None:
+    result = _run(tmp_path, "macos-arm64", include_server=True)
+    assert result.returncode == 0, result.stderr
+    manifest = json.loads((tmp_path / "dist" / "meshy-dcc-update-manifest-macos-arm64.json").read_text())
+    assert set(manifest) == {"meshy-dcc", "meshy-dcc-server"}
+    assert manifest["meshy-dcc-server"]["sha256"] == hashlib.sha256(b"server").hexdigest()
 
 
 def test_unpublished_platforms_are_refused(tmp_path: Path) -> None:
@@ -75,7 +83,7 @@ def test_windows_on_github_keeps_the_release_platform_name(tmp_path: Path) -> No
     result = _run(tmp_path, "windows-x86_64", "--source", "github")
     assert result.returncode == 0, result.stderr
     manifest = json.loads((tmp_path / "dist" / "meshy-dcc-update-manifest-windows-x86_64.json").read_text())
-    assert manifest["meshy-dcc-server"]["url"].endswith("/v1.2.3/meshy-dcc-server-windows-x86_64.exe")
+    assert manifest["meshy-dcc"]["url"].endswith("/v1.2.3/meshy-dcc-windows-x86_64.exe")
 
 
 @pytest.mark.parametrize(("source", "url_end"), [
@@ -88,7 +96,7 @@ def test_windows_lists_the_launcher_when_given(tmp_path: Path, source: str, url_
     assert result.returncode == 0, result.stderr
     label = "windows-x64" if source == "cdn" else "windows-x86_64"
     manifest = json.loads((tmp_path / "dist" / f"meshy-dcc-update-manifest-{label}.json").read_text())
-    assert set(manifest) == {"meshy-dcc", "meshy-dcc-server", "meshy-dcc-launcher"}
+    assert set(manifest) == {"meshy-dcc", "meshy-dcc-launcher"}
     assert manifest["meshy-dcc-launcher"]["url"].endswith(url_end)
     assert manifest["meshy-dcc-launcher"]["sha256"] == hashlib.sha256(b"launcher").hexdigest()
 

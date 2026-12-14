@@ -20,6 +20,7 @@ _SHARED_THIRD_PARTY = {
     "tower-http",
 }
 _DEFAULT_FEATURE_EXCEPTIONS = {
+    ("meshy-dcc", "meshy-dcc-server"),
     ("meshy-dcc", "meshy-dcc-sidecar"),
     ("meshy-dcc-gateway", "meshy-dcc-cloud"),
     ("meshy-dcc-gateway", "meshy-dcc-db"),
@@ -28,6 +29,7 @@ _DEFAULT_FEATURE_EXCEPTIONS = {
     ("meshy-dcc-gateway-admin", "meshy-dcc-db"),
     ("meshy-dcc-server", "meshy-dcc-http"),
     ("meshy-dcc-server", "meshy-dcc-sidecar"),
+    ("meshy-dcc-webapp-bridge", "meshy-dcc-cloud"),
 }
 _WEBAPP_BRIDGE = "meshy-dcc-webapp-bridge"
 # Only the CLI and the server binary serve the Meshy website's `/webapp/v1`

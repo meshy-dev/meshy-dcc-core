@@ -4,10 +4,10 @@
 #   scripts/release/build_windows_installer.sh --bin-dir <dir> [--out-dir dist/installer]
 #       [--version <x.y.z>]
 #
-# <dir> holds the release meshy-dcc.exe, meshy-dcc-server.exe and
-# meshy-dcc-launcher.exe. Runs on Windows (Git Bash) or on macOS/Linux with
-# makensis installed; --version defaults to the workspace version in
-# Cargo.toml (the .exe cannot run on a non-Windows build host).
+# <dir> holds the release Multi-Call meshy-dcc.exe and meshy-dcc-launcher.exe.
+# Runs on Windows (Git Bash) or on macOS/Linux with makensis installed;
+# --version defaults to the workspace version in Cargo.toml (the .exe cannot
+# run on a non-Windows build host).
 #
 # The installer is not code signed yet: Windows SmartScreen warns on first
 # download until a signing route exists (see docs/desktop-installer-plan.md).
@@ -37,7 +37,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -n "$BIN_DIR" ] || fail "--bin-dir is required"
-for bin in meshy-dcc.exe meshy-dcc-server.exe meshy-dcc-launcher.exe; do
+for bin in meshy-dcc.exe meshy-dcc-launcher.exe; do
     [ -f "$BIN_DIR/$bin" ] || fail "$BIN_DIR/$bin is missing"
 done
 command -v makensis >/dev/null 2>&1 || fail "makensis (NSIS 3) is not on PATH"

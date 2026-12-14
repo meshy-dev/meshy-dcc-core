@@ -1014,6 +1014,37 @@ def test_powershell_launcher_checksum_mismatch_installs_nothing(tmp_path: Path) 
     assert not (tmp_path / "install" / "meshy-dcc-launcher.exe").exists()
 
 
+def test_sh_single_binary_multicall_manifest_installs_and_removes_legacy_server(tmp_path: Path) -> None:
+    install_dir = tmp_path / "install"
+    install_dir.mkdir()
+    legacy_server = install_dir / "meshy-dcc-server"
+    legacy_server.write_bytes(b"old-0.3-server")
+    binary = b'#!/bin/sh\necho "$*" >> "$ARG_LOG"\n'
+    manifest = _manifest(platform="macos-arm64", binary=binary)
+    manifest.pop("meshy-dcc-server")
+    result = _run_sh_installer(tmp_path, manifest, binary)
+
+    assert result.returncode == 0, result.stderr
+    assert (install_dir / "meshy-dcc").read_bytes() == binary
+    assert not legacy_server.exists()
+
+
+def test_powershell_single_binary_multicall_manifest_installs_and_removes_legacy_server(tmp_path: Path) -> None:
+    install_dir = tmp_path / "install"
+    install_dir.mkdir()
+    legacy_server = install_dir / "meshy-dcc-server.exe"
+    legacy_server.write_bytes(b"old-0.3-server")
+    binary = b"verified windows multicall cli"
+    manifest = _manifest(platform="windows-x86_64", binary=binary, launcher=True)
+    manifest.pop("meshy-dcc-server")
+    result = _run_ps_installer(tmp_path, manifest, binary)
+
+    assert result.returncode == 0, result.stderr
+    assert (install_dir / "meshy-dcc.exe").read_bytes() == binary
+    assert (install_dir / "meshy-dcc-launcher.exe").read_bytes() == binary
+    assert not legacy_server.exists()
+
+
 def test_powershell_checksum_mismatch_preserves_existing_binary(tmp_path: Path) -> None:
     install_dir = tmp_path / "install"
     install_dir.mkdir()

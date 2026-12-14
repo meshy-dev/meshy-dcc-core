@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 r"""Build the npm packages: `meshy-dcc` plus one binary package per platform.
 
-  build_npm_packages.py --version 0.2.0 --out <dir> \\
-      [--macos-arm64 <dir with meshy-dcc, meshy-dcc-server>] \\
-      [--windows-x86_64 <dir with meshy-dcc.exe, meshy-dcc-server.exe>]
+  build_npm_packages.py --version 0.4.0 --out <dir> \\
+      [--macos-arm64 <dir with meshy-dcc>] \\
+      [--windows-x86_64 <dir with meshy-dcc.exe>]
 
 `meshy-dcc` holds only the launcher (npm/meshy-dcc/bin/meshy-dcc.js) and lists
 the platform packages as optional dependencies, so npm installs just the one
-for the machine. Each platform package carries both binaries and the
-package-manager marker that makes the CLI leave upgrades to npm. Writes one
-tarball per package into --out with `npm pack`.
+for the machine. Each platform package carries the Multi-Call `meshy-dcc`
+binary and the package-manager marker that makes the CLI leave upgrades to npm.
+Writes one tarball per package into --out with `npm pack`.
 """
 
 from __future__ import annotations
@@ -40,12 +40,11 @@ def platform_package(version: str, platform: str, bin_dir: Path, stage: Path) ->
     name = f"{SCOPE}/meshy-dcc-{os_name}-{cpu}"
     pkg = stage / f"meshy-dcc-{os_name}-{cpu}"
     (pkg / "bin").mkdir(parents=True)
-    for binary in ("meshy-dcc", "meshy-dcc-server"):
-        source = bin_dir / f"{binary}{ext}"
-        if not source.is_file():
-            raise SystemExit(f"missing {source}")
-        shutil.copy2(source, pkg / "bin" / source.name)
-        (pkg / "bin" / source.name).chmod(0o755)
+    source = bin_dir / f"meshy-dcc{ext}"
+    if not source.is_file():
+        raise SystemExit(f"missing {source}")
+    shutil.copy2(source, pkg / "bin" / source.name)
+    (pkg / "bin" / source.name).chmod(0o755)
     marker = {
         "schema_version": 1,
         "distribution": "meshy-dcc",

@@ -42,7 +42,7 @@ pub mod capability;
 #[allow(clippy::result_large_err)]
 // ServiceError carries disambiguation candidates (#1076 backend attachment)
 pub mod capability_service;
-#[cfg(feature = "admin")]
+#[cfg(all(feature = "admin", feature = "import"))]
 pub mod connect;
 pub mod discovery_file;
 pub mod event_log;
@@ -50,7 +50,7 @@ pub mod extension;
 pub mod handlers;
 pub mod http_limits;
 pub mod http_registration;
-pub mod idle_timeout;
+pub use meshy_dcc_gateway_ensure::idle_timeout;
 #[cfg(feature = "import")]
 pub mod import;
 pub(crate) mod instance_context;

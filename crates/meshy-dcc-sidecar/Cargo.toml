@@ -41,6 +41,8 @@ admin = [
     "meshy-dcc-gateway?/admin-persist-sqlite",
 ]
 
+meshy-cloud = ["meshy-dcc-gateway?/meshy-cloud"]
+
 mdns = [
     "meshy-dcc-transport/mdns",
     "meshy-dcc-gateway?/mdns",

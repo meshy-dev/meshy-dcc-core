@@ -95,6 +95,7 @@ pub fn build_gateway_router_with_admin(
     #[cfg(feature = "admin")]
     {
         state.debug_routes_enabled = admin_state.is_some();
+        #[cfg(feature = "import")]
         if let Some(admin) = admin_state.as_ref() {
             let pending = admin.pending_imports.clone();
             state
@@ -125,12 +126,13 @@ pub fn build_gateway_router_with_admin(
     }
 
     // ── #772 admin UI (opt-in feature + runtime flag) ─────────────────────
-    #[cfg(feature = "admin")]
+    #[cfg(all(feature = "admin", feature = "import"))]
     let mut connect = None;
     #[cfg(feature = "admin")]
     let router = if let Some(admin_st) = admin_state {
         let debug_router = super::admin::build_v1_debug_router(admin_st.clone());
         let admin_router = super::admin::build_admin_router(admin_st.clone());
+        #[cfg(feature = "import")]
         // A management page configured at the connect page's path keeps it,
         // as before there was a connect page; the connect page is left out.
         if super::connect::is_under_page_path(admin_path) {
@@ -175,7 +177,7 @@ pub fn build_gateway_router_with_admin(
     // The connect page and its buttons check their own requests, more
     // strictly than the origin guard, and answer even their refusals and
     // preflights unframeable and without CORS.
-    #[cfg(feature = "admin")]
+    #[cfg(all(feature = "admin", feature = "import"))]
     let router = match connect {
         Some(connect) => router.merge(connect),
         None => router,

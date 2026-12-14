@@ -3,16 +3,58 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use meshy_dcc_cloud::Region;
-use meshy_dcc_cloud::import_params::{
+#[cfg(feature = "meshy-cloud")]
+pub use meshy_dcc_cloud::Region;
+use meshy_dcc_models::import_params::{
     MAX_IDENTIFIER_LEN, is_import_ticket, is_printable_text, is_safe_name, is_slug_chars,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::domain::refusal::{Refusal, RefusalKind};
+
+/// Lightweight region marker when compiled without `meshy-cloud`.
+#[cfg(not(feature = "meshy-cloud"))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Region {
+    #[default]
+    Global,
+    Cn,
+}
+
+#[cfg(not(feature = "meshy-cloud"))]
+impl Region {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Cn => "cn",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_exact(raw: &str) -> Option<Self> {
+        match raw {
+            "global" => Some(Self::Global),
+            "cn" => Some(Self::Cn),
+            _ => None,
+        }
+    }
+}
+
+/// Default runtime data directory (`$MESHY_DCC_DATA_DIR`, else `~/.meshy-dcc`)
+/// where `gateway.json` is written.
+pub fn default_runtime_data_dir() -> PathBuf {
+    if let Some(override_dir) = std::env::var_os("MESHY_DCC_DATA_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(override_dir);
+    }
+    dirs::home_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".meshy-dcc")
+}
 
 /// Parsed `meshy-dcc://` URI payload.
 #[derive(Debug, Clone, PartialEq, Serialize)]

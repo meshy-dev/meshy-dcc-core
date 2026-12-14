@@ -5,7 +5,7 @@
 //! interchangeable; the test below pins each one.
 //!
 //! - [`SERVER_DEFAULT`] (30 s): a gateway run directly (`GatewayConfig`,
-//!   `meshy-dcc-server gateway`, the embedded auto-gateway).
+//!   `meshy-dcc gateway`, the embedded auto-gateway).
 //! - [`AUTO_ENSURE_DEFAULT`] (300 s): the machine-wide gateway a host
 //!   process starts on its own behalf (sidecar, server, Python guardian).
 //! - [`MIN_AUTOLAUNCH`] (30 s): the floor the sidecar applies to an

@@ -55,7 +55,7 @@ fi
 
 cli="$bin_dir/meshy-dcc$exe"
 server="$bin_dir/meshy-dcc-server$exe"
-[ -x "$cli" ] && [ -x "$server" ] || fail "no meshy-dcc and meshy-dcc-server in $bin_dir"
+[ -x "$cli" ] || fail "no meshy-dcc in $bin_dir"
 
 # Every path the CLI and gateway write goes to a temporary directory.
 root="$(mktemp -d)"
@@ -88,7 +88,10 @@ set -e
 jq . "$root/apply.json" || cat "$root/apply.json"
 [ "$apply_code" = 0 ] || fail "update apply exited $apply_code"
 server_status="$(jq -r '.server_update.status // empty' "$root/apply.json")"
-[ "$server_status" = staged ] || fail "server_update.status is '$server_status', not staged"
+case "$server_status" in
+    "" | staged | retired) ;;
+    *) fail "server_update.status is '$server_status', expected staged, retired, or omitted" ;;
+esac
 restart_status="$(jq -r '.gateway_restart.status // empty' "$root/apply.json")"
 
 step "the first command after the update prints its own output and exit status"
@@ -109,12 +112,16 @@ else
     [ "$restarted_as" = "$version" ] || fail "gateway restarted as $restarted_as"
 fi
 
-step "both binaries and the gateway report $version"
+step "upgraded binary and the gateway report $version"
 cli_version="$("$cli" --version | awk '{print $NF}')"
-server_version="$("$server" --version | awk '{print $NF}')"
 gateway_version="$(curl -fsS "http://127.0.0.1:$port/admin/api/health" | jq -r .version)"
-echo "meshy-dcc $cli_version, meshy-dcc-server $server_version, gateway $gateway_version"
+if [ "$server_status" = staged ] && [ -x "$server" ]; then
+    server_version="$("$server" --version | awk '{print $NF}')"
+    echo "meshy-dcc $cli_version, meshy-dcc-server $server_version, gateway $gateway_version"
+    [ "$server_version" = "$version" ] || fail "meshy-dcc-server is $server_version"
+else
+    echo "meshy-dcc $cli_version, gateway $gateway_version (single-binary Multi-Call)"
+fi
 [ "$cli_version" = "$version" ] || fail "meshy-dcc is $cli_version"
-[ "$server_version" = "$version" ] || fail "meshy-dcc-server is $server_version"
 [ "$gateway_version" = "$version" ] || fail "the gateway runs $gateway_version"
 echo "upgrade smoke passed: $previous -> $version"

@@ -1,16 +1,16 @@
-//! Recognize the texture images of a Meshy asset package by name.
+//! Recognize the texture images of an asset package by name.
 //!
-//! A Meshy package beside a model `<name>.<ext>` holds images named
+//! A package beside a model `<name>.<ext>` holds images named
 //! `<name>.png` (base color) and `<name>_<channel>.png`, and older packages
 //! use channel names alone (`base_color.png`, `texture_normal.png`). An image
-//! of another prefix is known by its `_<channel>` ending. Each image
-//! [`crate::asset::AssetFetcher`] staged is put in a generic material channel
-//! for the connector's import request, so connectors need none of these names.
+//! of another prefix is known by its `_<channel>` ending. Each staged image
+//! is mapped into a generic material channel for the connector's import
+//! request, so connectors need none of these names.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Channel name spellings in Meshy packages, by generic channel.
+/// Channel name spellings in asset packages, by generic channel.
 const CHANNEL_NAMES: &[(&str, &[&str])] = &[
     (
         "base_color",

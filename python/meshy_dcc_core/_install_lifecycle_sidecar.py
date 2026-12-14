@@ -480,7 +480,7 @@ def _resolve_server_bin(server_bin: Optional[str], env: dict[str, str]) -> str:
     configured = _configured_server_bin(server_bin, env)
     if configured:
         return configured
-    return shutil.which("meshy-dcc-server") or "meshy-dcc-server"
+    return shutil.which("meshy-dcc") or shutil.which("meshy-dcc-server") or "meshy-dcc"
 
 
 def _server_binary_diagnostic(server_bin: Optional[str], env: dict[str, str]) -> dict[str, Any]:

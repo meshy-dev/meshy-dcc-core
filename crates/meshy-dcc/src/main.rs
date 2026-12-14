@@ -1,10 +1,30 @@
+use std::ffi::OsStr;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use meshy_dcc::presentation::cli;
-use meshy_dcc::presentation::output::{ErrorEnvelope, ExitCode, OutputWriter};
+use meshy_dcc::presentation::output::{ErrorEnvelope, ExitCode, OutputFormat, OutputWriter};
 
 const MAIN_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Detect `meshy-dcc-server` multi-call invocation from `argv[0]` (e.g. a
+/// symlink, hardlink, or alias named `meshy-dcc-server` or `meshy-dcc-server.exe`).
+fn is_server_multicall_argv0(argv0: Option<&OsStr>) -> bool {
+    argv0
+        .and_then(|raw| Path::new(raw).file_stem())
+        .and_then(OsStr::to_str)
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("meshy-dcc-server"))
+}
+
+/// Server-runtime subcommands that install their own graceful SIGINT/SIGTERM
+/// shutdown handler instead of exiting immediately with `ExitCode::Cancelled`.
+fn uses_server_signal_handler() -> bool {
+    matches!(
+        std::env::args().nth(1).as_deref(),
+        Some("serve" | "server" | "auto" | "sidecar" | "translate")
+    )
+}
 
 fn main() {
     // SAFETY: this is the first thing the process does. The tokio runtime is
@@ -41,29 +61,59 @@ async fn async_main() {
     // Gateways and DCCs this command starts outlive it; on Windows they would
     // otherwise keep the caller's output pipes open.
     meshy_dcc_gateway_ensure::keep_std_handles_from_children();
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let cancelled_clone = cancelled.clone();
 
-    // SIGINT handler → exit code 5 (Cancelled) per ADR 018.
-    tokio::spawn(async move {
-        tokio::signal::ctrl_c().await.ok();
-        cancelled_clone.store(true, Ordering::SeqCst);
-        // A `doctor` adapter probe runs outside the terminal's process group.
-        // SIGHUP, SIGQUIT and SIGTERM are hooked where the first probe starts.
-        meshy_dcc::application::adapter_import::stop_running_probe();
-        // An import this command waits for stops too, unless it is already
-        // importing into the application.
-        meshy_dcc::application::cloud_import::cancel_waiting_imports().await;
-        // Write cancellation error to stderr and exit immediately.
-        let writer = OutputWriter::new(meshy_dcc::presentation::output::OutputFormat::Human);
-        let envelope = ErrorEnvelope::new(
-            "CANCELLED",
-            "operation cancelled by signal (SIGINT)",
-            ExitCode::Cancelled,
-        );
-        let _ = writer.write_error(&envelope);
-        std::process::exit(ExitCode::Cancelled.as_i32());
-    });
+    // Multi-call argv[0] dispatch: invoking the binary as `meshy-dcc-server`
+    // routes straight into the server CLI surface (preserving symlink/alias
+    // and upgrade compatibility).
+    if is_server_multicall_argv0(std::env::args_os().next().as_deref()) {
+        #[cfg(feature = "gateway")]
+        {
+            match Box::pin(meshy_dcc_server::async_main()).await {
+                Ok(()) => std::process::exit(ExitCode::Success.as_i32()),
+                Err(e) => {
+                    eprintln!("Error: {e:#}");
+                    std::process::exit(ExitCode::GeneralError.as_i32());
+                }
+            }
+        }
+        #[cfg(not(feature = "gateway"))]
+        {
+            let writer = OutputWriter::new(OutputFormat::auto_detect());
+            let envelope = ErrorEnvelope::new(
+                "FEATURE_DISABLED",
+                "this meshy-dcc binary was built as client-only (without the `gateway` feature) and cannot run in `meshy-dcc-server` multi-call mode; install the desktop Multi-Call build or connect to an existing gateway with --base-url",
+                ExitCode::Unavailable,
+            );
+            let _ = writer.write_error(&envelope);
+            std::process::exit(ExitCode::Unavailable.as_i32());
+        }
+    }
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    if !uses_server_signal_handler() {
+        let cancelled_clone = cancelled.clone();
+
+        // SIGINT handler → exit code 5 (Cancelled) per ADR 018.
+        tokio::spawn(async move {
+            tokio::signal::ctrl_c().await.ok();
+            cancelled_clone.store(true, Ordering::SeqCst);
+            // A `doctor` adapter probe runs outside the terminal's process group.
+            // SIGHUP, SIGQUIT and SIGTERM are hooked where the first probe starts.
+            meshy_dcc::application::adapter_import::stop_running_probe();
+            // An import this command waits for stops too, unless it is already
+            // importing into the application.
+            meshy_dcc::application::cloud_import::cancel_waiting_imports().await;
+            // Write cancellation error to stderr and exit immediately.
+            let writer = OutputWriter::new(OutputFormat::Human);
+            let envelope = ErrorEnvelope::new(
+                "CANCELLED",
+                "operation cancelled by signal (SIGINT)",
+                ExitCode::Cancelled,
+            );
+            let _ = writer.write_error(&envelope);
+            std::process::exit(ExitCode::Cancelled.as_i32());
+        });
+    }
 
     // Check for cancellation before running.
     if cancelled.load(Ordering::SeqCst) {
@@ -76,11 +126,38 @@ async fn async_main() {
         Ok(()) => std::process::exit(ExitCode::Success.as_i32()),
         Err(e) => {
             // Error already handled in run_with_args; fallback for uncaught errors.
-            let writer = OutputWriter::new(meshy_dcc::presentation::output::OutputFormat::Human);
+            let writer = OutputWriter::new(OutputFormat::Human);
             let envelope =
                 ErrorEnvelope::new("INTERNAL_ERROR", format!("{e:#}"), ExitCode::GeneralError);
             let _ = writer.write_error(&envelope);
             std::process::exit(ExitCode::GeneralError.as_i32());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_server_multicall_argv0;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn multicall_argv0_detects_meshy_dcc_server_variants() {
+        assert!(is_server_multicall_argv0(Some(OsStr::new(
+            "meshy-dcc-server"
+        ))));
+        assert!(is_server_multicall_argv0(Some(OsStr::new(
+            "/usr/local/bin/meshy-dcc-server"
+        ))));
+        assert!(is_server_multicall_argv0(Some(OsStr::new(
+            "meshy-dcc-server.exe"
+        ))));
+        assert!(is_server_multicall_argv0(Some(OsStr::new(
+            "MESHY-DCC-SERVER.EXE"
+        ))));
+        assert!(!is_server_multicall_argv0(Some(OsStr::new("meshy-dcc"))));
+        assert!(!is_server_multicall_argv0(Some(OsStr::new(
+            "/usr/local/bin/meshy-dcc"
+        ))));
+        assert!(!is_server_multicall_argv0(None));
     }
 }

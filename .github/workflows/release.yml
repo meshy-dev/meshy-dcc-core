@@ -141,7 +141,6 @@ jobs:
             python scripts/release/generate_update_manifest.py \
               --version "${TAG#v}" --platform "${{ matrix.platform }}" \
               --cli-bin "out/meshy-dcc${{ matrix.ext }}" \
-              --server-bin "out/meshy-dcc-server${{ matrix.ext }}" \
               "${launcher[@]}" \
               --out-dir "release/$source" --source "$source"
           done
@@ -185,15 +184,14 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13"
-      - name: Load the wheel's _core and run both binaries
+      - name: Load the wheel's _core and run the Multi-Call binary
         run: |
           sw_vers
           python -m venv venv
           venv/bin/pip install --no-deps artifacts/out/*.whl
           venv/bin/python -c "import meshy_dcc_core._core as core; print(core.__file__)"
-          chmod +x artifacts/out/meshy-dcc artifacts/out/meshy-dcc-server
+          chmod +x artifacts/out/meshy-dcc
           artifacts/out/meshy-dcc --version
-          artifacts/out/meshy-dcc-server --version
 
   publish:
     needs: [build, load-check]

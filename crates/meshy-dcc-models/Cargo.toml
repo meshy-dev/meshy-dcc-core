@@ -23,6 +23,9 @@ rmp-serde = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
+dirs = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+zip = { version = "9.5", default-features = false, features = ["deflate-flate2"], optional = true }
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
 
 [features]
@@ -30,6 +33,13 @@ default = []
 python-bindings = ["pyo3", "dep:jsonschema", "meshy-dcc-naming/python-bindings", "dep:meshy-dcc-pybridge", "meshy-dcc-pybridge/python-bindings"]
 # Enable `pyo3-stub-gen` annotations on this crate's PyO3 types.
 stub-gen = ["python-bindings", "dep:pyo3-stub-gen", "dep:pyo3-stub-gen-derive"]
+# Generic safe local zip/archive staging (`asset_staging`) shared across local
+# imports (`meshy-dcc import --path`) and cloud asset transfers.
+asset-staging = ["dep:dirs", "dep:tempfile", "dep:zip"]
 # Expose the shared `registry::testing` harness so downstream crates can call
 # `meshy_dcc_models::registry::testing::assert_registry_contract` in their tests.
 testing = []
+
+[dev-dependencies]
+tempfile.workspace = true
+zip = { version = "9.5", default-features = false, features = ["deflate-flate2"] }

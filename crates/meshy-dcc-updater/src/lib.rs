@@ -25,6 +25,7 @@ pub mod meshy_release;
 pub mod package_manager;
 mod relaunch;
 pub mod settings;
+pub mod telemetry;
 mod update_set;
 
 pub use relaunch::relaunch_current_exe;

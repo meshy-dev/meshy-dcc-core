@@ -70,7 +70,7 @@ sentry = { version = "0.39", default-features = false, features = [
 # Default matches today's binary: per-Meshy DCC server with embedded
 # first-wins gateway election, the local Admin UI, and Sentry
 # error monitoring (auto-disabled when MESHY_DCC_SENTRY_DSN is absent).
-default = ["server", "gateway-auto", "gateway-daemon", "admin", "webapp-import", "sentry"]
+default = ["server", "gateway-auto", "gateway-daemon", "admin", "meshy-cloud", "webapp-import", "sentry"]
 
 # Per-Meshy DCC HTTP server (mandatory for the default `meshy-dcc-server`
 # entry point). Currently a marker feature; opting it out leaves only
@@ -105,9 +105,16 @@ admin = [
     "meshy-dcc-sidecar?/admin",
 ]
 
+# First-party Meshy Cloud OAuth, Hosted MCP, and Send To import routes.
+meshy-cloud = [
+    "meshy-dcc-gateway?/meshy-cloud",
+    "meshy-dcc-sidecar?/meshy-cloud",
+    "meshy-dcc-http/meshy-cloud",
+]
+
 # The Meshy website's Send To entry point (`/webapp/v1`) on the gateways this
 # binary runs.
-webapp-import = ["dep:meshy-dcc-webapp-bridge"]
+webapp-import = ["meshy-cloud", "dep:meshy-dcc-webapp-bridge"]
 
 # Optional LAN-local mDNS/DNS-SD advertisement and gateway browsing.
 mdns = [

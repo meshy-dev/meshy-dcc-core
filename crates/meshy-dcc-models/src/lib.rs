@@ -2,16 +2,20 @@
 //! sessions, errors, and observability.
 
 mod action_result;
+#[cfg(feature = "asset-staging")]
+pub mod asset_staging;
 mod dcc_name;
 mod error;
 pub mod feedback;
 pub mod feedback_routing;
+pub mod import_params;
 mod instance_status;
 pub mod registry;
 pub mod session;
 mod skill_metadata;
 pub mod skill_scope;
 pub mod state_delta;
+pub mod textures;
 pub mod tool_call_event;
 
 #[cfg(feature = "python-bindings")]

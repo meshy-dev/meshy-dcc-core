@@ -8,7 +8,6 @@ from conftest import REPO_ROOT
 
 PYPROJECT = REPO_ROOT / "pyproject.toml"
 UV_LOCK = REPO_ROOT / "uv.lock"
-SERVER_BINARY_DEP = "meshy-dcc-server>=0.3.0,<0.4.0"
 TYPING_DEP = "typing-extensions==4.7.1; python_version<'3.8'"
 
 
@@ -19,9 +18,9 @@ def _project_dependencies() -> list[str]:
     return re.findall(r'"([^"]+)"', match.group(1))
 
 
-def test_core_requires_packaged_server_binary_runtime() -> None:
+def test_core_does_not_require_retired_server_binary_package() -> None:
     deps = _project_dependencies()
-    assert any(dep.startswith(SERVER_BINARY_DEP) for dep in deps)
+    assert not any(dep.startswith("meshy-dcc-server") for dep in deps)
 
 
 def test_python37_default_install_has_no_typing_backport() -> None:

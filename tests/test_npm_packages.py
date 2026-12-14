@@ -29,9 +29,8 @@ def test_packages_pin_platform_binaries_and_leave_upgrades_to_npm(tmp_path: Path
     mac, win = tmp_path / "mac", tmp_path / "win"
     mac.mkdir()
     win.mkdir()
-    for name in ("meshy-dcc", "meshy-dcc-server"):
-        (mac / name).write_bytes(b"mac")
-        (win / f"{name}.exe").write_bytes(b"win")
+    (mac / "meshy-dcc").write_bytes(b"mac")
+    (win / "meshy-dcc.exe").write_bytes(b"win")
     out = tmp_path / "out"
     subprocess.run(
         [sys.executable, str(SCRIPT), "--version", "1.2.3", "--out", str(out),
@@ -54,8 +53,10 @@ def test_packages_pin_platform_binaries_and_leave_upgrades_to_npm(tmp_path: Path
     assert _json(darwin, "bin/meshy-dcc.package-manager.json")["manager"] == "npm"
     members = _members(darwin)
     assert members["package/bin/meshy-dcc"].mode & 0o111
-    assert members["package/bin/meshy-dcc-server"].mode & 0o111
+    assert "package/bin/meshy-dcc-server" not in members
     assert "package/NOTICE" in members
 
     win32 = out / "meshy-ai-meshy-dcc-win32-x64-1.2.3.tgz"
-    assert "package/bin/meshy-dcc-server.exe" in _members(win32)
+    win_members = _members(win32)
+    assert "package/bin/meshy-dcc.exe" in win_members
+    assert "package/bin/meshy-dcc-server.exe" not in win_members
