@@ -46,6 +46,7 @@ function rowHaystack(row: MemoryRow): string {
 
 export function MemoryPanel({
   active,
+  local = true,
   tab,
   sessionId,
   onSessionIdChange,
@@ -53,6 +54,7 @@ export function MemoryPanel({
   t,
 }: {
   active: boolean;
+  local?: boolean;
   tab: SessionsTab;
   sessionId: string;
   onSessionIdChange: (sessionId: string) => void;
@@ -84,12 +86,18 @@ export function MemoryPanel({
   }, [rows, search]);
   const hasForgetSelector = Boolean(dccName.trim()) || Boolean(sessionId.trim()) || Boolean(keyPrefix.trim());
   const busy = memoryQuery.isLoading || forgetMemory.isPending;
-  const error = memoryQuery.error?.message ?? (payload?.enabled === false ? payload.error : undefined);
+  const forgetError = forgetMemory.error instanceof Error
+    ? forgetMemory.error.message
+    : forgetMemory.error
+      ? String(forgetMemory.error)
+      : undefined;
+  const error = forgetError ?? memoryQuery.error?.message ?? (payload?.enabled === false ? payload.error : undefined);
+  const localOnlyHint = !local ? t('memory.status.localOnly') : undefined;
 
   if (!active) return null;
 
   const forgetMatches = () => {
-    if (!hasForgetSelector) return;
+    if (!local || !hasForgetSelector) return;
     const body: { layer?: string; dcc_name?: string; session_id?: string; key_prefix?: string } = {};
     if (layer !== 'all') body.layer = layer;
     if (dccName.trim()) body.dcc_name = dccName.trim();
@@ -114,7 +122,15 @@ export function MemoryPanel({
               ariaLabel={t('navigation.sessionsTab.meta')}
               onValueChange={onTabChange}
             />
-            <Button type="button" size="sm" disabled={busy} onClick={() => { void memoryQuery.refetch(); }}>
+            <Button
+              type="button"
+              size="sm"
+              disabled={busy}
+              onClick={() => {
+                forgetMemory.reset();
+                void memoryQuery.refetch();
+              }}
+            >
               <RiRefreshLine data-icon="inline-start" aria-hidden="true" />
               {t('memory.action.refresh')}
             </Button>
@@ -122,7 +138,8 @@ export function MemoryPanel({
               type="button"
               size="sm"
               variant="destructive"
-              disabled={!hasForgetSelector || busy}
+              disabled={!local || !hasForgetSelector || busy}
+              title={localOnlyHint}
               onClick={forgetMatches}
             >
               <RiDeleteBinLine data-icon="inline-start" aria-hidden="true" />
@@ -141,6 +158,11 @@ export function MemoryPanel({
         }
         error={error}
       />
+      {!local && (
+        <div className="pd-banner info memory-local-hint" role="status">
+          <span>{localOnlyHint}</span>
+        </div>
+      )}
 
       <div className="memory-filter-bar">
         <Select value={layer} onValueChange={(value) => setLayer(value as LayerFilter)}>
@@ -232,8 +254,12 @@ export function MemoryPanel({
                       type="button"
                       size="xs"
                       variant="ghost"
-                      disabled={busy}
-                      onClick={() => forgetMemory.mutate({ id: row.id })}
+                      disabled={!local || busy}
+                      title={localOnlyHint}
+                      onClick={() => {
+                        if (!local) return;
+                        forgetMemory.mutate({ id: row.id });
+                      }}
                     >
                       <RiDeleteBinLine data-icon="inline-start" aria-hidden="true" />
                       {t('memory.action.forgetRow')}

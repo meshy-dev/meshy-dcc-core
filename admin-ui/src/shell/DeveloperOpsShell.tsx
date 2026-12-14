@@ -103,6 +103,7 @@ export type SharedWorkersQuery = QueryMeta & {
 
 export type DeveloperOpsShellProps = {
   activePanel: Panel;
+  localPage: boolean;
   locale: SupportedLocale;
   statsRange: string;
   onStatsRangeChange: (range: string) => void;
@@ -135,6 +136,7 @@ const PANELS_WITHOUT_TOP_SEARCH: ReadonlySet<Panel> = new Set([
 
 export function DeveloperOpsShell({
   activePanel,
+  localPage,
   locale,
   statsRange,
   onStatsRangeChange,
@@ -895,6 +897,7 @@ export function DeveloperOpsShell({
       {activePanel === 'sessions' && sessionsTab === 'memory' && (
         <MemoryPanel
           active={true}
+          local={localPage}
           tab={sessionsTab}
           sessionId={memorySessionId}
           onSessionIdChange={setMemorySessionId}

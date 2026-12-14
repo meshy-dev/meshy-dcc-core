@@ -21,6 +21,7 @@
   "status.loading": "正在加载记忆记录",
   "status.error": "记忆数据不可用",
   "status.disabled": "Admin SQLite 持久化未启用。",
+  "status.localOnly": "仅可在运行网关的本机上遗忘记忆记录。",
   "empty.noData": "当前筛选条件下没有记忆记录。",
   "table.created": "创建时间",
   "table.layer": "层级",

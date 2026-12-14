@@ -510,7 +510,7 @@ mod tests {
             (
                 Method::POST,
                 "/admin/api/instances/11111111/update",
-                Some(json!({})),
+                Some(json!({"apply": true})),
             ),
             (Method::POST, "/v1/experiments", Some(json!({}))),
             (Method::POST, "/v1/recordings/start", Some(json!({}))),
@@ -1425,7 +1425,7 @@ mod tests {
             (
                 Method::POST,
                 "/admin/api/instances/11111111/update",
-                Some(json!({})),
+                Some(json!({"apply": true})),
             ),
             (Method::POST, "/v1/experiments", Some(json!({}))),
             (Method::POST, "/v1/experiments/exp-1/runs", Some(json!({}))),
@@ -1615,6 +1615,95 @@ mod tests {
                 StatusCode::FORBIDDEN,
                 "own page blocked on {method} {uri}: {resp_body}"
             );
+        }
+    }
+
+    /// A same-origin LAN dashboard can run read-only instance update checks
+    /// (`apply: false`), while `apply: true` stays restricted to the gateway's
+    /// own loopback page and cross-origin/cross-port requests are still blocked.
+    #[tokio::test]
+    async fn lan_dashboard_can_check_instance_updates_but_cannot_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let gs = make_gateway_state();
+        let mut entry =
+            meshy_dcc_transport::discovery::types::ServiceEntry::new("maya", "127.0.0.1", 18812);
+        entry.version = Some("0.3.0".to_string());
+        entry
+            .metadata
+            .insert("server_version".to_string(), "0.3.0".to_string());
+        let instance_id = entry.instance_id.to_string();
+        gs.registry.register(entry).unwrap();
+
+        let admin = AdminState::new(gs.clone());
+        admin.account.configure(CloudAdminOverrides {
+            token_store_dir: Some(dir.path().to_path_buf()),
+            disable_env_api_key: true,
+            ..Default::default()
+        });
+        let app =
+            crate::gateway::router::build_gateway_router_with_admin(gs, Some(admin), "/admin");
+        let uri = format!("/admin/api/instances/{instance_id}/update");
+
+        let send_as = |peer: SocketAddr, headers: &[(&str, &str)], body: Value| {
+            let mut builder = Request::builder()
+                .method(Method::POST)
+                .uri(&uri)
+                .header("content-type", "application/json");
+            for (name, value) in headers {
+                builder = builder.header(*name, *value);
+            }
+            let mut req = builder
+                .body(axum::body::Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+                )
+            }
+        };
+
+        let lan_headers = [
+            ("host", "192.168.1.20:19765"),
+            ("origin", "http://192.168.1.20:19765"),
+            ("sec-fetch-site", "same-origin"),
+        ];
+
+        // Read-only check (`apply: false` or omitted) from a same-origin LAN page
+        // reaches the handler (not blocked with 403).
+        for body in [json!({"apply": false}), json!({})] {
+            let (status, resp_body) = send_as(remote_peer(), &lan_headers, body).await;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{resp_body}");
+            assert_eq!(resp_body["error"], "update_manifest_url_not_configured");
+        }
+
+        // Applying/staging (`apply: true`) from a LAN page is refused with 403.
+        let (status, resp_body) =
+            send_as(remote_peer(), &lan_headers, json!({"apply": true})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{resp_body}");
+        assert_eq!(resp_body["error"], "origin_not_allowed");
+
+        // Cross-port loopback and cross-site without Origin are still blocked
+        // even for read-only `apply: false`.
+        for bad_headers in [
+            vec![
+                ("host", "127.0.0.1:19765"),
+                ("origin", "http://localhost:3000"),
+            ],
+            vec![
+                ("host", "127.0.0.1:19765"),
+                ("sec-fetch-site", "cross-site"),
+            ],
+        ] {
+            let (status, resp_body) =
+                send_as(local_peer(), &bad_headers, json!({"apply": false})).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{bad_headers:?} {resp_body}");
+            assert_eq!(resp_body["error"], "origin_not_allowed");
         }
     }
 }

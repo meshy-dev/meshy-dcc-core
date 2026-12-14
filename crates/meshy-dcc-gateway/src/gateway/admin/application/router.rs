@@ -227,7 +227,7 @@ pub fn build_admin_router(state: AdminState) -> Router {
         .route("/api/instances", routing::get(handle_admin_instances))
         .route(
             "/api/instances/{instance_id}/update",
-            routing::post(handle_admin_instance_update.layer(from_fn(own_page_only))),
+            routing::post(handle_admin_instance_update),
         )
         .route("/api/tools", routing::get(handle_admin_tools))
         .route("/api/skills", routing::get(handle_admin_skills))

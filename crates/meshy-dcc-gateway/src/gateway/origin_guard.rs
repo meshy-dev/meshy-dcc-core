@@ -220,6 +220,12 @@ pub async fn origin_guard(req: Request<Body>, next: Next) -> Response {
     next.run(req).await
 }
 
+/// Standard `403 origin_not_allowed` refusal for routes restricted to the
+/// gateway's own loopback pages.
+pub(crate) fn own_page_forbidden() -> Response {
+    blocked("only the Meshy DCC window of this gateway can make this request".into())
+}
+
 /// Route layer: a browser may call this only from the gateway's own loopback
 /// pages.
 ///
@@ -229,7 +235,7 @@ pub async fn origin_guard(req: Request<Body>, next: Next) -> Response {
 /// `MESHY_DCC_GATEWAY_ALLOWED_ORIGINS`) do not apply here.
 pub async fn own_page_only(req: Request<Body>, next: Next) -> Response {
     if !from_own_page(req.headers()) {
-        return blocked("only the Meshy DCC window of this gateway can make this request".into());
+        return own_page_forbidden();
     }
     next.run(req).await
 }

@@ -5,6 +5,10 @@
   justify-content: flex-end;
 }
 
+.memory-local-hint {
+  margin: 0.75rem 0 0;
+}
+
 .memory-filter-bar {
   align-items: center;
   display: grid;

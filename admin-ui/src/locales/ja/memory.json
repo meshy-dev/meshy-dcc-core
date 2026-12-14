@@ -21,6 +21,7 @@
   "status.loading": "メモリレコードを読み込み中",
   "status.error": "メモリデータを取得できません",
   "status.disabled": "Admin SQLite 永続化が無効です。",
+  "status.localOnly": "メモリの削除はゲートウェイを実行しているコンピューター上でのみ利用できます。",
   "empty.noData": "現在のフィルターに一致するメモリレコードはありません。",
   "table.created": "作成日時",
   "table.layer": "レイヤー",

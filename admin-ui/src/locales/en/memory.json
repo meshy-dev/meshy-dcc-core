@@ -21,6 +21,7 @@
   "status.loading": "Loading memory records",
   "status.error": "Memory data unavailable",
   "status.disabled": "Admin SQLite persistence is disabled.",
+  "status.localOnly": "Forgetting memory is only available on the computer running the gateway.",
   "empty.noData": "No memory records match the current filters.",
   "table.created": "Created",
   "table.layer": "Layer",
