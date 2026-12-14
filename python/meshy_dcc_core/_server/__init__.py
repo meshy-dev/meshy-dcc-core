@@ -8,6 +8,8 @@ contract remains :class:`meshy_dcc_core.server_base.DccServerBase`.
 
 from __future__ import annotations
 
+from typing import Any
+
 from meshy_dcc_core._lazy import lazy_dir
 from meshy_dcc_core._lazy import resolve_lazy_symbol
 from meshy_dcc_core._server.callable_dispatcher import AdaptivePumpPolicy
@@ -90,7 +92,7 @@ _LAZY_EXPORTS: dict[str, str] = {
 }
 
 
-def __getattr__(name: str) -> object:
+def __getattr__(name: str) -> Any:
     return resolve_lazy_symbol(name, _LAZY_EXPORTS, module_name=__name__)
 
 

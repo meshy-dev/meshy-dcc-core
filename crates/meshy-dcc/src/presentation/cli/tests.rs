@@ -2141,3 +2141,29 @@ fn suggested_commands_repeat_the_global_flags_they_lack() {
         serde_json::json!(["open", "-a", "Blender"])
     );
 }
+
+#[test]
+fn cli_entry_futures_fit_comfortably_within_windows_stack_budget() {
+    // Windows MSVC defaults the main thread to 1 MiB. Keep top-level CLI
+    // async state machines boxed well below that ceiling so debug builds
+    // cannot regress into STATUS_STACK_OVERFLOW.
+    const MAX_FUTURE_BYTES: usize = 64 * 1024;
+
+    let run_future = super::run();
+    let run_size = std::mem::size_of_val(&run_future);
+    drop(run_future);
+
+    let args = Args::parse_from(["meshy-dcc", "list"]);
+    let dispatch_future = super::run_with_args(args);
+    let dispatch_size = std::mem::size_of_val(&dispatch_future);
+    drop(dispatch_future);
+
+    assert!(
+        run_size <= MAX_FUTURE_BYTES,
+        "cli::run() future grew to {run_size} bytes (limit {MAX_FUTURE_BYTES})"
+    );
+    assert!(
+        dispatch_size <= MAX_FUTURE_BYTES,
+        "cli::run_with_args() future grew to {dispatch_size} bytes (limit {MAX_FUTURE_BYTES})"
+    );
+}

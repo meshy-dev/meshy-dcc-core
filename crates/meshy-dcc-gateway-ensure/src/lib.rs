@@ -151,7 +151,6 @@ const THIS_COMPUTER: &str = "127.0.0.0/8,::1,localhost";
 /// `127.0.0.1` too when `NO_PROXY` does not list it. A request for another
 /// host, such as a gateway profile on another machine, uses the proxy those
 /// variables give it, as reqwest's default does.
-#[must_use]
 pub fn local_client_builder() -> reqwest::ClientBuilder {
     with_env_proxies(reqwest::Client::builder(), |name| std::env::var(name).ok())
 }

@@ -577,13 +577,14 @@ async fn feedback_tool_forwards_through_gateway_without_host_rpc() {
             body["result"]["context"]["event_resource_uri"],
             "resources://gateway/events"
         );
-        let reports = gateway.received.lock().expect("feedback capture");
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0]["dcc_type"], dcc_type);
-        assert_eq!(reports[0]["instance_id"], instance_id);
-        assert_eq!(reports[0]["request_id"], "failed-request-42");
-        assert_eq!(reports[0]["job_id"], "failed-job-42");
-        drop(reports);
+        {
+            let reports = gateway.received.lock().expect("feedback capture");
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0]["dcc_type"], dcc_type);
+            assert_eq!(reports[0]["instance_id"], instance_id);
+            assert_eq!(reports[0]["request_id"], "failed-request-42");
+            assert_eq!(reports[0]["job_id"], "failed-job-42");
+        }
         handle.shutdown().await;
     }
 }

@@ -119,11 +119,11 @@ def register_script_materialization_tools(
         content = _first_string(args, "content", "code")
         descriptor = materialize_script(
             content,
-            dcc_type=_optional_string(args, "dcc_type", default=dcc_name),
-            instance_id=_optional_string(args, "instance_id", default=default_instance_id),
-            session_id=_optional_string(args, "session_id", default=session_id),
-            language=_optional_string(args, "language", default="python"),
-            suffix=_optional_string(args, "suffix", default=".py"),
+            dcc_type=_optional_string(args, "dcc_type", default=dcc_name) or dcc_name,
+            instance_id=_optional_string(args, "instance_id", default=default_instance_id) or default_instance_id,
+            session_id=_optional_string(args, "session_id", default=session_id) or session_id,
+            language=_optional_string(args, "language", default="python") or "python",
+            suffix=_optional_string(args, "suffix", default=".py") or ".py",
             display_name=_optional_string(args, "display_name"),
             reuse=_optional_bool(args, "reuse", default=False),
             reuse_key=_optional_string(args, "reuse_key"),

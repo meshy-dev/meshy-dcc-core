@@ -121,15 +121,15 @@ class SidecarActionDispatcher:
             else None
         )
         validated = self._validate_payload(payload)
-        if _is_error_envelope(validated):
+        if isinstance(validated, dict):
             return self._with_request_id(validated, incoming_request_id)
 
         server = self._get_server(validated)
-        if _is_error_envelope(server):
+        if isinstance(server, dict) and _is_error_envelope(server):
             return self._with_request_id(server, validated.request_id)
 
         resolved = self._resolve_source(validated, server)
-        if _is_error_envelope(resolved):
+        if isinstance(resolved, dict):
             return self._with_request_id(resolved, validated.request_id)
 
         request = SidecarDispatchRequest(

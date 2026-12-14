@@ -139,7 +139,7 @@ def _handle_get_audit_log(
             entries = audit.entries()
 
         total = len(entries)
-        serialized = []
+        serialized: list[Any] = []
         for entry in entries[:limit]:
             try:
                 serialized.append(
@@ -359,9 +359,11 @@ def _handle_process_status(
             if os.name == "nt":
                 import ctypes
 
-                handle = ctypes.windll.kernel32.OpenProcess(_WIN_PROCESS_QUERY_LIMITED_INFORMATION, False, int(dcc_pid))
+                handle = ctypes.windll.kernel32.OpenProcess(  # type: ignore[attr-defined]
+                    _WIN_PROCESS_QUERY_LIMITED_INFORMATION, False, int(dcc_pid)
+                )
                 if handle:
-                    ctypes.windll.kernel32.CloseHandle(handle)
+                    ctypes.windll.kernel32.CloseHandle(handle)  # type: ignore[attr-defined]
                     alive = True
                 else:
                     alive = False
@@ -444,10 +446,9 @@ def _handle_gateway_failover_status(
     gateway_runtime_mode = str(raw.get("gateway_runtime_mode", "unknown") or "unknown")
     gateway_recovery_driver = str(raw.get("gateway_recovery_driver", "") or "")
     if not gateway_recovery_driver:
-        if _metadata_truthy(raw.get("gateway_guardian_enabled")):
-            gateway_recovery_driver = "daemon_guardian"
-        else:
-            gateway_recovery_driver = "none"
+        gateway_recovery_driver = (
+            "daemon_guardian" if _metadata_truthy(raw.get("gateway_guardian_enabled")) else "none"
+        )
     registration_refresh_mode = str(
         raw.get("registration_refresh_mode", "file_registry_heartbeat") or "file_registry_heartbeat"
     )

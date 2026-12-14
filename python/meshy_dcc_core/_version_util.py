@@ -55,4 +55,4 @@ def parse_semver(value: str) -> tuple[int, int, int] | None:
     padded = [int(part) for part in parts[:3]]
     while len(padded) < 3:
         padded.append(0)
-    return tuple(padded[:3])
+    return (padded[0], padded[1], padded[2])

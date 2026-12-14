@@ -1,7 +1,7 @@
 # cargo-deny configuration for meshy-dcc-core.
 #
-# Run locally with: vx cargo deny check
-# CI gates: .github/workflows/ci.yml `cargo-deny` job.
+# Run locally with: cargo deny check
+# CI gates: .github/workflows/ci.yml `rust-checks` job.
 #
 # Schema reference: https://embarkstudios.github.io/cargo-deny/checks/cfg.html
 # Pinned to v2 schema (cargo-deny 0.14+) so future cargo-deny releases
@@ -26,12 +26,18 @@ version = 2
 yanked = "warn"
 unmaintained = "workspace"
 ignore = [
-    # anyhow 1.0.x (≤1.0.102): `Error::downcast_mut()` UB with nested context.
-    # Tracked in https://github.com/dtolnay/anyhow/issues/451; fix expected in 1.0.103+.
-    "RUSTSEC-2026-0190",
-    # lru 0.15.0: `IterMut` violates Stacked Borrows (unsound).
-    # Upstream fix tracked at https://github.com/jeromefroe/lru-rs/issues/203.
-    "RUSTSEC-2026-0002",
+    # rmcp 2.1.x: OAuth client SSRF filter checks host strings, not resolved addresses.
+    # Workspace enables only `transport-streamable-http-server` (server-side); the
+    # OAuth client is neither enabled nor invoked.
+    "RUSTSEC-2026-0457",
+    # rmcp 2.1.x: Unbounded response body buffering in Streamable HTTP clients.
+    # Workspace enables only `transport-streamable-http-server` (server-side); no
+    # rmcp HTTP client feature is enabled.
+    "RUSTSEC-2026-0462",
+    # chrono / chrono-tz 0.4.x / 0.10.x: marked unmaintained in RustSec with no
+    # drop-in replacement. Migration to `time`/`jiff` is tracked separately from CI gating.
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0555",
 ]
 
 [licenses]

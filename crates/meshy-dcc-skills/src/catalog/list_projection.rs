@@ -451,8 +451,8 @@ mod tests {
                 .as_bool()
                 .unwrap()
         };
-        assert_eq!(flag("loaded-skill"), true);
-        assert_eq!(flag("idle-skill"), false);
+        assert!(flag("loaded-skill"));
+        assert!(!flag("idle-skill"));
     }
 
     #[test]

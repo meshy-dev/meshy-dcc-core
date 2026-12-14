@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 from typing import Callable
 
+from meshy_dcc_core._typing import Literal
 from meshy_dcc_core.errors import MeshyDccError
 
 __all__ = [
@@ -114,7 +115,7 @@ class DccWeakSandbox:
             raise
         return self
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Literal[False]:
         self._restore()
         self._active = False
         return False

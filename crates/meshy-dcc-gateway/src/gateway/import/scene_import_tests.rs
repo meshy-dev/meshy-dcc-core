@@ -439,8 +439,7 @@ fn staged_dirs(root: &Path) -> Vec<PathBuf> {
 }
 
 fn set_mtime(path: &Path, age: Duration) {
-    let file = std::fs::File::open(path).unwrap();
-    file.set_modified(SystemTime::now() - age).unwrap();
+    super::staging::set_mtime(path, age);
 }
 
 // ── Declarations and targets ────────────────────────────────────────────────

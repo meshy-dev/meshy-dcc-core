@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import time
-from typing import Dict
 
 import pytest
 
@@ -676,7 +675,7 @@ def test_optional_without_default_is_required_but_nullable() -> None:
 
 def test_non_string_mapping_key_annotation_is_not_published() -> None:
     with pytest.raises(TypeError, match="string keys"):
-        derive_schema(Dict[int, str])
+        derive_schema(dict[int, str])
 
     assert (
         derive_script_parameters_schema(

@@ -297,17 +297,17 @@ def _bounded_value(value: Any, *, depth: int, truncated: list[bool]) -> Any:
         # Lists and sets are sampled with a sentinel rather than copied in
         # full.  Sets are sorted only after the bounded prefix is collected;
         # provider output is explicitly incomplete once the sentinel appears.
-        items: list[Any] = []
+        seq_items: list[Any] = []
         for index, item in enumerate(value):
             if index >= _MAX_ITEMS:
                 truncated[0] = True
                 if isinstance(value, (set, frozenset)):
                     return {"_truncated": True}
                 break
-            items.append(item)
+            seq_items.append(item)
         if isinstance(value, (set, frozenset)):
-            items.sort(key=repr)
-        return [_bounded_value(item, depth=depth + 1, truncated=truncated) for item in items]
+            seq_items.sort(key=repr)
+        return [_bounded_value(item, depth=depth + 1, truncated=truncated) for item in seq_items]
     raise SceneDigestError(
         "scene_digest_invalid",
         f"Scene digest contains unsupported value type: {type(value).__name__}",
@@ -396,6 +396,11 @@ def _snapshot_from_dict(source: Mapping[str, Any]) -> SceneDigestSnapshot:
             raise SceneDigestError(
                 "scene_digest_fingerprint_mismatch",
                 "Scene digest evidence does not match the supported schema",
+            )
+        if not isinstance(payload, Mapping):
+            raise SceneDigestError(
+                "scene_digest_invalid",
+                "Scene digest payload must be a mapping",
             )
         canonical, inferred_truncated = _canonical_snapshot_payload(payload)
         if inferred_truncated != truncated:

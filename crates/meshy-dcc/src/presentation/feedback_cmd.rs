@@ -186,6 +186,7 @@ impl FeedbackFileArgs {
         Ok(())
     }
 
+    #[allow(dead_code)]
     fn into_request(self) -> FeedbackFileRequest {
         let decision = self.decision();
         let authorization =
@@ -240,6 +241,7 @@ pub(super) struct FeedbackQueryArgs {
 }
 
 impl FeedbackQueryArgs {
+    #[allow(dead_code)]
     pub(super) fn into_request(self, default_limit: usize) -> FeedbackQueryRequest {
         FeedbackQueryRequest {
             range: self.range,
@@ -251,6 +253,7 @@ impl FeedbackQueryArgs {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)]
 pub(crate) enum FeedbackCommand {
     Report(FeedbackReport),
     List(FeedbackQueryRequest),
@@ -297,6 +300,7 @@ impl FeedbackArgs {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn into_command(self) -> Result<FeedbackCommand, String> {
         if let Some(action) = self.action {
             return Ok(match action {
@@ -338,6 +342,7 @@ impl FeedbackArgs {
         })
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn run(
         self,
         control: &DccControlPlane,

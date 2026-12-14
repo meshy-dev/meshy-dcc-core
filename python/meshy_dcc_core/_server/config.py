@@ -60,7 +60,7 @@ try:
 except ImportError:
 
     @dataclass
-    class McpHttpConfig:
+    class McpHttpConfig:  # type: ignore[no-redef]
         """Pure-Python fallback for the core HTTP config."""
 
         port: int

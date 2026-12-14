@@ -460,7 +460,7 @@ def _stable_version_tuple(value: str) -> tuple[int, int, int]:
     match = _STABLE_SEMVER.fullmatch(value)
     if match is None:
         return (-1, -1, -1)
-    return tuple(int(part) for part in match.groups())
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
 
 
 def _run_json_command(
@@ -506,7 +506,8 @@ def _read_shared_image(descriptor: dict[str, Any]) -> bytes:
     length = descriptor.get("length")
     match = _SHARED_IMAGE_NAME.fullmatch(name) if isinstance(name, str) else None
     if (
-        match is None
+        not isinstance(name, str)
+        or match is None
         or not isinstance(image_id, str)
         or image_id != match.group(1)
         or not isinstance(length, int)
@@ -537,7 +538,7 @@ def _read_shared_image(descriptor: dict[str, Any]) -> bytes:
 
 def _open_shared_memory(name: str, size: int) -> mmap.mmap:
     if os.name == "nt":
-        return mmap.mmap(-1, size, tagname=name, access=mmap.ACCESS_READ)
+        return mmap.mmap(-1, size, tagname=name, access=mmap.ACCESS_READ)  # type: ignore[call-arg]
     if os.name != "posix":
         raise OSError("shared memory is unsupported on this platform")
     encoded_name = (name if name.startswith("/") else f"/{name}").encode("ascii")

@@ -161,7 +161,9 @@ def create_dcc_server(
 
             instance_holder[0] = instance
 
-        return instance_holder[0].start()
+        current = instance_holder[0]
+        assert current is not None
+        return current.start()
 
 
 def start_embedded_dcc_server(

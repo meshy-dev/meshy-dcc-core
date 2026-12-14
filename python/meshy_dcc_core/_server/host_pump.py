@@ -347,8 +347,9 @@ def _normalize_drain_outcome(raw: Any, *, elapsed_ms: float, budget_ms: int) -> 
         )
     if isinstance(raw, dict):
         queue_size = raw.get("queue_size", raw.get("remaining"))
+        raw_drained = raw.get("drained", raw.get("executed", 0))
         return _DrainOutcome(
-            drained=max(int(raw.get("drained", raw.get("executed", 0))), 0),
+            drained=max(int(raw_drained if raw_drained is not None else 0), 0),
             queue_size=None if queue_size is None else max(int(queue_size), 0),
             elapsed_ms=float(raw.get("elapsed_ms", elapsed_ms)),
             overrun=bool(raw.get("overrun", False)),

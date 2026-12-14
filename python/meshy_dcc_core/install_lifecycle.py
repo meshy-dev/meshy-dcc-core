@@ -149,8 +149,8 @@ def resolve_deployment_layout(
             }
         )
 
-    prepend_python = []
-    prepend_path = []
+    prepend_python: list[str] = []
+    prepend_path: list[str] = []
     for item in resolved:
         if not item["root"] or not item["exists"]:
             continue
@@ -489,13 +489,15 @@ def _target_component(key: str) -> str:
 
 
 def _entry_version(entry: dict[str, Any], component: str) -> Optional[str]:
-    versions = entry.get("versions") if isinstance(entry.get("versions"), dict) else {}
+    raw_versions = entry.get("versions")
+    versions: dict[str, Any] = raw_versions if isinstance(raw_versions, dict) else {}
     value = versions.get(component)
     if value not in (None, ""):
         return str(value)
     if component == "adapter" and entry.get("adapter_version") not in (None, ""):
         return str(entry.get("adapter_version"))
-    metadata = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+    raw_metadata = entry.get("metadata")
+    metadata: dict[str, Any] = raw_metadata if isinstance(raw_metadata, dict) else {}
     value = _runtime_metadata_version(metadata, component)
     return str(value) if value not in (None, "") else None
 

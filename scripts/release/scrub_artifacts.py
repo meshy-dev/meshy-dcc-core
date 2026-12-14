@@ -14,11 +14,11 @@ import csv
 import hashlib
 import io
 import os
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import zipfile
-from pathlib import Path
 
 NEUTRAL = b"/meshy-dcc-core"
 
@@ -96,8 +96,11 @@ def leaks(path, needles):
 
 
 def path_needles(*paths):
-    """Each path as UTF-8; on Windows also its 8.3 short form (C code built
-    from short paths keeps them) and UTF-16 (wide strings in binaries)."""
+    """Build UTF-8 path needles for artifact scrubbing.
+
+    On Windows, also includes each path's 8.3 short form (C code built from
+    short paths keeps them) and UTF-16 (wide strings in binaries).
+    """
     forms = set(paths)
     if os.name == "nt":
         import ctypes

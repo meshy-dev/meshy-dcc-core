@@ -104,7 +104,7 @@ def _sentinel_owner_dead_windows(path: Path) -> Optional[bool]:
     try:
         with path.open("r+b") as handle:
             try:
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
             except OSError as exc:
                 if (
                     getattr(exc, "errno", None) in _LOCK_ERRNOS
@@ -113,7 +113,7 @@ def _sentinel_owner_dead_windows(path: Path) -> Optional[bool]:
                     return False
                 return None
             with contextlib.suppress(OSError):
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
             return True
     except FileNotFoundError:
         return True
@@ -153,7 +153,7 @@ def _is_pid_alive_windows(pid: int) -> bool:
 
     process_query_limited_information = 0x1000
     still_active = 259
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
     handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
     if not handle:
         return False

@@ -1,6 +1,6 @@
 """Checks for the report intake and the transcription step.
 
-  python3 -m unittest scripts/reports/test_reports.py
+python3 -m unittest scripts/reports/test_reports.py
 """
 
 from __future__ import annotations
@@ -15,8 +15,8 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-import intake  # noqa: E402
-import transcribe  # noqa: E402
+import intake
+import transcribe
 
 
 def report(**overrides) -> dict:

@@ -50,6 +50,8 @@ pub enum FeedbackCatalogIdentity {
 }
 
 impl FeedbackCatalogIdentity {
+    // Used by the currently-disabled `feedback` CLI subcommand and its tests.
+    #[allow(dead_code)]
     pub(crate) fn from_plan_value(value: impl Into<String>) -> Self {
         let value = value.into();
         if value == BUNDLED_CATALOG_SENTINEL {

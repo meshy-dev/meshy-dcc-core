@@ -197,9 +197,9 @@ pub(crate) fn surface_cached_cli_update(
                 };
                 writer.diagnostic(&message)?
             }
-            Some("applied") => writer.diagnostic(
-                "info: the staged meshy-dcc update was applied on this launch",
-            )?,
+            Some("applied") => {
+                writer.diagnostic("info: the staged meshy-dcc update was applied on this launch")?
+            }
             _ => {}
         }
     }

@@ -1,3 +1,4 @@
+# Experimental: zero-config remote access tunnel agent.
 [package]
 name = "meshy-dcc-tunnel-agent"
 version.workspace = true
@@ -5,7 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Local sidecar that bridges a DCC's MCP HTTP server to a public meshy-dcc-tunnel-relay (issue #504). Maintains the WebSocket leg, handles per-session multiplexing, reconnects on transient failures."
+description = "Experimental: local sidecar that bridges a DCC's MCP HTTP server to a public meshy-dcc-tunnel-relay. Maintains the WebSocket leg, handles per-session multiplexing, reconnects on transient failures."
 
 [[bin]]
 name = "meshy-dcc-tunnel-agent"

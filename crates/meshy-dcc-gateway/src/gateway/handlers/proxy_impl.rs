@@ -87,32 +87,6 @@ fn unsafe_backend_target_response(
         .into_response()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn source_http_private_targets_are_rejected_before_proxy() {
-        let mut entry = meshy_dcc_transport::discovery::types::ServiceEntry::new(
-            "maya",
-            "::ffff:127.0.0.1",
-            8765,
-        );
-        entry.metadata.insert(
-            crate::gateway::http_registration::REGISTRY_SOURCE_METADATA_KEY.to_string(),
-            crate::gateway::http_registration::SOURCE_HTTP.to_string(),
-        );
-        entry.metadata.insert(
-            crate::gateway::http_registration::MCP_URL_METADATA_KEY.to_string(),
-            "http://[::ffff:127.0.0.1]:8765/mcp".to_string(),
-        );
-
-        assert!(!safe_discovery_target(&entry));
-        let response = unsafe_backend_target_response(&entry);
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    }
-}
-
 fn lease_rejection_response(
     entry: &meshy_dcc_transport::discovery::types::ServiceEntry,
     error: meshy_dcc_transport::discovery::types::LeaseOwnerError,
@@ -166,4 +140,30 @@ fn lease_error_value(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_http_private_targets_are_rejected_before_proxy() {
+        let mut entry = meshy_dcc_transport::discovery::types::ServiceEntry::new(
+            "maya",
+            "::ffff:127.0.0.1",
+            8765,
+        );
+        entry.metadata.insert(
+            crate::gateway::http_registration::REGISTRY_SOURCE_METADATA_KEY.to_string(),
+            crate::gateway::http_registration::SOURCE_HTTP.to_string(),
+        );
+        entry.metadata.insert(
+            crate::gateway::http_registration::MCP_URL_METADATA_KEY.to_string(),
+            "http://[::ffff:127.0.0.1]:8765/mcp".to_string(),
+        );
+
+        assert!(!safe_discovery_target(&entry));
+        let response = unsafe_backend_target_response(&entry);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
 }

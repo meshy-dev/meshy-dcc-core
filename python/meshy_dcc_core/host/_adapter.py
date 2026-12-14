@@ -278,7 +278,7 @@ class HostAdapter:
             if use_blocking:
                 # tick_blocking self-paces via its own timeout. Bounded
                 # at 50 ms so we notice `stop_event` promptly.
-                dispatcher.tick_blocking(max_jobs, 50)  # type: ignore[attr-defined]
+                dispatcher.tick_blocking(max_jobs, 50)  # type: ignore[union-attr]
             else:
                 outcome = dispatcher.tick(max_jobs)
                 if not outcome.more_pending:

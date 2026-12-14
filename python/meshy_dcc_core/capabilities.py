@@ -290,16 +290,20 @@ def build_manifest_payload(
     """Wrap records with instance metadata for gateway ingestion."""
     loaded_records = [r for r in records if r.loaded]
     unloaded_records = [r for r in records if not r.loaded]
-    manifest = {
+    metadata: dict[str, Any] = {
+        "instance_id": instance_id,
+        "dcc_version": dcc_version,
+        "scene": scene,
+        "display_name": display_name,
+        "documents": documents or [],
+    }
+    if extra_metadata:
+        metadata.update({k: v for k, v in extra_metadata.items() if v is not None})
+    metadata = {k: v for k, v in metadata.items() if v not in (None, "")}
+    manifest: dict[str, Any] = {
         "schema_version": "1",
         "dcc_type": dcc_name,
-        "metadata": {
-            "instance_id": instance_id,
-            "dcc_version": dcc_version,
-            "scene": scene,
-            "display_name": display_name,
-            "documents": documents or [],
-        },
+        "metadata": metadata,
         "totals": {
             "actions": len(records),
             "loaded_actions": len(loaded_records),
@@ -310,9 +314,6 @@ def build_manifest_payload(
         },
         "capabilities": [r.to_dict() for r in records],
     }
-    if extra_metadata:
-        manifest["metadata"].update({k: v for k, v in extra_metadata.items() if v is not None})
-    manifest["metadata"] = {k: v for k, v in manifest["metadata"].items() if v not in (None, "")}
     return manifest
 
 

@@ -20,7 +20,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 import re
+from typing import TYPE_CHECKING
 from typing import Any
+from typing import Optional
 
 _SKILL_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _SPEC_TOP_LEVEL_KEYS = {
@@ -141,6 +143,7 @@ def _frontmatter_fields(lines: list[str]) -> dict[str, str]:
         if top_level and key not in _SPEC_TOP_LEVEL_KEYS:
             raise ValueError(f"non-spec top-level SKILL.md key: {key}")
         in_dcc_metadata = [parent[1] for parent in parents[-2:]] == ["metadata", "meshy-dcc"]
+        value: Optional[str]
         if key == "description" and raw_value in (">", ">-", ">+", "|", "|-", "|+"):
             value, index = _multiline_value(lines, index, literal=raw_value.startswith("|"))
         else:
@@ -252,7 +255,7 @@ def _probe_core() -> bool:
 
 # ── Re-export from _core when available ──────────────────────────────
 
-if _probe_core():
+if not TYPE_CHECKING and _probe_core():
     import importlib
 
     _core = importlib.import_module("meshy_dcc_core._core")
@@ -513,7 +516,7 @@ else:
                         f"Ensure '{dep}' is available in one of the skill search paths."
                     )
         in_degree = {skill.name: 0 for skill in skills}
-        dependents = {skill.name: [] for skill in skills}
+        dependents: dict[str, list[str]] = {skill.name: [] for skill in skills}
         for skill in skills:
             for dep in skill.depends:
                 if dep in by_name:

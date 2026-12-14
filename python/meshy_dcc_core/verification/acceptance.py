@@ -343,7 +343,7 @@ def _has_query_credentials(query: str) -> bool:
     return any(marker in lowered for marker in _CREDENTIAL_QUERY_MARKERS)
 
 
-def sanitize_evidence_link(url: str) -> str:
+def sanitize_evidence_link(url: object) -> str:
     """Return *url* only when it is a public HTTP(S) evidence link.
 
     Local paths, ``file://``/``ftp://`` URLs, private loopback hosts, private

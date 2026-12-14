@@ -1,9 +1,9 @@
 name: ci
 
 # Tests every pull request (ours and Dependabot's) and every push to main.
-# Rust runs on macOS, the platform the release builds and validates on; the
-# admin UI and Python checks run on Linux. The Python test suite runs on macOS,
-# and the install scripts are also tested on Windows.
+# Rust tests run on macOS and Windows; Rust formatting, hakari, cargo-deny,
+# clippy, the admin UI, and Python checks run on Linux. The Python test suite
+# runs on macOS, and the install scripts are also tested on Windows.
 
 on:
   pull_request:
@@ -43,10 +43,108 @@ jobs:
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
-      - name: Test CLI, shared lifecycle, job attribution, Meshy sign-in and the Windows launcher
-        run: cargo test -p meshy-dcc -p meshy-dcc-updater -p meshy-dcc-lifecycle -p meshy-dcc-http-server -p meshy-dcc-job -p meshy-dcc-cloud -p meshy-dcc-launcher -p meshy-dcc-webapp-bridge --features meshy-dcc-job/job-persist-sqlite
+      - name: Test CLI, shared lifecycle, product ops, job attribution, Meshy sign-in and the Windows launcher
+        run: cargo test --no-fail-fast -p meshy-dcc -p meshy-dcc-ops -p meshy-dcc-updater -p meshy-dcc-lifecycle -p meshy-dcc-http-server -p meshy-dcc-job -p meshy-dcc-cloud -p meshy-dcc-launcher -p meshy-dcc-webapp-bridge --features meshy-dcc-job/job-persist-sqlite
       - name: cargo test -p meshy-dcc-gateway --features admin
-        run: cargo test -p meshy-dcc-gateway --features admin
+        run: cargo test --no-fail-fast -p meshy-dcc-gateway --features admin
+      - name: Test sidecar, host RPC, catalog, marketplace, attestation and experimental tunnel crates
+        run: cargo test --no-fail-fast -p meshy-dcc-sidecar -p meshy-dcc-host-rpc -p meshy-dcc-catalog -p meshy-dcc-marketplace -p meshy-dcc-attestation -p meshy-dcc-tunnel-protocol -p meshy-dcc-tunnel-relay -p meshy-dcc-tunnel-agent
+      - name: cargo test -p meshy-dcc-db --all-features
+        run: cargo test --no-fail-fast -p meshy-dcc-db --all-features
+
+  rust-windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      # Match macOS/Linux 8 MiB test thread stacks in unoptimized Windows debug builds.
+      RUST_MIN_STACK: "8388608"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      # The gateway's admin feature builds admin-ui in its build script.
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: admin-ui/package-lock.json
+      # The Rust toolchain comes from rust-toolchain.toml.
+      - run: rustup show active-toolchain
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - name: Test CLI, shared lifecycle, product ops, job attribution, Meshy sign-in and the Windows launcher
+        run: cargo test --no-fail-fast -p meshy-dcc -p meshy-dcc-ops -p meshy-dcc-updater -p meshy-dcc-lifecycle -p meshy-dcc-http-server -p meshy-dcc-job -p meshy-dcc-cloud -p meshy-dcc-launcher -p meshy-dcc-webapp-bridge --features meshy-dcc-job/job-persist-sqlite
+      - name: cargo test -p meshy-dcc-gateway --features admin
+        run: cargo test --no-fail-fast -p meshy-dcc-gateway --features admin
+      - name: Test sidecar, host RPC, catalog, marketplace, attestation and experimental tunnel crates
+        run: cargo test --no-fail-fast -p meshy-dcc-sidecar -p meshy-dcc-host-rpc -p meshy-dcc-catalog -p meshy-dcc-marketplace -p meshy-dcc-attestation -p meshy-dcc-tunnel-protocol -p meshy-dcc-tunnel-relay -p meshy-dcc-tunnel-agent
+      - name: cargo test -p meshy-dcc-db --all-features
+        run: cargo test --no-fail-fast -p meshy-dcc-db --all-features
+
+  rust-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - name: cargo fmt --all -- --check
+        run: cargo fmt --all -- --check
+      - name: Cache cargo-hakari and cargo-deny
+        id: cargo-tools-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-hakari
+            ~/.cargo/bin/cargo-deny
+          key: cargo-tools-${{ runner.os }}-hakari-0.9.39-deny-0.22.3
+      - name: Install cargo-hakari and cargo-deny
+        if: steps.cargo-tools-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-hakari@0.9.39 cargo-deny@0.22.3
+      - name: cargo hakari verify
+        run: cargo hakari verify
+      - name: cargo deny check
+        run: |
+          cargo deny check
+          wheel_features="$(python3 -c 'import re; t = open("justfile", encoding="utf-8").read(); opt = re.search(r"^OPT_FEATURES\s*:=\s*\"([^\"]+)\"", t, re.M).group(1); wheel = re.search(r"^WHEEL_FEATURES\s*:=\s*\"([^\"]+)\"\s*\+\s*OPT_FEATURES", t, re.M).group(1); print(wheel + opt)')"
+          cargo deny --features "$wheel_features" check
+
+  rust-clippy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      # meshy-dcc-gateway-admin's build script builds admin-ui during workspace clippy.
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: admin-ui/package-lock.json
+      - run: rustup show active-toolchain
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-clippy-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-clippy-${{ runner.os }}-
+      - name: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
   admin-ui:
     runs-on: ubuntu-latest
@@ -79,6 +177,13 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: false
+      - name: ruff check
+        run: uvx ruff check python/meshy_dcc_core scripts tests
+      - name: mypy
+        run: uvx mypy python/meshy_dcc_core
       - run: python3 -m unittest scripts/reports/test_reports.py
       - run: python3 scripts/ci/check_lock_versions.py
 

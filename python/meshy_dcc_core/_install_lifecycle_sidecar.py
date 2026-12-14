@@ -599,7 +599,8 @@ def _file_size(path: Path) -> int:
 
 
 def _sidecar_log_stem(contract: dict[str, Any]) -> str:
-    selector = contract.get("readiness_selector") if isinstance(contract.get("readiness_selector"), dict) else {}
+    raw_selector = contract.get("readiness_selector")
+    selector: dict[str, Any] = raw_selector if isinstance(raw_selector, dict) else {}
     identity = selector.get("instance_id") or contract.get("watch_pid") or "unknown"
     return "sidecar-{}-{}".format(_safe_log_token(contract.get("dcc_type")), _safe_log_token(identity))
 

@@ -273,122 +273,6 @@ fn is_known_error_kind(value: &str) -> bool {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{
-        classify_health_entries, health_probe_url, health_url_from_mcp_url, is_known_error_kind,
-        is_known_persistence_state, normalize_error_kind,
-    };
-    use meshy_dcc_gateway_core::policy::GatewayPolicy;
-    use meshy_dcc_transport::discovery::types::ServiceEntry;
-    use serde_json::json;
-
-    use crate::gateway::http_registration::SOURCE_HTTP;
-
-    #[test]
-    fn health_projection_rejects_untrusted_backend_values() {
-        assert!(!is_known_error_kind("C:\\secrets\\jobs.sqlite3"));
-        assert!(!is_known_error_kind("raw sqlite error"));
-        assert!(is_known_error_kind("readonly"));
-        assert!(!is_known_persistence_state("healthy /etc/passwd"));
-        assert!(is_known_persistence_state("degraded"));
-    }
-
-    #[test]
-    fn health_projection_normalizes_non_string_error_values() {
-        let payloads = [json!(123), json!(true), json!({"path": "/secret"})];
-        for payload in payloads {
-            assert_eq!(normalize_error_kind(Some(&payload)), json!("backend"));
-        }
-        assert_eq!(normalize_error_kind(None), serde_json::Value::Null);
-        assert_eq!(
-            normalize_error_kind(Some(&serde_json::Value::Null)),
-            serde_json::Value::Null
-        );
-    }
-
-    #[test]
-    fn health_collection_applies_dcc_allowlist_and_preserves_https() {
-        let policy = GatewayPolicy {
-            allowed_dcc_types: vec!["maya".to_string()],
-            ..GatewayPolicy::default()
-        };
-        let entries = vec![
-            ServiceEntry::new("maya", "127.0.0.1", 8765),
-            ServiceEntry::new("blender", "127.0.0.1", 8766),
-        ];
-        let eligibility = classify_health_entries(&policy, entries);
-        assert_eq!(eligibility.eligible.len(), 1);
-        assert_eq!(eligibility.eligible[0].dcc_type, "maya");
-        assert_eq!(
-            health_url_from_mcp_url("https://127.0.0.1:8765/mcp"),
-            "https://127.0.0.1:8765/health"
-        );
-    }
-
-    #[test]
-    fn health_counts_only_policy_allowed_nonzero_ports() {
-        let policy = GatewayPolicy {
-            allowed_dcc_types: vec!["maya".to_string()],
-            ..GatewayPolicy::default()
-        };
-        let entries = vec![
-            ServiceEntry::new("maya", "127.0.0.1", 8765),
-            ServiceEntry::new("maya", "127.0.0.1", 0),
-            ServiceEntry::new("blender", "127.0.0.1", 8766),
-        ];
-        let eligibility = classify_health_entries(&policy, entries);
-        assert_eq!(eligibility.eligible.len(), 1);
-        assert_eq!(eligibility.rejected, 0);
-    }
-
-    #[test]
-    fn health_probe_rejects_alias_targets_and_strips_query_credentials() {
-        let mut entry = ServiceEntry::new("maya", "127.0.0.1", 8765);
-        entry.metadata.insert(
-            "mcp_url".to_string(),
-            "https://backend.example:8765/mcp?token=secret".to_string(),
-        );
-        assert!(health_probe_url(&entry).is_none());
-
-        entry.metadata.insert(
-            "mcp_url".to_string(),
-            "https://127.0.0.1:8765/prefix/mcp?token=secret".to_string(),
-        );
-        assert_eq!(
-            health_probe_url(&entry).as_deref(),
-            Some("https://127.0.0.1:8765/prefix/health")
-        );
-
-        entry.metadata.insert(
-            "meshy_dcc_registry_source".to_string(),
-            SOURCE_HTTP.to_string(),
-        );
-        assert!(health_probe_url(&entry).is_none());
-    }
-
-    #[test]
-    fn health_probe_rejects_userinfo_and_mapped_private_ipv6() {
-        let mut entry = ServiceEntry::new("maya", "203.0.113.7", 8765);
-        entry.metadata.insert(
-            "mcp_url".to_string(),
-            "https://user:secret@203.0.113.7:8765/mcp".to_string(),
-        );
-        assert!(health_probe_url(&entry).is_none());
-
-        entry.host = "::ffff:127.0.0.1".to_string();
-        entry.metadata.insert(
-            "mcp_url".to_string(),
-            "https://[::ffff:127.0.0.1]:8765/mcp".to_string(),
-        );
-        entry.metadata.insert(
-            "meshy_dcc_registry_source".to_string(),
-            SOURCE_HTTP.to_string(),
-        );
-        assert!(health_probe_url(&entry).is_none());
-    }
-}
-
 fn normalize_error_kind(value: Option<&Value>) -> Value {
     match value {
         None | Some(Value::Null) => Value::Null,
@@ -580,4 +464,120 @@ pub async fn handle_admin_reliability(State(s): State<AdminState>) -> impl IntoR
             },
         })),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        classify_health_entries, health_probe_url, health_url_from_mcp_url, is_known_error_kind,
+        is_known_persistence_state, normalize_error_kind,
+    };
+    use meshy_dcc_gateway_core::policy::GatewayPolicy;
+    use meshy_dcc_transport::discovery::types::ServiceEntry;
+    use serde_json::json;
+
+    use crate::gateway::http_registration::SOURCE_HTTP;
+
+    #[test]
+    fn health_projection_rejects_untrusted_backend_values() {
+        assert!(!is_known_error_kind("C:\\secrets\\jobs.sqlite3"));
+        assert!(!is_known_error_kind("raw sqlite error"));
+        assert!(is_known_error_kind("readonly"));
+        assert!(!is_known_persistence_state("healthy /etc/passwd"));
+        assert!(is_known_persistence_state("degraded"));
+    }
+
+    #[test]
+    fn health_projection_normalizes_non_string_error_values() {
+        let payloads = [json!(123), json!(true), json!({"path": "/secret"})];
+        for payload in payloads {
+            assert_eq!(normalize_error_kind(Some(&payload)), json!("backend"));
+        }
+        assert_eq!(normalize_error_kind(None), serde_json::Value::Null);
+        assert_eq!(
+            normalize_error_kind(Some(&serde_json::Value::Null)),
+            serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn health_collection_applies_dcc_allowlist_and_preserves_https() {
+        let policy = GatewayPolicy {
+            allowed_dcc_types: vec!["maya".to_string()],
+            ..GatewayPolicy::default()
+        };
+        let entries = vec![
+            ServiceEntry::new("maya", "127.0.0.1", 8765),
+            ServiceEntry::new("blender", "127.0.0.1", 8766),
+        ];
+        let eligibility = classify_health_entries(&policy, entries);
+        assert_eq!(eligibility.eligible.len(), 1);
+        assert_eq!(eligibility.eligible[0].dcc_type, "maya");
+        assert_eq!(
+            health_url_from_mcp_url("https://127.0.0.1:8765/mcp"),
+            "https://127.0.0.1:8765/health"
+        );
+    }
+
+    #[test]
+    fn health_counts_only_policy_allowed_nonzero_ports() {
+        let policy = GatewayPolicy {
+            allowed_dcc_types: vec!["maya".to_string()],
+            ..GatewayPolicy::default()
+        };
+        let entries = vec![
+            ServiceEntry::new("maya", "127.0.0.1", 8765),
+            ServiceEntry::new("maya", "127.0.0.1", 0),
+            ServiceEntry::new("blender", "127.0.0.1", 8766),
+        ];
+        let eligibility = classify_health_entries(&policy, entries);
+        assert_eq!(eligibility.eligible.len(), 1);
+        assert_eq!(eligibility.rejected, 0);
+    }
+
+    #[test]
+    fn health_probe_rejects_alias_targets_and_strips_query_credentials() {
+        let mut entry = ServiceEntry::new("maya", "127.0.0.1", 8765);
+        entry.metadata.insert(
+            "mcp_url".to_string(),
+            "https://backend.example:8765/mcp?token=secret".to_string(),
+        );
+        assert!(health_probe_url(&entry).is_none());
+
+        entry.metadata.insert(
+            "mcp_url".to_string(),
+            "https://127.0.0.1:8765/prefix/mcp?token=secret".to_string(),
+        );
+        assert_eq!(
+            health_probe_url(&entry).as_deref(),
+            Some("https://127.0.0.1:8765/prefix/health")
+        );
+
+        entry.metadata.insert(
+            "meshy_dcc_registry_source".to_string(),
+            SOURCE_HTTP.to_string(),
+        );
+        assert!(health_probe_url(&entry).is_none());
+    }
+
+    #[test]
+    fn health_probe_rejects_userinfo_and_mapped_private_ipv6() {
+        let mut entry = ServiceEntry::new("maya", "203.0.113.7", 8765);
+        entry.metadata.insert(
+            "mcp_url".to_string(),
+            "https://user:secret@203.0.113.7:8765/mcp".to_string(),
+        );
+        assert!(health_probe_url(&entry).is_none());
+
+        entry.host = "::ffff:127.0.0.1".to_string();
+        entry.metadata.insert(
+            "mcp_url".to_string(),
+            "https://[::ffff:127.0.0.1]:8765/mcp".to_string(),
+        );
+        entry.metadata.insert(
+            "meshy_dcc_registry_source".to_string(),
+            SOURCE_HTTP.to_string(),
+        );
+        assert!(health_probe_url(&entry).is_none());
+    }
 }

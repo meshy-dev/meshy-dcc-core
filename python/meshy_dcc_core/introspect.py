@@ -35,6 +35,7 @@ import sys
 import traceback
 import types
 from typing import Any
+from typing import NoReturn
 
 from meshy_dcc_core import json_loads
 from meshy_dcc_core._tool_registration import ToolSpec
@@ -159,7 +160,7 @@ class _ReadOnlyExpressionValidator(ast.NodeVisitor):
     def __init__(self) -> None:
         self._materialized_items = 0
 
-    def reject(self, node: ast.AST, reason: str) -> None:
+    def reject(self, node: ast.AST, reason: str) -> NoReturn:
         raise _UnsafeExpression(f"{reason} ({type(node).__name__})")
 
     def generic_visit(self, node: ast.AST) -> None:
@@ -545,7 +546,11 @@ def _lazy_export_source(namespace: Any, name: str) -> str | None:
     attrs = _own_dict(namespace)
     module_name = attrs.get("__name__")
     map_name = _LAZY_EXPORT_MAPS.get(module_name) if type(module_name) is str else None
-    exports = attrs.get(map_name) if map_name and sys.modules.get(module_name) is namespace else None
+    exports = (
+        attrs.get(map_name)
+        if map_name is not None and type(module_name) is str and sys.modules.get(module_name) is namespace
+        else None
+    )
     source = exports.get(name) if type(exports) is dict else None
     return source if type(source) is str and source.startswith("meshy_dcc_core.") and source != module_name else None
 

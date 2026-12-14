@@ -26,7 +26,9 @@ from meshy_dcc_core.runtime.scene_digest import SceneDigestSnapshot
 from meshy_dcc_core.runtime.scene_digest import StateDigestProvider
 from meshy_dcc_core.runtime.scene_digest import snapshot_from_provider
 from meshy_dcc_core.runtime.scene_digest_execution import capture_scene_digest_wire as _capture_scene_digest_wire
-from meshy_dcc_core.runtime.scene_digest_execution import resolve_scene_digest_transaction as _resolve_digest_transaction
+from meshy_dcc_core.runtime.scene_digest_execution import (
+    resolve_scene_digest_transaction as _resolve_digest_transaction,
+)
 
 try:
     from meshy_dcc_core._core import _run_with_scene_digest_transaction

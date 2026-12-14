@@ -293,7 +293,9 @@ class _LegacyToolResultEnvelope(ToolResultEnvelope):
         cls,
         message: str,
         error: str = "error",
-        prompt: str = "",
+        prompt: str | None = "",
+        *,
+        _meta: Mapping[str, Any] | None = None,
         **context: Any,
     ) -> _LegacyToolResultEnvelope:
         return cls(
@@ -302,6 +304,7 @@ class _LegacyToolResultEnvelope(ToolResultEnvelope):
             error=error,
             prompt=prompt,
             context=dict(context),
+            _meta=dict(_meta) if _meta is not None else {},
         )
 
     fail = error_

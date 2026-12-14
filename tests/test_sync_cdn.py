@@ -1,5 +1,6 @@
 """CDN copy of a release: names checked first, release files never overwritten,
-latest.txt only moves forward."""
+latest.txt only moves forward.
+"""
 
 from __future__ import annotations
 

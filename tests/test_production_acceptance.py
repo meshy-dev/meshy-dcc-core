@@ -610,3 +610,26 @@ def test_report_promotes_nothing_from_a_failing_level() -> None:
     assert item["overall_status"] != "PASS"
     assert item["levels"]["released_artifact"] == "FAIL"
     assert {finding["code"] for finding in item["findings"]} >= {"artifact_less_release"}
+
+
+def test_long_public_owner_repository_url_over_256_chars_is_accepted() -> None:
+    """Repository URLs between 257 and 2048 characters are valid per schema."""
+    long_url = "https://github.com/meshy-dev/" + "/".join(["nested-namespace"] * 16) + "/meshy-dcc-maya"
+    assert 256 < len(long_url) <= 2048
+
+    record = _valid_record({"product": {"owner_repository": long_url}})
+    validated = validate_acceptance_schema(record)
+    assert validated["product"]["owner_repository"] == long_url
+    assert _jsonschema_validate(validated) == []
+
+    derived = record_from_catalog_entry(
+        {
+            "name": "meshy-dcc-maya",
+            "maintainer": "meshy-dcc",
+            "url": long_url,
+            "version": "1.0.0",
+        },
+        checked_at=TIMESTAMP,
+    )
+    assert derived["product"]["owner_repository"] == long_url
+    assert _jsonschema_validate(derived) == []

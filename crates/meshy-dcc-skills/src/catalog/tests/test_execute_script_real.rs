@@ -13,7 +13,6 @@
 
 use super::*;
 use std::path::PathBuf;
-use std::process::Command;
 use tempfile::TempDir;
 
 // ── helpers ────────────────────────────────────────────────────────────────

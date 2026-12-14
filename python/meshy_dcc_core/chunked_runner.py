@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from collections.abc import Iterator
+from collections.abc import Sized
 from functools import wraps
 import logging
 import time
@@ -97,7 +98,7 @@ class ChunkedRunner:
         on_progress: Callable[[ChunkedProgress], None] | None = None,
         on_terminal: Callable[[ChunkedOutcome], None] | None = None,
     ) -> None:
-        inferred_total = len(steps) if total is None and hasattr(steps, "__len__") else total
+        inferred_total = len(steps) if total is None and isinstance(steps, Sized) else total
         if inferred_total is not None and inferred_total < 0:
             raise ValueError("total must be >= 0 or None")
         self._steps: Iterator[Any] = iter(steps)

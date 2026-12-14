@@ -156,7 +156,7 @@ pub async fn run() -> anyhow::Result<()> {
     }
     let args = parsed.unwrap_or_else(|error| error.exit());
     let format = output_format(&args.command, args.output);
-    if let Err(error) = run_with_args(args).await {
+    if let Err(error) = Box::pin(run_with_args(args)).await {
         // An interrupt cancelling the command's imports ends it as cancelled.
         if crate::application::cloud_import::interrupted() {
             std::future::pending::<()>().await;
@@ -369,12 +369,12 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 catalog,
                 ..
             } => {
-                meshy_dcc_lifecycle::application::install::prepare_adapter(
+                Box::pin(meshy_dcc_lifecycle::application::install::prepare_adapter(
                     dcc_type,
                     dcc_path.clone(),
                     catalog.as_deref(),
                     false,
-                )
+                ))
                 .await?
             }
             Command::ActiveWork {
@@ -385,14 +385,16 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             } => {
                 let default_endpoint =
                     default_base_url(std::env::var("MESHY_DCC_GATEWAY_PORT").ok().as_deref());
-                meshy_dcc_lifecycle::application::lifecycle::inspect_active_work(
-                    &gateway_ensure::default_registry_dir()?,
-                    base_url.as_deref().unwrap_or(&default_endpoint),
-                    &meshy_dcc_models::CallerFilter {
-                        agent_name: agent_name.clone(),
-                        session_id: session_id.clone(),
-                        turn_id: turn_id.clone(),
-                    },
+                Box::pin(
+                    meshy_dcc_lifecycle::application::lifecycle::inspect_active_work(
+                        &gateway_ensure::default_registry_dir()?,
+                        base_url.as_deref().unwrap_or(&default_endpoint),
+                        &meshy_dcc_models::CallerFilter {
+                            agent_name: agent_name.clone(),
+                            session_id: session_id.clone(),
+                            turn_id: turn_id.clone(),
+                        },
+                    ),
                 )
                 .await
             }
@@ -487,13 +489,13 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
     )?;
     let direct_local_list = matches!(&command, Command::List) && control.uses_direct_local();
     if !no_auto_gateway && !direct_local_list {
-        ensure_gateway_for_command(
+        Box::pin(ensure_gateway_for_command(
             &base_url,
             &command,
             &gateway_target,
             auto_gateway_bin.clone(),
             auto_gateway_timeout_secs,
-        )
+        ))
         .await?;
     }
 
@@ -509,12 +511,12 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             execute,
             ..
         } => {
-            let value = meshy_dcc_lifecycle::application::install::prepare_adapter(
+            let value = Box::pin(meshy_dcc_lifecycle::application::install::prepare_adapter(
                 &dcc_type,
                 dcc_path,
                 catalog.as_deref(),
                 execute,
-            )
+            ))
             .await?;
             if value["status"] == "failed" {
                 failed = true;
@@ -539,7 +541,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 endpoint,
                 HttpGateway::with_timeout(Duration::from_secs(effective_timeout.max(1))),
             );
-            let result = client.smoke(mcp_url, query, limit).await;
+            let result = Box::pin(client.smoke(mcp_url, query, limit)).await;
             failed = !result.get("ok").and_then(Value::as_bool).unwrap_or(false);
             if failed {
                 exit_code = ExitCode::Unavailable;
@@ -590,13 +592,13 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             adapter_catalog,
         } => {
             let overrides = parse_adapter_python(&adapter_python)?;
-            let value = run_doctor(doctor.request_with_adapter_probes(
+            let value = Box::pin(run_doctor(doctor.request_with_adapter_probes(
                 registry_dir,
                 gateway_host,
                 gateway_port,
                 overrides,
                 adapter_catalog,
-            ))
+            )))
             .await?;
             // A broken adapter install is a real finding: surface it through the
             // exit code instead of reporting `ok` for an unusable host.
@@ -605,7 +607,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             value
         }
         Command::Report(args) => {
-            let value = args.run(&control, &doctor).await?;
+            let value = Box::pin(args.run(&control, &doctor)).await?;
             if value["status"] == "sent" {
                 meshy_dcc_gateway::telemetry::bump("bug_report");
             }
@@ -622,12 +624,12 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             offline,
             project,
         } => {
-            dcc_types_output::run(
+            Box::pin(dcc_types_output::run(
                 catalog.as_deref(),
                 dcc_type.as_deref(),
                 offline,
                 project.as_deref(),
-            )
+            ))
             .await?
         }
         Command::Search {
@@ -685,8 +687,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 let mut request =
                     read_batch_request(&arguments_json, steps.as_deref(), json_file.as_deref())?;
                 attach_batch_agent_session_id(&mut request, agent_session_id.as_deref())?;
-                control
-                    .call_batch(request, Duration::from_secs(effective_timeout.max(1)))
+                Box::pin(control.call_batch(request, Duration::from_secs(effective_timeout.max(1))))
                     .await?
             } else {
                 let tool_slug = tool_slug
@@ -701,33 +702,31 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 let request_timeout = Duration::from_secs(effective_timeout.max(1));
                 if wait {
                     let mut progress = JobProgressReporter::default();
-                    control
-                        .call_and_wait_with_progress(
-                            tool_slug,
-                            dcc_type,
-                            instance_id,
-                            arguments,
-                            meta,
-                            request_timeout,
-                            Duration::from_secs(wait_timeout_secs.max(1)),
-                            |update| {
-                                if let Some(line) = progress.next_line(update, Instant::now()) {
-                                    let _ = writer.diagnostic(&line);
-                                }
-                            },
-                        )
-                        .await?
+                    Box::pin(control.call_and_wait_with_progress(
+                        tool_slug,
+                        dcc_type,
+                        instance_id,
+                        arguments,
+                        meta,
+                        request_timeout,
+                        Duration::from_secs(wait_timeout_secs.max(1)),
+                        |update| {
+                            if let Some(line) = progress.next_line(update, Instant::now()) {
+                                let _ = writer.diagnostic(&line);
+                            }
+                        },
+                    ))
+                    .await?
                 } else {
-                    control
-                        .call(
-                            tool_slug,
-                            dcc_type,
-                            instance_id,
-                            arguments,
-                            meta,
-                            request_timeout,
-                        )
-                        .await?
+                    Box::pin(control.call(
+                        tool_slug,
+                        dcc_type,
+                        instance_id,
+                        arguments,
+                        meta,
+                        request_timeout,
+                    ))
+                    .await?
                 }
             };
             materialize_call_images(&mut result, &default_image_artifact_root());
@@ -747,9 +746,10 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 .unwrap_or(DEFAULT_CALL_TIMEOUT_SECS);
             let mut request = read_call_arguments(&request_json, json_file.as_deref())?;
             attach_batch_agent_session_id(&mut request, agent_session_id.as_deref())?;
-            let mut result = control
-                .call_batch(request, Duration::from_secs(effective_timeout.max(1)))
-                .await?;
+            let mut result = Box::pin(
+                control.call_batch(request, Duration::from_secs(effective_timeout.max(1))),
+            )
+            .await?;
             materialize_call_images(&mut result, &default_image_artifact_root());
             failed = !crate::application::local_control::call_result_succeeded(&result);
             if failed {
@@ -768,16 +768,15 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 .map(|raw| parse_json_object(raw, "--meta-json"))
                 .transpose()?;
             let meta = attach_agent_session_id(meta, agent_session_id.as_deref())?;
-            let mut result = control
-                .call(
-                    tool_name.to_string(),
-                    args.dcc_type,
-                    args.instance_id,
-                    arguments,
-                    meta,
-                    Duration::from_secs(effective_timeout.max(1)),
-                )
-                .await?;
+            let mut result = Box::pin(control.call(
+                tool_name.to_string(),
+                args.dcc_type,
+                args.instance_id,
+                arguments,
+                meta,
+                Duration::from_secs(effective_timeout.max(1)),
+            ))
+            .await?;
             materialize_call_images(&mut result, &default_image_artifact_root());
             failed = !crate::application::local_control::call_result_succeeded(&result);
             if failed {
@@ -790,8 +789,13 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             }
         }
         Command::RecordReplay { action } => {
-            let result =
-                run_record_replay(action, agent_session_id.as_deref(), &endpoint, &control).await?;
+            let result = Box::pin(run_record_replay(
+                action,
+                agent_session_id.as_deref(),
+                &endpoint,
+                &control,
+            ))
+            .await?;
             failed = result.failed;
             if failed {
                 exit_code = ExitCode::GeneralError;
@@ -815,7 +819,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 timeout: Duration::from_secs(effective_timeout),
                 interval: Duration::from_secs(interval_secs.max(1)),
             };
-            let result = control.wait_ready(request).await?;
+            let result = Box::pin(control.wait_ready(request)).await?;
             failed = !result
                 .get("ready")
                 .and_then(Value::as_bool)
@@ -833,7 +837,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 dcc_type,
                 instance_id,
             };
-            let result = control.reload_skills(request).await?;
+            let result = Box::pin(control.reload_skills(request)).await?;
             failed = !result.get("ok").and_then(Value::as_bool).unwrap_or(false);
             if failed {
                 exit_code = ExitCode::Unavailable;
@@ -890,7 +894,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 operation_id,
                 discard_unsaved,
             };
-            control.stop_instance(request).await?
+            Box::pin(control.stop_instance(request)).await?
         }
         Command::StartInstance {
             dcc_type,
@@ -953,7 +957,8 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 instance_id,
                 invocation: Invocation { start: start_flags },
             };
-            let result = crate::application::instance_launch::start_instance(request).await?;
+            let result =
+                Box::pin(crate::application::instance_launch::start_instance(request)).await?;
             if !result.get("ok").and_then(Value::as_bool).unwrap_or(false) {
                 failed = true;
                 exit_code = ExitCode::Unavailable;
@@ -998,16 +1003,21 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             if execute {
                 // `--execute` is the mutation opt-in; JSON mode must never add
                 // an interactive prompt to the machine-readable contract.
-                let report = meshy_dcc_ops::connectors::execute_connector_install(
+                let report = Box::pin(meshy_dcc_ops::connectors::execute_connector_install(
                     req,
                     offline,
                     non_interactive || json,
-                )
+                ))
                 .await?;
                 explicit_exit_code = Some(report.exit_code);
                 to_json(report)?
             } else {
-                to_json(meshy_dcc_ops::connectors::plan_connector_install(req, offline).await?)?
+                to_json(
+                    Box::pin(meshy_dcc_ops::connectors::plan_connector_install(
+                        req, offline,
+                    ))
+                    .await?,
+                )?
             }
         }
         Command::Marketplace { action } => {
@@ -1028,14 +1038,18 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                     if let Some(target) = target {
                         let target = parse_marketplace_target(&target)?;
                         to_json(
-                            service
-                                .search_for_target(query, target, sources, limit, skip_validation)
-                                .await?,
+                            Box::pin(service.search_for_target(
+                                query,
+                                target,
+                                sources,
+                                limit,
+                                skip_validation,
+                            ))
+                            .await?,
                         )?
                     } else {
                         to_json(
-                            service
-                                .search(query, dcc, sources, limit, skip_validation)
+                            Box::pin(service.search(query, dcc, sources, limit, skip_validation))
                                 .await?,
                         )?
                     }
@@ -1044,7 +1058,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                     name,
                     sources,
                     skip_validation,
-                } => to_json(service.inspect(name, sources, skip_validation).await?)?,
+                } => to_json(Box::pin(service.inspect(name, sources, skip_validation)).await?)?,
                 MarketplaceAction::Install {
                     name,
                     dcc,
@@ -1055,18 +1069,16 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                     skip_validation,
                 } => {
                     let installed = if let Some(target) = target {
-                        service
-                            .install_for_target(
-                                name,
-                                parse_marketplace_target(&target)?,
-                                sources,
-                                force,
-                                skip_validation,
-                            )
-                            .await?
+                        Box::pin(service.install_for_target(
+                            name,
+                            parse_marketplace_target(&target)?,
+                            sources,
+                            force,
+                            skip_validation,
+                        ))
+                        .await?
                     } else {
-                        service
-                            .install(name, dcc, sources, force, skip_validation)
+                        Box::pin(service.install(name, dcc, sources, force, skip_validation))
                             .await?
                     };
                     // A shared install is loaded by every host, so the reload
@@ -1149,10 +1161,10 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                     }
                 }
                 MarketplaceAction::Outdated { dcc, names } => {
-                    to_json(service.outdated(dcc.as_deref(), names).await?)?
+                    to_json(Box::pin(service.outdated(dcc.as_deref(), names)).await?)?
                 }
                 MarketplaceAction::Update { name, all, dcc } => {
-                    to_json(service.update(name, all, dcc).await?)?
+                    to_json(Box::pin(service.update(name, all, dcc)).await?)?
                 }
                 MarketplaceAction::AddRepo {
                     repo_ref,
@@ -1178,7 +1190,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             }
         }
         Command::Lint(lint_args) => {
-            let result = lint::run_lint_cmd(&lint_args).await?;
+            let result = Box::pin(lint::run_lint_cmd(&lint_args)).await?;
             failed = result.failed;
             if failed {
                 exit_code = ExitCode::InvalidInput;
@@ -1215,31 +1227,33 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             }
             value
         }
-        Command::Components { action } => super::components_cmd::run(action).await?,
-        Command::Telemetry { action } => super::telemetry_cmd::run(&base_url, action).await?,
+        Command::Components { action } => Box::pin(super::components_cmd::run(action)).await?,
+        Command::Telemetry { action } => {
+            Box::pin(super::telemetry_cmd::run(&base_url, action)).await?
+        }
         Command::Update { action } => {
-            let result = super::update_cmd::run(&base_url, action).await?;
+            let result = Box::pin(super::update_cmd::run(&base_url, action)).await?;
             failed = result.failed;
             exit_code = result.exit_code;
             result.value
         }
         Command::Gateway { action, daemon } => {
             if let Some(action) = action {
-                to_json(run_gateway_cmd(&base_url, action, &profile_path).await?)?
+                to_json(Box::pin(run_gateway_cmd(&base_url, action, &profile_path)).await?)?
             } else {
                 if daemon.restart {
-                    meshy_dcc_sidecar::gateway_daemon::restart_gateway(&daemon).await?;
+                    Box::pin(meshy_dcc_sidecar::gateway_daemon::restart_gateway(&daemon)).await?;
                 } else {
                     // The login item keeps this process in the foreground and
                     // sends stderr to its log file.
                     meshy_dcc_logging::init_logging_with_default("info");
-                    meshy_dcc_sidecar::gateway_daemon::run(daemon).await?;
+                    Box::pin(meshy_dcc_sidecar::gateway_daemon::run(daemon)).await?;
                 }
                 return Ok(());
             }
         }
-        Command::Auth { action } => super::auth_cmd::run_auth(action).await?,
-        Command::Assets { action } => super::auth_cmd::run_assets(action).await?,
+        Command::Auth { action } => Box::pin(super::auth_cmd::run_auth(action)).await?,
+        Command::Assets { action } => Box::pin(super::auth_cmd::run_assets(action)).await?,
         Command::Import {
             instance_id,
             url,
@@ -1275,7 +1289,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 .as_deref()
                 .map(meshy_dcc_cloud::Region::from_str)
                 .transpose()?;
-            run_cli_import(
+            Box::pin(run_cli_import(
                 &base_url,
                 &control,
                 CliImportRequest {
@@ -1285,10 +1299,10 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                     conflict_policy,
                     region: parsed_region,
                 },
-            )
+            ))
             .await?
         }
-        Command::Service { action } => super::service_cmd::run(action, &base_url).await?,
+        Command::Service { action } => Box::pin(super::service_cmd::run(action, &base_url)).await?,
         Command::HandleUrl {
             uri,
             yes,
@@ -1296,12 +1310,14 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
         } => {
             // Validate the URI and CDN allowlist strictly BEFORE starting any service.
             let parsed = crate::application::handle_url::parse_meshy_dcc_url(&uri)?;
-            let gateway_url = crate::application::handle_url::discover_runtime_gateway_url(
-                &meshy_dcc_cloud::token_store::default_store_dir(),
+            let gateway_url = Box::pin(
+                crate::application::handle_url::discover_runtime_gateway_url(
+                    &meshy_dcc_cloud::token_store::default_store_dir(),
+                ),
             )
             .await
             .unwrap_or_else(|| base_url.clone());
-            run_handle_url(
+            Box::pin(run_handle_url(
                 parsed,
                 HandleUrlOptions {
                     yes,
@@ -1314,7 +1330,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 },
                 &writer,
                 &open_in_browser,
-            )
+            ))
             .await?
         }
     };

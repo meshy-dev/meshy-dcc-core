@@ -55,19 +55,10 @@ except ImportError:  # pragma: no cover - standalone adapter bundle loading
     _typing_spec.loader.exec_module(_typing_module)
     _LITERAL_TYPE = _typing_module.Literal
 
-try:
-    from typing import get_args
-    from typing import get_origin
-except ImportError:  # pragma: no cover — Python 3.7 (Maya 2022) compatibility
+from typing import get_args
+from typing import get_origin
 
-    def get_args(tp: Any) -> tuple[Any, ...]:
-        return getattr(tp, "__args__", ()) or ()
-
-    def get_origin(tp: Any) -> Any | None:
-        return getattr(tp, "__origin__", None)
-
-
-_UNION_ORIGINS = (typing.Union,)
+_UNION_ORIGINS: tuple[Any, ...] = (typing.Union,)
 _union_type = getattr(types, "UnionType", None)
 if _union_type is not None:  # pragma: no cover - Python 3.10+
     _UNION_ORIGINS = (*_UNION_ORIGINS, _union_type)
@@ -619,7 +610,7 @@ def _script_annotation(node: ast.AST | None) -> Any:
         resolved = tuple(
             Ellipsis if _script_literal_value(arg) is Ellipsis else _script_annotation(arg) for arg in args
         )
-        return tuple[resolved]
+        return tuple[resolved]  # type: ignore[valid-type]
     if short_name == "Optional" and len(args) == 1:
         return typing.Optional[_script_annotation(args[0])]
     if short_name == "Union" and args:

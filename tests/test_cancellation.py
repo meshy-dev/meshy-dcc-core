@@ -14,8 +14,8 @@ import pytest
 from meshy_dcc_core import CancellationProbe
 from meshy_dcc_core import CancelledError
 from meshy_dcc_core import CancelToken
-from meshy_dcc_core import MeshyDccCancelledError
 from meshy_dcc_core import JobHandle
+from meshy_dcc_core import MeshyDccCancelledError
 from meshy_dcc_core import check_cancelled
 from meshy_dcc_core import check_dcc_cancelled
 from meshy_dcc_core import current_cancel_token

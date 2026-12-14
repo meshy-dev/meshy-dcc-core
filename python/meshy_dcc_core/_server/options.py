@@ -406,7 +406,7 @@ class DccServerOptions:
         port_env = ENV_DCC_PORT_TEMPLATE.format(
             "".join(character if character.isalnum() else "_" for character in dcc_name.upper())
         )
-        raw_port: object = port if port is not None else os.environ.get(port_env, "0")
+        raw_port: Any = port if port is not None else os.environ.get(port_env, "0")
         try:
             resolved_port = int(raw_port)
         except (TypeError, ValueError) as exc:

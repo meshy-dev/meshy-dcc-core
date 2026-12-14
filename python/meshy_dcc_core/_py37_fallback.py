@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from importlib import import_module
+from typing import Any
 import warnings
 
 _impl = import_module("meshy_dcc_core._lite_fallback")
@@ -16,6 +17,6 @@ warnings.warn(
 __all__ = _impl.__all__
 
 
-def __getattr__(name: str) -> object:
+def __getattr__(name: str) -> Any:
     """Forward legacy named imports without duplicating the implementation."""
     return getattr(_impl, name)

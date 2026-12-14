@@ -313,7 +313,7 @@ def _storage_ownership_lock(db_path: str):
                 ]
 
             windows_overlapped = _Overlapped()
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
             lock_file_ex = kernel32.LockFileEx
             lock_file_ex.argtypes = [
                 wintypes.HANDLE,
@@ -326,7 +326,7 @@ def _storage_ownership_lock(db_path: str):
             lock_file_ex.restype = wintypes.BOOL
             flags = 0x00000002 | 0x00000001  # LOCKFILE_EXCLUSIVE_LOCK | FAIL_IMMEDIATELY
             if not lock_file_ex(
-                wintypes.HANDLE(msvcrt.get_osfhandle(handle.fileno())),
+                wintypes.HANDLE(msvcrt.get_osfhandle(handle.fileno())),  # type: ignore[attr-defined]
                 flags,
                 0,
                 1,
@@ -345,12 +345,12 @@ def _storage_ownership_lock(db_path: str):
         yield handle
     finally:
         try:
-            if acquired and os.name == "nt":
+            if acquired and os.name == "nt" and windows_overlapped is not None:
                 import ctypes
                 from ctypes import wintypes
                 import msvcrt
 
-                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
                 unlock_file_ex = kernel32.UnlockFileEx
                 unlock_file_ex.argtypes = [
                     wintypes.HANDLE,
@@ -361,7 +361,7 @@ def _storage_ownership_lock(db_path: str):
                 ]
                 unlock_file_ex.restype = wintypes.BOOL
                 unlock_file_ex(
-                    wintypes.HANDLE(msvcrt.get_osfhandle(handle.fileno())),
+                    wintypes.HANDLE(msvcrt.get_osfhandle(handle.fileno())),  # type: ignore[attr-defined]
                     0,
                     1,
                     0,

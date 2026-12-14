@@ -16,9 +16,8 @@ use rmcp::model::{
     CallToolResult as RmcpCallToolResult, ContentBlock, ErrorCode,
     GetPromptResult as RmcpGetPromptResult, Meta, Prompt as RmcpPrompt,
     PromptArgument as RmcpPromptArgument, PromptMessage as RmcpPromptMessage,
-    ReadResourceResult as RmcpReadResourceResult, Resource as RmcpResource, ResourceContents,
-    Role, Tool as RmcpTool,
-    ToolAnnotations as RmcpToolAnnotations,
+    ReadResourceResult as RmcpReadResourceResult, Resource as RmcpResource, ResourceContents, Role,
+    Tool as RmcpTool, ToolAnnotations as RmcpToolAnnotations,
 };
 use serde_json::Value;
 
@@ -122,7 +121,9 @@ pub fn protocol_error_from_call_result(result: &DccCallToolResult) -> Option<Mcp
 fn tool_content_to_rmcp(tc: &ToolContent) -> ContentBlock {
     match tc {
         ToolContent::Text { text } => ContentBlock::text(text.clone()),
-        ToolContent::Image { data, mime_type } => ContentBlock::image(data.clone(), mime_type.clone()),
+        ToolContent::Image { data, mime_type } => {
+            ContentBlock::image(data.clone(), mime_type.clone())
+        }
         ToolContent::Resource { resource } => {
             // Best-effort: try to interpret as TextResourceContents
             let uri = resource
@@ -408,10 +409,7 @@ mod tests {
         let rmcp = resource_to_rmcp(&resource);
         assert_eq!(rmcp.uri, "scene://current");
         assert_eq!(rmcp.name, "Current Scene");
-        assert_eq!(
-            rmcp.description.as_deref(),
-            Some("Current DCC scene state")
-        );
+        assert_eq!(rmcp.description.as_deref(), Some("Current DCC scene state"));
         assert_eq!(rmcp.mime_type.as_deref(), Some("application/json"));
         assert!(rmcp.annotations.is_none());
     }

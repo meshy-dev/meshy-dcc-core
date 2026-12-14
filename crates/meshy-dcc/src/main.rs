@@ -4,18 +4,39 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use meshy_dcc::presentation::cli;
 use meshy_dcc::presentation::output::{ErrorEnvelope, ExitCode, OutputWriter};
 
+const MAIN_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 fn main() {
     // SAFETY: this is the first thing the process does. The tokio runtime is
-    // built below in `async_main`, so no other thread exists yet to read or
+    // built below in `run_runtime`, so no other thread exists yet to read or
     // write the environment.
     unsafe { meshy_dcc_updater::leave_staged::take_from_environment() };
     // Before any gateway starts in this process.
     #[cfg(feature = "webapp-import")]
     meshy_dcc_webapp_bridge::register();
-    async_main();
+
+    // Windows defaults the main thread to a 1 MiB stack, which unoptimized
+    // builds of the top-level CLI async state machine exceed. Match the 8 MiB
+    // stack used on macOS/Linux before entering the Tokio runtime.
+    let handle = std::thread::Builder::new()
+        .name("meshy-dcc-main".to_string())
+        .stack_size(MAIN_THREAD_STACK_BYTES)
+        .spawn(run_runtime)
+        .expect("spawn meshy-dcc main thread");
+    if let Err(payload) = handle.join() {
+        std::panic::resume_unwind(payload);
+    }
 }
 
-#[tokio::main]
+fn run_runtime() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(MAIN_THREAD_STACK_BYTES)
+        .build()
+        .expect("build tokio runtime");
+    runtime.block_on(Box::pin(async_main()));
+}
+
 async fn async_main() {
     // Gateways and DCCs this command starts outlive it; on Windows they would
     // otherwise keep the caller's output pipes open.
@@ -49,7 +70,7 @@ async fn async_main() {
         std::process::exit(ExitCode::Cancelled.as_i32());
     }
 
-    let result = cli::run().await;
+    let result = Box::pin(cli::run()).await;
 
     match result {
         Ok(()) => std::process::exit(ExitCode::Success.as_i32()),
