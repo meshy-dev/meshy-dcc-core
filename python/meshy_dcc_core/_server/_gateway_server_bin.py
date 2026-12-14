@@ -12,6 +12,7 @@ import importlib
 import logging
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -124,7 +125,7 @@ def _clear_probe_cache() -> None:
         _PROBE_CACHE.clear()
 
 
-def _run_server_binary_probe(binary: str) -> tuple[str, bool]:
+def _run_server_binary_probe(binary: str) -> Optional[tuple[str, bool]]:
     probe_env = dict(os.environ)
     probe_env[ENV_LEAVE_STAGED_UPDATE] = "1"
     try:
@@ -139,21 +140,30 @@ def _run_server_binary_probe(binary: str) -> tuple[str, bool]:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError):
-        return "", True
+        return None
+    # Only the known version banners establish a capability. In particular,
+    # an empty or malformed response does not identify a desktop build.
     stdout = result.stdout.strip()
-    is_client_only = "client-only" in stdout.lower()
-    parts = stdout.split()
-    version = parts[1] if len(parts) >= 2 and parts[0] in ("meshy-dcc", "meshy-dcc-server") else ""
-    return version, not is_client_only
+    match = re.fullmatch(
+        r"meshy-dcc(?:-server)?\s+"
+        r"(?P<version>v?[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9a-z.+-]+)?)"
+        r"(?:\s+\(client-only\))?",
+        stdout,
+        flags=re.IGNORECASE,
+    )
+    if match is None:
+        return None
+    return match["version"], "client-only" not in stdout.lower()
 
 
-def _probe_server_binary(binary: str) -> tuple[str, bool]:
+def _probe_server_binary(binary: str) -> Optional[tuple[str, bool]]:
     """Probe a PATH binary for ``(version, server_capable)``, keyed by file identity.
 
     Sets ``MESHY_DCC_LEAVE_STAGED_UPDATE=1`` so read-only capability checks
     never apply a staged update. Returns ``(version, False)`` when the binary
     identifies itself as a ``client-only`` build (without embedded gateway
-    support) so resolution can fall back to ``meshy-dcc-server``.
+    support) so resolution can fall back to ``meshy-dcc-server``. A failed or
+    unrecognized probe returns ``None`` and is retried on the next patrol.
 
     Each cached entry binds ``binary`` to ``(resolved_path, st_dev, st_ino,
     st_size, st_mtime_ns)`` so replacing a ``client-only`` binary in place with
@@ -171,17 +181,13 @@ def _probe_server_binary(binary: str) -> tuple[str, bool]:
         if cached is not None and cached[0] == identity:
             return cached[1]
     result = _run_server_binary_probe(binary)
+    if result is None:
+        return None
     with _PROBE_CACHE_LOCK:
         if binary not in _PROBE_CACHE and len(_PROBE_CACHE) >= _PROBE_CACHE_MAX_ENTRIES:
             _PROBE_CACHE.pop(next(iter(_PROBE_CACHE)))
         _PROBE_CACHE[binary] = (identity, result)
     return result
-
-
-def _probe_server_version(binary: str) -> str:
-    """Probe a PATH binary once per file identity so guardian patrols stay fast."""
-    version, _server_capable = _probe_server_binary(binary)
-    return version
 
 
 def _warn_on_server_version_drift(server_version: str, source: str) -> None:
@@ -218,7 +224,8 @@ def _resolve_server_bin() -> str:
     1. ``MESHY_DCC_SERVER_BIN`` — explicit operator override.
     2. ``shutil.which("meshy-dcc")`` then ``shutil.which("meshy-dcc-server")``
        — the PATH of the current environment. Under a managed (Rez/pip)
-       deployment this is the resolved binary.
+       deployment this is the resolved binary. A verified gateway takes
+       precedence over a PATH candidate with an inconclusive probe.
     3. ``meshy_dcc_server.binary_path()`` — a legacy Python import, which can
        silently hit a copy that is not part of the resolve.
 
@@ -230,22 +237,29 @@ def _resolve_server_bin() -> str:
     explicit = (os.environ.get(ENV_SERVER_BIN) or "").strip()
     if explicit:
         return explicit
-    cli_found = shutil.which("meshy-dcc")
-    if cli_found:
-        version, server_capable = _probe_server_binary(cli_found)
+    unverified = None
+    for name in ("meshy-dcc", "meshy-dcc-server"):
+        binary = shutil.which(name)
+        if not binary:
+            continue
+        result = _probe_server_binary(binary)
+        if result is None:
+            # Preserve PATH precedence for older binaries without a usable
+            # --version, but prefer a verified gateway if one is available.
+            unverified = unverified or binary
+            continue
+        version, server_capable = result
         if server_capable:
             _warn_on_server_version_drift(version, "PATH")
-            return cli_found
+            return binary
         _warn_once(
             _WARN_CLIENT_ONLY,
-            "meshy-dcc on PATH (%s) is a client-only build without gateway support; "
-            "falling back to meshy-dcc-server.",
-            cli_found,
+            "%s on PATH (%s) is a client-only build without gateway support.",
+            name,
+            binary,
         )
-    server_found = shutil.which("meshy-dcc-server")
-    if server_found:
-        _warn_on_server_version_drift(_probe_server_version(server_found), "PATH")
-        return server_found
+    if unverified:
+        return unverified
     _warn_once(
         _WARN_NOT_ON_PATH,
         "meshy-dcc is not on PATH; falling back to the legacy meshy_dcc_server "
