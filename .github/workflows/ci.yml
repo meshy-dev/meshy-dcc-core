@@ -50,6 +50,7 @@ jobs:
       - name: Verify meshy-dcc client-only and gateway-without-cloud feature pruning
         run: |
           cargo test --no-fail-fast -p meshy-dcc --no-default-features --lib --bins
+          cargo test -p meshy-dcc --no-default-features --test integration client_only_update
           cargo test --no-fail-fast -p meshy-dcc --no-default-features --features gateway --lib --bins
           cargo check -p meshy-dcc --no-default-features --features gateway,meshy-cloud
           cargo check -p meshy-dcc-gateway --features admin
@@ -95,6 +96,7 @@ jobs:
       - name: Verify meshy-dcc client-only and gateway-without-cloud feature pruning
         run: |
           cargo test --no-fail-fast -p meshy-dcc --no-default-features --lib --bins
+          cargo test -p meshy-dcc --no-default-features --test integration client_only_update
           cargo test --no-fail-fast -p meshy-dcc --no-default-features --features gateway --lib --bins
           cargo check -p meshy-dcc --no-default-features --features gateway,meshy-cloud
           cargo check -p meshy-dcc-gateway --features admin

@@ -223,6 +223,10 @@ bug report. Never send one without the user's go-ahead.
 
 ## Updating Meshy DCC Core
 
+When `meshy-dcc --version` shows `(client-only)`, direct the user to the original
+installation channel for upgrades. The desktop update commands below are disabled
+in this build.
+
 When a command prints that a newer meshy-dcc is available, tell the user and ask before
 updating. After a yes, run `meshy-dcc update apply --yes`. It updates the CLI and the
 server and restarts the local gateway, so open apps reconnect; run `list` again before
