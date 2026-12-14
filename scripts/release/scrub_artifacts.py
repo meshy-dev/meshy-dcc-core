@@ -57,7 +57,11 @@ def replace_wheel_members(wheel, infos, members, changed):
     tmp = wheel.with_suffix(".tmp")
     with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zout:
         for info in infos:
-            zout.writestr(info, updates.get(info.filename, members[info.filename]))
+            payload = updates.get(info.filename, members[info.filename])
+            if info.compress_type == zipfile.ZIP_DEFLATED:
+                zout.writestr(info, payload, compresslevel=9)
+            else:
+                zout.writestr(info, payload)
     tmp.replace(wheel)
 
 

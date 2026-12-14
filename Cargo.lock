@@ -2636,6 +2636,7 @@ dependencies = [
 name = "meshy-dcc-core"
 version = "0.3.0"
 dependencies = [
+ "lz4_flex",
  "meshy-dcc-actions",
  "meshy-dcc-artefact",
  "meshy-dcc-capture",
@@ -2661,6 +2662,7 @@ dependencies = [
  "meshy-dcc-workflow",
  "pyo3",
  "pyo3-stub-gen",
+ "pyo3-stub-gen-derive",
  "reqwest 0.13.4",
  "serde_json",
  "workspace-hack",

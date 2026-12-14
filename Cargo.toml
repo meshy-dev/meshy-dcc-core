@@ -250,12 +250,14 @@ meshy-dcc-scheduler = { workspace = true, optional = true }
 meshy-dcc-gateway = { workspace = true, optional = true }
 
 # PyO3 (optional — only for wheel builds)
+lz4_flex = { workspace = true, optional = true }
 pyo3 = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 
 # Type-stub generation (opt-in via `stub-gen` feature, used by the
 # `stub_gen` binary target only).
 pyo3-stub-gen = { workspace = true, optional = true }
+pyo3-stub-gen-derive = { workspace = true, optional = true }
 workspace-hack = { version = "0.1", path = "crates/workspace-hack" }
 
 [dev-dependencies]
@@ -287,7 +289,7 @@ split-debuginfo = "off"
 
 [features]
 default = []
-python-bindings = ["pyo3", "dep:reqwest", "meshy-dcc-naming/python-bindings", "meshy-dcc-models/python-bindings", "meshy-dcc-actions/python-bindings", "meshy-dcc-skills/python-bindings", "meshy-dcc-protocols/python-bindings", "meshy-dcc-logging/python-bindings", "meshy-dcc-pybridge/python-bindings", "meshy-dcc-paths/python-bindings", "meshy-dcc-transport/python-bindings", "meshy-dcc-process/python-bindings", "meshy-dcc-telemetry/python-bindings", "meshy-dcc-sandbox/python-bindings", "meshy-dcc-shm?/python-bindings", "meshy-dcc-capture/python-bindings", "meshy-dcc-usd?/python-bindings", "meshy-dcc-http-py/python-bindings", "meshy-dcc-artefact/python-bindings", "meshy-dcc-host/python-bindings", "meshy-dcc-wire/python-bindings", "meshy-dcc-workflow?/python-bindings", "meshy-dcc-scheduler?/python-bindings"]
+python-bindings = ["pyo3", "dep:lz4_flex", "dep:reqwest", "meshy-dcc-naming/python-bindings", "meshy-dcc-models/python-bindings", "meshy-dcc-actions/python-bindings", "meshy-dcc-skills/python-bindings", "meshy-dcc-protocols/python-bindings", "meshy-dcc-logging/python-bindings", "meshy-dcc-pybridge/python-bindings", "meshy-dcc-paths/python-bindings", "meshy-dcc-transport/python-bindings", "meshy-dcc-process/python-bindings", "meshy-dcc-telemetry/python-bindings", "meshy-dcc-sandbox/python-bindings", "meshy-dcc-shm?/python-bindings", "meshy-dcc-capture/python-bindings", "meshy-dcc-usd?/python-bindings", "meshy-dcc-http-py/python-bindings", "meshy-dcc-artefact/python-bindings", "meshy-dcc-host/python-bindings", "meshy-dcc-wire/python-bindings", "meshy-dcc-workflow?/python-bindings", "meshy-dcc-scheduler?/python-bindings"]
 # Opt into zero-copy shared memory transport (`meshy-dcc-shm`). Off by default
 # in the slim wheel.
 shm = ["dep:meshy-dcc-shm"]
@@ -343,6 +345,7 @@ stub-gen = [
     "workflow",
     "scheduler",
     "dep:pyo3-stub-gen",
+    "dep:pyo3-stub-gen-derive",
     "meshy-dcc-naming/stub-gen",
     "meshy-dcc-models/stub-gen",
     "meshy-dcc-actions/stub-gen",

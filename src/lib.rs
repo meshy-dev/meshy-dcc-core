@@ -4,6 +4,8 @@
 //! All logic lives in workspace sub-crates; this crate only re-exports and registers.
 
 #[cfg(feature = "python-bindings")]
+mod lz4_codec;
+#[cfg(feature = "python-bindings")]
 mod scene_digest_custody;
 #[cfg(feature = "python-bindings")]
 mod skill_http;
@@ -80,6 +82,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     register_process(m)?;
     register_telemetry(m)?;
     register_sandbox(m)?;
+    lz4_codec::register(m)?;
     #[cfg(feature = "shm")]
     register_shm(m)?;
     register_capture(m)?;
