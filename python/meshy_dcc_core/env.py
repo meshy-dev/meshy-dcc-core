@@ -1,7 +1,5 @@
 """Import-light environment parsing helpers."""
 
-# ruff: noqa: UP045
-
 from __future__ import annotations
 
 from collections.abc import Iterable

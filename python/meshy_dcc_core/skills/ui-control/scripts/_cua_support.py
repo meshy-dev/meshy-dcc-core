@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import threading
 from typing import Any
+from typing import Optional
 
 from meshy_dcc_core.adapter_contracts import UiActionKind
 from meshy_dcc_core.adapter_contracts import UiBounds
@@ -117,7 +118,7 @@ def _raw_input_enabled() -> bool:
     return _env_flag("MESHY_DCC_CUA_ALLOW_RAW_INPUT", default=True)
 
 
-def _positive_int(value: Any) -> int | None:
+def _positive_int(value: Any) -> Optional[int]:
     if value is None or value == "":
         return None
     try:
@@ -127,7 +128,7 @@ def _positive_int(value: Any) -> int | None:
     return parsed if parsed > 0 else None
 
 
-def _intersect_title_constraints(left: str, right: str) -> str | None:
+def _intersect_title_constraints(left: str, right: str) -> Optional[str]:
     if not left:
         return right or None
     if not right:
@@ -273,7 +274,7 @@ def _role_from_control_type(control_type: Any) -> str:
     }.get(name, name or "control")
 
 
-def _bounds_from_raw(raw: dict[str, Any]) -> UiBounds | None:
+def _bounds_from_raw(raw: dict[str, Any]) -> Optional[UiBounds]:
     bounds = raw.get("bounds")
     if not isinstance(bounds, dict):
         return None
@@ -342,7 +343,7 @@ def _iter_nodes(node: dict[str, Any]) -> Iterable[dict[str, Any]]:
             yield from _iter_nodes(child)
 
 
-def _find_by_id(snapshot: dict[str, Any], control_id: str) -> dict[str, Any] | None:
+def _find_by_id(snapshot: dict[str, Any], control_id: str) -> Optional[dict[str, Any]]:
     for node in _iter_nodes(snapshot["root"]):
         if node.get("id") == control_id:
             return node
@@ -403,7 +404,7 @@ def _is_game_navigation_key(token: str) -> bool:
     return upper in _GAME_NAVIGATION_NAMED_KEYS
 
 
-def _game_navigation_keys(keys: list[Any]) -> list[str] | None:
+def _game_navigation_keys(keys: list[Any]) -> Optional[list[str]]:
     tokens: list[str] = []
     for item in keys:
         if not isinstance(item, str):
@@ -422,7 +423,7 @@ def _game_navigation_keys(keys: list[Any]) -> list[str] | None:
     return normalized
 
 
-def _validate_action_limits(params: dict[str, Any]) -> dict[str, Any] | None:
+def _validate_action_limits(params: dict[str, Any]) -> Optional[dict[str, Any]]:
     path = params.get("path") or []
     if not isinstance(path, list):
         return skill_error("path must be an array", UiErrorCode.INVALID_ACTION)
@@ -486,7 +487,7 @@ def _condition_from_params(raw: dict[str, Any]) -> UiWaitCondition:
     return UiWaitCondition(**data)
 
 
-def _resolve_condition_control(snapshot: dict[str, Any], condition: UiWaitCondition) -> dict[str, Any] | None:
+def _resolve_condition_control(snapshot: dict[str, Any], condition: UiWaitCondition) -> Optional[dict[str, Any]]:
     if condition.control_id:
         return _find_by_id(snapshot, condition.control_id)
     matches = _find_controls(snapshot, condition.to_dict())

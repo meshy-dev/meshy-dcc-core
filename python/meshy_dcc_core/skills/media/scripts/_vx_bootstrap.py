@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 from typing import Callable
+from typing import Optional
 
 VX_INSTALL_SH_URL = "https://raw.githubusercontent.com/loonghao/vx/main/install.sh"
 VX_INSTALL_PS1_URL = "https://raw.githubusercontent.com/loonghao/vx/main/install.ps1"
@@ -107,7 +108,7 @@ def installer_command(error_cls: ErrorFactory) -> list[str]:
     )
 
 
-def find_vx() -> str | None:
+def find_vx() -> Optional[str]:
     path = shutil.which("vx")
     if path:
         return path

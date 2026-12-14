@@ -13,7 +13,7 @@ from meshy_dcc_core.schemas.finding import FindingRuntimeContext
 def finding_context_for_server(
     server: Any,
     *,
-    core_version: Optional[str] = None,  # noqa: UP045 - imported by Python 3.7 hosts
+    core_version: Optional[str] = None,
 ) -> FindingRuntimeContext:
     """Build the shared runtime identity used by feedback and startup capture."""
     options = server._options

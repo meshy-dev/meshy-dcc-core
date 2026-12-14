@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 from typing import Any
+from typing import Optional
 
 from meshy_dcc_core.adapter_contracts import UiActionKind
 from meshy_dcc_core.adapter_contracts import UiActionResult
@@ -173,14 +174,14 @@ def _window_allowed(state: dict[str, Any], policy: UiControlPolicy) -> bool:
 def _node(
     node_id: str,
     role: str,
-    label: str | None = None,
-    text: str | None = None,
-    object_name: str | None = None,
-    value: str | None = None,
-    checked: bool | None = None,
-    bounds: UiBounds | None = None,
-    children: list[UiControlNode] | None = None,
-    snapshot_id: str | None = None,
+    label: Optional[str] = None,
+    text: Optional[str] = None,
+    object_name: Optional[str] = None,
+    value: Optional[str] = None,
+    checked: Optional[bool] = None,
+    bounds: Optional[UiBounds] = None,
+    children: Optional[list[UiControlNode]] = None,
+    snapshot_id: Optional[str] = None,
 ) -> UiControlNode:
     metadata: dict[str, Any] = {"ui_control": {"backend": "mock"}}
     if snapshot_id:
@@ -304,7 +305,7 @@ def _find_controls(snapshot: dict[str, Any], params: dict[str, Any]) -> list[dic
     return matches
 
 
-def _find_by_id(snapshot: dict[str, Any], control_id: str) -> dict[str, Any] | None:
+def _find_by_id(snapshot: dict[str, Any], control_id: str) -> Optional[dict[str, Any]]:
     for node in _iter_nodes(snapshot["root"]):
         if node.get("id") == control_id:
             return node
@@ -314,7 +315,7 @@ def _find_by_id(snapshot: dict[str, Any], control_id: str) -> dict[str, Any] | N
 def _policy_denied_result(
     action: str,
     control_id: str,
-    control: dict[str, Any] | None,
+    control: Optional[dict[str, Any]],
     state: dict[str, Any],
     policy: UiControlPolicy,
     message: str,
@@ -334,14 +335,14 @@ def _policy_denied_result(
 def _audit_record(
     action: str,
     success: bool,
-    control: dict[str, Any] | None,
+    control: Optional[dict[str, Any]],
     state: dict[str, Any],
     policy: UiControlPolicy,
-    error_code: str | None = None,
-    message: str | None = None,
-    before_focus_id: str | None = None,
-    after_focus_id: str | None = None,
-    metadata: dict[str, Any] | None = None,
+    error_code: Optional[str] = None,
+    message: Optional[str] = None,
+    before_focus_id: Optional[str] = None,
+    after_focus_id: Optional[str] = None,
+    metadata: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     redacted = []
     if action == UiActionKind.SET_TEXT and not policy.audit_sensitive_values:
@@ -365,7 +366,7 @@ def _audit_record(
     ).to_dict()
 
 
-def snapshot_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
+def snapshot_tool(params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     params = dict(params) if params is not None else _read_params()
     session_id = _safe_session_id(params.get("session_id"))
     state = _load_state(session_id)
@@ -393,7 +394,7 @@ def snapshot_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
     )
 
 
-def stop_computer_use_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
+def stop_computer_use_tool(params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Idempotent no-op for backends without native input ownership."""
     params = dict(params) if params is not None else _read_params()
     session_id = _safe_session_id(params.get("session_id"))
@@ -406,7 +407,7 @@ def stop_computer_use_tool(params: dict[str, Any] | None = None) -> dict[str, An
     )
 
 
-def find_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
+def find_tool(params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     params = dict(params) if params is not None else _read_params()
     session_id = _safe_session_id(params.get("session_id"))
     state = _load_state(session_id)
@@ -468,7 +469,7 @@ def _stale_result(
     )
 
 
-def act_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
+def act_tool(params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     params = dict(params) if params is not None else _read_params()
     session_id = _safe_session_id(params.get("session_id"))
     state = _load_state(session_id)
@@ -591,7 +592,7 @@ def _condition_from_params(raw: dict[str, Any]) -> UiWaitCondition:
     return UiWaitCondition(**data)
 
 
-def _resolve_condition_control(snapshot: dict[str, Any], condition: UiWaitCondition) -> dict[str, Any] | None:
+def _resolve_condition_control(snapshot: dict[str, Any], condition: UiWaitCondition) -> Optional[dict[str, Any]]:
     if condition.control_id:
         return _find_by_id(snapshot, condition.control_id)
     matches = _find_controls(snapshot, condition.to_dict())
@@ -621,7 +622,7 @@ def _condition_matches(snapshot: dict[str, Any], condition: UiWaitCondition) -> 
     return False
 
 
-def wait_for_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
+def wait_for_tool(params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     params = dict(params) if params is not None else _read_params()
     session_id = _safe_session_id(params.get("session_id"))
     policy = _policy_from_params(params)

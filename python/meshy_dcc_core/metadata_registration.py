@@ -16,6 +16,7 @@ import importlib
 import logging
 from typing import Any
 from typing import Callable
+from typing import Optional
 from typing import Union
 
 logger = logging.getLogger(__name__)
@@ -35,9 +36,9 @@ class MetadataExtensionRegistration:
     """
 
     name: str
-    callback: ExtensionCallback | None = None
-    module: str | None = None
-    attribute: str | None = None
+    callback: Optional[ExtensionCallback] = None
+    module: Optional[str] = None
+    attribute: Optional[str] = None
     optional: bool = True
 
     def resolve(self) -> ExtensionCallback:
@@ -59,7 +60,7 @@ class MetadataExtensionResult:
 
     name: str
     status: str
-    message: str | None = None
+    message: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -70,7 +71,7 @@ class MetadataRegistrationReport:
     skills: list[Any]
     skipped: list[Any]
     extensions: list[MetadataExtensionResult]
-    scan_error: str | None = None
+    scan_error: Optional[str] = None
 
     @property
     def registered_count(self) -> int:
@@ -163,11 +164,11 @@ def _coerce_registration(raw: RegistrationInput) -> MetadataExtensionRegistratio
 def _load_skills(
     *,
     dcc_name: str,
-    extra_paths: Iterable[str] | None,
-    scan: Callable[..., tuple[list[Any], list[Any]]] | None,
+    extra_paths: Optional[Iterable[str]],
+    scan: Optional[Callable[..., tuple[list[Any], list[Any]]]],
     log: logging.Logger,
     log_prefix: str,
-) -> tuple[list[Any], list[Any], str | None]:
+) -> tuple[list[Any], list[Any], Optional[str]]:
     scan_fn = scan
     if scan_fn is None:
         from meshy_dcc_core import scan_and_load_lenient
@@ -187,15 +188,15 @@ def _load_skills(
 def register_metadata_driven_tools(
     server: Any,
     *,
-    skills: Sequence[Any] | None = None,
-    skipped: Sequence[Any] | None = None,
+    skills: Optional[Sequence[Any]] = None,
+    skipped: Optional[Sequence[Any]] = None,
     dcc_name: str = "dcc",
-    extra_paths: Iterable[str] | None = None,
-    registrations: Sequence[RegistrationInput] | None = None,
-    scan: Callable[..., tuple[list[Any], list[Any]]] | None = None,
+    extra_paths: Optional[Iterable[str]] = None,
+    registrations: Optional[Sequence[RegistrationInput]] = None,
+    scan: Optional[Callable[..., tuple[list[Any], list[Any]]]] = None,
     phase: str = "startup",
     log_prefix: str = "register_metadata_driven_tools",
-    logger: logging.Logger | None = None,
+    logger: Optional[logging.Logger] = None,
 ) -> MetadataRegistrationReport:
     """Register optional skill metadata extension tools on *server*.
 

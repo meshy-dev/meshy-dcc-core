@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 from typing import Any
+from typing import Optional
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -121,24 +122,24 @@ def build_sidecar_command(
     *,
     dcc_type: str,
     host_rpc: str,
-    watch_pid: int | None = None,
-    registry_dir: Any | None = None,
-    server_bin: str | None = None,
-    instance_id: str | None = None,
-    display_name: str | None = None,
-    adapter_version: str | None = None,
-    discovery_mcp_url: str | None = None,
-    gateway_port: int | None = None,
-    gateway_host: str | None = None,
-    gateway_name: str | None = None,
-    gateway_remote_host: str | None = None,
-    gateway_remote_port: int | None = None,
-    connect_timeout_secs: int | None = None,
+    watch_pid: Optional[int] = None,
+    registry_dir: Optional[Any] = None,
+    server_bin: Optional[str] = None,
+    instance_id: Optional[str] = None,
+    display_name: Optional[str] = None,
+    adapter_version: Optional[str] = None,
+    discovery_mcp_url: Optional[str] = None,
+    gateway_port: Optional[int] = None,
+    gateway_host: Optional[str] = None,
+    gateway_name: Optional[str] = None,
+    gateway_remote_host: Optional[str] = None,
+    gateway_remote_port: Optional[int] = None,
+    connect_timeout_secs: Optional[int] = None,
     no_ensure_gateway: bool = False,
     legacy_gateway_election: bool = False,
     require_dispatch_capable: bool = False,
-    extra_args: Iterable[Any] | None = None,
-    env: dict[str, str] | None = None,
+    extra_args: Optional[Iterable[Any]] = None,
+    env: Optional[dict[str, str]] = None,
 ) -> dict[str, Any]:
     """Build an import-light ``meshy-dcc-server sidecar`` launch contract.
 
@@ -287,32 +288,32 @@ def launch_sidecar(
     *,
     dcc_type: str,
     host_rpc: str,
-    watch_pid: int | None = None,
-    registry_dir: Any | None = None,
-    server_bin: str | None = None,
-    instance_id: str | None = None,
-    display_name: str | None = None,
-    adapter_version: str | None = None,
-    discovery_mcp_url: str | None = None,
-    gateway_port: int | None = None,
-    gateway_host: str | None = None,
-    gateway_name: str | None = None,
-    gateway_remote_host: str | None = None,
-    gateway_remote_port: int | None = None,
-    connect_timeout_secs: int | None = None,
+    watch_pid: Optional[int] = None,
+    registry_dir: Optional[Any] = None,
+    server_bin: Optional[str] = None,
+    instance_id: Optional[str] = None,
+    display_name: Optional[str] = None,
+    adapter_version: Optional[str] = None,
+    discovery_mcp_url: Optional[str] = None,
+    gateway_port: Optional[int] = None,
+    gateway_host: Optional[str] = None,
+    gateway_name: Optional[str] = None,
+    gateway_remote_host: Optional[str] = None,
+    gateway_remote_port: Optional[int] = None,
+    connect_timeout_secs: Optional[int] = None,
     no_ensure_gateway: bool = False,
     legacy_gateway_election: bool = False,
     require_dispatch_capable: bool = False,
-    extra_args: Iterable[Any] | None = None,
+    extra_args: Optional[Iterable[Any]] = None,
     detached: bool = True,
-    cwd: Any | None = None,
-    env: dict[str, str] | None = None,
-    wait_ready_timeout_secs: float | None = None,
+    cwd: Optional[Any] = None,
+    env: Optional[dict[str, str]] = None,
+    wait_ready_timeout_secs: Optional[float] = None,
     poll_interval_secs: float = 0.25,
-    probe_tool: str | None = None,
-    probe_arguments: dict[str, Any] | None = None,
+    probe_tool: Optional[str] = None,
+    probe_arguments: Optional[dict[str, Any]] = None,
     probe_timeout_secs: float = 3.0,
-    stdio_log_dir: Any | None = None,
+    stdio_log_dir: Optional[Any] = None,
     capture_stdio: bool = True,
     liveness_check_secs: float = 0.0,
     return_process: bool = False,
@@ -438,14 +439,14 @@ def launch_sidecar(
     return result
 
 
-def _merged_env(env: dict[str, str] | None) -> dict[str, str]:
+def _merged_env(env: Optional[dict[str, str]]) -> dict[str, str]:
     environment = dict(os.environ)
     if env:
         environment.update(env)
     return environment
 
 
-def _parse_int(value: Any) -> int | None:
+def _parse_int(value: Any) -> Optional[int]:
     try:
         parsed = int(value)
     except (TypeError, ValueError):
@@ -453,7 +454,7 @@ def _parse_int(value: Any) -> int | None:
     return parsed if parsed > 0 else None
 
 
-def _parse_port(value: Any, *, default: int | None) -> int | None:
+def _parse_port(value: Any, *, default: Optional[int]) -> Optional[int]:
     if value in (None, ""):
         return default
     try:
@@ -463,7 +464,7 @@ def _parse_port(value: Any, *, default: int | None) -> int | None:
     return parsed if 0 <= parsed <= 65535 else None
 
 
-def _normalize_instance_id(value: Any | None) -> str | None:
+def _normalize_instance_id(value: Optional[Any]) -> Optional[str]:
     if value in (None, ""):
         return None
     text = str(value).strip()
@@ -475,14 +476,14 @@ def _normalize_instance_id(value: Any | None) -> str | None:
         return None
 
 
-def _resolve_server_bin(server_bin: str | None, env: dict[str, str]) -> str:
+def _resolve_server_bin(server_bin: Optional[str], env: dict[str, str]) -> str:
     configured = _configured_server_bin(server_bin, env)
     if configured:
         return configured
     return shutil.which("meshy-dcc-server") or "meshy-dcc-server"
 
 
-def _server_binary_diagnostic(server_bin: str | None, env: dict[str, str]) -> dict[str, Any]:
+def _server_binary_diagnostic(server_bin: Optional[str], env: dict[str, str]) -> dict[str, Any]:
     explicit = str(server_bin or "").strip()
     env_configured = str(env.get(ENV_SERVER_BIN) or "").strip()
     configured = explicit or env_configured
@@ -502,14 +503,14 @@ def _server_binary_diagnostic(server_bin: str | None, env: dict[str, str]) -> di
     }
 
 
-def _configured_server_bin(server_bin: str | None, env: dict[str, str]) -> str:
+def _configured_server_bin(server_bin: Optional[str], env: dict[str, str]) -> str:
     return str(server_bin or "").strip() or str(env.get(ENV_SERVER_BIN) or "").strip()
 
 
 def _probe_server_binary_version(
     command: str,
     env: dict[str, str],
-) -> tuple[str | None, str | None]:
+) -> tuple[Optional[str], Optional[str]]:
     try:
         result = subprocess.run(
             [command, "--version"],
@@ -532,7 +533,7 @@ def _probe_server_binary_version(
     return None, detail
 
 
-def _append_flag_value(command: list[str], flag: str, value: Any | None) -> None:
+def _append_flag_value(command: list[str], flag: str, value: Optional[Any]) -> None:
     if value in (None, ""):
         return
     command.extend([flag, str(value)])
@@ -541,7 +542,7 @@ def _append_flag_value(command: list[str], flag: str, value: Any | None) -> None
 def _build_stdio_contract(
     contract: dict[str, Any],
     *,
-    stdio_log_dir: Any | None,
+    stdio_log_dir: Optional[Any],
     capture_stdio: bool,
 ) -> dict[str, Any]:
     if not capture_stdio:
@@ -675,7 +676,7 @@ def _stdio_tail_diagnostics(stdio: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _read_text_tail(path: Any, start_offset: Any = 0) -> tuple[str | None, str | None]:
+def _read_text_tail(path: Any, start_offset: Any = 0) -> tuple[Optional[str], Optional[str]]:
     if not path:
         return None, None
     offset = _parse_non_negative_int(start_offset)
@@ -696,7 +697,7 @@ def _read_text_tail(path: Any, start_offset: Any = 0) -> tuple[str | None, str |
     return (text or None), None
 
 
-def _parse_non_negative_int(value: Any) -> int | None:
+def _parse_non_negative_int(value: Any) -> Optional[int]:
     try:
         parsed = int(value)
     except (TypeError, ValueError):
@@ -744,14 +745,14 @@ def _check_early_liveness(proc: Any, timeout_secs: float) -> dict[str, Any]:
     }
 
 
-def _uri_scheme(value: Any) -> str | None:
+def _uri_scheme(value: Any) -> Optional[str]:
     text = str(value or "").strip()
     if "://" not in text:
         return None
     return text.split("://", 1)[0].lower()
 
 
-def _dispatch_uri_validation_error(endpoint: str, scheme: str) -> str | None:
+def _dispatch_uri_validation_error(endpoint: str, scheme: str) -> Optional[str]:
     if scheme in ("commandport", "qtserver"):
         return _tcp_dispatch_uri_validation_error(endpoint, scheme)
     if scheme in ("ws", "wss"):
@@ -759,7 +760,7 @@ def _dispatch_uri_validation_error(endpoint: str, scheme: str) -> str | None:
     return None
 
 
-def _tcp_dispatch_uri_validation_error(endpoint: str, scheme: str) -> str | None:
+def _tcp_dispatch_uri_validation_error(endpoint: str, scheme: str) -> Optional[str]:
     try:
         parsed = urlsplit(endpoint)
     except ValueError as exc:
@@ -781,7 +782,7 @@ def _tcp_dispatch_uri_validation_error(endpoint: str, scheme: str) -> str | None
     return None
 
 
-def _websocket_dispatch_uri_validation_error(endpoint: str, scheme: str) -> str | None:
+def _websocket_dispatch_uri_validation_error(endpoint: str, scheme: str) -> Optional[str]:
     try:
         parsed = urlsplit(endpoint)
     except ValueError as exc:
@@ -855,7 +856,7 @@ def _build_readiness_argv(
     dcc_type: str,
     host_rpc: str,
     registry_path: Path,
-    instance_id: str | None,
+    instance_id: Optional[str],
 ) -> list[str]:
     command = [
         "sidecar-ready",
@@ -876,7 +877,7 @@ def _build_readiness_command(
     dcc_type: str,
     host_rpc: str,
     registry_path: Path,
-    instance_id: str | None,
+    instance_id: Optional[str],
 ) -> list[str]:
     python_bin = str(env.get(ENV_PYTHON_EXECUTABLE) or sys.executable)
     return [
@@ -896,12 +897,12 @@ def _check_launch_readiness(
     *,
     registry_dir: str,
     dcc_type: str,
-    instance_id: str | None,
+    instance_id: Optional[str],
     host_rpc: str,
     timeout_secs: float,
     poll_interval_secs: float,
-    probe_tool: str | None,
-    probe_arguments: dict[str, Any] | None,
+    probe_tool: Optional[str],
+    probe_arguments: Optional[dict[str, Any]],
     probe_timeout_secs: float,
 ) -> dict[str, Any]:
     from ._install_lifecycle_readiness import sidecar_readiness_status

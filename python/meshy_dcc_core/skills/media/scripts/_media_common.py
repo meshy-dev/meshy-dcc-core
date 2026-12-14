@@ -17,6 +17,7 @@ import subprocess
 import sys
 from typing import Any
 from typing import Callable
+from typing import Optional
 
 import _vx_bootstrap
 
@@ -37,9 +38,9 @@ class MediaToolError(Exception):
         message: str,
         code: str,
         *,
-        prompt: str | None = None,
-        possible_solutions: list[str] | None = None,
-        context: dict[str, Any] | None = None,
+        prompt: Optional[str] = None,
+        possible_solutions: Optional[list[str]] = None,
+        context: Optional[dict[str, Any]] = None,
     ) -> None:
         super().__init__(message)
         self.message = message
@@ -118,7 +119,7 @@ def _read_stdin_json() -> dict[str, Any]:
     return data
 
 
-def _read_cli_params(argv: Sequence[str] | None = None) -> dict[str, Any]:
+def _read_cli_params(argv: Optional[Sequence[str]] = None) -> dict[str, Any]:
     args = list(sys.argv[1:] if argv is None else argv)
     params: dict[str, Any] = {}
     index = 0
@@ -140,7 +141,7 @@ def _read_cli_params(argv: Sequence[str] | None = None) -> dict[str, Any]:
     return params
 
 
-def read_params(argv: Sequence[str] | None = None) -> dict[str, Any]:
+def read_params(argv: Optional[Sequence[str]] = None) -> dict[str, Any]:
     """Read params from stdin JSON, falling back to generic CLI flags."""
     stdin_params = _read_stdin_json()
     if stdin_params:
@@ -212,7 +213,7 @@ def output_file(
     value: Any,
     *,
     overwrite: bool,
-    suffixes: tuple[str, ...] | None = None,
+    suffixes: Optional[tuple[str, ...]] = None,
 ) -> Path:
     path = _path(name, value)
     if suffixes and path.suffix.lower() not in suffixes:
@@ -297,10 +298,10 @@ def bool_value(name: str, value: Any, default: bool = False) -> bool:
 def number_value(
     name: str,
     value: Any,
-    default: float | None,
+    default: Optional[float],
     *,
-    minimum: float | None = None,
-    maximum: float | None = None,
+    minimum: Optional[float] = None,
+    maximum: Optional[float] = None,
 ) -> float:
     if value is None:
         if default is None:
@@ -384,9 +385,9 @@ def _validate_frame_glob(value: Any) -> str:
 
 def resolve_sequence_source(
     *,
-    input_pattern: str | None = None,
-    input_dir: str | None = None,
-    frame_glob: str | None = None,
+    input_pattern: Optional[str] = None,
+    input_dir: Optional[str] = None,
+    frame_glob: Optional[str] = None,
 ) -> tuple[str, bool]:
     """Return an ffmpeg input pattern and whether it requires glob mode."""
     has_pattern = bool(input_pattern)
@@ -508,9 +509,9 @@ def build_probe_command(input_path: Any) -> list[str]:
 def build_sequence_to_mp4_command(
     *,
     output_path: Any,
-    input_pattern: str | None = None,
-    input_dir: str | None = None,
-    frame_glob: str | None = None,
+    input_pattern: Optional[str] = None,
+    input_dir: Optional[str] = None,
+    frame_glob: Optional[str] = None,
     framerate: Any = 24,
     codec: Any = None,
     pix_fmt: Any = None,
@@ -750,14 +751,14 @@ def parse_probe(stdout: str) -> dict[str, Any]:
     return summary
 
 
-def _safe_float(value: Any) -> float | None:
+def _safe_float(value: Any) -> Optional[float]:
     try:
         return float(value)
     except (TypeError, ValueError):
         return None
 
 
-def _safe_int(value: Any) -> int | None:
+def _safe_int(value: Any) -> Optional[int]:
     try:
         return int(value)
     except (TypeError, ValueError):
@@ -778,9 +779,9 @@ def probe(input_path: Any, timeout_secs: Any = 30) -> dict[str, Any]:
 
 def sequence_to_mp4(
     output_path: Any,
-    input_pattern: str | None = None,
-    input_dir: str | None = None,
-    frame_glob: str | None = None,
+    input_pattern: Optional[str] = None,
+    input_dir: Optional[str] = None,
+    frame_glob: Optional[str] = None,
     framerate: Any = 24,
     codec: Any = None,
     pix_fmt: Any = None,

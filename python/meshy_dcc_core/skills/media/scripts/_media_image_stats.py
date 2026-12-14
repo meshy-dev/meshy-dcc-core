@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import tempfile
 from typing import Any
+from typing import Optional
 
 from _media_common import MediaToolError
 from _media_common import existing_file
@@ -114,7 +115,7 @@ def build_image_stats_command(input_path: Any, sample_size: Any = 256) -> tuple[
     return command, Path(tmp_name), size
 
 
-def _image_dimensions(input_file: Path, timeout_secs: Any) -> tuple[int | None, int | None]:
+def _image_dimensions(input_file: Path, timeout_secs: Any) -> tuple[Optional[int], Optional[int]]:
     probe_result = probe(str(input_file), timeout_secs=timeout_secs)
     media = (probe_result.get("context") or {}).get("media") or {}
     video = media.get("video") or {}

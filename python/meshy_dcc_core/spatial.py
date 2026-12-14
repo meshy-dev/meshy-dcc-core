@@ -7,6 +7,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 import math
 from typing import Any
+from typing import Optional
+from typing import Union
 
 __all__ = ["SpatialConvention", "plan_spatial_conversion"]
 
@@ -39,7 +41,7 @@ class SpatialConvention:
     up: str
     forward: str
     meters_per_unit: float
-    name: str | None = None
+    name: Optional[str] = None
 
     def __post_init__(self) -> None:
         axes = tuple(_normalize_axis(value) for value in (self.right, self.up, self.forward))
@@ -114,9 +116,9 @@ def _point(value: Sequence[float]) -> list[float]:
 
 
 def plan_spatial_conversion(
-    source: SpatialConvention | Mapping[str, Any],
-    target: SpatialConvention | Mapping[str, Any],
-    sample_point: Sequence[float] | None = None,
+    source: Union[SpatialConvention, Mapping[str, Any]],
+    target: Union[SpatialConvention, Mapping[str, Any]],
+    sample_point: Optional[Sequence[float]] = None,
 ) -> dict[str, Any]:
     """Plan a source-to-target axis and unit conversion without mutating a scene."""
     source_convention = source if isinstance(source, SpatialConvention) else SpatialConvention.from_dict(source)

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 from typing import Any
+from typing import Optional
 
 from ._install_lifecycle_process import entry_runtime_alive as _entry_runtime_alive
 from ._path_util import to_resolved_path as _to_path
@@ -72,11 +73,11 @@ def default_registry_dir() -> str:
 
 
 def query_runtime_state(
-    registry_dir: Any | None = None,
+    registry_dir: Optional[Any] = None,
     *,
-    dcc_type: str | None = None,
-    role: str | None = None,
-    install_root: Any | None = None,
+    dcc_type: Optional[str] = None,
+    role: Optional[str] = None,
+    install_root: Optional[Any] = None,
     include_dead: bool = True,
 ) -> dict[str, Any]:
     """Read registered DCC runtimes from ``services.json`` using stdlib only."""
@@ -194,7 +195,7 @@ def _normalise_entry(entry: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _path_under(path: Path | None, root: Path | None) -> bool:
+def _path_under(path: Optional[Path], root: Optional[Path]) -> bool:
     if path is None or root is None:
         return False
     try:
@@ -216,13 +217,13 @@ def _first_present(metadata: dict[str, Any], keys: Iterable[str]) -> Any:
     return None
 
 
-def _optional_text(value: Any) -> str | None:
+def _optional_text(value: Any) -> Optional[str]:
     if value in (None, ""):
         return None
     return str(value)
 
 
-def _normalise_dispatch_status(value: Any) -> str | None:
+def _normalise_dispatch_status(value: Any) -> Optional[str]:
     text = _optional_text(value)
     if text is None:
         return None
@@ -240,7 +241,7 @@ def _metadata_bool(value: Any) -> bool:
 
 def _gateway_recovery_driver(
     raw: Any,
-    runtime_mode: str | None,
+    runtime_mode: Optional[str],
     guardian_enabled: bool,
 ) -> str:
     text = _optional_text(raw)
@@ -252,7 +253,7 @@ def _gateway_recovery_driver(
     return GATEWAY_RECOVERY_DRIVER_NONE
 
 
-def _parse_int(value: Any) -> int | None:
+def _parse_int(value: Any) -> Optional[int]:
     try:
         parsed = int(value)
     except (TypeError, ValueError):
@@ -260,7 +261,7 @@ def _parse_int(value: Any) -> int | None:
     return parsed if parsed > 0 else None
 
 
-def _read_registry_entries(registry_dir: Any | None = None) -> list[dict[str, Any]]:
+def _read_registry_entries(registry_dir: Optional[Any] = None) -> list[dict[str, Any]]:
     base = _to_path(registry_dir) or Path(default_registry_dir())
     path = base / REGISTRY_FILE
     if not path.exists():

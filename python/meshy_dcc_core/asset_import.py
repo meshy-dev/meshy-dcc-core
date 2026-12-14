@@ -52,6 +52,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field
 from typing import Any
+from typing import Optional
 
 from meshy_dcc_core.errors import MeshyDccError
 
@@ -187,7 +188,7 @@ class ImportWarning:
 
     code: str
     message: str
-    detail: str | None = None
+    detail: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this warning to a plain dict."""
@@ -233,11 +234,11 @@ class AssetAttribution:
     """
 
     source_url: str
-    license_spdx: str | None = None
-    license_text: str | None = None
-    author: str | None = None
-    title: str | None = None
-    attribution_text: str | None = None
+    license_spdx: Optional[str] = None
+    license_text: Optional[str] = None
+    author: Optional[str] = None
+    title: Optional[str] = None
+    attribution_text: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this attribution to a plain dict."""
@@ -290,8 +291,8 @@ class AssetFileVariant:
     local_path: str
     format: str = AssetFormat.UNKNOWN
     preferred: bool = False
-    mime: str | None = None
-    file_ref: dict[str, Any] | None = None
+    mime: Optional[str] = None
+    file_ref: Optional[dict[str, Any]] = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this variant to a plain dict."""
@@ -339,10 +340,10 @@ class PlacementHint:
 
     """
 
-    translate: list[float] | None = None
-    rotate: list[float] | None = None
-    scale: list[float] | None = None
-    parent_name: str | None = None
+    translate: Optional[list[float]] = None
+    rotate: Optional[list[float]] = None
+    scale: Optional[list[float]] = None
+    parent_name: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this placement hint to a plain dict."""
@@ -411,13 +412,13 @@ class AssetDescriptor:
 
     asset_id: str
     variants: list[AssetFileVariant] = field(default_factory=list)
-    attribution: AssetAttribution | None = None
-    preview: str | None = None
+    attribution: Optional[AssetAttribution] = None
+    preview: Optional[str] = None
     unit_hint: str = UnitHint.UNITLESS
     meters_per_unit: float = 1.0
     up_axis: str = AxisHint.Y
-    scale_hint: float | None = None
-    source_bbox: dict[str, Any] | None = None
+    scale_hint: Optional[float] = None
+    source_bbox: Optional[dict[str, Any]] = None
     tags: list[str] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -535,8 +536,8 @@ class ImportToSceneRequest:
 
     descriptor: AssetDescriptor
     material_mode: str = MaterialMode.AS_AUTHORED
-    placement: PlacementHint | None = None
-    target_collection: str | None = None
+    placement: Optional[PlacementHint] = None
+    target_collection: Optional[str] = None
     skip_existing: bool = False
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -596,7 +597,7 @@ class ImportToSceneResult:
     success: bool
     imported_nodes: list[str] = field(default_factory=list)
     warnings: list[ImportWarning] = field(default_factory=list)
-    error_message: str | None = None
+    error_message: Optional[str] = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:

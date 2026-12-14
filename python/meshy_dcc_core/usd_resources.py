@@ -16,6 +16,7 @@ import json
 from pathlib import Path
 import re
 from typing import Any
+from typing import Optional
 from typing import Union
 
 USD_RESOURCE_SCHEME = "openusd"
@@ -56,9 +57,9 @@ class UsdProjectResource:
     description: str
     kind: str
     mime_type: str = USD_JSON_MIME
-    path: str | None = None
-    content: ResourceContent | None = None
-    file_ref: Mapping[str, Any] | None = None
+    path: Optional[str] = None
+    content: Optional[ResourceContent] = None
+    file_ref: Optional[Mapping[str, Any]] = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def list_entry(self) -> dict[str, str]:
@@ -116,16 +117,16 @@ class UsdProjectResourceProvider:
 def register_usd_project_resources(
     server: Any,
     *,
-    project_root: str | Path,
-    stage: ResourceSpec | None = None,
+    project_root: Union[str, Path],
+    stage: Optional[ResourceSpec] = None,
     layers: Iterable[ResourceSpec] = (),
     assets: Iterable[ResourceSpec] = (),
     materials: Iterable[ResourceSpec] = (),
-    validation: ResourceSpec | None = None,
+    validation: Optional[ResourceSpec] = None,
     snapshots: Iterable[ResourceSpec] = (),
     packages: Iterable[ResourceSpec] = (),
     scheme: str = USD_RESOURCE_SCHEME,
-    project_label: str | None = None,
+    project_label: Optional[str] = None,
 ) -> UsdProjectResourceProvider:
     """Register canonical USD project resources on ``server``.
 
@@ -155,16 +156,16 @@ def register_usd_project_resources(
 
 def build_usd_project_resources(
     *,
-    project_root: str | Path,
-    stage: ResourceSpec | None = None,
+    project_root: Union[str, Path],
+    stage: Optional[ResourceSpec] = None,
     layers: Iterable[ResourceSpec] = (),
     assets: Iterable[ResourceSpec] = (),
     materials: Iterable[ResourceSpec] = (),
-    validation: ResourceSpec | None = None,
+    validation: Optional[ResourceSpec] = None,
     snapshots: Iterable[ResourceSpec] = (),
     packages: Iterable[ResourceSpec] = (),
     scheme: str = USD_RESOURCE_SCHEME,
-    project_label: str | None = None,
+    project_label: Optional[str] = None,
 ) -> list[UsdProjectResource]:
     """Build deterministic USD resource records without registering them."""
     root = Path(project_root)
@@ -212,7 +213,7 @@ def _record_from_spec(
     root: Path,
     scheme: str,
     label: str,
-    uri: str | None = None,
+    uri: Optional[str] = None,
 ) -> UsdProjectResource:
     if isinstance(spec, Mapping):
         raw_path = spec.get("path")
@@ -306,7 +307,7 @@ def _item_uri(scheme: str, kind: str, value: str) -> str:
     return f"{scheme}://{family}/{_slug(value)}"
 
 
-def _mime_for_path(path: Path | None, kind: str) -> str:
+def _mime_for_path(path: Optional[Path], kind: str) -> str:
     if path is None:
         return USD_JSON_MIME
     suffix = path.suffix.lower()
@@ -321,12 +322,12 @@ def _mime_for_path(path: Path | None, kind: str) -> str:
     return USD_JSON_MIME if kind in {"validation", "snapshot"} else "application/octet-stream"
 
 
-def _coerce_path(value: str | Path, root: Path) -> Path:
+def _coerce_path(value: Union[str, Path], root: Path) -> Path:
     path = Path(value)
     return path if path.is_absolute() else root / path
 
 
-def _file_ref(path: Path | None, mime: str, display_name: str) -> dict[str, Any] | None:
+def _file_ref(path: Optional[Path], mime: str, display_name: str) -> Optional[dict[str, Any]]:
     if path is None:
         return None
     resolved = path.resolve()

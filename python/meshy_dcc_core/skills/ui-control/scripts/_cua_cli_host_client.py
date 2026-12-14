@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from typing import Optional
 
 from meshy_dcc_core.cua_cli import CuaCliBridge
 from meshy_dcc_core.cua_cli import CuaCliError
@@ -19,22 +20,22 @@ class UiControlHostClient:
         session_id: str,
         task_grant_id: str,
         dcc_type: str,
-        process_id: int | None,
-        window_handle: int | None,
+        process_id: Optional[int],
+        window_handle: Optional[int],
         allow_raw_input: bool,
         allow_menu_invoke: bool,
-        window_title: str | None = None,
-        bridge: CuaCliBridge | None = None,
+        window_title: Optional[str] = None,
+        bridge: Optional[CuaCliBridge] = None,
     ) -> None:
         self.session_id = session_id
         self.task_grant_id = task_grant_id
         self._bridge = bridge or CuaCliBridge()
         capabilities = getattr(getattr(self._bridge, "contract", None), "capabilities", ())
         self._supports_native_menu_path = "native_menu_path" in capabilities
-        self._window_capability: str | None = None
+        self._window_capability: Optional[str] = None
         self._target: dict[str, Any] = {}
-        self._latest_observation_id: str | None = None
-        self._latest_accessibility_state_id: str | None = None
+        self._latest_observation_id: Optional[str] = None
+        self._latest_accessibility_state_id: Optional[str] = None
         try:
             grant = {
                 "task_grant_id": task_grant_id,

@@ -125,7 +125,10 @@ select = [
     "SIM", # simplification
     "B", # bugbear
 ]
-ignore = ["D203", "D213", "D107", "D105", "D102"]
+# Keep UP007/UP045 disabled: even with `from __future__ import annotations`,
+# CPython 3.9's `typing.get_type_hints()` (used by `derive_schema`) fails on
+# PEP 604 `X | Y` / `X | None` union syntax at runtime.
+ignore = ["D203", "D213", "D107", "D105", "D102", "UP007", "UP045"]
 
 [tool.ruff.lint.isort]
 force-single-line = true

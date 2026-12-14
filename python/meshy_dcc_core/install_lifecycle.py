@@ -16,6 +16,8 @@ import re
 import shutil
 import sys
 from typing import Any
+from typing import Optional
+from typing import Union
 
 from ._install_lifecycle_process import is_windows_lock_error as _is_windows_lock_error
 from ._install_lifecycle_process import terminate_pid as _terminate_pid
@@ -92,12 +94,12 @@ __all__ = [
 _TRUTHY_ENV_TOKENS = frozenset({"1", "true", "yes", "on"})
 
 
-def _flag_enabled(value: str | None) -> bool:
+def _flag_enabled(value: Optional[str]) -> bool:
     """Return whether an environment-style value carries a truthy token."""
     return str(value or "").strip().lower() in _TRUTHY_ENV_TOKENS
 
 
-def _path_under(path: Path | None, root: Path | None) -> bool:
+def _path_under(path: Optional[Path], root: Optional[Path]) -> bool:
     if path is None or root is None:
         return False
     try:
@@ -108,12 +110,12 @@ def _path_under(path: Path | None, root: Path | None) -> bool:
 
 
 def resolve_deployment_layout(
-    cache_root: Any | None = None,
+    cache_root: Optional[Any] = None,
     *,
-    packages: Iterable[str] | None = None,
-    adapter_package: str | None = None,
-    package_roots: dict[str, Any] | None = None,
-    env: dict[str, str] | None = None,
+    packages: Optional[Iterable[str]] = None,
+    adapter_package: Optional[str] = None,
+    package_roots: Optional[dict[str, Any]] = None,
+    env: Optional[dict[str, str]] = None,
 ) -> dict[str, Any]:
     r"""Resolve Rez-style or filesystem package roots without importing ``_core``.
 
@@ -181,12 +183,12 @@ def resolve_deployment_layout(
 
 
 def plan_runtime_updates(
-    runtime_state: dict[str, Any] | list[dict[str, Any]] | None = None,
+    runtime_state: Optional[Union[dict[str, Any], list[dict[str, Any]]]] = None,
     *,
-    registry_dir: Any | None = None,
-    dcc_type: str | None = None,
-    role: str | None = None,
-    target_versions: dict[str, str] | None = None,
+    registry_dir: Optional[Any] = None,
+    dcc_type: Optional[str] = None,
+    role: Optional[str] = None,
+    target_versions: Optional[dict[str, str]] = None,
 ) -> dict[str, Any]:
     """Plan restart actions for mixed-version runtime rows.
 
@@ -250,11 +252,11 @@ def plan_runtime_updates(
 
 
 def stop_runtime_entries(
-    registry_dir: Any | None = None,
+    registry_dir: Optional[Any] = None,
     *,
-    dcc_type: str | None = None,
-    role: str | None = ROLE_PER_DCC_SIDECAR,
-    install_root: Any | None = None,
+    dcc_type: Optional[str] = None,
+    role: Optional[str] = ROLE_PER_DCC_SIDECAR,
+    install_root: Optional[Any] = None,
     timeout_secs: float = 5.0,
     include_host_processes: bool = False,
 ) -> dict[str, Any]:
@@ -410,8 +412,8 @@ def _resolve_package_root(
     package: str,
     explicit_roots: dict[str, Any],
     env: dict[str, str],
-    cache_root: Path | None,
-) -> tuple[Path | None, str]:
+    cache_root: Optional[Path],
+) -> tuple[Optional[Path], str]:
     if package in explicit_roots:
         return _to_path(explicit_roots[package]), "explicit"
     env_var = _package_env_var(package)
@@ -486,7 +488,7 @@ def _target_component(key: str) -> str:
     return "adapter"
 
 
-def _entry_version(entry: dict[str, Any], component: str) -> str | None:
+def _entry_version(entry: dict[str, Any], component: str) -> Optional[str]:
     versions = entry.get("versions") if isinstance(entry.get("versions"), dict) else {}
     value = versions.get(component)
     if value not in (None, ""):
@@ -506,7 +508,7 @@ def _runtime_metadata_version(metadata: dict[str, Any], component: str) -> Any:
     return None
 
 
-def _compare_version(current: str | None, target: str | None) -> str:
+def _compare_version(current: Optional[str], target: Optional[str]) -> str:
     if not target:
         return "unknown"
     if not current:
@@ -553,7 +555,7 @@ def _recommended_update_action(action: str) -> str:
     return "Restart the owning DCC host before using reset or MCP calls against this instance."
 
 
-def _loaded_native_artifacts(root: Path | None) -> list[dict[str, str]]:
+def _loaded_native_artifacts(root: Optional[Path]) -> list[dict[str, str]]:
     loaded = []
     for name, module in list(sys.modules.items()):
         filename = getattr(module, "__file__", None)
@@ -574,7 +576,7 @@ def _is_native_artifact(path: Path) -> bool:
 def _classify_remove_error(
     root: Path,
     exc: OSError,
-    deferred: dict[str, Any] | None = None,
+    deferred: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     locked_path = _exception_path(exc) or root
     if _is_windows_lock_error(exc):
@@ -588,7 +590,7 @@ def _classify_remove_error(
     return _failed("remove_failed", str(exc), root)
 
 
-def _exception_path(exc: OSError) -> Path | None:
+def _exception_path(exc: OSError) -> Optional[Path]:
     for value in (getattr(exc, "filename", None), getattr(exc, "filename2", None)):
         path = _to_path(value)
         if path is not None:
@@ -598,7 +600,7 @@ def _exception_path(exc: OSError) -> Path | None:
 
 def _requires_restart(
     root: Path,
-    locked_path: str | None,
+    locked_path: Optional[str],
     reason: str,
     message: str,
     deferred: dict[str, Any],
@@ -618,7 +620,7 @@ def _requires_restart(
     }
 
 
-def _failed(reason: str, message: str, path: Path | None) -> dict[str, Any]:
+def _failed(reason: str, message: str, path: Optional[Path]) -> dict[str, Any]:
     return {
         "success": False,
         "status": "failed",

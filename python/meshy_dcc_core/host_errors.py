@@ -22,6 +22,7 @@ import threading
 import time
 import traceback
 from typing import Any
+from typing import Optional
 
 from ._version_util import package_version
 from .constants import ENV_DATA_DIR
@@ -60,7 +61,7 @@ def _safe_dcc_name(dcc_name: str) -> str:
     return normalized.strip("._-") or "dcc"
 
 
-def _truncate(value: str | None, limit: int) -> str | None:
+def _truncate(value: Optional[str], limit: int) -> Optional[str]:
     if value is None or len(value) <= limit:
         return value
     return value[:limit] + "...[truncated]"
@@ -73,9 +74,9 @@ def _json_safe(value: Any) -> Any:
 def _write_host_error_event(
     event: dict[str, Any],
     *,
-    log_dir: str | None = None,
+    log_dir: Optional[str] = None,
     enabled: bool = True,
-) -> str | None:
+) -> Optional[str]:
     """Append one Admin-compatible structured line without masking the error."""
     if not enabled:
         return None
@@ -148,7 +149,7 @@ def _safe_format_exception(exc_type: type, exc: BaseException, tb: Any) -> str:
         return traceback_text + summary
 
 
-def _canonical_error_identity(value: str | None) -> str:
+def _canonical_error_identity(value: Optional[str]) -> str:
     identity = str(value or "adapter_startup_failed")
     if len(identity) <= _MAX_FINDING_ERROR_KIND_CHARS:
         return identity
@@ -162,12 +163,12 @@ def record_bootstrap_error(
     dcc_name: str,
     exc: BaseException,
     *,
-    adapter_version: str | None = None,
-    min_core_version: str | None = None,
+    adapter_version: Optional[str] = None,
+    min_core_version: Optional[str] = None,
     phase: str = "bootstrap",
-    log_dir: str | None = None,
-    metadata: dict[str, Any] | None = None,
-) -> str | None:
+    log_dir: Optional[str] = None,
+    metadata: Optional[dict[str, Any]] = None,
+) -> Optional[str]:
     """Persist a startup exception before the MCP server is available.
 
     The exception is not swallowed.  Use :func:`capture_bootstrap_errors` in a
@@ -205,11 +206,11 @@ def record_bootstrap_error(
 def capture_bootstrap_errors(
     dcc_name: str,
     *,
-    adapter_version: str | None = None,
-    min_core_version: str | None = None,
+    adapter_version: Optional[str] = None,
+    min_core_version: Optional[str] = None,
     phase: str = "bootstrap",
-    log_dir: str | None = None,
-    metadata: dict[str, Any] | None = None,
+    log_dir: Optional[str] = None,
+    metadata: Optional[dict[str, Any]] = None,
 ) -> Iterator[None]:
     """Record and re-raise any DCC adapter bootstrap failure."""
     try:
@@ -264,8 +265,8 @@ class _HostErrorCapture:
         *,
         instance_id: str,
         core_version: str,
-        adapter_version: str | None = None,
-        log_dir: str | None = None,
+        adapter_version: Optional[str] = None,
+        log_dir: Optional[str] = None,
         persist_to_file: bool = True,
         output_capture: Any = None,
         session_events: Any = None,
@@ -295,11 +296,11 @@ class _HostErrorCapture:
         self._unraisable_hook: Any = None
 
     @property
-    def output_resource_uri(self) -> str | None:
+    def output_resource_uri(self) -> Optional[str]:
         return getattr(self.output_capture, "resource_uri", None)
 
     @property
-    def events_resource_uri(self) -> str | None:
+    def events_resource_uri(self) -> Optional[str]:
         return getattr(self.session_events, "resource_uri", None)
 
     def install(self) -> None:
@@ -374,8 +375,8 @@ class _HostErrorCapture:
         *,
         source: str,
         phase: str = "runtime",
-        message: str | None = None,
-        metadata: dict[str, Any] | None = None,
+        message: Optional[str] = None,
+        metadata: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         return self.report(
             message or _safe_exception_message(exc_type, exc),
@@ -394,9 +395,9 @@ class _HostErrorCapture:
         source: str = "host",
         stream: str = "stderr",
         phase: str = "runtime",
-        exception_type: str | None = None,
-        traceback_text: str | None = None,
-        metadata: dict[str, Any] | None = None,
+        exception_type: Optional[str] = None,
+        traceback_text: Optional[str] = None,
+        metadata: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         message = _truncate(str(message), _MAX_MESSAGE_CHARS) or "DCC host error"
         traceback_text = _truncate(traceback_text, _MAX_TRACEBACK_CHARS)

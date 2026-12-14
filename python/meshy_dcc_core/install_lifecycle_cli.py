@@ -7,6 +7,7 @@ from collections.abc import Iterable
 import json
 from pathlib import Path
 from typing import Any
+from typing import Optional
 
 from meshy_dcc_core.install_lifecycle import ROLE_PER_DCC_SIDECAR
 from meshy_dcc_core.install_lifecycle import build_sidecar_command
@@ -24,7 +25,7 @@ from meshy_dcc_core.install_lifecycle import wait_for_sidecar_ready
 DEFAULT_SIDECAR_LIVENESS_CHECK_SECS = 1.0
 
 
-def _failed(reason: str, message: str, path: Path | None) -> dict[str, Any]:
+def _failed(reason: str, message: str, path: Optional[Path]) -> dict[str, Any]:
     return {
         "success": False,
         "status": "failed",
@@ -40,7 +41,7 @@ def _print_json(value: dict[str, Any]) -> int:
     return 0 if value.get("success") else 1
 
 
-def _parse_target_versions(values: Iterable[str] | None) -> dict[str, str]:
+def _parse_target_versions(values: Optional[Iterable[str]]) -> dict[str, str]:
     result = {}
     for value in values or []:
         if "=" not in value:
@@ -50,7 +51,7 @@ def _parse_target_versions(values: Iterable[str] | None) -> dict[str, str]:
     return result
 
 
-def main(argv: Iterable[str] | None = None) -> int:
+def main(argv: Optional[Iterable[str]] = None) -> int:
     """Run the ``meshy-dcc-install-lifecycle`` command."""
     parser = argparse.ArgumentParser(description="Import-light Meshy DCC install lifecycle helpers.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -300,7 +301,7 @@ def _sidecar_launch_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-def _parse_probe_args(value: str | None) -> dict[str, Any] | None:
+def _parse_probe_args(value: Optional[str]) -> Optional[dict[str, Any]]:
     if not value:
         return None
     probe_arguments = json.loads(value)

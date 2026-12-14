@@ -14,12 +14,13 @@ import shutil
 import subprocess
 import sys
 from typing import Any
+from typing import Optional
 
 
 class VerificationToolError(Exception):
     """Structured verification tool failure."""
 
-    def __init__(self, message: str, code: str, *, context: dict[str, Any] | None = None) -> None:
+    def __init__(self, message: str, code: str, *, context: Optional[dict[str, Any]] = None) -> None:
         super().__init__(message)
         self.message = message
         self.code = code
@@ -69,7 +70,7 @@ def _parse_cli_value(value: str) -> Any:
         return value
 
 
-def read_params(argv: list[str] | None = None) -> dict[str, Any]:
+def read_params(argv: Optional[list[str]] = None) -> dict[str, Any]:
     """Read tool params from stdin JSON (or ``--key value`` CLI args)."""
     args = list(sys.argv[1:] if argv is None else argv)
     if args:

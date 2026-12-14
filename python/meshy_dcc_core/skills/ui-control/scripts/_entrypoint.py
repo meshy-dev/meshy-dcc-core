@@ -14,6 +14,7 @@ import sys
 import threading
 from typing import Any
 from typing import Callable
+from typing import Optional
 
 from meshy_dcc_core.skill import skill_error
 
@@ -82,7 +83,7 @@ def _load_backend() -> Any:
     return None
 
 
-def _log_token(value: Any, pattern: re.Pattern[str], max_len: int) -> str | None:
+def _log_token(value: Any, pattern: re.Pattern[str], max_len: int) -> Optional[str]:
     if not isinstance(value, str):
         return None
     text = value.strip()
@@ -91,17 +92,17 @@ def _log_token(value: Any, pattern: re.Pattern[str], max_len: int) -> str | None
     return text
 
 
-def _log_error_code(value: Any) -> str | None:
+def _log_error_code(value: Any) -> Optional[str]:
     """Return ``value`` when it is an error code safe to log, else ``None``."""
     return _log_token(value, _LOG_ERROR_CODE_RE, _LOG_ERROR_CODE_MAX_LEN)
 
 
-def _log_identifier(value: Any) -> str | None:
+def _log_identifier(value: Any) -> Optional[str]:
     """Return ``value`` when it is an identifier safe to log, else ``None``."""
     return _log_token(value, _LOG_IDENTIFIER_RE, _LOG_IDENTIFIER_MAX_LEN)
 
 
-def _operation_error(result: dict[str, Any]) -> str | None:
+def _operation_error(result: dict[str, Any]) -> Optional[str]:
     """Return the first error code in ``result`` that is safe to log."""
     error = _log_error_code(result.get("error"))
     context = result.get("context")
@@ -390,7 +391,7 @@ def _record_operation(name: str, params: dict[str, Any], result: dict[str, Any])
         return
 
 
-def _call(name: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+def _call(name: str, params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     # Older standalone servers execute skill scripts as subprocesses and put
     # the complete tool arguments on stdin.  Read them at the shared boundary
     # so every backend receives the same contract; backend-specific readers
@@ -415,7 +416,7 @@ def _call(name: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         )
         _record_operation(name, call_params, result)
         return result
-    func: Callable[[dict[str, Any] | None], dict[str, Any]] | None = getattr(backend, name, None)
+    func: Optional[Callable[[Optional[dict[str, Any]]], dict[str, Any]]] = getattr(backend, name, None)
     if func is None:
         operation = name[:-5] if name.endswith("_tool") else name
         selected_backend = _canonical_backend({})
@@ -436,41 +437,41 @@ def _call(name: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
     return result
 
 
-def snapshot_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
+def snapshot_tool(params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Dispatch ui_control__snapshot to the selected backend."""
     return _call("snapshot_tool", params)
 
 
-def find_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
+def find_tool(params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Dispatch ui_control__find to the selected backend."""
     return _call("find_tool", params)
 
 
-def act_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
+def act_tool(params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Dispatch ui_control__act to the selected backend."""
     return _call("act_tool", params)
 
 
-def recording_start_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
+def recording_start_tool(params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Dispatch ui_control__recording_start to the selected backend."""
     return _call("recording_start_tool", params)
 
 
-def recording_stop_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
+def recording_stop_tool(params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Dispatch ui_control__recording_stop to the selected backend."""
     return _call("recording_stop_tool", params)
 
 
-def recording_state_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
+def recording_state_tool(params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Dispatch ui_control__recording_state to the selected backend."""
     return _call("recording_state_tool", params)
 
 
-def wait_for_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
+def wait_for_tool(params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Dispatch ui_control__wait_for to the selected backend."""
     return _call("wait_for_tool", params)
 
 
-def stop_computer_use_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
+def stop_computer_use_tool(params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Dispatch ui_control__stop_computer_use to the selected backend."""
     return _call("stop_computer_use_tool", params)

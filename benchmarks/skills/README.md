@@ -27,7 +27,7 @@ from `blender-skill-00002`, which the DCC prefix alone can do.
 ## Regenerating
 
 ```bash
-cargo run -p meshy-dcc-skills-bench --bin skills-bench -- regenerate-seeds
+cargo run --manifest-path crates/meshy-dcc-skills-bench/Cargo.toml --bin skills-bench -- regenerate-seeds
 ```
 
 Regenerate whenever skills are added or their frontmatter changes. There is a

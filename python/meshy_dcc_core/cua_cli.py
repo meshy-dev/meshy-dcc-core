@@ -22,6 +22,7 @@ import threading
 import time
 from typing import Any
 from typing import NamedTuple
+from typing import Optional
 
 from meshy_dcc_core.constants import ENV_CUA_BINARY
 from meshy_dcc_core.constants import ENV_MCP_INSTALL_DIR
@@ -66,7 +67,7 @@ class CuaCliContract(NamedTuple):
     parallel_discovery: bool
 
 
-def resolve_cua_command(configured: str | None = None) -> list[str]:
+def resolve_cua_command(configured: Optional[str] = None) -> list[str]:
     """Resolve an explicit binary or a verified local ``dcc-cua`` installation."""
     value = (configured if configured is not None else os.environ.get(CUA_BINARY_ENV, "")).strip()
     if value:
@@ -91,7 +92,7 @@ def resolve_cua_command(configured: str | None = None) -> list[str]:
     return [str(Path(discovered).resolve())]
 
 
-def _resolve_cli_sibling() -> str | None:
+def _resolve_cli_sibling() -> Optional[str]:
     """Prefer the component installed beside the official ``meshy-dcc``."""
     cli = shutil.which("meshy-dcc")
     if not cli:
@@ -132,7 +133,7 @@ def _standard_cua_candidates() -> tuple[Path, ...]:
     return tuple(candidates)
 
 
-def _standalone_cua_versions_dir() -> Path | None:
+def _standalone_cua_versions_dir() -> Optional[Path]:
     """Return the platform data directory used by versioned dcc-cua installs."""
     if os.name == "nt":
         windows_root = os.environ.get("LOCALAPPDATA", "").strip()
@@ -144,7 +145,7 @@ def _standalone_cua_versions_dir() -> Path | None:
     return unix_root / "dcc-cua" / "versions"
 
 
-def _resolve_versioned_cua_install() -> str | None:
+def _resolve_versioned_cua_install() -> Optional[str]:
     versions_dir = _standalone_cua_versions_dir()
     if versions_dir is None or not versions_dir.is_dir():
         return None
@@ -214,11 +215,11 @@ class CuaCliBridge:
 
     def __init__(
         self,
-        command: Sequence[str] | None = None,
+        command: Optional[Sequence[str]] = None,
         *,
         shared_host: bool = True,
-        environment: Mapping[str, str] | None = None,
-        snapshot_transport: str | None = None,
+        environment: Optional[Mapping[str, str]] = None,
+        snapshot_transport: Optional[str] = None,
     ) -> None:
         resolved = list(command) if command is not None else resolve_cua_command()
         self.contract = inspect_cua_contract(resolved)
@@ -232,7 +233,7 @@ class CuaCliBridge:
         if self.snapshot_transport not in self.contract.snapshot_transports:
             raise CuaCliError("protocol_mismatch", "dcc-cua does not support the required snapshot transport.")
         self._output_directory = None
-        self.host_status: dict[str, Any] | None = None
+        self.host_status: Optional[dict[str, Any]] = None
 
         bridge_command = [
             *self.contract.command,
@@ -281,10 +282,10 @@ class CuaCliBridge:
     def call(
         self,
         method: str,
-        params: dict[str, Any] | None = None,
+        params: Optional[dict[str, Any]] = None,
         *,
-        request_id: str | None = None,
-        timeout: float | None = None,
+        request_id: Optional[str] = None,
+        timeout: Optional[float] = None,
     ) -> dict[str, Any]:
         """Send one bounded Host request and return its correlated response."""
         if not isinstance(method, str) or not method:
@@ -466,7 +467,7 @@ def _run_json_command(
     command: Sequence[str],
     timeout: float,
     *,
-    environment: Mapping[str, str] | None = None,
+    environment: Optional[Mapping[str, str]] = None,
 ) -> dict[str, Any]:
     try:
         result = subprocess.run(

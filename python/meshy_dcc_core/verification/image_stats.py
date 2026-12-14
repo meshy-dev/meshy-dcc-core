@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+from typing import Optional
 
 __all__ = [
     "ImageStats",
@@ -201,7 +202,7 @@ def compute_image_stats(
 
 def classify_image_stats(
     stats: ImageStats,
-    thresholds: ImageStatsThresholds | None = None,
+    thresholds: Optional[ImageStatsThresholds] = None,
 ) -> ImageStatsFlags:
     """Classify a frame from its :class:`ImageStats`.
 

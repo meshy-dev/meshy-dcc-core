@@ -12,6 +12,8 @@ from enum import Enum
 import hashlib
 import re
 from typing import Any
+from typing import Optional
+from typing import Union
 
 __all__ = [
     "CaptureReturnMode",
@@ -32,7 +34,7 @@ class CaptureReturnMode(str, Enum):
     BOTH = "both"
 
     @classmethod
-    def parse(cls, value: str | CaptureReturnMode) -> CaptureReturnMode:
+    def parse(cls, value: Union[str, CaptureReturnMode]) -> CaptureReturnMode:
         if isinstance(value, cls):
             return value
         try:
@@ -46,7 +48,7 @@ class CaptureTargetSpec:
     """Explicit capture target, optionally narrowed to a pixel crop."""
 
     kind: str
-    crop_rect: tuple[int, int, int, int] | None = None
+    crop_rect: Optional[tuple[int, int, int, int]] = None
     visible: bool = True
 
     def __post_init__(self) -> None:
@@ -85,7 +87,7 @@ class CaptureTargetSpec:
         return cls("crop", (x, y, width, height))
 
 
-def _target_spec(value: str | CaptureTargetSpec) -> CaptureTargetSpec:
+def _target_spec(value: Union[str, CaptureTargetSpec]) -> CaptureTargetSpec:
     if isinstance(value, CaptureTargetSpec):
         return value
     return CaptureTargetSpec(str(value))
@@ -109,10 +111,10 @@ def build_capture_response(
     height: int,
     format: str,
     backend: str,
-    target: str | CaptureTargetSpec = "active_viewport",
-    return_mode: str | CaptureReturnMode = CaptureReturnMode.ARTIFACT_ONLY,
-    unchanged_if_hash: str | None = None,
-    artifact_uri: str | None = None,
+    target: Union[str, CaptureTargetSpec] = "active_viewport",
+    return_mode: Union[str, CaptureReturnMode] = CaptureReturnMode.ARTIFACT_ONLY,
+    unchanged_if_hash: Optional[str] = None,
+    artifact_uri: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build a deterministic capture response without duplicating pixels.
 

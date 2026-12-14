@@ -22,6 +22,7 @@ import stat
 import time
 from time import monotonic
 from typing import Any
+from typing import Optional
 import urllib.parse
 import urllib.request
 
@@ -163,7 +164,7 @@ def _open(url: str, allowed_hosts: Iterable[str], timeout: float):
     return response
 
 
-def _content_length(response) -> int | None:
+def _content_length(response) -> Optional[int]:
     value = response.headers.get("Content-Length")
     if value is None:
         return None
@@ -174,14 +175,14 @@ def _content_length(response) -> int | None:
     return length if length >= 0 else None
 
 
-def _refuse_if_declared_too_large(response, limit: int, what: str) -> int | None:
+def _refuse_if_declared_too_large(response, limit: int, what: str) -> Optional[int]:
     expected = _content_length(response)
     if expected is not None and expected > limit:
         raise RefusedRequest(f"{what} is {expected} bytes, over the {limit}-byte limit")
     return expected
 
 
-def api(path: str, params: dict[str, Any] | None = None) -> Any:
+def api(path: str, params: Optional[dict[str, Any]] = None) -> Any:
     """GET a Poly Haven API path and return the decoded JSON."""
     url = BASE_URL + path
     if params:
@@ -272,7 +273,7 @@ class _DownloadDirectory:
     def __init__(self, path: Path, stack: contextlib.ExitStack) -> None:
         self.path = path
         self.identity = self._identity()
-        self.fd: int | None = None
+        self.fd: Optional[int] = None
         if {os.rename, os.stat, os.unlink} <= os.supports_dir_fd:
             # Keep a cleanup handle in case the verified directory is moved.
             self.fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -340,7 +341,7 @@ class DownloadBatch:
         self.output_dir = validate_output_dir(output_dir)
         self.overwrite = overwrite
         self._deadline = monotonic() + DOWNLOAD_TIMEOUT_SECS
-        self._entries: list[tuple[str, tuple[str, ...], int | None]] = []
+        self._entries: list[tuple[str, tuple[str, ...], Optional[int]]] = []
         self._names = set()
 
     def add(self, url: str, relative_name: str, declared_size: Any = None) -> None:

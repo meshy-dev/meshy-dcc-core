@@ -31,6 +31,7 @@ import os
 from pathlib import Path
 import tempfile
 from typing import Any
+from typing import Optional
 
 # Import local modules
 from meshy_dcc_core.adapter_contracts import UiActionKind
@@ -75,9 +76,9 @@ class ScenarioStep:
 
     tool: str  # "snapshot", "find", "act", "wait_for"
     params: dict[str, Any] = dataclasses.field(default_factory=dict)
-    expect_success: bool | None = None
-    expect_error_code: str | None = None
-    expect_message_contains: str | None = None
+    expect_success: Optional[bool] = None
+    expect_error_code: Optional[str] = None
+    expect_message_contains: Optional[str] = None
     label: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -159,7 +160,7 @@ class ScenarioRunner:
 
     """
 
-    def __init__(self, session_id: str, state_dir: Path | None = None):
+    def __init__(self, session_id: str, state_dir: Optional[Path] = None):
         self.session_id = session_id
         self._state_dir = state_dir or Path(tempfile.mkdtemp(prefix="meshy-dcc-scenario-"))
         self._state_dir.mkdir(parents=True, exist_ok=True)
@@ -380,7 +381,7 @@ class ReplayTrace:
             "metadata": self.metadata,
         }
 
-    def to_json(self, path: Path | None = None) -> str:
+    def to_json(self, path: Optional[Path] = None) -> str:
         """Serialize to JSON string, optionally writing to *path*."""
         json_str = json.dumps(self.to_dict(), indent=2, sort_keys=True)
         if path is not None:
@@ -421,7 +422,7 @@ class ActionRecorder:
     :class:`ActionReplayer`.
     """
 
-    def __init__(self, session_id: str, state_dir: Path | None = None):
+    def __init__(self, session_id: str, state_dir: Optional[Path] = None):
         self.session_id = session_id
         self._state_dir = state_dir or Path(tempfile.mkdtemp(prefix="meshy-dcc-recorder-"))
         self._state_dir.mkdir(parents=True, exist_ok=True)
@@ -497,7 +498,7 @@ class ActionReplayer:
         assert result["passed"]
     """
 
-    def __init__(self, state_dir: Path | None = None):
+    def __init__(self, state_dir: Optional[Path] = None):
         self._state_dir = state_dir or Path(tempfile.mkdtemp(prefix="meshy-dcc-replayer-"))
         self._state_dir.mkdir(parents=True, exist_ok=True)
         self._orig_state_env = os.environ.get("MESHY_DCC_UI_CONTROL_MOCK_STATE_DIR")

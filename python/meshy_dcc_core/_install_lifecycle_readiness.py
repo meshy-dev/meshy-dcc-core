@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 import time
 from typing import Any
+from typing import Optional
 import urllib.error
 import urllib.request
 import uuid
@@ -20,14 +21,14 @@ RETRYABLE_FAILURE_STAGES = {"host-rpc-connect"}
 
 
 def sidecar_readiness_status(
-    registry_dir: Any | None = None,
+    registry_dir: Optional[Any] = None,
     *,
-    dcc_type: str | None = None,
-    instance_id: str | None = None,
-    host_rpc: str | None = None,
+    dcc_type: Optional[str] = None,
+    instance_id: Optional[str] = None,
+    host_rpc: Optional[str] = None,
     include_dead: bool = True,
-    probe_tool: str | None = None,
-    probe_arguments: dict[str, Any] | None = None,
+    probe_tool: Optional[str] = None,
+    probe_arguments: Optional[dict[str, Any]] = None,
     probe_timeout_secs: float = 3.0,
 ) -> dict[str, Any]:
     """Return a one-shot, import-light sidecar dispatch-readiness verdict."""
@@ -153,15 +154,15 @@ def sidecar_readiness_status(
 
 
 def wait_for_sidecar_ready(
-    registry_dir: Any | None = None,
+    registry_dir: Optional[Any] = None,
     *,
-    dcc_type: str | None = None,
-    instance_id: str | None = None,
-    host_rpc: str | None = None,
+    dcc_type: Optional[str] = None,
+    instance_id: Optional[str] = None,
+    host_rpc: Optional[str] = None,
     timeout_secs: float = 10.0,
     poll_interval_secs: float = 0.25,
-    probe_tool: str | None = None,
-    probe_arguments: dict[str, Any] | None = None,
+    probe_tool: Optional[str] = None,
+    probe_arguments: Optional[dict[str, Any]] = None,
     probe_timeout_secs: float = 3.0,
 ) -> dict[str, Any]:
     """Poll sidecar readiness without importing native core code."""
@@ -218,7 +219,7 @@ def wait_for_sidecar_ready(
 def probe_sidecar_tool(
     mcp_url: str,
     tool_name: str,
-    arguments: dict[str, Any] | None = None,
+    arguments: Optional[dict[str, Any]] = None,
     *,
     timeout_secs: float = 3.0,
 ) -> dict[str, Any]:
@@ -349,7 +350,7 @@ def _is_retryable_unavailable(result: dict[str, Any]) -> bool:
     return str(scheme).lower() in RETRYABLE_HOST_RPC_SCHEMES
 
 
-def _uri_scheme(value: Any) -> str | None:
+def _uri_scheme(value: Any) -> Optional[str]:
     text = str(value or "").strip()
     if "://" not in text:
         return None
@@ -359,10 +360,10 @@ def _uri_scheme(value: Any) -> str | None:
 def _maybe_probe_ready_entry(
     entry: dict[str, Any],
     *,
-    probe_tool: str | None,
-    probe_arguments: dict[str, Any] | None,
+    probe_tool: Optional[str],
+    probe_arguments: Optional[dict[str, Any]],
     probe_timeout_secs: float,
-) -> dict[str, Any] | None:
+) -> Optional[dict[str, Any]]:
     if not probe_tool:
         return None
     return probe_sidecar_tool(
@@ -407,8 +408,8 @@ def _query_runtime_state(*args: Any, **kwargs: Any) -> dict[str, Any]:
 def _filter_sidecar_readiness_entries(
     entries: Iterable[dict[str, Any]],
     *,
-    instance_id: str | None,
-    host_rpc: str | None,
+    instance_id: Optional[str],
+    host_rpc: Optional[str],
 ) -> list[dict[str, Any]]:
     result = []
     instance_selector = str(instance_id).strip() if instance_id else None
@@ -425,9 +426,9 @@ def _filter_sidecar_readiness_entries(
 def _selector_ambiguity(
     entries: list[dict[str, Any]],
     *,
-    instance_id: str | None,
-    host_rpc: str | None,
-) -> dict[str, str] | None:
+    instance_id: Optional[str],
+    host_rpc: Optional[str],
+) -> Optional[dict[str, str]]:
     if len(entries) <= 1:
         return None
     instance_selector = str(instance_id).strip() if instance_id else None

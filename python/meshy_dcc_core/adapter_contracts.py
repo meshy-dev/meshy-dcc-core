@@ -11,6 +11,7 @@ from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import field
 from typing import Any
+from typing import Optional
 
 
 def _drop_none(value: Any) -> Any:
@@ -49,13 +50,13 @@ class DebugSessionDescriptor:
 
     debugger_kind: str
     status: str = DebugSessionStatus.UNAVAILABLE
-    host: str | None = None
-    port: int | None = None
-    runtime: str | None = None
-    process_id: int | None = None
+    host: Optional[str] = None
+    port: Optional[int] = None
+    runtime: Optional[str] = None
+    process_id: Optional[int] = None
     path_mappings: list[DebugPathMapping] = field(default_factory=list)
-    log_uri: str | None = None
-    setup_instructions: str | None = None
+    log_uri: Optional[str] = None
+    setup_instructions: Optional[str] = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -113,7 +114,7 @@ class UiArtifactRef:
     """Small resource/artifact reference included in UI results."""
 
     uri: str
-    mime: str | None = None
+    mime: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return the wire dictionary."""
@@ -126,15 +127,15 @@ class UiControlNode:
 
     id: str
     role: str
-    label: str | None = None
-    text: str | None = None
-    object_name: str | None = None
-    tooltip: str | None = None
+    label: Optional[str] = None
+    text: Optional[str] = None
+    object_name: Optional[str] = None
+    tooltip: Optional[str] = None
     enabled: bool = True
     visible: bool = True
-    bounds: UiBounds | None = None
-    value: str | None = None
-    checked: bool | None = None
+    bounds: Optional[UiBounds] = None
+    value: Optional[str] = None
+    checked: Optional[bool] = None
     children: list[UiControlNode] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -148,8 +149,8 @@ class UiSnapshot:
     """Bounded UI tree snapshot."""
 
     root: UiControlNode
-    session_id: str | None = None
-    focus_id: str | None = None
+    session_id: Optional[str] = None
+    focus_id: Optional[str] = None
     truncated: bool = False
     node_count: int = 1
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -163,11 +164,11 @@ class UiSnapshot:
 class UiFindRequest:
     """Request for locating controls in a bounded UI snapshot/backend."""
 
-    query: str | None = None
-    role: str | None = None
-    label: str | None = None
-    object_name: str | None = None
-    limit: int | None = None
+    query: Optional[str] = None
+    role: Optional[str] = None
+    label: Optional[str] = None
+    object_name: Optional[str] = None
+    limit: Optional[int] = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return the wire dictionary."""
@@ -192,13 +193,13 @@ class UiWaitCondition:
     """Condition that ``ui_control__wait_for`` evaluates inside one tool call."""
 
     kind: str
-    control_id: str | None = None
-    query: str | None = None
-    role: str | None = None
-    label: str | None = None
-    text: str | None = None
-    value: str | None = None
-    checked: bool | None = None
+    control_id: Optional[str] = None
+    query: Optional[str] = None
+    role: Optional[str] = None
+    label: Optional[str] = None
+    text: Optional[str] = None
+    value: Optional[str] = None
+    checked: Optional[bool] = None
     timeout_ms: int = 5000
     interval_ms: int = 100
 
@@ -248,7 +249,7 @@ class UiControlPolicy:
     audit_sensitive_values: bool = False
     scope_denied: bool = False
 
-    def narrowed(self, overrides: dict[str, Any] | None = None) -> UiControlPolicy:
+    def narrowed(self, overrides: Optional[dict[str, Any]] = None) -> UiControlPolicy:
         """Apply request overrides as restrictions; never widen this policy ceiling."""
         raw = overrides if isinstance(overrides, dict) else {}
 
@@ -355,21 +356,21 @@ class UiControlPolicy:
 class UiActionRequest:
     """Request to perform one bounded UI action."""
 
-    control_id: str | None
+    control_id: Optional[str]
     action: str
-    text: str | None = None
-    checked: bool | None = None
-    option: str | None = None
-    x: float | None = None
-    y: float | None = None
-    button: str | None = None
-    scroll_x: int | None = None
-    scroll_y: int | None = None
+    text: Optional[str] = None
+    checked: Optional[bool] = None
+    option: Optional[str] = None
+    x: Optional[float] = None
+    y: Optional[float] = None
+    button: Optional[str] = None
+    scroll_x: Optional[int] = None
+    scroll_y: Optional[int] = None
     path: list[UiPoint] = field(default_factory=list)
     keys: list[str] = field(default_factory=list)
     menu_path: list[str] = field(default_factory=list)
-    snapshot_id: str | None = None
-    duration_ms: int | None = None
+    snapshot_id: Optional[str] = None
+    duration_ms: Optional[int] = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -406,10 +407,10 @@ class UiActionResult:
 
     success: bool
     control_id: str
-    error_code: str | None = None
-    message: str | None = None
-    before_focus_id: str | None = None
-    after_focus_id: str | None = None
+    error_code: Optional[str] = None
+    message: Optional[str] = None
+    before_focus_id: Optional[str] = None
+    after_focus_id: Optional[str] = None
     artifacts: list[UiArtifactRef] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -436,9 +437,9 @@ class UiWaitResult:
     condition: UiWaitCondition
     elapsed_ms: float
     attempts: int
-    snapshot: UiSnapshot | None = None
-    error_code: str | None = None
-    message: str | None = None
+    snapshot: Optional[UiSnapshot] = None
+    error_code: Optional[str] = None
+    message: Optional[str] = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -452,14 +453,14 @@ class UiControlAuditRecord:
 
     action_kind: str
     success: bool
-    target_control_id: str | None = None
-    target_role: str | None = None
-    target_label: str | None = None
-    before_focus_id: str | None = None
-    after_focus_id: str | None = None
-    error_code: str | None = None
-    message: str | None = None
-    session_id: str | None = None
+    target_control_id: Optional[str] = None
+    target_role: Optional[str] = None
+    target_label: Optional[str] = None
+    before_focus_id: Optional[str] = None
+    after_focus_id: Optional[str] = None
+    error_code: Optional[str] = None
+    message: Optional[str] = None
+    session_id: Optional[str] = None
     redacted_fields: list[str] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
 

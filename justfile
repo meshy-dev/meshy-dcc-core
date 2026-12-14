@@ -137,6 +137,10 @@ bench-pipeline:
 bench-skills *ARGS:
     cargo bench --manifest-path crates/meshy-dcc-skills-bench/Cargo.toml {{ARGS}}
 
+# Run the opt-in skills benchmark CLI (e.g. report, regenerate-seeds)
+bench-skills-cli *ARGS:
+    cargo run --release --manifest-path crates/meshy-dcc-skills-bench/Cargo.toml --bin skills-bench -- {{ARGS}}
+
 # Regenerate workspace-hack (run after dependency updates to fix CI)
 hakari-generate:
     cargo hakari generate
