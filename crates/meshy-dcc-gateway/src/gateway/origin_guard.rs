@@ -29,6 +29,7 @@
 //! headers that forbid framing (`gateway::connect`).
 
 use std::net::IpAddr;
+use std::sync::OnceLock;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
@@ -72,12 +73,79 @@ fn is_loopback_name(host: &str) -> bool {
         || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-fn listed(env: &str, value: &str) -> bool {
-    std::env::var(env).is_ok_and(|list| {
-        list.split(',')
-            .map(str::trim)
-            .any(|item| item == "*" || item.eq_ignore_ascii_case(value))
-    })
+/// Parsed comma-separated allowlist from an environment variable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AllowList {
+    allow_all: bool,
+    entries: Vec<String>,
+}
+
+impl AllowList {
+    fn parse(raw: Option<&str>) -> Self {
+        let Some(raw) = raw else {
+            return Self {
+                allow_all: false,
+                entries: Vec::new(),
+            };
+        };
+        let mut allow_all = false;
+        let mut entries = Vec::new();
+        for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if item == "*" {
+                allow_all = true;
+                entries.clear();
+                break;
+            }
+            let normalized = item.to_ascii_lowercase();
+            if !entries.contains(&normalized) {
+                entries.push(normalized);
+            }
+        }
+        Self { allow_all, entries }
+    }
+
+    fn from_env(env: &str) -> Self {
+        Self::parse(std::env::var(env).ok().as_deref())
+    }
+
+    fn contains(&self, value: &str) -> bool {
+        self.allow_all
+            || self
+                .entries
+                .iter()
+                .any(|item| item.eq_ignore_ascii_case(value))
+    }
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn cached_list<'a>(cache: &'a OnceLock<AllowList>, env: &str) -> &'a AllowList {
+    cache.get_or_init(|| AllowList::from_env(env))
+}
+
+fn allowed_hosts_contains(host: &str) -> bool {
+    #[cfg(not(test))]
+    {
+        static ALLOWED_HOSTS: OnceLock<AllowList> = OnceLock::new();
+        cached_list(&ALLOWED_HOSTS, ALLOWED_HOSTS_ENV).contains(host)
+    }
+    #[cfg(test)]
+    {
+        // Unit tests mutate ALLOWED_HOSTS_ENV across cases in one process.
+        AllowList::from_env(ALLOWED_HOSTS_ENV).contains(host)
+    }
+}
+
+fn allowed_origins_contains(origin: &str) -> bool {
+    #[cfg(not(test))]
+    {
+        static ALLOWED_ORIGINS: OnceLock<AllowList> = OnceLock::new();
+        cached_list(&ALLOWED_ORIGINS, ALLOWED_ORIGINS_ENV).contains(origin)
+    }
+    #[cfg(test)]
+    {
+        // Unit tests mutate ALLOWED_ORIGINS_ENV across cases in one process.
+        AllowList::from_env(ALLOWED_ORIGINS_ENV).contains(origin)
+    }
 }
 
 /// Header `name`, if sent: once, as valid text. Sent more than once, or not
@@ -128,7 +196,7 @@ pub fn is_exact_loopback_authority(authority: &str) -> bool {
 /// loopback name, or a host listed in `MESHY_DCC_GATEWAY_ALLOWED_HOSTS`.
 pub fn host_allowed(authority: &str) -> bool {
     let host = host_name(authority);
-    host.parse::<IpAddr>().is_ok() || is_loopback_name(&host) || listed(ALLOWED_HOSTS_ENV, &host)
+    host.parse::<IpAddr>().is_ok() || is_loopback_name(&host) || allowed_hosts_contains(&host)
 }
 
 /// Whether a browser `Origin` may talk to a gateway reached as `host`.
@@ -137,7 +205,7 @@ pub fn host_allowed(authority: &str) -> bool {
 /// `MESHY_DCC_GATEWAY_ALLOWED_ORIGINS`. Arbitrary cross-port loopback origins
 /// (such as `http://localhost:3000` talking to port `19765`) are refused.
 pub fn origin_allowed(origin: &str, host: Option<&str>) -> bool {
-    if listed(ALLOWED_ORIGINS_ENV, origin.trim_end_matches('/')) {
+    if allowed_origins_contains(origin.trim_end_matches('/')) {
         return true;
     }
     let Some(authority) = origin
@@ -507,5 +575,62 @@ mod tests {
             let (status, _) = send(method, uri, &[("host", "127.0.0.1:19765")]).await;
             assert_eq!(status, StatusCode::OK, "CLI {method} {uri}");
         }
+    }
+
+    #[test]
+    fn allow_list_parses_wildcards_and_matches_case_insensitively() {
+        let unset = AllowList::parse(None);
+        assert!(!unset.contains("example.com"));
+        assert!(!unset.contains(""));
+
+        let empty = AllowList::parse(Some(" , , "));
+        assert!(!empty.contains(""));
+        assert!(!empty.contains("example.com"));
+
+        let wildcard = AllowList::parse(Some("alpha.example, *"));
+        assert!(wildcard.allow_all);
+        assert!(wildcard.contains("anything.example"));
+
+        let listed = AllowList::parse(Some("Foo.Example, http://Bar.Example:3000 , foo.example"));
+        assert!(!listed.allow_all);
+        assert_eq!(listed.entries.len(), 2);
+        assert!(listed.contains("foo.example"));
+        assert!(listed.contains("FOO.EXAMPLE"));
+        assert!(listed.contains("http://bar.example:3000"));
+        assert!(listed.contains("HTTP://BAR.EXAMPLE:3000"));
+        assert!(!listed.contains("baz.example"));
+        assert!(!listed.contains("foo.example:8080"));
+    }
+
+    #[test]
+    fn cached_list_caches_in_oncelock_and_ignores_subsequent_env_mutations() {
+        const TEST_ENV: &str = "MESHY_DCC_TEST_ORIGIN_GUARD_ONCELOCK";
+        let cache: OnceLock<AllowList> = OnceLock::new();
+        // SAFETY: TEST_ENV is unique to this test.
+        unsafe {
+            std::env::set_var(TEST_ENV, "alpha.example.test, Beta.Example.Test");
+        }
+        let first = cached_list(&cache, TEST_ENV);
+        assert!(first.contains("alpha.example.test"));
+        assert!(first.contains("beta.example.test"));
+        assert!(!first.contains("gamma.example.test"));
+
+        // Mutating or removing the env var must not change the cached AllowList.
+        // SAFETY: TEST_ENV is unique to this test.
+        unsafe {
+            std::env::set_var(TEST_ENV, "gamma.example.test");
+        }
+        let second = cached_list(&cache, TEST_ENV);
+        assert!(second.contains("alpha.example.test"));
+        assert!(second.contains("beta.example.test"));
+        assert!(!second.contains("gamma.example.test"));
+
+        // SAFETY: TEST_ENV is unique to this test.
+        unsafe {
+            std::env::remove_var(TEST_ENV);
+        }
+        let third = cached_list(&cache, TEST_ENV);
+        assert!(third.contains("alpha.example.test"));
+        assert!(!third.contains("gamma.example.test"));
     }
 }
