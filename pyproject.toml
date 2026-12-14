@@ -29,12 +29,7 @@ classifiers = [
     "Topic :: Multimedia :: Graphics :: 3D Modeling",
 ]
 
-dependencies = [
-    # meshy-dcc-server provides the sidecar gateway daemon binary. It ships
-    # from the same release as meshy-dcc-core, so the two must share
-    # major.minor; the gateway bootstrap warns when they differ.
-    "meshy-dcc-server>=0.3.0,<0.4.0",
-]
+dependencies = []
 
 [project.scripts]
 meshy-dcc-install-lifecycle = "meshy_dcc_core.install_lifecycle_cli:main"
@@ -82,12 +77,6 @@ Changelog = "https://github.com/meshy-dev/meshy-dcc-core/blob/main/CHANGELOG.md"
 [tool.meshy-dcc.vfx-platform]
 year = ["CY2026"]
 host = "core"
-
-[tool.uv]
-# meshy-dcc-server is not on PyPI (the server ships with each release;
-# development uses the cargo-built binaries). Keep it out of uv.lock so the dev
-# and test extras can lock.
-exclude-dependencies = ["meshy-dcc-server"]
 
 [tool.maturin]
 python-source = "python"

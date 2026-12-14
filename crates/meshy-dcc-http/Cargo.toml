@@ -113,6 +113,7 @@ auto-gateway = ["dep:meshy-dcc-gateway"]
 # path does NOT enable this, so the Vite admin bundle stays out of the
 # default wheel.
 admin = ["meshy-dcc-gateway?/admin"]
+meshy-cloud = ["meshy-dcc-gateway?/meshy-cloud"]
 # Forward gateway SQLite persistence (bundled `rusqlite`) when the gateway
 # is present. Opt-in only (issue #2182).
 admin-persist-sqlite = ["meshy-dcc-gateway?/admin-persist-sqlite"]

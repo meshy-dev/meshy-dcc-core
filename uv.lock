@@ -11,9 +11,6 @@ resolution-markers = [
     "python_full_version < '3.10'",
 ]
 
-[manifest]
-excludes = ["meshy-dcc-server"]
-
 [[package]]
 name = "anyio"
 version = "4.14.2"
@@ -1315,7 +1312,6 @@ requires-dist = [
     { name = "jsonschema", marker = "extra == 'test'", specifier = ">=4.18" },
     { name = "maturin", marker = "extra == 'dev'", specifier = ">=1.0" },
     { name = "meshy-dcc-core", extras = ["test"], marker = "extra == 'dev'" },
-    { name = "meshy-dcc-server", specifier = ">=0.3.0,<0.4.0" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.0" },
     { name = "pyside6-essentials", marker = "extra == 'test'", specifier = ">=6.5" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8.3.0" },

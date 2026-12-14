@@ -8,9 +8,11 @@ use axum::http::Method;
 use axum::middleware::{self, Next, from_fn};
 use axum::response::Response;
 use axum::{Router, routing};
+#[cfg(feature = "import")]
 use tower_http::limit::RequestBodyLimitLayer;
 
 use crate::gateway::http_limits::GatewayIngressState;
+use crate::gateway::origin_guard::own_page_only;
 
 use super::super::infra::integrations::{
     handle_admin_integration_test, handle_admin_integration_update, handle_admin_integrations,
@@ -22,11 +24,11 @@ use super::analytics::{
     handle_admin_analytics_timeseries,
 };
 use super::artifacts::handle_admin_artifacts;
+#[cfg(feature = "import")]
 use super::cloud::{
     handle_cloud_auth_login, handle_cloud_auth_logout, handle_cloud_auth_status,
     handle_cloud_library, handle_cloud_resolve_download, handle_pending_imports_confirm,
     handle_pending_imports_dismiss, handle_pending_imports_enqueue, handle_pending_imports_list,
-    own_page_only,
 };
 use super::events::handle_admin_events;
 use super::experiments::{
@@ -81,6 +83,7 @@ async fn track_admin_write(
 }
 
 /// Where the management page's import routes are served.
+#[cfg(feature = "import")]
 const ADMIN_IMPORTS_SURFACE: &str = "/admin/api/imports";
 
 /// Build the admin sub-router.
@@ -167,7 +170,9 @@ pub fn build_admin_router(state: AdminState) -> Router {
         .route(
             "/api/marketplace/update",
             routing::post(handle_marketplace_update),
-        )
+        );
+    #[cfg(feature = "import")]
+    let local_changes = local_changes
         .route(
             "/api/cloud/auth/status",
             routing::get(handle_cloud_auth_status),
@@ -213,7 +218,8 @@ pub fn build_admin_router(state: AdminState) -> Router {
                     state.gateway.ingress.limits().body_max_bytes,
                 ),
             )),
-        )
+        );
+    let local_changes = local_changes
         .route_layer(from_fn(own_page_only))
         .route_layer(axum::middleware::from_fn(local_only));
     Router::new()

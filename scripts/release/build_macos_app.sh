@@ -4,9 +4,9 @@
 #   scripts/release/build_macos_app.sh --bin-dir <dir> [--out-dir dist/installer]
 #       [--sign <identity>] [--notary-profile <keychain profile>]
 #
-# <dir> holds the release meshy-dcc and meshy-dcc-server. The app is an
-# AppleScript applet (packaging/macos/MeshyDCC.applescript) that carries both
-# binaries in Contents/MacOS; see the script for what it does when opened.
+# <dir> holds the release Multi-Call meshy-dcc binary. The app is an
+# AppleScript applet (packaging/macos/MeshyDCC.applescript) that carries
+# meshy-dcc in Contents/MacOS; see the script for what it does when opened.
 #
 # Signing: --sign (or MESHY_DCC_SIGN_IDENTITY) is a "Developer ID Application"
 # identity in the keychain; without one the app is signed ad hoc, which runs
@@ -49,19 +49,15 @@ done
 
 [ "$(uname -s)" = "Darwin" ] || fail "run this on macOS"
 [ -n "$BIN_DIR" ] || fail "--bin-dir is required"
-for bin in meshy-dcc meshy-dcc-server; do
-    [ -x "$BIN_DIR/$bin" ] || fail "$BIN_DIR/$bin is missing or not executable"
-done
+[ -x "$BIN_DIR/meshy-dcc" ] || fail "$BIN_DIR/meshy-dcc is missing or not executable"
 for tool in /usr/bin/osacompile /usr/libexec/PlistBuddy /usr/bin/codesign /usr/bin/hdiutil /usr/bin/ditto; do
     [ -x "$tool" ] || fail "$tool is missing"
 done
 
 VERSION="$("$BIN_DIR/meshy-dcc" --version | awk 'NR == 1 && $1 == "meshy-dcc" { print $2 }')"
 [ -n "$VERSION" ] || fail "could not read the version from $BIN_DIR/meshy-dcc --version"
-for bin in meshy-dcc meshy-dcc-server; do
-    archs="$(/usr/bin/lipo -archs "$BIN_DIR/$bin")"
-    [ "$archs" = "arm64" ] || fail "$bin is built for '$archs'; the app ships arm64"
-done
+archs="$(/usr/bin/lipo -archs "$BIN_DIR/meshy-dcc")"
+[ "$archs" = "arm64" ] || fail "meshy-dcc is built for '$archs'; the app ships arm64"
 
 NOTARIZE=0
 NOTARY_ARGS=()
@@ -112,10 +108,8 @@ rm -f "$CONTENTS/Resources/applet.icns" "$CONTENTS/Resources/Assets.car"
 cp "$ROOT/packaging/macos/AppIcon.icns" "$CONTENTS/Resources/AppIcon.icns"
 /usr/bin/plutil -lint "$PLIST" >/dev/null
 
-for bin in meshy-dcc-server meshy-dcc; do
-    /usr/bin/ditto "$BIN_DIR/$bin" "$CONTENTS/MacOS/$bin"
-    chmod 0755 "$CONTENTS/MacOS/$bin"
-done
+/usr/bin/ditto "$BIN_DIR/meshy-dcc" "$CONTENTS/MacOS/meshy-dcc"
+chmod 0755 "$CONTENTS/MacOS/meshy-dcc"
 
 if [ "$IDENTITY" = "-" ]; then
     echo "Signing ad hoc (no Developer ID identity given)"
@@ -124,10 +118,8 @@ else
     echo "Signing with: $IDENTITY"
     TIMESTAMP=(--timestamp)
 fi
-# Inside out: the nested binaries, then the bundle (which seals them). The
-# binaries keep their identifiers when the app copies them to ~/.local/bin.
-/usr/bin/codesign --force --options runtime "${TIMESTAMP[@]}" --identifier ai.meshy.dcc.server \
-    --sign "$IDENTITY" "$CONTENTS/MacOS/meshy-dcc-server"
+# Inside out: the nested binary, then the bundle (which seals it). The
+# binary keeps its identifier when the app copies it to ~/.local/bin.
 /usr/bin/codesign --force --options runtime "${TIMESTAMP[@]}" --identifier ai.meshy.dcc.cli \
     --sign "$IDENTITY" "$CONTENTS/MacOS/meshy-dcc"
 /usr/bin/codesign --force --options runtime "${TIMESTAMP[@]}" --sign "$IDENTITY" "$APP"

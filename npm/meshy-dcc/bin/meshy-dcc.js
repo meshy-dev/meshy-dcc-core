@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Runs the meshy-dcc binary from the platform package npm installed beside
-// this one. meshy-dcc-server sits next to it, so the CLI finds its gateway.
+// this one. Multi-Call meshy-dcc runs both the CLI and its local gateway.
 "use strict";
 
 const { spawnSync } = require("node:child_process");

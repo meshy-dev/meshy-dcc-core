@@ -309,6 +309,8 @@
   "cloud.signOut": "サインアウト",
   "cloud.awaitingBrowser": "ブラウザでサインインを完了してください。このページは自動更新されます。",
   "cloud.openLoginPage": "サインインページを開く",
+  "cloud.unavailable": "無効",
+  "cloud.unavailableHint": "このビルドには Meshy Cloud のサインインおよびライブラリ同期は含まれていません（meshy-cloud 機能なしでビルドされています）。ローカルファイルのインポートは meshy-dcc import --path から引き続き利用できます。",
   "library.title": "Meshy ライブラリ",
   "library.lead": "Meshy アカウントのモデルや画像を閲覧し、接続中の DCC アプリへ直接送信します。",
   "library.localOnly": "Meshy ライブラリはゲートウェイ実行中のコンピューターのアカウントを使用します。次を実行してください：",

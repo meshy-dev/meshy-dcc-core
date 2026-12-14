@@ -2498,6 +2498,7 @@ dependencies = [
  "meshy-dcc-models",
  "meshy-dcc-ops",
  "meshy-dcc-paths",
+ "meshy-dcc-server",
  "meshy-dcc-sidecar",
  "meshy-dcc-skills",
  "meshy-dcc-transport",
@@ -2613,6 +2614,7 @@ dependencies = [
  "fs4",
  "futures-util",
  "http",
+ "meshy-dcc-models",
  "parking_lot",
  "rand 0.10.1",
  "reqwest 0.13.4",
@@ -3098,6 +3100,7 @@ dependencies = [
 name = "meshy-dcc-models"
 version = "0.3.0"
 dependencies = [
+ "dirs",
  "jsonschema",
  "meshy-dcc-naming",
  "meshy-dcc-pybridge",
@@ -3108,9 +3111,11 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "tempfile",
  "thiserror",
  "uuid",
  "workspace-hack",
+ "zip",
 ]
 
 [[package]]
@@ -3548,6 +3553,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "uuid",
  "windows-sys 0.61.2",
  "workspace-hack",
 ]
@@ -7856,6 +7862,7 @@ dependencies = [
  "num-integer",
  "num-iter",
  "num-traits",
+ "once_cell",
  "percent-encoding",
  "phf 0.11.3",
  "phf_shared 0.11.3",

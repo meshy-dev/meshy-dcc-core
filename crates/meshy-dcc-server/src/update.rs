@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use crate::cli::{SubCmd, UpdateAction};
 
-const SERVER_BINARY_NAME: &str = env!("CARGO_BIN_NAME");
+pub const DEFAULT_SERVER_BINARY_NAME: &str = "meshy-dcc-server";
+pub const MULTICALL_CLI_BINARY_NAME: &str = "meshy-dcc";
 
 /// Whether this launch applies a staged server update first. Every launch
 /// path does, the standalone gateway included, except `update` itself, which
@@ -29,7 +30,11 @@ fn runs_gateway(_command: Option<&SubCmd>) -> bool {
     false
 }
 
-pub(crate) async fn run_update_cmd(gateway_port: u16, action: UpdateAction) -> anyhow::Result<()> {
+pub(crate) async fn run_update_cmd(
+    gateway_port: u16,
+    action: UpdateAction,
+    binary_name: &str,
+) -> anyhow::Result<()> {
     let gateway_url = format!("http://127.0.0.1:{gateway_port}");
 
     match action {
@@ -37,7 +42,7 @@ pub(crate) async fn run_update_cmd(gateway_port: u16, action: UpdateAction) -> a
             binary,
             current_version,
         } => {
-            let binary_name = binary.unwrap_or_else(|| SERVER_BINARY_NAME.to_string());
+            let binary_name = binary.unwrap_or_else(|| binary_name.to_string());
             let current_version = current_version
                 .unwrap_or_else(|| meshy_dcc_updater::meshy_release::PRODUCT_VERSION.to_string());
             let updater =
@@ -45,14 +50,14 @@ pub(crate) async fn run_update_cmd(gateway_port: u16, action: UpdateAction) -> a
             let info = updater.check_update().await?;
             println!("{}", serde_json::to_string_pretty(&info)?);
         }
-        UpdateAction::Apply => stage_server_update(&gateway_url).await?,
+        UpdateAction::Apply => stage_server_update(&gateway_url, binary_name).await?,
     }
     Ok(())
 }
 
-async fn stage_server_update(gateway_url: &str) -> anyhow::Result<()> {
+async fn stage_server_update(gateway_url: &str, binary_name: &str) -> anyhow::Result<()> {
     let updater =
-        meshy_dcc_updater::Updater::new(gateway_url, SERVER_BINARY_NAME, env!("CARGO_PKG_VERSION"));
+        meshy_dcc_updater::Updater::new(gateway_url, binary_name, env!("CARGO_PKG_VERSION"));
     let info = updater.check_update().await?;
     if !info.update_available {
         print_up_to_date(&info)?;
@@ -98,9 +103,28 @@ fn print_staged(
     Ok(())
 }
 
+const RELAUNCH_GUARD_ENV: &str = "MESHY_DCC_UPDATE_JUST_APPLIED";
+
 /// Apply a staged update and report whether the process must re-exec.
-pub(crate) fn apply_staged_update() -> anyhow::Result<bool> {
-    match meshy_dcc_updater::Updater::apply_staged_update(SERVER_BINARY_NAME) {
+pub(crate) fn apply_staged_update(binary_name: &str) -> anyhow::Result<bool> {
+    if std::env::var(RELAUNCH_GUARD_ENV).ok().as_deref() == Some("1") {
+        return Ok(false);
+    }
+    if apply_staged_update_for_slot(binary_name)? {
+        return Ok(true);
+    }
+    // A Multi-Call binary launched through a legacy standalone `meshy-dcc-server`
+    // copy on disk checks `meshy-dcc` first (which covers symlinks to `meshy-dcc`),
+    // then falls back to any update staged specifically for that `meshy-dcc-server`
+    // executable path during a transitional dual-binary upgrade.
+    if binary_name != DEFAULT_SERVER_BINARY_NAME {
+        return apply_staged_update_for_slot(DEFAULT_SERVER_BINARY_NAME);
+    }
+    Ok(false)
+}
+
+fn apply_staged_update_for_slot(binary_name: &str) -> anyhow::Result<bool> {
+    match meshy_dcc_updater::Updater::apply_staged_update(binary_name) {
         Ok(true) => {
             tracing::info!("staged server update applied; restarting into the new executable");
             Ok(true)
@@ -120,7 +144,7 @@ pub(crate) fn apply_staged_update() -> anyhow::Result<bool> {
 /// Run the just-installed executable in place of this process, with the
 /// exact current arguments. Returns only when it could not be started.
 pub(crate) fn restart_after_update() -> anyhow::Result<()> {
-    let error = meshy_dcc_updater::relaunch_current_exe(&[]);
+    let error = meshy_dcc_updater::relaunch_current_exe(&[(RELAUNCH_GUARD_ENV, "1")]);
     anyhow::bail!("could not start the updated server executable: {error}")
 }
 

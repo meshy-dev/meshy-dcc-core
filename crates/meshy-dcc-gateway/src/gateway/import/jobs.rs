@@ -58,30 +58,17 @@ pub(crate) const UNKNOWN_OUTCOME_STAGING: Duration = Duration::from_secs(3600);
 /// How long a job waits for the user to resolve `needs_action`.
 pub(crate) const ACTION_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// How long starting a host and waiting for it to be ready may take.
-pub(crate) const LAUNCH_START_TIMEOUT: Duration = Duration::from_secs(90);
-
-/// How long a started host may take to connect and declare its import.
-pub(crate) const LAUNCH_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(90);
+pub(crate) use meshy_dcc_lifecycle::application::scene_import::{
+    ACCOUNT_TIMEOUT, DOWNLOAD_TIMEOUT, LAUNCH_REGISTRATION_TIMEOUT, LAUNCH_START_TIMEOUT,
+    PREPARE_TIMEOUT,
+};
 
 /// How often a job looks for an instance or its declaration.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// How long redeeming the ticket and downloading the asset may take
-/// together, retries included. Meshy preparing the file does not count.
-pub(crate) const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// How long Meshy may prepare a ticket's file, from its first `preparing`
-/// answer, in all: waits for an account do not count.
-pub(crate) const PREPARE_TIMEOUT: Duration = Duration::from_secs(600);
-
 /// The waits before trying a temporary redeem or download failure again: a
 /// job tries twice more, the redeem and the download together.
 const RETRY_WAITS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(5)];
-
-/// How long a job waits for a usable Meshy account in all, from when it
-/// first waits (see [`AccountClock`]).
-pub(crate) const ACCOUNT_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// How often a job waiting for an account reads the credential file. A new
 /// sign-in is redeemed within two seconds.

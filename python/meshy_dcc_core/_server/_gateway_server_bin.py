@@ -8,17 +8,24 @@ a separate concern and lives here.
 
 from __future__ import annotations
 
-from functools import lru_cache
 import importlib
 import logging
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
+from typing import TYPE_CHECKING
 from typing import Any
+from typing import Optional
+
+if TYPE_CHECKING:
+    _BinaryIdentity = tuple[str, int, int, int, int]
 
 from meshy_dcc_core._version_util import parse_semver as _parse_semver
 from meshy_dcc_core.constants import ENV_CORE_VERSION
+from meshy_dcc_core.constants import ENV_LEAVE_STAGED_UPDATE
 from meshy_dcc_core.constants import ENV_SERVER_BIN
 
 logger = logging.getLogger(__name__)
@@ -29,6 +36,7 @@ logger = logging.getLogger(__name__)
 # per host. One report is enough for an operator to act on.
 _WARN_NOT_ON_PATH = "not-on-path"
 _WARN_UNAVAILABLE = "unavailable"
+_WARN_CLIENT_ONLY = "client-only"
 _WARN_MODULE_BINARY_PATH_UNAVAILABLE = "module-binary-path-unavailable"
 _WARN_MODULE_BINARY_PATH_FAILED = "module-binary-path-failed"
 
@@ -89,9 +97,36 @@ def _server_module_version() -> str:
     return str(getattr(module, "__version__", "") or "")
 
 
-@lru_cache(maxsize=32)
-def _probe_server_version(binary: str) -> str:
-    """Probe a PATH binary once so failed lookups do not slow guardian patrols."""
+_PROBE_CACHE_MAX_ENTRIES = 32
+_PROBE_CACHE_LOCK = threading.Lock()
+_PROBE_CACHE: dict[str, tuple[_BinaryIdentity, tuple[str, bool]]] = {}
+
+
+def _binary_file_identity(binary: str) -> Optional[_BinaryIdentity]:
+    """Return ``(resolved_path, st_dev, st_ino, st_size, st_mtime_ns)`` or ``None``."""
+    try:
+        resolved = Path(binary).resolve(strict=True)
+        stat_result = resolved.stat()
+    except OSError:
+        return None
+    return (
+        str(resolved),
+        stat_result.st_dev,
+        stat_result.st_ino,
+        stat_result.st_size,
+        stat_result.st_mtime_ns,
+    )
+
+
+def _clear_probe_cache() -> None:
+    """Clear the cached binary probe results (used by tests)."""
+    with _PROBE_CACHE_LOCK:
+        _PROBE_CACHE.clear()
+
+
+def _run_server_binary_probe(binary: str) -> tuple[str, bool]:
+    probe_env = dict(os.environ)
+    probe_env[ENV_LEAVE_STAGED_UPDATE] = "1"
     try:
         result = subprocess.run(
             [binary, "--version"],
@@ -100,14 +135,53 @@ def _probe_server_version(binary: str) -> str:
             text=True,
             errors="replace",
             timeout=1,
+            env=probe_env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError):
-        return ""
-    parts = result.stdout.split()
-    if len(parts) == 2 and parts[0] == "meshy-dcc-server":
-        return parts[1]
-    return ""
+        return "", True
+    stdout = result.stdout.strip()
+    is_client_only = "client-only" in stdout.lower()
+    parts = stdout.split()
+    version = parts[1] if len(parts) >= 2 and parts[0] in ("meshy-dcc", "meshy-dcc-server") else ""
+    return version, not is_client_only
+
+
+def _probe_server_binary(binary: str) -> tuple[str, bool]:
+    """Probe a PATH binary for ``(version, server_capable)``, keyed by file identity.
+
+    Sets ``MESHY_DCC_LEAVE_STAGED_UPDATE=1`` so read-only capability checks
+    never apply a staged update. Returns ``(version, False)`` when the binary
+    identifies itself as a ``client-only`` build (without embedded gateway
+    support) so resolution can fall back to ``meshy-dcc-server``.
+
+    Each cached entry binds ``binary`` to ``(resolved_path, st_dev, st_ino,
+    st_size, st_mtime_ns)`` so replacing a ``client-only`` binary in place with
+    a desktop Multi-Call build invalidates the cached result immediately. When
+    ``os.stat`` fails, any stale entry for ``binary`` is evicted and the probe
+    runs uncached.
+    """
+    identity = _binary_file_identity(binary)
+    if identity is None:
+        with _PROBE_CACHE_LOCK:
+            _PROBE_CACHE.pop(binary, None)
+        return _run_server_binary_probe(binary)
+    with _PROBE_CACHE_LOCK:
+        cached = _PROBE_CACHE.get(binary)
+        if cached is not None and cached[0] == identity:
+            return cached[1]
+    result = _run_server_binary_probe(binary)
+    with _PROBE_CACHE_LOCK:
+        if binary not in _PROBE_CACHE and len(_PROBE_CACHE) >= _PROBE_CACHE_MAX_ENTRIES:
+            _PROBE_CACHE.pop(next(iter(_PROBE_CACHE)))
+        _PROBE_CACHE[binary] = (identity, result)
+    return result
+
+
+def _probe_server_version(binary: str) -> str:
+    """Probe a PATH binary once per file identity so guardian patrols stay fast."""
+    version, _server_capable = _probe_server_binary(binary)
+    return version
 
 
 def _warn_on_server_version_drift(server_version: str, source: str) -> None:
@@ -137,15 +211,16 @@ def _warn_on_server_version_drift(server_version: str, source: str) -> None:
 
 
 def _resolve_server_bin() -> str:
-    """Locate the ``meshy-dcc-server`` binary, preferring managed locations.
+    """Locate the Multi-Call ``meshy-dcc`` (or legacy ``meshy-dcc-server``) binary.
 
     Resolution order, deliberately putting the unmanaged lookup last:
 
     1. ``MESHY_DCC_SERVER_BIN`` — explicit operator override.
-    2. ``shutil.which("meshy-dcc-server")`` — the PATH of the current environment.
-       Under a managed (Rez/pip) deployment this is the resolved binary.
-    3. ``meshy_dcc_server.binary_path()`` — a Python import, which can silently
-       hit a copy that is not part of the resolve.
+    2. ``shutil.which("meshy-dcc")`` then ``shutil.which("meshy-dcc-server")``
+       — the PATH of the current environment. Under a managed (Rez/pip)
+       deployment this is the resolved binary.
+    3. ``meshy_dcc_server.binary_path()`` — a legacy Python import, which can
+       silently hit a copy that is not part of the resolve.
 
     Reaching step 3, or finding nothing at all, is logged at WARNING so the gap
     is observable instead of silent. The guardian re-runs this on every patrol
@@ -155,13 +230,25 @@ def _resolve_server_bin() -> str:
     explicit = (os.environ.get(ENV_SERVER_BIN) or "").strip()
     if explicit:
         return explicit
-    found = shutil.which("meshy-dcc-server")
-    if found:
-        _warn_on_server_version_drift(_probe_server_version(found), "PATH")
-        return found
+    cli_found = shutil.which("meshy-dcc")
+    if cli_found:
+        version, server_capable = _probe_server_binary(cli_found)
+        if server_capable:
+            _warn_on_server_version_drift(version, "PATH")
+            return cli_found
+        _warn_once(
+            _WARN_CLIENT_ONLY,
+            "meshy-dcc on PATH (%s) is a client-only build without gateway support; "
+            "falling back to meshy-dcc-server.",
+            cli_found,
+        )
+    server_found = shutil.which("meshy-dcc-server")
+    if server_found:
+        _warn_on_server_version_drift(_probe_server_version(server_found), "PATH")
+        return server_found
     _warn_once(
         _WARN_NOT_ON_PATH,
-        "meshy-dcc-server is not on PATH; falling back to the meshy_dcc_server "
+        "meshy-dcc is not on PATH; falling back to the legacy meshy_dcc_server "
         "Python package, which may resolve to an unmanaged install.",
     )
     from_module = _server_bin_from_module()
@@ -171,10 +258,10 @@ def _resolve_server_bin() -> str:
         return from_module
     _warn_once(
         _WARN_UNAVAILABLE,
-        "meshy-dcc-server binary unavailable; set %s to an explicit path.",
+        "meshy-dcc gateway binary unavailable; set %s to an explicit path.",
         ENV_SERVER_BIN,
     )
-    return "meshy-dcc-server"
+    return "meshy-dcc"
 
 
 def _get_core_version() -> str:

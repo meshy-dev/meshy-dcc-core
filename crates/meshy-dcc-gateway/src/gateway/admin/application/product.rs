@@ -548,12 +548,11 @@ async fn run_in_process_update(s: &AdminState) -> Result<InProcessUpdateOutcome,
     .await
     .map_err(|err| format!("{err:#}"))?;
 
+    let mut server_exe = server_exe;
     if value.get("error").is_none()
-        && let Some(server_exe) = server_exe.as_deref()
+        && let Some(exe) = server_exe.as_deref()
     {
-        let server = match resolve_installed_binary_version(server_exe, &s.gateway.server_version)
-            .await
-        {
+        let server = match resolve_installed_binary_version(exe, &s.gateway.server_version).await {
             Ok(server_version) => {
                 let server_check = crate::gateway::handlers::update_impl::evaluate_manifest_entry(
                     &manifest,
@@ -561,13 +560,18 @@ async fn run_in_process_update(s: &AdminState) -> Result<InProcessUpdateOutcome,
                     &server_version,
                 )
                 .map_err(|(status, body)| manifest_error_to_update_error(status, &body));
-                stage_server_update_from_check(server_check, server_exe).await
+                stage_server_update_from_check(server_check, exe).await
             }
             Err(message) => json!({
                 "status": "failed",
                 "message": message,
             }),
         };
+        if server["status"].as_str() == Some("retired") {
+            // Standalone `meshy-dcc-server` was folded into Multi-Call `meshy-dcc`;
+            // restart the gateway onto `meshy-dcc` instead of the retired binary.
+            server_exe = None;
+        }
         value["server_update"] = server;
     }
 

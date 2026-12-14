@@ -46,10 +46,11 @@ else
     uvx --from 'maturin>=1.0,<2.0' maturin build --profile dist --compression-level 9 --out "$out"
 fi
 
-# Windows also gets meshy-dcc-launcher.exe, which runs the link handler and
-# the startup entry without a console window.
-packages=(-p meshy-dcc -p meshy-dcc-server)
-binaries=(meshy-dcc meshy-dcc-server)
+# Desktop releases ship the single Multi-Call `meshy-dcc` binary (CLI +
+# gateway/server/sidecar). Windows also gets `meshy-dcc-launcher.exe`, which
+# runs the link handler and the startup entry without a console window.
+packages=(-p meshy-dcc)
+binaries=(meshy-dcc)
 if [[ -n "$exe" ]]; then
     packages+=(-p meshy-dcc-launcher)
     binaries+=(meshy-dcc-launcher)

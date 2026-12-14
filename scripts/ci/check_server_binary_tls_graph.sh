@@ -1,35 +1,36 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Keep meshy-dcc-server release binaries free of OpenSSL-linked TLS stacks.
-# The release job builds this crate on ubuntu-latest before packaging the
-# PyPI binary wheel and GitHub Release assets, so this graph must stay aligned
-# with the default Linux binary build.
+# Keep release binaries (Multi-Call meshy-dcc and legacy meshy-dcc-server) free
+# of OpenSSL-linked TLS stacks.
 target="${1:-x86_64-unknown-linux-gnu}"
 
 check_absent() {
-  local dep="$1"
+  local pkg="$1"
+  local dep="$2"
   local output
   output="$(mktemp)"
 
   if cargo tree \
-    -p meshy-dcc-server \
+    -p "$pkg" \
     -e normal \
     --target "$target" \
     -i "$dep" >"$output" 2>&1; then
     cat "$output"
-    echo "::error::$dep is present in the meshy-dcc-server Linux release dependency graph"
+    echo "::error::$dep is present in the $pkg Linux release dependency graph"
     exit 1
   fi
 
   if ! grep -Eq "did not match any packages|nothing to print" "$output"; then
     cat "$output"
-    echo "::error::cargo tree failed unexpectedly while checking $dep"
+    echo "::error::cargo tree failed unexpectedly while checking $dep for $pkg"
     exit 1
   fi
 
-  echo "$dep is absent from the meshy-dcc-server Linux release dependency graph"
+  echo "$dep is absent from the $pkg Linux release dependency graph"
 }
 
-check_absent native-tls
-check_absent openssl-sys
+for pkg in meshy-dcc meshy-dcc-server; do
+  check_absent "$pkg" native-tls
+  check_absent "$pkg" openssl-sys
+done

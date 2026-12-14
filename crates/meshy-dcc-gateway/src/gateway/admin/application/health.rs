@@ -74,6 +74,7 @@ pub async fn handle_admin_health(State(s): State<AdminState>) -> impl IntoRespon
                 "started_by": s.gateway.adapter_dcc,
                 "network_listener": s.remote_listener.map(|addr| addr.to_string()),
                 "auth_enabled": s.gateway.auth.is_enabled(),
+                "cloud_enabled": cfg!(feature = "import"),
                 "idle_timeout_secs": s.gateway.gateway_idle_timeout_secs,
                 "persist": s.gateway.gateway_persist,
             },

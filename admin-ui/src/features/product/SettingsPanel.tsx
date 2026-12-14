@@ -45,10 +45,12 @@ export function SettingsPanel(props: {
   const [reporting, setReporting] = useState(false);
   const [cloudRegion, setCloudRegion] = useState<CloudRegion>('global');
   const [pendingAuthUrl, setPendingAuthUrl] = useState<string | null>(null);
-  const cloudAuth = useCloudAuthStatus(props.local, Boolean(pendingAuthUrl));
+  const cloudKnown = health !== undefined;
+  const cloudEnabled = health?.service?.cloud_enabled ?? true;
+  const cloudAuth = useCloudAuthStatus(props.local && cloudKnown && cloudEnabled, Boolean(pendingAuthUrl));
   const cloudLogin = useCloudLogin();
   const cloudLogout = useCloudLogout();
-  const cloudSignedIn = cloudSessionUsable(cloudAuth.data);
+  const cloudSignedIn = cloudEnabled && cloudSessionUsable(cloudAuth.data);
   const network = health?.service?.network_listener;
 
   if (reporting) return <ReportPanel t={t} local={props.local} onBack={() => setReporting(false)} onDebug={props.onDebug} />;
@@ -86,20 +88,24 @@ export function SettingsPanel(props: {
             <div className="pd-row-text">
               <span>
                 {t('product.cloud.account')}
-                {cloudSignedIn
-                  ? <Tag tone="ok">{t('product.cloud.signedIn')}</Tag>
-                  : <Tag tone="muted">{t('product.cloud.signedOut')}</Tag>}
+                {!cloudEnabled
+                  ? <Tag tone="muted">{t('product.cloud.unavailable')}</Tag>
+                  : cloudSignedIn
+                    ? <Tag tone="ok">{t('product.cloud.signedIn')}</Tag>
+                    : <Tag tone="muted">{t('product.cloud.signedOut')}</Tag>}
                 {cloudSignedIn && cloudAuth.data?.region
                   ? <Tag tone="info">{String(cloudAuth.data.region).toUpperCase()}</Tag>
                   : null}
               </span>
               <span className="pd-note">
-                {cloudSignedIn
-                  ? t('product.cloud.signedInHint', { mcp: cloudAuth.data?.mcp_resource ?? 'mcp.meshy.ai' })
-                  : t('product.cloud.signedOutHint')}
+                {!cloudEnabled
+                  ? t('product.cloud.unavailableHint')
+                  : cloudSignedIn
+                    ? t('product.cloud.signedInHint', { mcp: cloudAuth.data?.mcp_resource ?? 'mcp.meshy.ai' })
+                    : t('product.cloud.signedOutHint')}
               </span>
             </div>
-            {props.local ? (
+            {props.local && cloudEnabled ? (
               cloudSignedIn ? (
                 <button
                   type="button"

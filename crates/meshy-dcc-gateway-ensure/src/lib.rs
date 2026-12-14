@@ -24,6 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::Context;
 use serde::Serialize;
 
+pub mod idle_timeout;
 mod port_holders;
 
 pub use port_holders::listener_pids_on_port;

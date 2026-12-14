@@ -724,13 +724,18 @@ function PendingImportCard(props: {
 export function PendingImportBanner({
   t,
   local,
+  cloudEnabled = true,
+  cloudQueriesEnabled,
   onNavigate,
 }: {
   t: T;
   local: boolean;
+  cloudEnabled?: boolean;
+  cloudQueriesEnabled?: boolean;
   onNavigate: (panel: Panel) => void;
 }) {
-  const pendingQuery = usePendingImportsQuery(local);
+  const queryEnabled = cloudQueriesEnabled ?? cloudEnabled;
+  const pendingQuery = usePendingImportsQuery(local && queryEnabled);
   const highlightedId = readPendingImportIdFromUrl();
   const items = useMemo(() => {
     const raw = pendingQuery.data?.items ?? [];
@@ -738,7 +743,7 @@ export function PendingImportBanner({
     return [...raw].sort((a, b) => (a.id === highlightedId ? -1 : b.id === highlightedId ? 1 : 0));
   }, [pendingQuery.data?.items, highlightedId]);
 
-  if (!local || items.length === 0) return null;
+  if (!local || !cloudEnabled || items.length === 0) return null;
 
   return (
     <div className="pd-pending-stack">

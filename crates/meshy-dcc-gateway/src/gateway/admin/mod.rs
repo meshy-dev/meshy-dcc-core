@@ -86,7 +86,7 @@ pub mod trace;
 mod analytics_tests;
 #[cfg(all(test, feature = "admin"))]
 mod basic_endpoint_tests;
-#[cfg(all(test, feature = "admin"))]
+#[cfg(all(test, feature = "admin", feature = "import"))]
 mod cloud_tests;
 #[cfg(all(test, feature = "admin-persist-sqlite"))]
 mod experiments_tests;

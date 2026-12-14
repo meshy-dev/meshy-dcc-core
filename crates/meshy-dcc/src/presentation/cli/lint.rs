@@ -1,9 +1,12 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+#[cfg(feature = "gateway")]
 use meshy_dcc_http_server::{ExecutionContractReport, probe_skill_execution_contracts};
+#[cfg(feature = "gateway")]
+use meshy_dcc_skills::parse_skill_md;
 use meshy_dcc_skills::validator::IssueSeverity;
-use meshy_dcc_skills::{SkillValidationReport, parse_skill_md, validate_skill_dir};
+use meshy_dcc_skills::{SkillValidationReport, validate_skill_dir};
 use serde_json::Value;
 
 use super::cli_args::LintArgs;
@@ -11,6 +14,22 @@ use super::cli_args::LintArgs;
 pub(crate) struct LintCommandResult {
     pub(crate) value: Value,
     pub(crate) failed: bool,
+}
+
+#[cfg(not(feature = "gateway"))]
+#[derive(Debug, Default, serde::Serialize)]
+struct ExecutionContractReport {
+    checked: usize,
+    issues: Vec<ExecutionContractIssue>,
+}
+
+#[cfg(not(feature = "gateway"))]
+#[derive(Debug, serde::Serialize)]
+struct ExecutionContractIssue {
+    message: String,
+    tool: String,
+    declared: String,
+    observed: String,
 }
 
 pub(crate) fn collect_skill_dirs(
@@ -114,10 +133,13 @@ pub(crate) async fn run_lint_cmd(args: &LintArgs) -> anyhow::Result<LintCommandR
     let mut execution_reports = Vec::with_capacity(skill_dirs.len());
     for skill_dir in &skill_dirs {
         reports.push(validate_skill_dir(skill_dir));
+        #[cfg(feature = "gateway")]
         let execution_report = match parse_skill_md(skill_dir) {
             Some(metadata) => probe_skill_execution_contracts(&metadata).await,
             None => ExecutionContractReport::default(),
         };
+        #[cfg(not(feature = "gateway"))]
+        let execution_report = ExecutionContractReport::default();
         execution_reports.push(execution_report);
     }
     let (errors, warnings) = reports.iter().zip(&execution_reports).fold(

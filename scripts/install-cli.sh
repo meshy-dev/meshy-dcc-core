@@ -227,6 +227,11 @@ calculate_sha256() {
     fi
 }
 
+# manifest_has_binary <binary>: true when the manifest lists this binary entry.
+manifest_has_binary() {
+    grep -Eq "^[[:space:]]*\"$1\"[[:space:]]*:[[:space:]]*\\{" "$MANIFEST_TMP"
+}
+
 # fetch_verified <source> <binary> <output>: download one binary the manifest
 # names and check its version, URL and SHA-256. Returns 1 when the download
 # fails; exits when a check fails.
@@ -258,21 +263,58 @@ fetch_verified() {
     chmod 0755 "$output"
 }
 
-# Both are verified before either replaces an installed file.
+# is_multicall_server_alias <source>: true when the manifest's meshy-dcc-server
+# entry is a transitional compatibility alias pointing at the exact same
+# Multi-Call meshy-dcc asset (same version, URL, and SHA-256).
+is_multicall_server_alias() {
+    source="$1"
+    srv_count="$(grep -Ec "^[[:space:]]*\"meshy-dcc-server\"[[:space:]]*:[[:space:]]*\\{" "$MANIFEST_TMP" || true)"
+    [ "$srv_count" = "1" ] || return 1
+    srv_version="$(manifest_field meshy-dcc-server version)"
+    srv_url="$(manifest_field meshy-dcc-server url)"
+    srv_sha="$(manifest_field meshy-dcc-server sha256 | tr 'A-F' 'a-f')"
+    cli_url="$(release_url "$source" meshy-dcc)"
+    cli_sha="$(manifest_field meshy-dcc sha256 | tr 'A-F' 'a-f')"
+    [ "$srv_version" = "$REQUESTED_VERSION" ] \
+        && [ "$srv_url" = "$cli_url" ] \
+        && [ "$srv_sha" = "$cli_sha" ]
+}
+
+# Verify all listed binaries before replacing any installed file.
+# Releases >= 0.4.0 ship the single Multi-Call `meshy-dcc` binary (either
+# omitting `meshy-dcc-server` or aliasing it to the same `meshy-dcc` asset for
+# legacy 0.3.x upgraders); older releases ship a distinct `meshy-dcc-server`.
 FETCHED=""
+HAS_SERVER=0
 for SOURCE in cdn cdn-cn github; do
+    HAS_SERVER=0
     if download_to "$(fetch_url "$SOURCE" "$(release_url "$SOURCE" meshy-dcc-update-manifest).json")" "$MANIFEST_TMP" \
-        && fetch_verified "$SOURCE" meshy-dcc "$CLI_TMP" \
-        && fetch_verified "$SOURCE" meshy-dcc-server "$SERVER_TMP"; then
-        FETCHED="$SOURCE"
-        break
+        && fetch_verified "$SOURCE" meshy-dcc "$CLI_TMP"; then
+        if manifest_has_binary meshy-dcc-server; then
+            if is_multicall_server_alias "$SOURCE"; then
+                FETCHED="$SOURCE"
+                break
+            elif fetch_verified "$SOURCE" meshy-dcc-server "$SERVER_TMP"; then
+                HAS_SERVER=1
+                FETCHED="$SOURCE"
+                break
+            fi
+        else
+            FETCHED="$SOURCE"
+            break
+        fi
     fi
     printf 'Could not download from %s; trying the next source.\n' "$SOURCE" >&2
 done
 [ -n "$FETCHED" ] || fail "meshy-dcc could not be downloaded from the Meshy CDN (cdn.meshy.ai, cdn.meshy.cn) or GitHub"
-mv -f "$SERVER_TMP" "$INSTALL_DIR/meshy-dcc-server"
+if [ "$HAS_SERVER" = "1" ]; then
+    mv -f "$SERVER_TMP" "$INSTALL_DIR/meshy-dcc-server"
+fi
 TARGET="$INSTALL_DIR/meshy-dcc"
 mv -f "$CLI_TMP" "$TARGET"
+if [ "$HAS_SERVER" = "0" ] && [ -e "$INSTALL_DIR/meshy-dcc-server" ]; then
+    rm -f "$INSTALL_DIR/meshy-dcc-server"
+fi
 printf 'Installed verified meshy-dcc %s to %s\n' "$REQUESTED_VERSION" "$INSTALL_DIR"
 
 echo "Installing the meshy-dcc Skill for the agents on this computer:"

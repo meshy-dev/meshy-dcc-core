@@ -96,10 +96,12 @@ function Get-File([string] $uri, [string] $outFile) {
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 $manifestTmp = Join-Path $InstallDir (".meshy-dcc-manifest-" + [System.Guid]::NewGuid() + ".json")
-$binaries = @("meshy-dcc", "meshy-dcc-server")
-# meshy-dcc-launcher runs link and startup commands without a console window;
-# releases before 0.3.0 have none, so it is installed only when listed.
-$optionalBinaries = @("meshy-dcc-launcher")
+$binaries = @("meshy-dcc")
+# Releases >= 0.4.0 ship the single Multi-Call meshy-dcc binary and omit
+# meshy-dcc-server; meshy-dcc-launcher runs link and startup commands without a
+# console window (releases before 0.3.0 have none). Both are installed only when
+# listed in the release manifest.
+$optionalBinaries = @("meshy-dcc-server", "meshy-dcc-launcher")
 $fetched = @()
 $downloads = @{}
 foreach ($binary in $binaries + $optionalBinaries) {
@@ -118,6 +120,21 @@ function Get-VerifiedBinaries([string] $source) {
     $listed = @($optionalBinaries | Where-Object {
         [regex]::Matches($manifestText, '"' + $_ + '"\s*:').Count -gt 0
     })
+    # Transitional Multi-Call manifests keep a `meshy-dcc-server` entry pointing
+    # at the exact same `meshy-dcc` asset URL and SHA-256 so older 0.3.x
+    # installs can self-update. Skip installing a duplicate file when aliased.
+    if ($listed -contains "meshy-dcc-server" `
+        -and [regex]::Matches($manifestText, '"meshy-dcc-server"\s*:').Count -eq 1 `
+        -and [regex]::Matches($manifestText, '"meshy-dcc"\s*:').Count -eq 1) {
+        $cliEntry = $manifest."meshy-dcc"
+        $srvEntry = $manifest."meshy-dcc-server"
+        $expectedCliUrl = Get-ReleaseUrl $source "meshy-dcc" ".exe"
+        if ([string] $srvEntry.version -eq $requestedVersion `
+            -and [string] $srvEntry.url -ceq $expectedCliUrl `
+            -and [string] $srvEntry.sha256 -ieq [string] $cliEntry.sha256) {
+            $listed = @($listed | Where-Object { $_ -ne "meshy-dcc-server" })
+        }
+    }
     $script:fetched = @($binaries) + $listed
     foreach ($binary in $script:fetched) {
         if ([regex]::Matches($manifestText, '"' + $binary + '"\s*:').Count -ne 1) {
@@ -165,12 +182,24 @@ try {
         throw "meshy-dcc could not be downloaded from the Meshy CDN (cdn.meshy.ai, cdn.meshy.cn) or GitHub"
     }
 
-    foreach ($binary in @("meshy-dcc-server", "meshy-dcc")) {
-        $target = Join-Path $InstallDir "$binary.exe"
-        if (Test-Path -LiteralPath $target) {
-            [System.IO.File]::Replace($downloads[$binary], $target, $null)
+    if ($fetched -contains "meshy-dcc-server") {
+        $serverTarget = Join-Path $InstallDir "meshy-dcc-server.exe"
+        if (Test-Path -LiteralPath $serverTarget) {
+            [System.IO.File]::Replace($downloads["meshy-dcc-server"], $serverTarget, $null)
         } else {
-            [System.IO.File]::Move($downloads[$binary], $target)
+            [System.IO.File]::Move($downloads["meshy-dcc-server"], $serverTarget)
+        }
+    }
+    $target = Join-Path $InstallDir "meshy-dcc.exe"
+    if (Test-Path -LiteralPath $target) {
+        [System.IO.File]::Replace($downloads["meshy-dcc"], $target, $null)
+    } else {
+        [System.IO.File]::Move($downloads["meshy-dcc"], $target)
+    }
+    if (-not ($fetched -contains "meshy-dcc-server")) {
+        $legacyServer = Join-Path $InstallDir "meshy-dcc-server.exe"
+        if (Test-Path -LiteralPath $legacyServer) {
+            Remove-Item -LiteralPath $legacyServer -Force -ErrorAction SilentlyContinue
         }
     }
     # Before `service install`, which registers the launcher when it is there.

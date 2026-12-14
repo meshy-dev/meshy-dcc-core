@@ -101,9 +101,11 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
             // the CLI and the server move to a staged release together, with
             // the next command that acts.
             let leave_env = meshy_dcc_updater::leave_staged::helper_env();
-            if leave_env.is_none() {
-                apply_staged_server_update(&exe);
-            }
+            let applied_server_update = if leave_env.is_none() {
+                apply_staged_server_update(&exe)
+            } else {
+                false
+            };
             let cmd_args = ensure::gateway_command_args(
                 &args.host,
                 args.port,
@@ -122,12 +124,16 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
             if leave_env.is_some() {
                 context.leaves_staged_update = Some(true);
             }
+            let mut spawn_env: Vec<(&str, &str)> = leave_env.as_slice().to_vec();
+            if applied_server_update {
+                spawn_env.push(("MESHY_DCC_UPDATE_JUST_APPLIED", "1"));
+            }
             let launch = ensure::spawn_detached_gateway_with_env(
                 &exe.path,
                 &cmd_args,
                 &args.registry_dir,
                 context,
-                leave_env.as_slice(),
+                &spawn_env,
             )?;
 
             ensure::wait_gateway_ready_with_diagnostics(
@@ -240,13 +246,17 @@ async fn resolve_gateway_bin(args: &EnsureGatewayArgs) -> anyhow::Result<Gateway
 /// but on Windows a 0.2.1 server cannot delete its own old image, reports the
 /// update as failed and keeps running the old version. Best effort: a stage
 /// left here is still the server's to apply.
-fn apply_staged_server_update(exe: &GatewayExecutable) {
+fn apply_staged_server_update(exe: &GatewayExecutable) -> bool {
     let name = gateway_discovery::GATEWAY_BINARY_NAME;
     if exe.update_binary != Some(name) || crate::application::package_manager::detect().is_some() {
-        return;
+        return false;
     }
-    if let Err(error) = meshy_dcc_updater::apply_staged_binary_update_for(name, &exe.path) {
-        eprintln!("warning: could not apply the staged meshy-dcc-server update: {error}");
+    match meshy_dcc_updater::apply_staged_binary_update_for(name, &exe.path) {
+        Ok(applied) => applied,
+        Err(error) => {
+            eprintln!("warning: could not apply the staged meshy-dcc-server update: {error}");
+            false
+        }
     }
 }
 

@@ -27,9 +27,9 @@ def _reset_server_bin_state():
     saved_resolution = gsb._SERVER_BIN_WARNED
     gsb._SERVER_VERSION_DRIFT_WARNED = set()
     gsb._SERVER_BIN_WARNED = set()
-    gsb._probe_server_version.cache_clear()
+    gsb._clear_probe_cache()
     yield
-    gsb._probe_server_version.cache_clear()
+    gsb._clear_probe_cache()
     gsb._SERVER_VERSION_DRIFT_WARNED = saved_drift
     gsb._SERVER_BIN_WARNED = saved_resolution
 
@@ -240,6 +240,94 @@ def test_resolve_server_bin_prefers_explicit_env(monkeypatch, tmp_path):
     assert gg._resolve_server_bin() == str(explicit)
 
 
+def test_resolve_server_bin_skips_client_only_cli_and_falls_back_to_server(
+    monkeypatch, tmp_path, caplog
+):
+    """A client-only ``meshy-dcc`` on PATH must not shadow a working ``meshy-dcc-server``."""
+    client_only = tmp_path / "meshy-dcc"
+    server = tmp_path / "meshy-dcc-server"
+    client_only.write_text("", encoding="utf-8")
+    server.write_text("", encoding="utf-8")
+
+    seen_probe_envs: list[dict[str, str]] = []
+
+    def _fake_which(name: str):
+        if name == "meshy-dcc":
+            return str(client_only)
+        if name == "meshy-dcc-server":
+            return str(server)
+        return None
+
+    def _fake_run(cmd, **kwargs):
+        seen_probe_envs.append(dict(kwargs.get("env") or {}))
+        if cmd[0] == str(client_only):
+            return types.SimpleNamespace(returncode=0, stdout="meshy-dcc 0.4.0 (client-only)\n", stderr="")
+        return types.SimpleNamespace(returncode=0, stdout="meshy-dcc-server 0.4.0\n", stderr="")
+
+    monkeypatch.delenv("MESHY_DCC_SERVER_BIN", raising=False)
+    monkeypatch.setattr(gsb.shutil, "which", _fake_which)
+    monkeypatch.setattr(gsb.subprocess, "run", _fake_run)
+
+    with caplog.at_level(logging.WARNING, logger=gsb.__name__):
+        resolved = gg._resolve_server_bin()
+
+    assert resolved == str(server)
+    assert any("client-only" in record.getMessage() for record in caplog.records)
+    assert all(env.get("MESHY_DCC_LEAVE_STAGED_UPDATE") == "1" for env in seen_probe_envs)
+
+
+def test_resolve_server_bin_invalidates_probe_cache_on_in_place_replacement(
+    monkeypatch, tmp_path
+):
+    """Replacing a client-only ``meshy-dcc`` in place with a desktop build is picked up immediately."""
+    cli_path = tmp_path / "meshy-dcc"
+    server_path = tmp_path / "meshy-dcc-server"
+    cli_path.write_text("client-only-v1", encoding="utf-8")
+    server_path.write_text("legacy-server", encoding="utf-8")
+
+    probe_calls: list[str] = []
+
+    def _fake_which(name: str):
+        if name == "meshy-dcc":
+            return str(cli_path)
+        if name == "meshy-dcc-server":
+            return str(server_path)
+        return None
+
+    def _fake_run(cmd, **_kwargs):
+        probe_calls.append(cmd[0])
+        if cmd[0] == str(cli_path):
+            content = cli_path.read_text(encoding="utf-8")
+            if "client-only" in content:
+                return types.SimpleNamespace(returncode=0, stdout="meshy-dcc 0.4.0 (client-only)\n", stderr="")
+            return types.SimpleNamespace(returncode=0, stdout="meshy-dcc 0.4.0\n", stderr="")
+        return types.SimpleNamespace(returncode=0, stdout="meshy-dcc-server 0.3.0\n", stderr="")
+
+    monkeypatch.delenv("MESHY_DCC_SERVER_BIN", raising=False)
+    monkeypatch.setattr(gsb.shutil, "which", _fake_which)
+    monkeypatch.setattr(gsb.subprocess, "run", _fake_run)
+
+    # First resolution probes both binaries and selects legacy meshy-dcc-server.
+    assert gg._resolve_server_bin() == str(server_path)
+    # Second resolution reuses the file-identity cache without re-probing.
+    assert gg._resolve_server_bin() == str(server_path)
+    assert probe_calls == [str(cli_path), str(server_path)]
+
+    # Replace meshy-dcc in place with the desktop Multi-Call build (new contents + bumped mtime).
+    cli_path.write_text("desktop-multicall-v2-binary-payload", encoding="utf-8")
+    st = cli_path.stat()
+    os.utime(cli_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+    # Resolution immediately invalidates the stale client-only entry and picks the desktop binary.
+    assert gg._resolve_server_bin() == str(cli_path)
+    assert probe_calls == [str(cli_path), str(server_path), str(cli_path)]
+
+    # If os.stat fails later (file removed), the stale cache entry is evicted rather than reused.
+    cli_path.unlink()
+    assert gsb._probe_server_binary(str(cli_path)) == ("", True)
+    assert probe_calls == [str(cli_path), str(server_path), str(cli_path), str(cli_path)]
+
+
 def test_resolve_server_bin_prefers_path_over_python_import(monkeypatch, tmp_path):
     """A binary on PATH wins over any importable ``meshy_dcc_server`` package.
 
@@ -332,7 +420,7 @@ def test_resolve_server_bin_warns_when_nothing_found(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, logger=gsb.__name__):
         resolved = gg._resolve_server_bin()
 
-    assert resolved == "meshy-dcc-server"
+    assert resolved == "meshy-dcc"
     assert any("unavailable" in record.getMessage() for record in caplog.records)
 
 
@@ -399,7 +487,9 @@ def test_resolve_server_bin_ignores_package_version_when_path_supplies_binary(mo
 
 @pytest.mark.parametrize("timed_out", [False, True])
 def test_resolve_server_bin_probes_path_version_once(monkeypatch, tmp_path, caplog, timed_out):
-    binary = str(tmp_path / "meshy-dcc-server")
+    binary_path = tmp_path / "meshy-dcc-server"
+    binary_path.write_text("", encoding="utf-8")
+    binary = str(binary_path)
     probes = []
 
     def probe(cmd, **kwargs):
@@ -1793,7 +1883,10 @@ def test_ensure_gateway_daemon_handles_version_takeover_health(monkeypatch, tmp_
 
 def test_auto_ensure_idle_timeout_matches_the_rust_default():
     """The guardian starts the gateway with the same idle timeout as the Rust hosts."""
-    source = Path(__file__).resolve().parents[1] / "crates/meshy-dcc-gateway/src/gateway/idle_timeout.rs"
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "crates/meshy-dcc-gateway-ensure/src/idle_timeout.rs"
+    )
     match = re.search(r"pub const AUTO_ENSURE_DEFAULT: u64 = (\d+);", source.read_text(encoding="utf-8"))
     assert match is not None
     assert int(match.group(1)) == 300

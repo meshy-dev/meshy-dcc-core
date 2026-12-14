@@ -45,8 +45,14 @@ jobs:
           restore-keys: cargo-${{ runner.os }}-
       - name: Test CLI, shared lifecycle, product ops, job attribution, Meshy sign-in and the Windows launcher
         run: cargo test --no-fail-fast -p meshy-dcc -p meshy-dcc-ops -p meshy-dcc-updater -p meshy-dcc-lifecycle -p meshy-dcc-http-server -p meshy-dcc-job -p meshy-dcc-cloud -p meshy-dcc-launcher -p meshy-dcc-webapp-bridge --features meshy-dcc-job/job-persist-sqlite
-      - name: cargo test -p meshy-dcc-gateway --features admin
-        run: cargo test --no-fail-fast -p meshy-dcc-gateway --features admin
+      - name: cargo test -p meshy-dcc-gateway --features admin,meshy-cloud
+        run: cargo test --no-fail-fast -p meshy-dcc-gateway --features admin,meshy-cloud
+      - name: Verify meshy-dcc client-only and gateway-without-cloud feature pruning
+        run: |
+          cargo test --no-fail-fast -p meshy-dcc --no-default-features --lib --bins
+          cargo test --no-fail-fast -p meshy-dcc --no-default-features --features gateway --lib --bins
+          cargo check -p meshy-dcc --no-default-features --features gateway,meshy-cloud
+          cargo check -p meshy-dcc-gateway --features admin
       - name: Test sidecar, host RPC, catalog, marketplace, attestation and experimental tunnel crates
         run: cargo test --no-fail-fast -p meshy-dcc-sidecar -p meshy-dcc-host-rpc -p meshy-dcc-catalog -p meshy-dcc-marketplace -p meshy-dcc-attestation -p meshy-dcc-tunnel-protocol -p meshy-dcc-tunnel-relay -p meshy-dcc-tunnel-agent
       - name: cargo test -p meshy-dcc-db --all-features
@@ -84,8 +90,14 @@ jobs:
           restore-keys: cargo-${{ runner.os }}-
       - name: Test CLI, shared lifecycle, product ops, job attribution, Meshy sign-in and the Windows launcher
         run: cargo test --no-fail-fast -p meshy-dcc -p meshy-dcc-ops -p meshy-dcc-updater -p meshy-dcc-lifecycle -p meshy-dcc-http-server -p meshy-dcc-job -p meshy-dcc-cloud -p meshy-dcc-launcher -p meshy-dcc-webapp-bridge --features meshy-dcc-job/job-persist-sqlite
-      - name: cargo test -p meshy-dcc-gateway --features admin
-        run: cargo test --no-fail-fast -p meshy-dcc-gateway --features admin
+      - name: cargo test -p meshy-dcc-gateway --features admin,meshy-cloud
+        run: cargo test --no-fail-fast -p meshy-dcc-gateway --features admin,meshy-cloud
+      - name: Verify meshy-dcc client-only and gateway-without-cloud feature pruning
+        run: |
+          cargo test --no-fail-fast -p meshy-dcc --no-default-features --lib --bins
+          cargo test --no-fail-fast -p meshy-dcc --no-default-features --features gateway --lib --bins
+          cargo check -p meshy-dcc --no-default-features --features gateway,meshy-cloud
+          cargo check -p meshy-dcc-gateway --features admin
       - name: Test sidecar, host RPC, catalog, marketplace, attestation and experimental tunnel crates
         run: cargo test --no-fail-fast -p meshy-dcc-sidecar -p meshy-dcc-host-rpc -p meshy-dcc-catalog -p meshy-dcc-marketplace -p meshy-dcc-attestation -p meshy-dcc-tunnel-protocol -p meshy-dcc-tunnel-relay -p meshy-dcc-tunnel-agent
       - name: cargo test -p meshy-dcc-db --all-features
@@ -119,6 +131,22 @@ jobs:
           cargo deny check
           wheel_features="$(python3 -c 'import re; t = open("justfile", encoding="utf-8").read(); opt = re.search(r"^OPT_FEATURES\s*:=\s*\"([^\"]+)\"", t, re.M).group(1); wheel = re.search(r"^WHEEL_FEATURES\s*:=\s*\"([^\"]+)\"\s*\+\s*OPT_FEATURES", t, re.M).group(1); print(wheel + opt)')"
           cargo deny --features "$wheel_features" check
+      - name: Verify meshy-dcc client-only and gateway-only dependency graphs
+        run: |
+          client_tree="$(cargo tree -p meshy-dcc --no-default-features -e normal --prefix none)"
+          for forbidden in meshy-dcc-gateway meshy-dcc-gateway-admin meshy-dcc-sidecar meshy-dcc-server meshy-dcc-webapp-bridge meshy-dcc-cloud meshy-dcc-http meshy-dcc-http-server rusqlite sentry rmcp; do
+            if printf '%s\n' "$client_tree" | grep -Eq "^${forbidden} v"; then
+              echo "::error::$forbidden leaked into meshy-dcc --no-default-features (client-only)"
+              exit 1
+            fi
+          done
+          gateway_tree="$(cargo tree -p meshy-dcc --no-default-features --features gateway -e normal --prefix none)"
+          for forbidden in meshy-dcc-cloud meshy-dcc-webapp-bridge; do
+            if printf '%s\n' "$gateway_tree" | grep -Eq "^${forbidden} v"; then
+              echo "::error::$forbidden leaked into meshy-dcc --no-default-features --features gateway"
+              exit 1
+            fi
+          done
 
   rust-clippy:
     runs-on: ubuntu-latest
@@ -144,7 +172,10 @@ jobs:
           key: cargo-clippy-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: cargo-clippy-${{ runner.os }}-
       - name: cargo clippy --workspace --all-targets -- -D warnings
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p meshy-dcc --no-default-features --lib --bins -- -D warnings
+          cargo clippy -p meshy-dcc --no-default-features --features gateway --lib --bins -- -D warnings
 
   admin-ui:
     runs-on: ubuntu-latest
@@ -354,7 +385,7 @@ jobs:
         shell: bash
         run: |
           mkdir out
-          for bin in meshy-dcc meshy-dcc-server meshy-dcc-launcher; do
+          for bin in meshy-dcc meshy-dcc-launcher; do
             printf 'placeholder\n' > "out/$bin.exe"
           done
           if ! command -v makensis > /dev/null 2>&1; then

@@ -1,18 +1,24 @@
 //! Gateway binary discovery.
 //!
-//! 1. An explicit path from the caller
-//! 2. `meshy-dcc-server` beside the current executable (the installer puts it there)
-//! 3. The current executable, which runs the same gateway as `meshy-dcc gateway`
+//! 1. An explicit path from the caller (`--gateway-bin` / `MESHY_DCC_GATEWAY_BIN`)
+//! 2. In desktop Multi-Call builds (`feature = "gateway"`): the current
+//!    executable (`meshy-dcc`), which runs the gateway directly as
+//!    `meshy-dcc gateway` — never picking up a stale legacy `meshy-dcc-server`
+//!    left beside it during an upgrade.
+//! 3. In `client-only` builds (without `feature = "gateway"`): a sibling
+//!    `meshy-dcc-server` beside the current executable if present, else a
+//!    structured refusal explaining this is a `client-only` build.
 //!
 //! Nothing is downloaded: a binary fetched at run time and executed without
 //! verification is not worth the start-up it saves.
 
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "gateway")]
 use anyhow::Context;
 use serde::Serialize;
 
-/// Gateway binary filename, platform-aware.
+/// Legacy standalone gateway binary filename, platform-aware.
 pub(crate) const GATEWAY_BINARY_NAME: &str = "meshy-dcc-server";
 
 #[cfg(windows)]
@@ -20,10 +26,9 @@ const GATEWAY_BINARY_NAME_WITH_EXT: &str = "meshy-dcc-server.exe";
 #[cfg(not(windows))]
 const GATEWAY_BINARY_NAME_WITH_EXT: &str = GATEWAY_BINARY_NAME;
 
-/// Resolve the gateway binary: the explicit path, then `meshy-dcc-server`
-/// beside the CLI, then the CLI itself.
-///
-/// Returns an error only when the explicit path is missing.
+/// Resolve the gateway binary: the explicit path, then in Multi-Call builds
+/// the current `meshy-dcc` executable, or in `client-only` builds a sibling
+/// `meshy-dcc-server` if one exists.
 pub async fn resolve_gateway_bin(gateway_bin: Option<&PathBuf>) -> anyhow::Result<PathBuf> {
     // Layer 0: Explicit path provided by caller
     if let Some(explicit) = gateway_bin {
@@ -33,14 +38,33 @@ pub async fn resolve_gateway_bin(gateway_bin: Option<&PathBuf>) -> anyhow::Resul
         anyhow::bail!("explicit gateway binary not found: {}", explicit.display());
     }
 
-    // Layer 1: Same-directory lookup
-    if let Some(found) = find_in_same_dir() {
-        return Ok(found);
+    // Layer 1 (Multi-Call desktop build): run the embedded gateway from this
+    // executable directly, avoiding any stale legacy `meshy-dcc-server` left
+    // on disk from an older 0.3.x installation.
+    #[cfg(feature = "gateway")]
+    {
+        crate::application::current_exe::current_exe()
+            .context("resolving current executable for embedded Multi-Call gateway")
     }
 
-    // Layer 2: Sub-command fallback (current executable, symlink resolved)
-    crate::application::current_exe::current_exe()
-        .context("resolving current executable for sub-command fallback")
+    // Layer 1 (`client-only` build): allow a sibling `meshy-dcc-server` if
+    // present, otherwise refuse cleanly with instructions to connect remotely
+    // or install the desktop Multi-Call build.
+    #[cfg(not(feature = "gateway"))]
+    {
+        if let Some(found) = find_in_same_dir() {
+            return Ok(found);
+        }
+        Err(crate::domain::refusal::Refusal::new(
+            crate::domain::refusal::RefusalKind::Unavailable,
+            "feature_disabled",
+            "cannot auto-start a local gateway from a client-only meshy-dcc build \
+             (compiled without the `gateway` feature); pass --base-url to connect to \
+             an existing gateway, pass --auto-gateway-bin <path>, or install the \
+             desktop Multi-Call build",
+        )
+        .into())
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -81,17 +105,35 @@ pub fn diagnose_gateway_bin(gateway_bin: Option<&PathBuf>) -> GatewayBinaryDiagn
         };
     }
 
-    if let Some(found) = find_in_same_dir() {
-        return binary_diagnostic("ok", "same_dir", Some(found), None);
+    #[cfg(feature = "gateway")]
+    {
+        // Multi-Call desktop build: the CLI runs the gateway itself.
+        binary_diagnostic(
+            "ok",
+            "cli",
+            crate::application::current_exe::current_exe().ok(),
+            None,
+        )
     }
 
-    // The CLI runs the gateway itself.
-    binary_diagnostic(
-        "ok",
-        "cli",
-        crate::application::current_exe::current_exe().ok(),
-        None,
-    )
+    #[cfg(not(feature = "gateway"))]
+    {
+        if let Some(found) = find_in_same_dir() {
+            return binary_diagnostic("ok", "same_dir", Some(found), None);
+        }
+        GatewayBinaryDiagnostic {
+            status: "unavailable",
+            source: "client_only",
+            path: None,
+            configured_path: None,
+            version: None,
+            error: Some(
+                "client-only build (compiled without the `gateway` feature); \
+                 pass --base-url to connect to an existing gateway"
+                    .to_string(),
+            ),
+        }
+    }
 }
 
 fn binary_diagnostic(

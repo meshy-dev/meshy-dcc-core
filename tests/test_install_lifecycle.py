@@ -2024,3 +2024,58 @@ def test_plan_runtime_updates_marks_host_only_runtime_manual() -> None:
 
     assert plan["plans"][0]["action"] == "manual_restart_required"
     assert plan["plans"][0]["restart_scope"] == "host-process"
+
+
+def test_sidecar_resolver_skips_client_only_cli_and_falls_back_to_server(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A client-only ``meshy-dcc`` on PATH must not shadow a working ``meshy-dcc-server``."""
+    from meshy_dcc_core import _install_lifecycle_sidecar as sidecar_mod
+
+    client_only = tmp_path / "meshy-dcc"
+    server = tmp_path / "meshy-dcc-server"
+    client_only.write_text("", encoding="utf-8")
+    server.write_text("", encoding="utf-8")
+
+    probe_envs: list[dict[str, str]] = []
+
+    def _fake_which(name: str, path: str | None = None) -> str | None:
+        if name == "meshy-dcc":
+            return str(client_only)
+        if name == "meshy-dcc-server":
+            return str(server)
+        return None
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        env = kwargs.get("env")
+        if isinstance(env, dict):
+            probe_envs.append(dict(env))
+        if cmd[0] == str(client_only):
+            return subprocess.CompletedProcess(cmd, 0, "meshy-dcc 0.4.0 (client-only)\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "meshy-dcc-server 0.4.0\n", "")
+
+    monkeypatch.setattr(sidecar_mod.shutil, "which", _fake_which)
+    monkeypatch.setattr(sidecar_mod.subprocess, "run", _fake_run)
+
+    contract = sidecar_mod.build_sidecar_command(
+        dcc_type="maya",
+        host_rpc="commandport://127.0.0.1:7001",
+        watch_pid=1234,
+        registry_dir=tmp_path / "registry",
+        env={"PATH": str(tmp_path)},
+    )
+    assert contract["success"] is True
+    assert contract["command"][0] == str(server)
+    assert contract["server_binary"]["command"] == str(server)
+    assert all(env.get("MESHY_DCC_LEAVE_STAGED_UPDATE") == "1" for env in probe_envs)
+
+    # Explicit server_bin override still wins verbatim.
+    explicit = sidecar_mod.build_sidecar_command(
+        dcc_type="maya",
+        host_rpc="commandport://127.0.0.1:7001",
+        watch_pid=1234,
+        registry_dir=tmp_path / "registry",
+        server_bin=str(client_only),
+        env={"PATH": str(tmp_path)},
+    )
+    assert explicit["command"][0] == str(client_only)

@@ -19,21 +19,23 @@ anyhow.workspace = true
 base64.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 meshy-dcc-catalog.workspace = true
-meshy-dcc-cloud.workspace = true
+meshy-dcc-cloud = { workspace = true, optional = true }
 meshy-dcc-attestation.workspace = true
-meshy-dcc-gateway.workspace = true
+meshy-dcc-gateway = { workspace = true, optional = true }
 meshy-dcc-gateway-ensure.workspace = true
 meshy-dcc-webapp-bridge = { workspace = true, optional = true }
 meshy-dcc-paths.workspace = true
 meshy-dcc-jsonrpc.workspace = true
-meshy-dcc-logging.workspace = true
-meshy-dcc-http-server.workspace = true
-# Keep the path override: Cargo cannot override inherited workspace default features.
-meshy-dcc-sidecar = { path = "../meshy-dcc-sidecar", default-features = false, features = ["gateway-daemon", "admin"] }
+meshy-dcc-logging = { workspace = true, optional = true }
+meshy-dcc-http-server = { workspace = true, optional = true }
+# Keep path overrides where default features are intentionally disabled:
+# Cargo cannot override inherited workspace `default-features`.
+meshy-dcc-sidecar = { path = "../meshy-dcc-sidecar", default-features = false, optional = true }
+meshy-dcc-server = { path = "../meshy-dcc-server", default-features = false, optional = true }
 meshy-dcc-transport.workspace = true
 meshy-dcc-updater.workspace = true
 meshy-dcc-marketplace.workspace = true
-meshy-dcc-models.workspace = true
+meshy-dcc-models = { workspace = true, features = ["asset-staging"] }
 meshy-dcc-skills.workspace = true
 dirs.workspace = true
 flate2 = "1"
@@ -55,10 +57,40 @@ workspace-hack = { version = "0.1", path = "../workspace-hack" }
 zip = { version = "9.5", default-features = false, features = ["deflate-flate2"] }
 
 [features]
-default = ["webapp-import"]
+default = ["gateway", "webapp-import", "meshy-cloud"]
+# Embedded Multi-Call gateway, per-DCC server, sidecar, translate, and capture runtime.
+gateway = [
+    "dep:meshy-dcc-gateway",
+    "meshy-dcc-gateway/admin",
+    "meshy-dcc-gateway/admin-persist-sqlite",
+    "dep:meshy-dcc-sidecar",
+    "meshy-dcc-sidecar/gateway-auto",
+    "meshy-dcc-sidecar/gateway-daemon",
+    "meshy-dcc-sidecar/admin",
+    "dep:meshy-dcc-http-server",
+    "dep:meshy-dcc-logging",
+    "dep:meshy-dcc-server",
+    "meshy-dcc-server/server",
+    "meshy-dcc-server/gateway-auto",
+    "meshy-dcc-server/gateway-daemon",
+    "meshy-dcc-server/admin",
+    "meshy-dcc-server/sentry",
+]
+# First-party Meshy Cloud OAuth 2.1, Hosted MCP, and Send To import surface.
+meshy-cloud = [
+    "dep:meshy-dcc-cloud",
+    "meshy-dcc-gateway?/meshy-cloud",
+    "meshy-dcc-sidecar?/meshy-cloud",
+    "meshy-dcc-server?/meshy-cloud",
+]
 # Serve the Meshy website's Send To entry point (`/webapp/v1`) on the
 # gateways this CLI runs.
-webapp-import = ["dep:meshy-dcc-webapp-bridge"]
+webapp-import = [
+    "gateway",
+    "meshy-cloud",
+    "dep:meshy-dcc-webapp-bridge",
+    "meshy-dcc-server?/webapp-import",
+]
 
 [dev-dependencies]
 axum = { workspace = true, features = ["http1", "tokio"] }

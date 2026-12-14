@@ -1,28 +1,35 @@
 //! Cloud-assisted and local asset import execution (`meshy-dcc import` and
 //! `meshy-dcc handle-url`).
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "meshy-cloud")]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, anyhow};
-use meshy_dcc_cloud::import_params::{
-    SceneImport, SceneImportRefusal, SceneImportRequest, parse_scene_import, scene_import_value,
-};
+#[cfg(feature = "meshy-cloud")]
 use meshy_dcc_cloud::{
     AuthManager, CloudProfile, HostedMcpClient, Region, TokenStore, dcc_type_to_consumer,
     validate_meshy_cdn_url,
 };
-use meshy_dcc_gateway::gateway::import::{
+use meshy_dcc_lifecycle::application::scene_import::{
     ACCOUNT_WAIT_LIMIT, ImportOutcome, JOB_LIMIT_WITHOUT_PREPARING, PREPARE_LIMIT,
     connector_install_command, parse_import_result,
 };
+use meshy_dcc_models::asset_staging::{
+    DEFAULT_MAX_ASSET_BYTES, default_staging_root, sibling_texture_files, stage_local_archive,
+};
+use meshy_dcc_models::import_params::{
+    SceneImport, SceneImportRefusal, SceneImportRequest, parse_scene_import, scene_import_value,
+};
+use meshy_dcc_models::textures::{loose_local_texture_channels, meshy_texture_channels};
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
 use crate::application::control_plane::DccControlPlane;
+#[cfg(not(feature = "meshy-cloud"))]
+use crate::application::handle_url::Region;
 use crate::domain::refusal::{Refusal, RefusalKind};
 use crate::domain::rest::LoadSkillRequest;
 
@@ -117,12 +124,47 @@ struct ResolvedInstance {
     capabilities: Option<Value>,
 }
 
+#[cfg(not(feature = "meshy-cloud"))]
+pub(crate) fn cloud_url_import_disabled() -> anyhow::Error {
+    Refusal::new(
+        RefusalKind::Unavailable,
+        "feature_disabled",
+        "cloud URL imports (`meshy-dcc import --url`) require the `meshy-cloud` feature; \
+         use `--path <local-file-or-zip>` in builds without `meshy-cloud`",
+    )
+    .into()
+}
+
+#[cfg(not(feature = "meshy-cloud"))]
+pub(crate) fn cloud_task_import_disabled() -> anyhow::Error {
+    Refusal::new(
+        RefusalKind::Unavailable,
+        "feature_disabled",
+        "cloud task imports (`meshy-dcc import --task-id`) require the `meshy-cloud` feature; \
+         use `--path <local-file-or-zip>` in builds without `meshy-cloud`",
+    )
+    .into()
+}
+
 /// Execute `meshy-dcc import`.
 pub async fn run_cli_import(
     base_url: &str,
     control: &DccControlPlane,
     req: CliImportRequest,
 ) -> anyhow::Result<Value> {
+    #[cfg(not(feature = "meshy-cloud"))]
+    match &req.source {
+        ImportSource::Url { .. } => {
+            let _ = (base_url, control);
+            return Err(cloud_url_import_disabled());
+        }
+        ImportSource::TaskId { .. } => {
+            let _ = (base_url, control);
+            return Err(cloud_task_import_disabled());
+        }
+        ImportSource::Path { .. } => {}
+    }
+
     let instance = resolve_live_instance(control, &req.instance_id).await?;
 
     match req.source {
@@ -138,56 +180,80 @@ pub async fn run_cli_import(
             .await
         }
         ImportSource::Url { url, format } => {
-            let validated = validate_meshy_cdn_url(&url).map_err(|err| {
-                Refusal::new(
-                    RefusalKind::InvalidInput,
-                    "disallowed_url",
-                    format!("import URL rejected: {err}"),
-                )
-            })?;
-            let resolved_format = url_import_format(format, validated.path())?;
+            #[cfg(not(feature = "meshy-cloud"))]
+            {
+                let _ = (base_url, url, format, req.name, req.conflict_policy);
+                Err(cloud_url_import_disabled())
+            }
+            #[cfg(feature = "meshy-cloud")]
+            {
+                let validated = validate_meshy_cdn_url(&url).map_err(|err| {
+                    Refusal::new(
+                        RefusalKind::InvalidInput,
+                        "disallowed_url",
+                        format!("import URL rejected: {err}"),
+                    )
+                })?;
+                let resolved_format = url_import_format(format, validated.path())?;
 
-            submit_and_poll_gateway_import(
-                base_url,
-                GatewayImportRequest {
-                    request_id: uuid::Uuid::new_v4().to_string(),
-                    dcc_type: instance.dcc_type,
-                    instance_id: Some(instance.instance_id),
-                    source: GatewayImportSource::Url {
-                        url: validated.to_string(),
-                        format: resolved_format,
+                submit_and_poll_gateway_import(
+                    base_url,
+                    GatewayImportRequest {
+                        request_id: uuid::Uuid::new_v4().to_string(),
+                        dcc_type: instance.dcc_type,
+                        instance_id: Some(instance.instance_id),
+                        source: GatewayImportSource::Url {
+                            url: validated.to_string(),
+                            format: resolved_format,
+                        },
+                        name: req.name,
+                        conflict_policy: Some(req.conflict_policy),
                     },
-                    name: req.name,
-                    conflict_policy: Some(req.conflict_policy),
-                },
-            )
-            .await
+                )
+                .await
+            }
         }
         ImportSource::TaskId { task_id, format } => {
-            let signed_url =
-                resolve_task_download_url(&task_id, &format, &instance.dcc_type, req.region)
-                    .await?;
+            #[cfg(not(feature = "meshy-cloud"))]
+            {
+                let _ = (
+                    base_url,
+                    task_id,
+                    format,
+                    req.name,
+                    req.conflict_policy,
+                    req.region,
+                );
+                Err(cloud_task_import_disabled())
+            }
+            #[cfg(feature = "meshy-cloud")]
+            {
+                let signed_url =
+                    resolve_task_download_url(&task_id, &format, &instance.dcc_type, req.region)
+                        .await?;
 
-            submit_and_poll_gateway_import(
-                base_url,
-                GatewayImportRequest {
-                    request_id: uuid::Uuid::new_v4().to_string(),
-                    dcc_type: instance.dcc_type,
-                    instance_id: Some(instance.instance_id),
-                    source: GatewayImportSource::Url {
-                        url: signed_url,
-                        format,
+                submit_and_poll_gateway_import(
+                    base_url,
+                    GatewayImportRequest {
+                        request_id: uuid::Uuid::new_v4().to_string(),
+                        dcc_type: instance.dcc_type,
+                        instance_id: Some(instance.instance_id),
+                        source: GatewayImportSource::Url {
+                            url: signed_url,
+                            format,
+                        },
+                        name: req.name,
+                        conflict_policy: Some(req.conflict_policy),
                     },
-                    name: req.name,
-                    conflict_policy: Some(req.conflict_policy),
-                },
-            )
-            .await
+                )
+                .await
+            }
         }
     }
 }
 
 /// Resolve a signed Meshy CDN URL via Hosted MCP `download_model`.
+#[cfg(feature = "meshy-cloud")]
 pub async fn resolve_task_download_url(
     task_id: &str,
     format: &str,
@@ -642,17 +708,77 @@ async fn import_local_path(
     let canonical = std::fs::canonicalize(path)
         .with_context(|| format!("canonicalizing local asset path {}", path.display()))?;
     let declared = declared_scene_import(instance)?;
-    let format = format
-        .map(|f| f.trim().to_ascii_lowercase())
-        .or_else(|| infer_format_from_path(&canonical))
-        .ok_or_else(|| {
+    let is_zip = canonical
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+
+    let (staged_dir, local_path, format, textures) = if is_zip {
+        let requested_format = format
+            .map(|f| f.trim().to_ascii_lowercase())
+            .filter(|f| !f.is_empty())
+            .ok_or_else(|| {
+                Refusal::new(
+                    RefusalKind::InvalidInput,
+                    "missing_format",
+                    "local .zip archives require --format <glb|fbx|obj|...>",
+                )
+            })?;
+        if !declared.formats.contains(&requested_format) {
+            return Err(Refusal::new(
+                RefusalKind::InvalidInput,
+                "unsupported_format",
+                format!(
+                    "{} imports {}, not {requested_format}",
+                    instance.dcc_type,
+                    declared.formats.join(", ")
+                ),
+            )
+            .with_details(json!({"supported_formats": declared.formats}))
+            .into());
+        }
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let staged = stage_local_archive(
+            &canonical,
+            &default_staging_root(),
+            &request_id,
+            &requested_format,
+            DEFAULT_MAX_ASSET_BYTES,
+            DEFAULT_MAX_ASSET_BYTES.saturating_mul(4),
+        )
+        .map_err(|err| {
             Refusal::new(
                 RefusalKind::InvalidInput,
-                "missing_format",
-                "could not infer the asset format from the file name; pass --format <glb|fbx|obj|...>",
+                "invalid_local_archive",
+                format!("could not stage local archive: {err}"),
             )
         })?;
+        let textures = meshy_texture_channels(&staged.primary_file, &staged.texture_files);
+        (
+            Some(staged.staging_dir),
+            staged.primary_file,
+            staged.format,
+            textures,
+        )
+    } else {
+        let format = format
+            .map(|f| f.trim().to_ascii_lowercase())
+            .or_else(|| infer_format_from_path(&canonical))
+            .ok_or_else(|| {
+                Refusal::new(
+                    RefusalKind::InvalidInput,
+                    "missing_format",
+                    "could not infer the asset format from the file name; pass --format <glb|fbx|obj|...>",
+                )
+            })?;
+        let siblings = sibling_texture_files(&canonical);
+        let textures = loose_local_texture_channels(&canonical, &siblings);
+        (None, canonical, format, textures)
+    };
     if !declared.formats.contains(&format) {
+        if let Some(dir) = staged_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
         return Err(Refusal::new(
             RefusalKind::InvalidInput,
             "unsupported_format",
@@ -678,21 +804,20 @@ async fn import_local_path(
         })
         .await;
 
-    let no_textures = BTreeMap::new();
     let arguments = SceneImportRequest {
-        local_path: &canonical,
+        local_path: &local_path,
         format: &format,
         name,
         animation: None,
         conflict_policy: declared
             .supports_project_open_options
             .then_some(conflict_policy),
-        textures: &no_textures,
+        textures: &textures,
     }
     .to_arguments();
     // The bare declared tool on the exact instance; the gateway adds the
     // instance prefix.
-    let answer = control
+    let call_result = control
         .call(
             declared.tool.clone(),
             Some(instance.dcc_type.clone()),
@@ -701,7 +826,19 @@ async fn import_local_path(
             None,
             LOCAL_IMPORT_TOOL_TIMEOUT,
         )
-        .await?;
+        .await;
+    let answer = match call_result {
+        Ok(answer) => {
+            if let Some(dir) = staged_dir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            answer
+        }
+        Err(err) => {
+            // Outcome may be unknown while the host is still reading staged files.
+            return Err(err);
+        }
+    };
     let result = answer
         .get("result")
         .filter(|inner| inner.get("content").is_some() || inner.get("structuredContent").is_some())
@@ -849,6 +986,7 @@ fn infer_format_from_path(path: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+#[cfg(any(test, feature = "meshy-cloud"))]
 fn infer_format_from_path_str(path: &str) -> Option<String> {
     infer_format_from_path(Path::new(path))
 }
@@ -856,6 +994,7 @@ fn infer_format_from_path_str(path: &str) -> Option<String> {
 /// The model format of a URL import: `--format`, else the URL's extension.
 /// A `.zip` holds one model without saying which format, so it needs
 /// `--format`.
+#[cfg(any(test, feature = "meshy-cloud"))]
 fn url_import_format(format: Option<String>, url_path: &str) -> Result<String, Refusal> {
     format
         .or_else(|| infer_format_from_path_str(url_path).filter(|ext| ext != "zip"))
@@ -871,6 +1010,7 @@ fn url_import_format(format: Option<String>, url_path: &str) -> Result<String, R
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use axum::extract::State;
@@ -1892,5 +2032,351 @@ mod tests {
             "{text}"
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn local_zip_archive_import_stages_primary_model_and_meshy_textures_without_cloud() {
+        use std::io::Write as _;
+        use std::sync::Mutex;
+
+        use crate::application::gateway_profile::GatewayTarget;
+        use crate::domain::rest::Endpoint;
+
+        let dir = tempfile::tempdir().unwrap();
+        let archive_path = dir.path().join("hero-bundle.zip");
+        {
+            let file = std::fs::File::create(&archive_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("hero.fbx", opts).unwrap();
+            zip.write_all(b"fbx-payload").unwrap();
+            zip.start_file("texture_albedo.png", opts).unwrap();
+            zip.write_all(b"albedo").unwrap();
+            zip.start_file("texture_normal.png", opts).unwrap();
+            zip.write_all(b"normal").unwrap();
+            zip.start_file("texture_roughness.png", opts).unwrap();
+            zip.write_all(b"roughness").unwrap();
+            zip.finish().unwrap();
+        }
+
+        let captured_call: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let captured_clone = Arc::clone(&captured_call);
+        let app = Router::new()
+            .route(
+                "/v1/instances",
+                get(|| async {
+                    Json(json!({
+                        "instances": [{
+                            "instance_id": "11111111-2222-3333-4444-555555555555",
+                            "dcc_type": "blender",
+                            "capabilities": {
+                                "scene_import": {
+                                    "schema_version": 1,
+                                    "supported": true,
+                                    "skill": "blender_import_to_scene",
+                                    "tool": "import_to_scene",
+                                    "formats": ["glb", "fbx"]
+                                }
+                            }
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/load_skill",
+                post(|| async { Json(json!({"loaded": true})) }),
+            )
+            .route(
+                "/v1/dcc/blender/instances/11111111-2222-3333-4444-555555555555/call",
+                post(
+                    move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+                        let captured = Arc::clone(&captured_clone);
+                        async move {
+                            let req_id = headers
+                                .get("x-request-id")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("req-local-zip")
+                                .to_string();
+                            let args = body["arguments"].clone();
+                            // Verify staged primary file and extracted textures exist on disk during the call.
+                            let variant = &args["descriptor"]["variants"][0];
+                            let local_path = PathBuf::from(variant["local_path"].as_str().unwrap());
+                            assert!(local_path.is_file(), "staged primary file must exist");
+                            assert_eq!(variant["format"], "fbx");
+                            let textures = &args["descriptor"]["extra"]["textures"];
+                            for key in ["base_color", "normal", "roughness"] {
+                                let tex = PathBuf::from(textures[key].as_str().unwrap());
+                                assert!(tex.is_file(), "staged texture {key} must exist");
+                            }
+                            *captured.lock().unwrap() = Some(args);
+                            (
+                                [(
+                                    axum::http::header::HeaderName::from_static("x-request-id"),
+                                    req_id.clone(),
+                                )],
+                                Json(json!({
+                                    "slug": "blender_import_to_scene__import_to_scene",
+                                    "output": {
+                                        "success": true,
+                                        "message": "Imported",
+                                        "context": {
+                                            "success": true,
+                                            "imported_nodes": ["HeroMesh"]
+                                        }
+                                    },
+                                    "request_id": req_id
+                                })),
+                            )
+                        }
+                    },
+                ),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base_url = format!("http://{addr}");
+        let control = DccControlPlane::new(
+            GatewayTarget::Remote {
+                name: "test".to_string(),
+                endpoint: Endpoint::new(&base_url),
+            },
+            Endpoint::new(&base_url),
+            dir.path().to_path_buf(),
+            true,
+        )
+        .with_auto_gateway_enabled(false);
+        let result = run_cli_import(
+            &base_url,
+            &control,
+            CliImportRequest {
+                instance_id: "11111111".to_string(),
+                source: ImportSource::Path {
+                    path: archive_path,
+                    format: Some("fbx".to_string()),
+                },
+                name: Some("Hero".to_string()),
+                conflict_policy: "ask".to_string(),
+                region: None,
+            },
+        )
+        .await
+        .expect("local zip archive import must succeed without meshy-cloud");
+
+        assert_eq!(result["status"], "ok");
+        assert_eq!(result["readback"]["imported_nodes"], json!(["HeroMesh"]));
+        let captured = captured_call.lock().unwrap().clone().unwrap();
+        // Staging directory is cleaned up after normal completion.
+        let staged_primary = PathBuf::from(
+            captured["descriptor"]["variants"][0]["local_path"]
+                .as_str()
+                .unwrap(),
+        );
+        assert!(
+            !staged_primary.exists(),
+            "staging directory should be removed after import completes"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn local_loose_file_import_matches_own_textures_and_ignores_other_model_prefixes() {
+        use std::sync::Mutex;
+
+        use crate::application::gateway_profile::GatewayTarget;
+        use crate::domain::rest::Endpoint;
+
+        let dir = tempfile::tempdir().unwrap();
+        let hero_path = dir.path().join("Hero.fbx");
+        let crate_normal = dir.path().join("Crate_normal.png");
+        let hero_normal = dir.path().join("Hero_normal.png");
+        std::fs::write(&hero_path, b"fbx-payload").unwrap();
+        std::fs::write(&crate_normal, b"crate-normal").unwrap();
+        std::fs::write(&hero_normal, b"hero-normal").unwrap();
+
+        let captured_call: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let captured_clone = Arc::clone(&captured_call);
+        let app = Router::new()
+            .route(
+                "/v1/instances",
+                get(|| async {
+                    Json(json!({
+                        "instances": [{
+                            "instance_id": "11111111-2222-3333-4444-555555555555",
+                            "dcc_type": "blender",
+                            "capabilities": {
+                                "scene_import": {
+                                    "schema_version": 1,
+                                    "supported": true,
+                                    "skill": "blender_import_to_scene",
+                                    "tool": "import_to_scene",
+                                    "formats": ["glb", "fbx"]
+                                }
+                            }
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/load_skill",
+                post(|| async { Json(json!({"loaded": true})) }),
+            )
+            .route(
+                "/v1/dcc/blender/instances/11111111-2222-3333-4444-555555555555/call",
+                post(
+                    move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+                        let captured = Arc::clone(&captured_clone);
+                        async move {
+                            let req_id = headers
+                                .get("x-request-id")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("req-local-loose")
+                                .to_string();
+                            *captured.lock().unwrap() = Some(body["arguments"].clone());
+                            (
+                                [(
+                                    axum::http::header::HeaderName::from_static("x-request-id"),
+                                    req_id.clone(),
+                                )],
+                                Json(json!({
+                                    "slug": "blender_import_to_scene__import_to_scene",
+                                    "output": {
+                                        "success": true,
+                                        "message": "Imported",
+                                        "context": {
+                                            "success": true,
+                                            "imported_nodes": ["HeroMesh"]
+                                        }
+                                    },
+                                    "request_id": req_id
+                                })),
+                            )
+                        }
+                    },
+                ),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base_url = format!("http://{addr}");
+        let control = DccControlPlane::new(
+            GatewayTarget::Remote {
+                name: "test".to_string(),
+                endpoint: Endpoint::new(&base_url),
+            },
+            Endpoint::new(&base_url),
+            dir.path().to_path_buf(),
+            true,
+        )
+        .with_auto_gateway_enabled(false);
+
+        let result = run_cli_import(
+            &base_url,
+            &control,
+            CliImportRequest {
+                instance_id: "11111111".to_string(),
+                source: ImportSource::Path {
+                    path: hero_path,
+                    format: None,
+                },
+                name: None,
+                conflict_policy: "ask".to_string(),
+                region: None,
+            },
+        )
+        .await
+        .expect("loose local import should succeed");
+        assert_eq!(result["status"], "ok");
+
+        let captured = captured_call.lock().unwrap().clone().unwrap();
+        let bound_normal = PathBuf::from(
+            captured["descriptor"]["extra"]["textures"]["normal"]
+                .as_str()
+                .expect("Hero_normal.png should be attached"),
+        );
+        assert_eq!(bound_normal.file_name(), hero_normal.file_name());
+        assert_ne!(bound_normal.file_name(), crate_normal.file_name());
+        server.abort();
+    }
+
+    #[cfg(not(feature = "meshy-cloud"))]
+    #[tokio::test]
+    async fn cloud_url_and_task_imports_refuse_cleanly_without_meshy_cloud() {
+        use crate::application::gateway_profile::GatewayTarget;
+        use crate::domain::rest::Endpoint;
+
+        // No gateway and no live DCC instance at all — feature_disabled must
+        // refuse before resolving any live target.
+        let dir = tempfile::tempdir().unwrap();
+        let base_url = "http://127.0.0.1:9".to_string();
+        let control = DccControlPlane::new(
+            GatewayTarget::Remote {
+                name: "test".to_string(),
+                endpoint: Endpoint::new(&base_url),
+            },
+            Endpoint::new(&base_url),
+            dir.path().to_path_buf(),
+            true,
+        )
+        .with_auto_gateway_enabled(false);
+
+        let url_err = run_cli_import(
+            &base_url,
+            &control,
+            CliImportRequest {
+                instance_id: "11111111".to_string(),
+                source: ImportSource::Url {
+                    url: "https://assets.meshy.ai/models/1/hero.glb".to_string(),
+                    format: Some("glb".to_string()),
+                },
+                name: None,
+                conflict_policy: "ask".to_string(),
+                region: None,
+            },
+        )
+        .await
+        .expect_err("url import should refuse without meshy-cloud");
+        let refusal = url_err
+            .downcast_ref::<Refusal>()
+            .expect("structured refusal");
+        assert_eq!(refusal.reason, "feature_disabled");
+        assert!(
+            refusal.message.contains("meshy-cloud"),
+            "{}",
+            refusal.message
+        );
+
+        let task_err = run_cli_import(
+            &base_url,
+            &control,
+            CliImportRequest {
+                instance_id: "11111111".to_string(),
+                source: ImportSource::TaskId {
+                    task_id: "task-1".to_string(),
+                    format: "glb".to_string(),
+                },
+                name: None,
+                conflict_policy: "ask".to_string(),
+                region: None,
+            },
+        )
+        .await
+        .expect_err("task import should refuse without meshy-cloud");
+        let refusal = task_err
+            .downcast_ref::<Refusal>()
+            .expect("structured refusal");
+        assert_eq!(refusal.reason, "feature_disabled");
+        assert!(
+            refusal.message.contains("meshy-cloud"),
+            "{}",
+            refusal.message
+        );
     }
 }

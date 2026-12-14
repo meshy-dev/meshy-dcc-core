@@ -16,6 +16,7 @@ mod cli_lifecycle_inspection;
 mod cli_lint_e2e;
 mod cli_marketplace_e2e;
 mod cli_marketplace_install_e2e;
+mod cli_multicall_e2e;
 mod cli_read_only_staged_update;
 mod cli_registry_dir_e2e;
 mod cli_report_e2e;

@@ -13,7 +13,7 @@ pub(super) mod agent_trace;
 #[cfg(feature = "admin")]
 pub mod artifacts;
 
-#[cfg(feature = "admin")]
+#[cfg(all(feature = "admin", feature = "import"))]
 pub mod cloud;
 
 #[cfg(feature = "admin")]

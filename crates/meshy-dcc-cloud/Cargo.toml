@@ -9,6 +9,7 @@ repository.workspace = true
 description = "First-party OAuth 2.1 client, single-flight token store, and Hosted MCP client for Meshy DCC Core"
 
 [dependencies]
+meshy-dcc-models.workspace = true
 axum = { workspace = true, features = ["http1", "tokio"] }
 base64.workspace = true
 dirs.workspace = true
@@ -24,12 +25,9 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-tempfile = { workspace = true, optional = true }
 url = "2.5.8"
 uuid.workspace = true
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
-# Deflate backend for zip: flate2's default (miniz_oxide).
-zip = { version = "9.5", default-features = false, features = ["deflate-flate2"], optional = true }
 
 # The operating system's proxy settings, for the requests to Meshy only (see
 # `src/proxy.rs`); the HTTP library's own `system-proxy` feature stays off.
@@ -44,7 +42,7 @@ windows-registry = "0.6"
 # its `import` feature; without `asset-transfer` this crate adds no zip support.
 default = ["asset-transfer"]
 # Allowlisted CDN asset download, SHA-256 and safe archive staging (`asset`).
-asset-transfer = ["dep:futures-util", "dep:tempfile", "dep:zip", "tokio/fs"]
+asset-transfer = ["meshy-dcc-models/asset-staging", "dep:futures-util", "tokio/fs"]
 # Test-only constructors for other crates' tests (loopback asset downloads).
 test-support = ["asset-transfer"]
 

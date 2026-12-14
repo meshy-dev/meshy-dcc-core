@@ -309,6 +309,8 @@
   "cloud.signOut": "Sign out",
   "cloud.awaitingBrowser": "Finish signing in in your browser. This page updates automatically.",
   "cloud.openLoginPage": "Open sign-in page",
+  "cloud.unavailable": "Unavailable",
+  "cloud.unavailableHint": "Meshy Cloud sign-in and library sync are not included in this build (compiled without the meshy-cloud feature). Local file imports remain available via meshy-dcc import --path.",
   "library.title": "Meshy Library",
   "library.lead": "Browse models and images on your Meshy account and send them straight to a connected DCC app.",
   "library.localOnly": "Meshy Library uses your local account on the computer running the gateway. Sign in there with:",

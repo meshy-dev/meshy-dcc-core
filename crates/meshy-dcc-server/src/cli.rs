@@ -6,7 +6,7 @@ use crate::{capture, translate};
 
 /// Meshy DCC subcommands.
 #[derive(Debug, Subcommand)]
-pub(crate) enum SubCmd {
+pub enum SubCmd {
     /// Run the default per-DCC server with daemon-backed auto-gateway.
     Auto(ServerArgs),
     /// Run a per-DCC server, optionally without participating in auto-gateway.
@@ -48,18 +48,18 @@ pub(crate) enum SubCmd {
     version = meshy_dcc_updater::meshy_release::PRODUCT_VERSION,
     args_conflicts_with_subcommands = true
 )]
-pub(crate) struct Args {
+pub struct Args {
     /// Optional subcommand. If omitted, runs as `auto` for backwards compatibility.
     #[command(subcommand)]
-    pub(crate) command: Option<SubCmd>,
+    pub command: Option<SubCmd>,
 
     #[command(flatten)]
-    pub(crate) server: ServerArgs,
+    pub server: ServerArgs,
 }
 
 /// Shared per-DCC server flags for the implicit root mode and `auto` / `serve`.
 #[derive(Debug, Clone, ClapArgs)]
-pub(crate) struct ServerArgs {
+pub struct ServerArgs {
     /// MCP Streamable HTTP server port. Default 0 = OS-assigned.
     #[arg(long, env = "MESHY_DCC_MCP_PORT", default_value = "0")]
     pub(crate) mcp_port: u16,
@@ -228,17 +228,17 @@ pub(crate) struct ServerArgs {
 
 /// Explicit per-DCC server mode.
 #[derive(Debug, ClapArgs)]
-pub(crate) struct ServeArgs {
+pub struct ServeArgs {
     #[command(flatten)]
-    pub(crate) server: ServerArgs,
+    pub server: ServerArgs,
 
     /// Run only the per-Meshy DCC server and never compete for the gateway port.
     #[arg(long)]
-    pub(crate) no_auto_gateway: bool,
+    pub no_auto_gateway: bool,
 }
 
 impl ServeArgs {
-    pub(crate) fn into_server_args(mut self) -> ServerArgs {
+    pub fn into_server_args(mut self) -> ServerArgs {
         if self.no_auto_gateway {
             self.server.gateway_port = 0;
         }
@@ -248,7 +248,7 @@ impl ServeArgs {
 
 /// Update subcommand: check for or apply gateway-controlled binary updates.
 #[derive(Debug, Subcommand)]
-pub(crate) enum UpdateAction {
+pub enum UpdateAction {
     /// Check whether a newer version is available.
     Check {
         /// Binary name to check in the gateway update manifest.
@@ -264,7 +264,7 @@ pub(crate) enum UpdateAction {
 
 /// Catalog subcommand: query the public Meshy DCC catalog.
 #[derive(Debug, Subcommand)]
-pub(crate) enum CatalogAction {
+pub enum CatalogAction {
     /// Search the catalog by keyword (name, description, DCC type, tags).
     Search {
         /// Keyword to search for. Omit to list all entries.

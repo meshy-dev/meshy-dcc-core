@@ -3,52 +3,19 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use meshy_dcc_cloud::asset::StagedAsset;
 use meshy_dcc_cloud::import_params::SceneImportRequest;
+pub use meshy_dcc_lifecycle::application::scene_import::{
+    IMPORT_CALL_BUDGET, ImportOutcome, parse_import_result,
+};
 
 use super::host::ImportHost;
-use super::scrub::{node_name, scrub_message};
+use super::scrub::scrub_message;
 use super::types::{ImportTarget, SceneImportDeclaration, ValidatedImportRequest};
-
-/// Most node names a read-back lists.
-const MAX_READBACK_NODES: usize = 100;
-
-/// Longest an import call takes, loading its skill included.
-pub(crate) const IMPORT_CALL_BUDGET: Duration = Duration::from_secs(120);
-
-/// Policies a `needs_action` may offer besides `cancel`.
-const RESOLUTION_POLICIES: &[&str] = &["close_and_new", "import_resource"];
-
-/// Normalized outcome of one import tool call.
-#[derive(Debug, Clone)]
-pub enum ImportOutcome {
-    Ok {
-        readback: Value,
-        message: Option<String>,
-    },
-    NeedsAction {
-        code: String,
-        message: String,
-        details: Value,
-    },
-    Error {
-        code: String,
-        message: String,
-    },
-}
-
-impl ImportOutcome {
-    fn error(code: &str, message: impl Into<String>) -> Self {
-        Self::Error {
-            code: code.to_string(),
-            message: message.into(),
-        }
-    }
-}
 
 /// Call the target's declared import tool with the staged asset, which
 /// carries animation as `animation` says. The instance must still be live;
@@ -166,170 +133,10 @@ pub(crate) fn import_request(
     .to_arguments()
 }
 
-/// Judge a connector's answer: `ImportToSceneResult`, directly
-/// or in a `context` or `data` envelope, possibly inside MCP content or the
-/// `output` of a REST call answer (`{slug, output, request_id}`).
-pub fn parse_import_result(raw: &Value, supports_project_options: bool) -> ImportOutcome {
-    let raw = raw
-        .get("output")
-        .filter(|_| raw.get("slug").is_some())
-        .unwrap_or(raw);
-    let payload = unwrap_tool_payload(raw);
-    let result = ["context", "data"]
-        .iter()
-        .filter_map(|key| payload.get(*key))
-        .find(|inner| inner.get("success").is_some() || inner.get("imported_nodes").is_some())
-        .unwrap_or(&payload);
-    let flagged_error = raw.get("isError").and_then(Value::as_bool) == Some(true);
-    let success = result
-        .get("success")
-        .or_else(|| payload.get("success"))
-        .and_then(Value::as_bool);
-
-    if success == Some(true) && !flagged_error {
-        let nodes: Vec<&str> = result
-            .get("imported_nodes")
-            .and_then(Value::as_array)
-            .map(|nodes| nodes.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
-        if nodes.is_empty() {
-            return ImportOutcome::error(
-                "readback_empty",
-                "the connector reported success but read back no imported objects",
-            );
-        }
-        let home = dirs::home_dir();
-        let listed: Vec<String> = nodes
-            .iter()
-            .take(MAX_READBACK_NODES)
-            .map(|name| node_name(name, home.as_deref()))
-            .collect();
-        let warnings: Vec<Value> = result
-            .get("warnings")
-            .and_then(Value::as_array)
-            .map(|warnings| {
-                warnings
-                    .iter()
-                    .filter_map(|warning| {
-                        let code = warning.get("code")?.as_str()?;
-                        let message = warning.get("message").and_then(Value::as_str).unwrap_or("");
-                        Some(json!({"code": code, "message": scrub_message(message)}))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let message = payload
-            .get("message")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        return ImportOutcome::Ok {
-            readback: json!({
-                "imported_nodes": listed,
-                "imported_count": nodes.len(),
-                "warnings": warnings,
-            }),
-            message,
-        };
-    }
-
-    if let Some(needs_action) = result
-        .pointer("/extra/needs_action")
-        .filter(|value| value.is_object())
-        && supports_project_options
-    {
-        return needs_action_outcome(needs_action, result);
-    }
-
-    let message = result
-        .get("error_message")
-        .or_else(|| payload.get("error"))
-        .or_else(|| payload.get("message"))
-        .and_then(Value::as_str)
-        .filter(|message| !message.trim().is_empty())
-        .unwrap_or(if success.is_none() && !flagged_error {
-            "the connector returned no import result"
-        } else {
-            "the connector reported that the import failed"
-        });
-    ImportOutcome::error("import_failed", message)
-}
-
-fn needs_action_outcome(needs_action: &Value, result: &Value) -> ImportOutcome {
-    let code = needs_action
-        .get("code")
-        .and_then(Value::as_str)
-        .filter(|code| {
-            !code.is_empty()
-                && code.len() <= 64
-                && code
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-        })
-        .unwrap_or("needs_action")
-        .to_string();
-    let message = needs_action
-        .get("message")
-        .or_else(|| result.get("error_message"))
-        .and_then(Value::as_str)
-        .unwrap_or("The host needs a decision before it imports")
-        .to_string();
-    let details = needs_action.get("details").unwrap_or(&Value::Null);
-    let dirty = details
-        .get("dirty")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let file_name = details
-        .get("file_name")
-        .and_then(Value::as_str)
-        .and_then(|name| name.rsplit(['/', '\\']).find(|part| !part.is_empty()))
-        .map(|name| Value::String(name.to_string()))
-        .unwrap_or(Value::Null);
-    let mut allowed: Vec<&str> = Vec::new();
-    for policy in details
-        .get("allowed_policies")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
-        let offered = RESOLUTION_POLICIES.contains(&policy)
-            && !(dirty && policy == "close_and_new")
-            && !allowed.contains(&policy);
-        if offered {
-            allowed.push(policy);
-        }
-    }
-    ImportOutcome::NeedsAction {
-        code,
-        message,
-        details: json!({
-            "dirty": dirty,
-            "file_name": file_name,
-            "allowed_policies": allowed,
-        }),
-    }
-}
-
-fn unwrap_tool_payload(raw: &Value) -> Value {
-    if let Some(structured) = raw.get("structuredContent").filter(|v| v.is_object()) {
-        return structured.clone();
-    }
-    if let Some(items) = raw.get("content").and_then(Value::as_array) {
-        for item in items {
-            if let Some(text) = item.get("text").and_then(Value::as_str)
-                && let Ok(parsed) = serde_json::from_str::<Value>(text)
-                && parsed.is_object()
-            {
-                return parsed;
-            }
-        }
-    }
-    raw.clone()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn mcp(body: Value) -> Value {
         json!({"content": [{"type": "text", "text": body.to_string()}], "isError": false})

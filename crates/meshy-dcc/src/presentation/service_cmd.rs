@@ -33,11 +33,27 @@ pub(crate) enum ServiceAction {
 pub(crate) async fn run(action: ServiceAction, base_url: &str) -> anyhow::Result<Value> {
     match action {
         ServiceAction::Install { dry_run, app } => {
-            let mut value = service::install_service(&service::InstallOptions { dry_run, app })?;
-            if value["status"] == "installed" {
-                value["gateway_restart"] = restart_onto_this_install(base_url, &value).await;
+            #[cfg(not(feature = "gateway"))]
+            {
+                let _ = (dry_run, app, base_url);
+                Err(crate::domain::refusal::Refusal::new(
+                    crate::domain::refusal::RefusalKind::Unavailable,
+                    "feature_disabled",
+                    "`meshy-dcc service install` is not available in this client-only build \
+                     (compiled without the `gateway` feature); install the desktop Multi-Call \
+                     build to register the local background gateway service",
+                )
+                .into())
             }
-            Ok(value)
+            #[cfg(feature = "gateway")]
+            {
+                let mut value =
+                    service::install_service(&service::InstallOptions { dry_run, app })?;
+                if value["status"] == "installed" {
+                    value["gateway_restart"] = restart_onto_this_install(base_url, &value).await;
+                }
+                Ok(value)
+            }
         }
         ServiceAction::Status => service::service_status(),
         ServiceAction::Uninstall { dry_run } => service::uninstall_service(dry_run),
@@ -50,6 +66,7 @@ pub(crate) async fn run(action: ServiceAction, base_url: &str) -> anyhow::Result
 /// website reach this version. The Meshy DCC app's setup restarts onto the copy
 /// in `~/.local/bin`; a CLI install onto the server next to this CLI. A gateway
 /// an app hosts, or one already at that version, is left alone.
+#[cfg(feature = "gateway")]
 async fn restart_onto_this_install(base_url: &str, installed: &Value) -> Value {
     let runtime = &installed["runtime"];
     let (target, server) = if runtime.is_object() {
@@ -65,4 +82,31 @@ async fn restart_onto_this_install(base_url: &str, installed: &Value) -> Value {
         (Some(env!("CARGO_PKG_VERSION")), None)
     };
     crate::application::update::restart_local_gateway_with(base_url, target, server, true).await
+}
+
+#[cfg(all(test, not(feature = "gateway")))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn client_only_service_install_refuses_without_writing_os_config() {
+        let err = run(
+            ServiceAction::Install {
+                dry_run: false,
+                app: None,
+            },
+            "http://127.0.0.1:19765",
+        )
+        .await
+        .expect_err("client-only build must refuse service install");
+        let refusal = err
+            .downcast_ref::<crate::domain::refusal::Refusal>()
+            .expect("structured refusal");
+        assert_eq!(refusal.reason, "feature_disabled");
+        assert!(
+            refusal.message.contains("client-only"),
+            "{}",
+            refusal.message
+        );
+    }
 }

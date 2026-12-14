@@ -14,6 +14,7 @@ const SERVER_STAGE: &str = "meshy-dcc-server";
 struct Fixture {
     root: tempfile::TempDir,
     cli: PathBuf,
+    server: Option<PathBuf>,
     update_root: PathBuf,
     catalog: PathBuf,
     port: u16,
@@ -22,8 +23,8 @@ struct Fixture {
 impl Fixture {
     /// A copy of the CLI in its own directory, so nothing could ever replace
     /// the binary other tests run. With `server`, a second copy named
-    /// `meshy-dcc-server` sits beside it, as in the installed layout; its
-    /// `gateway` subcommand runs the same gateway.
+    /// `meshy-dcc-server` sits beside it, exercising explicit
+    /// `MESHY_DCC_GATEWAY_BIN` + `argv[0]` multi-call compatibility.
     fn new(server: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         let source = Path::new(env!("CARGO_BIN_EXE_meshy-dcc"));
@@ -31,10 +32,14 @@ impl Fixture {
         std::fs::create_dir_all(&bin).unwrap();
         let cli = bin.join(source.file_name().unwrap());
         std::fs::copy(source, &cli).unwrap();
-        if server {
+        let server_path = if server {
             let name = format!("meshy-dcc-server{}", std::env::consts::EXE_SUFFIX);
-            std::fs::copy(source, bin.join(name)).unwrap();
-        }
+            let path = bin.join(name);
+            std::fs::copy(source, &path).unwrap();
+            Some(path)
+        } else {
+            None
+        };
         #[cfg(target_os = "windows")]
         let update_root = root.path().join("appdata/update");
         #[cfg(target_os = "linux")]
@@ -62,6 +67,7 @@ impl Fixture {
         let fixture = Self {
             root,
             cli,
+            server: server_path,
             update_root,
             catalog,
             port,
@@ -163,7 +169,13 @@ impl Fixture {
             command.env(name, value);
         }
         for name in remove {
-            command.env_remove(name);
+            if *name == "MESHY_DCC_GATEWAY_BIN"
+                && let Some(ref server) = self.server
+            {
+                command.env("MESHY_DCC_GATEWAY_BIN", server);
+            } else {
+                command.env_remove(name);
+            }
         }
         command.output().unwrap()
     }

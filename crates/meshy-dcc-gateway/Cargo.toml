@@ -97,7 +97,6 @@ admin = [
     "dep:meshy-dcc-marketplace",
     "dep:meshy-dcc-workflow",
     "axum/ws",
-    "import",
     "self-update",
     "dep:meshy-dcc-ops",
 ]
@@ -106,8 +105,10 @@ admin = [
 # kept out of the slim wheel so Sigstore verification crates stay absent.
 self-update = ["dep:meshy-dcc-attestation", "meshy-dcc-lifecycle/attestation"]
 # The import service (`gateway::import`): Meshy CDN download, archive staging
-# and import jobs on live DCC instances. The management API needs it.
+# and import jobs on live DCC instances.
 import = ["dep:meshy-dcc-cloud", "meshy-dcc-cloud/asset-transfer"]
+# First-party Meshy Cloud OAuth, Hosted MCP, and Send To import routes.
+meshy-cloud = ["import"]
 # Test helpers for other crates: the import routes' contract fixture.
 test-support = ["import", "meshy-dcc-cloud/test-support", "dep:zip"]
 traffic-capture-sqlite = ["dep:rusqlite"]

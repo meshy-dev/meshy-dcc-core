@@ -1,7 +1,7 @@
 -- Meshy DCC.app: the downloadable macOS app.
 --
--- The app carries meshy-dcc and meshy-dcc-server in Contents/MacOS. Opening
--- it runs `meshy-dcc service install --app`, which copies them to
+-- The app carries the Multi-Call meshy-dcc binary in Contents/MacOS. Opening
+-- it runs `meshy-dcc service install --app`, which copies it to
 -- ~/.local/bin (unless the same or a newer version is there), starts the
 -- background service from that copy and registers this app for meshy-dcc://
 -- links; then it opens the Meshy DCC window. A link runs `meshy-dcc

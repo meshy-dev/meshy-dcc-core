@@ -38,7 +38,7 @@ impl Running {
             persist: service["persist"].as_bool().unwrap_or(false),
             idle_timeout_secs: service["idle_timeout_secs"]
                 .as_u64()
-                .unwrap_or(meshy_dcc_gateway::gateway::idle_timeout::SERVER_DEFAULT),
+                .unwrap_or(meshy_dcc_gateway_ensure::idle_timeout::SERVER_DEFAULT),
             network_listener: service["network_listener"].as_str().map(str::to_owned),
         }
     }

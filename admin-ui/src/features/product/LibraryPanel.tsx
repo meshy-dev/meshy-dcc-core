@@ -95,9 +95,13 @@ function buildTargetOptions(
 export function LibraryPanel(props: {
   t: T;
   local: boolean;
+  cloudEnabled?: boolean;
+  cloudQueriesEnabled?: boolean;
   onNavigate: (panel: Panel) => void;
 }) {
   const { t, local } = props;
+  const cloudEnabled = props.cloudEnabled ?? true;
+  const cloudQueriesEnabled = props.cloudQueriesEnabled ?? cloudEnabled;
   const [loginRegion, setLoginRegion] = useState<CloudRegion>('global');
   const [pendingAuthorizeUrl, setPendingAuthorizeUrl] = useState<string | null>(null);
   const [kind, setKind] = useState<'models' | 'images'>('models');
@@ -108,15 +112,15 @@ export function LibraryPanel(props: {
   const [conflictPolicy, setConflictPolicy] = useState<'ask' | 'close_and_new' | 'import_resource'>('ask');
   const [sendStates, setSendStates] = useState<Record<string, SendState>>({});
 
-  const authQuery = useCloudAuthStatus(local, Boolean(pendingAuthorizeUrl));
+  const authQuery = useCloudAuthStatus(local && cloudQueriesEnabled, Boolean(pendingAuthorizeUrl));
   const loginMutation = useCloudLogin();
   const logoutMutation = useCloudLogout();
-  const targetsQuery = useImportTargets(local);
+  const targetsQuery = useImportTargets(local && cloudQueriesEnabled);
 
-  const sessionUsable = cloudSessionUsable(authQuery.data);
+  const sessionUsable = cloudEnabled && cloudSessionUsable(authQuery.data);
   const libraryQuery = useCloudLibraryQuery(
     { kind, filter: filterQuery, page, pageSize: 20, generation: authQuery.data?.generation },
-    local && sessionUsable,
+    local && cloudQueriesEnabled && sessionUsable,
   );
   // The gateway renews an expired session on the library call; only a
   // renewal it could not make sends the user back to sign-in.
@@ -284,7 +288,15 @@ export function LibraryPanel(props: {
         </div>
       </div>
 
-      {!local ? (
+      {!cloudEnabled ? (
+        <div className="pd-card round pd-section" style={{ padding: 16 }}>
+          <div className="pd-library-auth-title">
+            <span>{t('product.cloud.account')}</span>
+            <Tag tone="muted">{t('product.cloud.unavailable')}</Tag>
+          </div>
+          <p className="pd-note">{t('product.cloud.unavailableHint')}</p>
+        </div>
+      ) : !local ? (
         <div className="pd-card round pd-section" style={{ padding: 16 }}>
           <p className="pd-note">{t('product.library.localOnly')}</p>
           <Command text="meshy-dcc auth login" t={t} />

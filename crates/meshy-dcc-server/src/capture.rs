@@ -21,7 +21,7 @@ use serde_json::{Map, Value};
 const TRAFFIC_FRAME_EVENT: &str = "traffic.frame";
 
 #[derive(Debug, Subcommand)]
-pub(crate) enum CaptureAction {
+pub enum CaptureAction {
     /// Replay recorded client-to-gateway requests against a live gateway.
     Replay(ReplayArgs),
     /// Compare two capture sessions frame-by-frame.
@@ -29,7 +29,7 @@ pub(crate) enum CaptureAction {
 }
 
 #[derive(Debug, Args)]
-pub(crate) struct ReplayArgs {
+pub struct ReplayArgs {
     /// Capture file to replay (`.jsonl`, `.db`, `.sqlite`, or `.sqlite3`).
     capture: PathBuf,
     /// Gateway MCP endpoint to post recorded client frames to.
@@ -53,7 +53,7 @@ pub(crate) struct ReplayArgs {
 }
 
 #[derive(Debug, Args)]
-pub(crate) struct DiffArgs {
+pub struct DiffArgs {
     /// Baseline capture file.
     before: PathBuf,
     /// Candidate capture file.
@@ -70,14 +70,14 @@ pub(crate) struct DiffArgs {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum CaptureFormat {
+pub enum CaptureFormat {
     Auto,
     Jsonl,
     Sqlite,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum ReplayAssert {
+pub enum ReplayAssert {
     #[value(name = "outputs-equal")]
     Equal,
     #[value(name = "outputs-compatible")]
@@ -96,7 +96,7 @@ impl ReplayAssert {
     }
 }
 
-pub(crate) async fn run(action: CaptureAction) -> anyhow::Result<()> {
+pub async fn run(action: CaptureAction) -> anyhow::Result<()> {
     match action {
         CaptureAction::Replay(args) => {
             let summary = replay(args).await?;

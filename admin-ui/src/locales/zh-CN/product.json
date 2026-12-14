@@ -309,6 +309,8 @@
   "cloud.signOut": "退出登录",
   "cloud.awaitingBrowser": "请在浏览器中完成登录，此页面会自动刷新。",
   "cloud.openLoginPage": "打开登录页",
+  "cloud.unavailable": "未启用",
+  "cloud.unavailableHint": "当前构建未包含 Meshy Cloud 登录与资产库功能（编译时关闭了 meshy-cloud 特性）。你仍可通过 meshy-dcc import --path 导入本地文件。",
   "library.title": "Meshy 资产库",
   "library.lead": "浏览你的 Meshy 云端模型与图片，并直接发送到已连接的 DCC 软件。",
   "library.localOnly": "Meshy 资产库使用运行网关那台电脑上的本机账号，请在那里运行：",

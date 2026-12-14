@@ -156,10 +156,21 @@ async fn stage_server_at(
     Some(match output {
         Ok(output) if output.status.success() => serde_json::from_slice(&output.stdout)
             .unwrap_or_else(|_| serde_json::json!({ "status": "unknown" })),
-        Ok(output) => serde_json::json!({
-            "status": "failed",
-            "message": String::from_utf8_lossy(&output.stderr).trim(),
-        }),
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let trimmed = stderr.trim();
+            if trimmed.contains("binary_not_found") {
+                serde_json::json!({
+                    "status": "retired",
+                    "message": "Standalone meshy-dcc-server is retired in this release; meshy-dcc runs the gateway directly.",
+                })
+            } else {
+                serde_json::json!({
+                    "status": "failed",
+                    "message": trimmed,
+                })
+            }
+        }
         Err(error) => serde_json::json!({ "status": "failed", "message": error.to_string() }),
     })
 }

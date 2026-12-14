@@ -8,8 +8,37 @@ use std::path::PathBuf;
 
 use anyhow::{Context, anyhow};
 use clap::Subcommand;
-use meshy_dcc_gateway::gateway::idle_timeout;
+use meshy_dcc_gateway_ensure::idle_timeout;
 use serde_json::{Map, Value};
+
+#[cfg(feature = "gateway")]
+pub(crate) type GatewayDaemonCliArgs = meshy_dcc_sidecar::gateway_daemon::GatewayArgs;
+
+#[cfg(not(feature = "gateway"))]
+#[derive(Debug, Default, clap::Args)]
+pub(crate) struct GatewayDaemonCliArgs {
+    #[arg(long, env = "MESHY_DCC_REGISTRY_DIR")]
+    pub(crate) registry_dir: Option<PathBuf>,
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+    pub(crate) _extra: Vec<String>,
+}
+
+/// Catalog subcommand: query the public Meshy DCC catalog.
+#[derive(Debug, Subcommand)]
+pub(crate) enum CatalogAction {
+    /// Search the catalog by keyword (name, description, DCC type, tags).
+    Search {
+        /// Keyword to search for. Omit to list all entries.
+        #[arg(long, default_value = "")]
+        query: String,
+    },
+    /// Show full details for a single catalog entry by exact name.
+    Describe {
+        /// Exact catalog entry name (e.g. meshy-dcc-maya-skills).
+        #[arg(long)]
+        name: String,
+    },
+}
 
 use crate::domain::rest::LoadSkillRequest;
 
@@ -385,7 +414,53 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: Option<GatewayAction>,
         #[command(flatten)]
-        daemon: meshy_dcc_sidecar::gateway_daemon::GatewayArgs,
+        daemon: GatewayDaemonCliArgs,
+    },
+    /// Run a per-DCC MCP server (aliases: `server`, `auto`).
+    #[cfg(feature = "gateway")]
+    #[command(visible_alias = "server", alias = "auto")]
+    Serve(Box<meshy_dcc_server::cli::ServeArgs>),
+    /// Run a per-DCC MCP server (unavailable in client-only builds).
+    #[cfg(not(feature = "gateway"))]
+    #[command(visible_alias = "server", alias = "auto")]
+    Serve {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+        _args: Vec<String>,
+    },
+    /// Run an out-of-process DCC sidecar worker.
+    #[cfg(feature = "gateway")]
+    Sidecar(Box<meshy_dcc_sidecar::SidecarArgs>),
+    /// Run an out-of-process DCC sidecar worker (unavailable in client-only builds).
+    #[cfg(not(feature = "gateway"))]
+    Sidecar {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+        _args: Vec<String>,
+    },
+    /// Bridge a stdio MCP server to HTTP/SSE/Streamable-HTTP.
+    #[cfg(feature = "gateway")]
+    Translate(Box<meshy_dcc_server::translate::TranslateArgs>),
+    /// Bridge a stdio MCP server to HTTP/SSE/Streamable-HTTP (unavailable in client-only builds).
+    #[cfg(not(feature = "gateway"))]
+    Translate {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+        _args: Vec<String>,
+    },
+    /// Replay or diff gateway traffic capture files.
+    #[cfg(feature = "gateway")]
+    Capture {
+        #[command(subcommand)]
+        action: meshy_dcc_server::capture::CaptureAction,
+    },
+    /// Replay or diff gateway traffic capture files (unavailable in client-only builds).
+    #[cfg(not(feature = "gateway"))]
+    Capture {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+        _args: Vec<String>,
+    },
+    /// Query the public Meshy DCC adapter catalog (`search`, `describe`).
+    Catalog {
+        #[command(subcommand)]
+        action: CatalogAction,
     },
     /// Sign in, inspect status, or sign out of Meshy OAuth 2.1 credentials.
     Auth {
@@ -548,7 +623,7 @@ pub(crate) struct GatewayStartArgs {
     /// A gateway started this way stays up without hosts (default `0`).
     #[arg(long, default_value_t = idle_timeout::CLI_DAEMON_START_DEFAULT)]
     pub(crate) gateway_idle_timeout_secs: u64,
-    #[arg(long)]
+    #[arg(long, env = "MESHY_DCC_GATEWAY_BIN")]
     pub(crate) gateway_bin: Option<PathBuf>,
     #[arg(long, default_value = "30")]
     pub(crate) wait_timeout_secs: u64,
