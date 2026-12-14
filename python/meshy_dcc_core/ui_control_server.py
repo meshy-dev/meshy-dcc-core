@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,6 @@ import signal
 import sys
 import threading
 from typing import Optional
-from typing import Sequence
 
 from meshy_dcc_core import HostExecutionBridge
 from meshy_dcc_core import McpHttpConfig

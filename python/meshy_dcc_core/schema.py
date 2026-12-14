@@ -37,7 +37,6 @@ import importlib.util
 import inspect
 import json
 import pathlib
-import sys
 import types
 import typing
 from typing import Any
@@ -504,18 +503,6 @@ def _script_literal_value(node: ast.AST) -> Any:
     """Read a literal AST value across the supported Python versions."""
     if isinstance(node, ast.Constant):
         return node.value
-    if sys.version_info >= (3, 8):
-        return _SCRIPT_LITERAL_MISSING
-    for node_name, attribute in (
-        ("Str", "s"),
-        ("Num", "n"),
-        ("NameConstant", "value"),
-        ("Bytes", "s"),
-        ("Ellipsis", None),
-    ):
-        node_type = getattr(ast, node_name, None)
-        if node_type is not None and isinstance(node, node_type):
-            return Ellipsis if attribute is None else getattr(node, attribute)
     return _SCRIPT_LITERAL_MISSING
 
 
@@ -625,14 +612,14 @@ def _script_annotation(node: ast.AST | None) -> Any:
         raise TypeError(f"script annotation requires Python 3.9+: {short_name}")
     args = _script_subscript_args(node)
     if short_name == "List" and len(args) == 1:
-        return typing.List[_script_annotation(args[0])]
+        return list[_script_annotation(args[0])]
     if short_name == "Dict" and len(args) == 2:
-        return typing.Dict[_script_annotation(args[0]), _script_annotation(args[1])]
+        return dict[_script_annotation(args[0]), _script_annotation(args[1])]
     if short_name == "Tuple" and args:
         resolved = tuple(
             Ellipsis if _script_literal_value(arg) is Ellipsis else _script_annotation(arg) for arg in args
         )
-        return typing.Tuple[resolved]
+        return tuple[resolved]
     if short_name == "Optional" and len(args) == 1:
         return typing.Optional[_script_annotation(args[0])]
     if short_name == "Union" and args:

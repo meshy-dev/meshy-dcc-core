@@ -7,11 +7,11 @@ then define their own phase subclasses in a host-specific
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
 import time
 from typing import Any
-from typing import Sequence
 import warnings
 
 

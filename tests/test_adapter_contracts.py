@@ -21,6 +21,7 @@ from meshy_dcc_core.adapter_contracts import UiSnapshot
 from meshy_dcc_core.adapter_contracts import UiWaitCondition
 from meshy_dcc_core.adapter_contracts import UiWaitConditionKind
 from meshy_dcc_core.adapter_contracts import UiWaitResult
+from meshy_dcc_core.schema import derive_schema
 
 
 def test_ui_point_is_available_from_the_top_level_package() -> None:
@@ -269,3 +270,22 @@ def test_ui_control_wait_result_and_audit_record_are_structured() -> None:
     assert result.to_dict()["error_code"] == "timeout"
     assert audit.to_dict()["error_code"] == "policy_disabled"
     assert audit.to_dict()["redacted_fields"] == ["text"]
+
+
+def test_adapter_dataclasses_support_derive_schema_with_optional_fields() -> None:
+    """Optional fields on adapter dataclasses must resolve via ``get_type_hints`` on Python >=3.9."""
+    for contract_cls in (
+        DebugSessionDescriptor,
+        UiControlNode,
+        UiControlPolicy,
+        UiActionRequest,
+        UiActionResult,
+        UiControlAuditRecord,
+    ):
+        derived = derive_schema(contract_cls)
+        assert derived["type"] == "object"
+        assert derived["properties"]
+
+    descriptor_schema = derive_schema(DebugSessionDescriptor)
+    assert "host" in descriptor_schema["properties"]
+    assert "port" in descriptor_schema["properties"]

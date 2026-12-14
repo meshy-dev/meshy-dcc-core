@@ -5,7 +5,6 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 from pathlib import Path
-from typing import List
 from typing import Optional
 
 from meshy_dcc_core.skill import skill_entry
@@ -80,7 +79,7 @@ def recommend_hdr_preset(
     exposure_ev: Optional[float] = None,
     white_balance_kelvin: Optional[int] = None,
     ground_shadow_enabled: Optional[bool] = None,
-    ground_albedo_linear: Optional[List[float]] = None,
+    ground_albedo_linear: Optional[list[float]] = None,
     ground_roughness: Optional[float] = None,
     gray_linear_reflectance: Optional[float] = None,
     white_linear_reflectance: Optional[float] = None,

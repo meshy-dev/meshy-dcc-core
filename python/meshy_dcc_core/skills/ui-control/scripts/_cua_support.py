@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import os
 from pathlib import Path
 import threading
 from typing import Any
-from typing import Dict
-from typing import Iterable
-from typing import List
 from typing import Optional
 
 from meshy_dcc_core.adapter_contracts import UiActionKind
@@ -30,7 +28,7 @@ _POLICY_KEYS = _key_set(
     "allow_raw_coordinates allowed_window_titles allowed_process_ids audit_sensitive_values"
 )
 _CONDITION_KEYS = _key_set("kind control_id query role label text value checked timeout_ms interval_ms")
-_SESSION_LOCKS: Dict[str, threading.RLock] = {}
+_SESSION_LOCKS: dict[str, threading.RLock] = {}
 _SESSION_LOCKS_GUARD = threading.Lock()
 _MAX_DRAG_POINTS = 256
 _MAX_KEY_TOKENS = 16
@@ -98,7 +96,7 @@ def _session_lock(session_id: str) -> threading.RLock:
         return lock
 
 
-def _policy_from_params(params: Dict[str, Any]) -> UiControlPolicy:
+def _policy_from_params(params: dict[str, Any]) -> UiControlPolicy:
     raw = params.get("policy") or {}
     if not isinstance(raw, dict):
         raw = {}
@@ -148,7 +146,7 @@ def _process_name_key(value: str) -> str:
     return Path(value.strip()).stem.casefold()
 
 
-def _scope_from_params(params: Dict[str, Any], policy: UiControlPolicy) -> Dict[str, Any]:
+def _scope_from_params(params: dict[str, Any], policy: UiControlPolicy) -> dict[str, Any]:
     invalid_reason = None
     raw_adapter_scope = params.get("trusted_adapter_scope")
     adapter_scope = raw_adapter_scope if isinstance(raw_adapter_scope, dict) else {}
@@ -232,7 +230,7 @@ def _scope_from_params(params: Dict[str, Any], policy: UiControlPolicy) -> Dict[
     }
 
 
-def _scope_is_trusted_native_target(scope: Dict[str, Any]) -> bool:
+def _scope_is_trusted_native_target(scope: dict[str, Any]) -> bool:
     return bool(
         not scope.get("invalid_reason")
         and scope.get("native_scope_trusted")
@@ -276,7 +274,7 @@ def _role_from_control_type(control_type: Any) -> str:
     }.get(name, name or "control")
 
 
-def _bounds_from_raw(raw: Dict[str, Any]) -> Optional[UiBounds]:
+def _bounds_from_raw(raw: dict[str, Any]) -> Optional[UiBounds]:
     bounds = raw.get("bounds")
     if not isinstance(bounds, dict):
         return None
@@ -291,14 +289,14 @@ def _bounds_from_raw(raw: Dict[str, Any]) -> Optional[UiBounds]:
         return None
 
 
-def _control_id(raw: Dict[str, Any]) -> str:
+def _control_id(raw: dict[str, Any]) -> str:
     runtime_id = str(raw.get("runtime_id") or "").strip()
     if runtime_id:
         return f"cua:{runtime_id}"
     return f"cua:path:{raw.get('fallback_path') or '0'}"
 
 
-def _node_from_cua_dict(raw: Dict[str, Any], snapshot_id: str) -> UiControlNode:
+def _node_from_cua_dict(raw: dict[str, Any], snapshot_id: str) -> UiControlNode:
     children = [
         _node_from_cua_dict(child, snapshot_id) for child in raw.get("children", []) or [] if isinstance(child, dict)
     ]
@@ -338,21 +336,21 @@ def _node_from_cua_dict(raw: Dict[str, Any], snapshot_id: str) -> UiControlNode:
     )
 
 
-def _iter_nodes(node: Dict[str, Any]) -> Iterable[Dict[str, Any]]:
+def _iter_nodes(node: dict[str, Any]) -> Iterable[dict[str, Any]]:
     yield node
     for child in node.get("children", []) or []:
         if isinstance(child, dict):
             yield from _iter_nodes(child)
 
 
-def _find_by_id(snapshot: Dict[str, Any], control_id: str) -> Optional[Dict[str, Any]]:
+def _find_by_id(snapshot: dict[str, Any], control_id: str) -> Optional[dict[str, Any]]:
     for node in _iter_nodes(snapshot["root"]):
         if node.get("id") == control_id:
             return node
     return None
 
 
-def _find_controls(snapshot: Dict[str, Any], params: Dict[str, Any]) -> List[Dict[str, Any]]:
+def _find_controls(snapshot: dict[str, Any], params: dict[str, Any]) -> list[dict[str, Any]]:
     query = str(params.get("query") or "").lower()
     role = str(params.get("role") or "").lower()
     label = str(params.get("label") or "").lower()
@@ -378,7 +376,7 @@ def _find_controls(snapshot: Dict[str, Any], params: Dict[str, Any]) -> List[Dic
     return matches
 
 
-def _is_native_action(action: str, params: Dict[str, Any]) -> bool:
+def _is_native_action(action: str, params: dict[str, Any]) -> bool:
     if action == UiActionKind.CLICK:
         return params.get("x") is not None or params.get("y") is not None
     return action in {
@@ -406,8 +404,8 @@ def _is_game_navigation_key(token: str) -> bool:
     return upper in _GAME_NAVIGATION_NAMED_KEYS
 
 
-def _game_navigation_keys(keys: List[Any]) -> Optional[List[str]]:
-    tokens: List[str] = []
+def _game_navigation_keys(keys: list[Any]) -> Optional[list[str]]:
+    tokens: list[str] = []
     for item in keys:
         if not isinstance(item, str):
             return None
@@ -425,7 +423,7 @@ def _game_navigation_keys(keys: List[Any]) -> Optional[List[str]]:
     return normalized
 
 
-def _validate_action_limits(params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _validate_action_limits(params: dict[str, Any]) -> Optional[dict[str, Any]]:
     path = params.get("path") or []
     if not isinstance(path, list):
         return skill_error("path must be an array", UiErrorCode.INVALID_ACTION)
@@ -483,20 +481,20 @@ def _validate_action_limits(params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _condition_from_params(raw: Dict[str, Any]) -> UiWaitCondition:
+def _condition_from_params(raw: dict[str, Any]) -> UiWaitCondition:
     data = {key: raw[key] for key in _CONDITION_KEYS if key in raw}
     data.setdefault("kind", UiWaitConditionKind.CONTROL_EXISTS)
     return UiWaitCondition(**data)
 
 
-def _resolve_condition_control(snapshot: Dict[str, Any], condition: UiWaitCondition) -> Optional[Dict[str, Any]]:
+def _resolve_condition_control(snapshot: dict[str, Any], condition: UiWaitCondition) -> Optional[dict[str, Any]]:
     if condition.control_id:
         return _find_by_id(snapshot, condition.control_id)
     matches = _find_controls(snapshot, condition.to_dict())
     return matches[0] if matches else None
 
 
-def _condition_matches(snapshot: Dict[str, Any], condition: UiWaitCondition) -> bool:
+def _condition_matches(snapshot: dict[str, Any], condition: UiWaitCondition) -> bool:
     control = _resolve_condition_control(snapshot, condition)
     if condition.kind == UiWaitConditionKind.CONTROL_MISSING:
         return control is None

@@ -23,11 +23,11 @@ Resolution order (matches `crates/meshy-dcc-db/src/application/gateway_admin.rs`
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import logging
 import os
 from pathlib import Path
 import sqlite3
-from typing import Sequence
 
 from meshy_dcc_core._install_lifecycle_runtime import default_registry_dir
 from meshy_dcc_core.constants import ENV_GATEWAY_ADMIN_DB

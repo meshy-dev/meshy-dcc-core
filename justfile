@@ -16,11 +16,8 @@ CLI_BIN := if os_family() == "windows" { ".\\target\\release\\meshy-dcc.exe" } e
 # Feature set for `maturin develop` (no abi3, extension-module linkage)
 DEV_FEATURES := "python-bindings,ext-module," + OPT_FEATURES
 
-# Feature set for abi3 release wheels (Python 3.8+)
+# Feature set for abi3 release wheels (Python 3.9+)
 WHEEL_FEATURES := "python-bindings,ext-module,abi3-py38," + OPT_FEATURES
-
-# Feature set for Python 3.7 native wheels (non-abi3 — PyO3 requires >=3.8 for abi3)
-WHEEL_FEATURES_PY37 := "python-bindings,ext-module," + OPT_FEATURES
 
 default:
     @just --list
@@ -48,9 +45,6 @@ print-dev-features:
 
 print-wheel-features:
     @echo "{{WHEEL_FEATURES}}"
-
-print-wheel-features-py37:
-    @echo "{{WHEEL_FEATURES_PY37}}"
 
 # ── Admin UI ──────────────────────────────────────────────────────────────────
 #
@@ -138,6 +132,32 @@ bench-pipeline:
     cargo run --release -p meshy-dcc-telemetry --example pipeline_bench -- \
         --iterations 500 --output target/pipeline-bench-raw.json
     python scripts/bench_pipeline_report.py {{ budget-args }}
+
+# Run the opt-in skills search benchmark (excluded from default workspace)
+[unix]
+[positional-arguments]
+bench-skills *ARGS:
+    cargo bench --manifest-path crates/meshy-dcc-skills-bench/Cargo.toml ${1+"$@"}
+
+[windows]
+[positional-arguments]
+[script("python")]
+bench-skills *ARGS:
+    import subprocess, sys
+    raise SystemExit(subprocess.call(["cargo", "bench", "--manifest-path", "crates/meshy-dcc-skills-bench/Cargo.toml", *sys.argv[1:]]))
+
+# Run the opt-in skills benchmark CLI (e.g. report, regenerate-seeds)
+[unix]
+[positional-arguments]
+bench-skills-cli *ARGS:
+    cargo run --release --manifest-path crates/meshy-dcc-skills-bench/Cargo.toml --bin skills-bench -- ${1+"$@"}
+
+[windows]
+[positional-arguments]
+[script("python")]
+bench-skills-cli *ARGS:
+    import subprocess, sys
+    raise SystemExit(subprocess.call(["cargo", "run", "--release", "--manifest-path", "crates/meshy-dcc-skills-bench/Cargo.toml", "--bin", "skills-bench", "--", *sys.argv[1:]]))
 
 # Regenerate workspace-hack (run after dependency updates to fix CI)
 hakari-generate:
@@ -233,19 +253,6 @@ build *EXTRA:
     just stubgen
     maturin build --release --out dist --features {{WHEEL_FEATURES}} {{EXTRA}}
 
-# Build the py37-lite pure-Python wheel (py3-none-any).
-# Uses no PyO3 features so maturin produces a wheel with only pure-Python
-# sources — no compiled _core extension. The wheel is tagged py3-none-any
-# and installable on Python 3.7 (Maya 2022 / Blender 2.83).
-build-py37-lite:
-    python scripts/build_py37_pure_wheel.py
-
-# Build Python 3.7 native wheel (non-abi3, compiled _core extension).
-# EXTRA is forwarded to maturin (e.g. `-i python3.7`, `--target x86_64`).
-build-py37 *EXTRA:
-    just stubgen
-    maturin build --release --out dist --features {{WHEEL_FEATURES_PY37}} {{EXTRA}}
-
 # Install dev/test dependencies
 install-dev-deps:
     pip install maturin pytest pytest-cov anyio jsonschema ruff
@@ -328,10 +335,6 @@ lint-py:
 # Lint bundled, example, and fixture skills with the built production CLI
 lint-skills: build-cli
     {{CLI_BIN}} lint --max-depth 4 python/meshy_dcc_core/skills examples/skills examples/remote-server/skills examples/rez-skills tests/fixtures/skills tests/fixtures/prompts_skills
-
-# Verify pure-Python sources parse on Python 3.7 (cp37 wheel parity).
-check-py37-syntax:
-    vx python@3.7 scripts/check_py37_syntax.py
 
 # Verify declared dependencies match the VFX Platform baseline for the declared host.
 check-vfx-baseline:

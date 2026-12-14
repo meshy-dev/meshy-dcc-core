@@ -8,16 +8,14 @@ inventing a different URI and metadata shape.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field
 import json
 from pathlib import Path
 import re
 from typing import Any
-from typing import Dict
-from typing import Iterable
-from typing import List
-from typing import Mapping
 from typing import Optional
 from typing import Union
 
@@ -37,9 +35,9 @@ USD_JSON_MIME = "application/json"
 USD_MARKDOWN_MIME = "text/markdown"
 
 ResourceSpec = Union[str, Path, Mapping[str, Any]]
-ResourceContent = Union[str, bytes, Mapping[str, Any], List[Any]]
+ResourceContent = Union[str, bytes, Mapping[str, Any], list[Any]]
 
-_USD_FAMILY_ROOTS: Dict[str, str] = {
+_USD_FAMILY_ROOTS: dict[str, str] = {
     "layer": USD_LAYERS_URI,
     "asset": USD_ASSETS_URI,
     "material": USD_MATERIALS_URI,
@@ -64,7 +62,7 @@ class UsdProjectResource:
     file_ref: Optional[Mapping[str, Any]] = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
-    def list_entry(self) -> Dict[str, str]:
+    def list_entry(self) -> dict[str, str]:
         """Return the MCP ``resources/list`` entry for this record."""
         return {
             "uri": self.uri,
@@ -73,9 +71,9 @@ class UsdProjectResource:
             "mimeType": self.mime_type,
         }
 
-    def manifest_entry(self) -> Dict[str, Any]:
+    def manifest_entry(self) -> dict[str, Any]:
         """Return the stable JSON metadata entry for family root resources."""
-        entry: Dict[str, Any] = {
+        entry: dict[str, Any] = {
             "uri": self.uri,
             "name": self.name,
             "description": self.description,
@@ -98,15 +96,15 @@ class UsdProjectResourceProvider:
         self._records = {record.uri: record for record in records}
 
     @property
-    def records(self) -> List[UsdProjectResource]:
+    def records(self) -> list[UsdProjectResource]:
         """Return resource records in deterministic URI order."""
         return [self._records[uri] for uri in sorted(self._records)]
 
-    def list_resources(self) -> List[Dict[str, str]]:
+    def list_resources(self) -> list[dict[str, str]]:
         """Return rich MCP ``resources/list`` metadata for the Python producer."""
         return [record.list_entry() for record in self.records]
 
-    def __call__(self, uri: str) -> Dict[str, Any]:
+    def __call__(self, uri: str) -> dict[str, Any]:
         record = self._records.get(uri)
         if record is None:
             return {
@@ -168,11 +166,11 @@ def build_usd_project_resources(
     packages: Iterable[ResourceSpec] = (),
     scheme: str = USD_RESOURCE_SCHEME,
     project_label: Optional[str] = None,
-) -> List[UsdProjectResource]:
+) -> list[UsdProjectResource]:
     """Build deterministic USD resource records without registering them."""
     root = Path(project_root)
     label = _safe_display_name(project_label or root.name or "USD project")
-    records: List[UsdProjectResource] = []
+    records: list[UsdProjectResource] = []
 
     if stage is not None:
         records.append(
@@ -256,7 +254,7 @@ def _record_from_spec(
 
 def _family_root_record(
     kind: str,
-    children: List[UsdProjectResource],
+    children: list[UsdProjectResource],
     *,
     scheme: str,
     label: str,
@@ -287,7 +285,7 @@ def _family_root_record(
     )
 
 
-def _producer_content(record: UsdProjectResource) -> Dict[str, Any]:
+def _producer_content(record: UsdProjectResource) -> dict[str, Any]:
     if isinstance(record.content, bytes):
         return {"mimeType": record.mime_type, "blob": record.content}
     if isinstance(record.content, (dict, list)):
@@ -329,11 +327,11 @@ def _coerce_path(value: Union[str, Path], root: Path) -> Path:
     return path if path.is_absolute() else root / path
 
 
-def _file_ref(path: Optional[Path], mime: str, display_name: str) -> Optional[Dict[str, Any]]:
+def _file_ref(path: Optional[Path], mime: str, display_name: str) -> Optional[dict[str, Any]]:
     if path is None:
         return None
     resolved = path.resolve()
-    ref: Dict[str, Any] = {
+    ref: dict[str, Any] = {
         "uri": resolved.as_uri(),
         "mime": mime,
         "display_name": display_name,
@@ -343,7 +341,7 @@ def _file_ref(path: Optional[Path], mime: str, display_name: str) -> Optional[Di
     return ref
 
 
-def _base_metadata(root: Path, label: str) -> Dict[str, Any]:
+def _base_metadata(root: Path, label: str) -> dict[str, Any]:
     return {
         "project_root_label": label,
         "project_root": str(root),
@@ -373,8 +371,8 @@ def _slug(value: str) -> str:
     return slug or "resource"
 
 
-def _dedupe_records(records: List[UsdProjectResource]) -> List[UsdProjectResource]:
-    deduped: Dict[str, UsdProjectResource] = {}
+def _dedupe_records(records: list[UsdProjectResource]) -> list[UsdProjectResource]:
+    deduped: dict[str, UsdProjectResource] = {}
     for record in records:
         deduped[record.uri] = record
     return [deduped[uri] for uri in sorted(deduped)]

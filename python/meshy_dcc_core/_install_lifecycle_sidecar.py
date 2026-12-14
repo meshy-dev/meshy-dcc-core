@@ -6,6 +6,7 @@ imports :mod:`meshy_dcc_core._core`.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import contextlib
 import os
 from pathlib import Path
@@ -14,11 +15,7 @@ import subprocess
 import sys
 import time
 from typing import Any
-from typing import Dict
-from typing import Iterable
-from typing import List
 from typing import Optional
-from typing import Tuple
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -39,7 +36,7 @@ SERVER_BINARY_VERSION_TIMEOUT_SECS = 1.0
 STDIO_TAIL_BYTES = 4096
 
 
-def sidecar_host_rpc_dispatch_contract(host_rpc: Any) -> Dict[str, Any]:
+def sidecar_host_rpc_dispatch_contract(host_rpc: Any) -> dict[str, Any]:
     """Classify whether a sidecar host RPC URI can prove tool dispatch.
 
     The generic sidecar may still start for unsupported schemes so operators
@@ -142,8 +139,8 @@ def build_sidecar_command(
     legacy_gateway_election: bool = False,
     require_dispatch_capable: bool = False,
     extra_args: Optional[Iterable[Any]] = None,
-    env: Optional[Dict[str, str]] = None,
-) -> Dict[str, Any]:
+    env: Optional[dict[str, str]] = None,
+) -> dict[str, Any]:
     """Build an import-light ``meshy-dcc-server sidecar`` launch contract.
 
     DCC startup hooks can call this helper before importing any native
@@ -310,17 +307,17 @@ def launch_sidecar(
     extra_args: Optional[Iterable[Any]] = None,
     detached: bool = True,
     cwd: Optional[Any] = None,
-    env: Optional[Dict[str, str]] = None,
+    env: Optional[dict[str, str]] = None,
     wait_ready_timeout_secs: Optional[float] = None,
     poll_interval_secs: float = 0.25,
     probe_tool: Optional[str] = None,
-    probe_arguments: Optional[Dict[str, Any]] = None,
+    probe_arguments: Optional[dict[str, Any]] = None,
     probe_timeout_secs: float = 3.0,
     stdio_log_dir: Optional[Any] = None,
     capture_stdio: bool = True,
     liveness_check_secs: float = 0.0,
     return_process: bool = False,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Start a per-DCC sidecar without importing native ``meshy_dcc_core``.
 
     By default the helper returns as soon as ``subprocess.Popen`` succeeds so
@@ -373,7 +370,7 @@ def launch_sidecar(
         failed["server_binary"] = contract.get("server_binary")
         return failed
 
-    kwargs: Dict[str, Any] = {
+    kwargs: dict[str, Any] = {
         "env": popen_env,
         "stdin": subprocess.DEVNULL,
         "stdout": stdio["stdout_handle"],
@@ -442,7 +439,7 @@ def launch_sidecar(
     return result
 
 
-def _merged_env(env: Optional[Dict[str, str]]) -> Dict[str, str]:
+def _merged_env(env: Optional[dict[str, str]]) -> dict[str, str]:
     environment = dict(os.environ)
     if env:
         environment.update(env)
@@ -479,14 +476,14 @@ def _normalize_instance_id(value: Optional[Any]) -> Optional[str]:
         return None
 
 
-def _resolve_server_bin(server_bin: Optional[str], env: Dict[str, str]) -> str:
+def _resolve_server_bin(server_bin: Optional[str], env: dict[str, str]) -> str:
     configured = _configured_server_bin(server_bin, env)
     if configured:
         return configured
     return shutil.which("meshy-dcc-server") or "meshy-dcc-server"
 
 
-def _server_binary_diagnostic(server_bin: Optional[str], env: Dict[str, str]) -> Dict[str, Any]:
+def _server_binary_diagnostic(server_bin: Optional[str], env: dict[str, str]) -> dict[str, Any]:
     explicit = str(server_bin or "").strip()
     env_configured = str(env.get(ENV_SERVER_BIN) or "").strip()
     configured = explicit or env_configured
@@ -506,14 +503,14 @@ def _server_binary_diagnostic(server_bin: Optional[str], env: Dict[str, str]) ->
     }
 
 
-def _configured_server_bin(server_bin: Optional[str], env: Dict[str, str]) -> str:
+def _configured_server_bin(server_bin: Optional[str], env: dict[str, str]) -> str:
     return str(server_bin or "").strip() or str(env.get(ENV_SERVER_BIN) or "").strip()
 
 
 def _probe_server_binary_version(
     command: str,
-    env: Dict[str, str],
-) -> Tuple[Optional[str], Optional[str]]:
+    env: dict[str, str],
+) -> tuple[Optional[str], Optional[str]]:
     try:
         result = subprocess.run(
             [command, "--version"],
@@ -536,18 +533,18 @@ def _probe_server_binary_version(
     return None, detail
 
 
-def _append_flag_value(command: List[str], flag: str, value: Optional[Any]) -> None:
+def _append_flag_value(command: list[str], flag: str, value: Optional[Any]) -> None:
     if value in (None, ""):
         return
     command.extend([flag, str(value)])
 
 
 def _build_stdio_contract(
-    contract: Dict[str, Any],
+    contract: dict[str, Any],
     *,
     stdio_log_dir: Optional[Any],
     capture_stdio: bool,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     if not capture_stdio:
         return {
             "stdout_handle": subprocess.DEVNULL,
@@ -601,7 +598,7 @@ def _file_size(path: Path) -> int:
         return 0
 
 
-def _sidecar_log_stem(contract: Dict[str, Any]) -> str:
+def _sidecar_log_stem(contract: dict[str, Any]) -> str:
     selector = contract.get("readiness_selector") if isinstance(contract.get("readiness_selector"), dict) else {}
     identity = selector.get("instance_id") or contract.get("watch_pid") or "unknown"
     return "sidecar-{}-{}".format(_safe_log_token(contract.get("dcc_type")), _safe_log_token(identity))
@@ -620,10 +617,10 @@ def _safe_log_token(value: Any) -> str:
 
 
 def _sidecar_early_exit_diagnostics(
-    contract: Dict[str, Any],
-    stdio: Dict[str, Any],
-    liveness: Dict[str, Any],
-) -> Dict[str, Any]:
+    contract: dict[str, Any],
+    stdio: dict[str, Any],
+    liveness: dict[str, Any],
+) -> dict[str, Any]:
     tail = _stdio_tail_diagnostics(stdio)
     return {
         "reason": "sidecar_exited_during_startup",
@@ -633,7 +630,7 @@ def _sidecar_early_exit_diagnostics(
     }
 
 
-def _sidecar_early_exit_message(early_exit: Dict[str, Any]) -> str:
+def _sidecar_early_exit_message(early_exit: dict[str, Any]) -> str:
     stderr_tail = str(early_exit.get("stderr_tail") or "").strip()
     if stderr_tail:
         summary = " ".join(stderr_tail.split())
@@ -643,7 +640,7 @@ def _sidecar_early_exit_message(early_exit: Dict[str, Any]) -> str:
     return "Sidecar process exited before the startup liveness check completed."
 
 
-def _argv_metadata(command: Any) -> Dict[str, Any]:
+def _argv_metadata(command: Any) -> dict[str, Any]:
     if not isinstance(command, list) or not command:
         return {"program": None, "subcommand": None, "flags": []}
     argv = [str(part) for part in command]
@@ -654,7 +651,7 @@ def _argv_metadata(command: Any) -> Dict[str, Any]:
     }
 
 
-def _stdio_tail_diagnostics(stdio: Dict[str, Any]) -> Dict[str, Any]:
+def _stdio_tail_diagnostics(stdio: dict[str, Any]) -> dict[str, Any]:
     stdout_path = stdio.get("stdout_path")
     stderr_path = stdio.get("stderr_path")
     stdout_start_offset = stdio.get("stdout_start_offset")
@@ -679,7 +676,7 @@ def _stdio_tail_diagnostics(stdio: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _read_text_tail(path: Any, start_offset: Any = 0) -> Tuple[Optional[str], Optional[str]]:
+def _read_text_tail(path: Any, start_offset: Any = 0) -> tuple[Optional[str], Optional[str]]:
     if not path:
         return None, None
     offset = _parse_non_negative_int(start_offset)
@@ -708,7 +705,7 @@ def _parse_non_negative_int(value: Any) -> Optional[int]:
     return parsed if parsed >= 0 else None
 
 
-def _check_early_liveness(proc: Any, timeout_secs: float) -> Dict[str, Any]:
+def _check_early_liveness(proc: Any, timeout_secs: float) -> dict[str, Any]:
     timeout = max(0.0, float(timeout_secs or 0.0))
     if timeout <= 0:
         return {
@@ -803,7 +800,7 @@ def _websocket_dispatch_uri_validation_error(endpoint: str, scheme: str) -> Opti
     return None
 
 
-def _sidecar_launch_next_action(dispatch_contract: Dict[str, Any]) -> str:
+def _sidecar_launch_next_action(dispatch_contract: dict[str, Any]) -> str:
     if dispatch_contract.get("dispatch_ready_capable"):
         return (
             "Spawn this command from the DCC startup hook; use readiness_command "
@@ -816,7 +813,7 @@ def _sidecar_launch_next_action(dispatch_contract: Dict[str, Any]) -> str:
     )
 
 
-def _sidecar_readiness_contract(dispatch_contract: Dict[str, Any]) -> Dict[str, Any]:
+def _sidecar_readiness_contract(dispatch_contract: dict[str, Any]) -> dict[str, Any]:
     dispatch_capable = bool(dispatch_contract.get("dispatch_ready_capable"))
     direct_use_status = "requires_ready_verdict" if dispatch_capable else "diagnostics_only"
     message = (
@@ -838,7 +835,7 @@ def _sidecar_readiness_contract(dispatch_contract: Dict[str, Any]) -> Dict[str, 
     }
 
 
-def _unchecked_launch_readiness(contract: Dict[str, Any]) -> Dict[str, Any]:
+def _unchecked_launch_readiness(contract: dict[str, Any]) -> dict[str, Any]:
     readiness_contract = contract.get("readiness_contract")
     if not isinstance(readiness_contract, dict):
         readiness_contract = _sidecar_readiness_contract(contract.get("dispatch_contract", {}))
@@ -860,7 +857,7 @@ def _build_readiness_argv(
     host_rpc: str,
     registry_path: Path,
     instance_id: Optional[str],
-) -> List[str]:
+) -> list[str]:
     command = [
         "sidecar-ready",
         "--dcc",
@@ -875,13 +872,13 @@ def _build_readiness_argv(
 
 
 def _build_readiness_command(
-    env: Dict[str, str],
+    env: dict[str, str],
     *,
     dcc_type: str,
     host_rpc: str,
     registry_path: Path,
     instance_id: Optional[str],
-) -> List[str]:
+) -> list[str]:
     python_bin = str(env.get(ENV_PYTHON_EXECUTABLE) or sys.executable)
     return [
         python_bin,
@@ -905,9 +902,9 @@ def _check_launch_readiness(
     timeout_secs: float,
     poll_interval_secs: float,
     probe_tool: Optional[str],
-    probe_arguments: Optional[Dict[str, Any]],
+    probe_arguments: Optional[dict[str, Any]],
     probe_timeout_secs: float,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     from ._install_lifecycle_readiness import sidecar_readiness_status
     from ._install_lifecycle_readiness import wait_for_sidecar_ready
 
@@ -935,7 +932,7 @@ def _check_launch_readiness(
     )
 
 
-def _failed(reason: str, message: str) -> Dict[str, Any]:
+def _failed(reason: str, message: str) -> dict[str, Any]:
     return {
         "success": False,
         "status": "failed",

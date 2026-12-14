@@ -17,6 +17,8 @@ this module supplies its executor closure and dispatcher protocol.
 from __future__ import annotations
 
 import collections.abc
+from collections.abc import Mapping
+from collections.abc import Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field
@@ -34,8 +36,6 @@ import types
 import typing
 from typing import Any
 from typing import Callable
-from typing import Mapping
-from typing import Sequence
 import uuid
 
 from meshy_dcc_core._server._continuation_lifecycle import resolve_bridge_result

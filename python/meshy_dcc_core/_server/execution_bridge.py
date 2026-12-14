@@ -9,11 +9,11 @@ attachment.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import logging
 import os
 from typing import Any
 from typing import Callable
-from typing import Mapping
 
 from meshy_dcc_core._runtime.core_availability import is_core_extension_available
 from meshy_dcc_core._server._gateway_registry import registered_instance_project

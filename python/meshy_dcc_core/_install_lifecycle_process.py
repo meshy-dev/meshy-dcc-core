@@ -9,7 +9,6 @@ from pathlib import Path
 import signal
 import time
 from typing import Any
-from typing import Dict
 from typing import Optional
 
 from ._path_util import to_resolved_path as _to_path
@@ -56,7 +55,7 @@ def is_pid_alive(pid: Optional[int]) -> bool:
     return True
 
 
-def terminate_pid(pid: int, timeout_secs: float, target_kind: str) -> Dict[str, Any]:
+def terminate_pid(pid: int, timeout_secs: float, target_kind: str) -> dict[str, Any]:
     if not is_pid_alive(pid):
         return {"pid": pid, "target": target_kind, "status": "already_stopped"}
     try:

@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
-from typing import Dict
-from typing import List
 
 from _common import VerificationToolError
 from _common import existing_file
@@ -15,7 +13,7 @@ from _common import run_tool
 from _common import success
 
 
-def _build_command(inputs: List[Path], output: Path, layout: str, overwrite: bool) -> List[str]:
+def _build_command(inputs: list[Path], output: Path, layout: str, overwrite: bool) -> list[str]:
     argv = ["ffmpeg"]
     for path in inputs:
         argv += ["-i", str(path)]
@@ -32,7 +30,7 @@ def make_comparison_sheet(
     layout: Any = "horizontal",
     overwrite: Any = False,
     timeout_secs: Any = 30,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Composite reference + renders side-by-side into one sheet (no scores)."""
     reference = existing_file("reference_path", reference_path)
     if not render_paths:
@@ -77,7 +75,7 @@ def make_comparison_sheet(
     )
 
 
-def main(**params: Any) -> Dict[str, Any]:
+def main(**params: Any) -> dict[str, Any]:
     """Run the make_comparison_sheet tool."""
     return run_tool(make_comparison_sheet, params)
 

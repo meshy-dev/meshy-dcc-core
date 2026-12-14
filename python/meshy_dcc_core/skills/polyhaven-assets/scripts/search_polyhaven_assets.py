@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from typing import Any
-from typing import Dict
 from typing import Optional
 
 import _polyhaven as polyhaven
@@ -25,7 +24,7 @@ def _text_list(value: Any) -> list:
 
 
 @skill_entry
-def main(query: Optional[str] = None, asset_type: str = "hdris", limit: int = 10, **_: Any) -> Dict[str, Any]:
+def main(query: Optional[str] = None, asset_type: str = "hdris", limit: int = 10, **_: Any) -> dict[str, Any]:
     """Search Poly Haven; HDRIs unless another asset type is asked for."""
     if asset_type not in ASSET_TYPES:
         return skill_error("Unknown Poly Haven asset type", "invalid-asset-type", allowed=list(ASSET_TYPES))

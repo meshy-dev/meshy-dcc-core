@@ -7,6 +7,8 @@ host-owned input directory without leaking workstation paths to agents.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextlib import suppress
 from dataclasses import dataclass
@@ -21,9 +23,6 @@ import shutil
 import tempfile
 import time
 from typing import Any
-from typing import Dict
-from typing import Iterator
-from typing import Mapping
 from typing import Optional
 from typing import Union
 
@@ -161,16 +160,16 @@ class AssetSyncRevision:
     size_bytes: int
     format: str
     mime: str
-    file_ref: Dict[str, Any]
+    file_ref: dict[str, Any]
     source_instance_id: Optional[str] = None
     base_revision: Optional[int] = None
     created_at: str = field(default_factory=_utc_now)
-    spatial: Optional[Dict[str, Any]] = None
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    spatial: Optional[dict[str, Any]] = None
+    metadata: dict[str, Any] = field(default_factory=dict)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Return the path-free JSON wire representation."""
-        result: Dict[str, Any] = {
+        result: dict[str, Any] = {
             "channel_id": self.channel_id,
             "asset_id": self.asset_id,
             "revision": self.revision,

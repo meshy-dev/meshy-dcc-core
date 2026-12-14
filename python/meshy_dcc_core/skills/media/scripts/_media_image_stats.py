@@ -14,10 +14,7 @@ import os
 from pathlib import Path
 import tempfile
 from typing import Any
-from typing import Dict
-from typing import List
 from typing import Optional
-from typing import Tuple
 
 from _media_common import MediaToolError
 from _media_common import existing_file
@@ -32,7 +29,7 @@ from _media_common import vx_command
 _UNIFORM_CONTRAST_THRESHOLD = 2
 
 
-def compute_image_stats_from_gray(data: bytes, width: int, height: int) -> Dict[str, Any]:
+def compute_image_stats_from_gray(data: bytes, width: int, height: int) -> dict[str, Any]:
     """Compute luma statistics from raw 8-bit grayscale frame bytes.
 
     Pure-Python and dependency-free so it is unit-testable without ffmpeg or vx.
@@ -82,7 +79,7 @@ def compute_image_stats_from_gray(data: bytes, width: int, height: int) -> Dict[
     }
 
 
-def build_image_stats_command(input_path: Any, sample_size: Any = 256) -> Tuple[List[str], Path, int]:
+def build_image_stats_command(input_path: Any, sample_size: Any = 256) -> tuple[list[str], Path, int]:
     """Build the ffmpeg command that dumps one downscaled gray frame to a temp file.
 
     The output path is reserved up front with :func:`tempfile.mkstemp`, so the
@@ -118,14 +115,14 @@ def build_image_stats_command(input_path: Any, sample_size: Any = 256) -> Tuple[
     return command, Path(tmp_name), size
 
 
-def _image_dimensions(input_file: Path, timeout_secs: Any) -> Tuple[Optional[int], Optional[int]]:
+def _image_dimensions(input_file: Path, timeout_secs: Any) -> tuple[Optional[int], Optional[int]]:
     probe_result = probe(str(input_file), timeout_secs=timeout_secs)
     media = (probe_result.get("context") or {}).get("media") or {}
     video = media.get("video") or {}
     return video.get("width"), video.get("height")
 
 
-def image_stats(input_path: Any, timeout_secs: Any = 30, sample_size: Any = 256) -> Dict[str, Any]:
+def image_stats(input_path: Any, timeout_secs: Any = 30, sample_size: Any = 256) -> dict[str, Any]:
     """Compute in-band image statistics for a media file.
 
     Decodes the first frame (image or video) with vx-managed ffmpeg, downscales

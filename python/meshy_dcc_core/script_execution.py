@@ -15,6 +15,7 @@ re-exported here so existing imports keep working unchanged.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from collections.abc import Sequence
 import contextlib
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -25,7 +26,6 @@ import json
 from pathlib import Path
 import sys
 from typing import Any
-from typing import Sequence
 from typing import TextIO
 
 from meshy_dcc_core.errors import MeshyDccError

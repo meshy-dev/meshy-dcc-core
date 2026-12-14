@@ -8,6 +8,7 @@ reason about a concrete file instead of an opaque inline ``code`` string.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import contextlib
 from dataclasses import dataclass
 from datetime import datetime
@@ -20,7 +21,6 @@ from pathlib import Path
 import re
 import tempfile
 from typing import Any
-from typing import Mapping
 import uuid
 
 from meshy_dcc_core.constants import ENV_SCRIPT_MATERIALIZATION_ROOT

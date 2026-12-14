@@ -24,6 +24,7 @@ The persistence layer is **best-effort**:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import contextlib
 from dataclasses import asdict
 from dataclasses import dataclass
@@ -34,7 +35,6 @@ import os
 from pathlib import Path
 import tempfile
 import time
-from typing import Sequence
 
 from meshy_dcc_core import admin_sqlite_lane
 from meshy_dcc_core.env import meshy_dcc_state_root

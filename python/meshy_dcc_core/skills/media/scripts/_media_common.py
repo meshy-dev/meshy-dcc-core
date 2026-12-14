@@ -7,6 +7,8 @@ importing the compiled meshy_dcc_core extension.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from collections.abc import Sequence
 import json
 import os
 from pathlib import Path
@@ -15,13 +17,7 @@ import subprocess
 import sys
 from typing import Any
 from typing import Callable
-from typing import Dict
-from typing import Iterable
-from typing import List
 from typing import Optional
-from typing import Sequence
-from typing import Set
-from typing import Tuple
 
 import _vx_bootstrap
 
@@ -43,8 +39,8 @@ class MediaToolError(Exception):
         code: str,
         *,
         prompt: Optional[str] = None,
-        possible_solutions: Optional[List[str]] = None,
-        context: Optional[Dict[str, Any]] = None,
+        possible_solutions: Optional[list[str]] = None,
+        context: Optional[dict[str, Any]] = None,
     ) -> None:
         super().__init__(message)
         self.message = message
@@ -54,7 +50,7 @@ class MediaToolError(Exception):
         self.context = context or {}
 
 
-def skill_success(message: str, **context: Any) -> Dict[str, Any]:
+def skill_success(message: str, **context: Any) -> dict[str, Any]:
     """Return a meshy-dcc-core-compatible success envelope."""
     return {
         "success": True,
@@ -65,7 +61,7 @@ def skill_success(message: str, **context: Any) -> Dict[str, Any]:
     }
 
 
-def skill_error(error: MediaToolError) -> Dict[str, Any]:
+def skill_error(error: MediaToolError) -> dict[str, Any]:
     """Return a meshy-dcc-core-compatible error envelope."""
     context = dict(error.context)
     if error.possible_solutions:
@@ -79,7 +75,7 @@ def skill_error(error: MediaToolError) -> Dict[str, Any]:
     }
 
 
-def emit(result: Dict[str, Any]) -> None:
+def emit(result: dict[str, Any]) -> None:
     """Print one JSON result envelope."""
     print(json.dumps(result, sort_keys=True))
 
@@ -100,7 +96,7 @@ def _parse_cli_value(value: str) -> Any:
         return value
 
 
-def _read_stdin_json() -> Dict[str, Any]:
+def _read_stdin_json() -> dict[str, Any]:
     if sys.stdin is None or sys.stdin.isatty():
         return {}
     raw = sys.stdin.read()
@@ -123,9 +119,9 @@ def _read_stdin_json() -> Dict[str, Any]:
     return data
 
 
-def _read_cli_params(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+def _read_cli_params(argv: Optional[Sequence[str]] = None) -> dict[str, Any]:
     args = list(sys.argv[1:] if argv is None else argv)
-    params: Dict[str, Any] = {}
+    params: dict[str, Any] = {}
     index = 0
     while index < len(args):
         key = args[index]
@@ -145,7 +141,7 @@ def _read_cli_params(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     return params
 
 
-def read_params(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+def read_params(argv: Optional[Sequence[str]] = None) -> dict[str, Any]:
     """Read params from stdin JSON, falling back to generic CLI flags."""
     stdin_params = _read_stdin_json()
     if stdin_params:
@@ -153,7 +149,7 @@ def read_params(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     return _read_cli_params(argv)
 
 
-def run_tool(func: Callable[..., Dict[str, Any]], params: Dict[str, Any]) -> Dict[str, Any]:
+def run_tool(func: Callable[..., dict[str, Any]], params: dict[str, Any]) -> dict[str, Any]:
     """Run a tool implementation and convert exceptions to result envelopes."""
     try:
         return func(**params)
@@ -217,7 +213,7 @@ def output_file(
     value: Any,
     *,
     overwrite: bool,
-    suffixes: Optional[Tuple[str, ...]] = None,
+    suffixes: Optional[tuple[str, ...]] = None,
 ) -> Path:
     path = _path(name, value)
     if suffixes and path.suffix.lower() not in suffixes:
@@ -353,7 +349,7 @@ def int_value(
     return int(number)
 
 
-def _validate_basename_pattern(name: str, value: Any, suffixes: Tuple[str, ...]) -> str:
+def _validate_basename_pattern(name: str, value: Any, suffixes: tuple[str, ...]) -> str:
     pattern = _require_string(name, value)
     if "/" in pattern or "\\" in pattern:
         raise MediaToolError(
@@ -392,7 +388,7 @@ def resolve_sequence_source(
     input_pattern: Optional[str] = None,
     input_dir: Optional[str] = None,
     frame_glob: Optional[str] = None,
-) -> Tuple[str, bool]:
+) -> tuple[str, bool]:
     """Return an ffmpeg input pattern and whether it requires glob mode."""
     has_pattern = bool(input_pattern)
     has_dir = bool(input_dir)
@@ -430,7 +426,7 @@ def resolve_sequence_source(
     return str(directory / glob_pattern), True
 
 
-def vx_command(tool: str, args: Sequence[str]) -> List[str]:
+def vx_command(tool: str, args: Sequence[str]) -> list[str]:
     """Build a fixed vx-managed media command."""
     if tool not in {"ffmpeg", "ffprobe"}:
         raise MediaToolError(
@@ -486,7 +482,7 @@ def _format_number(number: float) -> str:
     return str(number)
 
 
-def _video_quality_args(codec: str, quality: Any, default: int = 18) -> List[str]:
+def _video_quality_args(codec: str, quality: Any, default: int = 18) -> list[str]:
     value = int_value("quality", quality, default, minimum=0, maximum=51)
     if codec in {"mpeg4", "prores_ks"}:
         q_value = min(31, max(1, value or 1))
@@ -494,7 +490,7 @@ def _video_quality_args(codec: str, quality: Any, default: int = 18) -> List[str
     return ["-crf", str(value)]
 
 
-def build_probe_command(input_path: Any) -> List[str]:
+def build_probe_command(input_path: Any) -> list[str]:
     input_file = existing_file("input_path", input_path)
     return vx_command(
         "ffprobe",
@@ -521,7 +517,7 @@ def build_sequence_to_mp4_command(
     pix_fmt: Any = None,
     quality: Any = 18,
     overwrite: Any = False,
-) -> Tuple[List[str], Path, str]:
+) -> tuple[list[str], Path, str]:
     overwrite_bool = bool_value("overwrite", overwrite)
     output = output_file("output_path", output_path, overwrite=overwrite_bool, suffixes=(".mp4",))
     source, is_glob = resolve_sequence_source(
@@ -551,7 +547,7 @@ def build_transcode_command(
     pix_fmt: Any = None,
     quality: Any = 18,
     overwrite: Any = False,
-) -> Tuple[List[str], Path]:
+) -> tuple[list[str], Path]:
     input_file = existing_file("input_path", input_path)
     overwrite_bool = bool_value("overwrite", overwrite)
     output = output_file("output_path", output_path, overwrite=overwrite_bool, suffixes=VIDEO_SUFFIXES)
@@ -579,7 +575,7 @@ def build_extract_frames_command(
     fps: Any = None,
     overwrite: Any = False,
     create_output_dir: Any = True,
-) -> Tuple[List[str], Path, str]:
+) -> tuple[list[str], Path, str]:
     input_file = existing_file("input_path", input_path)
     overwrite_bool = bool_value("overwrite", overwrite)
     create_dir = bool_value("create_output_dir", create_output_dir, True)
@@ -611,7 +607,7 @@ def build_thumbnail_command(
     width: Any = None,
     quality: Any = 2,
     overwrite: Any = False,
-) -> Tuple[List[str], Path]:
+) -> tuple[list[str], Path]:
     input_file = existing_file("input_path", input_path)
     overwrite_bool = bool_value("overwrite", overwrite)
     output = output_file("output_path", output_path, overwrite=overwrite_bool, suffixes=IMAGE_SUFFIXES)
@@ -717,7 +713,7 @@ def assert_nonempty_file(path: Path, field: str) -> None:
         )
 
 
-def parse_probe(stdout: str) -> Dict[str, Any]:
+def parse_probe(stdout: str) -> dict[str, Any]:
     try:
         data = json.loads(stdout)
     except json.JSONDecodeError as exc:
@@ -730,7 +726,7 @@ def parse_probe(stdout: str) -> Dict[str, Any]:
     fmt = data.get("format") or {}
     video = next((stream for stream in streams if stream.get("codec_type") == "video"), None)
     audio = next((stream for stream in streams if stream.get("codec_type") == "audio"), None)
-    summary: Dict[str, Any] = {
+    summary: dict[str, Any] = {
         "filename": fmt.get("filename"),
         "format_name": fmt.get("format_name"),
         "duration": _safe_float(fmt.get("duration")),
@@ -769,7 +765,7 @@ def _safe_int(value: Any) -> Optional[int]:
         return None
 
 
-def probe(input_path: Any, timeout_secs: Any = 30) -> Dict[str, Any]:
+def probe(input_path: Any, timeout_secs: Any = 30) -> dict[str, Any]:
     command = build_probe_command(input_path)
     stdout = run_command(command, timeout_secs, allow_auto_install=False)
     info = parse_probe(stdout)
@@ -792,7 +788,7 @@ def sequence_to_mp4(
     quality: Any = 18,
     overwrite: Any = False,
     timeout_secs: Any = 300,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     command, output, source = build_sequence_to_mp4_command(
         output_path=output_path,
         input_pattern=input_pattern,
@@ -823,7 +819,7 @@ def transcode(
     quality: Any = 18,
     overwrite: Any = False,
     timeout_secs: Any = 300,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     command, output = build_transcode_command(
         input_path=input_path,
         output_path=output_path,
@@ -851,7 +847,7 @@ def extract_frames(
     overwrite: Any = False,
     create_output_dir: Any = True,
     timeout_secs: Any = 300,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     command, out_dir, pattern = build_extract_frames_command(
         input_path=input_path,
         output_dir=output_dir,
@@ -889,7 +885,7 @@ def thumbnail(
     quality: Any = 2,
     overwrite: Any = False,
     timeout_secs: Any = 30,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     command, output = build_thumbnail_command(
         input_path=input_path,
         output_path=output_path,
@@ -908,6 +904,6 @@ def thumbnail(
     )
 
 
-def _matching_outputs(directory: Path, pattern: str) -> Set[Path]:
+def _matching_outputs(directory: Path, pattern: str) -> set[Path]:
     glob_pattern = re.sub(r"%0?\d*d", "*", pattern)
     return {path for path in directory.glob(glob_pattern) if path.is_file()}

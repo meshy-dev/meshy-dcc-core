@@ -46,13 +46,12 @@ Example:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 # Import built-in modules
 from dataclasses import dataclass
 from dataclasses import field
 from typing import Any
-from typing import Dict
-from typing import List
-from typing import Mapping
 from typing import Optional
 
 from meshy_dcc_core.errors import MeshyDccError
@@ -191,9 +190,9 @@ class ImportWarning:
     message: str
     detail: Optional[str] = None
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Serialize this warning to a plain dict."""
-        result: Dict[str, Any] = {
+        result: dict[str, Any] = {
             "code": self.code,
             "message": self.message,
         }
@@ -241,9 +240,9 @@ class AssetAttribution:
     title: Optional[str] = None
     attribution_text: Optional[str] = None
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Serialize this attribution to a plain dict."""
-        result: Dict[str, Any] = {"source_url": self.source_url}
+        result: dict[str, Any] = {"source_url": self.source_url}
         if self.license_spdx is not None:
             result["license_spdx"] = self.license_spdx
         if self.license_text is not None:
@@ -293,11 +292,11 @@ class AssetFileVariant:
     format: str = AssetFormat.UNKNOWN
     preferred: bool = False
     mime: Optional[str] = None
-    file_ref: Optional[Dict[str, Any]] = None
+    file_ref: Optional[dict[str, Any]] = None
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Serialize this variant to a plain dict."""
-        result: Dict[str, Any] = {
+        result: dict[str, Any] = {
             "local_path": self.local_path,
             "format": self.format,
         }
@@ -341,14 +340,14 @@ class PlacementHint:
 
     """
 
-    translate: Optional[List[float]] = None
-    rotate: Optional[List[float]] = None
-    scale: Optional[List[float]] = None
+    translate: Optional[list[float]] = None
+    rotate: Optional[list[float]] = None
+    scale: Optional[list[float]] = None
     parent_name: Optional[str] = None
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Serialize this placement hint to a plain dict."""
-        result: Dict[str, Any] = {}
+        result: dict[str, Any] = {}
         if self.translate is not None:
             result["translate"] = list(self.translate)
         if self.rotate is not None:
@@ -412,16 +411,16 @@ class AssetDescriptor:
     """
 
     asset_id: str
-    variants: List[AssetFileVariant] = field(default_factory=list)
+    variants: list[AssetFileVariant] = field(default_factory=list)
     attribution: Optional[AssetAttribution] = None
     preview: Optional[str] = None
     unit_hint: str = UnitHint.UNITLESS
     meters_per_unit: float = 1.0
     up_axis: str = AxisHint.Y
     scale_hint: Optional[float] = None
-    source_bbox: Optional[Dict[str, Any]] = None
-    tags: List[str] = field(default_factory=list)
-    extra: Dict[str, Any] = field(default_factory=dict)
+    source_bbox: Optional[dict[str, Any]] = None
+    tags: list[str] = field(default_factory=list)
+    extra: dict[str, Any] = field(default_factory=dict)
 
     def validate(self) -> None:
         """Validate this descriptor against the contract invariants.
@@ -457,9 +456,9 @@ class AssetDescriptor:
                     "AssetDescriptor.attribution must have at least one of license_spdx or license_text"
                 )
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Serialize this descriptor to a plain dict."""
-        result: Dict[str, Any] = {
+        result: dict[str, Any] = {
             "asset_id": self.asset_id,
             "variants": [v.to_dict() for v in self.variants],
             "unit_hint": self.unit_hint,
@@ -540,11 +539,11 @@ class ImportToSceneRequest:
     placement: Optional[PlacementHint] = None
     target_collection: Optional[str] = None
     skip_existing: bool = False
-    extra: Dict[str, Any] = field(default_factory=dict)
+    extra: dict[str, Any] = field(default_factory=dict)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Serialize this request to a plain dict."""
-        result: Dict[str, Any] = {
+        result: dict[str, Any] = {
             "descriptor": self.descriptor.to_dict(),
             "material_mode": self.material_mode,
             "skip_existing": self.skip_existing,
@@ -596,14 +595,14 @@ class ImportToSceneResult:
     """
 
     success: bool
-    imported_nodes: List[str] = field(default_factory=list)
-    warnings: List[ImportWarning] = field(default_factory=list)
+    imported_nodes: list[str] = field(default_factory=list)
+    warnings: list[ImportWarning] = field(default_factory=list)
     error_message: Optional[str] = None
-    extra: Dict[str, Any] = field(default_factory=dict)
+    extra: dict[str, Any] = field(default_factory=dict)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Serialize this result to a plain dict."""
-        result: Dict[str, Any] = {
+        result: dict[str, Any] = {
             "success": self.success,
             "imported_nodes": list(self.imported_nodes),
             "warnings": [w.to_dict() for w in self.warnings],

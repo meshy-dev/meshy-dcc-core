@@ -49,7 +49,6 @@ import time
 from typing import Any
 from typing import Callable
 from typing import Optional
-from typing import Tuple
 
 from meshy_dcc_core.lifecycle_hooks import HookContext
 from meshy_dcc_core.lifecycle_hooks import HookDeny
@@ -157,7 +156,7 @@ class EscapeHatchPromotionCandidate:
 
 
 # (dcc_name, tool_name, sha256, reuse_key) — isomorphic with the candidate identity.
-_ScriptKey = Tuple[str, str, str, Optional[str]]
+_ScriptKey = tuple[str, str, str, Optional[str]]
 
 
 @dataclass(frozen=True)

@@ -1,13 +1,11 @@
 """Import-light environment parsing helpers."""
 
-# ruff: noqa: UP045
-
 from __future__ import annotations
 
+from collections.abc import Iterable
 import os
 from pathlib import Path
 from typing import Any
-from typing import Iterable
 from typing import Optional
 
 from meshy_dcc_core.constants import ENV_DATA_DIR

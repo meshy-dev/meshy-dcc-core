@@ -17,10 +17,10 @@ equivalent elsewhere in the tree.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 import re
 from typing import Any
-from typing import Sequence
 
 _SKILL_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _SPEC_TOP_LEVEL_KEYS = {

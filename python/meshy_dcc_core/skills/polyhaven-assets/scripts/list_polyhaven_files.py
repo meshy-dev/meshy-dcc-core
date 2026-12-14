@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from typing import Any
-from typing import Dict
 import urllib.error
 
 import _polyhaven as polyhaven
@@ -15,7 +14,7 @@ from meshy_dcc_core.skill import skill_success
 
 
 @skill_entry
-def main(asset_id: str = "", include_raw: bool = False, **_: Any) -> Dict[str, Any]:
+def main(asset_id: str = "", include_raw: bool = False, **_: Any) -> dict[str, Any]:
     """List each file type download_polyhaven_asset accepts and its resolutions."""
     try:
         data = polyhaven.asset_files(asset_id)

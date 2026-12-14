@@ -8,9 +8,7 @@ import shutil
 import subprocess
 import sys
 from typing import Callable
-from typing import List
 from typing import Optional
-from typing import Tuple
 
 VX_INSTALL_SH_URL = "https://raw.githubusercontent.com/loonghao/vx/main/install.sh"
 VX_INSTALL_PS1_URL = "https://raw.githubusercontent.com/loonghao/vx/main/install.ps1"
@@ -24,7 +22,7 @@ def auto_install_vx_enabled() -> bool:
     return value not in {"0", "false", "no", "off"}
 
 
-def is_default_vx_command(command: Tuple[str, ...]) -> bool:
+def is_default_vx_command(command: tuple[str, ...]) -> bool:
     if not command or os.environ.get("MESHY_DCC_MEDIA_VX_BIN"):
         return False
     return Path(command[0]).name.lower() in {"vx", "vx.exe"}
@@ -93,7 +91,7 @@ def download_and_install_vx(error_cls: ErrorFactory) -> str:
     )
 
 
-def installer_command(error_cls: ErrorFactory) -> List[str]:
+def installer_command(error_cls: ErrorFactory) -> list[str]:
     """Return the official vx installer command for this platform."""
     if sys.platform == "win32":
         return [

@@ -8,6 +8,7 @@ so filesystem, database, or network work never runs on the host thread.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from concurrent.futures import Future
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
@@ -21,7 +22,6 @@ from threading import Timer
 import time
 from typing import Any
 from typing import Callable
-from typing import Mapping
 
 from meshy_dcc_core._typing import Protocol
 

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
-from typing import Iterable
 
 from meshy_dcc_core._lite_fallback import _parse_skill_fields
 

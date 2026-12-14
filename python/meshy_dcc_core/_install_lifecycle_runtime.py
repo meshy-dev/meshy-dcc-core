@@ -1,16 +1,12 @@
 """Import-light runtime registry helpers for DCC adapter installers."""
 
-# ruff: noqa: UP006, UP045
-
 from __future__ import annotations
 
+from collections.abc import Iterable
 import json
 import os
 from pathlib import Path
 from typing import Any
-from typing import Dict
-from typing import Iterable
-from typing import List
 from typing import Optional
 
 from ._install_lifecycle_process import entry_runtime_alive as _entry_runtime_alive
@@ -83,7 +79,7 @@ def query_runtime_state(
     role: Optional[str] = None,
     install_root: Optional[Any] = None,
     include_dead: bool = True,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Read registered DCC runtimes from ``services.json`` using stdlib only."""
     root = _to_path(install_root)
     entries = []
@@ -111,7 +107,7 @@ def query_runtime_state(
     }
 
 
-def _normalise_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
+def _normalise_entry(entry: dict[str, Any]) -> dict[str, Any]:
     metadata = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
     sidecar_pid = _parse_int(metadata.get("sidecar_pid"))
     parent_pid = _parse_int(entry.get("pid"))
@@ -209,11 +205,11 @@ def _path_under(path: Optional[Path], root: Optional[Path]) -> bool:
     return True
 
 
-def _metadata_value(metadata: Dict[str, Any], component: str) -> Any:
+def _metadata_value(metadata: dict[str, Any], component: str) -> Any:
     return _first_present(metadata, _VERSION_KEYS.get(component, ()))
 
 
-def _first_present(metadata: Dict[str, Any], keys: Iterable[str]) -> Any:
+def _first_present(metadata: dict[str, Any], keys: Iterable[str]) -> Any:
     for key in keys:
         value = metadata.get(key)
         if value not in (None, ""):
@@ -265,7 +261,7 @@ def _parse_int(value: Any) -> Optional[int]:
     return parsed if parsed > 0 else None
 
 
-def _read_registry_entries(registry_dir: Optional[Any] = None) -> List[Dict[str, Any]]:
+def _read_registry_entries(registry_dir: Optional[Any] = None) -> list[dict[str, Any]]:
     base = _to_path(registry_dir) or Path(default_registry_dir())
     path = base / REGISTRY_FILE
     if not path.exists():

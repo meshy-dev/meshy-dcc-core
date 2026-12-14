@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from typing import Any
-from typing import Dict
 
 from _common import existing_file
 from _common import load_json_object
@@ -26,7 +25,7 @@ def validate_scene_vs_spec(
     spec: Any = None,
     scene_path: Any = None,
     spec_path: Any = None,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Validate a scene export against a spec and return {passed, failures[]}."""
     resolved_scene = _resolve("scene", scene, scene_path)
     resolved_spec = _resolve("spec", spec, spec_path)
@@ -40,7 +39,7 @@ def validate_scene_vs_spec(
     return success(message, result=payload)
 
 
-def main(**params: Any) -> Dict[str, Any]:
+def main(**params: Any) -> dict[str, Any]:
     """Run the validate_scene_vs_spec tool."""
     try:
         return validate_scene_vs_spec(**params)

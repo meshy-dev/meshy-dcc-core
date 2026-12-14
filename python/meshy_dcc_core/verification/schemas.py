@@ -23,10 +23,10 @@ no third-party imports, no compiled extension, and only ``typing`` generics.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 from pathlib import Path
 from typing import Any
-from typing import Mapping
 
 SCHEMA_ANIM_CURVES = "meshy-dcc/anim-curves"
 SCHEMA_RIG_STATE = "meshy-dcc/rig-state"

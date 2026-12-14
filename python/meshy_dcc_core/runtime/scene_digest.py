@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import hashlib
 import json
 import math
 import re
 from typing import Any
-from typing import Mapping
 
 from meshy_dcc_core._typing import Protocol
 from meshy_dcc_core.errors import MeshyDccError

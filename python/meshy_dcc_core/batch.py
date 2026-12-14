@@ -57,11 +57,11 @@ from __future__ import annotations
 import __future__
 
 import ast
+from collections.abc import Iterator
 import json
 import logging
 from typing import Any
 from typing import Callable
-from typing import Iterator
 import uuid
 
 from meshy_dcc_core import json_dumps

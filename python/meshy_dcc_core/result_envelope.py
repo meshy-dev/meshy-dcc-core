@@ -26,12 +26,12 @@ module-level compatibility shim for one migration window. New code must use
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field
 import json
 from typing import TYPE_CHECKING
 from typing import Any
-from typing import Mapping
 import warnings
 
 _KNOWN_KEYS = frozenset({"success", "message", "error", "prompt", "context", "postcondition", "_meta"})

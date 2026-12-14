@@ -14,23 +14,20 @@ import shutil
 import subprocess
 import sys
 from typing import Any
-from typing import Dict
-from typing import List
 from typing import Optional
-from typing import Tuple
 
 
 class VerificationToolError(Exception):
     """Structured verification tool failure."""
 
-    def __init__(self, message: str, code: str, *, context: Optional[Dict[str, Any]] = None) -> None:
+    def __init__(self, message: str, code: str, *, context: Optional[dict[str, Any]] = None) -> None:
         super().__init__(message)
         self.message = message
         self.code = code
         self.context = context or {}
 
 
-def success(message: str, **context: Any) -> Dict[str, Any]:
+def success(message: str, **context: Any) -> dict[str, Any]:
     """Return a meshy-dcc-core-compatible success envelope."""
     return {
         "success": True,
@@ -41,7 +38,7 @@ def success(message: str, **context: Any) -> Dict[str, Any]:
     }
 
 
-def error(err: VerificationToolError) -> Dict[str, Any]:
+def error(err: VerificationToolError) -> dict[str, Any]:
     """Return a meshy-dcc-core-compatible error envelope."""
     return {
         "success": False,
@@ -52,7 +49,7 @@ def error(err: VerificationToolError) -> Dict[str, Any]:
     }
 
 
-def emit(result: Dict[str, Any]) -> None:
+def emit(result: dict[str, Any]) -> None:
     """Print one JSON result envelope."""
     print(json.dumps(result, sort_keys=True))
 
@@ -73,11 +70,11 @@ def _parse_cli_value(value: str) -> Any:
         return value
 
 
-def read_params(argv: Optional[List[str]] = None) -> Dict[str, Any]:
+def read_params(argv: Optional[list[str]] = None) -> dict[str, Any]:
     """Read tool params from stdin JSON (or ``--key value`` CLI args)."""
     args = list(sys.argv[1:] if argv is None else argv)
     if args:
-        params: Dict[str, Any] = {}
+        params: dict[str, Any] = {}
         index = 0
         while index < len(args):
             key = args[index]
@@ -122,7 +119,7 @@ def existing_file(key: str, value: Any) -> Path:
     return path
 
 
-def _program_argv(prog: str) -> List[str]:
+def _program_argv(prog: str) -> list[str]:
     """Return an argv prefix that runs ``prog`` (ffmpeg/ffprobe), via vx if needed."""
     bare = shutil.which(prog)
     if bare:
@@ -133,7 +130,7 @@ def _program_argv(prog: str) -> List[str]:
     return [prog]
 
 
-def run_ffmpeg(argv: List[str], timeout_secs: int) -> bytes:
+def run_ffmpeg(argv: list[str], timeout_secs: int) -> bytes:
     """Run ffmpeg/ffprobe and return stdout, or raise a structured error."""
     command = _program_argv(argv[0]) + argv[1:]
     try:
@@ -153,7 +150,7 @@ def run_ffmpeg(argv: List[str], timeout_secs: int) -> bytes:
     return result.stdout
 
 
-def _probe_dimensions(path: Path, timeout_secs: int) -> Tuple[int, int]:
+def _probe_dimensions(path: Path, timeout_secs: int) -> tuple[int, int]:
     stdout = run_ffmpeg(
         [
             "ffprobe",
@@ -196,7 +193,7 @@ def _gray_to_rgb(gray: bytes) -> bytes:
     return bytes(out)
 
 
-def read_image_rgb(path: Path, timeout_secs: int = 30) -> Tuple[int, int, bytes]:
+def read_image_rgb(path: Path, timeout_secs: int = 30) -> tuple[int, int, bytes]:
     """Decode an image to ``(width, height, interleaved RGB24 bytes)``.
 
     PPM/PGM decode through the standard library; PNG/JPEG/EXR decode through
@@ -237,7 +234,7 @@ def read_image_rgb(path: Path, timeout_secs: int = 30) -> Tuple[int, int, bytes]
     return width, height, rgb[:expected]
 
 
-def load_json_object(path: Path) -> Dict[str, Any]:
+def load_json_object(path: Path) -> dict[str, Any]:
     """Load a JSON object from a file (used by validate_scene_vs_spec)."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -256,7 +253,7 @@ def load_json_object(path: Path) -> Dict[str, Any]:
     return data
 
 
-def run_tool(func: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+def run_tool(func: Any, params: dict[str, Any]) -> dict[str, Any]:
     """Invoke a tool function and normalise its result/exception to an envelope."""
     try:
         return func(**params)

@@ -42,6 +42,24 @@ _WEBAPP_BRIDGE_DEPENDENCY = re.compile(
 )
 
 
+def _excluded_workspace_crates() -> set[str]:
+    root_manifest = (_ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    workspace_section = root_manifest.split("[workspace]", 1)[1].split("[workspace.", 1)[0]
+    match = re.search(r"(?ms)^exclude\s*=\s*\[(.*?)\]", workspace_section)
+    if not match:
+        return set()
+    return {Path(entry).name for entry in re.findall(r'"([^"]+)"', match.group(1))}
+
+
+def _workspace_crate_manifests() -> list[Path]:
+    excluded = _excluded_workspace_crates()
+    return [
+        manifest
+        for manifest in sorted((_ROOT / "crates").glob("meshy-dcc*/Cargo.toml"))
+        if manifest.parent.name not in excluded
+    ]
+
+
 def _workspace_dependency_names() -> set[str]:
     root_manifest = (_ROOT / "Cargo.toml").read_text(encoding="utf-8")
     section = root_manifest.split("[workspace.dependencies]", 1)[1].split("[workspace.lints", 1)[0]
@@ -51,7 +69,7 @@ def _workspace_dependency_names() -> set[str]:
 def test_every_internal_crate_has_a_workspace_dependency() -> None:
     workspace_dependencies = _workspace_dependency_names()
     crate_names = set()
-    for manifest in (_ROOT / "crates").glob("meshy-dcc*/Cargo.toml"):
+    for manifest in _workspace_crate_manifests():
         match = _INTERNAL_NAME.search(manifest.read_text(encoding="utf-8"))
         assert match is not None, manifest
         crate_names.add(match.group(1))
@@ -60,7 +78,7 @@ def test_every_internal_crate_has_a_workspace_dependency() -> None:
 
 def test_internal_paths_are_only_used_to_disable_workspace_defaults() -> None:
     exceptions = set()
-    for manifest in (_ROOT / "crates").glob("meshy-dcc*/Cargo.toml"):
+    for manifest in _workspace_crate_manifests():
         crate_name = _INTERNAL_NAME.search(manifest.read_text(encoding="utf-8")).group(1)
         text = manifest.read_text(encoding="utf-8")
         for match in _DEPENDENCY_LINE.finditer(text):
@@ -74,7 +92,7 @@ def test_internal_paths_are_only_used_to_disable_workspace_defaults() -> None:
 
 def test_shared_third_party_dependencies_are_inherited() -> None:
     direct = []
-    for manifest in (_ROOT / "crates").glob("meshy-dcc*/Cargo.toml"):
+    for manifest in _workspace_crate_manifests():
         text = manifest.read_text(encoding="utf-8")
         for name in _SHARED_THIRD_PARTY:
             match = re.search(rf"^{re.escape(name)}\s*=\s*(.+)$", text, re.MULTILINE)

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from collections.abc import Iterator
 from functools import wraps
 import logging
 import time
 from typing import Any
 from typing import Callable
-from typing import Iterable
-from typing import Iterator
 
 from meshy_dcc_core.cancellation import CancelToken
 from meshy_dcc_core.cancellation import MeshyDccCancelledError

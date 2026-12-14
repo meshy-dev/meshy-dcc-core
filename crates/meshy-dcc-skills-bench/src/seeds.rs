@@ -14,7 +14,7 @@
 //! a benchmark run never depends on the state of a developer's working tree:
 //!
 //! ```text
-//! cargo run -p meshy-dcc-skills-bench --bin skills-bench -- regenerate-seeds
+//! cargo run --manifest-path crates/meshy-dcc-skills-bench/Cargo.toml --bin skills-bench -- regenerate-seeds
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -238,7 +238,7 @@ mod tests {
         let live = build_seed_set(&workspace_root());
         assert_eq!(
             committed.skills, live.skills,
-            "seeds.json is stale. Regenerate: cargo run -p meshy-dcc-skills-bench --bin skills-bench -- regenerate-seeds"
+            "seeds.json is stale. Regenerate: cargo run --manifest-path crates/meshy-dcc-skills-bench/Cargo.toml --bin skills-bench -- regenerate-seeds"
         );
     }
 }

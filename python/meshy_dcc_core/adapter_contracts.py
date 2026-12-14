@@ -11,8 +11,6 @@ from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import field
 from typing import Any
-from typing import Dict
-from typing import List
 from typing import Optional
 
 
@@ -41,7 +39,7 @@ class DebugPathMapping:
     local_root: str
     remote_root: str
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Return the wire dictionary."""
         return _drop_none(asdict(self))
 
@@ -56,13 +54,13 @@ class DebugSessionDescriptor:
     port: Optional[int] = None
     runtime: Optional[str] = None
     process_id: Optional[int] = None
-    path_mappings: List[DebugPathMapping] = field(default_factory=list)
+    path_mappings: list[DebugPathMapping] = field(default_factory=list)
     log_uri: Optional[str] = None
     setup_instructions: Optional[str] = None
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
-    def unavailable(cls, debugger_kind: str, setup_instructions: str) -> "DebugSessionDescriptor":
+    def unavailable(cls, debugger_kind: str, setup_instructions: str) -> DebugSessionDescriptor:
         """Build an unavailable descriptor with adapter-provided guidance."""
         return cls(
             debugger_kind=debugger_kind,
@@ -71,7 +69,7 @@ class DebugSessionDescriptor:
         )
 
     @classmethod
-    def listening(cls, debugger_kind: str, host: str, port: int) -> "DebugSessionDescriptor":
+    def listening(cls, debugger_kind: str, host: str, port: int) -> DebugSessionDescriptor:
         """Build a listening attach descriptor."""
         return cls(
             debugger_kind=debugger_kind,
@@ -80,7 +78,7 @@ class DebugSessionDescriptor:
             port=port,
         )
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Return the wire dictionary."""
         return _drop_none(asdict(self))
 
@@ -94,7 +92,7 @@ class UiBounds:
     width: float
     height: float
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Return the wire dictionary."""
         return _drop_none(asdict(self))
 
@@ -106,7 +104,7 @@ class UiPoint:
     x: float
     y: float
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Return the wire dictionary."""
         return _drop_none(asdict(self))
 
@@ -118,7 +116,7 @@ class UiArtifactRef:
     uri: str
     mime: Optional[str] = None
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Return the wire dictionary."""
         return _drop_none(asdict(self))
 
@@ -138,10 +136,10 @@ class UiControlNode:
     bounds: Optional[UiBounds] = None
     value: Optional[str] = None
     checked: Optional[bool] = None
-    children: List["UiControlNode"] = field(default_factory=list)
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    children: list[UiControlNode] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Return the wire dictionary."""
         return _drop_none(asdict(self))
 
@@ -155,9 +153,9 @@ class UiSnapshot:
     focus_id: Optional[str] = None
     truncated: bool = False
     node_count: int = 1
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Return the wire dictionary."""
         return _drop_none(asdict(self))
 
@@ -172,7 +170,7 @@ class UiFindRequest:
     object_name: Optional[str] = None
     limit: Optional[int] = None
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Return the wire dictionary."""
         return _drop_none(asdict(self))
 
@@ -205,7 +203,7 @@ class UiWaitCondition:
     timeout_ms: int = 5000
     interval_ms: int = 100
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Return the wire dictionary."""
         return _drop_none(asdict(self))
 
@@ -246,12 +244,12 @@ class UiControlPolicy:
     allow_keyboard_shortcuts: bool = False
     allow_raw_coordinates: bool = False
     require_scoped_window: bool = True
-    allowed_window_titles: List[str] = field(default_factory=list)
-    allowed_process_ids: List[int] = field(default_factory=list)
+    allowed_window_titles: list[str] = field(default_factory=list)
+    allowed_process_ids: list[int] = field(default_factory=list)
     audit_sensitive_values: bool = False
     scope_denied: bool = False
 
-    def narrowed(self, overrides: Optional[Dict[str, Any]] = None) -> "UiControlPolicy":
+    def narrowed(self, overrides: Optional[dict[str, Any]] = None) -> UiControlPolicy:
         """Apply request overrides as restrictions; never widen this policy ceiling."""
         raw = overrides if isinstance(overrides, dict) else {}
 
@@ -341,7 +339,7 @@ class UiControlPolicy:
             return self.allow_mutating_actions
         return False
 
-    def allows_request(self, request: "UiActionRequest") -> bool:
+    def allows_request(self, request: UiActionRequest) -> bool:
         """Return whether policy permits an action payload, including its coordinate mode."""
         if self.scope_denied:
             return False
@@ -349,7 +347,7 @@ class UiControlPolicy:
             return self.allow_mutating_actions and self.allow_raw_coordinates
         return self.allows_action(request.action)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Return the wire dictionary."""
         return _drop_none(asdict(self))
 
@@ -368,14 +366,14 @@ class UiActionRequest:
     button: Optional[str] = None
     scroll_x: Optional[int] = None
     scroll_y: Optional[int] = None
-    path: List[UiPoint] = field(default_factory=list)
-    keys: List[str] = field(default_factory=list)
-    menu_path: List[str] = field(default_factory=list)
+    path: list[UiPoint] = field(default_factory=list)
+    keys: list[str] = field(default_factory=list)
+    menu_path: list[str] = field(default_factory=list)
     snapshot_id: Optional[str] = None
     duration_ms: Optional[int] = None
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Return the wire dictionary."""
         return _drop_none(asdict(self))
 
@@ -413,11 +411,11 @@ class UiActionResult:
     message: Optional[str] = None
     before_focus_id: Optional[str] = None
     after_focus_id: Optional[str] = None
-    artifacts: List[UiArtifactRef] = field(default_factory=list)
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    artifacts: list[UiArtifactRef] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
-    def stale(cls, control_id: str) -> "UiActionResult":
+    def stale(cls, control_id: str) -> UiActionResult:
         """Build a stale-control failure result."""
         return cls(
             success=False,
@@ -426,7 +424,7 @@ class UiActionResult:
             message="control is stale; refresh the UI snapshot",
         )
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Return the wire dictionary."""
         return _drop_none(asdict(self))
 
@@ -442,9 +440,9 @@ class UiWaitResult:
     snapshot: Optional[UiSnapshot] = None
     error_code: Optional[str] = None
     message: Optional[str] = None
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Return the wire dictionary."""
         return _drop_none(asdict(self))
 
@@ -463,10 +461,10 @@ class UiControlAuditRecord:
     error_code: Optional[str] = None
     message: Optional[str] = None
     session_id: Optional[str] = None
-    redacted_fields: List[str] = field(default_factory=list)
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    redacted_fields: list[str] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Return the wire dictionary."""
         return _drop_none(asdict(self))
 

@@ -12,10 +12,9 @@ the Rust port must reproduce.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import math
 from typing import Any
-from typing import List
-from typing import Sequence
 
 __all__ = [
     "ahash_64",
@@ -34,7 +33,7 @@ _LUMA_G = 0.7152
 _LUMA_B = 0.0722
 
 
-def _to_gray(width: int, height: int, pixels: Any, channels: int = 3) -> List[float]:
+def _to_gray(width: int, height: int, pixels: Any, channels: int = 3) -> list[float]:
     """Decode an interleaved buffer into per-pixel Rec. 709 luma (0..1)."""
     width = int(width)
     height = int(height)
@@ -47,7 +46,7 @@ def _to_gray(width: int, height: int, pixels: Any, channels: int = 3) -> List[fl
     if len(pixels) != expected:  # type: ignore[arg-type]
         raise ValueError(f"pixel buffer length {len(pixels)} does not match {width}x{height}x{channels}")
     count = width * height
-    gray: List[float] = [0.0] * count
+    gray: list[float] = [0.0] * count
     if channels == 1:
         for index in range(count):
             gray[index] = (int(pixels[index]) & 0xFF) / 255.0
@@ -62,11 +61,11 @@ def _to_gray(width: int, height: int, pixels: Any, channels: int = 3) -> List[fl
     return gray
 
 
-def _resize_bilinear(gray: List[float], width: int, height: int, new_width: int, new_height: int) -> List[float]:
+def _resize_bilinear(gray: list[float], width: int, height: int, new_width: int, new_height: int) -> list[float]:
     """Bilinear-resample grayscale luma to ``new_width x new_height``."""
     if width == new_width and height == new_height:
         return list(gray)
-    out: List[float] = [0.0] * (new_width * new_height)
+    out: list[float] = [0.0] * (new_width * new_height)
     x_ratio = width / new_width if new_width > 1 else 1.0
     y_ratio = height / new_height if new_height > 1 else 1.0
     for y in range(new_height):
@@ -85,13 +84,13 @@ def _resize_bilinear(gray: List[float], width: int, height: int, new_width: int,
     return out
 
 
-def _mean(values: List[float]) -> float:
+def _mean(values: list[float]) -> float:
     if not values:
         return 0.0
     return sum(values) / len(values)
 
 
-def _median(values: List[float]) -> float:
+def _median(values: list[float]) -> float:
     ordered = sorted(values)
     length = len(ordered)
     if length == 0:
@@ -101,7 +100,7 @@ def _median(values: List[float]) -> float:
     return (ordered[length // 2 - 1] + ordered[length // 2]) / 2.0
 
 
-def _pack_bits(bits: List[int]) -> int:
+def _pack_bits(bits: list[int]) -> int:
     value = 0
     for bit in bits:
         value = (value << 1) | (1 if bit else 0)
@@ -119,14 +118,14 @@ def ahash_64(width: int, height: int, pixels: Any, channels: int = 3) -> int:
 def dhash_64(width: int, height: int, pixels: Any, channels: int = 3) -> int:
     """Difference hash: row-wise gradient over a 9x8 downscale (64-bit int)."""
     gray = _resize_bilinear(_to_gray(width, height, pixels, channels), width, height, 9, 8)
-    bits: List[int] = []
+    bits: list[int] = []
     for y in range(8):
         for x in range(8):
             bits.append(1 if gray[y * 9 + x] < gray[y * 9 + x + 1] else 0)
     return _pack_bits(bits)
 
 
-def _dct_coefficients(gray: List[float], size: int, count: int) -> List[List[float]]:
+def _dct_coefficients(gray: list[float], size: int, count: int) -> list[list[float]]:
     """Top-left ``count x count`` DCT-II coefficients (unnormalised)."""
     cos_table = [[math.cos((2 * x + 1) * u * math.pi / (2 * size)) for x in range(size)] for u in range(count)]
     result = [[0.0] * count for _ in range(count)]
@@ -184,7 +183,7 @@ def silhouette_iou(a: Sequence[int], b: Sequence[int]) -> float:
     return intersection / union
 
 
-def ssim(a: List[float], b: List[float], width: int, height: int, window: int = 8) -> float:
+def ssim(a: list[float], b: list[float], width: int, height: int, window: int = 8) -> float:
     """Mean structural similarity over uniform ``window x window`` tiles.
 
     ``a`` and ``b`` are grayscale luma lists of length ``width * height`` in
@@ -204,8 +203,8 @@ def ssim(a: List[float], b: List[float], width: int, height: int, window: int = 
     count = 0
     for y in range(0, height - window + 1, window):
         for x in range(0, width - window + 1, window):
-            va: List[float] = []
-            vb: List[float] = []
+            va: list[float] = []
+            vb: list[float] = []
             for wy in range(window):
                 for wx in range(window):
                     va.append(a[(y + wy) * width + x + wx])
@@ -292,12 +291,12 @@ def delta_e_2000(lab_a: Sequence[float], lab_b: Sequence[float]) -> float:
     return math.sqrt((dlp / sl) ** 2 + (dcp / sc) ** 2 + (dhp_deg / sh) ** 2 + rt * (dcp / sc) * (dhp_deg / sh))
 
 
-def sobel_edges(width: int, height: int, pixels: Any, channels: int = 3) -> List[float]:
+def sobel_edges(width: int, height: int, pixels: Any, channels: int = 3) -> list[float]:
     """Sobel gradient magnitude per pixel (grayscale first)."""
     gray = _to_gray(width, height, pixels, channels)
     if width < 3 or height < 3:
         raise ValueError("image must be at least 3x3 for Sobel")
-    magnitudes: List[float] = [0.0] * (width * height)
+    magnitudes: list[float] = [0.0] * (width * height)
     for y in range(1, height - 1):
         for x in range(1, width - 1):
             tl = gray[(y - 1) * width + x - 1]

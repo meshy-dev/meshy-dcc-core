@@ -25,12 +25,7 @@ import threading
 import time
 from typing import Any
 from typing import Callable
-from typing import Deque
-from typing import Dict
-from typing import List
 from typing import Optional
-from typing import Set
-from typing import Tuple
 
 from meshy_dcc_core.cancellation import MeshyDccCancelledError
 from meshy_dcc_core.cancellation import reset_current_job
@@ -84,9 +79,9 @@ def host_ui_outcome(
     error: Optional[str] = None,
     job_id: Optional[str] = None,
     status: Optional[str] = None,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Build the standard dict envelope returned by UI dispatchers."""
-    payload: Dict[str, Any] = {
+    payload: dict[str, Any] = {
         "request_id": request_id,
         "affinity": affinity,
         "success": success,
@@ -151,7 +146,7 @@ class HostUiJobEntry:
         *,
         job_id: Optional[str] = None,
         progress_token: Optional[str] = None,
-        on_complete: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_complete: Optional[Callable[[dict[str, Any]], None]] = None,
         exception_formatter: Optional[Callable[[BaseException], str]] = None,
     ) -> None:
         self.request_id = request_id
@@ -159,7 +154,7 @@ class HostUiJobEntry:
         self.task = task
         self.timeout_ms = timeout_ms or DEFAULT_UI_JOB_TIMEOUT_MS
         self.event = threading.Event()
-        self.outcome: Optional[Dict[str, Any]] = None
+        self.outcome: Optional[dict[str, Any]] = None
         self.cancel_flag = threading.Event()
         self.job_id = job_id
         self.progress_token = progress_token
@@ -198,7 +193,7 @@ class HostUiJobEntry:
     def cancelled(self) -> bool:
         return self.cancel_flag.is_set()
 
-    def execute(self) -> Dict[str, Any]:
+    def execute(self) -> dict[str, Any]:
         """Run ``task`` on the host thread and populate ``outcome``."""
         if not self.try_start():
             return self.outcome or host_ui_outcome(
@@ -289,7 +284,7 @@ class _ChunkedSubmission:
         request_id: str,
         runner: ChunkedRunner,
         job_id: Optional[str],
-        on_complete: Optional[Callable[[Dict[str, Any]], None]],
+        on_complete: Optional[Callable[[dict[str, Any]], None]],
     ) -> None:
         self.request_id = request_id
         self.runner = runner
@@ -310,12 +305,12 @@ class HostUiDispatcherBase:
         fail_fast_on_main_queue_busy: bool = False,
         label: Optional[str] = None,
     ) -> None:
-        self._main_queue: Deque[HostUiJobEntry] = deque()
-        self._chunked_queue: Deque[_ChunkedSubmission] = deque()
+        self._main_queue: deque[HostUiJobEntry] = deque()
+        self._chunked_queue: deque[_ChunkedSubmission] = deque()
         self._lock = threading.Lock()
-        self._cancelled: Set[str] = set()
-        self._active: Dict[str, HostUiJobEntry] = {}
-        self._active_chunked: Dict[str, _ChunkedSubmission] = {}
+        self._cancelled: set[str] = set()
+        self._active: dict[str, HostUiJobEntry] = {}
+        self._active_chunked: dict[str, _ChunkedSubmission] = {}
         self._http_dispatcher: Optional[Any] = None
         self._host_thread_id: Optional[int] = None
         self._shutdown = False
@@ -362,7 +357,7 @@ class HostUiDispatcherBase:
         payload: Optional[str] = None,
         affinity: str = "any",
         timeout_ms: Optional[int] = None,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Submit a static payload job (legacy IPC-style surface)."""
 
         def _task():
@@ -376,7 +371,7 @@ class HostUiDispatcherBase:
         task: Callable[[], Any],
         affinity: str = "main",
         timeout_ms: Optional[int] = None,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         try:
             affinity_norm = normalize_affinity(affinity)
         except ValueError as exc:
@@ -397,10 +392,10 @@ class HostUiDispatcherBase:
         *,
         job_id: Optional[str] = None,
         progress_token: Optional[str] = None,
-        on_complete: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_complete: Optional[Callable[[dict[str, Any]], None]] = None,
         affinity: str = "main",
         timeout_ms: Optional[int] = None,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         try:
             affinity_norm = normalize_affinity(affinity)
         except ValueError as exc:
@@ -471,8 +466,8 @@ class HostUiDispatcherBase:
         runner: ChunkedRunner,
         *,
         job_id: Optional[str] = None,
-        on_complete: Optional[Callable[[Dict[str, Any]], None]] = None,
-    ) -> Dict[str, Any]:
+        on_complete: Optional[Callable[[dict[str, Any]], None]] = None,
+    ) -> dict[str, Any]:
         """Queue a runner that advances at most once per host pump tick."""
         if not isinstance(runner, ChunkedRunner):
             raise TypeError("runner must be a ChunkedRunner")
@@ -606,10 +601,10 @@ class HostUiDispatcherBase:
     def is_shutdown(self) -> bool:
         return self._shutdown
 
-    def supported(self) -> List[str]:
+    def supported(self) -> list[str]:
         return ["any", "main"]
 
-    def capabilities(self) -> Dict[str, bool]:
+    def capabilities(self) -> dict[str, bool]:
         return {
             "supports_main_thread": True,
             "supports_named_threads": False,
@@ -617,7 +612,7 @@ class HostUiDispatcherBase:
             "supports_time_slicing": True,
         }
 
-    def drain_queue(self, budget_ms: float) -> Tuple[int, int]:
+    def drain_queue(self, budget_ms: float) -> tuple[int, int]:
         """Drain the main-thread queue for up to *budget_ms* milliseconds."""
         self._host_thread_id = threading.get_ident()
         executed = 0
@@ -669,13 +664,13 @@ class HostUiDispatcherBase:
         return executed, self.pending_count()
 
     @staticmethod
-    def run_on_any_thread(request_id: str, task: Callable[[], Any], affinity: str) -> Dict[str, Any]:
+    def run_on_any_thread(request_id: str, task: Callable[[], Any], affinity: str) -> dict[str, Any]:
         try:
             return host_ui_outcome(request_id, affinity, success=True, output=task())
         except Exception as exc:
             return host_ui_outcome(request_id, affinity, success=False, error=str(exc))
 
-    def _run_on_any_thread(self, request_id: str, task: Callable[[], Any], affinity: str) -> Dict[str, Any]:
+    def _run_on_any_thread(self, request_id: str, task: Callable[[], Any], affinity: str) -> dict[str, Any]:
         try:
             return host_ui_outcome(request_id, affinity, success=True, output=task())
         except Exception as exc:
@@ -694,7 +689,7 @@ class HostUiDispatcherBase:
         task: Callable[[], Any],
         affinity: str,
         timeout_ms: Optional[int],
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         with self._lock:
             if self._shutdown:
                 return host_ui_outcome(

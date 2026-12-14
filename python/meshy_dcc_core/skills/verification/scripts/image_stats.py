@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from typing import Any
-from typing import Dict
 
 from _common import existing_file
 from _common import read_image_rgb
@@ -20,7 +19,7 @@ def image_stats(
     channels: Any = 3,
     bins: Any = 16,
     timeout_secs: Any = 30,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Compute in-band image statistics and bad-frame flags for a capture."""
     path = existing_file("input_path", input_path)
     width, height, rgb = read_image_rgb(path, int(timeout_secs))
@@ -34,7 +33,7 @@ def image_stats(
     )
 
 
-def main(**params: Any) -> Dict[str, Any]:
+def main(**params: Any) -> dict[str, Any]:
     """Run the image_stats tool."""
     return run_tool(image_stats, params)
 

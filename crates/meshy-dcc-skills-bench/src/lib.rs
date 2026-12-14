@@ -16,8 +16,8 @@
 //! # Running
 //!
 //! ```text
-//! cargo run --release -p meshy-dcc-skills-bench --bin skills-bench -- report
-//! cargo run --release -p meshy-dcc-skills-bench --bin skills-bench -- regenerate-seeds
+//! cargo run --release --manifest-path crates/meshy-dcc-skills-bench/Cargo.toml --bin skills-bench -- report
+//! cargo run --release --manifest-path crates/meshy-dcc-skills-bench/Cargo.toml --bin skills-bench -- regenerate-seeds
 //! ```
 //!
 //! # Reading the numbers
