@@ -305,12 +305,18 @@ async fn verify_gateway_mode(binary: &Path) -> anyhow::Result<()> {
     use tokio::io::AsyncReadExt;
 
     let executable = super::current_exe::resolve(binary);
+    // Released desktop CLIs can apply a stage before printing help, even
+    // with a leave-staged request. Give just the probe empty staging roots
+    // on every platform, including the updater's temporary fallback.
+    let scratch = tempfile::tempdir().context("creating a gateway probe directory")?;
     let mut child = tokio::process::Command::new(&executable)
         .args(["gateway", "--help"])
-        .env(
-            meshy_dcc_updater::leave_staged::LEAVE_STAGED_UPDATE_ENV,
-            "1",
-        )
+        .env("HOME", scratch.path())
+        .env("XDG_DATA_HOME", scratch.path())
+        .env("APPDATA", scratch.path())
+        .env("TMPDIR", scratch.path())
+        .env("TEMP", scratch.path())
+        .env("TMP", scratch.path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

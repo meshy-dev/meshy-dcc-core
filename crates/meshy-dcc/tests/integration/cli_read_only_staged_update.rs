@@ -405,6 +405,63 @@ fn client_only_update_rejects_another_client_before_stopping_the_gateway() {
     assert!(fixture.staged(CLI_STAGE));
 }
 
+#[cfg(all(unix, not(feature = "gateway")))]
+#[test]
+fn client_only_update_leaves_an_older_desktop_stage_when_restart_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new(false);
+    let gateway = crate::support::spawn_gateway_fixture();
+    let endpoint: std::net::SocketAddr = gateway
+        .base_url
+        .trim_start_matches("http://")
+        .parse()
+        .unwrap();
+    let desktop = fixture.cli.with_file_name("older-desktop");
+    // Older desktops honour the inherited request for --version, but
+    // quarantine legacy stages before displaying help.
+    std::fs::write(
+        &desktop,
+        r#"#!/bin/sh
+case "$(uname -s)" in
+    Darwin) root="$HOME/Library/Application Support" ;;
+    *) root="$XDG_DATA_HOME" ;;
+esac
+stage="$root/update/meshy-dcc"
+if [ -f "$stage/pending.marker" ]; then
+    mv "$stage" "$stage.quarantined"
+fi
+echo '--host --port --remote-host --remote-port --gateway-idle-timeout-secs'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&desktop, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = fixture.run_with(
+        &[
+            "--output",
+            "json",
+            "gateway",
+            "restart",
+            "--port",
+            &endpoint.port().to_string(),
+            "--gateway-bin",
+            desktop.to_str().unwrap(),
+        ],
+        &[],
+        &[],
+    );
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("refusing to stop healthy gateway"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        fixture.staged(CLI_STAGE),
+        "the probe consumed the desktop stage"
+    );
+}
+
 #[cfg(not(feature = "gateway"))]
 #[test]
 fn client_only_update_skips_desktop_notices_and_background_refresh_on_remote_health() {
@@ -572,14 +629,6 @@ fn read_only_commands_leave_a_staged_update_for_the_next_command() {
     assert!(
         fixture.staged(CLI_STAGE),
         "the version probe applied the stage"
-    );
-
-    // A replacement check must not apply a stage before the restart.
-    let probe = fixture.run_with(&["gateway", "--help"], &[LEAVE_REQUEST], &[]);
-    assert!(probe.status.success(), "{}", stderr(&probe));
-    assert!(
-        fixture.staged(CLI_STAGE),
-        "the gateway probe applied the stage"
     );
 
     // Commands that act still apply it, before they fail for want of a

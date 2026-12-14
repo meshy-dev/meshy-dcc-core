@@ -216,17 +216,13 @@ fn leaves_staged_update_alone(command: &Command) -> bool {
 }
 
 /// The invocations a status or diagnostic command starts as helpers: the
-/// version and help probes, the background update check and a gateway. Only they
+/// `--version` probe, the background update check and a gateway. Only they
 /// honour its request to leave a staged update; a command that acts applies
 /// the update even when it inherited the request (from a gateway that runs
 /// it for its update button, say).
 fn is_staged_update_helper(parsed: &Result<Args, clap::Error>) -> bool {
     match parsed {
-        Err(error) => {
-            error.kind() == clap::error::ErrorKind::DisplayVersion
-                || (error.kind() == clap::error::ErrorKind::DisplayHelp
-                    && std::env::args_os().skip(1).eq(["gateway", "--help"]))
-        }
+        Err(error) => error.kind() == clap::error::ErrorKind::DisplayVersion,
         Ok(args) => match &args.command {
             Command::Gateway { action: None, .. } => true,
             Command::Update {
