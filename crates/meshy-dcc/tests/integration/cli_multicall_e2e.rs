@@ -197,6 +197,17 @@ async fn multicall_server_aliases_check_meshy_dcc_update_identity_for_symlink_an
 #[cfg(feature = "gateway")]
 #[tokio::test]
 async fn compat_alias_manifest_upgrades_dual_binary_install_and_restarts_gateway() {
+    upgrade_with_server_sibling(false).await;
+}
+
+#[cfg(feature = "gateway")]
+#[tokio::test]
+async fn hard_linked_server_uses_one_update_and_still_runs_after_gateway_restart() {
+    upgrade_with_server_sibling(true).await;
+}
+
+#[cfg(feature = "gateway")]
+async fn upgrade_with_server_sibling(linked: bool) {
     use axum::{Json, Router, body::Body, http::header, response::IntoResponse, routing::get};
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
@@ -251,7 +262,11 @@ async fn compat_alias_manifest_upgrades_dual_binary_install_and_restarts_gateway
     let cli_copy = bin_dir.join(format!("meshy-dcc{}", std::env::consts::EXE_SUFFIX));
     let server_copy = bin_dir.join(format!("meshy-dcc-server{}", std::env::consts::EXE_SUFFIX));
     std::fs::copy(cli_bin(), &cli_copy).unwrap();
-    std::fs::copy(cli_bin(), &server_copy).unwrap();
+    if linked {
+        std::fs::hard_link(&cli_copy, &server_copy).unwrap();
+    } else {
+        std::fs::copy(cli_bin(), &server_copy).unwrap();
+    }
 
     let gw_port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -331,7 +346,7 @@ async fn compat_alias_manifest_upgrades_dual_binary_install_and_restarts_gateway
         assert_eq!(parsed["sha256"], sha256);
     }
 
-    // Apply update against the compat-alias manifest: both CLI and sibling server stage cleanly.
+    // Only a separately installed server needs its own stage.
     let apply_out = tokio::task::spawn_blocking({
         let mut cmd = make_cmd(&[
             "--output",
@@ -353,7 +368,11 @@ async fn compat_alias_manifest_upgrades_dual_binary_install_and_restarts_gateway
     );
     let apply_json: Value = serde_json::from_str(&apply_stdout).unwrap();
     assert_eq!(apply_json["status"], "staged");
-    assert_eq!(apply_json["server_update"]["status"], "staged");
+    if linked {
+        assert!(apply_json.get("server_update").is_none(), "{apply_json}");
+    } else {
+        assert_eq!(apply_json["server_update"]["status"], "staged");
+    }
 
     // Restart the gateway and confirm both CLI, server alias, and gateway health stay operational.
     let restart_out = tokio::task::spawn_blocking({
@@ -383,4 +402,13 @@ async fn compat_alias_manifest_upgrades_dual_binary_install_and_restarts_gateway
     })
     .await;
     asset_server.abort();
+
+    assert_eq!(meshy_dcc_updater::is_server_alias(&server_copy), linked);
+    let help = Command::new(&server_copy)
+        .args(["sidecar", "--help"])
+        .env("HOME", root.path().join("home"))
+        .env("MESHY_DCC_TELEMETRY", "0")
+        .output()
+        .unwrap();
+    assert!(help.status.success(), "{help:?}");
 }

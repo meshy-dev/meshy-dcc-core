@@ -22,6 +22,13 @@ pub fn relaunch_current_exe(env: &[(&str, &str)]) -> std::io::Error {
         Err(error) => return error,
     };
     let mut command = Command::new(executable);
+    // On Unix current_exe can resolve a symlink to the primary CLI. Keep
+    // the caller's argv[0] so a server invocation stays in server mode.
+    #[cfg(unix)]
+    if let Some(name) = std::env::args_os().next() {
+        use std::os::unix::process::CommandExt as _;
+        command.arg0(name);
+    }
     command.args(std::env::args_os().skip(1).collect::<Vec<OsString>>());
     command.envs(env.iter().copied());
     run(command)
@@ -119,6 +126,32 @@ mod tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.contains("relaunched"), "{stdout}");
         assert_eq!(output.status.code(), Some(7));
+    }
+
+    #[test]
+    fn a_relaunched_server_keeps_the_multicall_name() {
+        use std::os::unix::process::CommandExt as _;
+        const PHASE: &str = "MESHY_DCC_RELAUNCH_TEST_PHASE";
+        const NAME: &str = "meshy-dcc-server";
+        match std::env::var(PHASE).as_deref() {
+            Ok("first") => panic!(
+                "relaunch returned: {}",
+                super::relaunch_current_exe(&[(PHASE, "second")])
+            ),
+            Ok("second") => assert_eq!(std::env::args().next().as_deref(), Some(NAME)),
+            _ => {
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .arg0(NAME)
+                    .args([
+                        "--exact",
+                        "relaunch::tests::a_relaunched_server_keeps_the_multicall_name",
+                    ])
+                    .env(PHASE, "first")
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+            }
+        }
     }
 
     #[test]

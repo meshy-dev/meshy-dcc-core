@@ -307,14 +307,18 @@ for SOURCE in cdn cdn-cn github; do
     printf 'Could not download from %s; trying the next source.\n' "$SOURCE" >&2
 done
 [ -n "$FETCHED" ] || fail "meshy-dcc could not be downloaded from the Meshy CDN (cdn.meshy.ai, cdn.meshy.cn) or GitHub"
-if [ "$HAS_SERVER" = "1" ]; then
-    mv -f "$SERVER_TMP" "$INSTALL_DIR/meshy-dcc-server"
-fi
+SERVER="$INSTALL_DIR/meshy-dcc-server"
 TARGET="$INSTALL_DIR/meshy-dcc"
-mv -f "$CLI_TMP" "$TARGET"
-if [ "$HAS_SERVER" = "0" ] && [ -e "$INSTALL_DIR/meshy-dcc-server" ]; then
-    rm -f "$INSTALL_DIR/meshy-dcc-server"
+[ ! -d "$SERVER" ] || fail "cannot replace directory $SERVER"
+[ ! -d "$TARGET" ] || fail "cannot replace directory $TARGET"
+if [ "$HAS_SERVER" = "0" ]; then
+    # Keep argv[0] for sidecar callers. A relative link follows both moves
+    # of the installation and atomic replacements of the Multi-Call CLI.
+    rm -f "$SERVER_TMP"
+    ln -s meshy-dcc "$SERVER_TMP"
 fi
+mv -f "$SERVER_TMP" "$SERVER"
+mv -f "$CLI_TMP" "$TARGET"
 printf 'Installed verified meshy-dcc %s to %s\n' "$REQUESTED_VERSION" "$INSTALL_DIR"
 
 echo "Installing the meshy-dcc Skill for the agents on this computer:"

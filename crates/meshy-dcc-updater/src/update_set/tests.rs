@@ -146,6 +146,96 @@ fn installation_root(binary_name: &str, current_exe: &Path) -> PathBuf {
 }
 
 #[test]
+fn hard_linked_server_shares_the_cli_stage_across_consecutive_updates() {
+    let temp = tempfile::tempdir().unwrap();
+    let cli = write_fixture(temp.path(), &cli_name(), b"old");
+    let server = temp.path().join(server_name());
+    std::fs::hard_link(&cli, &server).unwrap();
+    let name = unique_name("linked-server");
+    for (stage, launch, bytes) in [(&cli, &server, b"one"), (&server, &cli, b"two")] {
+        let next = write_fixture(temp.path(), "download", bytes);
+        stage_server(&name, stage, &next);
+        assert!(staged_update_pending(&name, launch));
+        assert!(apply_staged_binary_update_for_build(&name, launch, "1.0.0").unwrap());
+        assert!(is_server_alias(&server));
+        assert_eq!(std::fs::read(&server).unwrap(), bytes);
+        assert_eq!(std::fs::read(&cli).unwrap(), bytes);
+        assert!(!staged_update_pending(&name, launch));
+    }
+    std::fs::remove_dir_all(staging_dir(&name).unwrap()).unwrap();
+}
+
+#[test]
+fn cli_update_leaves_a_distinct_server_alone_even_if_the_bytes_match() {
+    let temp = tempfile::tempdir().unwrap();
+    let cli = write_fixture(temp.path(), &cli_name(), b"old");
+    let server = write_fixture(temp.path(), &server_name(), b"old");
+    let next = write_fixture(temp.path(), "download", b"new");
+    let name = unique_name("distinct-server");
+    stage_server(&name, &cli, &next);
+    assert!(!staged_update_pending(&name, &server));
+    assert!(apply_server(&name, &cli).unwrap());
+    assert_eq!(std::fs::read(&server).unwrap(), b"old");
+    assert!(!is_server_alias(&server));
+    std::fs::remove_dir_all(staging_dir(&name).unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn server_symlink_follows_the_updated_cli_without_becoming_a_regular_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let cli = write_fixture(temp.path(), &cli_name(), b"old");
+    let server = temp.path().join(server_name());
+    std::os::unix::fs::symlink(cli_name(), &server).unwrap();
+    let next = write_fixture(temp.path(), "download", b"new");
+    let name = unique_name("symlink-server");
+    stage_server(&name, &server, &next);
+    assert!(apply_server(&name, &cli).unwrap());
+    assert!(server.is_symlink());
+    assert!(is_server_alias(&server));
+    assert_eq!(std::fs::read(&server).unwrap(), b"new");
+    std::fs::remove_dir_all(staging_dir(&name).unwrap()).unwrap();
+}
+
+#[test]
+fn server_link_follows_only_the_primary_and_survives_rollback() {
+    let temp = tempfile::tempdir().unwrap();
+    let cli = write_fixture(temp.path(), &cli_name(), b"old");
+    let server = temp.path().join(server_name());
+    std::fs::hard_link(&cli, &server).unwrap();
+    let prepared = write_fixture(temp.path(), "prepared", b"new");
+    let mut entries = vec![JournalEntry {
+        target: temp.path().join("other"),
+        prepared: prepared.clone(),
+        backup: temp.path().join("backup"),
+        had_original: true,
+        original_sha256: Some(sha256_file(&cli).unwrap()),
+        expected_sha256: sha256_file(&prepared).unwrap(),
+        restore_by_link: false,
+    }];
+    let retained = HashSet::new();
+    assert_eq!(
+        plan_server_link(&mut entries, &cli, &retained).unwrap(),
+        None
+    );
+    assert_eq!(entries.len(), 1);
+    entries[0].target = cli.clone();
+    let (source, alias) = plan_server_link(&mut entries, &cli, &retained)
+        .unwrap()
+        .unwrap();
+    std::fs::hard_link(source, alias).unwrap();
+    let journal = UpdateJournal {
+        state: JournalState::Applying,
+        entries,
+    };
+    apply_entries(&journal).unwrap();
+    assert_eq!(std::fs::read(&server).unwrap(), b"new");
+    rollback(&journal).unwrap();
+    assert_eq!(std::fs::read(&server).unwrap(), b"old");
+    assert!(is_server_alias(&server));
+}
+
+#[test]
 fn stage_set_rejects_missing_and_hash_mismatch_without_marker() {
     let temp = tempfile::tempdir().unwrap();
     let current = write_fixture(temp.path(), "meshy-dcc-server.exe", b"old-server");
@@ -397,6 +487,7 @@ fn rollback_preserves_original_before_first_rename() {
     let journal = UpdateJournal {
         state: JournalState::Applying,
         entries: vec![JournalEntry {
+            restore_by_link: false,
             target: target.clone(),
             prepared: prepared.clone(),
             backup,
@@ -424,6 +515,7 @@ fn rollback_recovers_rename_before_backup_state_is_journaled() {
     let journal = UpdateJournal {
         state: JournalState::Applying,
         entries: vec![JournalEntry {
+            restore_by_link: false,
             target: target.clone(),
             prepared: prepared.clone(),
             backup: backup.clone(),
@@ -448,6 +540,7 @@ fn rollback_is_idempotent_after_restore_before_journal_removal() {
     let journal = UpdateJournal {
         state: JournalState::Applying,
         entries: vec![JournalEntry {
+            restore_by_link: false,
             target: target.clone(),
             prepared: temp.path().join("meshy-dcc-server.exe.meshy-dcc-new"),
             backup: temp.path().join("meshy-dcc-server.exe.meshy-dcc-backup"),
@@ -504,6 +597,7 @@ fn rollback_recovers_each_install_and_restore_write_window() {
         let journal = UpdateJournal {
             state: JournalState::Applying,
             entries: vec![JournalEntry {
+                restore_by_link: false,
                 target: target.clone(),
                 prepared: prepared.clone(),
                 backup: backup.clone(),
@@ -701,6 +795,7 @@ fn committed_recovery_preserves_generation_reexec_decision() {
     let journal = UpdateJournal {
         state: JournalState::Committed,
         entries: vec![JournalEntry {
+            restore_by_link: false,
             target: current.clone(),
             prepared: current.with_file_name("meshy-dcc-server.exe.meshy-dcc-new"),
             backup,
@@ -999,6 +1094,7 @@ fn committed_recovery_clears_marker_without_requesting_reexec() {
     let journal = UpdateJournal {
         state: JournalState::Committed,
         entries: vec![JournalEntry {
+            restore_by_link: false,
             target: current.clone(),
             prepared: prepared.clone(),
             backup: backup.clone(),
@@ -1143,6 +1239,7 @@ fn consecutive_update_rolls_back_from_a_unique_backup() {
         &UpdateJournal {
             state: JournalState::Committed,
             entries: vec![JournalEntry {
+                restore_by_link: false,
                 target: host.clone(),
                 prepared: host.with_file_name("meshy-dcc.exe.meshy-dcc-new"),
                 backup: held_backup.clone(),
@@ -1240,6 +1337,7 @@ fn recovery_restores_an_interrupted_consecutive_update_from_its_unique_backup() 
         &UpdateJournal {
             state: JournalState::Applying,
             entries: vec![JournalEntry {
+                restore_by_link: false,
                 target: current.clone(),
                 prepared: interrupted_prepared.clone(),
                 backup: interrupted_backup.clone(),
@@ -1292,6 +1390,7 @@ fn rollback_keeps_a_backup_still_in_use_for_a_later_apply() {
             &UpdateJournal {
                 state: JournalState::Applying,
                 entries: vec![JournalEntry {
+                    restore_by_link: false,
                     target: current.clone(),
                     prepared: current.with_file_name("meshy-dcc-server.exe.meshy-dcc-new"),
                     backup: interrupted_backup.clone(),

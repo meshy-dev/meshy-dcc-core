@@ -99,8 +99,8 @@ $manifestTmp = Join-Path $InstallDir (".meshy-dcc-manifest-" + [System.Guid]::Ne
 $binaries = @("meshy-dcc")
 # Releases >= 0.4.0 ship the single Multi-Call meshy-dcc binary and omit
 # meshy-dcc-server; meshy-dcc-launcher runs link and startup commands without a
-# console window (releases before 0.3.0 have none). Both are installed only when
-# listed in the release manifest.
+# console window (releases before 0.3.0 have none). Download a standalone
+# server only when the manifest lists a distinct asset.
 $optionalBinaries = @("meshy-dcc-server", "meshy-dcc-launcher")
 $fetched = @()
 $downloads = @{}
@@ -167,6 +167,16 @@ function Get-VerifiedBinaries([string] $source) {
     return $manifestVersion
 }
 
+function Install-VerifiedBinary([string] $binary) {
+    $target = Join-Path $InstallDir "$binary.exe"
+    if (Test-Path -LiteralPath $target) {
+        # PowerShell coerces $null to an empty backup path for File.Replace.
+        [System.IO.File]::Replace($downloads[$binary], $target, [NullString]::Value)
+    } else {
+        [System.IO.File]::Move($downloads[$binary], $target)
+    }
+}
+
 try {
     # Both are verified before either replaces an installed file.
     $manifestVersion = $null
@@ -182,35 +192,24 @@ try {
         throw "meshy-dcc could not be downloaded from the Meshy CDN (cdn.meshy.ai, cdn.meshy.cn) or GitHub"
     }
 
-    if ($fetched -contains "meshy-dcc-server") {
-        $serverTarget = Join-Path $InstallDir "meshy-dcc-server.exe"
-        if (Test-Path -LiteralPath $serverTarget) {
-            [System.IO.File]::Replace($downloads["meshy-dcc-server"], $serverTarget, $null)
-        } else {
-            [System.IO.File]::Move($downloads["meshy-dcc-server"], $serverTarget)
+    if ($fetched -notcontains "meshy-dcc-server") {
+        # Older callers need the .exe name for Multi-Call dispatch. A hard
+        # link needs no administrator privileges or second download. Create
+        # it before replacing either installed file.
+        # A prior mirror may have left a partial server download.
+        [System.IO.File]::Delete($downloads["meshy-dcc-server"])
+        try {
+            New-Item -ItemType HardLink -Path $downloads["meshy-dcc-server"] -Target $downloads["meshy-dcc"] | Out-Null
+        } catch {
+            throw "Cannot create the meshy-dcc-server.exe hard link in $InstallDir. $($_.Exception.Message)"
         }
     }
-    $target = Join-Path $InstallDir "meshy-dcc.exe"
-    if (Test-Path -LiteralPath $target) {
-        [System.IO.File]::Replace($downloads["meshy-dcc"], $target, $null)
-    } else {
-        [System.IO.File]::Move($downloads["meshy-dcc"], $target)
-    }
-    if (-not ($fetched -contains "meshy-dcc-server")) {
-        $legacyServer = Join-Path $InstallDir "meshy-dcc-server.exe"
-        if (Test-Path -LiteralPath $legacyServer) {
-            Remove-Item -LiteralPath $legacyServer -Force -ErrorAction SilentlyContinue
-        }
-    }
+    Install-VerifiedBinary "meshy-dcc-server"
+    Install-VerifiedBinary "meshy-dcc"
     # Before `service install`, which registers the launcher when it is there.
     if ($fetched -contains "meshy-dcc-launcher") {
-        $target = Join-Path $InstallDir "meshy-dcc-launcher.exe"
         try {
-            if (Test-Path -LiteralPath $target) {
-                [System.IO.File]::Replace($downloads["meshy-dcc-launcher"], $target, $null)
-            } else {
-                [System.IO.File]::Move($downloads["meshy-dcc-launcher"], $target)
-            }
+            Install-VerifiedBinary "meshy-dcc-launcher"
         } catch {
             Write-Warning "Could not replace meshy-dcc-launcher.exe (in use?); links keep the previous one."
         }

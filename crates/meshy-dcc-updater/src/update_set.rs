@@ -114,6 +114,9 @@ struct JournalEntry {
     had_original: bool,
     original_sha256: Option<String>,
     expected_sha256: String,
+    // Both names of a hard-linked CLI must still share one file on rollback.
+    #[serde(default)]
+    restore_by_link: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -604,6 +607,7 @@ fn apply_staged_update_set_for_build_with_policy(
             target,
             prepared,
             backup,
+            restore_by_link: false,
             // Persist the pre-transaction state before the first rename. If
             // the process exits after the initial journal write, recovery
             // must not mistake an untouched original for a newly installed
@@ -614,6 +618,7 @@ fn apply_staged_update_set_for_build_with_policy(
         });
     }
     entries.sort_by_key(|entry| paths_equal(&entry.target, &current_exe));
+    let link = plan_server_link(&mut entries, &current_exe, &retained_paths)?;
 
     // The journal names every prepared copy before it is written, so a run
     // that stops while preparing leaves nothing that recovery cannot find:
@@ -623,7 +628,12 @@ fn apply_staged_update_set_for_build_with_policy(
         entries,
     };
     write_json_atomic(&journal_path, &journal)?;
-    let mut result = prepare_copies(&copies);
+    let mut result = prepare_copies(&copies).and_then(|()| {
+        if let Some((primary, alias)) = link {
+            std::fs::hard_link(primary, alias)?;
+        }
+        Ok(())
+    });
     if result.is_ok() {
         journal.state = JournalState::Applying;
         result = write_json_atomic(&journal_path, &journal).and_then(|()| apply_entries(&journal));
@@ -854,12 +864,17 @@ fn rollback_entry(entry: &JournalEntry) -> Result<(), UpdateError> {
                 "installed update component",
             )?;
         }
-        prepare_verified_copy(
-            &entry.backup,
-            &entry.prepared,
-            "rollback prepared path",
-            original_sha256,
-        )?;
+        if entry.restore_by_link {
+            remove_reserved_file(&entry.prepared, "rollback prepared link")?;
+            std::fs::hard_link(&entry.backup, &entry.prepared)?;
+        } else {
+            prepare_verified_copy(
+                &entry.backup,
+                &entry.prepared,
+                "rollback prepared path",
+                original_sha256,
+            )?;
+        }
         if target_is_file {
             std::fs::remove_file(&entry.target)?;
         }
@@ -1446,6 +1461,72 @@ fn validate_expected_sha(value: &str) -> Result<(), UpdateError> {
     Ok(())
 }
 
+fn cli_name() -> String {
+    format!("meshy-dcc{}", std::env::consts::EXE_SUFFIX)
+}
+
+fn server_name() -> String {
+    format!("meshy-dcc-server{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// A compatibility link shares the CLI's update slot. A standalone server
+/// remains independent even when both binaries contain identical bytes.
+pub fn is_server_alias(server: &Path) -> bool {
+    let cli = server.with_file_name(cli_name());
+    paths_equal(server, &server.with_file_name(server_name()))
+        && server.is_file()
+        && cli.is_file()
+        && !cli.is_symlink()
+        && same_file::is_same_file(server, cli).unwrap_or(false)
+}
+
+/// A relative symlink already follows a rename. A hard link (the per-user
+/// Windows install) must move to the new file in the same transaction. Put
+/// the link before the primary so the primary is still switched last.
+fn plan_server_link(
+    entries: &mut Vec<JournalEntry>,
+    current_exe: &Path,
+    retained_paths: &HashSet<String>,
+) -> Result<Option<(PathBuf, PathBuf)>, UpdateError> {
+    let Some((primary, siblings)) = entries.split_last_mut() else {
+        return Ok(None);
+    };
+    if !paths_equal(&primary.target, current_exe)
+        || !paths_equal(current_exe, &current_exe.with_file_name(cli_name()))
+    {
+        return Ok(None);
+    }
+    let server = current_exe.with_file_name(server_name());
+    if server.is_symlink() || !is_server_alias(&server) {
+        return Ok(None);
+    }
+    if siblings
+        .iter()
+        .any(|entry| paths_equal(&entry.target, &server))
+    {
+        return Err(UpdateError::Stage(
+            "duplicate target for linked server".into(),
+        ));
+    }
+    let (prepared, backup) = transaction_paths(&server, &server_name(), retained_paths)?;
+    if ensure_reserved_file_path(&prepared, "prepared server link")? {
+        return Err(UpdateError::Stage(format!(
+            "prepared server link already exists: {}",
+            prepared.display()
+        )));
+    }
+    primary.restore_by_link = true;
+    let link = (primary.prepared.clone(), prepared.clone());
+    let alias = JournalEntry {
+        target: server,
+        prepared,
+        backup,
+        ..primary.clone()
+    };
+    entries.insert(entries.len() - 1, alias);
+    Ok(Some(link))
+}
+
 fn canonical_existing(path: &Path) -> Result<PathBuf, UpdateError> {
     if !path.is_file() {
         return Err(UpdateError::Stage(format!(
@@ -1453,7 +1534,12 @@ fn canonical_existing(path: &Path) -> Result<PathBuf, UpdateError> {
             path.display()
         )));
     }
-    Ok(std::fs::canonicalize(path)?)
+    let resolved = std::fs::canonicalize(path)?;
+    // canonicalize follows symlinks but keeps a hard link's filename.
+    if is_server_alias(&resolved) {
+        return Ok(resolved.with_file_name(cli_name()));
+    }
+    Ok(resolved)
 }
 
 fn target_key(target: &UpdateTarget) -> String {

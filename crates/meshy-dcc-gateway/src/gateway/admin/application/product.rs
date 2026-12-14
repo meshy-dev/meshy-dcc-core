@@ -474,7 +474,8 @@ struct InProcessUpdateOutcome {
 async fn run_in_process_update(s: &AdminState) -> Result<InProcessUpdateOutcome, String> {
     let (cli_exe, server_exe, pm_marker) = tokio::task::spawn_blocking(|| {
         let cli_exe = cli_path();
-        let server_exe = server_path(cli_exe.as_deref());
+        let server_exe = server_path(cli_exe.as_deref())
+            .filter(|path| !meshy_dcc_updater::is_server_alias(path));
         let pm_marker = cli_exe
             .as_deref()
             .and_then(meshy_dcc_updater::package_manager::read_marker_for)

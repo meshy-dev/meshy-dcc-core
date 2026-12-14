@@ -11,7 +11,7 @@
 #
 # Then, with every Meshy DCC path in a temporary directory:
 #   1. start the gateway, with MESHY_DCC_UPDATE_MANIFEST_URL set;
-#   2. `meshy-dcc update apply --yes` must succeed and stage the server;
+#   2. `meshy-dcc update apply --yes` must stage any distinct server;
 #   3. the first command after it must print its own JSON and exit 0;
 #   4. both binaries and the running gateway must report NEW.
 # A release before 0.2.2 does not restart the gateway in `update apply`; then
@@ -56,6 +56,8 @@ fi
 cli="$bin_dir/meshy-dcc$exe"
 server="$bin_dir/meshy-dcc-server$exe"
 [ -x "$cli" ] || fail "no meshy-dcc in $bin_dir"
+linked_server=0
+if [ "$server" -ef "$cli" ]; then linked_server=1; fi
 
 # Every path the CLI and gateway write goes to a temporary directory.
 root="$(mktemp -d)"
@@ -115,7 +117,11 @@ fi
 step "upgraded binary and the gateway report $version"
 cli_version="$("$cli" --version | awk '{print $NF}')"
 gateway_version="$(curl -fsS "http://127.0.0.1:$port/admin/api/health" | jq -r .version)"
-if [ "$server_status" = staged ] && [ -x "$server" ]; then
+if [ "$linked_server" = 1 ]; then
+    [ "$server" -ef "$cli" ] || fail "the server link did not follow the CLI update"
+    [ -z "$server_status" ] || fail "the server link was updated independently"
+fi
+if [ "$linked_server" = 1 ] || { [ "$server_status" = staged ] && [ -x "$server" ]; }; then
     server_version="$("$server" --version | awk '{print $NF}')"
     echo "meshy-dcc $cli_version, meshy-dcc-server $server_version, gateway $gateway_version"
     [ "$server_version" = "$version" ] || fail "meshy-dcc-server is $server_version"

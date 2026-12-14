@@ -887,7 +887,13 @@ fn plan_runtime_copy(from_dir: &Path, to_dir: &Path) -> RuntimeCopyPlan {
 fn apply_runtime_copy(plan: &RuntimeCopyPlan) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
+    let server = plan.to_dir.join("meshy-dcc-server");
     if plan.action != RuntimeCopyAction::Copy {
+        // Repair an earlier single-binary install without replacing a real
+        // server belonging to a newer installation.
+        if !server.exists() {
+            install_server_link(&plan.to_dir, &server)?;
+        }
         return Ok(());
     }
     std::fs::create_dir_all(&plan.to_dir)
@@ -910,12 +916,15 @@ fn apply_runtime_copy(plan: &RuntimeCopyPlan) -> anyhow::Result<()> {
         }
         result?;
     }
-    // Remove any retired standalone `meshy-dcc-server` left over from a <= 0.3.x install.
-    let legacy_server = plan.to_dir.join("meshy-dcc-server");
-    if legacy_server.exists() {
-        let _ = std::fs::remove_file(&legacy_server);
-    }
-    Ok(())
+    install_server_link(&plan.to_dir, &server)
+}
+
+#[cfg(target_os = "macos")]
+fn install_server_link(dir: &Path, server: &Path) -> anyhow::Result<()> {
+    let temp = tempfile::tempdir_in(dir)?;
+    let link = temp.path().join("meshy-dcc-server");
+    std::os::unix::fs::symlink("meshy-dcc", &link)?;
+    std::fs::rename(link, server).with_context(|| format!("replacing {}", server.display()))
 }
 
 #[cfg(target_os = "macos")]
@@ -1585,7 +1594,9 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         names.sort();
-        assert_eq!(names, ["meshy-dcc"]);
+        assert_eq!(names, ["meshy-dcc", "meshy-dcc-server"]);
+        let server = to.join("meshy-dcc-server");
+        assert_eq!(std::fs::read_link(&server).unwrap(), Path::new("meshy-dcc"));
         assert_eq!(
             std::fs::read_to_string(to.join("meshy-dcc")).unwrap(),
             "new meshy-dcc"
@@ -1596,5 +1607,20 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o755);
+
+        // An already current CLI may have been installed before the alias
+        // was added. Repair the missing entry without recopying the CLI.
+        let kept = RuntimeCopyPlan {
+            action: RuntimeCopyAction::KeepInstalled,
+            ..plan
+        };
+        std::fs::remove_file(&server).unwrap();
+        std::fs::remove_dir_all(from).unwrap();
+        apply_runtime_copy(&kept).unwrap();
+        assert_eq!(std::fs::read_link(&server).unwrap(), Path::new("meshy-dcc"));
+        std::fs::remove_file(&server).unwrap();
+        std::fs::write(&server, "separate").unwrap();
+        apply_runtime_copy(&kept).unwrap();
+        assert_eq!(std::fs::read_to_string(&server).unwrap(), "separate");
     }
 }
