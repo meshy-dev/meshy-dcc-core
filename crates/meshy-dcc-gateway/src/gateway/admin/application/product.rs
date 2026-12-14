@@ -33,7 +33,7 @@ use meshy_dcc_ops::connectors;
 use meshy_dcc_ops::report::{self, InProcessGatewayReportContext};
 use meshy_dcc_ops::update::{
     CLI_BINARY_NAME, SERVER_BINARY_NAME, StageTarget, apply_checked_update,
-    package_managed_payload, resolve_installed_binary_version, stage_server_update_from_check,
+    package_managed_payload, resolve_installed_binary_version, stage_gateway_update_from_check,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -472,10 +472,21 @@ struct InProcessUpdateOutcome {
 }
 
 async fn run_in_process_update(s: &AdminState) -> Result<InProcessUpdateOutcome, String> {
-    let (cli_exe, server_exe, pm_marker) = tokio::task::spawn_blocking(|| {
+    let (cli_exe, server_exe, server_asset, pm_marker) = tokio::task::spawn_blocking(|| {
         let cli_exe = cli_path();
-        let server_exe = server_path(cli_exe.as_deref())
-            .filter(|path| !meshy_dcc_updater::is_server_alias(path));
+        let mut server_exe = server_path(cli_exe.as_deref());
+        let mut server_asset = SERVER_BINARY_NAME;
+        if let Some(server) = server_exe.as_deref()
+            && meshy_dcc_updater::is_server_alias(server)
+        {
+            server_asset = CLI_BINARY_NAME;
+            if cli_exe
+                .as_deref()
+                .is_some_and(|cli| meshy_dcc_updater::shares_update_target(cli, server))
+            {
+                server_exe = None;
+            }
+        }
         let pm_marker = cli_exe
             .as_deref()
             .and_then(meshy_dcc_updater::package_manager::read_marker_for)
@@ -485,7 +496,7 @@ async fn run_in_process_update(s: &AdminState) -> Result<InProcessUpdateOutcome,
                     .and_then(meshy_dcc_updater::package_manager::read_marker_for)
             })
             .or_else(meshy_dcc_updater::package_manager::detect);
-        (cli_exe, server_exe, pm_marker)
+        (cli_exe, server_exe, server_asset, pm_marker)
     })
     .await
     .map_err(|err| format!("resolving update targets failed: {err}"))?;
@@ -557,11 +568,11 @@ async fn run_in_process_update(s: &AdminState) -> Result<InProcessUpdateOutcome,
             Ok(server_version) => {
                 let server_check = crate::gateway::handlers::update_impl::evaluate_manifest_entry(
                     &manifest,
-                    SERVER_BINARY_NAME,
+                    server_asset,
                     &server_version,
                 )
                 .map_err(|(status, body)| manifest_error_to_update_error(status, &body));
-                stage_server_update_from_check(server_check, exe).await
+                stage_gateway_update_from_check(server_asset, server_check, exe).await
             }
             Err(message) => json!({
                 "status": "failed",

@@ -1913,6 +1913,17 @@ mod endpoint_contracts {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn update_now_restart_passes_staged_override_server_bin_over_cli_sibling() {
+        check_override_restart(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn update_now_restart_stages_another_installations_linked_server() {
+        check_override_restart(true).await;
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    async fn check_override_restart(linked: bool) {
         use axum::routing::get;
         use sha2::{Digest, Sha256};
 
@@ -1968,6 +1979,10 @@ mod endpoint_contracts {
             "0.3.0",
         );
 
+        let override_cli = override_dir.join("meshy-dcc");
+        if linked {
+            std::fs::hard_link(&override_server, &override_cli).unwrap();
+        }
         let cli_bytes = b"upgraded-cli-0.3.1".to_vec();
         let srv_bytes = b"upgraded-server-0.3.1".to_vec();
         let sha = |bytes: &[u8]| -> String {
@@ -2042,11 +2057,27 @@ mod endpoint_contracts {
         assert_eq!(body["status"], "restarting");
         assert_eq!(body["target_version"], "0.3.1");
 
-        // Only the override server copy was staged, never the CLI's sibling copy.
         assert!(meshy_dcc_updater::staged_update_pending(
-            meshy_dcc_ops::update::SERVER_BINARY_NAME,
-            &override_server
+            "meshy-dcc",
+            &cli_bin
         ));
+        if linked {
+            assert!(
+                meshy_dcc_updater::apply_staged_binary_update_for_build(
+                    "meshy-dcc",
+                    &override_server,
+                    "0.3.0"
+                )
+                .unwrap()
+            );
+            assert_eq!(std::fs::read(&override_cli).unwrap(), cli_bytes);
+            assert!(meshy_dcc_updater::is_server_alias(&override_server));
+        } else {
+            assert!(meshy_dcc_updater::staged_update_pending(
+                meshy_dcc_ops::update::SERVER_BINARY_NAME,
+                &override_server
+            ));
+        }
         assert!(!meshy_dcc_updater::staged_update_pending(
             meshy_dcc_ops::update::SERVER_BINARY_NAME,
             &cli_sibling_server

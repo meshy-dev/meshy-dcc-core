@@ -166,6 +166,87 @@ fn hard_linked_server_shares_the_cli_stage_across_consecutive_updates() {
 }
 
 #[test]
+fn restarting_the_linked_server_recovers_the_backed_up_cli() {
+    check_linked_server_recovery(CliState::Original);
+    check_linked_server_recovery(CliState::BackedUp);
+    check_linked_server_recovery(CliState::Replaced);
+}
+
+enum CliState {
+    Original,
+    BackedUp,
+    Replaced,
+}
+
+fn check_linked_server_recovery(state: CliState) {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(temp.path()).unwrap();
+    let cli = write_fixture(&dir, &cli_name(), b"old");
+    let server = dir.join(server_name());
+    std::fs::hard_link(&cli, &server).unwrap();
+    let next = write_fixture(&dir, "download", b"new");
+    let name = unique_name("interrupted-link");
+    stage_server(&name, &cli, &next);
+    let pending = installation_root(&name, &cli).join(PENDING_SET_DIR);
+
+    let retained = HashSet::new();
+    let (prepared, backup) = transaction_paths(&cli, &cli_name(), &retained).unwrap();
+    std::fs::copy(&next, &prepared).unwrap();
+    let mut entries = vec![JournalEntry {
+        target: cli.clone(),
+        prepared,
+        backup,
+        had_original: true,
+        original_sha256: Some(sha256_file(&cli).unwrap()),
+        expected_sha256: sha256_file(&next).unwrap(),
+        restore_by_link: false,
+    }];
+    let (source, alias) = plan_server_link(&mut entries, &cli, &retained)
+        .unwrap()
+        .unwrap();
+    std::fs::hard_link(source, alias).unwrap();
+    let journal = UpdateJournal {
+        state: JournalState::Applying,
+        entries,
+    };
+    write_json_atomic(&pending.join(JOURNAL_FILE), &journal).unwrap();
+    let [alias, primary] = journal.entries.as_slice() else {
+        panic!()
+    };
+    std::fs::rename(&server, &alias.backup).unwrap();
+    std::fs::rename(&alias.prepared, &server).unwrap();
+    if !matches!(state, CliState::Original) {
+        std::fs::rename(&cli, &primary.backup).unwrap();
+        assert!(!cli.exists());
+    }
+    assert_eq!(std::fs::read(&server).unwrap(), b"new");
+
+    // An independent replacement with the same content must not take over
+    // the pending transaction.
+    std::fs::remove_file(&server).unwrap();
+    std::fs::copy(&next, &server).unwrap();
+    assert!(!staged_update_pending(&name, &server));
+    std::fs::remove_file(&server).unwrap();
+    std::fs::hard_link(&primary.prepared, &server).unwrap();
+    if matches!(state, CliState::Replaced) {
+        std::fs::rename(&primary.prepared, &cli).unwrap();
+    }
+    let running = std::fs::File::open(&server).unwrap();
+    assert!(staged_update_pending(&name, &server));
+    apply_staged_binary_update_for_build(&name, &server, "1.0.0").unwrap();
+    assert!(is_server_alias(&server));
+    assert_eq!(
+        same_file::Handle::from_file(running).unwrap(),
+        same_file::Handle::from_path(&cli).unwrap()
+    );
+    assert_eq!(std::fs::read(&cli).unwrap(), b"new");
+    assert!(!pending.exists());
+    assert!(!primary.backup.exists());
+    assert!(!alias.backup.exists());
+    std::fs::remove_dir_all(staging_dir(&name).unwrap()).unwrap();
+}
+
+#[test]
 fn cli_update_leaves_a_distinct_server_alone_even_if_the_bytes_match() {
     let temp = tempfile::tempdir().unwrap();
     let cli = write_fixture(temp.path(), &cli_name(), b"old");

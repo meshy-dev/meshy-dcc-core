@@ -376,7 +376,7 @@ pub fn staged_update_pending(binary_name: &str, executable: &Path) -> bool {
     let Ok(legacy) = staging_dir(binary_name) else {
         return false;
     };
-    let installation = canonical_existing(executable)
+    let installation = recovery_target(binary_name, executable)
         .ok()
         .and_then(|executable| installation_staging_dir(binary_name, &executable).ok());
     stage_pending(&legacy, installation.as_deref())
@@ -401,7 +401,7 @@ pub fn clear_staged_binary_update_for(
     binary_name: &str,
     current_exe: &Path,
 ) -> Result<(), UpdateError> {
-    let current_exe = canonical_existing(current_exe)?;
+    let current_exe = recovery_target(binary_name, current_exe)?;
     let root = installation_staging_dir(binary_name, &current_exe)?;
     let _lock = acquire_installation_lock(&root, &current_exe, UPDATE_LOCK_TIMEOUT)?;
     recover_stage_swap(&root)?;
@@ -480,7 +480,7 @@ fn apply_staged_update_set_for_build_with_policy(
     lock_timeout: Duration,
     policy: UpdateSetPolicy,
 ) -> Result<bool, UpdateError> {
-    let current_exe = canonical_existing(current_exe)?;
+    let current_exe = recovery_target(binary_name, current_exe)?;
     let root = installation_staging_dir(binary_name, &current_exe)?;
     let _lock = acquire_installation_lock(&root, &current_exe, lock_timeout)?;
     recover_stage_swap(&root)?;
@@ -525,7 +525,11 @@ fn apply_staged_update_set_for_build_with_policy(
 
     let journal_path = pending.join(JOURNAL_FILE);
     if journal_path.is_file() {
-        let journal: UpdateJournal = read_json(&journal_path)?;
+        let mut journal: UpdateJournal = read_json(&journal_path)?;
+        if finish_linked_cli(&journal, &manifest)? {
+            journal.state = JournalState::Committed;
+            write_json_atomic(&journal_path, &journal)?;
+        }
         if journal.state == JournalState::Committed {
             persist_applied_generation(&root, &manifest)?;
             finish_committed(&pending, &journal)?;
@@ -1480,6 +1484,12 @@ pub fn is_server_alias(server: &Path) -> bool {
         && same_file::is_same_file(server, cli).unwrap_or(false)
 }
 
+/// A linked server in another installation needs its own staged CLI update.
+pub fn shares_update_target(left: &Path, right: &Path) -> bool {
+    matches!((canonical_existing(left), canonical_existing(right)),
+        (Ok(left), Ok(right)) if paths_equal(&left, &right))
+}
+
 /// A relative symlink already follows a rename. A hard link (the per-user
 /// Windows install) must move to the new file in the same transaction. Put
 /// the link before the primary so the primary is still switched last.
@@ -1525,6 +1535,97 @@ fn plan_server_link(
     };
     entries.insert(entries.len() - 1, alias);
     Ok(Some(link))
+}
+
+impl UpdateJournal {
+    fn applying_link(&self, cli: &Path) -> Option<(&JournalEntry, &JournalEntry)> {
+        let [.., alias, primary] = self.entries.as_slice() else {
+            return None;
+        };
+        (self.state == JournalState::Applying
+            && alias.restore_by_link
+            && primary.restore_by_link
+            && paths_equal(cli, &cli.with_file_name(cli_name()))
+            && paths_equal(&primary.target, cli)
+            && paths_equal(&alias.target, &cli.with_file_name(server_name()))
+            && alias.original_sha256 == primary.original_sha256
+            && alias.expected_sha256 == primary.expected_sha256)
+            .then_some((alias, primary))
+    }
+}
+
+// Between the two renames the server already runs the new image, while
+// the CLI is still old or only its backup exists. Look up the CLI journal
+// without changing it. Apply and clear reread it under the installation lock.
+fn recovery_target(binary_name: &str, path: &Path) -> Result<PathBuf, UpdateError> {
+    let resolved = canonical_existing(path)?;
+    if paths_equal(&resolved, &resolved.with_file_name(server_name())) {
+        let cli = resolved.with_file_name(cli_name());
+        let pending = installation_staging_dir(binary_name, &cli)?.join(PENDING_SET_DIR);
+        if let Ok(journal) = read_json::<UpdateJournal>(&pending.join(JOURNAL_FILE))
+            && let Some((alias, primary)) = journal.applying_link(&cli)
+            && !cli.is_symlink()
+            && same_file::is_same_file(&resolved, &primary.prepared).unwrap_or(false)
+            && sha256_file(&resolved)?.eq_ignore_ascii_case(&alias.expected_sha256)
+        {
+            return Ok(cli);
+        }
+    }
+    Ok(resolved)
+}
+
+// Windows cannot unlink a running server image during rollback. When only
+// the final CLI rename remains, finish the verified pair in place instead.
+fn finish_linked_cli(
+    journal: &UpdateJournal,
+    manifest: &UpdateSetManifest,
+) -> Result<bool, UpdateError> {
+    let cli = &manifest.bound_executable;
+    let Some((alias, primary)) = journal.applying_link(cli) else {
+        return Ok(false);
+    };
+    if journal.entries.len() != 2
+        || validate_single_binary_manifest(manifest, cli).is_err()
+        || primary.expected_sha256 != manifest.components[0].sha256
+        || primary.original_sha256.as_ref() != Some(&manifest.source_server_sha256)
+    {
+        return Ok(false);
+    }
+    // A second interruption can occur after the rename but before commit.
+    let installed = !ensure_reserved_file_path(&primary.prepared, "prepared CLI")?;
+    let image = if installed { cli } else { &primary.prepared };
+    if !same_file::is_same_file(&alias.target, image).unwrap_or(false)
+        || (installed && !primary.backup.exists())
+        || !ensure_reserved_file_path(&alias.target, "installed server link")?
+        || sha256_file(&alias.target)? != primary.expected_sha256
+    {
+        return Ok(false);
+    }
+    require_file_hash(image, &primary.expected_sha256, "linked CLI")?;
+    require_file_hash(
+        &alias.backup,
+        &manifest.source_server_sha256,
+        "server backup",
+    )?;
+    if !installed && ensure_reserved_file_path(cli, "CLI target")? {
+        require_file_hash(cli, &manifest.source_server_sha256, "CLI target")?;
+        if ensure_reserved_file_path(&primary.backup, "CLI backup")?
+            || !same_file::is_same_file(&alias.backup, cli)?
+        {
+            return Ok(false);
+        }
+        std::fs::rename(cli, &primary.backup)?;
+    } else {
+        require_file_hash(
+            &primary.backup,
+            &manifest.source_server_sha256,
+            "CLI backup",
+        )?;
+    }
+    if !installed {
+        std::fs::rename(&primary.prepared, cli)?;
+    }
+    Ok(true)
 }
 
 fn canonical_existing(path: &Path) -> Result<PathBuf, UpdateError> {
