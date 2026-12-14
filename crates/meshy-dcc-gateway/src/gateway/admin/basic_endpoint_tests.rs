@@ -1150,8 +1150,12 @@ mod endpoint_contracts {
     async fn product_agents_and_skill_execute_in_process_without_cli_binary() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
+        let claude_config = dir.path().join("claude-config");
+        let data_dir = dir.path().join("data");
         std::fs::create_dir_all(&home).unwrap();
         let home_str = home.to_str().unwrap();
+        let claude_str = claude_config.to_str().unwrap();
+        let data_str = data_dir.to_str().unwrap();
         let missing_cli = dir.path().join("no-such-meshy-dcc");
         let _env = meshy_dcc_test_utils::EnvVarsGuard::set(&[
             (
@@ -1162,6 +1166,8 @@ mod endpoint_contracts {
             ("HOME", Some(home_str)),
             ("USERPROFILE", Some(home_str)),
             ("XDG_CONFIG_HOME", Some(home_str)),
+            ("CLAUDE_CONFIG_DIR", Some(claude_str)),
+            ("MESHY_DCC_DATA_DIR", Some(data_str)),
         ]);
 
         let (status, body) = body_json(admin_router(), "/api/agents").await;
@@ -1173,7 +1179,7 @@ mod endpoint_contracts {
         assert!(
             targets.iter().any(|t| t["agents"]
                 .as_array()
-                .is_some_and(|agents| agents.iter().any(|a| a["id"] == "cursor"))),
+                .is_some_and(|agents| agents.iter().any(|a| a["id"] == "claude-code"))),
             "{body}"
         );
 
@@ -1181,7 +1187,7 @@ mod endpoint_contracts {
             admin_router(),
             post_json(
                 "/api/agents/skill",
-                json!({"agents": ["cursor"], "remove": false}),
+                json!({"agents": ["claude-code"], "remove": false}),
                 Some([127, 0, 0, 1]),
             ),
         )
@@ -1191,14 +1197,17 @@ mod endpoint_contracts {
         assert_eq!(body["failed"], false);
         assert_eq!(body["targets"][0]["action"], "install");
         assert_eq!(body["targets"][0]["result"], "done");
-        let installed_skill = home.join(".cursor/skills/meshy-dcc/SKILL.md");
+        let installed_skill = claude_config
+            .join("skills")
+            .join("meshy-dcc")
+            .join("SKILL.md");
         assert!(installed_skill.is_file());
 
         let (status, body) = send(
             admin_router(),
             post_json(
                 "/api/agents/skill",
-                json!({"agents": ["cursor"], "remove": true}),
+                json!({"agents": ["claude-code"], "remove": true}),
                 Some([127, 0, 0, 1]),
             ),
         )
@@ -1358,19 +1367,21 @@ mod endpoint_contracts {
         server.abort();
     }
 
-    fn write_versioned_cli_stub(
+    fn write_versioned_binary_stub(
         dir: &std::path::Path,
-        name: &str,
+        file_name: &str,
+        banner: &str,
         version: &str,
     ) -> std::path::PathBuf {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let path = dir.join(name);
-            // Fails loudly on any invocation other than `--version` so tests
-            // still prove the gateway never shells out for update staging.
+            let path = dir.join(file_name);
+            // Fails loudly on any invocation other than `--version` (or if
+            // `MESHY_DCC_LEAVE_STAGED_UPDATE=1` is missing) so tests still
+            // prove the gateway never shells out for update staging.
             let script = format!(
-                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"meshy-dcc {version}\"; exit 0; fi\nexit 99\n"
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ] && [ \"$MESHY_DCC_LEAVE_STAGED_UPDATE\" = \"1\" ]; then echo \"{banner} {version}\"; exit 0; fi\nexit 99\n"
             );
             std::fs::write(&path, script).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1378,13 +1389,21 @@ mod endpoint_contracts {
         }
         #[cfg(windows)]
         {
-            let path = dir.join(format!("{name}.cmd"));
+            let path = dir.join(format!("{file_name}.cmd"));
             let script = format!(
-                "@echo off\r\nif \"%~1\"==\"--version\" (echo meshy-dcc {version}& exit /b 0)\r\nexit /b 99\r\n"
+                "@echo off\r\nif not \"%~1\"==\"--version\" exit /b 99\r\nif not \"%MESHY_DCC_LEAVE_STAGED_UPDATE%\"==\"1\" exit /b 98\r\necho {banner} {version}\r\nexit /b 0\r\n"
             );
             std::fs::write(&path, script).unwrap();
             path
         }
+    }
+
+    fn write_versioned_cli_stub(
+        dir: &std::path::Path,
+        name: &str,
+        version: &str,
+    ) -> std::path::PathBuf {
+        write_versioned_binary_stub(dir, name, "meshy-dcc", version)
     }
 
     /// The test gateway was not started as the standalone service, so a
@@ -1474,6 +1493,10 @@ mod endpoint_contracts {
             (
                 crate::gateway::admin::application::product::CLI_BIN_ENV,
                 Some(fake_cli.to_str().unwrap()),
+            ),
+            (
+                crate::gateway::admin::application::product::SERVER_BIN_ENV,
+                None,
             ),
             ("HOME", Some(home_str)),
             ("XDG_DATA_HOME", Some(home_str)),
@@ -1590,10 +1613,11 @@ mod endpoint_contracts {
             );
         let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
 
-        let router_with_manifest = |manifest_url: String| {
+        let router_with_manifest = |manifest_url: String, adapter_dcc: Option<&str>| {
             let mut gw = make_gateway_state();
             gw.update_manifest_url = Some(manifest_url);
             gw.server_version = "0.3.0".to_string();
+            gw.adapter_dcc = adapter_dcc.map(str::to_owned);
             build_admin_router(AdminState::new(gw))
         };
         let home_str = home.to_str().unwrap();
@@ -1605,12 +1629,16 @@ mod endpoint_contracts {
                     crate::gateway::admin::application::product::CLI_BIN_ENV,
                     Some(older_cli.to_str().unwrap()),
                 ),
+                (
+                    crate::gateway::admin::application::product::SERVER_BIN_ENV,
+                    None,
+                ),
                 ("HOME", Some(home_str)),
                 ("XDG_DATA_HOME", Some(home_str)),
                 ("APPDATA", Some(home_str)),
             ]);
             let (status, body) = send(
-                router_with_manifest(format!("http://{addr}/m031.json")),
+                router_with_manifest(format!("http://{addr}/m031.json"), None),
                 post_json("/api/update", json!({}), Some([127, 0, 0, 1])),
             )
             .await;
@@ -1632,24 +1660,32 @@ mod endpoint_contracts {
             assert_eq!(std::fs::read(&older_cli).unwrap(), upgraded_031);
         }
 
-        // Case 2: gateway is already 0.3.0, sibling CLI is 0.2.9, manifest 0.3.0.
-        // The sibling CLI must still be detected as outdated, staged, and applied.
+        // Case 2: gateway is already 0.3.0 (even when gateway-owned), sibling
+        // CLI is 0.2.9, manifest 0.3.0. Top-level status must report `staged`
+        // (not falsely `up_to_date` and without restarting the already-0.3.0
+        // gateway), and the 0.2.9 CLI must accept and apply the stage.
         {
             let _env = meshy_dcc_test_utils::EnvVarsGuard::set(&[
                 (
                     crate::gateway::admin::application::product::CLI_BIN_ENV,
                     Some(catchup_cli.to_str().unwrap()),
                 ),
+                (
+                    crate::gateway::admin::application::product::SERVER_BIN_ENV,
+                    None,
+                ),
                 ("HOME", Some(home_str)),
                 ("XDG_DATA_HOME", Some(home_str)),
                 ("APPDATA", Some(home_str)),
             ]);
             let (status, body) = send(
-                router_with_manifest(format!("http://{addr}/m030.json")),
+                router_with_manifest(format!("http://{addr}/m030.json"), Some("gateway")),
                 post_json("/api/update", json!({}), Some([127, 0, 0, 1])),
             )
             .await;
             assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["status"], "staged", "{body}");
+            assert_eq!(body["target_version"], "0.3.0");
             assert_eq!(body["update"]["current_version"], "0.2.9");
             assert_eq!(body["update"]["latest_version"], "0.3.0");
             assert_eq!(body["update"]["status"], "staged");
@@ -1662,6 +1698,204 @@ mod endpoint_contracts {
             .unwrap();
             assert!(applied, "0.2.9 CLI must accept catch-up stage to 0.3.0");
             assert_eq!(std::fs::read(&catchup_cli).unwrap(), upgraded_030);
+        }
+
+        server.abort();
+    }
+
+    /// Mixed-version sibling server: gateway runs `0.3.0` (e.g. `meshy-dcc
+    /// gateway`) while its sibling `meshy-dcc-server` is still `0.2.9`. Both
+    /// full upgrades (`0.3.1`) and sibling-only catch-up (`0.3.0`) must probe
+    /// the sibling server's real installed version, stamp `0.2.9` as its
+    /// source build, report top-level `staged`, and apply cleanly as `0.2.9`.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn update_now_mixed_version_sibling_server_stages_and_applies_as_older_build() {
+        use axum::routing::get;
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let cli_030 = write_versioned_cli_stub(dir.path(), "meshy-dcc-current", "0.3.0");
+        let server_029 = write_versioned_binary_stub(
+            dir.path(),
+            "meshy-dcc-server-old",
+            "meshy-dcc-server",
+            "0.2.9",
+        );
+        let cli_catchup = write_versioned_cli_stub(dir.path(), "meshy-dcc-steady", "0.3.0");
+        let server_catchup = write_versioned_binary_stub(
+            dir.path(),
+            "meshy-dcc-server-catchup",
+            "meshy-dcc-server",
+            "0.2.9",
+        );
+
+        let cli_bytes_031 = b"upgraded-cli-0.3.1".to_vec();
+        let srv_bytes_031 = b"upgraded-server-0.3.1".to_vec();
+        let srv_bytes_030 = b"upgraded-server-0.3.0".to_vec();
+        let sha = |bytes: &[u8]| -> String {
+            Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let manifest_031 = json!({
+            "meshy-dcc": {
+                "version": "0.3.1",
+                "url": format!("http://{addr}/cli-031.bin"),
+                "sha256": sha(&cli_bytes_031),
+            },
+            "meshy-dcc-server": {
+                "version": "0.3.1",
+                "url": format!("http://{addr}/srv-031.bin"),
+                "sha256": sha(&srv_bytes_031),
+            }
+        });
+        let manifest_030 = json!({
+            "meshy-dcc": {
+                "version": "0.3.0",
+            },
+            "meshy-dcc-server": {
+                "version": "0.3.0",
+                "url": format!("http://{addr}/srv-030.bin"),
+                "sha256": sha(&srv_bytes_030),
+            }
+        });
+        let mock = Router::new()
+            .route(
+                "/m031.json",
+                get(move || async move { axum::Json(manifest_031.clone()) }),
+            )
+            .route(
+                "/m030.json",
+                get(move || async move { axum::Json(manifest_030.clone()) }),
+            )
+            .route(
+                "/cli-031.bin",
+                get({
+                    let bytes = cli_bytes_031.clone();
+                    move || async move { bytes }
+                }),
+            )
+            .route(
+                "/srv-031.bin",
+                get({
+                    let bytes = srv_bytes_031.clone();
+                    move || async move { bytes }
+                }),
+            )
+            .route(
+                "/srv-030.bin",
+                get({
+                    let bytes = srv_bytes_030.clone();
+                    move || async move { bytes }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let router_with_manifest = |manifest_url: String, adapter_dcc: Option<&str>| {
+            let mut gw = make_gateway_state();
+            gw.update_manifest_url = Some(manifest_url);
+            gw.server_version = "0.3.0".to_string();
+            gw.adapter_dcc = adapter_dcc.map(str::to_owned);
+            build_admin_router(AdminState::new(gw))
+        };
+        let home_str = home.to_str().unwrap();
+
+        // Case 1: CLI 0.3.0 + sibling server 0.2.9, manifest 0.3.1.
+        {
+            let _env = meshy_dcc_test_utils::EnvVarsGuard::set(&[
+                (
+                    crate::gateway::admin::application::product::CLI_BIN_ENV,
+                    Some(cli_030.to_str().unwrap()),
+                ),
+                (
+                    crate::gateway::admin::application::product::SERVER_BIN_ENV,
+                    Some(server_029.to_str().unwrap()),
+                ),
+                ("HOME", Some(home_str)),
+                ("XDG_DATA_HOME", Some(home_str)),
+                ("APPDATA", Some(home_str)),
+            ]);
+            let (status, body) = send(
+                router_with_manifest(format!("http://{addr}/m031.json"), None),
+                post_json("/api/update", json!({}), Some([127, 0, 0, 1])),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["status"], "staged", "{body}");
+            assert_eq!(body["target_version"], "0.3.1");
+            assert_eq!(body["update"]["current_version"], "0.3.0");
+            assert_eq!(body["update"]["status"], "staged");
+            assert_eq!(body["update"]["server_update"]["current_version"], "0.2.9");
+            assert_eq!(body["update"]["server_update"]["latest_version"], "0.3.1");
+            assert_eq!(body["update"]["server_update"]["status"], "staged");
+
+            assert!(
+                meshy_dcc_updater::apply_staged_binary_update_for_build(
+                    meshy_dcc_ops::update::CLI_BINARY_NAME,
+                    &cli_030,
+                    "0.3.0",
+                )
+                .unwrap()
+            );
+            assert_eq!(std::fs::read(&cli_030).unwrap(), cli_bytes_031);
+
+            assert!(
+                meshy_dcc_updater::apply_staged_binary_update_for_build(
+                    meshy_dcc_ops::update::SERVER_BINARY_NAME,
+                    &server_029,
+                    "0.2.9",
+                )
+                .unwrap()
+            );
+            assert_eq!(std::fs::read(&server_029).unwrap(), srv_bytes_031);
+        }
+
+        // Case 2: gateway & CLI already 0.3.0 (gateway-owned), sibling server
+        // 0.2.9, manifest 0.3.0 -> must stage sibling server and report `staged`
+        // without falsely reporting `up_to_date` or restarting the gateway.
+        {
+            let _env = meshy_dcc_test_utils::EnvVarsGuard::set(&[
+                (
+                    crate::gateway::admin::application::product::CLI_BIN_ENV,
+                    Some(cli_catchup.to_str().unwrap()),
+                ),
+                (
+                    crate::gateway::admin::application::product::SERVER_BIN_ENV,
+                    Some(server_catchup.to_str().unwrap()),
+                ),
+                ("HOME", Some(home_str)),
+                ("XDG_DATA_HOME", Some(home_str)),
+                ("APPDATA", Some(home_str)),
+            ]);
+            let (status, body) = send(
+                router_with_manifest(format!("http://{addr}/m030.json"), Some("gateway")),
+                post_json("/api/update", json!({}), Some([127, 0, 0, 1])),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["status"], "staged", "{body}");
+            assert_eq!(body["target_version"], "0.3.0");
+            assert_eq!(body["update"]["status"], "up-to-date");
+            assert_eq!(body["update"]["server_update"]["current_version"], "0.2.9");
+            assert_eq!(body["update"]["server_update"]["latest_version"], "0.3.0");
+            assert_eq!(body["update"]["server_update"]["status"], "staged");
+
+            assert!(
+                meshy_dcc_updater::apply_staged_binary_update_for_build(
+                    meshy_dcc_ops::update::SERVER_BINARY_NAME,
+                    &server_catchup,
+                    "0.2.9",
+                )
+                .unwrap()
+            );
+            assert_eq!(std::fs::read(&server_catchup).unwrap(), srv_bytes_030);
         }
 
         server.abort();

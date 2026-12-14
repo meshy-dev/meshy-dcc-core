@@ -8,7 +8,6 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::to_bytes;
 use axum::http::{Request, StatusCode, header};
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::sync::{RwLock, broadcast, oneshot, watch};
 use tower::ServiceExt;
@@ -18,30 +17,21 @@ use crate::gateway::admin::state::AdminState;
 use crate::gateway::state::GatewayState;
 use meshy_dcc_transport::discovery::file_registry::FileRegistry;
 
-/// Update staging tests mutate platform data-dir env vars.
-static UPDATE_ENV_LOCK: Mutex<()> = Mutex::new(());
-
 struct ScopedUpdateDataDir {
-    previous: Vec<(&'static str, Option<String>)>,
+    _env: meshy_dcc_test_utils::EnvVarsGuard,
     dir: tempfile::TempDir,
 }
 
 impl ScopedUpdateDataDir {
     fn new() -> Self {
-        const KEYS: &[&str] = &["APPDATA", "XDG_DATA_HOME", "HOME"];
-        let previous = KEYS
-            .iter()
-            .map(|key| (*key, std::env::var(key).ok()))
-            .collect::<Vec<_>>();
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().to_string_lossy().to_string();
-        // SAFETY: tests using these vars are serialized by `UPDATE_ENV_LOCK`.
-        unsafe {
-            std::env::set_var("APPDATA", &p);
-            std::env::set_var("XDG_DATA_HOME", &p);
-            std::env::set_var("HOME", &p);
-        }
-        Self { previous, dir }
+        let env = meshy_dcc_test_utils::EnvVarsGuard::set(&[
+            ("APPDATA", Some(&p)),
+            ("XDG_DATA_HOME", Some(&p)),
+            ("HOME", Some(&p)),
+        ]);
+        Self { _env: env, dir }
     }
 
     fn root(&self) -> &std::path::Path {
@@ -59,20 +49,6 @@ impl ScopedUpdateDataDir {
         #[cfg(not(target_os = "macos"))]
         {
             self.root().join("update")
-        }
-    }
-}
-
-impl Drop for ScopedUpdateDataDir {
-    fn drop(&mut self) {
-        // SAFETY: same as `new` - guarded by the test mutex.
-        unsafe {
-            for (key, value) in &self.previous {
-                match value {
-                    Some(v) => std::env::set_var(key, v),
-                    None => std::env::remove_var(key),
-                }
-            }
         }
     }
 }
@@ -480,7 +456,6 @@ async fn test_admin_instance_update_can_check_without_staging() {
 
 #[tokio::test]
 async fn test_admin_instance_update_never_stages_unbound_server_binary() {
-    let _guard = UPDATE_ENV_LOCK.lock();
     let data_dir = ScopedUpdateDataDir::new();
     let (manifest_url, shutdown) =
         spawn_update_manifest_with_binary("meshy-dcc-server", "999.0.0", b"server-binary").await;
@@ -522,7 +497,6 @@ async fn test_admin_instance_update_never_stages_unbound_server_binary() {
 
 #[tokio::test]
 async fn test_admin_instance_update_is_check_only_for_non_server_binaries() {
-    let _guard = UPDATE_ENV_LOCK.lock();
     let data_dir = ScopedUpdateDataDir::new();
 
     for binary_name in ["meshy-dcc", "studio-custom-tool"] {

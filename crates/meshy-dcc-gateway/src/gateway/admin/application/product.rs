@@ -32,7 +32,7 @@ use meshy_dcc_ops::agent_skill;
 use meshy_dcc_ops::connectors;
 use meshy_dcc_ops::report::{self, InProcessGatewayReportContext};
 use meshy_dcc_ops::update::{
-    CLI_BINARY_NAME, CLI_VERSION, SERVER_BINARY_NAME, StageTarget, apply_checked_update,
+    CLI_BINARY_NAME, SERVER_BINARY_NAME, StageTarget, apply_checked_update,
     package_managed_payload, resolve_installed_binary_version, stage_server_update_from_check,
 };
 use serde::Deserialize;
@@ -43,6 +43,10 @@ use crate::gateway::admin::state::AdminState;
 /// Overrides the `meshy-dcc` executable path for detached gateway restart and
 /// explicit CLI update staging (tests, unusual layouts).
 pub const CLI_BIN_ENV: &str = "MESHY_DCC_CLI_BIN";
+
+/// Overrides the sibling `meshy-dcc-server` executable path for explicit
+/// server update staging (tests, unusual layouts).
+pub const SERVER_BIN_ENV: &str = "MESHY_DCC_SERVER_BIN";
 
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 // ponytail: one fixed ceiling; downloads of a large adapter on a slow link may need more.
@@ -87,17 +91,31 @@ fn cli_path() -> Option<PathBuf> {
     sibling.is_file().then_some(sibling)
 }
 
-/// The standalone server executable when running as `meshy-dcc-server`, or
-/// when `meshy-dcc-server` sits beside the running executable.
-fn server_path() -> Option<PathBuf> {
-    let exe = meshy_dcc_ops::current_exe::current_exe().ok()?;
-    if exe
-        .file_stem()
-        .is_some_and(|stem| stem == SERVER_BINARY_NAME)
-    {
-        return Some(exe);
+/// The standalone server executable when running as `meshy-dcc-server`, when
+/// `meshy-dcc-server` sits beside the running executable or beside `cli_exe`,
+/// or when overridden via [`SERVER_BIN_ENV`].
+fn server_path(cli_exe: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os(SERVER_BIN_ENV).filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(path));
     }
-    let sibling = exe.with_file_name(format!(
+    if let Ok(exe) = meshy_dcc_ops::current_exe::current_exe() {
+        if exe
+            .file_stem()
+            .is_some_and(|stem| stem == SERVER_BINARY_NAME)
+        {
+            return Some(exe);
+        }
+        let sibling = exe.with_file_name(format!(
+            "{SERVER_BINARY_NAME}{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    let cli = cli_exe?;
+    let resolved_cli = meshy_dcc_ops::current_exe::resolve(cli);
+    let sibling = resolved_cli.with_file_name(format!(
         "{SERVER_BINARY_NAME}{}",
         std::env::consts::EXE_SUFFIX
     ));
@@ -450,7 +468,7 @@ fn manifest_error_to_update_error(
 async fn run_in_process_update(s: &AdminState) -> Result<Value, String> {
     let (cli_exe, server_exe, pm_marker) = tokio::task::spawn_blocking(|| {
         let cli_exe = cli_path();
-        let server_exe = server_path();
+        let server_exe = server_path(cli_exe.as_deref());
         let pm_marker = cli_exe
             .as_deref()
             .and_then(meshy_dcc_updater::package_manager::read_marker_for)
@@ -478,6 +496,10 @@ async fn run_in_process_update(s: &AdminState) -> Result<Value, String> {
         }));
     };
 
+    let Some(cli_exe) = cli_exe else {
+        return Err("meshy-dcc was not found next to the gateway".to_string());
+    };
+
     let manifest = match crate::gateway::update_manifest::fetch_update_manifest(manifest_url).await
     {
         Ok(manifest) => manifest,
@@ -491,10 +513,7 @@ async fn run_in_process_update(s: &AdminState) -> Result<Value, String> {
         }
     };
 
-    let cli_version = match cli_exe.as_deref() {
-        Some(path) => resolve_installed_binary_version(path, &s.gateway.server_version).await?,
-        None => CLI_VERSION.to_owned(),
-    };
+    let cli_version = resolve_installed_binary_version(&cli_exe, &s.gateway.server_version).await?;
     let cli_check = crate::gateway::handlers::update_impl::evaluate_manifest_entry(
         &manifest,
         CLI_BINARY_NAME,
@@ -506,7 +525,7 @@ async fn run_in_process_update(s: &AdminState) -> Result<Value, String> {
         CLI_BINARY_NAME,
         cli_check,
         true,
-        StageTarget::Explicit(cli_exe.as_deref()),
+        StageTarget::Explicit(Some(cli_exe.as_path())),
     )
     .await
     .map_err(|err| format!("{err:#}"))?;
@@ -618,15 +637,22 @@ pub async fn handle_update(State(s): State<AdminState>) -> Response {
         )
             .into_response();
     }
+    let cli_staged = update["status"].as_str() == Some("staged");
+    let server_staged = update["server_update"]["status"].as_str() == Some("staged");
     let target = update["server_update"]["latest_version"]
         .as_str()
         .or(update["latest_version"].as_str())
         .map(str::to_owned);
-    if target.as_deref() == Some(s.gateway.server_version.as_str()) {
+    let gateway_needs_restart = target.as_deref().is_some_and(|version| {
+        meshy_dcc_updater::is_newer_version(version, &s.gateway.server_version)
+    });
+    if !cli_staged && !server_staged && !gateway_needs_restart {
         return Json(json!({"ok": true, "status": "up_to_date", "update": update})).into_response();
     }
     // Stopping a gateway an app started would stop that app's server.
-    if s.gateway.adapter_dcc.as_deref() != Some("gateway") {
+    // Likewise, when only a sibling binary was staged while this gateway
+    // already runs the target release, leave the running gateway alone.
+    if !gateway_needs_restart || s.gateway.adapter_dcc.as_deref() != Some("gateway") {
         return Json(json!({
             "ok": true,
             "status": "staged",
