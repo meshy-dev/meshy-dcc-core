@@ -134,12 +134,30 @@ bench-pipeline:
     python scripts/bench_pipeline_report.py {{ budget-args }}
 
 # Run the opt-in skills search benchmark (excluded from default workspace)
+[unix]
+[positional-arguments]
 bench-skills *ARGS:
-    cargo bench --manifest-path crates/meshy-dcc-skills-bench/Cargo.toml {{ARGS}}
+    cargo bench --manifest-path crates/meshy-dcc-skills-bench/Cargo.toml ${1+"$@"}
+
+[windows]
+[positional-arguments]
+[script("python")]
+bench-skills *ARGS:
+    import subprocess, sys
+    raise SystemExit(subprocess.call(["cargo", "bench", "--manifest-path", "crates/meshy-dcc-skills-bench/Cargo.toml", *sys.argv[1:]]))
 
 # Run the opt-in skills benchmark CLI (e.g. report, regenerate-seeds)
+[unix]
+[positional-arguments]
 bench-skills-cli *ARGS:
-    cargo run --release --manifest-path crates/meshy-dcc-skills-bench/Cargo.toml --bin skills-bench -- {{ARGS}}
+    cargo run --release --manifest-path crates/meshy-dcc-skills-bench/Cargo.toml --bin skills-bench -- ${1+"$@"}
+
+[windows]
+[positional-arguments]
+[script("python")]
+bench-skills-cli *ARGS:
+    import subprocess, sys
+    raise SystemExit(subprocess.call(["cargo", "run", "--release", "--manifest-path", "crates/meshy-dcc-skills-bench/Cargo.toml", "--bin", "skills-bench", "--", *sys.argv[1:]]))
 
 # Regenerate workspace-hack (run after dependency updates to fix CI)
 hakari-generate:
