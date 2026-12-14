@@ -41,7 +41,7 @@ _OWN_CLIENTS = {
     "crates/meshy-dcc-gateway/src/gateway/native_resources/catalog.rs": 1,
     # Usage telemetry and bug reports.
     "crates/meshy-dcc-gateway/src/gateway/telemetry.rs": 1,
-    "crates/meshy-dcc/src/application/report.rs": 1,
+    "crates/meshy-dcc-ops/src/report.rs": 1,
     # Webhooks and capture replays go where the user configures them.
     "crates/meshy-dcc-server/src/event_webhooks.rs": 1,
     "crates/meshy-dcc-server/src/capture.rs": 1,

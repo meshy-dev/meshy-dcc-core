@@ -20,7 +20,6 @@ use crate::application::control_plane::DccControlPlane;
 use crate::application::doctor::{DoctorContext, run_doctor};
 use crate::application::gateway_ensure;
 use crate::application::gateway_profile;
-use crate::application::install::InstallService;
 use crate::application::marketplace::check_marketplace_updates;
 use crate::application::marketplace::new_service;
 use crate::domain::install::InstallRequest;
@@ -986,12 +985,6 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             execute,
             json,
         } => {
-            let service = if catalog.is_some() {
-                InstallService::bundled()
-            } else {
-                InstallService::refreshed(offline).await
-            };
-            let receipt_project = project.clone();
             let req = InstallRequest {
                 dcc_type,
                 version,
@@ -1005,18 +998,16 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             if execute {
                 // `--execute` is the mutation opt-in; JSON mode must never add
                 // an interactive prompt to the machine-readable contract.
-                // Install downloads use blocking reqwest, which panics on a runtime thread.
-                let mut report =
-                    tokio::task::block_in_place(|| service.execute(req, non_interactive || json));
-                report.receipt_path = crate::application::install::receipt::record(
-                    &report,
-                    receipt_project.as_deref(),
+                let report = meshy_dcc_ops::connectors::execute_connector_install(
+                    req,
+                    offline,
+                    non_interactive || json,
                 )
-                .map(|path| path.display().to_string());
+                .await?;
                 explicit_exit_code = Some(report.exit_code);
                 to_json(report)?
             } else {
-                to_json(service.plan(req)?)?
+                to_json(meshy_dcc_ops::connectors::plan_connector_install(req, offline).await?)?
             }
         }
         Command::Marketplace { action } => {

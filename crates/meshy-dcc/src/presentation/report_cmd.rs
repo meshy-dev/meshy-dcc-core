@@ -22,14 +22,7 @@ pub(crate) struct ReportArgs {
 impl ReportArgs {
     /// The command that sends exactly what the preview shows.
     fn send_command(&self) -> Vec<String> {
-        let mut command: Vec<String> = ["meshy-dcc", "report", "--summary", &self.summary]
-            .map(String::from)
-            .into();
-        if self.source != "cli" {
-            command.extend(["--source".to_string(), self.source.clone()]);
-        }
-        command.push("--yes".to_string());
-        command
+        report::send_command(&self.summary, &self.source)
     }
 
     pub(crate) async fn run(
@@ -48,7 +41,7 @@ impl ReportArgs {
 
 /// `failed` and `unknown` end the command with the unavailable exit code.
 pub(crate) fn did_not_send(value: &Value) -> bool {
-    matches!(value["status"].as_str(), Some("failed" | "unknown"))
+    report::did_not_send(value)
 }
 
 #[cfg(test)]

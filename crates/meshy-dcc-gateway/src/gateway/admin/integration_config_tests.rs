@@ -2,7 +2,7 @@ use super::*;
 use crate::gateway::admin::infra::wecom_url::strict_looks_valid as strict_wecom_webhook_url_looks_valid;
 
 struct EnvGuard {
-    previous: Vec<(&'static str, Option<String>)>,
+    _guard: meshy_dcc_test_utils::EnvVarsGuard,
 }
 
 impl EnvGuard {
@@ -15,34 +15,17 @@ impl EnvGuard {
             "HOMEPATH",
             "HOME",
         ];
-        let previous = KEYS
-            .iter()
-            .map(|key| (*key, std::env::var(key).ok()))
-            .collect::<Vec<_>>();
-        unsafe {
-            for key in KEYS {
-                std::env::remove_var(key);
-            }
-            for (key, value) in values {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
+        let mut pairs: Vec<(&'static str, Option<&str>)> =
+            KEYS.iter().map(|key| (*key, None)).collect();
+        for (key, value) in values {
+            if let Some(entry) = pairs.iter_mut().find(|(k, _)| k == key) {
+                entry.1 = value.as_deref();
+            } else {
+                pairs.push((*key, value.as_deref()));
             }
         }
-        Self { previous }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        unsafe {
-            for (key, value) in &self.previous {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
+        Self {
+            _guard: meshy_dcc_test_utils::EnvVarsGuard::set(&pairs),
         }
     }
 }

@@ -38,7 +38,7 @@ mod rest_impl;
 mod rest_support;
 mod rest_trace;
 mod sse_impl;
-mod update_impl;
+pub(crate) mod update_impl;
 
 pub use feedback::handle_v1_feedback;
 pub use lifecycle_impl::handle_v1_dcc_instance_stop;

@@ -39,8 +39,9 @@ pub use update_set::{
 
 #[doc(hidden)]
 pub use update_set::{
-    apply_staged_binary_update_for, apply_staged_update_set_for, clear_staged_binary_update_for,
-    stage_update_set_for, stage_verified_binary_update_for,
+    apply_staged_binary_update_for, apply_staged_binary_update_for_build,
+    apply_staged_update_set_for, clear_staged_binary_update_for, stage_update_set_for,
+    stage_verified_binary_update_for, stage_verified_binary_update_for_build,
 };
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -250,6 +251,12 @@ impl Updater {
                 .build()
                 .expect("reqwest Client should build with default settings"),
         }
+    }
+
+    /// Create an updater for downloading a manifest-verified asset directly,
+    /// without querying a gateway URL.
+    pub fn for_download(binary_name: &str, current_version: &str) -> Self {
+        Self::new("", binary_name, current_version)
     }
 
     /// The binary name this updater was configured for.
@@ -465,6 +472,30 @@ impl Updater {
             return Err(UpdateError::PackageManaged(marker.blocked_message()));
         }
         stage_verified_binary_update(binary_name, downloaded, expected_sha256.as_str())
+    }
+
+    /// Stage a manifest-verified update bound to an explicit target executable,
+    /// recording `source_build_version` as the installed build version of
+    /// `target_exe`.
+    ///
+    /// Refused when a package manager owns `target_exe`.
+    pub fn stage_verified_update_for(
+        downloaded: &Path,
+        binary_name: &str,
+        target_exe: &Path,
+        source_build_version: &str,
+        expected_sha256: &Sha256Digest,
+    ) -> Result<(), UpdateError> {
+        if let Some(marker) = package_manager::read_marker_for(target_exe) {
+            return Err(UpdateError::PackageManaged(marker.blocked_message()));
+        }
+        stage_verified_binary_update_for_build(
+            binary_name,
+            target_exe,
+            source_build_version,
+            downloaded,
+            expected_sha256.as_str(),
+        )
     }
 
     /// Apply a previously staged update by swapping the current binary.

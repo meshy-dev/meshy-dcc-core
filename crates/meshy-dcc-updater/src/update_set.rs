@@ -140,15 +140,36 @@ pub fn stage_verified_binary_update_for(
     downloaded: &Path,
     expected_sha256: &str,
 ) -> Result<(), UpdateError> {
-    let target = UpdateTarget::CurrentExecutable;
-    stage_update_set_for(
+    stage_verified_binary_update_for_build(
         binary_name,
         current_exe,
+        env!("CARGO_PKG_VERSION"),
+        downloaded,
+        expected_sha256,
+    )
+}
+
+/// Stage one verified binary update for an explicit executable path, recording
+/// `source_build_version` as the installed build version of `current_exe`.
+#[doc(hidden)]
+pub fn stage_verified_binary_update_for_build(
+    binary_name: &str,
+    current_exe: &Path,
+    source_build_version: &str,
+    downloaded: &Path,
+    expected_sha256: &str,
+) -> Result<(), UpdateError> {
+    let target = UpdateTarget::CurrentExecutable;
+    stage_update_set_for_build_with_timeout(
+        binary_name,
+        current_exe,
+        source_build_version,
         &[UpdateSetSource {
             downloaded,
             target: &target,
             expected_sha256,
         }],
+        UPDATE_LOCK_TIMEOUT,
     )
 }
 
@@ -324,10 +345,21 @@ pub fn apply_staged_binary_update_for(
     binary_name: &str,
     current_exe: &Path,
 ) -> Result<bool, UpdateError> {
+    apply_staged_binary_update_for_build(binary_name, current_exe, env!("CARGO_PKG_VERSION"))
+}
+
+/// Apply one staged binary update for an explicit executable path assuming the
+/// running executable is `current_build_version`.
+#[doc(hidden)]
+pub fn apply_staged_binary_update_for_build(
+    binary_name: &str,
+    current_exe: &Path,
+    current_build_version: &str,
+) -> Result<bool, UpdateError> {
     apply_staged_update_set_for_build_with_policy(
         binary_name,
         current_exe,
-        env!("CARGO_PKG_VERSION"),
+        current_build_version,
         UPDATE_LOCK_TIMEOUT,
         UpdateSetPolicy::CurrentExecutableOnly,
     )

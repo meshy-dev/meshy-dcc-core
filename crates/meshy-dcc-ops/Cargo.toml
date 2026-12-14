@@ -1,0 +1,28 @@
+[package]
+name = "meshy-dcc-ops"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared product operations (connectors, agent skills, bug reports, binary updates) for meshy-dcc CLI and gateway"
+
+[dependencies]
+meshy-dcc-lifecycle.workspace = true
+meshy-dcc-paths.workspace = true
+meshy-dcc-updater.workspace = true
+anyhow.workspace = true
+dirs.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+workspace-hack = { version = "0.1", path = "../workspace-hack" }
+
+[dev-dependencies]
+axum = { workspace = true, features = ["http1", "tokio"] }
+meshy-dcc-test-utils.workspace = true
+meshy-dcc-transport.workspace = true
+tempfile.workspace = true
