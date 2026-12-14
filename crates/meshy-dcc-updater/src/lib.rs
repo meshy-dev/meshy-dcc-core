@@ -252,6 +252,12 @@ impl Updater {
         }
     }
 
+    /// Create an updater for downloading a manifest-verified asset directly,
+    /// without querying a gateway URL.
+    pub fn for_download(binary_name: &str, current_version: &str) -> Self {
+        Self::new("", binary_name, current_version)
+    }
+
     /// The binary name this updater was configured for.
     pub fn binary_name(&self) -> &str {
         &self.binary_name
@@ -465,6 +471,26 @@ impl Updater {
             return Err(UpdateError::PackageManaged(marker.blocked_message()));
         }
         stage_verified_binary_update(binary_name, downloaded, expected_sha256.as_str())
+    }
+
+    /// Stage a manifest-verified update bound to an explicit target executable.
+    ///
+    /// Refused when a package manager owns `target_exe`.
+    pub fn stage_verified_update_for(
+        downloaded: &Path,
+        binary_name: &str,
+        target_exe: &Path,
+        expected_sha256: &Sha256Digest,
+    ) -> Result<(), UpdateError> {
+        if let Some(marker) = package_manager::read_marker_for(target_exe) {
+            return Err(UpdateError::PackageManaged(marker.blocked_message()));
+        }
+        stage_verified_binary_update_for(
+            binary_name,
+            target_exe,
+            downloaded,
+            expected_sha256.as_str(),
+        )
     }
 
     /// Apply a previously staged update by swapping the current binary.

@@ -6,7 +6,7 @@
 use serde::Deserialize;
 
 use super::*;
-use crate::gateway::update_manifest::fetch_update_manifest;
+use crate::gateway::update_manifest::{UpdateManifest, fetch_update_manifest};
 
 // ── Error responses ──────────────────────────────────────────────────────────
 
@@ -59,6 +59,48 @@ pub(crate) struct CheckQuery {
 
 // ── Handlers ─────────────────────────────────────────────────────────────────
 
+/// Evaluate one binary against a fetched update manifest.
+///
+/// Shared by `GET /v1/update/check` and the in-process `POST /admin/api/update`
+/// handler so both enforce identical version comparison and digest validation.
+pub(crate) fn evaluate_manifest_entry(
+    manifest: &UpdateManifest,
+    binary_name: &str,
+    current_version: &str,
+) -> Result<meshy_dcc_updater::UpdateInfo, (StatusCode, Value)> {
+    let Some(entry) = manifest.get(binary_name) else {
+        let (status, Json(body)) = not_found(binary_name);
+        return Err((status, body));
+    };
+
+    let update_available = is_newer_version(&entry.version, current_version);
+    let verified_asset = if update_available {
+        match entry.require_asset(binary_name) {
+            Ok(asset) => Some(asset),
+            Err(error) => {
+                let (status, Json(body)) = invalid_manifest(binary_name, error.to_string());
+                return Err((status, body));
+            }
+        }
+    } else {
+        None
+    };
+
+    Ok(meshy_dcc_updater::UpdateInfo {
+        update_available,
+        current_version: current_version.to_string(),
+        latest_version: entry.version.clone(),
+        download_url: verified_asset.as_ref().map(|asset| asset.url.to_string()),
+        sha256: verified_asset
+            .as_ref()
+            .map(|asset| asset.sha256.as_str().to_string()),
+        mirrors: verified_asset
+            .as_ref()
+            .map_or_else(Vec::new, |asset| asset.mirrors.to_vec()),
+        release_notes: entry.release_notes.clone(),
+    })
+}
+
 /// `GET /v1/update/check?binary={name}&current_version={ver}`
 ///
 /// Checks whether a newer version is available for the given binary.
@@ -110,31 +152,19 @@ pub(crate) async fn handle_v1_update_check(
         }
     };
 
-    let entry = match manifest.get(&binary_name) {
-        Some(e) => e,
-        None => return not_found(&binary_name).into_response(),
-    };
-
-    let update_available = is_newer_version(&entry.version, &current_version);
-    let verified_asset = if update_available {
-        match entry.require_asset(&binary_name) {
-            Ok(asset) => Some(asset),
-            Err(error) => return invalid_manifest(&binary_name, error.to_string()).into_response(),
-        }
-    } else {
-        None
+    let info = match evaluate_manifest_entry(&manifest, &binary_name, &current_version) {
+        Ok(info) => info,
+        Err((status, body)) => return (status, Json(body)).into_response(),
     };
 
     let resp = json!({
-        "update_available": update_available,
-        "latest_version": entry.version,
-        "download_url": verified_asset.as_ref().map(|asset| asset.url),
-        "mirrors": verified_asset.as_ref().map_or(&[][..], |asset| asset.mirrors),
-        "sha256": verified_asset
-            .as_ref()
-            .map(|asset| asset.sha256.as_str()),
-        "release_notes": entry.release_notes,
-        "current_version": current_version,
+        "update_available": info.update_available,
+        "latest_version": info.latest_version,
+        "download_url": info.download_url,
+        "mirrors": info.mirrors,
+        "sha256": info.sha256,
+        "release_notes": info.release_notes,
+        "current_version": info.current_version,
     });
 
     (StatusCode::OK, Json(resp)).into_response()

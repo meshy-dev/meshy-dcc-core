@@ -7,13 +7,11 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use crate::application::adapter_import::{self, AdapterImportRequest, probe_adapters};
 use crate::application::gateway_profile::{GatewayProfileStore, GatewayTarget};
-use crate::application::{
-    gateway_ctrl, gateway_discovery, gateway_ensure, local_instance, local_registry,
-};
+use crate::application::{gateway_ctrl, gateway_discovery, gateway_ensure, local_registry};
 use crate::domain::rest::Endpoint;
 
 #[derive(Debug, Clone)]
@@ -135,25 +133,7 @@ pub async fn run_doctor(request: DoctorRequest) -> anyhow::Result<Value> {
         python_overrides: request.adapter_python.clone(),
         catalog: request.adapter_catalog.clone(),
     });
-    let local_inventory = match &inventory {
-        Ok(value) => {
-            let direct_control = direct_control_summary(value);
-            json!({
-                "ok": true,
-                "source": value.get("source").cloned().unwrap_or(Value::Null),
-                "total": value.get("total").cloned().unwrap_or(Value::Null),
-                "read_only": true,
-                "dead": value.get("dead").cloned().unwrap_or_else(|| json!([])),
-                "registry_dir": value.get("registry_dir").cloned().unwrap_or_else(|| json!(registry_dir.clone())),
-                "direct_control": direct_control,
-            })
-        }
-        Err(err) => json!({
-            "ok": false,
-            "registry_dir": registry_dir.clone(),
-            "error": format!("{err:#}"),
-        }),
-    };
+    let local_inventory = meshy_dcc_ops::report::local_inventory_json(&registry_dir, &inventory);
 
     Ok(json!({
         "status": if adapter_import::has_failures(&adapter_imports) {
@@ -181,7 +161,7 @@ pub async fn run_doctor(request: DoctorRequest) -> anyhow::Result<Value> {
         "local": {
             "registry_dir": registry_dir,
             "inventory": local_inventory,
-            "transition_registry": transition_registry_summary(&registry_dir),
+            "transition_registry": meshy_dcc_ops::report::transition_registry_summary(&registry_dir),
         },
         "adapter_imports": adapter_imports,
         "gateway": {
@@ -195,94 +175,4 @@ pub async fn run_doctor(request: DoctorRequest) -> anyhow::Result<Value> {
         },
         "server_binary": gateway_discovery::diagnose_gateway_bin(request.server_bin.as_ref()),
     }))
-}
-
-/// The registry read alongside `registry_dir` while connectors move off the
-/// temp-dir registry, and how many live instances only it holds. `null` when
-/// `registry_dir` was chosen explicitly.
-fn transition_registry_summary(registry_dir: &std::path::Path) -> Value {
-    let Some(dir) = meshy_dcc_paths::transition_registry_dir(registry_dir) else {
-        return Value::Null;
-    };
-    let instances = local_instance::transition_dcc_entries(registry_dir);
-    let mut summary = json!({
-        "registry_dir": dir,
-        "read_only": true,
-        "live_instances": instances.len(),
-    });
-    if !instances.is_empty() && dir == meshy_dcc_paths::legacy_registry_dir() {
-        let dcc_types: std::collections::BTreeSet<_> = instances
-            .iter()
-            .map(|entry| entry.dcc_type.as_str())
-            .collect();
-        summary["hint"] = json!(format!(
-            "{} running instance(s) ({}) use an older Meshy DCC connector that registers in {}. \
-             They stay visible for now; update the connector in those apps so they register in {}.",
-            instances.len(),
-            dcc_types.into_iter().collect::<Vec<_>>().join(", "),
-            dir.display(),
-            registry_dir.display(),
-        ));
-    }
-    summary
-}
-
-fn direct_control_summary(inventory: &Value) -> Value {
-    let Some(instances) = inventory.get("instances").and_then(Value::as_array) else {
-        return json!({
-            "ready": 0,
-            "not_ready": 0,
-            "reasons": {},
-        });
-    };
-
-    let mut ready = 0_usize;
-    let mut not_ready = 0_usize;
-    let mut reasons = Map::new();
-    let mut not_ready_instances = Vec::new();
-    for instance in instances {
-        let direct = instance.get("direct_control").unwrap_or(&Value::Null);
-        if direct
-            .get("ready")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            ready += 1;
-            continue;
-        }
-        not_ready += 1;
-        let reason = direct
-            .get("reason")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        let current = reasons.get(reason).and_then(Value::as_u64).unwrap_or(0);
-        reasons.insert(reason.to_string(), json!(current + 1));
-        not_ready_instances.push(not_ready_instance_summary(instance, direct));
-    }
-
-    json!({
-        "ready": ready,
-        "not_ready": not_ready,
-        "reasons": reasons,
-        "not_ready_instances": not_ready_instances,
-    })
-}
-
-fn not_ready_instance_summary(instance: &Value, direct: &Value) -> Value {
-    json!({
-        "dcc_type": instance.get("dcc_type").cloned().unwrap_or(Value::Null),
-        "instance_id": instance.get("instance_id").cloned().unwrap_or(Value::Null),
-        "instance_short": instance.get("instance_short").cloned().unwrap_or(Value::Null),
-        "display_name": instance.get("display_name").cloned().unwrap_or(Value::Null),
-        "mcp_url": instance.get("mcp_url").cloned().unwrap_or(Value::Null),
-        "reason": direct.get("reason").cloned().unwrap_or(Value::Null),
-        "service_status": direct.get("service_status").cloned().unwrap_or(Value::Null),
-        "dispatch_status": direct.get("dispatch_status").cloned().unwrap_or(Value::Null),
-        "role": direct.get("role").cloned().unwrap_or(Value::Null),
-        "diagnostics": direct.get("diagnostics").cloned().unwrap_or(Value::Null),
-        "recommended_next_action": direct
-            .get("recommended_next_action")
-            .cloned()
-            .unwrap_or(Value::Null),
-    })
 }

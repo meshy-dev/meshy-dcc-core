@@ -118,6 +118,27 @@ fn sqlite_reader(state: &AdminState) -> Option<AdminSqliteReader> {
     state.admin_sqlite_lane.as_ref().map(|lane| lane.reader())
 }
 
+/// Read recent feedback rows directly in-process for `POST /admin/api/report`.
+///
+/// Performs synchronous filesystem and SQLite reads; invoke inside
+/// `tokio::task::spawn_blocking`. Returns an empty list on read errors so bug
+/// report preview/send degrades gracefully.
+pub(super) fn recent_entries_blocking(state: &AdminState, range: &str, limit: usize) -> Vec<Value> {
+    let Ok(query) = validate_query(FeedbackQuery {
+        range: Some(range.to_string()),
+        dcc: None,
+        severity: None,
+        limit: Some(limit),
+    }) else {
+        return Vec::new();
+    };
+    let feedback_dir = state.gateway.registry.registry_dir().join("feedback");
+    let reader = sqlite_reader(state);
+    scan_feedback(&feedback_dir, &query, reader.as_ref())
+        .map(|scan| scan.entries)
+        .unwrap_or_default()
+}
+
 /// `GET /admin/api/feedback` — durable feedback rows, backfilled from the per-DCC JSONL mirror.
 pub(super) async fn handle_admin_feedback(
     State(state): State<AdminState>,

@@ -1,19 +1,18 @@
 //! Endpoints behind the user-facing pages of `meshy-dcc ui`: connectors, the
-//! agent Skill and the bug report.
+//! agent Skill, bug reports, updates, and settings.
 //!
-//! The work is done by the `meshy-dcc` CLI installed next to the gateway; its
-//! JSON output is the contract, so installs and Skill writes keep one
-//! implementation. Both act on the computer the gateway runs on, so the
-//! endpoints that change anything answer only requests from that computer
-//! (a loopback peer); a remote viewer gets `local_only` and runs the CLI there.
+//! All product operations execute in-process via `meshy-dcc-ops`, sharing one
+//! implementation and JSON contract with the `meshy-dcc` CLI. Endpoints that
+//! modify this computer answer only loopback peers; a remote viewer gets
+//! `local_only` and runs the CLI there.
 //!
-//! - `GET  /api/connectors`         — `meshy-dcc dcc-types` (catalog + install receipts)
-//! - `POST /api/connectors/install` — `meshy-dcc install --execute --json`
-//! - `GET  /api/agents`             — `meshy-dcc agent-skill --agent '*'`
-//! - `POST /api/agents/skill`       — `meshy-dcc agent-skill --agent … --execute`
-//! - `POST /api/report`             — `meshy-dcc report --source ui [--yes]`
-//! - `POST /api/update`             — `meshy-dcc update apply --yes --no-restart`,
-//!   then `meshy-dcc gateway restart` in a detached process
+//! - `GET  /api/connectors`         — connector catalog + install receipts
+//! - `POST /api/connectors/install` — execute connector install + record receipt
+//! - `GET  /api/agents`             — agent Skill status for all known agents
+//! - `POST /api/agents/skill`       — install/update/remove agent Skill
+//! - `POST /api/report`             — preview or send a public-safe bug report
+//! - `POST /api/update`             — stage updates in-process, then spawn a
+//!   detached `meshy-dcc gateway restart` so this HTTP 202 reply returns first
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -26,18 +25,27 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use meshy_dcc_lifecycle::domain::install::InstallRequest;
+use meshy_dcc_ops::agent_skill;
+use meshy_dcc_ops::connectors;
+use meshy_dcc_ops::report::{self, InProcessGatewayReportContext};
+use meshy_dcc_ops::update::{
+    CLI_BINARY_NAME, CLI_VERSION, SERVER_BINARY_NAME, StageTarget, apply_checked_update,
+    package_managed_payload, stage_server_update_from_check,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::gateway::admin::state::AdminState;
 
-/// Overrides the CLI the gateway runs (tests, unusual layouts).
+/// Overrides the `meshy-dcc` executable path for detached gateway restart and
+/// explicit CLI update staging (tests, unusual layouts).
 pub const CLI_BIN_ENV: &str = "MESHY_DCC_CLI_BIN";
 
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 // ponytail: one fixed ceiling; downloads of a large adapter on a slow link may need more.
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
-// Above the CLI's own 600 s ceiling for the server download.
+// Above the 600 s ceiling for downloading and staging updates.
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(900);
 
 fn error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
@@ -69,7 +77,7 @@ fn cli_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os(CLI_BIN_ENV).filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(path));
     }
-    let exe = std::env::current_exe().ok()?;
+    let exe = meshy_dcc_ops::current_exe::current_exe().ok()?;
     if exe.file_stem().is_some_and(|stem| stem == "meshy-dcc") {
         return Some(exe);
     }
@@ -77,64 +85,24 @@ fn cli_path() -> Option<PathBuf> {
     sibling.is_file().then_some(sibling)
 }
 
-async fn run_cli(args: &[String], timeout: Duration) -> Result<Value, Response> {
-    let Some(cli) = cli_path() else {
-        return Err(error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "cli_not_found",
-            "meshy-dcc was not found next to the gateway",
-        ));
-    };
-    let mut command = tokio::process::Command::new(&cli);
-    command
-        .args(["--output", "json", "--non-interactive", "--no-auto-gateway"])
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let output = match tokio::time::timeout(timeout, command.output()).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(err)) => {
-            return Err(error(
-                StatusCode::BAD_GATEWAY,
-                "cli_failed",
-                format!("could not run {}: {err}", cli.display()),
-            ));
-        }
-        Err(_) => {
-            return Err(error(
-                StatusCode::GATEWAY_TIMEOUT,
-                "cli_timeout",
-                format!("meshy-dcc did not finish within {} s", timeout.as_secs()),
-            ));
-        }
-    };
-    serde_json::from_slice(&output.stdout).map_err(|_| {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        // ponytail: the last 2000 characters; the CLI's own output holds the rest.
-        let tail: String = stderr
-            .chars()
-            .rev()
-            .take(2000)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        error(
-            StatusCode::BAD_GATEWAY,
-            "cli_failed",
-            tail.trim().to_string(),
-        )
-    })
-}
-
-fn respond(result: Result<Value, Response>) -> Response {
-    match result {
-        Ok(value) => Json(value).into_response(),
-        Err(response) => response,
+/// The standalone server executable when running as `meshy-dcc-server`, or
+/// when `meshy-dcc-server` sits beside the running executable.
+fn server_path() -> Option<PathBuf> {
+    let exe = meshy_dcc_ops::current_exe::current_exe().ok()?;
+    if exe
+        .file_stem()
+        .is_some_and(|stem| stem == SERVER_BINARY_NAME)
+    {
+        return Some(exe);
     }
+    let sibling = exe.with_file_name(format!(
+        "{SERVER_BINARY_NAME}{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    sibling.is_file().then_some(sibling)
 }
 
-/// A catalog or agent id; never something the CLI could read as a flag.
+/// A catalog or agent id.
 fn valid_id(value: &str) -> bool {
     value
         .bytes()
@@ -154,7 +122,27 @@ fn install_lock() -> &'static tokio::sync::Mutex<()> {
 
 /// `GET /admin/api/connectors`
 pub async fn handle_connectors() -> Response {
-    respond(run_cli(&["dcc-types".into()], READ_TIMEOUT).await)
+    match tokio::time::timeout(
+        READ_TIMEOUT,
+        connectors::list_dcc_types(None, None, false, None),
+    )
+    .await
+    {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(err)) => error(
+            StatusCode::BAD_GATEWAY,
+            "connectors_failed",
+            format!("{err:#}"),
+        ),
+        Err(_) => error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "operation_timeout",
+            format!(
+                "listing connectors did not finish within {} s",
+                READ_TIMEOUT.as_secs()
+            ),
+        ),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -163,7 +151,7 @@ pub struct InstallConnectorBody {
     /// Absolute project root, for connectors installed per project.
     #[serde(default)]
     pub project: Option<PathBuf>,
-    /// Absolute path of the app, when the CLI could not find it on its own.
+    /// Absolute path of the app, when the installer could not find it on its own.
     #[serde(default)]
     pub dcc_path: Option<PathBuf>,
 }
@@ -177,34 +165,24 @@ pub async fn handle_connector_install(Json(body): Json<InstallConnectorBody>) ->
             "unknown connector",
         );
     }
-    let mut args = vec![
-        "install".to_string(),
-        "--dcc-type".to_string(),
-        body.dcc_type,
-    ];
-    if let Some(project) = body.project {
-        if !Path::new(&project).is_absolute() {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "invalid_project",
-                "the project folder must be a full path",
-            );
-        }
-        args.push("--project".into());
-        args.push(project.to_string_lossy().into_owned());
+    if let Some(project) = &body.project
+        && !Path::new(project).is_absolute()
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid_project",
+            "the project folder must be a full path",
+        );
     }
-    if let Some(dcc_path) = body.dcc_path {
-        if !dcc_path.is_absolute() {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "invalid_dcc_path",
-                "the app location must be a full path",
-            );
-        }
-        args.push("--dcc-path".into());
-        args.push(dcc_path.to_string_lossy().into_owned());
+    if let Some(dcc_path) = &body.dcc_path
+        && !dcc_path.is_absolute()
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid_dcc_path",
+            "the app location must be a full path",
+        );
     }
-    args.extend(["--execute".into(), "--json".into()]);
     let Ok(_guard) = install_lock().try_lock() else {
         return error(
             StatusCode::CONFLICT,
@@ -212,18 +190,58 @@ pub async fn handle_connector_install(Json(body): Json<InstallConnectorBody>) ->
             "another connector is being installed",
         );
     };
-    respond(run_cli(&args, INSTALL_TIMEOUT).await)
+    let request = InstallRequest {
+        dcc_type: body.dcc_type,
+        version: None,
+        catalog_path: None,
+        python: None,
+        dcc_path: body.dcc_path,
+        plugin_source: None,
+        adobe_debug_root: None,
+        project: body.project,
+    };
+    match tokio::time::timeout(
+        INSTALL_TIMEOUT,
+        connectors::execute_connector_install(request, false, true),
+    )
+    .await
+    {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(err)) => error(
+            StatusCode::BAD_GATEWAY,
+            "install_failed",
+            format!("{err:#}"),
+        ),
+        Err(_) => error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "operation_timeout",
+            format!(
+                "connector install did not finish within {} s",
+                INSTALL_TIMEOUT.as_secs()
+            ),
+        ),
+    }
 }
 
 /// `GET /admin/api/agents`
 pub async fn handle_agents() -> Response {
-    respond(
-        run_cli(
-            &["agent-skill".into(), "--agent".into(), "*".into()],
-            READ_TIMEOUT,
-        )
-        .await,
-    )
+    let task = tokio::task::spawn_blocking(|| {
+        let targets = agent_skill::named_targets(&["*".to_string()])?;
+        agent_skill::run(&targets, false, false)
+    });
+    match tokio::time::timeout(READ_TIMEOUT, task).await {
+        Ok(Ok(Ok(value))) => Json(value).into_response(),
+        Ok(Ok(Err(err))) => error(StatusCode::BAD_GATEWAY, "agents_failed", format!("{err:#}")),
+        Ok(Err(err)) => error(StatusCode::BAD_GATEWAY, "agents_failed", format!("{err}")),
+        Err(_) => error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "operation_timeout",
+            format!(
+                "listing agents did not finish within {} s",
+                READ_TIMEOUT.as_secs()
+            ),
+        ),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -235,64 +253,125 @@ pub struct AgentSkillBody {
 
 /// `POST /admin/api/agents/skill`
 pub async fn handle_agent_skill(Json(body): Json<AgentSkillBody>) -> Response {
-    if body.agents.is_empty() || !body.agents.iter().all(|id| valid_id(id)) {
+    if body.agents.is_empty()
+        || !body
+            .agents
+            .iter()
+            .all(|id| valid_id(id) && agent_skill::is_known_agent(id))
+    {
         return error(StatusCode::BAD_REQUEST, "invalid_agent", "unknown agent");
     }
-    let mut args = vec!["agent-skill".to_string()];
-    for agent in body.agents {
-        args.push("--agent".into());
-        args.push(agent);
+    let agents = body.agents;
+    let remove = body.remove;
+    let task = tokio::task::spawn_blocking(move || {
+        let targets = agent_skill::named_targets(&agents)?;
+        let value = agent_skill::run(&targets, remove, true)?;
+        if !remove && value["failed"] != true {
+            for agent in targets.iter().flat_map(|t| &t.agents) {
+                if agent != "custom" {
+                    crate::gateway::telemetry::bump(&format!("agent:{agent}"));
+                }
+            }
+        }
+        Ok::<Value, anyhow::Error>(value)
+    });
+    match tokio::time::timeout(READ_TIMEOUT, task).await {
+        Ok(Ok(Ok(value))) => Json(value).into_response(),
+        Ok(Ok(Err(err))) => error(
+            StatusCode::BAD_GATEWAY,
+            "agent_skill_failed",
+            format!("{err:#}"),
+        ),
+        Ok(Err(err)) => error(
+            StatusCode::BAD_GATEWAY,
+            "agent_skill_failed",
+            format!("{err}"),
+        ),
+        Err(_) => error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "operation_timeout",
+            format!(
+                "updating agent skill did not finish within {} s",
+                READ_TIMEOUT.as_secs()
+            ),
+        ),
     }
-    args.push("--execute".into());
-    if body.remove {
-        args.push("--remove".into());
-    }
-    respond(run_cli(&args, READ_TIMEOUT).await)
 }
 
 #[derive(Debug, Deserialize)]
 pub struct ReportBody {
     /// The user's own words, 1 to 4000 characters.
     pub summary: String,
-    /// Send the report; without it the CLI only previews the payload.
+    /// Send the report; without it only the exact preview payload is returned.
     #[serde(default)]
     pub send: bool,
 }
 
-/// `POST /admin/api/report`: the CLI's preview or send result, as JSON.
-pub async fn handle_report(Json(body): Json<ReportBody>) -> Response {
-    // 4000 is `meshy-dcc report`'s own limit; NUL cannot be passed as an argument.
-    if body.summary.trim().is_empty()
-        || body.summary.chars().count() > 4000
-        || body.summary.contains('\0')
-    {
+/// `POST /admin/api/report`: preview or send a public-safe bug report in-process.
+pub async fn handle_report(State(s): State<AdminState>, Json(body): Json<ReportBody>) -> Response {
+    if report::validate_summary(&body.summary).is_err() {
         return error(
             StatusCode::BAD_REQUEST,
             "invalid_summary",
             "describe the problem in 1 to 4000 characters",
         );
     }
-    let mut args = vec![
-        "report".to_string(),
-        "--summary".into(),
-        body.summary,
-        "--source".into(),
-        "ui".into(),
-    ];
-    if body.send {
-        args.push("--yes".into());
-    }
-    match run_cli(&args, READ_TIMEOUT).await {
-        Ok(report) => {
-            let sent = !matches!(report["status"].as_str(), Some("failed" | "unknown"));
-            let status = if sent {
-                StatusCode::OK
-            } else {
+    let summary = body.summary;
+    let send = body.send;
+    let outcome = tokio::time::timeout(READ_TIMEOUT, async move {
+        let state_for_collect = s.clone();
+        let summary_for_collect = summary.clone();
+        let payload = tokio::task::spawn_blocking(move || {
+            let ctx = InProcessGatewayReportContext {
+                registry_dir: state_for_collect
+                    .gateway
+                    .registry
+                    .registry_dir()
+                    .to_path_buf(),
+                own_port: state_for_collect.gateway.own_port,
+                server_version: state_for_collect.gateway.server_version.clone(),
+            };
+            let environment = report::collect_in_process_environment(&ctx);
+            let raw_entries =
+                super::feedback::recent_entries_blocking(&state_for_collect, "24h", 100);
+            let findings = report::project_findings(&raw_entries);
+            report::build_payload(&summary_for_collect, "ui", environment, findings)
+        })
+        .await
+        .map_err(anyhow::Error::from)??;
+
+        if !send {
+            return report::preview(&payload, report::send_command(&summary, "ui"));
+        }
+        let result = report::send(&payload, report::intake_url().as_deref()).await;
+        if result["status"] == "sent" {
+            let _ = tokio::task::spawn_blocking(|| {
+                crate::gateway::telemetry::bump("bug_report");
+            })
+            .await;
+        }
+        Ok(result)
+    })
+    .await;
+
+    match outcome {
+        Ok(Ok(report)) => {
+            let status = if report::did_not_send(&report) {
                 StatusCode::BAD_GATEWAY
+            } else {
+                StatusCode::OK
             };
             (status, Json(report)).into_response()
         }
-        Err(response) => response,
+        Ok(Err(err)) => error(StatusCode::BAD_GATEWAY, "report_failed", format!("{err:#}")),
+        Err(_) => error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "operation_timeout",
+            format!(
+                "building or sending report did not finish within {} s",
+                READ_TIMEOUT.as_secs()
+            ),
+        ),
     }
 }
 
@@ -302,16 +381,123 @@ fn update_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+fn manifest_error_to_update_error(
+    status: StatusCode,
+    body: &Value,
+) -> meshy_dcc_updater::UpdateError {
+    let error = body
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("update_check_failed")
+        .to_string();
+    let message = body
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("Gateway update check failed.")
+        .to_string();
+    meshy_dcc_updater::UpdateError::Gateway {
+        status: status.as_u16(),
+        error,
+        message,
+    }
+}
+
+async fn run_in_process_update(s: &AdminState) -> Result<Value, String> {
+    let (cli_exe, server_exe, pm_marker) = tokio::task::spawn_blocking(|| {
+        let cli_exe = cli_path();
+        let server_exe = server_path();
+        let pm_marker = cli_exe
+            .as_deref()
+            .and_then(meshy_dcc_updater::package_manager::read_marker_for)
+            .or_else(|| {
+                server_exe
+                    .as_deref()
+                    .and_then(meshy_dcc_updater::package_manager::read_marker_for)
+            })
+            .or_else(meshy_dcc_updater::package_manager::detect);
+        (cli_exe, server_exe, pm_marker)
+    })
+    .await
+    .map_err(|err| format!("resolving update targets failed: {err}"))?;
+
+    if let Some(marker) = pm_marker {
+        return Ok(package_managed_payload(&marker));
+    }
+
+    let Some(manifest_url) = s.gateway.update_manifest_url.as_deref() else {
+        return Ok(json!({
+            "status": "not_configured",
+            "error": "update_manifest_url_not_configured",
+            "message": "Update manifest URL is not configured for this gateway.",
+            "update_available": false,
+        }));
+    };
+
+    let manifest = match crate::gateway::update_manifest::fetch_update_manifest(manifest_url).await
+    {
+        Ok(manifest) => manifest,
+        Err(err) => {
+            return Ok(json!({
+                "status": "manifest_error",
+                "error": "failed_to_fetch_update_manifest",
+                "message": err.to_string(),
+                "update_available": false,
+            }));
+        }
+    };
+
+    let cli_check = crate::gateway::handlers::update_impl::evaluate_manifest_entry(
+        &manifest,
+        CLI_BINARY_NAME,
+        CLI_VERSION,
+    )
+    .map_err(|(status, body)| manifest_error_to_update_error(status, &body));
+
+    let mut value = apply_checked_update(
+        CLI_BINARY_NAME,
+        cli_check,
+        true,
+        StageTarget::Explicit(cli_exe.as_deref()),
+    )
+    .await
+    .map_err(|err| format!("{err:#}"))?;
+
+    if value.get("error").is_none()
+        && let Some(server_exe) = server_exe
+    {
+        let server_check = crate::gateway::handlers::update_impl::evaluate_manifest_entry(
+            &manifest,
+            SERVER_BINARY_NAME,
+            &s.gateway.server_version,
+        )
+        .map_err(|(status, body)| manifest_error_to_update_error(status, &body));
+        let server = stage_server_update_from_check(server_check, &server_exe).await;
+        value["server_update"] = server;
+    }
+
+    if value.get("error").is_none()
+        && !matches!(
+            value["server_update"]["status"].as_str(),
+            Some("failed" | "unknown")
+        )
+    {
+        value["update_policy"]["running_server_restarted"] = json!(false);
+        value["gateway_restart"] = json!({ "status": "skipped", "reason": "no_restart" });
+    }
+
+    Ok(value)
+}
+
 /// `POST /admin/api/update`: the "Update now" button.
 ///
-/// Stages the CLI and the server through the CLI, as `update apply --yes`
-/// does, then restarts this gateway from a detached `meshy-dcc gateway
+/// Stages the CLI and server updates in-process using the gateway's update
+/// manifest, then restarts this gateway from a detached `meshy-dcc gateway
 /// restart`, so this reply reaches the page before the gateway stops. The
 /// page then waits for `/admin/api/health` to report `target_version`.
 /// - `restarting` (202): staged, restart started.
 /// - `staged`: staged, but an app started this gateway, so it is not stopped.
 /// - `up_to_date`: this gateway already runs the latest release.
-/// - `update_failed` (502): the CLI's result says why; nothing was restarted.
+/// - `update_failed` (502): the update result says why; nothing was restarted.
 pub async fn handle_update(State(s): State<AdminState>) -> Response {
     let Ok(_guard) = update_lock().try_lock() else {
         return error(
@@ -320,19 +506,25 @@ pub async fn handle_update(State(s): State<AdminState>) -> Response {
             "an update is already running",
         );
     };
-    let base_url = format!("http://127.0.0.1:{}", s.gateway.own_port);
-    let args = [
-        "--base-url",
-        &base_url,
-        "update",
-        "apply",
-        "--yes",
-        "--no-restart",
-    ]
-    .map(String::from);
-    let update = match run_cli(&args, UPDATE_TIMEOUT).await {
-        Ok(update) => update,
-        Err(response) => return response,
+    let update = match tokio::time::timeout(UPDATE_TIMEOUT, run_in_process_update(&s)).await {
+        Ok(Ok(update)) => update,
+        Ok(Err(message)) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"ok": false, "error": "update_failed", "message": message})),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "operation_timeout",
+                format!(
+                    "update did not finish within {} s",
+                    UPDATE_TIMEOUT.as_secs()
+                ),
+            );
+        }
     };
     let server = update["server_update"]["status"].as_str();
     if update.get("error").is_some() || matches!(server, Some("failed" | "unknown")) {
@@ -365,6 +557,7 @@ pub async fn handle_update(State(s): State<AdminState>) -> Response {
         }))
         .into_response();
     }
+    let base_url = format!("http://127.0.0.1:{}", s.gateway.own_port);
     if let Err(err) = spawn_gateway_restart(&s, &base_url) {
         return (
             StatusCode::BAD_GATEWAY,

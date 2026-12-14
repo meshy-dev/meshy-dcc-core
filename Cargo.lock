@@ -2502,6 +2502,7 @@ dependencies = [
  "meshy-dcc-logging",
  "meshy-dcc-marketplace",
  "meshy-dcc-models",
+ "meshy-dcc-ops",
  "meshy-dcc-paths",
  "meshy-dcc-sidecar",
  "meshy-dcc-skills",
@@ -2715,6 +2716,7 @@ dependencies = [
  "meshy-dcc-marketplace",
  "meshy-dcc-models",
  "meshy-dcc-naming",
+ "meshy-dcc-ops",
  "meshy-dcc-paths",
  "meshy-dcc-skill-rest",
  "meshy-dcc-skills",
@@ -3121,6 +3123,27 @@ dependencies = [
  "pyo3-stub-gen",
  "pyo3-stub-gen-derive",
  "thiserror",
+ "workspace-hack",
+]
+
+[[package]]
+name = "meshy-dcc-ops"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "dirs",
+ "meshy-dcc-lifecycle",
+ "meshy-dcc-paths",
+ "meshy-dcc-test-utils",
+ "meshy-dcc-transport",
+ "meshy-dcc-updater",
+ "reqwest 0.13.4",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "tokio",
  "workspace-hack",
 ]
 

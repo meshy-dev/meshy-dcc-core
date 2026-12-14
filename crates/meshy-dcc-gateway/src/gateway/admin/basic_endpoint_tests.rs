@@ -852,59 +852,160 @@ mod endpoint_contracts {
         assert_eq!(status, StatusCode::OK);
     }
 
-    #[cfg(unix)]
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
-    async fn product_reads_run_the_cli_and_return_its_json() {
-        use std::os::unix::fs::PermissionsExt;
+    async fn product_connectors_and_install_execute_in_process_without_cli_binary() {
         let dir = tempfile::tempdir().unwrap();
-        let cli = dir.path().join("meshy-dcc");
-        // Echo the arguments back so the test sees what the gateway passed.
-        std::fs::write(&cli, "#!/bin/sh\nprintf '{\"args\":\"%s\"}' \"$*\"\n").unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let _guard = meshy_dcc_test_utils::EnvVarGuard::set(
-            crate::gateway::admin::application::product::CLI_BIN_ENV,
-            Some(cli.to_str().unwrap()),
+        let data_dir = dir.path().join("data");
+        let cache_file = dir.path().join("install-catalog.json");
+        let missing_cli = dir.path().join("no-such-meshy-dcc");
+        let _env = meshy_dcc_test_utils::EnvVarsGuard::set(&[
+            (
+                crate::gateway::admin::application::product::CLI_BIN_ENV,
+                Some(missing_cli.to_str().unwrap()),
+            ),
+            ("PATH", Some("")),
+            ("MESHY_DCC_DATA_DIR", Some(data_dir.to_str().unwrap())),
+            (
+                "MESHY_DCC_INSTALL_CACHE",
+                Some(cache_file.to_str().unwrap()),
+            ),
+        ]);
+
+        let (status, body) = body_json(admin_router(), "/api/connectors").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body["dcc_types"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty()),
+            "{body}"
         );
-        let (status, body) = body_json(admin_router(), "/api/agents").await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            body["args"],
-            "--output json --non-interactive --no-auto-gateway agent-skill --agent *"
-        );
+        assert!(body["installed"].is_array(), "{body}");
+        assert!(body["catalog"].is_object(), "{body}");
+
         let (status, body) = send(
             admin_router(),
             post_json(
-                "/api/agents/skill",
-                json!({"agents": ["cursor", "codex"], "remove": true}),
+                "/api/connectors/install",
+                json!({"dcc_type": "unknown_host_xyz"}),
                 Some([127, 0, 0, 1]),
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            body["args"],
-            "--output json --non-interactive --no-auto-gateway agent-skill --agent cursor --agent codex --execute --remove"
-        );
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "failed", "{body}");
+        assert_eq!(body["dcc_type"], "unknown_host_xyz", "{body}");
     }
 
-    #[cfg(unix)]
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
-    async fn report_runs_the_cli_and_maps_its_outcome_to_a_status() {
-        use std::os::unix::fs::PermissionsExt;
+    async fn product_agents_and_skill_execute_in_process_without_cli_binary() {
         let dir = tempfile::tempdir().unwrap();
-        let cli = dir.path().join("meshy-dcc");
-        // A preview echoes the arguments; a send is refused, as with no intake.
-        std::fs::write(
-            &cli,
-            "#!/bin/sh\ncase \"$*\" in\n*--yes*) printf '{\"status\":\"failed\",\"error\":\"no intake\"}'; exit 3;;\n*) printf '{\"status\":\"preview\",\"args\":\"%s\"}' \"$*\";;\nesac\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let _guard = meshy_dcc_test_utils::EnvVarGuard::set(
-            crate::gateway::admin::application::product::CLI_BIN_ENV,
-            Some(cli.to_str().unwrap()),
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let home_str = home.to_str().unwrap();
+        let missing_cli = dir.path().join("no-such-meshy-dcc");
+        let _env = meshy_dcc_test_utils::EnvVarsGuard::set(&[
+            (
+                crate::gateway::admin::application::product::CLI_BIN_ENV,
+                Some(missing_cli.to_str().unwrap()),
+            ),
+            ("PATH", Some("")),
+            ("HOME", Some(home_str)),
+            ("USERPROFILE", Some(home_str)),
+            ("XDG_CONFIG_HOME", Some(home_str)),
+        ]);
+
+        let (status, body) = body_json(admin_router(), "/api/agents").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["skill"], "meshy-dcc");
+        assert_eq!(body["executed"], false);
+        assert_eq!(body["failed"], false);
+        let targets = body["targets"].as_array().unwrap();
+        assert!(
+            targets.iter().any(|t| t["agents"]
+                .as_array()
+                .is_some_and(|agents| agents.iter().any(|a| a["id"] == "cursor"))),
+            "{body}"
         );
-        let report = |send: bool| {
+
+        let (status, body) = send(
+            admin_router(),
+            post_json(
+                "/api/agents/skill",
+                json!({"agents": ["cursor"], "remove": false}),
+                Some([127, 0, 0, 1]),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["executed"], true);
+        assert_eq!(body["failed"], false);
+        assert_eq!(body["targets"][0]["action"], "install");
+        assert_eq!(body["targets"][0]["result"], "done");
+        let installed_skill = home.join(".cursor/skills/meshy-dcc/SKILL.md");
+        assert!(installed_skill.is_file());
+
+        let (status, body) = send(
+            admin_router(),
+            post_json(
+                "/api/agents/skill",
+                json!({"agents": ["cursor"], "remove": true}),
+                Some([127, 0, 0, 1]),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["executed"], true);
+        assert_eq!(body["failed"], false);
+        assert_eq!(body["targets"][0]["action"], "remove");
+        assert_eq!(body["targets"][0]["result"], "done");
+        assert!(!installed_skill.exists());
+
+        let (status, body) = send(
+            admin_router(),
+            post_json(
+                "/api/agents/skill",
+                json!({"agents": ["unknown_agent_xyz"], "remove": false}),
+                Some([127, 0, 0, 1]),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "invalid_agent");
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn report_preview_and_send_execute_in_process_without_cli_binary() {
+        use axum::routing::post;
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing_cli = dir.path().join("no-such-meshy-dcc");
+        let intake = Router::new()
+            .route(
+                "/ok",
+                post(|| async {
+                    (
+                        StatusCode::ACCEPTED,
+                        axum::Json(json!({"report_id": "rep-1"})),
+                    )
+                }),
+            )
+            .route(
+                "/fail",
+                post(|| async {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(json!({"error": "no intake"})),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, intake).await.unwrap() });
+
+        let report_req = |send: bool| {
             post_json(
                 "/api/report",
                 json!({"summary": "it broke", "send": send}),
@@ -912,56 +1013,199 @@ mod endpoint_contracts {
             )
         };
 
-        let (status, body) = send(admin_router(), report(false)).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            body["args"],
-            "--output json --non-interactive --no-auto-gateway report --summary it broke --source ui"
-        );
-        let (status, body) = send(admin_router(), report(true)).await;
-        assert_eq!(status, StatusCode::BAD_GATEWAY);
-        assert_eq!(body["status"], "failed");
+        {
+            let ok_url = format!("http://{addr}/ok");
+            let _env = meshy_dcc_test_utils::EnvVarsGuard::set(&[
+                (
+                    crate::gateway::admin::application::product::CLI_BIN_ENV,
+                    Some(missing_cli.to_str().unwrap()),
+                ),
+                ("PATH", Some("")),
+                (meshy_dcc_ops::report::REPORT_URL_ENV, Some(&ok_url)),
+            ]);
+
+            let (status, body) = send(admin_router(), report_req(false)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["status"], "preview");
+            assert!(body["bytes"].as_u64().is_some_and(|n| n > 0));
+            assert_eq!(
+                body["report"]["schema"],
+                meshy_dcc_ops::report::REPORT_SCHEMA
+            );
+            assert_eq!(body["report"]["source"], "ui");
+            assert_eq!(body["report"]["summary"], "it broke");
+            assert_eq!(
+                body["send_command"],
+                json!([
+                    "meshy-dcc",
+                    "report",
+                    "--summary",
+                    "it broke",
+                    "--source",
+                    "ui",
+                    "--yes"
+                ])
+            );
+
+            let (status, body) = send(admin_router(), report_req(true)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["status"], "sent");
+            assert_eq!(body["report_id"], "rep-1");
+        }
+
+        {
+            let fail_url = format!("http://{addr}/fail");
+            let _env = meshy_dcc_test_utils::EnvVarsGuard::set(&[
+                (
+                    crate::gateway::admin::application::product::CLI_BIN_ENV,
+                    Some(missing_cli.to_str().unwrap()),
+                ),
+                ("PATH", Some("")),
+                (meshy_dcc_ops::report::REPORT_URL_ENV, Some(&fail_url)),
+            ]);
+
+            let (status, body) = send(admin_router(), report_req(true)).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+            assert_eq!(body["status"], "failed");
+        }
+
+        server.abort();
     }
 
     /// The test gateway was not started as the standalone service, so a
     /// staged update is reported and the gateway is never stopped.
-    #[cfg(unix)]
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
-    async fn update_now_stages_through_the_cli_and_reports_failures() {
-        use std::os::unix::fs::PermissionsExt;
+    async fn update_now_stages_in_process_and_reports_failures() {
+        use axum::routing::get;
+        use sha2::{Digest, Sha256};
+
         let dir = tempfile::tempdir().unwrap();
-        let cli = dir.path().join("meshy-dcc");
-        let args_file = dir.path().join("args");
-        // A file, not an env var: EnvVarGuard holds one process-wide lock.
-        let fail_file = dir.path().join("fail");
-        std::fs::write(
-            &cli,
-            format!(
-                "#!/bin/sh\nprintf '%s' \"$*\" > '{}'\nif [ -e '{}' ]; then printf '{{\"status\":\"staged\",\"latest_version\":\"99.0.0\",\"server_update\":{{\"status\":\"failed\",\"message\":\"no gateway\"}}}}'; exit 3; fi\nprintf '{{\"status\":\"staged\",\"latest_version\":\"99.0.0\",\"server_update\":{{\"status\":\"staged\",\"latest_version\":\"99.0.0\"}}}}'\n",
-                args_file.display(),
-                fail_file.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let _cli = meshy_dcc_test_utils::EnvVarGuard::set(
-            crate::gateway::admin::application::product::CLI_BIN_ENV,
-            Some(cli.to_str().unwrap()),
-        );
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        // Plain non-executable file: proves the gateway never spawns it.
+        let fake_cli = dir.path().join("meshy-dcc");
+        std::fs::write(&fake_cli, b"old cli binary").unwrap();
+
+        let new_cli = b"new cli binary v99".to_vec();
+        let good_sha: String = Sha256::digest(&new_cli)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let bad_sha = "0".repeat(64);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let download_url = format!("http://{addr}/cli.bin");
+        let good_manifest = json!({
+            "meshy-dcc": {
+                "version": "99.0.0",
+                "url": download_url,
+                "sha256": good_sha,
+            }
+        });
+        let bad_manifest = json!({
+            "meshy-dcc": {
+                "version": "99.0.0",
+                "url": download_url,
+                "sha256": bad_sha,
+            }
+        });
+        let uptodate_manifest = json!({
+            "meshy-dcc": {
+                "version": meshy_dcc_ops::update::CLI_VERSION,
+            }
+        });
+        let mock = Router::new()
+            .route(
+                "/good.json",
+                get({
+                    let m = good_manifest.clone();
+                    move || async move { axum::Json(m) }
+                }),
+            )
+            .route(
+                "/bad.json",
+                get({
+                    let m = bad_manifest.clone();
+                    move || async move { axum::Json(m) }
+                }),
+            )
+            .route(
+                "/uptodate.json",
+                get({
+                    let m = uptodate_manifest.clone();
+                    move || async move { axum::Json(m) }
+                }),
+            )
+            .route(
+                "/cli.bin",
+                get({
+                    let bytes = new_cli.clone();
+                    move || async move { bytes }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let router_with_manifest = |manifest_url: Option<String>, server_version: &str| {
+            let mut gw = make_gateway_state();
+            gw.update_manifest_url = manifest_url;
+            gw.server_version = server_version.to_string();
+            build_admin_router(AdminState::new(gw))
+        };
         let update = || post_json("/api/update", json!({}), Some([127, 0, 0, 1]));
 
-        let (status, body) = send(admin_router(), update()).await;
+        let home_str = home.to_str().unwrap();
+        let _env = meshy_dcc_test_utils::EnvVarsGuard::set(&[
+            (
+                crate::gateway::admin::application::product::CLI_BIN_ENV,
+                Some(fake_cli.to_str().unwrap()),
+            ),
+            ("HOME", Some(home_str)),
+            ("XDG_DATA_HOME", Some(home_str)),
+            ("APPDATA", Some(home_str)),
+        ]);
+
+        // Unconfigured manifest URL fails cleanly.
+        let (status, body) = send(router_with_manifest(None, "0.0.0-test"), update()).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["error"], "update_failed");
+
+        // Up-to-date manifest reports up_to_date without staging.
+        let (status, body) = send(
+            router_with_manifest(
+                Some(format!("http://{addr}/uptodate.json")),
+                meshy_dcc_ops::update::CLI_VERSION,
+            ),
+            update(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "up_to_date");
+
+        // Newer release downloads, verifies SHA-256, and stages in-process.
+        let (status, body) = send(
+            router_with_manifest(Some(format!("http://{addr}/good.json")), "0.0.0-test"),
+            update(),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["status"], "staged");
         assert_eq!(body["target_version"], "99.0.0");
-        let args = std::fs::read_to_string(&args_file).unwrap();
-        assert!(args.ends_with("update apply --yes --no-restart"), "{args}");
-        assert!(args.contains("--base-url http://127.0.0.1:"), "{args}");
+        assert!(meshy_dcc_updater::staged_update_pending(
+            meshy_dcc_ops::update::CLI_BINARY_NAME,
+            &fake_cli
+        ));
 
-        std::fs::write(&fail_file, "").unwrap();
-        let (status, body) = send(admin_router(), update()).await;
-        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        // Checksum mismatch returns 502 update_failed.
+        let (status, body) = send(
+            router_with_manifest(Some(format!("http://{addr}/bad.json")), "0.0.0-test"),
+            update(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
         assert_eq!(body["error"], "update_failed");
-        assert_eq!(body["message"], "no gateway");
+
+        server.abort();
     }
 }

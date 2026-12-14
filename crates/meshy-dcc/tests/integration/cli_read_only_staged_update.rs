@@ -882,79 +882,115 @@ fn assert_bystander_is_not_stopped(add_unlocked_row: bool) {
 }
 
 #[cfg(unix)]
-#[test]
-fn a_connector_install_keeps_the_gateway_busy_until_it_finishes() {
-    use std::os::unix::fs::PermissionsExt;
+#[tokio::test]
+async fn an_in_flight_admin_write_keeps_the_gateway_busy_until_it_finishes() {
+    use axum::{Json, Router, http::StatusCode, routing::post};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::oneshot;
 
     let fixture = Fixture::new(true);
     fixture.stage(SERVER_STAGE);
-    let _stop = GatewayStop(&fixture);
-    let root = fixture.root.path();
-    let installer = root.join("installer");
-    std::fs::write(
-        &installer,
-        "#!/bin/sh\ncd -- \"$(dirname -- \"$0\")\" || exit 1\ntouch started\nfor i in $(seq 1 200); do\n  if [ -f release ]; then echo '{\"ok\":true}'; exit 0; fi\n  sleep 0.1\ndone\nexit 1\n",
-    ).unwrap();
-    std::fs::set_permissions(&installer, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let output = fixture.run_with(
-        &["--output", "json", "list"],
-        &[("MESHY_DCC_CLI_BIN", installer.to_str().unwrap())],
-        &AUTO_START,
+
+    // Hold the report intake response open until the test releases it so the
+    // gateway keeps `pending_admin_writes == 1` across the `gateway start` probe.
+    let (started_tx, started_rx) = oneshot::channel::<()>();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let intake_router = Router::new().route(
+        "/report",
+        post(move |_body: Json<serde_json::Value>| {
+            let started_tx = started_tx.clone();
+            let release_rx = release_rx.clone();
+            async move {
+                let tx = started_tx.lock().unwrap().take();
+                if let Some(tx) = tx {
+                    let _ = tx.send(());
+                }
+                let rx = release_rx.lock().unwrap().take();
+                if let Some(rx) = rx {
+                    let _ = tokio::time::timeout(Duration::from_secs(20), rx).await;
+                }
+                (
+                    StatusCode::ACCEPTED,
+                    Json(json!({"report_id": "busy-check-1"})),
+                )
+            }
+        }),
     );
-    assert!(output.status.success(), "{}", stderr(&output));
-    let first = fixture.gateway_pid().unwrap();
-    let base = format!("http://127.0.0.1:{}", fixture.port);
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(25))
-        .build()
-        .unwrap();
-    let activity = || -> serde_json::Value {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let intake_url = format!("http://{}/report", listener.local_addr().unwrap());
+    let intake_task =
+        tokio::spawn(async move { axum::serve(listener, intake_router).await.unwrap() });
+
+    let result = tokio::task::spawn_blocking(move || {
+        let _stop = GatewayStop(&fixture);
+        let output = fixture.run_with(
+            &["--output", "json", "list"],
+            &[("MESHY_DCC_REPORT_URL", intake_url.as_str())],
+            &AUTO_START,
+        );
+        assert!(output.status.success(), "{}", stderr(&output));
+        let first = fixture.gateway_pid().unwrap();
+        let base = format!("http://127.0.0.1:{}", fixture.port);
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(25))
+            .build()
+            .unwrap();
+        let activity = || -> serde_json::Value {
+            client
+                .get(format!("{base}/v1/activity"))
+                .send()
+                .unwrap()
+                .json()
+                .unwrap()
+        };
         client
-            .get(format!("{base}/v1/activity"))
+            .get(format!("{base}/admin/api/health"))
             .send()
             .unwrap()
-            .json()
-            .unwrap()
-    };
-    client
-        .get(format!("{base}/admin/api/health"))
-        .send()
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    assert_eq!(activity()["state"], "idle");
-    let install = {
-        let client = client.clone();
-        let url = format!("{base}/admin/api/connectors/install");
-        std::thread::spawn(move || client.post(url).json(&json!({"dcc_type":"fixture"})).send())
-    };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !root.join("started").exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(root.join("started").exists(), "the installer did not start");
-    let during = activity();
-    let output = fixture.run_with(&["--output", "json", "gateway", "start"], &[], &AUTO_START);
-    let after = fixture.gateway_pid();
-    std::fs::write(root.join("release"), "").unwrap();
-    let installed = install.join().unwrap();
+            .error_for_status()
+            .unwrap();
+        assert_eq!(activity()["state"], "idle");
+        let report = {
+            let client = client.clone();
+            let url = format!("{base}/admin/api/report");
+            std::thread::spawn(move || {
+                client
+                    .post(url)
+                    .json(&json!({"summary": "busy check", "send": true}))
+                    .send()
+            })
+        };
+        started_rx
+            .blocking_recv()
+            .expect("the in-process report write did not reach the mock intake");
+        let during = activity();
+        let output = fixture.run_with(&["--output", "json", "gateway", "start"], &[], &AUTO_START);
+        let after = fixture.gateway_pid();
+        let _ = release_tx.send(());
+        let sent = report.join().unwrap();
 
-    assert_eq!(after, Some(first), "the gateway interrupted the install");
-    let installed: serde_json::Value = installed
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .unwrap();
-    assert_eq!(installed["ok"], true);
-    assert_eq!(during["state"], "busy", "{during}");
-    assert_eq!(during["pending_admin_writes"], 1, "{during}");
-    assert_eq!(activity()["state"], "idle");
-    assert!(output.status.success(), "{}", stderr(&output));
-    assert!(stderr(&output).contains("meshy-dcc gateway restart"));
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["gateway_restart_pending"]["reason"], "gateway_busy");
-    assert!(fixture.staged(SERVER_STAGE));
+        assert_eq!(
+            after,
+            Some(first),
+            "the gateway interrupted the admin write"
+        );
+        let sent: serde_json::Value = sent.unwrap().error_for_status().unwrap().json().unwrap();
+        assert_eq!(sent["status"], "sent");
+        assert_eq!(sent["report_id"], "busy-check-1");
+        assert_eq!(during["state"], "busy", "{during}");
+        assert_eq!(during["pending_admin_writes"], 1, "{during}");
+        assert_eq!(activity()["state"], "idle");
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert!(stderr(&output).contains("meshy-dcc gateway restart"));
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["gateway_restart_pending"]["reason"], "gateway_busy");
+        assert!(fixture.staged(SERVER_STAGE));
+    })
+    .await;
+    intake_task.abort();
+    result.unwrap();
 }
 
 #[cfg(unix)]
