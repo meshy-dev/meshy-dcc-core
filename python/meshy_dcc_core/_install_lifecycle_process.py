@@ -9,8 +9,6 @@ from pathlib import Path
 import signal
 import time
 from typing import Any
-from typing import Dict
-from typing import Optional
 
 from ._path_util import to_resolved_path as _to_path
 
@@ -29,7 +27,7 @@ def is_windows_lock_error(exc: OSError) -> bool:
     return isinstance(exc, PermissionError)
 
 
-def entry_runtime_alive(sentinel_path: Any, pid: Optional[int]) -> Optional[bool]:
+def entry_runtime_alive(sentinel_path: Any, pid: int | None) -> bool | None:
     sentinel = _sentinel_owner_dead(sentinel_path)
     if sentinel is True:
         return False
@@ -38,7 +36,7 @@ def entry_runtime_alive(sentinel_path: Any, pid: Optional[int]) -> Optional[bool
     return is_pid_alive(pid) if pid is not None else None
 
 
-def is_pid_alive(pid: Optional[int]) -> bool:
+def is_pid_alive(pid: int | None) -> bool:
     if pid is None or pid <= 0:
         return False
     if pid == os.getpid():
@@ -56,7 +54,7 @@ def is_pid_alive(pid: Optional[int]) -> bool:
     return True
 
 
-def terminate_pid(pid: int, timeout_secs: float, target_kind: str) -> Dict[str, Any]:
+def terminate_pid(pid: int, timeout_secs: float, target_kind: str) -> dict[str, Any]:
     if not is_pid_alive(pid):
         return {"pid": pid, "target": target_kind, "status": "already_stopped"}
     try:
@@ -86,7 +84,7 @@ def sys_platform_is_windows() -> bool:
     return os.name == "nt"
 
 
-def _sentinel_owner_dead(sentinel_path: Any) -> Optional[bool]:
+def _sentinel_owner_dead(sentinel_path: Any) -> bool | None:
     path = _to_path(sentinel_path)
     if path is None:
         return None
@@ -97,7 +95,7 @@ def _sentinel_owner_dead(sentinel_path: Any) -> Optional[bool]:
     return _sentinel_owner_dead_posix(path)
 
 
-def _sentinel_owner_dead_windows(path: Path) -> Optional[bool]:
+def _sentinel_owner_dead_windows(path: Path) -> bool | None:
     try:
         import msvcrt
     except ImportError:
@@ -122,7 +120,7 @@ def _sentinel_owner_dead_windows(path: Path) -> Optional[bool]:
         return None
 
 
-def _sentinel_owner_dead_posix(path: Path) -> Optional[bool]:
+def _sentinel_owner_dead_posix(path: Path) -> bool | None:
     try:
         import fcntl
     except ImportError:

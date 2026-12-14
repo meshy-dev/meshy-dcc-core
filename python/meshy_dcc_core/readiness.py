@@ -9,11 +9,11 @@ pumped at least one scheduled callback before reporting DCC readiness.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from collections.abc import Mapping
 import logging
 from typing import Any
 from typing import Callable
-from typing import Iterable
-from typing import Mapping
 
 logger = logging.getLogger(__name__)
 

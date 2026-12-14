@@ -1,15 +1,10 @@
 """Import-light sidecar dispatch readiness helpers."""
 
-# ruff: noqa: UP006, UP045
-
 from __future__ import annotations
 
+from collections.abc import Iterable
 import time
 from typing import Any
-from typing import Dict
-from typing import Iterable
-from typing import List
-from typing import Optional
 import urllib.error
 import urllib.request
 import uuid
@@ -25,16 +20,16 @@ RETRYABLE_FAILURE_STAGES = {"host-rpc-connect"}
 
 
 def sidecar_readiness_status(
-    registry_dir: Optional[Any] = None,
+    registry_dir: Any | None = None,
     *,
-    dcc_type: Optional[str] = None,
-    instance_id: Optional[str] = None,
-    host_rpc: Optional[str] = None,
+    dcc_type: str | None = None,
+    instance_id: str | None = None,
+    host_rpc: str | None = None,
     include_dead: bool = True,
-    probe_tool: Optional[str] = None,
-    probe_arguments: Optional[Dict[str, Any]] = None,
+    probe_tool: str | None = None,
+    probe_arguments: dict[str, Any] | None = None,
     probe_timeout_secs: float = 3.0,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Return a one-shot, import-light sidecar dispatch-readiness verdict."""
     state = _query_runtime_state(
         registry_dir,
@@ -158,17 +153,17 @@ def sidecar_readiness_status(
 
 
 def wait_for_sidecar_ready(
-    registry_dir: Optional[Any] = None,
+    registry_dir: Any | None = None,
     *,
-    dcc_type: Optional[str] = None,
-    instance_id: Optional[str] = None,
-    host_rpc: Optional[str] = None,
+    dcc_type: str | None = None,
+    instance_id: str | None = None,
+    host_rpc: str | None = None,
     timeout_secs: float = 10.0,
     poll_interval_secs: float = 0.25,
-    probe_tool: Optional[str] = None,
-    probe_arguments: Optional[Dict[str, Any]] = None,
+    probe_tool: str | None = None,
+    probe_arguments: dict[str, Any] | None = None,
     probe_timeout_secs: float = 3.0,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Poll sidecar readiness without importing native core code."""
     timeout = max(0.0, float(timeout_secs))
     poll_interval = max(0.05, float(poll_interval_secs))
@@ -223,10 +218,10 @@ def wait_for_sidecar_ready(
 def probe_sidecar_tool(
     mcp_url: str,
     tool_name: str,
-    arguments: Optional[Dict[str, Any]] = None,
+    arguments: dict[str, Any] | None = None,
     *,
     timeout_secs: float = 3.0,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Call one sidecar ``tools/call`` probe without importing native core."""
     url = str(mcp_url or "").strip()
     name = str(tool_name or "").strip()
@@ -342,7 +337,7 @@ def probe_sidecar_tool(
     )
 
 
-def _is_retryable_unavailable(result: Dict[str, Any]) -> bool:
+def _is_retryable_unavailable(result: dict[str, Any]) -> bool:
     entry = result.get("entry") if isinstance(result.get("entry"), dict) else {}
     failure_stage = result.get("failure_stage") or entry.get("failure_stage")
     if failure_stage not in RETRYABLE_FAILURE_STAGES:
@@ -354,7 +349,7 @@ def _is_retryable_unavailable(result: Dict[str, Any]) -> bool:
     return str(scheme).lower() in RETRYABLE_HOST_RPC_SCHEMES
 
 
-def _uri_scheme(value: Any) -> Optional[str]:
+def _uri_scheme(value: Any) -> str | None:
     text = str(value or "").strip()
     if "://" not in text:
         return None
@@ -362,12 +357,12 @@ def _uri_scheme(value: Any) -> Optional[str]:
 
 
 def _maybe_probe_ready_entry(
-    entry: Dict[str, Any],
+    entry: dict[str, Any],
     *,
-    probe_tool: Optional[str],
-    probe_arguments: Optional[Dict[str, Any]],
+    probe_tool: str | None,
+    probe_arguments: dict[str, Any] | None,
     probe_timeout_secs: float,
-) -> Optional[Dict[str, Any]]:
+) -> dict[str, Any] | None:
     if not probe_tool:
         return None
     return probe_sidecar_tool(
@@ -378,7 +373,7 @@ def _maybe_probe_ready_entry(
     )
 
 
-def _probe_result(success: bool, status: str, message: str, **extra: Any) -> Dict[str, Any]:
+def _probe_result(success: bool, status: str, message: str, **extra: Any) -> dict[str, Any]:
     result = {
         "success": success,
         "status": status,
@@ -403,18 +398,18 @@ def _json_loads(value: str) -> Any:
         return value
 
 
-def _query_runtime_state(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+def _query_runtime_state(*args: Any, **kwargs: Any) -> dict[str, Any]:
     from ._install_lifecycle_runtime import query_runtime_state
 
     return query_runtime_state(*args, **kwargs)
 
 
 def _filter_sidecar_readiness_entries(
-    entries: Iterable[Dict[str, Any]],
+    entries: Iterable[dict[str, Any]],
     *,
-    instance_id: Optional[str],
-    host_rpc: Optional[str],
-) -> List[Dict[str, Any]]:
+    instance_id: str | None,
+    host_rpc: str | None,
+) -> list[dict[str, Any]]:
     result = []
     instance_selector = str(instance_id).strip() if instance_id else None
     host_rpc_selector = str(host_rpc).strip() if host_rpc else None
@@ -428,11 +423,11 @@ def _filter_sidecar_readiness_entries(
 
 
 def _selector_ambiguity(
-    entries: List[Dict[str, Any]],
+    entries: list[dict[str, Any]],
     *,
-    instance_id: Optional[str],
-    host_rpc: Optional[str],
-) -> Optional[Dict[str, str]]:
+    instance_id: str | None,
+    host_rpc: str | None,
+) -> dict[str, str] | None:
     if len(entries) <= 1:
         return None
     instance_selector = str(instance_id).strip() if instance_id else None

@@ -8,16 +8,14 @@ close; this module only serves the request on 127.0.0.1.
 
 from __future__ import annotations
 
-import json
-import threading
 from http.server import BaseHTTPRequestHandler
 from http.server import ThreadingHTTPServer
+import json
+import threading
 from typing import Any
 from typing import Callable
-from typing import Dict
-from typing import Tuple
 
-SafeStopHandler = Callable[[Dict[str, Any]], Tuple[int, Dict[str, Any]]]
+SafeStopHandler = Callable[[dict[str, Any]], tuple[int, dict[str, Any]]]
 
 
 def serve_safe_stop(handler: SafeStopHandler) -> str:

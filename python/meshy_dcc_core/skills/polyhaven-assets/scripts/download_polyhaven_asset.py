@@ -5,8 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 import re
 from typing import Any
-from typing import Dict
-from typing import List
 import urllib.error
 
 import _polyhaven as polyhaven
@@ -23,7 +21,7 @@ from meshy_dcc_core.skill import skill_success
 _KEY = re.compile(r"[A-Za-z0-9_]{1,32}")
 
 
-def asset_descriptor(asset_id: str, local_path: str, dependencies: List[str]) -> Dict[str, Any]:
+def asset_descriptor(asset_id: str, local_path: str, dependencies: list[str]) -> dict[str, Any]:
     """Build a validated CC0 descriptor for a downloaded Poly Haven file."""
     suffix = Path(local_path).suffix.lstrip(".").lower()
     descriptor = AssetDescriptor(
@@ -46,12 +44,12 @@ def asset_descriptor(asset_id: str, local_path: str, dependencies: List[str]) ->
     return descriptor.to_dict()
 
 
-def _available(data: Dict[str, Any], file_type: str) -> Dict[str, List[str]]:
+def _available(data: dict[str, Any], file_type: str) -> dict[str, list[str]]:
     files = polyhaven.downloadable_files(data)
     return {"available_file_types": sorted(files), "available_resolutions": files.get(file_type, [])}
 
 
-def _refused(exc: Exception) -> Dict[str, Any]:
+def _refused(exc: Exception) -> dict[str, Any]:
     return skill_error(
         "Poly Haven download refused",
         "download-refused",
@@ -74,7 +72,7 @@ def main(
     include_dependencies: bool = True,
     overwrite: bool = False,
     **_: Any,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Download one Poly Haven variant, its dependencies if asked, all or nothing."""
     try:
         polyhaven.validate_asset_id(asset_id)

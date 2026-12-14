@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import hashlib
 import json
 from pathlib import Path
 from typing import Any
-from typing import Mapping
 import unicodedata
 
 # Revision of the published Install SOP schema artifact (`-vN`). Published

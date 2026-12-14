@@ -28,13 +28,11 @@ def test_python37_default_install_has_no_typing_backport() -> None:
     assert TYPING_DEP not in _project_dependencies()
 
 
-def test_python37_lockfile_keeps_typing_backport_test_only() -> None:
+def test_lockfile_has_no_typing_backport() -> None:
     text = UV_LOCK.read_text(encoding="utf-8")
     start = text.index('[[package]]\nname = "meshy-dcc-core"\n')
     block = text[start + len("[[package]]") :].split("[[package]]", 1)[0]
-    default_dependencies = block.split("[package.optional-dependencies]", 1)[0]
-    assert 'name = "typing-extensions"' not in default_dependencies
-    assert "name = \"typing-extensions\", marker = \"python_full_version < '3.8' and extra == 'test'\"" in block
+    assert 'name = "typing-extensions"' not in block
 
 
 def test_bridge_extra_declares_a_compatible_websockets_range() -> None:

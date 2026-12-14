@@ -50,6 +50,7 @@ You can also call the helpers directly without the decorator:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import functools
 import json
 from pathlib import Path
@@ -57,8 +58,6 @@ import sys
 import traceback
 from typing import Any
 from typing import Callable
-from typing import Dict
-from typing import Mapping
 from typing import TypeVar
 
 from meshy_dcc_core.result_envelope import ToolResultEnvelope
@@ -172,7 +171,7 @@ def _get_bundled_skill_discovery_paths() -> list[str]:
 # Type aliases
 # ---------------------------------------------------------------------------
 
-ResultDict = Dict[str, Any]
+ResultDict = dict[str, Any]
 _F = TypeVar("_F", bound=Callable[..., ResultDict])
 
 

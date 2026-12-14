@@ -7,13 +7,13 @@ toolset profiles, and searchable host API docs.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field
 import json
 from typing import Any
 from typing import Callable
-from typing import Iterable
-from typing import Mapping
 
 from meshy_dcc_core.docs_resources import register_docs_resource
 

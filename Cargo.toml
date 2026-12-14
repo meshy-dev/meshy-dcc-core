@@ -7,7 +7,6 @@ members = [
     "crates/meshy-dcc-models",
     "crates/meshy-dcc-actions",
     "crates/meshy-dcc-skills",
-    "crates/meshy-dcc-skills-bench",
     "crates/meshy-dcc-protocols",
     "crates/meshy-dcc-jsonrpc",
     "crates/meshy-dcc-wire",
@@ -51,12 +50,12 @@ members = [
     "crates/meshy-dcc-webapp-bridge",
     "crates/meshy-dcc-launcher",
     "crates/meshy-dcc-db",
-    "crates/meshy-dcc-semantic",
     "crates/meshy-dcc-updater",
     "crates/meshy-dcc-attestation",
     "crates/meshy-dcc-test-utils",
     "crates/workspace-hack",
 ]
+exclude = ["crates/meshy-dcc-skills-bench"]
 resolver = "2"
 
 [workspace.package]
@@ -73,7 +72,6 @@ meshy-dcc-naming = { path = "crates/meshy-dcc-naming" }
 meshy-dcc-models = { path = "crates/meshy-dcc-models" }
 meshy-dcc-actions = { path = "crates/meshy-dcc-actions" }
 meshy-dcc-skills = { path = "crates/meshy-dcc-skills" }
-meshy-dcc-skills-bench = { path = "crates/meshy-dcc-skills-bench" }
 meshy-dcc-protocols = { path = "crates/meshy-dcc-protocols" }
 meshy-dcc-jsonrpc = { path = "crates/meshy-dcc-jsonrpc" }
 meshy-dcc-wire = { path = "crates/meshy-dcc-wire" }
@@ -119,7 +117,6 @@ meshy-dcc-updater = { path = "crates/meshy-dcc-updater" }
 meshy-dcc-attestation = { path = "crates/meshy-dcc-attestation" }
 meshy-dcc-gateway-ensure = { path = "crates/meshy-dcc-gateway-ensure" }
 meshy-dcc-gateway-search = { path = "crates/meshy-dcc-gateway-search" }
-meshy-dcc-semantic = { path = "crates/meshy-dcc-semantic" }
 meshy-dcc-test-utils = { path = "crates/meshy-dcc-test-utils" }
 
 # Shared dependencies (single version across workspace)
@@ -320,13 +317,7 @@ admin-persist-sqlite = ["meshy-dcc-http/admin-persist-sqlite", "meshy-dcc-gatewa
 # Opt-in local Tracy profiling through the existing logging subscriber.
 tracy = ["meshy-dcc-logging/tracy"]
 
-# py37-lite: pure-Python wheel profile for Maya 2022 / Python 3.7.
-# Intentionally empty: ``build-py37`` only packages ``python/`` sources and
-# must not compile Rust (see ``scripts/build_py37_pure_wheel.py``).
-# See also `build-py37` in justfile and the py37-lite CI workflows.
-py37-lite = []
 abi3-py38 = ["pyo3/abi3-py38"]
-# Python 3.7 wheel: non-abi3 build, no abi3-py38 feature
 ext-module = ["pyo3/extension-module"]
 # Generate `python/meshy_dcc_core/_core.pyi` from annotated Rust code.
 # PoC scope: currently only meshy-dcc-capture is annotated.

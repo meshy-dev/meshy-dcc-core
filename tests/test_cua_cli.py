@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 import sys
 import time
-from typing import List
 
 import pytest
 
@@ -87,7 +86,7 @@ else:
 """
 
 
-def _fake_command(tmp_path: Path) -> List[str]:
+def _fake_command(tmp_path: Path) -> list[str]:
     script = tmp_path / "fake_cua.py"
     script.write_text(_FAKE_CLI, encoding="utf-8")
     return [sys.executable, str(script)]

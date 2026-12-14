@@ -9,24 +9,20 @@ report instead of copying try/import/register wrappers.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from collections.abc import Sequence
 from dataclasses import dataclass
 import importlib
 import logging
 from typing import Any
 from typing import Callable
-from typing import Dict
-from typing import Iterable
-from typing import List
-from typing import Optional
-from typing import Sequence
-from typing import Tuple
 from typing import Union
 
 logger = logging.getLogger(__name__)
 
 
 ExtensionCallback = Callable[..., Any]
-RegistrationInput = Union["MetadataExtensionRegistration", ExtensionCallback, Tuple[str, ExtensionCallback]]
+RegistrationInput = Union["MetadataExtensionRegistration", ExtensionCallback, tuple[str, ExtensionCallback]]
 
 
 @dataclass(frozen=True)
@@ -39,9 +35,9 @@ class MetadataExtensionRegistration:
     """
 
     name: str
-    callback: Optional[ExtensionCallback] = None
-    module: Optional[str] = None
-    attribute: Optional[str] = None
+    callback: ExtensionCallback | None = None
+    module: str | None = None
+    attribute: str | None = None
     optional: bool = True
 
     def resolve(self) -> ExtensionCallback:
@@ -63,7 +59,7 @@ class MetadataExtensionResult:
 
     name: str
     status: str
-    message: Optional[str] = None
+    message: str | None = None
 
 
 @dataclass(frozen=True)
@@ -71,10 +67,10 @@ class MetadataRegistrationReport:
     """Summary returned by :func:`register_metadata_driven_tools`."""
 
     phase: str
-    skills: List[Any]
-    skipped: List[Any]
-    extensions: List[MetadataExtensionResult]
-    scan_error: Optional[str] = None
+    skills: list[Any]
+    skipped: list[Any]
+    extensions: list[MetadataExtensionResult]
+    scan_error: str | None = None
 
     @property
     def registered_count(self) -> int:
@@ -96,7 +92,7 @@ class MetadataRegistrationReport:
         """Whether scanning and all attempted extension registrations avoided hard failures."""
         return self.scan_error is None and self.failed_count == 0
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serialisable representation for logs or diagnostics."""
         return {
             "phase": self.phase,
@@ -135,7 +131,7 @@ def imported_metadata_extension(
     )
 
 
-def default_metadata_extension_registrations() -> List[MetadataExtensionRegistration]:
+def default_metadata_extension_registrations() -> list[MetadataExtensionRegistration]:
     """Return the built-in optional metadata extension registrations."""
     return [
         imported_metadata_extension(
@@ -167,11 +163,11 @@ def _coerce_registration(raw: RegistrationInput) -> MetadataExtensionRegistratio
 def _load_skills(
     *,
     dcc_name: str,
-    extra_paths: Optional[Iterable[str]],
-    scan: Optional[Callable[..., Tuple[List[Any], List[Any]]]],
+    extra_paths: Iterable[str] | None,
+    scan: Callable[..., tuple[list[Any], list[Any]]] | None,
     log: logging.Logger,
     log_prefix: str,
-) -> Tuple[List[Any], List[Any], Optional[str]]:
+) -> tuple[list[Any], list[Any], str | None]:
     scan_fn = scan
     if scan_fn is None:
         from meshy_dcc_core import scan_and_load_lenient
@@ -191,15 +187,15 @@ def _load_skills(
 def register_metadata_driven_tools(
     server: Any,
     *,
-    skills: Optional[Sequence[Any]] = None,
-    skipped: Optional[Sequence[Any]] = None,
+    skills: Sequence[Any] | None = None,
+    skipped: Sequence[Any] | None = None,
     dcc_name: str = "dcc",
-    extra_paths: Optional[Iterable[str]] = None,
-    registrations: Optional[Sequence[RegistrationInput]] = None,
-    scan: Optional[Callable[..., Tuple[List[Any], List[Any]]]] = None,
+    extra_paths: Iterable[str] | None = None,
+    registrations: Sequence[RegistrationInput] | None = None,
+    scan: Callable[..., tuple[list[Any], list[Any]]] | None = None,
     phase: str = "startup",
     log_prefix: str = "register_metadata_driven_tools",
-    logger: Optional[logging.Logger] = None,
+    logger: logging.Logger | None = None,
 ) -> MetadataRegistrationReport:
     """Register optional skill metadata extension tools on *server*.
 
@@ -229,7 +225,7 @@ def register_metadata_driven_tools(
     if raw_registrations is None:
         raw_registrations = default_metadata_extension_registrations()
 
-    results: List[MetadataExtensionResult] = []
+    results: list[MetadataExtensionResult] = []
     for raw in raw_registrations:
         try:
             registration = _coerce_registration(raw)

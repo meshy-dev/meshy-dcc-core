@@ -15,10 +15,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
-from typing import Dict
-from typing import List
-from typing import Optional
-from typing import Tuple
 
 __all__ = [
     "ImageStats",
@@ -49,7 +45,7 @@ class ImageStats:
     stddev_luma: float
     min_luma: float
     max_luma: float
-    histogram: Tuple[int, ...]
+    histogram: tuple[int, ...]
     uniformity: float
 
     @property
@@ -57,7 +53,7 @@ class ImageStats:
         """Total number of pixels (``width * height``)."""
         return self.width * self.height
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Return a JSON-safe dict form for skill envelopes."""
         return {
             "width": self.width,
@@ -100,7 +96,7 @@ class ImageStatsFlags:
     is_blank: bool
     is_linear_candidate: bool
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Return a JSON-safe dict form for skill envelopes."""
         return {
             "is_white": self.is_white,
@@ -205,7 +201,7 @@ def compute_image_stats(
 
 def classify_image_stats(
     stats: ImageStats,
-    thresholds: Optional[ImageStatsThresholds] = None,
+    thresholds: ImageStatsThresholds | None = None,
 ) -> ImageStatsFlags:
     """Classify a frame from its :class:`ImageStats`.
 
@@ -242,7 +238,7 @@ def classify_image_stats(
     )
 
 
-def decode_ppm(data: bytes) -> Tuple[int, int, int, bytes]:
+def decode_ppm(data: bytes) -> tuple[int, int, int, bytes]:
     """Decode a PPM (P6/P3) or PGM (P5/P2) image into raw pixels.
 
     Returns ``(width, height, channels, pixels)`` where ``channels`` is ``1``
@@ -276,7 +272,7 @@ def decode_ppm(data: bytes) -> Tuple[int, int, int, bytes]:
             index += 1
         return data[start:index].decode("ascii")
 
-    header: List[int] = []
+    header: list[int] = []
     while len(header) < 3:
         token = _next_token()
         try:
@@ -321,7 +317,7 @@ def decode_ppm(data: bytes) -> Tuple[int, int, int, bytes]:
         return width, height, channels, bytes(out)
 
     # ASCII (P2/P3): gather the remaining integer tokens.
-    values: List[int] = []
+    values: list[int] = []
     while len(values) < pixel_count:
         token = _next_token()
         try:

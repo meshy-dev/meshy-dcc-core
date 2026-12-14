@@ -10,6 +10,9 @@ inside each adapter.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from collections.abc import Mapping
+from collections.abc import Sequence
 from dataclasses import dataclass
 import inspect
 import os
@@ -17,9 +20,6 @@ from pathlib import Path
 import traceback
 from typing import Any
 from typing import Callable
-from typing import Iterable
-from typing import Mapping
-from typing import Sequence
 
 ERROR_SERVER_NOT_RUNNING = "server-not-running"
 ERROR_PAYLOAD_MALFORMED = "payload-malformed"

@@ -7,6 +7,7 @@ native ``meshy_dcc_core._core`` extension or their adapter package.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 import contextlib
 from functools import partial
 import hashlib
@@ -21,9 +22,6 @@ import threading
 import time
 import traceback
 from typing import Any
-from typing import Dict
-from typing import Iterator
-from typing import Optional
 
 from ._version_util import package_version
 from .constants import ENV_DATA_DIR
@@ -62,7 +60,7 @@ def _safe_dcc_name(dcc_name: str) -> str:
     return normalized.strip("._-") or "dcc"
 
 
-def _truncate(value: Optional[str], limit: int) -> Optional[str]:
+def _truncate(value: str | None, limit: int) -> str | None:
     if value is None or len(value) <= limit:
         return value
     return value[:limit] + "...[truncated]"
@@ -73,11 +71,11 @@ def _json_safe(value: Any) -> Any:
 
 
 def _write_host_error_event(
-    event: Dict[str, Any],
+    event: dict[str, Any],
     *,
-    log_dir: Optional[str] = None,
+    log_dir: str | None = None,
     enabled: bool = True,
-) -> Optional[str]:
+) -> str | None:
     """Append one Admin-compatible structured line without masking the error."""
     if not enabled:
         return None
@@ -150,7 +148,7 @@ def _safe_format_exception(exc_type: type, exc: BaseException, tb: Any) -> str:
         return traceback_text + summary
 
 
-def _canonical_error_identity(value: Optional[str]) -> str:
+def _canonical_error_identity(value: str | None) -> str:
     identity = str(value or "adapter_startup_failed")
     if len(identity) <= _MAX_FINDING_ERROR_KIND_CHARS:
         return identity
@@ -164,12 +162,12 @@ def record_bootstrap_error(
     dcc_name: str,
     exc: BaseException,
     *,
-    adapter_version: Optional[str] = None,
-    min_core_version: Optional[str] = None,
+    adapter_version: str | None = None,
+    min_core_version: str | None = None,
     phase: str = "bootstrap",
-    log_dir: Optional[str] = None,
-    metadata: Optional[Dict[str, Any]] = None,
-) -> Optional[str]:
+    log_dir: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> str | None:
     """Persist a startup exception before the MCP server is available.
 
     The exception is not swallowed.  Use :func:`capture_bootstrap_errors` in a
@@ -177,7 +175,7 @@ def record_bootstrap_error(
     """
     core_module = sys.modules.get("meshy_dcc_core")
     core_path = getattr(core_module, "__file__", None)
-    event: Dict[str, Any] = {
+    event: dict[str, Any] = {
         "event": "dcc_host_error",
         "message": _truncate(str(exc) or type(exc).__name__, _MAX_MESSAGE_CHARS),
         "dcc_type": str(dcc_name),
@@ -207,11 +205,11 @@ def record_bootstrap_error(
 def capture_bootstrap_errors(
     dcc_name: str,
     *,
-    adapter_version: Optional[str] = None,
-    min_core_version: Optional[str] = None,
+    adapter_version: str | None = None,
+    min_core_version: str | None = None,
     phase: str = "bootstrap",
-    log_dir: Optional[str] = None,
-    metadata: Optional[Dict[str, Any]] = None,
+    log_dir: str | None = None,
+    metadata: dict[str, Any] | None = None,
 ) -> Iterator[None]:
     """Record and re-raise any DCC adapter bootstrap failure."""
     try:
@@ -266,8 +264,8 @@ class _HostErrorCapture:
         *,
         instance_id: str,
         core_version: str,
-        adapter_version: Optional[str] = None,
-        log_dir: Optional[str] = None,
+        adapter_version: str | None = None,
+        log_dir: str | None = None,
         persist_to_file: bool = True,
         output_capture: Any = None,
         session_events: Any = None,
@@ -297,11 +295,11 @@ class _HostErrorCapture:
         self._unraisable_hook: Any = None
 
     @property
-    def output_resource_uri(self) -> Optional[str]:
+    def output_resource_uri(self) -> str | None:
         return getattr(self.output_capture, "resource_uri", None)
 
     @property
-    def events_resource_uri(self) -> Optional[str]:
+    def events_resource_uri(self) -> str | None:
         return getattr(self.session_events, "resource_uri", None)
 
     def install(self) -> None:
@@ -376,9 +374,9 @@ class _HostErrorCapture:
         *,
         source: str,
         phase: str = "runtime",
-        message: Optional[str] = None,
-        metadata: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, Any]:
+        message: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         return self.report(
             message or _safe_exception_message(exc_type, exc),
             source=source,
@@ -396,13 +394,13 @@ class _HostErrorCapture:
         source: str = "host",
         stream: str = "stderr",
         phase: str = "runtime",
-        exception_type: Optional[str] = None,
-        traceback_text: Optional[str] = None,
-        metadata: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, Any]:
+        exception_type: str | None = None,
+        traceback_text: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         message = _truncate(str(message), _MAX_MESSAGE_CHARS) or "DCC host error"
         traceback_text = _truncate(traceback_text, _MAX_TRACEBACK_CHARS)
-        event: Dict[str, Any] = {
+        event: dict[str, Any] = {
             "event": "dcc_host_error",
             "message": message,
             "dcc_type": self.dcc_name,
@@ -457,7 +455,7 @@ class _HostErrorCapture:
                         self._notify_updated(uri)
         return event
 
-    def _record_startup_finding(self, event: Dict[str, Any]) -> None:
+    def _record_startup_finding(self, event: dict[str, Any]) -> None:
         """Persist a local-review Finding v1 without masking startup errors."""
         if self._finding_context is None or self._feedback_store is None:
             return

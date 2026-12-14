@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import json
 import os
 from pathlib import Path
@@ -10,10 +11,6 @@ import tempfile
 import threading
 import time
 from typing import Any
-from typing import Dict
-from typing import Iterable
-from typing import List
-from typing import Optional
 from urllib.parse import quote
 from urllib.parse import quote_plus
 
@@ -76,7 +73,7 @@ def cleanup() -> None:
     request_stop()
 
 
-def _read_params() -> Dict[str, Any]:
+def _read_params() -> dict[str, Any]:
     raw = ""
     try:
         if not sys.stdin.isatty():
@@ -109,7 +106,7 @@ def _state_path(session_id: str) -> Path:
     return _state_dir() / f"{_safe_session_id(session_id)}.json"
 
 
-def _default_state(session_id: str) -> Dict[str, Any]:
+def _default_state(session_id: str) -> dict[str, Any]:
     return {
         "session_id": session_id,
         "revision": 1,
@@ -129,7 +126,7 @@ def _default_state(session_id: str) -> Dict[str, Any]:
     }
 
 
-def _load_state(session_id: str) -> Dict[str, Any]:
+def _load_state(session_id: str) -> dict[str, Any]:
     path = _state_path(session_id)
     if not path.exists():
         return _default_state(session_id)
@@ -143,34 +140,34 @@ def _load_state(session_id: str) -> Dict[str, Any]:
     return state
 
 
-def _save_state(state: Dict[str, Any]) -> None:
+def _save_state(state: dict[str, Any]) -> None:
     path = _state_path(str(state.get("session_id") or "default"))
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
     tmp.replace(path)
 
 
-def _snapshot_id(state: Dict[str, Any]) -> str:
+def _snapshot_id(state: dict[str, Any]) -> str:
     return f"{state['session_id']}:{state['revision']}"
 
 
-def _policy_from_params(params: Dict[str, Any]) -> UiControlPolicy:
+def _policy_from_params(params: dict[str, Any]) -> UiControlPolicy:
     raw = params.get("policy") or {}
     if not isinstance(raw, dict):
         raw = {}
     return UiControlPolicy().narrowed({key: raw[key] for key in _POLICY_KEYS if key in raw})
 
 
-def _ensure_chrome(state: Dict[str, Any]) -> Dict[str, Any]:
+def _ensure_chrome(state: dict[str, Any]) -> dict[str, Any]:
     return _ensure_cdp_target(state)
 
 
-def _with_cdp(state: Dict[str, Any]) -> _CdpClient:
+def _with_cdp(state: dict[str, Any]) -> _CdpClient:
     state = _ensure_chrome(state)
     return _CdpClient(str(state["web_socket_url"]))
 
 
-def _refresh_from_browser(state: Dict[str, Any]) -> Dict[str, Any]:
+def _refresh_from_browser(state: dict[str, Any]) -> dict[str, Any]:
     try:
         with _with_cdp(state) as cdp:
             value = cdp.call(
@@ -200,7 +197,7 @@ def _refresh_from_browser(state: Dict[str, Any]) -> Dict[str, Any]:
     return state
 
 
-def _navigate_search(state: Dict[str, Any]) -> Dict[str, Any]:
+def _navigate_search(state: dict[str, Any]) -> dict[str, Any]:
     query = str(state.get("query") or "").strip()
     if not query:
         raise ChromeBackendError("No search query has been set")
@@ -226,14 +223,14 @@ def _navigate_search(state: Dict[str, Any]) -> Dict[str, Any]:
 def _node(
     node_id: str,
     role: str,
-    label: Optional[str] = None,
-    text: Optional[str] = None,
-    object_name: Optional[str] = None,
-    value: Optional[str] = None,
-    bounds: Optional[UiBounds] = None,
-    snapshot_id: Optional[str] = None,
+    label: str | None = None,
+    text: str | None = None,
+    object_name: str | None = None,
+    value: str | None = None,
+    bounds: UiBounds | None = None,
+    snapshot_id: str | None = None,
 ) -> UiControlNode:
-    metadata: Dict[str, Any] = {"ui_control": {"backend": "chrome-cdp"}}
+    metadata: dict[str, Any] = {"ui_control": {"backend": "chrome-cdp"}}
     if snapshot_id:
         metadata["ui_control"]["snapshot_id"] = snapshot_id
     return UiControlNode(
@@ -251,7 +248,7 @@ def _node(
     )
 
 
-def _app_label(state: Dict[str, Any]) -> str:
+def _app_label(state: dict[str, Any]) -> str:
     preset = str(state.get("preset") or "")
     if preset == "auroraview":
         return "AuroraView"
@@ -262,7 +259,7 @@ def _app_label(state: Dict[str, Any]) -> str:
     return "Chrome"
 
 
-def _app_window_object_name(state: Dict[str, Any]) -> str:
+def _app_window_object_name(state: dict[str, Any]) -> str:
     preset = str(state.get("preset") or "")
     if preset == "auroraview":
         return "auroraviewAppWindow"
@@ -273,7 +270,7 @@ def _app_window_object_name(state: Dict[str, Any]) -> str:
     return "chromeAppWindow"
 
 
-def _snapshot_from_state(state: Dict[str, Any]) -> UiSnapshot:
+def _snapshot_from_state(state: dict[str, Any]) -> UiSnapshot:
     sid = _snapshot_id(state)
     app_label = _app_label(state)
     children = [
@@ -353,24 +350,24 @@ def _snapshot_from_state(state: Dict[str, Any]) -> UiSnapshot:
     )
 
 
-def _snapshot_dict(state: Dict[str, Any]) -> Dict[str, Any]:
+def _snapshot_dict(state: dict[str, Any]) -> dict[str, Any]:
     return _snapshot_from_state(state).to_dict()
 
 
-def _iter_nodes(node: Dict[str, Any]) -> Iterable[Dict[str, Any]]:
+def _iter_nodes(node: dict[str, Any]) -> Iterable[dict[str, Any]]:
     yield node
     for child in node.get("children", []) or []:
         if isinstance(child, dict):
             yield from _iter_nodes(child)
 
 
-def _find_controls(snapshot: Dict[str, Any], params: Dict[str, Any]) -> List[Dict[str, Any]]:
+def _find_controls(snapshot: dict[str, Any], params: dict[str, Any]) -> list[dict[str, Any]]:
     query = str(params.get("query") or "").lower()
     role = str(params.get("role") or "").lower()
     label = str(params.get("label") or "").lower()
     object_name = str(params.get("object_name") or "").lower()
     limit = int(params.get("limit") or 10)
-    matches: List[Dict[str, Any]] = []
+    matches: list[dict[str, Any]] = []
     for node in _iter_nodes(snapshot["root"]):
         if role and str(node.get("role") or "").lower() != role:
             continue
@@ -390,14 +387,14 @@ def _find_controls(snapshot: Dict[str, Any], params: Dict[str, Any]) -> List[Dic
     return matches
 
 
-def _find_by_id(snapshot: Dict[str, Any], control_id: str) -> Optional[Dict[str, Any]]:
+def _find_by_id(snapshot: dict[str, Any], control_id: str) -> dict[str, Any] | None:
     for node in _iter_nodes(snapshot["root"]):
         if node.get("id") == control_id:
             return node
     return None
 
 
-def _has_scoped_window(state: Dict[str, Any]) -> bool:
+def _has_scoped_window(state: dict[str, Any]) -> bool:
     title = str(state.get("title") or state.get("window_title") or "").strip()
     try:
         process_id = int(state.get("pid") or state.get("process_id") or 0)
@@ -406,7 +403,7 @@ def _has_scoped_window(state: Dict[str, Any]) -> bool:
     return bool(title) or process_id > 0
 
 
-def _window_allowed(state: Dict[str, Any], policy: UiControlPolicy) -> bool:
+def _window_allowed(state: dict[str, Any], policy: UiControlPolicy) -> bool:
     if policy.scope_denied:
         return False
     if policy.require_scoped_window and not _has_scoped_window(state):
@@ -429,15 +426,15 @@ def _window_allowed(state: Dict[str, Any], policy: UiControlPolicy) -> bool:
 def _audit_record(
     action: str,
     success: bool,
-    control: Optional[Dict[str, Any]],
-    state: Dict[str, Any],
+    control: dict[str, Any] | None,
+    state: dict[str, Any],
     policy: UiControlPolicy,
-    error_code: Optional[str] = None,
-    message: Optional[str] = None,
-    before_focus_id: Optional[str] = None,
-    after_focus_id: Optional[str] = None,
-    metadata: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    error_code: str | None = None,
+    message: str | None = None,
+    before_focus_id: str | None = None,
+    after_focus_id: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     redacted = ["text"] if action == UiActionKind.SET_TEXT and not policy.audit_sensitive_values else []
     audit_metadata = {
         "backend": "chrome-cdp",
@@ -467,11 +464,11 @@ def _audit_record(
 def _policy_denied(
     action: str,
     control_id: str,
-    control: Optional[Dict[str, Any]],
-    state: Dict[str, Any],
+    control: dict[str, Any] | None,
+    state: dict[str, Any],
     policy: UiControlPolicy,
     message: str,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     result = UiActionResult(
         success=False,
         control_id=control_id,
@@ -487,10 +484,10 @@ def _policy_denied(
 def _stale_result(
     control_id: str,
     action: str,
-    state: Dict[str, Any],
+    state: dict[str, Any],
     policy: UiControlPolicy,
     requested: str,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     result = UiActionResult.stale(control_id).to_dict()
     metadata = {
         "requested_snapshot_id": requested,
@@ -519,11 +516,11 @@ def _stale_result(
 
 def _unsupported_action(
     action: str,
-    control: Dict[str, Any],
-    state: Dict[str, Any],
+    control: dict[str, Any],
+    state: dict[str, Any],
     policy: UiControlPolicy,
     message: str,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     result = UiActionResult(
         success=False,
         control_id=str(control.get("id") or ""),
@@ -536,7 +533,7 @@ def _unsupported_action(
     return skill_error(message, UiErrorCode.UNSUPPORTED_ACTION, result=result, audit=audit)
 
 
-def _backend_unavailable(exc: Exception, state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def _backend_unavailable(exc: Exception, state: dict[str, Any] | None = None) -> dict[str, Any]:
     raw_preset = (
         (state or {}).get("preset")
         or os.environ.get("MESHY_DCC_UI_CONTROL_CDP_PRESET")
@@ -551,7 +548,7 @@ def _backend_unavailable(exc: Exception, state: Optional[Dict[str, Any]] = None)
     )
 
 
-def snapshot_tool(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def snapshot_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
     params = dict(params) if params is not None else _read_params()
     session_id = _safe_session_id(params.get("session_id"))
     state = _load_state(session_id)
@@ -577,7 +574,7 @@ def snapshot_tool(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     )
 
 
-def stop_computer_use_tool(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def stop_computer_use_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
     """Idempotent no-op for CDP, which does not own native input."""
     params = dict(params) if params is not None else _read_params()
     session_id = _safe_session_id(params.get("session_id"))
@@ -590,7 +587,7 @@ def stop_computer_use_tool(params: Optional[Dict[str, Any]] = None) -> Dict[str,
     )
 
 
-def find_tool(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def find_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
     params = dict(params) if params is not None else _read_params()
     session_id = _safe_session_id(params.get("session_id"))
     state = _load_state(session_id)
@@ -616,7 +613,7 @@ def find_tool(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     )
 
 
-def act_tool(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def act_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
     params = dict(params) if params is not None else _read_params()
     session_id = _safe_session_id(params.get("session_id"))
     state = _load_state(session_id)
@@ -701,20 +698,20 @@ def act_tool(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     )
 
 
-def _condition_from_params(raw: Dict[str, Any]) -> UiWaitCondition:
+def _condition_from_params(raw: dict[str, Any]) -> UiWaitCondition:
     data = {key: raw[key] for key in _CONDITION_KEYS if key in raw}
     data.setdefault("kind", UiWaitConditionKind.CONTROL_EXISTS)
     return UiWaitCondition(**data)
 
 
-def _resolve_condition_control(snapshot: Dict[str, Any], condition: UiWaitCondition) -> Optional[Dict[str, Any]]:
+def _resolve_condition_control(snapshot: dict[str, Any], condition: UiWaitCondition) -> dict[str, Any] | None:
     if condition.control_id:
         return _find_by_id(snapshot, condition.control_id)
     matches = _find_controls(snapshot, condition.to_dict())
     return matches[0] if matches else None
 
 
-def _condition_matches(snapshot: Dict[str, Any], condition: UiWaitCondition) -> bool:
+def _condition_matches(snapshot: dict[str, Any], condition: UiWaitCondition) -> bool:
     control = _resolve_condition_control(snapshot, condition)
     if condition.kind == UiWaitConditionKind.CONTROL_MISSING:
         return control is None
@@ -735,7 +732,7 @@ def _condition_matches(snapshot: Dict[str, Any], condition: UiWaitCondition) -> 
     return False
 
 
-def wait_for_tool(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def wait_for_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
     params = dict(params) if params is not None else _read_params()
     session_id = _safe_session_id(params.get("session_id"))
     policy = _policy_from_params(params)

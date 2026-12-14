@@ -7,6 +7,8 @@ host-owned input directory without leaking workstation paths to agents.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextlib import suppress
 from dataclasses import dataclass
@@ -21,11 +23,6 @@ import shutil
 import tempfile
 import time
 from typing import Any
-from typing import Dict
-from typing import Iterator
-from typing import Mapping
-from typing import Optional
-from typing import Union
 
 from meshy_dcc_core.errors import MeshyDccError
 
@@ -161,16 +158,16 @@ class AssetSyncRevision:
     size_bytes: int
     format: str
     mime: str
-    file_ref: Dict[str, Any]
-    source_instance_id: Optional[str] = None
-    base_revision: Optional[int] = None
+    file_ref: dict[str, Any]
+    source_instance_id: str | None = None
+    base_revision: int | None = None
     created_at: str = field(default_factory=_utc_now)
-    spatial: Optional[Dict[str, Any]] = None
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    spatial: dict[str, Any] | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Return the path-free JSON wire representation."""
-        result: Dict[str, Any] = {
+        result: dict[str, Any] = {
             "channel_id": self.channel_id,
             "asset_id": self.asset_id,
             "revision": self.revision,
@@ -214,21 +211,21 @@ class AssetSyncRevision:
 class FileAssetSyncStore:
     """Bounded local reference store for immutable asset revisions."""
 
-    def __init__(self, root: Union[str, Path]) -> None:
+    def __init__(self, root: str | Path) -> None:
         self._root = Path(root).resolve()
 
     def publish(
         self,
-        source_path: Union[str, Path],
+        source_path: str | Path,
         *,
         channel_id: str,
         asset_id: str,
         format: str,
         mime: str,
         expected_head_revision: int,
-        source_instance_id: Optional[str] = None,
-        spatial: Optional[Mapping[str, Any]] = None,
-        metadata: Optional[Mapping[str, Any]] = None,
+        source_instance_id: str | None = None,
+        spatial: Mapping[str, Any] | None = None,
+        metadata: Mapping[str, Any] | None = None,
     ) -> AssetSyncRevision:
         """Publish one immutable revision using optimistic head matching."""
         channel_id = _validate_identifier(channel_id, "channel_id")
@@ -284,7 +281,7 @@ class FileAssetSyncStore:
             _atomic_json_write(head_path, revision.to_dict())
             return revision
 
-    def read_head(self, channel_id: str, asset_id: str) -> Optional[AssetSyncRevision]:
+    def read_head(self, channel_id: str, asset_id: str) -> AssetSyncRevision | None:
         """Read the current head, returning ``None`` when it is unpublished."""
         head_path = self._head_path(
             _validate_identifier(channel_id, "channel_id"),
@@ -310,7 +307,7 @@ class FileAssetSyncStore:
     def materialize(
         self,
         revision: AssetSyncRevision,
-        target_root: Union[str, Path],
+        target_root: str | Path,
         *,
         subfolder: str = "",
     ) -> Path:

@@ -8,6 +8,7 @@ extension as a side effect.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import importlib.machinery
 import os
 from pathlib import Path
@@ -15,12 +16,6 @@ import re
 import shutil
 import sys
 from typing import Any
-from typing import Dict
-from typing import Iterable
-from typing import List
-from typing import Optional
-from typing import Tuple
-from typing import Union
 
 from ._install_lifecycle_process import is_windows_lock_error as _is_windows_lock_error
 from ._install_lifecycle_process import terminate_pid as _terminate_pid
@@ -97,12 +92,12 @@ __all__ = [
 _TRUTHY_ENV_TOKENS = frozenset({"1", "true", "yes", "on"})
 
 
-def _flag_enabled(value: Optional[str]) -> bool:
+def _flag_enabled(value: str | None) -> bool:
     """Return whether an environment-style value carries a truthy token."""
     return str(value or "").strip().lower() in _TRUTHY_ENV_TOKENS
 
 
-def _path_under(path: Optional[Path], root: Optional[Path]) -> bool:
+def _path_under(path: Path | None, root: Path | None) -> bool:
     if path is None or root is None:
         return False
     try:
@@ -113,13 +108,13 @@ def _path_under(path: Optional[Path], root: Optional[Path]) -> bool:
 
 
 def resolve_deployment_layout(
-    cache_root: Optional[Any] = None,
+    cache_root: Any | None = None,
     *,
-    packages: Optional[Iterable[str]] = None,
-    adapter_package: Optional[str] = None,
-    package_roots: Optional[Dict[str, Any]] = None,
-    env: Optional[Dict[str, str]] = None,
-) -> Dict[str, Any]:
+    packages: Iterable[str] | None = None,
+    adapter_package: str | None = None,
+    package_roots: dict[str, Any] | None = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
     r"""Resolve Rez-style or filesystem package roots without importing ``_core``.
 
     Rez deployments should call this from bootstrap scripts after resolving
@@ -186,13 +181,13 @@ def resolve_deployment_layout(
 
 
 def plan_runtime_updates(
-    runtime_state: Optional[Union[Dict[str, Any], List[Dict[str, Any]]]] = None,
+    runtime_state: dict[str, Any] | list[dict[str, Any]] | None = None,
     *,
-    registry_dir: Optional[Any] = None,
-    dcc_type: Optional[str] = None,
-    role: Optional[str] = None,
-    target_versions: Optional[Dict[str, str]] = None,
-) -> Dict[str, Any]:
+    registry_dir: Any | None = None,
+    dcc_type: str | None = None,
+    role: str | None = None,
+    target_versions: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Plan restart actions for mixed-version runtime rows.
 
     The returned data is intentionally JSON-shaped so installer scripts and
@@ -255,14 +250,14 @@ def plan_runtime_updates(
 
 
 def stop_runtime_entries(
-    registry_dir: Optional[Any] = None,
+    registry_dir: Any | None = None,
     *,
-    dcc_type: Optional[str] = None,
-    role: Optional[str] = ROLE_PER_DCC_SIDECAR,
-    install_root: Optional[Any] = None,
+    dcc_type: str | None = None,
+    role: str | None = ROLE_PER_DCC_SIDECAR,
+    install_root: Any | None = None,
     timeout_secs: float = 5.0,
     include_host_processes: bool = False,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Request stop for registered sidecars without importing native core code.
 
     By default this only targets rows that expose ``metadata.sidecar_pid``. It
@@ -316,7 +311,7 @@ def stop_runtime_entries(
     }
 
 
-def inspect_install_root(install_root: Any) -> Dict[str, Any]:
+def inspect_install_root(install_root: Any) -> dict[str, Any]:
     """Inspect whether native artifacts under an install root are loaded now."""
     root = _to_path(install_root)
     loaded = _loaded_native_artifacts(root)
@@ -337,7 +332,7 @@ def inspect_install_root(install_root: Any) -> Dict[str, Any]:
     }
 
 
-def safe_remove_tree(path: Any) -> Dict[str, Any]:
+def safe_remove_tree(path: Any) -> dict[str, Any]:
     """Remove a tree or return a structured restart-required diagnostic."""
     root = _to_path(path)
     if root is None:
@@ -374,7 +369,7 @@ def safe_remove_tree(path: Any) -> Dict[str, Any]:
     }
 
 
-def safe_replace_tree(source: Any, destination: Any) -> Dict[str, Any]:
+def safe_replace_tree(source: Any, destination: Any) -> dict[str, Any]:
     """Replace a destination tree, classifying native-file lock failures."""
     src = _to_path(source)
     dst = _to_path(destination)
@@ -413,10 +408,10 @@ def safe_replace_tree(source: Any, destination: Any) -> Dict[str, Any]:
 
 def _resolve_package_root(
     package: str,
-    explicit_roots: Dict[str, Any],
-    env: Dict[str, str],
-    cache_root: Optional[Path],
-) -> Tuple[Optional[Path], str]:
+    explicit_roots: dict[str, Any],
+    env: dict[str, str],
+    cache_root: Path | None,
+) -> tuple[Path | None, str]:
     if package in explicit_roots:
         return _to_path(explicit_roots[package]), "explicit"
     env_var = _package_env_var(package)
@@ -427,7 +422,7 @@ def _resolve_package_root(
     return None, "missing"
 
 
-def _deployment_mode(env: Dict[str, str], packages: List[Dict[str, Any]]) -> str:
+def _deployment_mode(env: dict[str, str], packages: list[dict[str, Any]]) -> str:
     sources = {item["source"] for item in packages if item["exists"]}
     if "rez-env" in sources and sources - {"rez-env"}:
         return "mixed"
@@ -443,7 +438,7 @@ def _package_env_var(package: str) -> str:
     return f"REZ_{token}_ROOT"
 
 
-def _package_python_paths(root: Path) -> List[str]:
+def _package_python_paths(root: Path) -> list[str]:
     candidates = [root / "python", root / "lib"]
     existing = [str(path) for path in candidates if path.exists()]
     if existing:
@@ -452,12 +447,12 @@ def _package_python_paths(root: Path) -> List[str]:
     return [str(root)] if has_python_payload else []
 
 
-def _package_path_entries(root: Path) -> List[str]:
+def _package_path_entries(root: Path) -> list[str]:
     candidates = [root / "bin", root / "Scripts"]
     return [str(path) for path in candidates if path.exists()]
 
 
-def _unique_strings(values: Iterable[str]) -> List[str]:
+def _unique_strings(values: Iterable[str]) -> list[str]:
     result = []
     for value in values:
         text = str(value).strip()
@@ -466,13 +461,13 @@ def _unique_strings(values: Iterable[str]) -> List[str]:
     return result
 
 
-def _extend_unique(items: List[str], values: Iterable[str]) -> None:
+def _extend_unique(items: list[str], values: Iterable[str]) -> None:
     for value in values:
         if value not in items:
             items.append(value)
 
 
-def _normalise_target_versions(target_versions: Dict[str, str]) -> Dict[str, str]:
+def _normalise_target_versions(target_versions: dict[str, str]) -> dict[str, str]:
     result = {}
     for key, value in target_versions.items():
         if value in (None, ""):
@@ -491,7 +486,7 @@ def _target_component(key: str) -> str:
     return "adapter"
 
 
-def _entry_version(entry: Dict[str, Any], component: str) -> Optional[str]:
+def _entry_version(entry: dict[str, Any], component: str) -> str | None:
     versions = entry.get("versions") if isinstance(entry.get("versions"), dict) else {}
     value = versions.get(component)
     if value not in (None, ""):
@@ -503,7 +498,7 @@ def _entry_version(entry: Dict[str, Any], component: str) -> Optional[str]:
     return str(value) if value not in (None, "") else None
 
 
-def _runtime_metadata_version(metadata: Dict[str, Any], component: str) -> Any:
+def _runtime_metadata_version(metadata: dict[str, Any], component: str) -> Any:
     for key in _RUNTIME_VERSION_KEYS.get(component, ()):
         value = metadata.get(key)
         if value not in (None, ""):
@@ -511,7 +506,7 @@ def _runtime_metadata_version(metadata: Dict[str, Any], component: str) -> Any:
     return None
 
 
-def _compare_version(current: Optional[str], target: Optional[str]) -> str:
+def _compare_version(current: str | None, target: str | None) -> str:
     if not target:
         return "unknown"
     if not current:
@@ -528,10 +523,10 @@ def _compare_version(current: Optional[str], target: Optional[str]) -> str:
 
 
 def _restart_action(
-    entry: Dict[str, Any],
-    stale_components: List[str],
-    unknown_components: List[str],
-) -> Tuple[str, str]:
+    entry: dict[str, Any],
+    stale_components: list[str],
+    unknown_components: list[str],
+) -> tuple[str, str]:
     if not stale_components:
         if unknown_components:
             return "verify_runtime_metadata", "metadata"
@@ -558,7 +553,7 @@ def _recommended_update_action(action: str) -> str:
     return "Restart the owning DCC host before using reset or MCP calls against this instance."
 
 
-def _loaded_native_artifacts(root: Optional[Path]) -> List[Dict[str, str]]:
+def _loaded_native_artifacts(root: Path | None) -> list[dict[str, str]]:
     loaded = []
     for name, module in list(sys.modules.items()):
         filename = getattr(module, "__file__", None)
@@ -579,8 +574,8 @@ def _is_native_artifact(path: Path) -> bool:
 def _classify_remove_error(
     root: Path,
     exc: OSError,
-    deferred: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    deferred: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     locked_path = _exception_path(exc) or root
     if _is_windows_lock_error(exc):
         return _requires_restart(
@@ -593,7 +588,7 @@ def _classify_remove_error(
     return _failed("remove_failed", str(exc), root)
 
 
-def _exception_path(exc: OSError) -> Optional[Path]:
+def _exception_path(exc: OSError) -> Path | None:
     for value in (getattr(exc, "filename", None), getattr(exc, "filename2", None)):
         path = _to_path(value)
         if path is not None:
@@ -603,11 +598,11 @@ def _exception_path(exc: OSError) -> Optional[Path]:
 
 def _requires_restart(
     root: Path,
-    locked_path: Optional[str],
+    locked_path: str | None,
     reason: str,
     message: str,
-    deferred: Dict[str, Any],
-) -> Dict[str, Any]:
+    deferred: dict[str, Any],
+) -> dict[str, Any]:
     return {
         "success": False,
         "status": "requires_restart",
@@ -623,7 +618,7 @@ def _requires_restart(
     }
 
 
-def _failed(reason: str, message: str, path: Optional[Path]) -> Dict[str, Any]:
+def _failed(reason: str, message: str, path: Path | None) -> dict[str, Any]:
     return {
         "success": False,
         "status": "failed",

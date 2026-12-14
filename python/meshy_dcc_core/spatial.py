@@ -2,15 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from collections.abc import Sequence
 from dataclasses import dataclass
 import math
 from typing import Any
-from typing import Dict
-from typing import List
-from typing import Mapping
-from typing import Optional
-from typing import Sequence
-from typing import Union
 
 __all__ = ["SpatialConvention", "plan_spatial_conversion"]
 
@@ -43,7 +39,7 @@ class SpatialConvention:
     up: str
     forward: str
     meters_per_unit: float
-    name: Optional[str] = None
+    name: str | None = None
 
     def __post_init__(self) -> None:
         axes = tuple(_normalize_axis(value) for value in (self.right, self.up, self.forward))
@@ -74,7 +70,7 @@ class SpatialConvention:
             name=data.get("name"),
         )
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Serialize this convention to a JSON-compatible mapping."""
         result = {
             "right": self.right,
@@ -86,17 +82,17 @@ class SpatialConvention:
             result["name"] = self.name
         return result
 
-    def basis_matrix(self) -> List[List[float]]:
+    def basis_matrix(self) -> list[list[float]]:
         """Return the row-major matrix whose columns are right, up, and forward."""
         columns = [_AXIS_VECTORS[self.right], _AXIS_VECTORS[self.up], _AXIS_VECTORS[self.forward]]
         return [[columns[column][row] for column in range(3)] for row in range(3)]
 
 
-def _transpose(matrix: Sequence[Sequence[float]]) -> List[List[float]]:
+def _transpose(matrix: Sequence[Sequence[float]]) -> list[list[float]]:
     return [[matrix[column][row] for column in range(3)] for row in range(3)]
 
 
-def _multiply(left: Sequence[Sequence[float]], right: Sequence[Sequence[float]]) -> List[List[float]]:
+def _multiply(left: Sequence[Sequence[float]], right: Sequence[Sequence[float]]) -> list[list[float]]:
     return [[sum(left[row][k] * right[k][column] for k in range(3)) for column in range(3)] for row in range(3)]
 
 
@@ -108,7 +104,7 @@ def _determinant(matrix: Sequence[Sequence[float]]) -> float:
     )
 
 
-def _point(value: Sequence[float]) -> List[float]:
+def _point(value: Sequence[float]) -> list[float]:
     if isinstance(value, (str, bytes)) or not isinstance(value, Sequence) or len(value) != 3:
         raise TypeError("sample_point must be a three-number sequence")
     point = [float(component) for component in value]
@@ -118,10 +114,10 @@ def _point(value: Sequence[float]) -> List[float]:
 
 
 def plan_spatial_conversion(
-    source: Union[SpatialConvention, Mapping[str, Any]],
-    target: Union[SpatialConvention, Mapping[str, Any]],
-    sample_point: Optional[Sequence[float]] = None,
-) -> Dict[str, Any]:
+    source: SpatialConvention | Mapping[str, Any],
+    target: SpatialConvention | Mapping[str, Any],
+    sample_point: Sequence[float] | None = None,
+) -> dict[str, Any]:
     """Plan a source-to-target axis and unit conversion without mutating a scene."""
     source_convention = source if isinstance(source, SpatialConvention) else SpatialConvention.from_dict(source)
     target_convention = target if isinstance(target, SpatialConvention) else SpatialConvention.from_dict(target)

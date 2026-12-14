@@ -52,10 +52,10 @@ register both a :class:`~meshy_dcc_core.skill_index.LexicalSkillIndex`
 from __future__ import annotations
 
 from array import array
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
-from typing import Iterable
 
 from meshy_dcc_core._typing import Protocol
 from meshy_dcc_core._typing import runtime_checkable

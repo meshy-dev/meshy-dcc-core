@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import struct
-from typing import Optional
 import zlib
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -21,7 +20,7 @@ class Image:
         height: int,
         pixels: bytes,
         *,
-        gamma: Optional[float] = None,
+        gamma: float | None = None,
         srgb: bool = False,
     ) -> None:
         self.width = width
@@ -94,7 +93,7 @@ def read_png(path: Path) -> Image:
 
     position = len(PNG_SIGNATURE)
     width = height = bit_depth = color_type = interlace = None
-    gamma: Optional[float] = None
+    gamma: float | None = None
     srgb = False
     compressed = bytearray()
     saw_end = False

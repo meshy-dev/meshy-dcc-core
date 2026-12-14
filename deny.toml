@@ -68,8 +68,7 @@ ignore = true
 [[licenses.exceptions]]
 # `ring` ships under a license string that mixes ISC, OpenSSL and MIT;
 # cargo-deny's parser flags the OpenSSL portion. We accept it for the
-# rustls TLS path that replaced native-tls/openssl-sys (see
-# `crates/meshy-dcc-semantic/Cargo.toml` fastembed pinning).
+# rustls TLS path that replaced native-tls/openssl-sys.
 allow = ["ISC", "MIT", "OpenSSL"]
 name = "ring"
 
@@ -88,13 +87,11 @@ multiple-versions = "warn"
 wildcards = "warn"
 allow-wildcard-paths = true
 
-# Forbid native-tls / openssl-sys regressions: switching fastembed to
-# rustls (PR for v0.17.46 semantic wheels) is the durable fix for the
-# manylinux2014 OpenSSL 1.0.2 build break. If a future dep drags
-# native-tls back into the tree, cargo-deny fails the PR before the
-# release pipeline does.
+# Forbid native-tls / openssl-sys regressions: rustls avoids OpenSSL 1.0.2
+# incompatibilities on manylinux2014. If a future dep drags native-tls back
+# into the tree, cargo-deny fails the PR before the release pipeline does.
 deny = [
-    { name = "native-tls", reason = "use rustls — see crates/meshy-dcc-semantic/Cargo.toml fastembed feature pinning" },
+    { name = "native-tls", reason = "use rustls instead of native-tls" },
     { name = "openssl-sys", reason = "use rustls — manylinux2014 ships OpenSSL 1.0.2 which openssl-sys >= 0.9.100 rejects" },
 ]
 

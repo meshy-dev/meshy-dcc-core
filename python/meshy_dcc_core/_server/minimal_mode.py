@@ -13,13 +13,13 @@ descriptor — so DCC adapters supply *only the data*, and
 # Import built-in modules
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field
 import logging
 import os
 from typing import TYPE_CHECKING
 from typing import Any
-from typing import Mapping
 
 from meshy_dcc_core.constants import ENV_DEFAULT_TOOLS
 from meshy_dcc_core.constants import ENV_MINIMAL

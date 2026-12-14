@@ -14,9 +14,6 @@ import subprocess
 import tempfile
 import time
 from typing import Any
-from typing import Dict
-from typing import List
-from typing import Optional
 from urllib.parse import urlparse
 from urllib.request import ProxyHandler
 from urllib.request import Request
@@ -40,7 +37,7 @@ class CdpBackendError(RuntimeError):
 class CdpClient:
     def __init__(self, ws_url: str):
         self._url = urlparse(ws_url)
-        self._sock: Optional[socket.socket] = None
+        self._sock: socket.socket | None = None
         self._next_id = 1
 
     def __enter__(self) -> CdpClient:
@@ -75,7 +72,7 @@ class CdpClient:
             finally:
                 self._sock = None
 
-    def call(self, method: str, params: Optional[Dict[str, Any]] = None, timeout: float = 8.0) -> Dict[str, Any]:
+    def call(self, method: str, params: dict[str, Any] | None = None, timeout: float = 8.0) -> dict[str, Any]:
         msg_id = self._next_id
         self._next_id += 1
         payload = {"id": msg_id, "method": method}
@@ -165,8 +162,8 @@ def cdp_preset() -> str:
     )
 
 
-def endpoint_candidates(preset: str) -> List[str]:
-    candidates: List[str] = []
+def endpoint_candidates(preset: str) -> list[str]:
+    candidates: list[str] = []
     url_names = ["MESHY_DCC_UI_CONTROL_CDP_URL"]
     if preset == "auroraview":
         url_names.append("MESHY_DCC_UI_CONTROL_AURORAVIEW_CDP_URL")
@@ -188,7 +185,7 @@ def endpoint_candidates(preset: str) -> List[str]:
             "AURORAVIEW_CDP_PORT",
             "MESHY_DCC_UI_CONTROL_CDP_PORT",
         )
-        default_port: Optional[int] = _DEFAULT_CDP_PORT
+        default_port: int | None = _DEFAULT_CDP_PORT
     elif preset == "reuse":
         port_names = (
             "MESHY_DCC_UI_CONTROL_CDP_PORT",
@@ -220,14 +217,14 @@ def endpoint_candidates(preset: str) -> List[str]:
     if default_port:
         candidates.append(f"http://127.0.0.1:{default_port}")
 
-    unique: List[str] = []
+    unique: list[str] = []
     for candidate in candidates:
         if candidate not in unique:
             unique.append(candidate)
     return unique
 
 
-def ensure_cdp_target(state: Dict[str, Any]) -> Dict[str, Any]:
+def ensure_cdp_target(state: dict[str, Any]) -> dict[str, Any]:
     preset = cdp_preset()
     previous_preset = str(state.get("preset") or "")
     if previous_preset and previous_preset != preset:
@@ -314,7 +311,7 @@ def _find_edge() -> str:
     raise CdpBackendError("Microsoft Edge executable not found; set MESHY_DCC_UI_CONTROL_EDGE_PATH")
 
 
-def _env_int(name: str) -> Optional[int]:
+def _env_int(name: str) -> int | None:
     raw = os.environ.get(name)
     if not raw:
         return None
@@ -341,7 +338,7 @@ def _normalise_cdp_endpoint(value: str) -> str:
     return f"http://127.0.0.1:{text}"
 
 
-def _endpoint_port(endpoint: str) -> Optional[int]:
+def _endpoint_port(endpoint: str) -> int | None:
     try:
         return urlparse(endpoint).port
     except ValueError:
@@ -397,7 +394,7 @@ def _port_ready(port: int) -> bool:
         return False
 
 
-def _connect_endpoint(state: Dict[str, Any], endpoint: str, launch_mode: str) -> Dict[str, Any]:
+def _connect_endpoint(state: dict[str, Any], endpoint: str, launch_mode: str) -> dict[str, Any]:
     ws_url = _page_websocket(endpoint)
     _probe_cdp_page(ws_url)
     state["web_socket_url"] = ws_url
@@ -412,7 +409,7 @@ def _connect_endpoint(state: Dict[str, Any], endpoint: str, launch_mode: str) ->
     return state
 
 
-def _try_connect_endpoint(state: Dict[str, Any], endpoint: str, launch_mode: str) -> Optional[Dict[str, Any]]:
+def _try_connect_endpoint(state: dict[str, Any], endpoint: str, launch_mode: str) -> dict[str, Any] | None:
     try:
         return _connect_endpoint(state, endpoint, launch_mode)
     except Exception:
@@ -424,7 +421,7 @@ def _probe_cdp_page(ws_url: str) -> None:
         cdp.call("Runtime.evaluate", {"expression": "1", "returnByValue": True}, timeout=3.0)
 
 
-def _launch_edge(state: Dict[str, Any]) -> Dict[str, Any]:
+def _launch_edge(state: dict[str, Any]) -> dict[str, Any]:
     edge = _find_edge()
     port = _env_int("MESHY_DCC_UI_CONTROL_EDGE_CDP_PORT") or _env_int("MESHY_DCC_UI_CONTROL_CDP_PORT") or _free_port()
     user_data = os.environ.get("MESHY_DCC_UI_CONTROL_EDGE_USER_DATA_DIR", "")
@@ -456,7 +453,7 @@ def _launch_edge(state: Dict[str, Any]) -> Dict[str, Any]:
     )
 
 
-def _ensure_agent_browser(state: Dict[str, Any]) -> Dict[str, Any]:
+def _ensure_agent_browser(state: dict[str, Any]) -> dict[str, Any]:
     ws_url = _agent_browser_cdp_url()
     if ws_url:
         connected = _try_connect_endpoint(state, ws_url, "agent-browser")
@@ -490,7 +487,7 @@ def _agent_browser_bin() -> str:
     return shutil.which("agent-browser") or "agent-browser"
 
 
-def _run_agent_browser(args: List[str], timeout: float = 10.0) -> str:
+def _run_agent_browser(args: list[str], timeout: float = 10.0) -> str:
     proc = subprocess.run(
         [_agent_browser_bin(), *args],
         capture_output=True,
@@ -517,7 +514,7 @@ def _extract_cdp_url(text: str) -> str:
     return ""
 
 
-def _launch_chrome(state: Dict[str, Any], isolated: bool) -> Dict[str, Any]:
+def _launch_chrome(state: dict[str, Any], isolated: bool) -> dict[str, Any]:
     chrome = _find_chrome()
     port = _env_int("MESHY_DCC_UI_CONTROL_CDP_PORT") or _free_port()
     args = [

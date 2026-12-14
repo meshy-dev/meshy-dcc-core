@@ -1,5 +1,3 @@
-# ruff: noqa: UP006, UP007, UP045
-
 """Deterministic, payload-bounded capture response contract.
 
 Capture implementations remain DCC-owned.  This module only turns encoded
@@ -14,10 +12,6 @@ from enum import Enum
 import hashlib
 import re
 from typing import Any
-from typing import Dict
-from typing import Optional
-from typing import Tuple
-from typing import Union
 
 __all__ = [
     "CaptureReturnMode",
@@ -38,7 +32,7 @@ class CaptureReturnMode(str, Enum):
     BOTH = "both"
 
     @classmethod
-    def parse(cls, value: Union[str, CaptureReturnMode]) -> CaptureReturnMode:
+    def parse(cls, value: str | CaptureReturnMode) -> CaptureReturnMode:
         if isinstance(value, cls):
             return value
         try:
@@ -52,7 +46,7 @@ class CaptureTargetSpec:
     """Explicit capture target, optionally narrowed to a pixel crop."""
 
     kind: str
-    crop_rect: Optional[Tuple[int, int, int, int]] = None
+    crop_rect: tuple[int, int, int, int] | None = None
     visible: bool = True
 
     def __post_init__(self) -> None:
@@ -91,7 +85,7 @@ class CaptureTargetSpec:
         return cls("crop", (x, y, width, height))
 
 
-def _target_spec(value: Union[str, CaptureTargetSpec]) -> CaptureTargetSpec:
+def _target_spec(value: str | CaptureTargetSpec) -> CaptureTargetSpec:
     if isinstance(value, CaptureTargetSpec):
         return value
     return CaptureTargetSpec(str(value))
@@ -115,11 +109,11 @@ def build_capture_response(
     height: int,
     format: str,
     backend: str,
-    target: Union[str, CaptureTargetSpec] = "active_viewport",
-    return_mode: Union[str, CaptureReturnMode] = CaptureReturnMode.ARTIFACT_ONLY,
-    unchanged_if_hash: Optional[str] = None,
-    artifact_uri: Optional[str] = None,
-) -> Dict[str, Any]:
+    target: str | CaptureTargetSpec = "active_viewport",
+    return_mode: str | CaptureReturnMode = CaptureReturnMode.ARTIFACT_ONLY,
+    unchanged_if_hash: str | None = None,
+    artifact_uri: str | None = None,
+) -> dict[str, Any]:
     """Build a deterministic capture response without duplicating pixels.
 
     ``artifact_only`` is the compatibility-safe default.  Inline image data
@@ -140,7 +134,7 @@ def build_capture_response(
     target_spec = _target_spec(target)
     payload = bytes(data)
     sha256 = _digest(payload)
-    metadata: Dict[str, Any] = {
+    metadata: dict[str, Any] = {
         "dimensions": [int(width), int(height)],
         "bytes": len(payload),
         "sha256": sha256,
@@ -151,7 +145,7 @@ def build_capture_response(
     if target_spec.crop_rect is not None:
         metadata["crop"] = list(target_spec.crop_rect)
 
-    result: Dict[str, Any] = {"metadata": metadata}
+    result: dict[str, Any] = {"metadata": metadata}
     if mode in (CaptureReturnMode.ARTIFACT_ONLY, CaptureReturnMode.BOTH):
         uri = artifact_uri or f"artefact://sha256/{sha256}"
         if not isinstance(uri, str) or not uri.strip():
@@ -170,7 +164,7 @@ def build_capture_response(
     return result
 
 
-def capture_response(frame: Any, **kwargs: Any) -> Dict[str, Any]:
+def capture_response(frame: Any, **kwargs: Any) -> dict[str, Any]:
     """Adapt a ``CaptureFrame``-like object to :func:`build_capture_response`."""
     return build_capture_response(
         frame.data,

@@ -19,14 +19,14 @@ Example::
 from __future__ import annotations
 
 import atexit
+from collections.abc import Mapping
+from collections.abc import Sequence
 import contextlib
 import os
 from pathlib import Path
 import subprocess
 import sys
 from typing import Any
-from typing import Mapping
-from typing import Sequence
 
 from meshy_dcc_core.constants import ENV_DAEMONIZED
 

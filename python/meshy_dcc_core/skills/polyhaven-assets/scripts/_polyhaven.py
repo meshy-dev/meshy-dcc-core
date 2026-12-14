@@ -9,6 +9,7 @@ refused call leaves no partial or new files behind.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import contextlib
 import hashlib
 import json
@@ -21,11 +22,6 @@ import stat
 import time
 from time import monotonic
 from typing import Any
-from typing import Dict
-from typing import Iterable
-from typing import List
-from typing import Optional
-from typing import Tuple
 import urllib.parse
 import urllib.request
 
@@ -100,7 +96,7 @@ def validate_asset_id(asset_id: Any) -> str:
     return asset_id
 
 
-def split_relative_name(relative_name: Any) -> Tuple[str, ...]:
+def split_relative_name(relative_name: Any) -> tuple[str, ...]:
     """Split a download name such as ``textures/a.jpg`` into checked path parts."""
     if not isinstance(relative_name, str) or not relative_name:
         raise RefusedRequest("File name must be a non-empty string")
@@ -167,7 +163,7 @@ def _open(url: str, allowed_hosts: Iterable[str], timeout: float):
     return response
 
 
-def _content_length(response) -> Optional[int]:
+def _content_length(response) -> int | None:
     value = response.headers.get("Content-Length")
     if value is None:
         return None
@@ -178,14 +174,14 @@ def _content_length(response) -> Optional[int]:
     return length if length >= 0 else None
 
 
-def _refuse_if_declared_too_large(response, limit: int, what: str) -> Optional[int]:
+def _refuse_if_declared_too_large(response, limit: int, what: str) -> int | None:
     expected = _content_length(response)
     if expected is not None and expected > limit:
         raise RefusedRequest(f"{what} is {expected} bytes, over the {limit}-byte limit")
     return expected
 
 
-def api(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
+def api(path: str, params: dict[str, Any] | None = None) -> Any:
     """GET a Poly Haven API path and return the decoded JSON."""
     url = BASE_URL + path
     if params:
@@ -211,15 +207,15 @@ def asset_files(asset_id: str) -> Any:
     return api("/files/" + urllib.parse.quote(validate_asset_id(asset_id), safe=""))
 
 
-def resolution_order(resolution: str) -> Tuple[int, str]:
+def resolution_order(resolution: str) -> tuple[int, str]:
     """Sort key that puts ``1k`` before ``2k`` before ``16k``."""
     match = re.match(r"\d+", resolution)
     return (int(match.group()) if match else 1 << 30, resolution)
 
 
-def downloadable_files(data: Any) -> Dict[str, List[str]]:
+def downloadable_files(data: Any) -> dict[str, list[str]]:
     """Map each ``file_type`` the download tool accepts to the resolutions offered for it."""
-    found: Dict[str, set] = {}
+    found: dict[str, set] = {}
     for key, by_resolution in data.items() if isinstance(data, dict) else ():
         for resolution, formats in by_resolution.items() if isinstance(by_resolution, dict) else ():
             if not isinstance(formats, dict):
@@ -276,7 +272,7 @@ class _DownloadDirectory:
     def __init__(self, path: Path, stack: contextlib.ExitStack) -> None:
         self.path = path
         self.identity = self._identity()
-        self.fd: Optional[int] = None
+        self.fd: int | None = None
         if {os.rename, os.stat, os.unlink} <= os.supports_dir_fd:
             # Keep a cleanup handle in case the verified directory is moved.
             self.fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -285,7 +281,7 @@ class _DownloadDirectory:
             if (opened.st_dev, opened.st_ino) != self.identity:
                 raise RefusedRequest("Download directory changed during validation")
 
-    def _identity(self) -> Tuple[int, int]:
+    def _identity(self) -> tuple[int, int]:
         info = self.path.lstat()
         if not stat.S_ISDIR(info.st_mode) or self.path.resolve(strict=True) != self.path:
             raise RefusedRequest("Download directory is no longer a canonical directory")
@@ -344,7 +340,7 @@ class DownloadBatch:
         self.output_dir = validate_output_dir(output_dir)
         self.overwrite = overwrite
         self._deadline = monotonic() + DOWNLOAD_TIMEOUT_SECS
-        self._entries: List[Tuple[str, Tuple[str, ...], Optional[int]]] = []
+        self._entries: list[tuple[str, tuple[str, ...], int | None]] = []
         self._names = set()
 
     def add(self, url: str, relative_name: str, declared_size: Any = None) -> None:
@@ -364,13 +360,13 @@ class DownloadBatch:
                 f"The files add up to {declared_total} bytes, over the {MAX_TOTAL_DOWNLOAD_BYTES}-byte limit per call"
             )
 
-    def run(self) -> Tuple[List[str], int]:
+    def run(self) -> tuple[list[str], int]:
         """Download every added file; return the final paths and the bytes written."""
-        created_dirs: Dict[Path, os.stat_result] = {}
-        staged: List[Tuple[Path, Path]] = []
-        backups: Dict[Path, Path] = {}
-        installing: List[Tuple[Path, Path]] = []
-        directories: Dict[Path, _DownloadDirectory] = {}
+        created_dirs: dict[Path, os.stat_result] = {}
+        staged: list[tuple[Path, Path]] = []
+        backups: dict[Path, Path] = {}
+        installing: list[tuple[Path, Path]] = []
+        directories: dict[Path, _DownloadDirectory] = {}
         handles = contextlib.ExitStack()
         try:
             _remaining_download_time(self._deadline)
@@ -442,7 +438,7 @@ class DownloadBatch:
         finally:
             handles.close()
 
-    def _prepare_output_dir(self, created_dirs: Dict[Path, os.stat_result]) -> Path:
+    def _prepare_output_dir(self, created_dirs: dict[Path, os.stat_result]) -> Path:
         path = self.output_dir
         if path.resolve() != path or path.is_symlink():
             raise RefusedRequest("output_dir changed before preparing the download")
@@ -460,7 +456,7 @@ class DownloadBatch:
             raise RefusedRequest("output_dir is not a directory")
         return path
 
-    def _target(self, base: Path, parts: Tuple[str, ...], created_dirs: Dict[Path, os.stat_result]) -> Path:
+    def _target(self, base: Path, parts: tuple[str, ...], created_dirs: dict[Path, os.stat_result]) -> Path:
         directory = base
         for part in parts[:-1]:
             directory = directory / part
@@ -508,7 +504,7 @@ def _sweep_stale_partials(target: Path) -> None:
 
 def _stream_to_partial(
     url: str, target: Path, limit: int, deadline: float, directory: _DownloadDirectory
-) -> Tuple[Path, int]:
+) -> tuple[Path, int]:
     """Stream ``url`` into a new ``.part`` file beside ``target``; return it and its size."""
     with _open(url, ALLOWED_DOWNLOAD_HOSTS, _remaining_download_time(deadline)) as response:
         _remaining_download_time(deadline)

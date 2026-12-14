@@ -43,12 +43,12 @@ Example:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 # Import built-in modules
 from dataclasses import dataclass
 from dataclasses import field
 from typing import Any
-from typing import Dict
-from typing import Mapping
 
 __all__ = ["SceneStats"]
 
@@ -84,9 +84,9 @@ class SceneStats:
     object_count: int
     vertex_count: int
     has_mesh: bool
-    extra: Dict[str, Any] = field(default_factory=dict)  # noqa: UP006 — typing.Dict for Python 3.7 (Maya 2022) compatibility
+    extra: dict[str, Any] = field(default_factory=dict)
 
-    def to_dict(self) -> Dict[str, Any]:  # noqa: UP006 — see above
+    def to_dict(self) -> dict[str, Any]:
         """Serialize this stats object to a plain dict.
 
         The return value is safe to nest inside a ``success_result``

@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 from typing import Any
-from typing import Dict
-from typing import List
 
 from _common import read_params
 from _common import success
@@ -14,13 +12,13 @@ _DEFAULT_RESOLUTION = [1920, 1080]
 _VIEWPORT_TARGETS = ("active_viewport", "viewport", "scene_viewer")
 
 
-def _plan(views: List[str], resolution: List[int]) -> List[Dict[str, Any]]:
+def _plan(views: list[str], resolution: list[int]) -> list[dict[str, Any]]:
     return [{"view": view, "target": "active_viewport", "resolution": resolution} for view in views]
 
 
-def _validate_captures(views: List[str], resolution: List[int], captures: Any) -> List[Dict[str, Any]]:
-    failures: List[Dict[str, Any]] = []
-    by_view: Dict[str, Any] = {}
+def _validate_captures(views: list[str], resolution: list[int], captures: Any) -> list[dict[str, Any]]:
+    failures: list[dict[str, Any]] = []
+    by_view: dict[str, Any] = {}
     for capture in captures or []:
         if not isinstance(capture, dict):
             continue
@@ -63,7 +61,7 @@ def capture_review_views(
     resolution: Any = None,
     views: Any = None,
     captures: Any = None,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Emit the deterministic review-view plan and validate captures against it."""
     resolved_resolution = list(resolution) if resolution else list(_DEFAULT_RESOLUTION)
     resolved_views = list(views) if views else list(_DEFAULT_VIEWS)
@@ -78,7 +76,7 @@ def capture_review_views(
     return success(message, plan=plan, passed=passed, failures=failures)
 
 
-def main(**params: Any) -> Dict[str, Any]:
+def main(**params: Any) -> dict[str, Any]:
     """Run the capture_review_views tool."""
     return capture_review_views(**params)
 

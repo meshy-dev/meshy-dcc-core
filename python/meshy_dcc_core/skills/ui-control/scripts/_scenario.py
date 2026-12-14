@@ -31,10 +31,6 @@ import os
 from pathlib import Path
 import tempfile
 from typing import Any
-from typing import Dict
-from typing import List
-from typing import Optional
-from typing import Tuple
 
 # Import local modules
 from meshy_dcc_core.adapter_contracts import UiActionKind
@@ -78,13 +74,13 @@ class ScenarioStep:
     """
 
     tool: str  # "snapshot", "find", "act", "wait_for"
-    params: Dict[str, Any] = dataclasses.field(default_factory=dict)
-    expect_success: Optional[bool] = None
-    expect_error_code: Optional[str] = None
-    expect_message_contains: Optional[str] = None
+    params: dict[str, Any] = dataclasses.field(default_factory=dict)
+    expect_success: bool | None = None
+    expect_error_code: str | None = None
+    expect_message_contains: str | None = None
     label: str = ""
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable representation."""
         return {
             "tool": self.tool,
@@ -96,7 +92,7 @@ class ScenarioStep:
         }
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> ScenarioStep:
+    def from_dict(cls, data: dict[str, Any]) -> ScenarioStep:
         """Create a ScenarioStep from a dictionary."""
         return cls(
             tool=data["tool"],
@@ -114,10 +110,10 @@ class ScenarioScript:
 
     name: str
     description: str = ""
-    steps: List[ScenarioStep] = dataclasses.field(default_factory=list)
-    metadata: Dict[str, Any] = dataclasses.field(default_factory=dict)
+    steps: list[ScenarioStep] = dataclasses.field(default_factory=list)
+    metadata: dict[str, Any] = dataclasses.field(default_factory=dict)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable representation."""
         return {
             "name": self.name,
@@ -131,7 +127,7 @@ class ScenarioScript:
         return json.dumps(self.to_dict(), indent=2, sort_keys=True)
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> ScenarioScript:
+    def from_dict(cls, data: dict[str, Any]) -> ScenarioScript:
         """Create a ScenarioScript from a dictionary."""
         return cls(
             name=data["name"],
@@ -163,7 +159,7 @@ class ScenarioRunner:
 
     """
 
-    def __init__(self, session_id: str, state_dir: Optional[Path] = None):
+    def __init__(self, session_id: str, state_dir: Path | None = None):
         self.session_id = session_id
         self._state_dir = state_dir or Path(tempfile.mkdtemp(prefix="meshy-dcc-scenario-"))
         self._state_dir.mkdir(parents=True, exist_ok=True)
@@ -184,13 +180,13 @@ class ScenarioRunner:
         else:
             os.environ["MESHY_DCC_UI_CONTROL_MOCK_STATE_DIR"] = self._orig_state_env
 
-    def _tool_params(self, params: Dict[str, Any]) -> Dict[str, Any]:
+    def _tool_params(self, params: dict[str, Any]) -> dict[str, Any]:
         """Merge session_id into tool parameters."""
         result = dict(params)
         result.setdefault("session_id", self.session_id)
         return result
 
-    def _dispatch(self, step: ScenarioStep) -> Dict[str, Any]:
+    def _dispatch(self, step: ScenarioStep) -> dict[str, Any]:
         """Execute a single tool step and return the result."""
         params = self._tool_params(step.params)
         tool = step.tool
@@ -205,7 +201,7 @@ class ScenarioRunner:
         else:
             raise ValueError(f"Unknown tool: {tool}")
 
-    def run(self, script: ScenarioScript) -> Dict[str, Any]:
+    def run(self, script: ScenarioScript) -> dict[str, Any]:
         """Execute all steps in *script* and return an aggregated result.
 
         Returns:
@@ -214,10 +210,10 @@ class ScenarioRunner:
             ``step_results`` (list of per-step dicts), and ``scenario`` (name).
 
         """
-        step_results: List[Dict[str, Any]] = []
+        step_results: list[dict[str, Any]] = []
         passed_count = 0
         for i, step in enumerate(script.steps):
-            step_result: Dict[str, Any] = {
+            step_result: dict[str, Any] = {
                 "index": i,
                 "label": step.label or f"step_{i}",
                 "tool": step.tool,
@@ -269,9 +265,9 @@ class ScenarioRunner:
 # ── Snapshot diff ───────────────────────────────────────────────────────────
 
 
-def _flatten_nodes(node: Dict[str, Any], path: str = "") -> Dict[str, Dict[str, Any]]:
+def _flatten_nodes(node: dict[str, Any], path: str = "") -> dict[str, dict[str, Any]]:
     """Flatten a UI tree node hierarchy into a dict keyed by node id."""
-    result: Dict[str, Dict[str, Any]] = {}
+    result: dict[str, dict[str, Any]] = {}
     node_path = f"{path}/{node['id']}" if path else node["id"]
     result[node_path] = {k: v for k, v in node.items() if k != "children"}
     for child in node.get("children", []) or []:
@@ -281,9 +277,9 @@ def _flatten_nodes(node: Dict[str, Any], path: str = "") -> Dict[str, Dict[str, 
 
 
 def diff_snapshots(
-    before: Dict[str, Any],
-    after: Dict[str, Any],
-) -> List[Dict[str, Any]]:
+    before: dict[str, Any],
+    after: dict[str, Any],
+) -> list[dict[str, Any]]:
     """Compare two UI snapshot dicts and return a list of detected changes.
 
     Each diff entry describes a changed, added, or removed control property.
@@ -297,7 +293,7 @@ def diff_snapshots(
         ``control_id``, ``field``, ``before``, ``after``, ``change_type``.
 
     """
-    diffs: List[Dict[str, Any]] = []
+    diffs: list[dict[str, Any]] = []
     before_nodes = _flatten_nodes(before.get("root", {}))
     after_nodes = _flatten_nodes(after.get("root", {}))
 
@@ -373,10 +369,10 @@ class ReplayTrace:
 
     trace_id: str
     session_id: str
-    steps: List[Dict[str, Any]] = dataclasses.field(default_factory=list)
-    metadata: Dict[str, Any] = dataclasses.field(default_factory=dict)
+    steps: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    metadata: dict[str, Any] = dataclasses.field(default_factory=dict)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "trace_id": self.trace_id,
             "session_id": self.session_id,
@@ -384,7 +380,7 @@ class ReplayTrace:
             "metadata": self.metadata,
         }
 
-    def to_json(self, path: Optional[Path] = None) -> str:
+    def to_json(self, path: Path | None = None) -> str:
         """Serialize to JSON string, optionally writing to *path*."""
         json_str = json.dumps(self.to_dict(), indent=2, sort_keys=True)
         if path is not None:
@@ -392,7 +388,7 @@ class ReplayTrace:
         return json_str
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> ReplayTrace:
+    def from_dict(cls, data: dict[str, Any]) -> ReplayTrace:
         return cls(
             trace_id=data["trace_id"],
             session_id=data.get("session_id", ""),
@@ -425,16 +421,16 @@ class ActionRecorder:
     :class:`ActionReplayer`.
     """
 
-    def __init__(self, session_id: str, state_dir: Optional[Path] = None):
+    def __init__(self, session_id: str, state_dir: Path | None = None):
         self.session_id = session_id
         self._state_dir = state_dir or Path(tempfile.mkdtemp(prefix="meshy-dcc-recorder-"))
         self._state_dir.mkdir(parents=True, exist_ok=True)
         self._orig_state_env = os.environ.get("MESHY_DCC_UI_CONTROL_MOCK_STATE_DIR")
         os.environ["MESHY_DCC_UI_CONTROL_MOCK_STATE_DIR"] = str(self._state_dir)
-        self._steps: List[Dict[str, Any]] = []
+        self._steps: list[dict[str, Any]] = []
         self._step_counter = 0
 
-    def _record(self, tool: str, params: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
+    def _record(self, tool: str, params: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
         self._step_counter += 1
         step_entry = {
             "index": self._step_counter,
@@ -451,22 +447,22 @@ class ActionRecorder:
         self._steps.append(step_entry)
         return result
 
-    def snapshot(self, **params: Any) -> Dict[str, Any]:
+    def snapshot(self, **params: Any) -> dict[str, Any]:
         params.setdefault("session_id", self.session_id)
         result = _backend.snapshot_tool(params)
         return self._record("snapshot", params, result)
 
-    def find(self, **params: Any) -> Dict[str, Any]:
+    def find(self, **params: Any) -> dict[str, Any]:
         params.setdefault("session_id", self.session_id)
         result = _backend.find_tool(params)
         return self._record("find", params, result)
 
-    def act(self, **params: Any) -> Dict[str, Any]:
+    def act(self, **params: Any) -> dict[str, Any]:
         params.setdefault("session_id", self.session_id)
         result = _backend.act_tool(params)
         return self._record("act", params, result)
 
-    def wait_for(self, **params: Any) -> Dict[str, Any]:
+    def wait_for(self, **params: Any) -> dict[str, Any]:
         params.setdefault("session_id", self.session_id)
         result = _backend.wait_for_tool(params)
         return self._record("wait_for", params, result)
@@ -501,7 +497,7 @@ class ActionReplayer:
         assert result["passed"]
     """
 
-    def __init__(self, state_dir: Optional[Path] = None):
+    def __init__(self, state_dir: Path | None = None):
         self._state_dir = state_dir or Path(tempfile.mkdtemp(prefix="meshy-dcc-replayer-"))
         self._state_dir.mkdir(parents=True, exist_ok=True)
         self._orig_state_env = os.environ.get("MESHY_DCC_UI_CONTROL_MOCK_STATE_DIR")
@@ -513,7 +509,7 @@ class ActionReplayer:
         else:
             os.environ["MESHY_DCC_UI_CONTROL_MOCK_STATE_DIR"] = self._orig_state_env
 
-    def _dispatch(self, tool: str, params: Dict[str, Any]) -> Dict[str, Any]:
+    def _dispatch(self, tool: str, params: dict[str, Any]) -> dict[str, Any]:
         if tool == "snapshot":
             return _backend.snapshot_tool(params)
         elif tool == "find":
@@ -525,7 +521,7 @@ class ActionReplayer:
         else:
             raise ValueError(f"Unknown tool: {tool}")
 
-    def replay(self, trace: ReplayTrace) -> Dict[str, Any]:
+    def replay(self, trace: ReplayTrace) -> dict[str, Any]:
         """Replay a trace and return an aggregated result.
 
         Returns:
@@ -533,10 +529,10 @@ class ActionReplayer:
             ``failed_count``, ``step_results``.
 
         """
-        step_results: List[Dict[str, Any]] = []
+        step_results: list[dict[str, Any]] = []
         passed_count = 0
         for step in trace.steps:
-            sr: Dict[str, Any] = {
+            sr: dict[str, Any] = {
                 "index": step["index"],
                 "tool": step["tool"],
                 "passed": True,
@@ -577,7 +573,7 @@ class ActionReplayer:
 
 
 # All policy boolean flags defined on UiControlPolicy
-POLICY_BOOLEAN_FLAGS: List[str] = [
+POLICY_BOOLEAN_FLAGS: list[str] = [
     "allow_snapshot",
     "allow_find",
     "allow_mutating_actions",
@@ -604,7 +600,7 @@ def _default_policy() -> UiControlPolicy:
     )
 
 
-def check_policy_flag_coverage() -> Dict[str, bool]:
+def check_policy_flag_coverage() -> dict[str, bool]:
     """Verify every UiControlPolicy flag is covered.
 
     Returns a dict mapping each boolean flag name to True (covered).
@@ -612,13 +608,13 @@ def check_policy_flag_coverage() -> Dict[str, bool]:
     return {flag: True for flag in POLICY_BOOLEAN_FLAGS}
 
 
-def build_policy_test_cases() -> List[Tuple[str, Dict[str, Any], str, str, Dict[str, Any]]]:
+def build_policy_test_cases() -> list[tuple[str, dict[str, Any], str, str, dict[str, Any]]]:
     """Build a parametrized test matrix for policy enforcement.
 
     Each entry is a tuple of (flag_name, policy_overrides, tool, action, extra_params).
     The test should verify that when the flag is disabled, the tool call is denied.
     """
-    cases: List[Tuple[str, Dict[str, Any], str, str, Dict[str, Any]]] = []
+    cases: list[tuple[str, dict[str, Any], str, str, dict[str, Any]]] = []
 
     # allow_snapshot → snapshot is denied
     cases.append(
@@ -734,7 +730,7 @@ def build_policy_test_cases() -> List[Tuple[str, Dict[str, Any], str, str, Dict[
 # ── Built-in scenarios ──────────────────────────────────────────────────────
 
 
-def builtin_scenarios() -> Dict[str, ScenarioScript]:
+def builtin_scenarios() -> dict[str, ScenarioScript]:
     """Return the four built-in scenario scripts.
 
     Returns a dict mapping scenario name to :class:`ScenarioScript`:

@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 from typing import Any
-from typing import Dict
-from typing import List
-from typing import Optional
 
 from meshy_dcc_core.cua_cli import CuaCliBridge
 from meshy_dcc_core.cua_cli import CuaCliError
@@ -22,22 +19,22 @@ class UiControlHostClient:
         session_id: str,
         task_grant_id: str,
         dcc_type: str,
-        process_id: Optional[int],
-        window_handle: Optional[int],
+        process_id: int | None,
+        window_handle: int | None,
         allow_raw_input: bool,
         allow_menu_invoke: bool,
-        window_title: Optional[str] = None,
-        bridge: Optional[CuaCliBridge] = None,
+        window_title: str | None = None,
+        bridge: CuaCliBridge | None = None,
     ) -> None:
         self.session_id = session_id
         self.task_grant_id = task_grant_id
         self._bridge = bridge or CuaCliBridge()
         capabilities = getattr(getattr(self._bridge, "contract", None), "capabilities", ())
         self._supports_native_menu_path = "native_menu_path" in capabilities
-        self._window_capability: Optional[str] = None
-        self._target: Dict[str, Any] = {}
-        self._latest_observation_id: Optional[str] = None
-        self._latest_accessibility_state_id: Optional[str] = None
+        self._window_capability: str | None = None
+        self._target: dict[str, Any] = {}
+        self._latest_observation_id: str | None = None
+        self._latest_accessibility_state_id: str | None = None
         try:
             grant = {
                 "task_grant_id": task_grant_id,
@@ -67,11 +64,11 @@ class UiControlHostClient:
         self._target = dict(opened.get("target") or {})
 
     @property
-    def target(self) -> Dict[str, Any]:
+    def target(self) -> dict[str, Any]:
         """Return the Host-validated exact target."""
         return dict(self._target)
 
-    def snapshot(self, *, max_depth: int, max_nodes: int) -> Dict[str, Any]:
+    def snapshot(self, *, max_depth: int, max_nodes: int) -> dict[str, Any]:
         """Capture one Host-owned shared-memory PNG and accessibility state."""
         response = self._snapshot_call("snapshot", max_depth=max_depth, max_nodes=max_nodes)
         image = response.get("image")
@@ -88,15 +85,15 @@ class UiControlHostClient:
         response["image_bytes"] = pixels
         return response
 
-    def accessibility_snapshot(self, *, max_depth: int, max_nodes: int) -> Dict[str, Any]:
+    def accessibility_snapshot(self, *, max_depth: int, max_nodes: int) -> dict[str, Any]:
         """Refresh accessibility state without capturing pixels."""
         return self._snapshot_call("accessibility_snapshot", max_depth=max_depth, max_nodes=max_nodes)
 
-    def window_state(self) -> Dict[str, Any]:
+    def window_state(self) -> dict[str, Any]:
         """Read exact target state."""
         return self._call("get_window_state", self._authority(), "window_state")
 
-    def change_window_state(self, operation: str) -> Dict[str, Any]:
+    def change_window_state(self, operation: str) -> dict[str, Any]:
         """Activate or explicitly restore the exact target through CUA."""
         host_operation = "restore_activate" if operation == "restore" else operation
         if host_operation not in {"activate", "restore_activate"}:
@@ -113,7 +110,7 @@ class UiControlHostClient:
         finally:
             self._invalidate_observation()
 
-    def invoke_menu(self, menu_path: List[str]) -> Dict[str, Any]:
+    def invoke_menu(self, menu_path: list[str]) -> dict[str, Any]:
         """Invoke one exact native menu path without pixel or mnemonic fallback."""
         if not self._supports_native_menu_path:
             raise UiControlHostError(
@@ -133,7 +130,7 @@ class UiControlHostClient:
         finally:
             self._invalidate_observation()
 
-    def recording_start(self, *, output_dir: str, record_video: bool) -> Dict[str, Any]:
+    def recording_start(self, *, output_dir: str, record_video: bool) -> dict[str, Any]:
         """Start CUA trajectory recording for this exact session."""
         response = self._call(
             "recording_start",
@@ -145,17 +142,17 @@ class UiControlHostClient:
         )
         return self._tool_result(response, "recording_start")
 
-    def recording_stop(self) -> Dict[str, Any]:
+    def recording_stop(self) -> dict[str, Any]:
         """Finalize the active CUA trajectory recording."""
         response = self._call("recording_stop", self._authority(), "recording_stopped")
         return self._tool_result(response, "recording_stop")
 
-    def recording_state(self) -> Dict[str, Any]:
+    def recording_state(self) -> dict[str, Any]:
         """Read the active CUA trajectory recording state."""
         response = self._call("recording_state", self._authority(), "recording_state")
         return self._tool_result(response, "recording_state")
 
-    def execute(self, action: Dict[str, Any]) -> Dict[str, Any]:
+    def execute(self, action: dict[str, Any]) -> dict[str, Any]:
         """Execute one action against the latest Host observation fences."""
         if not self._latest_observation_id or not self._latest_accessibility_state_id:
             raise UiControlHostError("stale_observation", "Take a fresh ui_control snapshot before acting.")
@@ -182,7 +179,7 @@ class UiControlHostClient:
         self._call("resume_session", self._authority(), "session_resumed")
         self._invalidate_observation()
 
-    def stop(self) -> Dict[str, Any]:
+    def stop(self) -> dict[str, Any]:
         """Stop this session and release its bridge connection."""
         if self._window_capability is None:
             return {"type": "session_stopped", "session_id": self.session_id, "cleanup_pending": False}
@@ -198,7 +195,7 @@ class UiControlHostClient:
             self._bridge.close()
         return response
 
-    def _snapshot_call(self, method: str, *, max_depth: int, max_nodes: int) -> Dict[str, Any]:
+    def _snapshot_call(self, method: str, *, max_depth: int, max_nodes: int) -> dict[str, Any]:
         response = self._call(
             method,
             {**self._authority(), "max_depth": max_depth, "max_nodes": max_nodes},
@@ -212,7 +209,7 @@ class UiControlHostClient:
         response["focus_runtime_id"] = focus_runtime_id
         return response
 
-    def _authority(self) -> Dict[str, Any]:
+    def _authority(self) -> dict[str, Any]:
         if self._window_capability is None:
             raise UiControlHostError("backend_unavailable", "The dcc-cua session is closed.")
         return {
@@ -225,7 +222,7 @@ class UiControlHostClient:
         self._latest_observation_id = None
         self._latest_accessibility_state_id = None
 
-    def _call(self, method: str, params: Dict[str, Any], expected_type: str) -> Dict[str, Any]:
+    def _call(self, method: str, params: dict[str, Any], expected_type: str) -> dict[str, Any]:
         response = self._bridge.call(method, params)
         if response.get("type") != expected_type:
             raise UiControlHostError(
@@ -235,14 +232,14 @@ class UiControlHostClient:
         return response
 
     @staticmethod
-    def _tool_result(response: Dict[str, Any], method: str) -> Dict[str, Any]:
+    def _tool_result(response: dict[str, Any], method: str) -> dict[str, Any]:
         result = response.get("result")
         if not isinstance(result, dict):
             raise UiControlHostError("protocol_mismatch", f"dcc-cua returned no result for {method!r}.")
         return result
 
 
-def _legacy_accessibility_tree(raw: Any) -> tuple[Dict[str, Any], str]:
+def _legacy_accessibility_tree(raw: Any) -> tuple[dict[str, Any], str]:
     """Convert CUA's compact depth-first element list for Core's existing finder."""
     if not isinstance(raw, dict) or not isinstance(raw.get("elements"), list):
         raise UiControlHostError("protocol_mismatch", "dcc-cua returned invalid accessibility data.")

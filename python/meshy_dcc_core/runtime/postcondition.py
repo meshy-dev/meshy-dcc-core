@@ -44,6 +44,8 @@ visible in-band so callers stop trusting unconfirmed successes.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from collections.abc import Sequence
 from collections.abc import Sequence as _AbcSequence
 from dataclasses import dataclass
 import functools
@@ -52,8 +54,6 @@ import math
 import re
 from typing import Any
 from typing import Callable
-from typing import Mapping
-from typing import Sequence
 from typing import Union
 
 from meshy_dcc_core.errors import MeshyDccError

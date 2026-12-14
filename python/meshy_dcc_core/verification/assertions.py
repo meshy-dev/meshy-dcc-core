@@ -29,11 +29,11 @@ Everything is pure Python and Python 3.7 compatible.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
 from typing import Any
-from typing import Mapping
 
 from meshy_dcc_core.verification.schemas import SchemaValidationError
 from meshy_dcc_core.verification.schemas import validate_state_export

@@ -33,8 +33,6 @@ from dataclasses import dataclass
 from dataclasses import field
 import math
 from typing import Any
-from typing import Dict
-from typing import List
 
 __all__ = [
     "SceneSpecFailure",
@@ -53,9 +51,9 @@ class SceneSpecFailure:
 
     check: str
     message: str
-    detail: Dict[str, Any] = field(default_factory=dict)
+    detail: dict[str, Any] = field(default_factory=dict)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Return a JSON-safe dict form."""
         return {"check": self.check, "message": self.message, "detail": dict(self.detail)}
 
@@ -65,10 +63,10 @@ class SceneSpecResult:
     """Aggregate verdict of a scene-vs-spec validation."""
 
     passed: bool
-    checks: List[Dict[str, Any]]
-    failures: List[SceneSpecFailure]
+    checks: list[dict[str, Any]]
+    failures: list[SceneSpecFailure]
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Return a JSON-safe dict form."""
         return {
             "passed": self.passed,
@@ -77,7 +75,7 @@ class SceneSpecResult:
         }
 
 
-def _as_list(value: Any) -> List[Any]:
+def _as_list(value: Any) -> list[Any]:
     if value is None:
         return []
     if isinstance(value, (list, tuple)):
@@ -85,12 +83,12 @@ def _as_list(value: Any) -> List[Any]:
     return [value]
 
 
-def _mesh_names(scene: Dict[str, Any]) -> List[str]:
+def _mesh_names(scene: dict[str, Any]) -> list[str]:
     return [str(mesh.get("name", "")) for mesh in _as_list(scene.get("meshes")) if isinstance(mesh, dict)]
 
 
-def _check_parts(scene: Dict[str, Any], spec: Dict[str, Any]) -> List[SceneSpecFailure]:
-    failures: List[SceneSpecFailure] = []
+def _check_parts(scene: dict[str, Any], spec: dict[str, Any]) -> list[SceneSpecFailure]:
+    failures: list[SceneSpecFailure] = []
     required = _as_list(spec.get("required_parts"))
     present = {str(part) for part in _as_list(scene.get("parts"))}
     for part in required:
@@ -99,8 +97,8 @@ def _check_parts(scene: Dict[str, Any], spec: Dict[str, Any]) -> List[SceneSpecF
     return failures
 
 
-def _check_hierarchy(scene: Dict[str, Any], spec: Dict[str, Any]) -> List[SceneSpecFailure]:
-    failures: List[SceneSpecFailure] = []
+def _check_hierarchy(scene: dict[str, Any], spec: dict[str, Any]) -> list[SceneSpecFailure]:
+    failures: list[SceneSpecFailure] = []
     required = _as_list(spec.get("required_hierarchy"))
     present = {str(path) for path in _as_list(scene.get("hierarchy"))}
     for path in required:
@@ -109,8 +107,8 @@ def _check_hierarchy(scene: Dict[str, Any], spec: Dict[str, Any]) -> List[SceneS
     return failures
 
 
-def _check_materials(scene: Dict[str, Any], spec: Dict[str, Any]) -> List[SceneSpecFailure]:
-    failures: List[SceneSpecFailure] = []
+def _check_materials(scene: dict[str, Any], spec: dict[str, Any]) -> list[SceneSpecFailure]:
+    failures: list[SceneSpecFailure] = []
     required = {str(material) for material in _as_list(spec.get("required_materials"))}
     meshes = [mesh for mesh in _as_list(scene.get("meshes")) if isinstance(mesh, dict)]
     for mesh in meshes:
@@ -129,14 +127,14 @@ def _check_materials(scene: Dict[str, Any], spec: Dict[str, Any]) -> List[SceneS
     return failures
 
 
-def _check_uv_coverage(scene: Dict[str, Any], spec: Dict[str, Any]) -> List[SceneSpecFailure]:
-    failures: List[SceneSpecFailure] = []
+def _check_uv_coverage(scene: dict[str, Any], spec: dict[str, Any]) -> list[SceneSpecFailure]:
+    failures: list[SceneSpecFailure] = []
     min_coverage = float(spec.get("min_uv_coverage", _DEFAULT_MIN_UV_COVERAGE))
     meshes = [mesh for mesh in _as_list(scene.get("meshes")) if isinstance(mesh, dict)]
     if not meshes:
         return failures
     covered = 0
-    missing: List[str] = []
+    missing: list[str] = []
     for mesh in meshes:
         name = str(mesh.get("name", "<unnamed>"))
         try:
@@ -165,8 +163,8 @@ def _check_uv_coverage(scene: Dict[str, Any], spec: Dict[str, Any]) -> List[Scen
     return failures
 
 
-def _check_non_manifold(scene: Dict[str, Any], spec: Dict[str, Any]) -> List[SceneSpecFailure]:
-    failures: List[SceneSpecFailure] = []
+def _check_non_manifold(scene: dict[str, Any], spec: dict[str, Any]) -> list[SceneSpecFailure]:
+    failures: list[SceneSpecFailure] = []
     if spec.get("allow_non_manifold", False):
         return failures
     for mesh in _as_list(scene.get("meshes")):
@@ -183,8 +181,8 @@ def _check_non_manifold(scene: Dict[str, Any], spec: Dict[str, Any]) -> List[Sce
     return failures
 
 
-def _check_euler(scene: Dict[str, Any], spec: Dict[str, Any]) -> List[SceneSpecFailure]:
-    failures: List[SceneSpecFailure] = []
+def _check_euler(scene: dict[str, Any], spec: dict[str, Any]) -> list[SceneSpecFailure]:
+    failures: list[SceneSpecFailure] = []
     max_abs = float(spec.get("euler_max_abs_degrees", 360.0))
     objects = [obj for obj in _as_list(scene.get("objects")) if isinstance(obj, dict)]
     for obj in objects:
@@ -221,7 +219,7 @@ _CHECKERS = {
 }
 
 
-def validate_scene_vs_spec(scene: Dict[str, Any], spec: Dict[str, Any]) -> SceneSpecResult:
+def validate_scene_vs_spec(scene: dict[str, Any], spec: dict[str, Any]) -> SceneSpecResult:
     """Validate a normalised scene export against a written spec.
 
     The scene dict is the adapter's state export::
@@ -259,8 +257,8 @@ def validate_scene_vs_spec(scene: Dict[str, Any], spec: Dict[str, Any]) -> Scene
     if not isinstance(spec, dict):
         raise TypeError("spec must be a mapping")
 
-    failures: List[SceneSpecFailure] = []
-    checks: List[Dict[str, Any]] = []
+    failures: list[SceneSpecFailure] = []
+    checks: list[dict[str, Any]] = []
     for name, checker in _CHECKERS.items():
         check_failures = checker(scene, spec)
         checks.append({"check": name, "passed": not check_failures})

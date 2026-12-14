@@ -105,12 +105,15 @@ def test_missing_host_is_an_error(baseline):
     assert any("host is required" in e for e in errors)
 
 
-def test_core_repository_declares_both_tiers():
-    """The real pyproject in this repo must declare its alignment."""
+def test_core_repository_declares_vfx_tier(baseline):
+    """The real pyproject in this repo must declare its alignment and pass."""
     pyproject = load_pyproject(REPO_ROOT / "pyproject.toml")
     decl = pyproject["tool"]["meshy-dcc"]["vfx-platform"]
-    assert set(decl["year"]) == {"CY2026", "py37"}
+    assert decl["year"] == ["CY2026"]
     assert decl["host"] == "core"
+    errors, warnings = evaluate(pyproject, baseline)
+    assert errors == []
+    assert warnings == []
 
 
 # -- python 3.7 floor policy ------------------------------------------------

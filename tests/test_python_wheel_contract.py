@@ -42,7 +42,7 @@ def _write_wheel(
     pure: bool,
     with_core: bool,
     version: str = "1.0.0",
-    requires_python: str = ">=3.7",
+    requires_python: str = ">=3.9",
     tags: list[str] | None = None,
     distribution: str = "meshy-dcc-core",
     extension_module: str = "meshy_dcc_core/_core",
@@ -98,12 +98,6 @@ def _write_wheel(
             archive.writestr(f"{extension_module}.pyd", b"native")
         for member in extra_members or []:
             archive.writestr(member, b"injected")
-
-
-def test_native_py37_wheel_requires_cp37_tag_and_core(tmp_path: Path) -> None:
-    wheel = tmp_path / "meshy_dcc_core-1.0.0-cp37-cp37m-win_amd64.whl"
-    _write_wheel(wheel, pure=False, with_core=True)
-    assert validate_wheel(wheel, "native_py37", "windows-x86_64", load_contract(_REPO_ROOT)) == []
 
 
 def test_core_wheel_rejects_legacy_app_ui_skill_with_new_python_contracts(tmp_path: Path) -> None:
@@ -171,13 +165,6 @@ def test_core_wheel_rejects_missing_frozen_v1_artifact(tmp_path: Path) -> None:
     assert any(f"missing required resource '{member}'" in error for error in errors)
 
 
-def test_lite_py37_wheel_rejects_compiled_core(tmp_path: Path) -> None:
-    wheel = tmp_path / "meshy_dcc_core-1.0.0-py3-none-any.whl"
-    _write_wheel(wheel, pure=True, with_core=True)
-    errors = validate_wheel(wheel, "lite_py37", "any", load_contract(_REPO_ROOT))
-    assert any("Root-Is-Purelib" not in error and "compiled" in error for error in errors)
-
-
 def test_wheel_rejects_requires_python_drift(tmp_path: Path) -> None:
     wheel = tmp_path / "meshy_dcc_core-1.0.0-cp38-abi3-win_amd64.whl"
     _write_wheel(wheel, pure=False, with_core=True, requires_python=">=3.8")
@@ -188,8 +175,6 @@ def test_wheel_rejects_requires_python_drift(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "profile,filename,platform,pure,with_core",
     [
-        ("native_py37", "meshy_dcc_core-1.0.0-cp37-cp37m-win_amd64.whl", "windows-x86_64", False, True),
-        ("lite_py37", "meshy_dcc_core-1.0.0-py3-none-any.whl", "any", True, False),
         ("abi3", "meshy_dcc_core-1.0.0-cp38-abi3-win_amd64.whl", "windows-x86_64", False, True),
     ],
 )
@@ -246,10 +231,10 @@ def test_core_wheel_allows_explicit_test_only_typing_extensions(tmp_path: Path) 
     ],
 )
 def test_wheel_gates_reject_normalized_typing_extensions_payloads(tmp_path: Path, member: str) -> None:
-    wheel = tmp_path / "meshy_dcc_core-1.0.0-py3-none-any.whl"
-    _write_wheel(wheel, pure=True, with_core=False, extra_members=[member])
+    wheel = tmp_path / "meshy_dcc_core-1.0.0-cp38-abi3-win_amd64.whl"
+    _write_wheel(wheel, pure=False, with_core=True, extra_members=[member])
 
-    errors = validate_wheel(wheel, "lite_py37", "any", load_contract(_REPO_ROOT))
+    errors = validate_wheel(wheel, "abi3", "windows-x86_64", load_contract(_REPO_ROOT))
     assert any("typing_extensions payload" in error for error in errors)
 
     with pytest.raises(RuntimeError, match="typing_extensions payload"):
@@ -258,10 +243,10 @@ def test_wheel_gates_reject_normalized_typing_extensions_payloads(tmp_path: Path
 
 @pytest.mark.parametrize("member", ["../typing_extensions.py", "/typing_extensions.py", "C:\\typing_extensions.py"])
 def test_wheel_gates_reject_unsafe_archive_member_paths(tmp_path: Path, member: str) -> None:
-    wheel = tmp_path / "meshy_dcc_core-1.0.0-py3-none-any.whl"
-    _write_wheel(wheel, pure=True, with_core=False, extra_members=[member])
+    wheel = tmp_path / "meshy_dcc_core-1.0.0-cp38-abi3-win_amd64.whl"
+    _write_wheel(wheel, pure=False, with_core=True, extra_members=[member])
 
-    errors = validate_wheel(wheel, "lite_py37", "any", load_contract(_REPO_ROOT))
+    errors = validate_wheel(wheel, "abi3", "windows-x86_64", load_contract(_REPO_ROOT))
     assert any("unsafe archive member" in error for error in errors)
 
     with pytest.raises(RuntimeError, match="unsafe archive member"):
@@ -278,10 +263,10 @@ def test_wheel_gates_reject_unsafe_archive_member_paths(tmp_path: Path, member: 
     ],
 )
 def test_wheel_gates_reject_portable_typing_extensions_aliases(tmp_path: Path, member: str) -> None:
-    wheel = tmp_path / "meshy_dcc_core-1.0.0-py3-none-any.whl"
-    _write_wheel(wheel, pure=True, with_core=False, extra_members=[member])
+    wheel = tmp_path / "meshy_dcc_core-1.0.0-cp38-abi3-win_amd64.whl"
+    _write_wheel(wheel, pure=False, with_core=True, extra_members=[member])
 
-    errors = validate_wheel(wheel, "lite_py37", "any", load_contract(_REPO_ROOT))
+    errors = validate_wheel(wheel, "abi3", "windows-x86_64", load_contract(_REPO_ROOT))
     assert any("typing_extensions payload" in error for error in errors)
 
     with pytest.raises(RuntimeError, match="typing_extensions payload"):
@@ -298,10 +283,10 @@ def test_wheel_gates_reject_portable_typing_extensions_aliases(tmp_path: Path, m
     ],
 )
 def test_wheel_gates_reject_windows_unsafe_aliases(tmp_path: Path, member: str) -> None:
-    wheel = tmp_path / "meshy_dcc_core-1.0.0-py3-none-any.whl"
-    _write_wheel(wheel, pure=True, with_core=False, extra_members=[member])
+    wheel = tmp_path / "meshy_dcc_core-1.0.0-cp38-abi3-win_amd64.whl"
+    _write_wheel(wheel, pure=False, with_core=True, extra_members=[member])
 
-    errors = validate_wheel(wheel, "lite_py37", "any", load_contract(_REPO_ROOT))
+    errors = validate_wheel(wheel, "abi3", "windows-x86_64", load_contract(_REPO_ROOT))
     assert any("unsafe archive member" in error for error in errors)
 
     with pytest.raises(RuntimeError, match="unsafe archive member"):
@@ -316,15 +301,15 @@ def test_wheel_gates_reject_windows_unsafe_aliases(tmp_path: Path, member: str) 
     ],
 )
 def test_wheel_gates_reject_duplicate_portable_member_paths(tmp_path: Path, members: list[str]) -> None:
-    wheel = tmp_path / "meshy_dcc_core-1.0.0-py3-none-any.whl"
+    wheel = tmp_path / "meshy_dcc_core-1.0.0-cp38-abi3-win_amd64.whl"
     _write_wheel(
         wheel,
-        pure=True,
-        with_core=False,
+        pure=False,
+        with_core=True,
         extra_members=members,
     )
 
-    errors = validate_wheel(wheel, "lite_py37", "any", load_contract(_REPO_ROOT))
+    errors = validate_wheel(wheel, "abi3", "windows-x86_64", load_contract(_REPO_ROOT))
     assert any("duplicate" in error.lower() for error in errors)
 
     with pytest.raises(RuntimeError, match="duplicate"):
@@ -332,13 +317,13 @@ def test_wheel_gates_reject_duplicate_portable_member_paths(tmp_path: Path, memb
 
 
 def test_wheel_gates_reject_symlink_members(tmp_path: Path) -> None:
-    wheel = tmp_path / "meshy_dcc_core-1.0.0-py3-none-any.whl"
+    wheel = tmp_path / "meshy_dcc_core-1.0.0-cp38-abi3-win_amd64.whl"
     link = zipfile.ZipInfo("meshy_dcc_core/link.py")
     link.create_system = 3
     link.external_attr = (stat.S_IFLNK | 0o777) << 16
-    _write_wheel(wheel, pure=True, with_core=False, extra_members=[link])
+    _write_wheel(wheel, pure=False, with_core=True, extra_members=[link])
 
-    errors = validate_wheel(wheel, "lite_py37", "any", load_contract(_REPO_ROOT))
+    errors = validate_wheel(wheel, "abi3", "windows-x86_64", load_contract(_REPO_ROOT))
     assert any("symlink" in error.lower() for error in errors)
 
     with pytest.raises(RuntimeError, match="symlink"):
@@ -352,83 +337,10 @@ def test_zero_backport_smoke_fails_closed_for_ambiguous_extra_marker() -> None:
 
 
 def test_wheel_rejects_internal_tag_drift(tmp_path: Path) -> None:
-    wheel = tmp_path / "meshy_dcc_core-1.0.0-cp37-cp37m-win_amd64.whl"
-    _write_wheel(wheel, pure=False, with_core=True, tags=["cp38-abi3-win_amd64"])
-    errors = validate_wheel(wheel, "native_py37", "windows-x86_64", load_contract(_REPO_ROOT))
+    wheel = tmp_path / "meshy_dcc_core-1.0.0-cp38-abi3-win_amd64.whl"
+    _write_wheel(wheel, pure=False, with_core=True, tags=["cp37-cp37m-win_amd64"])
+    errors = validate_wheel(wheel, "abi3", "windows-x86_64", load_contract(_REPO_ROOT))
     assert any("WHEEL metadata tags" in error for error in errors)
-
-
-def test_manylinux_compressed_filename_tags_expand_to_wheel_metadata(tmp_path: Path) -> None:
-    wheel = tmp_path / ("meshy_dcc_core-1.0.0-cp37-cp37m-manylinux_2_17_x86_64.manylinux2014_x86_64.whl")
-    _write_wheel(wheel, pure=False, with_core=True)
-    assert validate_wheel(wheel, "native_py37", "linux-x86_64", load_contract(_REPO_ROOT)) == []
-
-
-def test_core_native_py37_rejects_manylinux_2_28(tmp_path: Path) -> None:
-    wheel = tmp_path / "meshy_dcc_core-1.0.0-cp37-cp37m-manylinux_2_28_x86_64.whl"
-    _write_wheel(wheel, pure=False, with_core=True)
-    errors = validate_wheel(wheel, "native_py37", "linux-x86_64", load_contract(_REPO_ROOT))
-    assert any("manylinux_2_28_x86_64" in error and "not allowed" in error for error in errors)
-
-
-def test_semantic_native_py37_has_an_explicit_manylinux_2_28_profile(tmp_path: Path) -> None:
-    wheel = tmp_path / "meshy_dcc_core_semantic-1.0.0-cp37-cp37m-manylinux_2_28_x86_64.whl"
-    _write_wheel(
-        wheel,
-        pure=False,
-        with_core=True,
-        distribution="meshy-dcc-core-semantic",
-        extension_module="meshy_dcc_core_semantic/_native",
-    )
-    contract = load_contract(_REPO_ROOT)
-    assert validate_wheel(wheel, "semantic_native_py37", "linux-x86_64", contract) == []
-
-    legacy = tmp_path / "meshy_dcc_core_semantic-1.0.0-cp37-cp37m-manylinux_2_17_x86_64.whl"
-    _write_wheel(
-        legacy,
-        pure=False,
-        with_core=True,
-        distribution="meshy-dcc-core-semantic",
-        extension_module="meshy_dcc_core_semantic/_native",
-    )
-    errors = validate_wheel(legacy, "semantic_native_py37", "linux-x86_64", contract)
-    assert any("manylinux_2_17_x86_64" in error and "not allowed" in error for error in errors)
-
-
-def test_semantic_native_py37_accepts_windows_x86_64(tmp_path: Path) -> None:
-    wheel = tmp_path / "meshy_dcc_core_semantic-1.0.0-cp37-cp37m-win_amd64.whl"
-    _write_wheel(
-        wheel,
-        pure=False,
-        with_core=True,
-        distribution="meshy-dcc-core-semantic",
-        extension_module="meshy_dcc_core_semantic/_native",
-    )
-    assert validate_wheel(wheel, "semantic_native_py37", "windows-x86_64", load_contract(_REPO_ROOT)) == []
-
-
-@pytest.mark.parametrize(
-    ("platform", "platform_tag"),
-    [
-        ("linux-x86_64", "manylinux_2_28_x86_64"),
-        ("windows-x86_64", "win_amd64"),
-        ("macos-native", "macosx_11_0_arm64"),
-    ],
-)
-def test_semantic_abi3_contract_covers_every_release_platform(
-    tmp_path: Path,
-    platform: str,
-    platform_tag: str,
-) -> None:
-    wheel = tmp_path / f"meshy_dcc_core_semantic-1.0.0-cp38-abi3-{platform_tag}.whl"
-    _write_wheel(
-        wheel,
-        pure=False,
-        with_core=True,
-        distribution="meshy-dcc-core-semantic",
-        extension_module="meshy_dcc_core_semantic/_native",
-    )
-    assert validate_wheel(wheel, "semantic_abi3", platform, load_contract(_REPO_ROOT)) == []
 
 
 def test_abi3_accepts_historical_compressed_linux_tags(tmp_path: Path) -> None:
@@ -467,24 +379,20 @@ def test_abi3_accepts_native_macos_runner_tags(tmp_path: Path, platform_tag: str
 
 
 def test_wheel_profile_rejects_an_undeclared_platform(tmp_path: Path) -> None:
-    wheel = tmp_path / "meshy_dcc_core-1.0.0-cp37-cp37m-macosx_10_9_x86_64.whl"
+    wheel = tmp_path / "meshy_dcc_core-1.0.0-cp38-abi3-macosx_10_9_x86_64.whl"
     _write_wheel(wheel, pure=False, with_core=True)
-    errors = validate_wheel(wheel, "native_py37", "macos-x86_64", load_contract(_REPO_ROOT))
-    assert errors == ["profile 'native_py37' does not support platform 'macos-x86_64'"]
+    errors = validate_wheel(wheel, "abi3", "macos-x86_64", load_contract(_REPO_ROOT))
+    assert errors == ["profile 'abi3' does not support platform 'macos-x86_64'"]
 
 
-def test_cli_accepts_explicit_lite_and_abi3_platforms(tmp_path: Path) -> None:
-    lite = tmp_path / "meshy_dcc_core-1.0.0-py3-none-any.whl"
-    _write_wheel(lite, pure=True, with_core=False)
-    assert main(["--profile", "lite_py37", "--platform", "any", str(lite)]) == 0
-
+def test_cli_accepts_explicit_abi3_platform(tmp_path: Path) -> None:
     abi3 = tmp_path / "meshy_dcc_core-1.0.0-cp38-abi3-win_amd64.whl"
     _write_wheel(abi3, pure=False, with_core=True)
     assert main(["--profile", "abi3", "--platform", "windows-x86_64", str(abi3)]) == 0
 
 
 def test_cli_requires_explicit_platform_for_every_profile(tmp_path: Path) -> None:
-    wheel = tmp_path / "meshy_dcc_core-1.0.0-cp37-cp37m-win_amd64.whl"
+    wheel = tmp_path / "meshy_dcc_core-1.0.0-cp38-abi3-win_amd64.whl"
     _write_wheel(wheel, pure=False, with_core=True)
     with pytest.raises(SystemExit, match="2"):
-        main(["--profile", "native_py37", str(wheel)])
+        main(["--profile", "abi3", str(wheel)])

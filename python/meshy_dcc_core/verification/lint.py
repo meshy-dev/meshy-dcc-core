@@ -25,11 +25,11 @@ domain match so that ``set_transform`` and ``get_transform`` pair on
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from collections.abc import Sequence
 from dataclasses import dataclass
 import re
 from typing import Any
-from typing import Mapping
-from typing import Sequence
 
 _CODE_UNPAIRED_WRITE_VERB = "unpaired_write_verb"
 

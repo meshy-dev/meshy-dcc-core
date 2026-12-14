@@ -48,6 +48,7 @@ Usage in a skill script::
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import contextlib
 import logging
 import os
@@ -57,7 +58,6 @@ import tempfile
 import threading
 import time
 from typing import Any
-from typing import Mapping
 
 from meshy_dcc_core import json_dumps
 from meshy_dcc_core import json_loads

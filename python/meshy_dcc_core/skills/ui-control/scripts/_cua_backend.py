@@ -11,9 +11,6 @@ import threading
 import time
 from typing import Any
 from typing import Callable
-from typing import Dict
-from typing import Optional
-from typing import Tuple
 
 from meshy_dcc_core.adapter_contracts import UiActionKind
 from meshy_dcc_core.adapter_contracts import UiActionRequest
@@ -55,11 +52,11 @@ _safe_session_id = _SUPPORT._safe_session_id
 _session_lock = _SUPPORT._session_lock
 _raw_input_enabled = _SUPPORT._raw_input_enabled
 
-_CLIENTS: Dict[str, Dict[str, Any]] = {}
+_CLIENTS: dict[str, dict[str, Any]] = {}
 _STOP_EVENT = threading.Event()
 _CLIENTS_LOCK = threading.RLock()
 _ACTIVE_CALLS: set[str] = set()
-_IDLE_REAPER: Optional[threading.Thread] = None
+_IDLE_REAPER: threading.Thread | None = None
 _IDLE_LEASE_SECONDS = max(
     1.0,
     float(os.environ.get("MESHY_DCC_UI_CONTROL_IDLE_LEASE_SECONDS", "300")),
@@ -93,8 +90,8 @@ _WINDOW_STATE_OPERATIONS = {
 }
 
 
-def _serialize_session_call(func: Callable[..., Dict[str, Any]]) -> Callable[..., Dict[str, Any]]:
-    def wrapped(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def _serialize_session_call(func: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
+    def wrapped(params: dict[str, Any] | None = None) -> dict[str, Any]:
         raw = dict(params or {})
         session_id = _safe_session_id(raw.get("session_id"))
         _prune_idle_clients(time.monotonic())
@@ -163,7 +160,7 @@ def _reap_idle_clients() -> None:
                 return
 
 
-def _scope_error(scope: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _scope_error(scope: dict[str, Any]) -> dict[str, Any] | None:
     if scope.get("invalid_reason"):
         return skill_error(str(scope["invalid_reason"]), UiErrorCode.INVALID_TARGET)
     if not _scope_is_trusted_native_target(scope):
@@ -178,7 +175,7 @@ def _scope_error(scope: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _client_spec(session_id: str, params: Dict[str, Any], policy: UiControlPolicy) -> Dict[str, Any]:
+def _client_spec(session_id: str, params: dict[str, Any], policy: UiControlPolicy) -> dict[str, Any]:
     scope = _scope_from_params(params, policy)
     failure = _scope_error(scope)
     if failure is not None:
@@ -210,7 +207,7 @@ def _client_spec(session_id: str, params: Dict[str, Any], policy: UiControlPolic
     }
 
 
-def _client_for(session_id: str, params: Dict[str, Any], policy: UiControlPolicy) -> Tuple[Any, Dict[str, Any]]:
+def _client_for(session_id: str, params: dict[str, Any], policy: UiControlPolicy) -> tuple[Any, dict[str, Any]]:
     spec = _client_spec(session_id, params, policy)
     identity = tuple(
         spec[key]
@@ -255,8 +252,8 @@ def _client_for(session_id: str, params: Dict[str, Any], policy: UiControlPolicy
 
 
 def _client_for_existing_session_or_scope(
-    session_id: str, params: Dict[str, Any], policy: UiControlPolicy
-) -> Tuple[Any, Dict[str, Any]]:
+    session_id: str, params: dict[str, Any], policy: UiControlPolicy
+) -> tuple[Any, dict[str, Any]]:
     """Reuse an already-authorized session before resolving mutable window state."""
     with _CLIENTS_LOCK:
         entry = _CLIENTS.get(session_id)
@@ -265,7 +262,7 @@ def _client_for_existing_session_or_scope(
     return _client_for(session_id, params, policy)
 
 
-def _host_error(exc: Exception) -> Dict[str, Any]:
+def _host_error(exc: Exception) -> dict[str, Any]:
     message = str(exc)
     code = str(getattr(exc, "code", None) or UiErrorCode.BACKEND_UNAVAILABLE)
     mapping = {
@@ -278,7 +275,7 @@ def _host_error(exc: Exception) -> Dict[str, Any]:
         "stale_observation": UiErrorCode.STALE_OBSERVATION,
     }
     mapped_code = mapping.get(code, code)
-    recovery: Dict[str, Any] = {}
+    recovery: dict[str, Any] = {}
     if mapped_code == UiErrorCode.INVALID_TARGET and "protected system ui" in message.lower():
         recovery = {
             "prompt": (
@@ -321,8 +318,8 @@ def _host_error(exc: Exception) -> Dict[str, Any]:
 def _capture_snapshot(
     session_id: str,
     policy: UiControlPolicy,
-    params: Dict[str, Any],
-) -> Dict[str, Any]:
+    params: dict[str, Any],
+) -> dict[str, Any]:
     try:
         client, entry = _client_for(session_id, params, policy)
         if params.get("resume_computer_use"):
@@ -377,8 +374,8 @@ def _capture_snapshot(
 def _capture_accessibility_snapshot(
     session_id: str,
     policy: UiControlPolicy,
-    params: Dict[str, Any],
-) -> Dict[str, Any]:
+    params: dict[str, Any],
+) -> dict[str, Any]:
     try:
         client, entry = _client_for(session_id, params, policy)
         max_depth = max(1, min(12, int(os.environ.get("MESHY_DCC_CUA_MAX_DEPTH", "5"))))
@@ -419,7 +416,7 @@ def _capture_accessibility_snapshot(
     }
 
 
-def _state_delta_event(raw: Dict[str, Any], state_id: str) -> Optional[Dict[str, Any]]:
+def _state_delta_event(raw: dict[str, Any], state_id: str) -> dict[str, Any] | None:
     delta = raw.get("state_delta")
     if not isinstance(delta, dict):
         return None
@@ -430,7 +427,7 @@ def _state_delta_event(raw: Dict[str, Any], state_id: str) -> Optional[Dict[str,
 
 
 @_serialize_session_call
-def snapshot_tool(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def snapshot_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
     params = dict(params or {})
     session_id = _safe_session_id(params.get("session_id"))
     policy = _policy_from_params(params)
@@ -471,7 +468,7 @@ def snapshot_tool(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
 
 
 @_serialize_session_call
-def recording_start_tool(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def recording_start_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
     """Start CUA trajectory recording for the exact target session."""
     params = dict(params or {})
     allowed = {
@@ -527,7 +524,7 @@ def recording_start_tool(params: Optional[Dict[str, Any]] = None) -> Dict[str, A
 
 
 @_serialize_session_call
-def recording_stop_tool(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def recording_stop_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
     """Finalize CUA trajectory recording for the exact target session."""
     params = dict(params or {})
     session_id = _safe_session_id(params.get("session_id"))
@@ -554,7 +551,7 @@ def recording_stop_tool(params: Optional[Dict[str, Any]] = None) -> Dict[str, An
 
 
 @_serialize_session_call
-def recording_state_tool(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def recording_state_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
     """Read CUA trajectory recording state for the exact target session."""
     params = dict(params or {})
     session_id = _safe_session_id(params.get("session_id"))
@@ -576,7 +573,7 @@ def recording_state_tool(params: Optional[Dict[str, Any]] = None) -> Dict[str, A
 
 
 @_serialize_session_call
-def find_tool(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def find_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
     params = dict(params or {})
     session_id = _safe_session_id(params.get("session_id"))
     policy = _policy_from_params(params)
@@ -606,16 +603,16 @@ def find_tool(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     )
 
 
-def _intent(params: Dict[str, Any]) -> str:
+def _intent(params: dict[str, Any]) -> str:
     requested = str(params.get("intent") or "ordinary_edit").strip().lower()
     return requested if requested in _INTENTS else "ordinary_edit"
 
 
 def _action_payload(
-    params: Dict[str, Any],
+    params: dict[str, Any],
     native: bool,
-    control: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    control: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     action = str(params.get("action") or "")
     payload = {
         "action": "click" if action == UiActionKind.RAW_COORDINATE_CLICK else action,
@@ -648,12 +645,12 @@ def _action_payload(
 def _audit_record(
     action: str,
     success: bool,
-    control: Optional[Dict[str, Any]],
+    control: dict[str, Any] | None,
     session_id: str,
     policy: UiControlPolicy,
-    error_code: Optional[str],
+    error_code: str | None,
     message: str,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     redacted = ["text"] if action in {UiActionKind.SET_TEXT, UiActionKind.TYPE} else []
     return UiControlAuditRecord(
         action_kind=action,
@@ -671,7 +668,7 @@ def _audit_record(
 
 
 @_serialize_session_call
-def act_tool(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def act_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
     params = dict(params or {})
     session_id = _safe_session_id(params.get("session_id"))
     policy = _policy_from_params(params)
@@ -834,7 +831,7 @@ def act_tool(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     )
 
 
-def stop_computer_use_tool(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def stop_computer_use_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
     """Stop one host-owned window session and invalidate every capability."""
     params = dict(params or {})
     session_id = _safe_session_id(params.get("session_id"))
@@ -870,7 +867,7 @@ def stop_computer_use_tool(params: Optional[Dict[str, Any]] = None) -> Dict[str,
 
 
 @_serialize_session_call
-def wait_for_tool(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def wait_for_tool(params: dict[str, Any] | None = None) -> dict[str, Any]:
     params = dict(params or {})
     session_id = _safe_session_id(params.get("session_id"))
     policy = _policy_from_params(params)

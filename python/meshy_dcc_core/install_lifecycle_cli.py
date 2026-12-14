@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterable
 import json
 from pathlib import Path
 from typing import Any
-from typing import Dict
-from typing import Iterable
-from typing import Optional
 
 from meshy_dcc_core.install_lifecycle import ROLE_PER_DCC_SIDECAR
 from meshy_dcc_core.install_lifecycle import build_sidecar_command
@@ -26,7 +24,7 @@ from meshy_dcc_core.install_lifecycle import wait_for_sidecar_ready
 DEFAULT_SIDECAR_LIVENESS_CHECK_SECS = 1.0
 
 
-def _failed(reason: str, message: str, path: Optional[Path]) -> Dict[str, Any]:
+def _failed(reason: str, message: str, path: Path | None) -> dict[str, Any]:
     return {
         "success": False,
         "status": "failed",
@@ -37,12 +35,12 @@ def _failed(reason: str, message: str, path: Optional[Path]) -> Dict[str, Any]:
     }
 
 
-def _print_json(value: Dict[str, Any]) -> int:
+def _print_json(value: dict[str, Any]) -> int:
     print(json.dumps(value, indent=2, sort_keys=True))
     return 0 if value.get("success") else 1
 
 
-def _parse_target_versions(values: Optional[Iterable[str]]) -> Dict[str, str]:
+def _parse_target_versions(values: Iterable[str] | None) -> dict[str, str]:
     result = {}
     for value in values or []:
         if "=" not in value:
@@ -52,7 +50,7 @@ def _parse_target_versions(values: Optional[Iterable[str]]) -> Dict[str, str]:
     return result
 
 
-def main(argv: Optional[Iterable[str]] = None) -> int:
+def main(argv: Iterable[str] | None = None) -> int:
     """Run the ``meshy-dcc-install-lifecycle`` command."""
     parser = argparse.ArgumentParser(description="Import-light Meshy DCC install lifecycle helpers.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -278,7 +276,7 @@ def _add_sidecar_probe_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--probe-timeout-secs", type=float, default=3.0)
 
 
-def _sidecar_launch_kwargs(args: argparse.Namespace) -> Dict[str, Any]:
+def _sidecar_launch_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     return {
         "dcc_type": args.dcc_type,
         "host_rpc": args.host_rpc,
@@ -302,7 +300,7 @@ def _sidecar_launch_kwargs(args: argparse.Namespace) -> Dict[str, Any]:
     }
 
 
-def _parse_probe_args(value: Optional[str]) -> Optional[Dict[str, Any]]:
+def _parse_probe_args(value: str | None) -> dict[str, Any] | None:
     if not value:
         return None
     probe_arguments = json.loads(value)

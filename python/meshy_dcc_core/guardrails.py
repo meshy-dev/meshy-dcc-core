@@ -7,12 +7,12 @@ running a single generated script.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 from typing import Callable
-from typing import Iterable
-from typing import Mapping
 
 from meshy_dcc_core.errors import MeshyDccError
 

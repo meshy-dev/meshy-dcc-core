@@ -5,9 +5,7 @@ from __future__ import annotations
 import logging
 import sys
 import types
-from typing import List
 from typing import Optional
-from typing import Tuple
 
 import pytest
 
@@ -20,7 +18,7 @@ from meshy_dcc_core.metadata_registration import register_metadata_driven_tools
 
 class _Registry:
     def __init__(self) -> None:
-        self.names: List[str] = []
+        self.names: list[str] = []
 
     def register(self, **kwargs: object) -> None:
         self.names.append(str(kwargs["name"]))
@@ -29,8 +27,8 @@ class _Registry:
 class _Server:
     def __init__(self) -> None:
         self.registry = _Registry()
-        self.handlers: List[str] = []
-        self.calls: List[Tuple[str, List[object], str]] = []
+        self.handlers: list[str] = []
+        self.calls: list[tuple[str, list[object], str]] = []
 
     def register_handler(self, name: str, _handler: object) -> None:
         self.handlers.append(name)
@@ -39,13 +37,13 @@ class _Server:
 def test_register_metadata_driven_tools_scans_once_and_runs_callbacks() -> None:
     server = _Server()
     skill = object()
-    scan_calls: List[Tuple[Optional[List[str]], str]] = []
+    scan_calls: list[tuple[list[str] | None, str]] = []
 
-    def scan(*, extra_paths: Optional[List[str]], dcc_name: str):
+    def scan(*, extra_paths: list[str] | None, dcc_name: str):
         scan_calls.append((extra_paths, dcc_name))
         return [skill], ["bad-skill"]
 
-    def register_alpha(target: _Server, *, skills: List[object], dcc_name: str) -> None:
+    def register_alpha(target: _Server, *, skills: list[object], dcc_name: str) -> None:
         target.calls.append(("alpha", skills, dcc_name))
 
     report = register_metadata_driven_tools(
@@ -73,7 +71,7 @@ def test_register_metadata_driven_tools_uses_supplied_skills_without_scanning() 
     def fail_scan(**_kwargs: object):
         raise AssertionError("scan should not be called")
 
-    def register_beta(target: _Server, *, skills: List[object], dcc_name: str) -> None:
+    def register_beta(target: _Server, *, skills: list[object], dcc_name: str) -> None:
         target.calls.append(("beta", skills, dcc_name))
 
     report = register_metadata_driven_tools(
@@ -94,10 +92,10 @@ def test_register_metadata_driven_tools_records_import_and_runtime_failures(capl
     caplog.set_level(logging.WARNING)
     server = _Server()
 
-    def explode(_server: _Server, *, skills: List[object], dcc_name: str) -> None:
+    def explode(_server: _Server, *, skills: list[object], dcc_name: str) -> None:
         raise RuntimeError(f"boom {dcc_name} {len(skills)}")
 
-    def ok(target: _Server, *, skills: List[object], dcc_name: str) -> None:
+    def ok(target: _Server, *, skills: list[object], dcc_name: str) -> None:
         target.calls.append(("ok", skills, dcc_name))
 
     report = register_metadata_driven_tools(
@@ -126,7 +124,7 @@ def test_default_metadata_extensions_register_builtin_tools(monkeypatch: pytest.
     recipes = types.ModuleType("meshy_dcc_core.recipes")
     refs = types.ModuleType("meshy_dcc_core.skill_reference_docs")
 
-    def register_recipes_tools(target: _Server, *, skills: List[object], dcc_name: str) -> None:
+    def register_recipes_tools(target: _Server, *, skills: list[object], dcc_name: str) -> None:
         target.calls.append(("recipes", skills, dcc_name))
         target.register_handler("recipes__list", object())
         target.register_handler("recipes__get", object())
@@ -134,7 +132,7 @@ def test_default_metadata_extensions_register_builtin_tools(monkeypatch: pytest.
         target.register_handler("recipes__validate", object())
         target.register_handler("recipes__apply", object())
 
-    def register_skill_reference_docs_tools(target: _Server, *, skills: List[object], dcc_name: str) -> None:
+    def register_skill_reference_docs_tools(target: _Server, *, skills: list[object], dcc_name: str) -> None:
         target.calls.append(("skill-reference-docs", skills, dcc_name))
         target.register_handler("skill_refs__list", object())
         target.register_handler("skill_refs__read", object())

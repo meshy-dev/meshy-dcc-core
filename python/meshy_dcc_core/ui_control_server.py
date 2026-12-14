@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 import json
 import os
 from pathlib import Path
 import signal
 import sys
 import threading
-from typing import Optional
-from typing import Sequence
 
 from meshy_dcc_core import HostExecutionBridge
 from meshy_dcc_core import McpHttpConfig
@@ -27,7 +26,7 @@ from meshy_dcc_core.cua_cli import inspect_cua_contract
 from meshy_dcc_core.cua_cli import resolve_cua_command
 
 
-def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run ui-control with a persistent in-process executor.",
     )
@@ -84,7 +83,7 @@ def _shutdown(bridge, handle) -> None:
             bridge.clear_script_packages()
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     """Run until SIGINT or SIGTERM requests an orderly shutdown."""
     args = _parse_args(argv)
     skill_root = args.skill_root.resolve()

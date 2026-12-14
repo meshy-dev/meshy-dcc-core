@@ -24,6 +24,8 @@ default backend lands later.
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Iterable
+from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field
 from enum import Enum
@@ -34,8 +36,6 @@ from threading import RLock
 import time
 from typing import Any
 from typing import Callable
-from typing import Iterable
-from typing import Mapping
 
 from meshy_dcc_core._typing import Protocol
 

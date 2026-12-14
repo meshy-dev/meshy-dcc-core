@@ -12,15 +12,11 @@ Deployment trade-off:
 * :class:`HashedEmbedder` (default) — zero deps, deterministic, ~5 µs/document
   at ``dim=256``. Recall improves measurably over BM25 on natural-language
   queries that share sub-token structure with the indexed corpus.
-* :class:`OnnxEmbedder` (optional, via ``[semantic]`` extra) — three-tier
-  backend with the same wire shape: prefers the Rust-native
-  ``meshy-dcc-core-semantic`` companion wheel (`fastembed-rs
-  <https://github.com/Anush008/fastembed-rs>`_, releases the GIL during
-  inference), falls back to the pure-Python ``fastembed`` package, and
-  finally raises :class:`EmbedderError`. Both tiers default to
-  ``BAAI/bge-small-en-v1.5`` (384-dim, ~25 MB). Model and cache directory
-  override via ``MESHY_DCC_EMBED_MODEL`` / ``MESHY_DCC_EMBED_MODEL_DIR`` env
-  vars so studios can pre-place the model on a shared mount.
+* :class:`OnnxEmbedder` (optional, via ``[semantic]`` extra) — backed by the
+  ``fastembed`` Python package, raising :class:`EmbedderError` when absent.
+  Defaults to ``BAAI/bge-small-en-v1.5`` (384-dim, ~25 MB). Model and cache
+  directory override via ``MESHY_DCC_EMBED_MODEL`` / ``MESHY_DCC_EMBED_MODEL_DIR``
+  env vars so studios can pre-place the model on a shared mount.
 
 Both implement the :class:`Embedder` Protocol; the future ``RemoteEmbedder``
 (HTTP service for studio-wide embedding) will plug in via the same Protocol
@@ -38,6 +34,8 @@ from __future__ import annotations
 
 from array import array
 import base64
+from collections.abc import Iterable
+from collections.abc import Mapping
 from dataclasses import dataclass
 import hashlib
 import json
@@ -49,8 +47,6 @@ import re
 import sys
 import threading
 from typing import Any
-from typing import Iterable
-from typing import Mapping
 
 from meshy_dcc_core._typing import Protocol
 from meshy_dcc_core._typing import runtime_checkable
@@ -197,44 +193,11 @@ class HashedEmbedder:
         return [self.embed(t) for t in texts]
 
 
-class _NativeBackendAdapter:
-    """Adapter making ``NativeEmbedder`` look like ``fastembed.TextEmbedding``.
-
-    The Rust binding exposes ``embed(text) -> List[float]`` plus
-    ``embed_batch(List[str]) -> List[List[float]]``; the existing
-    ``OnnxEmbedder`` wrapper expects an iterable-of-vectors shape (which
-    is what fastembed's Python ``TextEmbedding.embed`` returns). This thin
-    adapter bridges the two so the surrounding L2 normalisation, dim
-    probe, and empty-input short-circuit logic stays unchanged.
-    """
-
-    def __init__(self, native_embedder: object) -> None:
-        self._native = native_embedder
-
-    def embed(self, texts, *_, **__):
-        return iter(self._native.embed_batch(list(texts)))
-
-
 class OnnxEmbedder:
-    """ONNX-backed dense embedder with a three-tier backend fallback.
+    """ONNX-backed dense embedder using ``fastembed``.
 
-    Requires the ``[semantic]`` extra for either tier 1 or tier 2.
-
-    Backend resolution order (first one that loads wins):
-
-    1. ``meshy_dcc_core_semantic.native.NativeEmbedder`` — Rust-native via
-       `fastembed-rs <https://github.com/Anush008/fastembed-rs>`_, shipped
-       in the ``meshy-dcc-core-semantic`` companion wheel that
-       ``pip install 'meshy-dcc-core[semantic]'`` pulls in. Fastest and the
-       preferred path.
-    2. ``fastembed.TextEmbedding`` — pure-Python `fastembed
-       <https://github.com/qdrant/fastembed>`_ package. Slower cold start
-       but works on platforms the Rust wheel does not cover.
-    3. Neither installed → :class:`EmbedderError` with the install hint.
-
-    Both backends use the same ``BAAI/bge-small-en-v1.5`` default model
-    (384-dim, ~25 MB quantised) and the same on-disk cache, so swapping
-    between them is observationally identical apart from latency.
+    Requires the ``[semantic]`` extra (``pip install 'meshy-dcc-core[semantic]'``).
+    Uses ``BAAI/bge-small-en-v1.5`` by default (384-dim, ~25 MB quantised).
 
     Configuration is precedence-ordered:
 
@@ -265,8 +228,7 @@ class OnnxEmbedder:
     _INSTALL_HINT = "OnnxEmbedder requires the 'semantic' extra. Install with: pip install 'meshy-dcc-core[semantic]'"
 
     #: Stable backend tag set by :meth:`_load_backend`. Useful for
-    #: diagnostics (``"native"`` / ``"python-fastembed"``) without
-    #: leaking the underlying type.
+    #: diagnostics (``"python-fastembed"``) without leaking the underlying type.
     _backend_name: str = "unknown"
 
     def __init__(
@@ -299,35 +261,12 @@ class OnnxEmbedder:
         return resolved_name, resolved_cache
 
     def _load_backend(self, model_name: str, cache_dir: str | None) -> object:
-        """Three-tier backend resolution: native → python-fastembed → error.
+        """Load the ``fastembed`` backend or raise :class:`EmbedderError`.
 
-        Sets :attr:`_backend_name` to ``"native"`` or ``"python-fastembed"``
-        depending on which path won. Subclasses may override this to inject
-        a fake backend for tests without taking on the ``[semantic]`` extra.
+        Sets :attr:`_backend_name` to ``"python-fastembed"``. Subclasses may
+        override this to inject a fake backend for tests without taking on
+        the ``[semantic]`` extra.
         """
-        # Tier 1: Rust-native via the meshy-dcc-core-semantic companion wheel.
-        try:
-            from meshy_dcc_core_semantic import native as _native
-        except ImportError:
-            _native = None
-        if _native is not None:
-            try:
-                backend = _native.NativeEmbedder(model_name=model_name, cache_dir=cache_dir)
-            except Exception as exc:
-                # If the native backend simply doesn't know this model id, fall
-                # through to the Python backend — fastembed's Python catalogue is
-                # larger than our curated Rust registry. Any other error (model
-                # download failure, file system, etc.) is fatal: surfacing it
-                # tells operators the Rust path is genuinely broken.
-                if "unknown embedding model" not in str(exc):
-                    raise EmbedderError(
-                        f"meshy-dcc-core-semantic native backend failed for {model_name!r}: {exc}"
-                    ) from exc
-            else:
-                self._backend_name = "native"
-                return _NativeBackendAdapter(backend)
-
-        # Tier 2: pure-Python fastembed.
         try:
             from fastembed import TextEmbedding
         except ImportError as exc:
@@ -361,12 +300,11 @@ class OnnxEmbedder:
 
     @property
     def backend_name(self) -> str:
-        """Stable tag for which tier of :meth:`_load_backend` won.
+        """Stable tag for which backend :meth:`_load_backend` loaded.
 
-        Either ``"native"`` (Rust companion wheel), ``"python-fastembed"``
-        (pure-Python backend), or ``"unknown"`` (caller-supplied custom
-        backend). Useful for diagnostics and tests; never decide product
-        behaviour on this — the wire shape is identical across backends.
+        Either ``"python-fastembed"`` or ``"unknown"`` (caller-supplied
+        custom backend). Useful for diagnostics and tests; never decide
+        product behaviour on this — the wire shape is identical.
         """
         return self._backend_name
 

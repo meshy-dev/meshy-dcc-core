@@ -5,8 +5,6 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 from pathlib import Path
-from typing import List
-from typing import Optional
 
 from meshy_dcc_core.skill import skill_entry
 from meshy_dcc_core.skill import skill_success
@@ -75,17 +73,17 @@ def get_preset(**kwargs) -> dict:
 @skill_entry
 def recommend_hdr_preset(
     asset_type: str,
-    hdri_id: Optional[str] = None,
-    rotation_degrees: Optional[float] = None,
-    exposure_ev: Optional[float] = None,
-    white_balance_kelvin: Optional[int] = None,
-    ground_shadow_enabled: Optional[bool] = None,
-    ground_albedo_linear: Optional[List[float]] = None,
-    ground_roughness: Optional[float] = None,
-    gray_linear_reflectance: Optional[float] = None,
-    white_linear_reflectance: Optional[float] = None,
-    chrome_base_color_linear: Optional[float] = None,
-    chrome_roughness: Optional[float] = None,
+    hdri_id: str | None = None,
+    rotation_degrees: float | None = None,
+    exposure_ev: float | None = None,
+    white_balance_kelvin: int | None = None,
+    ground_shadow_enabled: bool | None = None,
+    ground_albedo_linear: list[float] | None = None,
+    ground_roughness: float | None = None,
+    gray_linear_reflectance: float | None = None,
+    white_linear_reflectance: float | None = None,
+    chrome_base_color_linear: float | None = None,
+    chrome_roughness: float | None = None,
     **kwargs,
 ) -> dict:
     """Recommend a neutral PBR HDR profile, with explicit typed overrides."""
