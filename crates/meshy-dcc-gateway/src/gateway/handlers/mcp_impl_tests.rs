@@ -826,6 +826,7 @@ async fn mcp_audit_deeply_redacts_ui_text_and_credentials_without_metadata() {
     assert!(input.contains("[REDACTED_SENSITIVE_INPUT]"));
 }
 
+#[cfg(feature = "admin")]
 #[tokio::test]
 async fn initialize_client_info_flows_to_mcp_call_admin_stats() {
     let trace_log = Arc::new(crate::gateway::admin::TraceLog::new(10));

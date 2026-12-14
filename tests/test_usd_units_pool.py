@@ -20,9 +20,19 @@ import pytest
 
 import meshy_dcc_core
 
+_SKIP_USD = pytest.mark.skipif(
+    getattr(meshy_dcc_core, "UsdStage", None) is None,
+    reason="Built without the `usd` Cargo feature",
+)
+_SKIP_SHM = pytest.mark.skipif(
+    getattr(meshy_dcc_core, "PyBufferPool", None) is None,
+    reason="Built without the `shm` Cargo feature",
+)
+
 # ── mpu_to_units ─────────────────────────────────────────────────────────────
 
 
+@_SKIP_USD
 class TestUnitsToMpu:
     """units_to_mpu: convert common unit strings to metersPerUnit float."""
 
@@ -58,6 +68,7 @@ class TestUnitsToMpu:
             assert meshy_dcc_core.units_to_mpu(unit) > 0.0
 
 
+@_SKIP_USD
 class TestMpuToUnits:
     """mpu_to_units: convert metersPerUnit float back to a unit string."""
 
@@ -91,6 +102,7 @@ class TestMpuToUnits:
 # ── PyBufferPool — available() dynamic behaviour ───────────────────────────
 
 
+@_SKIP_SHM
 class TestPyBufferPoolAvailable:
     def test_initial_available_equals_capacity(self) -> None:
         pool = meshy_dcc_core.PyBufferPool(capacity=4, buffer_size=256)
@@ -139,6 +151,7 @@ class TestPyBufferPoolAvailable:
 # ── UsdStage deep API ──────────────────────────────────────────────────────
 
 
+@_SKIP_USD
 class TestUsdStageTimeCodes:
     def test_start_time_code_defaults_none(self) -> None:
         stage = meshy_dcc_core.UsdStage("tc_test")
@@ -172,6 +185,7 @@ class TestUsdStageTimeCodes:
         assert stage.start_time_code is None
 
 
+@_SKIP_USD
 class TestUsdStageDefaultPrim:
     def test_default_prim_defaults_none(self) -> None:
         stage = meshy_dcc_core.UsdStage("dp_test")
@@ -189,6 +203,7 @@ class TestUsdStageDefaultPrim:
             stage.default_prim = "/World"  # type: ignore[misc]
 
 
+@_SKIP_USD
 class TestUsdStageMetrics:
     def test_metrics_returns_dict(self) -> None:
         stage = meshy_dcc_core.UsdStage("metrics_test")
@@ -211,6 +226,7 @@ class TestUsdStageMetrics:
         assert isinstance(m, dict)
 
 
+@_SKIP_USD
 class TestUsdStageFromJson:
     def test_from_json_roundtrip_name(self) -> None:
         stage = meshy_dcc_core.UsdStage("json_test")
@@ -260,6 +276,7 @@ class TestUsdStageFromJson:
         assert isinstance(parsed, dict)
 
 
+@_SKIP_USD
 class TestUsdStageExportUsda:
     def test_export_usda_is_string(self) -> None:
         stage = meshy_dcc_core.UsdStage("usda_test")
@@ -281,6 +298,7 @@ class TestUsdStageExportUsda:
         assert len(usda_after) > len(usda_before)
 
 
+@_SKIP_USD
 class TestUsdPrimAttributeNames:
     def test_attribute_names_empty_initially(self) -> None:
         stage = meshy_dcc_core.UsdStage("prim_attr_names")

@@ -4,7 +4,6 @@ pub mod instances;
 pub use instances::*;
 
 use serde_json::{Value, json};
-use uuid;
 
 use crate::gateway::admin::trace::{AgentContext, TraceContext};
 use crate::gateway::capability::search_cache::SearchCacheKey;
@@ -463,6 +462,7 @@ pub async fn tool_call_tool(
     agent_context: Option<&AgentContext>,
 ) -> (String, bool) {
     let started_at = std::time::Instant::now();
+    #[cfg(feature = "admin-persist-sqlite")]
     let started_at_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -477,124 +477,135 @@ pub async fn tool_call_tool(
     let forwarded_meta = merge_call_meta(meta, args.get("meta"));
     let search_id = search_id_from_inputs(args, meta);
 
+    #[cfg(feature = "admin-persist-sqlite")]
     let session_id = agent_context
         .and_then(|ctx| ctx.session_id.as_deref())
         .map(str::to_string);
+    #[cfg(feature = "admin-persist-sqlite")]
     let agent_id = agent_context
         .and_then(|ctx| ctx.agent_id.as_deref())
         .map(str::to_string);
+    #[cfg(feature = "admin-persist-sqlite")]
     let request_id = trace_context.map(|ctx| ctx.request_id.clone());
+    #[cfg(feature = "admin-persist-sqlite")]
     let trace_id = trace_context.map(|ctx| ctx.trace_id.clone());
+    #[cfg(feature = "admin-persist-sqlite")]
     let span_id = trace_context.and_then(|ctx| ctx.span_id.clone());
+    #[cfg(feature = "admin-persist-sqlite")]
     let parent_request_id = trace_context.and_then(|ctx| ctx.parent_request_id.clone());
 
     // No eager refresh here: `call_tool` is the hot path and callers often
     // arrive from `describe_tool` / `search_tools`. If the cached route is
     // absent or stale, refresh once after that concrete routing error.
-    let (result_str, is_error, error_kind) = match crate::gateway::capability_service::call_service(
-        gs,
-        slug,
-        arguments.clone(),
-        meta_after_elapsed(forwarded_meta.clone(), started_at.elapsed()),
-        trace_context,
-        agent_context,
-    )
-    .await
-    {
-        Ok(result) => {
-            let is_error = crate::gateway::capability_service::tool_result_reports_failure(&result);
-            record_search_followup(
-                gs,
-                search_id.as_deref(),
-                "call",
-                Some(slug),
-                None,
-                !is_error,
-                trace_context,
-            );
-            (
-                serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string()),
-                is_error,
-                None,
-            )
-        }
-        Err(err) if call_error_needs_refresh(&err) => {
-            // Refresh once when the slug just became valid or a live instance
-            // has not reached this gateway's capability index yet.
-            crate::gateway::capability_service::refresh_all_live_backends_now(
-                gs,
-                crate::gateway::capability::RefreshReason::Periodic,
-            )
-            .await;
-            match crate::gateway::capability_service::call_service(
-                gs,
-                slug,
-                arguments,
-                meta_after_elapsed(forwarded_meta, started_at.elapsed()),
-                trace_context,
-                agent_context,
-            )
-            .await
-            {
-                Ok(result) => {
-                    let is_error =
-                        crate::gateway::capability_service::tool_result_reports_failure(&result);
-                    record_search_followup(
-                        gs,
-                        search_id.as_deref(),
-                        "call",
-                        Some(slug),
-                        None,
-                        !is_error,
-                        trace_context,
-                    );
-                    (
-                        serde_json::to_string_pretty(&result)
-                            .unwrap_or_else(|_| result.to_string()),
-                        is_error,
-                        None,
-                    )
-                }
-                Err(err2) => {
-                    let ek = Some(err2.kind.clone());
-                    record_search_followup(
-                        gs,
-                        search_id.as_deref(),
-                        "call",
-                        Some(slug),
-                        None,
-                        false,
-                        trace_context,
-                    );
-                    let payload = crate::gateway::capability_service::service_error_to_json(&err2);
-                    (
-                        serde_json::to_string_pretty(&payload)
-                            .unwrap_or_else(|_| err2.message.clone()),
-                        true,
-                        ek,
-                    )
+    let (result_str, is_error, _error_kind) =
+        match crate::gateway::capability_service::call_service(
+            gs,
+            slug,
+            arguments.clone(),
+            meta_after_elapsed(forwarded_meta.clone(), started_at.elapsed()),
+            trace_context,
+            agent_context,
+        )
+        .await
+        {
+            Ok(result) => {
+                let is_error =
+                    crate::gateway::capability_service::tool_result_reports_failure(&result);
+                record_search_followup(
+                    gs,
+                    search_id.as_deref(),
+                    "call",
+                    Some(slug),
+                    None,
+                    !is_error,
+                    trace_context,
+                );
+                (
+                    serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string()),
+                    is_error,
+                    None,
+                )
+            }
+            Err(err) if call_error_needs_refresh(&err) => {
+                // Refresh once when the slug just became valid or a live instance
+                // has not reached this gateway's capability index yet.
+                crate::gateway::capability_service::refresh_all_live_backends_now(
+                    gs,
+                    crate::gateway::capability::RefreshReason::Periodic,
+                )
+                .await;
+                match crate::gateway::capability_service::call_service(
+                    gs,
+                    slug,
+                    arguments,
+                    meta_after_elapsed(forwarded_meta, started_at.elapsed()),
+                    trace_context,
+                    agent_context,
+                )
+                .await
+                {
+                    Ok(result) => {
+                        let is_error =
+                            crate::gateway::capability_service::tool_result_reports_failure(
+                                &result,
+                            );
+                        record_search_followup(
+                            gs,
+                            search_id.as_deref(),
+                            "call",
+                            Some(slug),
+                            None,
+                            !is_error,
+                            trace_context,
+                        );
+                        (
+                            serde_json::to_string_pretty(&result)
+                                .unwrap_or_else(|_| result.to_string()),
+                            is_error,
+                            None,
+                        )
+                    }
+                    Err(err2) => {
+                        let ek = Some(err2.kind.clone());
+                        record_search_followup(
+                            gs,
+                            search_id.as_deref(),
+                            "call",
+                            Some(slug),
+                            None,
+                            false,
+                            trace_context,
+                        );
+                        let payload =
+                            crate::gateway::capability_service::service_error_to_json(&err2);
+                        (
+                            serde_json::to_string_pretty(&payload)
+                                .unwrap_or_else(|_| err2.message.clone()),
+                            true,
+                            ek,
+                        )
+                    }
                 }
             }
-        }
-        Err(err) => {
-            let ek = Some(err.kind.clone());
-            record_search_followup(
-                gs,
-                search_id.as_deref(),
-                "call",
-                Some(slug),
-                None,
-                false,
-                trace_context,
-            );
-            let payload = crate::gateway::capability_service::service_error_to_json(&err);
-            (
-                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| err.message.clone()),
-                true,
-                ek,
-            )
-        }
-    };
+            Err(err) => {
+                let ek = Some(err.kind.clone());
+                record_search_followup(
+                    gs,
+                    search_id.as_deref(),
+                    "call",
+                    Some(slug),
+                    None,
+                    false,
+                    trace_context,
+                );
+                let payload = crate::gateway::capability_service::service_error_to_json(&err);
+                (
+                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| err.message.clone()),
+                    true,
+                    ek,
+                )
+            }
+        };
 
     // Persist ToolCallEvent for observability funnel
     #[cfg(feature = "admin-persist-sqlite")]
@@ -618,7 +629,7 @@ pub async fn tool_call_tool(
                 duration_ms,
                 success: !is_error,
                 error_message,
-                error_kind,
+                error_kind: _error_kind,
                 mcp_method: "call",
                 trace_id,
                 span_id,
@@ -684,14 +695,15 @@ pub async fn gateway_call_batch_inner(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    #[cfg(feature = "admin-persist-sqlite")]
     let batch_id = uuid::Uuid::new_v4().to_string();
-    let _parent_request_id = trace_context.map(|ctx| ctx.request_id.clone());
+    #[cfg(feature = "admin-persist-sqlite")]
     let parent_request_id = trace_context.map(|ctx| ctx.request_id.clone());
-    let _parent_trace_id = trace_context.map(|ctx| ctx.trace_id.clone());
-    let _parent_span_id = trace_context.map(|ctx| ctx.span_id.clone());
+    #[cfg(feature = "admin-persist-sqlite")]
     let session_id = agent_context
         .and_then(|ctx| ctx.session_id.as_deref())
         .map(str::to_string);
+    #[cfg(feature = "admin-persist-sqlite")]
     let agent_id = agent_context
         .and_then(|ctx| ctx.agent_id.as_deref())
         .map(str::to_string);
@@ -734,6 +746,7 @@ pub async fn gateway_call_batch_inner(
         let child_trace_context = child_trace_context.as_ref().or(trace_context);
 
         let call_started = std::time::Instant::now();
+        #[cfg(feature = "admin-persist-sqlite")]
         let call_started_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -772,11 +785,15 @@ pub async fn gateway_call_batch_inner(
         }
         .await;
 
+        #[cfg(feature = "admin-persist-sqlite")]
         let call_duration_ms = call_started.elapsed().as_millis() as i64;
+        #[cfg(feature = "admin-persist-sqlite")]
         let child_request_id = child_trace_context
             .map(|ctx| ctx.request_id.clone())
             .unwrap_or_default();
+        #[cfg(feature = "admin-persist-sqlite")]
         let child_trace_id = child_trace_context.map(|ctx| ctx.trace_id.clone());
+        #[cfg(feature = "admin-persist-sqlite")]
         let child_span_id = child_trace_context.and_then(|ctx| ctx.span_id.clone());
 
         match single_outcome {
@@ -851,6 +868,7 @@ pub async fn gateway_call_batch_inner(
                 }
             }
             Err(err) => {
+                #[cfg(feature = "admin-persist-sqlite")]
                 let ek = Some(err.kind.clone());
                 record_search_followup(
                     gs,

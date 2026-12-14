@@ -6,6 +6,7 @@
 use serde::Deserialize;
 
 use super::*;
+#[cfg(feature = "self-update")]
 use crate::gateway::update_manifest::{UpdateManifest, fetch_update_manifest};
 
 // ── Error responses ──────────────────────────────────────────────────────────
@@ -23,6 +24,7 @@ fn not_configured() -> (StatusCode, Json<Value>) {
     )
 }
 
+#[cfg(feature = "self-update")]
 fn not_found(binary: &str) -> (StatusCode, Json<Value>) {
     (
         StatusCode::NOT_FOUND,
@@ -36,6 +38,7 @@ fn not_found(binary: &str) -> (StatusCode, Json<Value>) {
     )
 }
 
+#[cfg(feature = "self-update")]
 fn invalid_manifest(binary: &str, message: impl Into<String>) -> (StatusCode, Json<Value>) {
     (
         StatusCode::BAD_GATEWAY,
@@ -51,6 +54,7 @@ fn invalid_manifest(binary: &str, message: impl Into<String>) -> (StatusCode, Js
 
 // ── Query params ─────────────────────────────────────────────────────────────
 
+#[cfg_attr(not(feature = "self-update"), allow(dead_code))]
 #[derive(Debug, Deserialize)]
 pub(crate) struct CheckQuery {
     pub(crate) binary: Option<String>,
@@ -63,6 +67,7 @@ pub(crate) struct CheckQuery {
 ///
 /// Shared by `GET /v1/update/check` and the in-process `POST /admin/api/update`
 /// handler so both enforce identical version comparison and digest validation.
+#[cfg(feature = "self-update")]
 pub(crate) fn evaluate_manifest_entry(
     manifest: &UpdateManifest,
     binary_name: &str,
@@ -105,6 +110,7 @@ pub(crate) fn evaluate_manifest_entry(
 ///
 /// Checks whether a newer version is available for the given binary.
 /// Returns the latest version info if the manifest is accessible.
+#[cfg(feature = "self-update")]
 pub(crate) async fn handle_v1_update_check(
     State(state): State<GatewayState>,
     Query(query): Query<CheckQuery>,
@@ -173,6 +179,7 @@ pub(crate) async fn handle_v1_update_check(
 /// `GET /v1/update/download/{binary_name}`
 ///
 /// Returns the download URL for the latest version of the given binary.
+#[cfg(feature = "self-update")]
 pub(crate) async fn handle_v1_update_download(
     State(state): State<GatewayState>,
     Path(binary_name): Path<String>,
@@ -217,4 +224,20 @@ pub(crate) async fn handle_v1_update_download(
         })),
     )
         .into_response()
+}
+
+#[cfg(not(feature = "self-update"))]
+pub(crate) async fn handle_v1_update_check(
+    State(_state): State<GatewayState>,
+    Query(_query): Query<CheckQuery>,
+) -> Response {
+    not_configured().into_response()
+}
+
+#[cfg(not(feature = "self-update"))]
+pub(crate) async fn handle_v1_update_download(
+    State(_state): State<GatewayState>,
+    Path(_binary_name): Path<String>,
+) -> Response {
+    not_configured().into_response()
 }

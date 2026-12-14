@@ -208,7 +208,7 @@ pub async fn activity_endpoint(
     axum::Json(scoped_activity(&gs, &scope).await)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "admin"))]
 pub(crate) async fn assert_activity_parity(app: &axum::Router, scoped: bool) -> Value {
     use axum::body::{Body, to_bytes};
     use axum::http::{Request, StatusCode};

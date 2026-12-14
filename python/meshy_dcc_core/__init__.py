@@ -20,6 +20,7 @@ from typing import Any
 
 from meshy_dcc_core._exports import _LAZY
 from meshy_dcc_core._exports import _OPTIONAL
+from meshy_dcc_core._exports import _OPTIONAL_FEATURE_SYMBOLS
 from meshy_dcc_core._exports import PUBLIC_EXPORTS as __all__
 from meshy_dcc_core._lazy import resolve_lazy_symbol
 from meshy_dcc_core._windows_dll_search import prepare_embedded_python_dll_search
@@ -72,5 +73,20 @@ def __getattr__(name: str) -> Any:
         value = _metadata_value(name, "unknown")
         globals()[name] = value
         return value
+
+    feature = _OPTIONAL_FEATURE_SYMBOLS.get(name)
+    if feature is not None:
+        import importlib
+
+        core = importlib.import_module(f"{__name__}._core")
+        sentinel = object()
+        attr: object = getattr(core, name, sentinel)
+        if attr is sentinel:
+            raise AttributeError(
+                f"module {__name__!r} attribute {name!r} requires building meshy-dcc-core "
+                f"with the {feature!r} Cargo feature"
+            )
+        globals()[name] = attr
+        return attr
 
     return resolve_lazy_symbol(name, _LAZY, module_name=__name__, optional=_OPTIONAL)

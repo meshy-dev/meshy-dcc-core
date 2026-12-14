@@ -63,21 +63,22 @@
 pub mod domain;
 
 /// Application layer: handler routing and orchestration.
+#[cfg(feature = "admin")]
 pub mod application;
 
 /// Infrastructure layer: SQLite, logs, projection adapters, integration config.
+#[cfg(feature = "admin")]
 pub mod infra;
 
 // ── Gateway adapters retained at the admin boundary ───────────────────────
 
 #[cfg(feature = "admin")]
 pub mod activity;
-#[cfg(feature = "admin")]
-// ── Remaining top-level modules ───────────────────────────────────────────
-#[cfg(feature = "admin")]
 #[cfg(all(test, feature = "admin"))]
 mod logs_tests;
+#[cfg(feature = "admin")]
 pub mod sqlite_lane;
+#[cfg(feature = "admin")]
 pub mod state;
 pub mod trace;
 
@@ -118,18 +119,25 @@ pub(crate) use application::experiments;
 pub use application::{
     analytics, artifacts, governance, marketplace, sessions, skill_reload, workers, workflows,
 };
+#[cfg(feature = "admin")]
 pub use infra::stats;
+#[cfg(feature = "admin")]
 pub use infra::{
     AdminAuditSink, GatewayStats, LatencyStats, StatsAggregator, StatsFilter, StatsRange,
     StatsStatus, TopEntry,
 };
+#[cfg(feature = "admin")]
 pub use meshy_dcc_db::{
     default_gateway_admin_sqlite_path as default_admin_db_path,
     resolve_gateway_admin_sqlite_path as resolve_admin_db_path,
 };
+#[cfg(feature = "admin")]
 pub use sqlite_lane::{AdminSqliteLane, AdminSqliteReader, read_custom_skill_paths_for_startup};
+#[cfg(feature = "admin")]
 pub use state::{AdminAuditRecord, AdminState, AuditLog, DurableAuditStore};
-pub use trace::{DispatchTrace, TraceContext, TraceLog, TracePayload, TraceSpan};
+#[cfg(feature = "admin")]
+pub use trace::TraceLog;
+pub use trace::{DispatchTrace, TraceContext, TracePayload, TraceSpan};
 
 #[cfg(feature = "admin")]
 pub use application::workers::build_workers_payload;

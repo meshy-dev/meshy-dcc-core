@@ -4,7 +4,7 @@
 //! hard limit. All types are re-exported through `domain/trace.rs` so the
 //! public path `crate::gateway::admin::trace::*` is unchanged.
 
-use axum::http::HeaderMap;
+use http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 

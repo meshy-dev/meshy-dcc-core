@@ -5,14 +5,17 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "attestation")]
 use meshy_dcc_attestation::{GitHubAttestationPolicy, verify_attested_bytes};
 use meshy_dcc_catalog::CatalogEntry;
+#[cfg(feature = "attestation")]
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::domain::install_catalog::{CatalogProvenance, CatalogSource};
 
 const MAX_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(feature = "attestation")]
 const MAX_LIFETIME: u64 = 7 * 24 * 60 * 60;
 
 #[derive(Debug, Clone)]
@@ -41,6 +44,7 @@ pub(super) fn bundled_sha256() -> String {
         .collect()
 }
 
+#[cfg(feature = "attestation")]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {
@@ -48,6 +52,7 @@ struct Envelope {
     attestation: serde_json::Value,
 }
 
+#[cfg(feature = "attestation")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Payload {
@@ -337,6 +342,7 @@ async fn download_from(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, R
     Ok(bytes)
 }
 
+#[cfg(feature = "attestation")]
 fn verify(bytes: &[u8], now: u64, require_current: bool) -> Result<ResolvedCatalog, RefreshError> {
     if bytes.len() > MAX_BYTES {
         return Err(invalid("envelope exceeds size limit"));
@@ -375,6 +381,18 @@ fn verify(bytes: &[u8], now: u64, require_current: bool) -> Result<ResolvedCatal
     })
 }
 
+#[cfg(not(feature = "attestation"))]
+fn verify(
+    _bytes: &[u8],
+    _now: u64,
+    _require_current: bool,
+) -> Result<ResolvedCatalog, RefreshError> {
+    Err(invalid(
+        "signed install catalog verification requires the attestation feature",
+    ))
+}
+
+#[cfg(feature = "attestation")]
 fn validate_payload(
     payload: &Payload,
     now: u64,
@@ -473,5 +491,5 @@ fn persist_verified(
     persist(path, bytes)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "attestation"))]
 mod tests;

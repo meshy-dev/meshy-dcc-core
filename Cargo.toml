@@ -125,7 +125,7 @@ meshy-dcc-test-utils = { path = "crates/meshy-dcc-test-utils" }
 pyo3 = { version = "0.29", features = ["multiple-pymethods"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-jsonschema = "0.28"
+jsonschema = { version = "0.28", default-features = false }
 serde_yaml_ng = "0.10"
 semver = "1.0"
 toon-format = { version = "0.5", default-features = false }
@@ -227,14 +227,18 @@ meshy-dcc-transport.workspace = true
 meshy-dcc-process.workspace = true
 meshy-dcc-telemetry.workspace = true
 meshy-dcc-sandbox.workspace = true
-meshy-dcc-shm.workspace = true
 meshy-dcc-capture.workspace = true
-meshy-dcc-usd.workspace = true
 meshy-dcc-http.workspace = true
 meshy-dcc-http-py.workspace = true
 meshy-dcc-artefact.workspace = true
 meshy-dcc-host.workspace = true
 meshy-dcc-wire.workspace = true
+
+# Shared memory crate — opt-in via the top-level `shm` feature.
+meshy-dcc-shm = { workspace = true, optional = true }
+
+# USD crate — opt-in via the top-level `usd` feature.
+meshy-dcc-usd = { workspace = true, optional = true }
 
 # Workflow crate — opt-in via the top-level `workflow` feature.
 meshy-dcc-workflow = { workspace = true, optional = true }
@@ -274,7 +278,7 @@ strip = true
 # fast local builds; nothing overrides `dist`.
 [profile.dist]
 inherits = "release"
-opt-level = 3
+opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
@@ -283,7 +287,13 @@ split-debuginfo = "off"
 
 [features]
 default = []
-python-bindings = ["pyo3", "dep:reqwest", "meshy-dcc-naming/python-bindings", "meshy-dcc-models/python-bindings", "meshy-dcc-actions/python-bindings", "meshy-dcc-skills/python-bindings", "meshy-dcc-protocols/python-bindings", "meshy-dcc-logging/python-bindings", "meshy-dcc-pybridge/python-bindings", "meshy-dcc-paths/python-bindings", "meshy-dcc-transport/python-bindings", "meshy-dcc-process/python-bindings", "meshy-dcc-telemetry/python-bindings", "meshy-dcc-sandbox/python-bindings", "meshy-dcc-shm/python-bindings", "meshy-dcc-capture/python-bindings", "meshy-dcc-usd/python-bindings", "meshy-dcc-http-py/python-bindings", "meshy-dcc-artefact/python-bindings", "meshy-dcc-host/python-bindings", "meshy-dcc-wire/python-bindings", "meshy-dcc-workflow?/python-bindings", "meshy-dcc-scheduler?/python-bindings"]
+python-bindings = ["pyo3", "dep:reqwest", "meshy-dcc-naming/python-bindings", "meshy-dcc-models/python-bindings", "meshy-dcc-actions/python-bindings", "meshy-dcc-skills/python-bindings", "meshy-dcc-protocols/python-bindings", "meshy-dcc-logging/python-bindings", "meshy-dcc-pybridge/python-bindings", "meshy-dcc-paths/python-bindings", "meshy-dcc-transport/python-bindings", "meshy-dcc-process/python-bindings", "meshy-dcc-telemetry/python-bindings", "meshy-dcc-sandbox/python-bindings", "meshy-dcc-shm?/python-bindings", "meshy-dcc-capture/python-bindings", "meshy-dcc-usd?/python-bindings", "meshy-dcc-http-py/python-bindings", "meshy-dcc-artefact/python-bindings", "meshy-dcc-host/python-bindings", "meshy-dcc-wire/python-bindings", "meshy-dcc-workflow?/python-bindings", "meshy-dcc-scheduler?/python-bindings"]
+# Opt into zero-copy shared memory transport (`meshy-dcc-shm`). Off by default
+# in the slim wheel.
+shm = ["dep:meshy-dcc-shm"]
+# Opt into OpenUSD scene interoperability types (`meshy-dcc-usd`). Off by
+# default in the slim wheel.
+usd = ["dep:meshy-dcc-usd"]
 # Opt into the first-class Workflow primitive (issue #348). Off by default
 # for one release — enables WorkflowSpec/WorkflowStatus in Python and the
 # workflows.* built-in tools in Rust. Step execution is stubbed; see #348.
@@ -311,11 +321,14 @@ admin = ["meshy-dcc-gateway/admin", "meshy-dcc-http/admin"]
 # HTTP service while retaining the legacy session path.
 mcp-2026-07-28 = ["meshy-dcc-http/mcp-2026-07-28"]
 # Persist gateway admin state in SQLite (bundled `rusqlite`). Off by default
-# so the admin-persist-sqlite path no longer compiles the bundled `rusqlite`
-# driver (issue #2182). Note: the gateway's traffic-capture sink still depends
-# on `rusqlite` unconditionally; a separate follow-up is needed to fully
-# eliminate bundled SQLite from the default wheel.
+# so the default wheel compiles zero bundled SQLite code.
 admin-persist-sqlite = ["meshy-dcc-http/admin-persist-sqlite", "meshy-dcc-gateway/admin-persist-sqlite"]
+# Enable the gateway's SQLite traffic-capture sink (bundled `rusqlite`). Off by
+# default so the default wheel compiles zero bundled SQLite code.
+traffic-capture-sqlite = ["meshy-dcc-http/traffic-capture-sqlite", "meshy-dcc-gateway?/traffic-capture-sqlite"]
+# Opt-in OpenTelemetry SDK exporter support on `meshy-dcc-telemetry`. Off by
+# default so the slim wheel ships lightweight in-memory metrics without OTel SDK.
+otel = ["meshy-dcc-telemetry/otel"]
 # Opt-in local Tracy profiling through the existing logging subscriber.
 tracy = ["meshy-dcc-logging/tracy"]
 
@@ -325,6 +338,10 @@ ext-module = ["pyo3/extension-module"]
 # PoC scope: currently only meshy-dcc-capture is annotated.
 stub-gen = [
     "python-bindings",
+    "shm",
+    "usd",
+    "workflow",
+    "scheduler",
     "dep:pyo3-stub-gen",
     "meshy-dcc-naming/stub-gen",
     "meshy-dcc-models/stub-gen",

@@ -55,22 +55,23 @@ def replace_wheel_members(wheel, infos, members, changed):
     updates = dict(changed)
     updates[record_name] = output.getvalue().encode()
     tmp = wheel.with_suffix(".tmp")
-    with zipfile.ZipFile(tmp, "w") as zout:
+    with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zout:
         for info in infos:
             zout.writestr(info, updates.get(info.filename, members[info.filename]))
     tmp.replace(wheel)
 
 
-def normalize_macos_symbols(wheel, needles):
-    """Apple strip removes local/debug paths without LLVM's malformed layout."""
+def normalize_macos_symbols(wheel, needles=None):
+    """Apple strip removes local/debug symbols without LLVM's malformed layout."""
     if sys.platform != "darwin":
         return 0
+    _ = needles
     with zipfile.ZipFile(wheel) as archive:
         infos = archive.infolist()
         members = {info.filename: archive.read(info) for info in infos}
     changed = {}
     for name, data in members.items():
-        if not name.endswith((".so", ".dylib")) or not any(n in data for n in needles.values()):
+        if not name.endswith((".so", ".dylib")):
             continue
         with tempfile.TemporaryDirectory(prefix="meshy-wheel-symbols-") as scratch:
             native = Path(scratch) / Path(name).name

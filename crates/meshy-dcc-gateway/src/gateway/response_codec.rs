@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 
 pub(crate) const TOON_MIME: &str = "application/toon";
 pub(crate) const JSON_MIME: &str = "application/json";
-pub(crate) use meshy_dcc_gateway_admin::TOKEN_ESTIMATOR;
+pub(crate) use meshy_dcc_gateway_core::domain::trace::TOKEN_ESTIMATOR;
 pub(crate) const DEFAULT_RESPONSE_FORMAT_ENV: &str = "MESHY_DCC_GATEWAY_RESPONSE_FORMAT";
 pub(crate) const LEGACY_RESPONSE_FORMAT_ENV: &str = "MESHY_DCC_RESPONSE_FORMAT";
 
@@ -477,7 +477,7 @@ fn accept_format(headers: &HeaderMap) -> Option<ResponseFormat> {
     None
 }
 
-pub(crate) use meshy_dcc_gateway_admin::estimate_tokens;
+pub(crate) use meshy_dcc_gateway_core::domain::trace::estimate_tokens;
 
 fn attach_accounting_headers(
     headers: &mut HeaderMap,

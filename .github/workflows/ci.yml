@@ -236,7 +236,7 @@ jobs:
           VIRTUAL_ENV: ${{ github.workspace }}/.venv
         run: >-
           uvx --from 'maturin>=1.0,<2.0' maturin develop --skip-install
-          --features python-bindings,ext-module,workflow,scheduler,prometheus,job-persist-sqlite,admin,mcp-2026-07-28
+          --features python-bindings,ext-module,workflow,mcp-2026-07-28
       - name: Save the cargo cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

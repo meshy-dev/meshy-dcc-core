@@ -16,6 +16,11 @@ import pytest
 
 import meshy_dcc_core
 
+_SKIP_USD = pytest.mark.skipif(
+    getattr(meshy_dcc_core, "UsdStage", None) is None,
+    reason="Built without the `usd` Cargo feature",
+)
+
 # ── Helpers ─────────────────────────────────────────────────────────────────
 
 
@@ -498,6 +503,7 @@ class TestRecordingGuardContextManager:
 # ════════════════════════════════════════════════════════════════════════════
 
 
+@_SKIP_USD
 class TestUsdStageMetrics:
     """UsdStage.metrics() returns correct per-type counts."""
 
@@ -547,6 +553,7 @@ class TestUsdStageMetrics:
         assert m["prim_count"] == 0
 
 
+@_SKIP_USD
 class TestUsdStageExportUsda:
     """UsdStage.export_usda() produces valid USDA text."""
 
@@ -576,6 +583,7 @@ class TestUsdStageExportUsda:
         assert "Z" in usda
 
 
+@_SKIP_USD
 class TestUsdStageFromJsonRoundTrip:
     """UsdStage.to_json() / from_json() round-trip."""
 
@@ -617,6 +625,7 @@ class TestUsdStageFromJsonRoundTrip:
         assert val.to_python() == pytest.approx(2.5)
 
 
+@_SKIP_USD
 class TestUsdStageSetDefaultPrim:
     """UsdStage.set_default_prim() and default_prim read-back."""
 

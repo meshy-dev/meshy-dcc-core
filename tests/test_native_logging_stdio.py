@@ -15,7 +15,7 @@ def test_native_debug_logs_do_not_pollute_stdout() -> None:
         [
             sys.executable,
             "-c",
-            "from meshy_dcc_core import PySharedBuffer; PySharedBuffer.create(capacity=1024)",
+            "from meshy_dcc_core import SkillScanner; SkillScanner().scan()",
         ],
         cwd=root,
         env=env,
@@ -26,4 +26,4 @@ def test_native_debug_logs_do_not_pollute_stdout() -> None:
     )
 
     assert result.stdout == ""
-    assert "SharedBuffer created" in result.stderr
+    assert "Discovered" in result.stderr

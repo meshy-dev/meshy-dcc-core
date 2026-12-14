@@ -14,6 +14,11 @@ import pytest
 # Import local modules
 import meshy_dcc_core
 
+pytestmark = pytest.mark.skipif(
+    getattr(meshy_dcc_core, "PySharedBuffer", None) is None,
+    reason="Built without the `shm` Cargo feature",
+)
+
 # ── PySharedBuffer ────────────────────────────────────────────────────────────
 
 

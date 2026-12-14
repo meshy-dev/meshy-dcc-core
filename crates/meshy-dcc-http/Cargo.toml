@@ -116,6 +116,9 @@ admin = ["meshy-dcc-gateway?/admin"]
 # Forward gateway SQLite persistence (bundled `rusqlite`) when the gateway
 # is present. Opt-in only (issue #2182).
 admin-persist-sqlite = ["meshy-dcc-gateway?/admin-persist-sqlite"]
+# Forward gateway SQLite traffic-capture sink (bundled `rusqlite`) when the
+# gateway is present. Opt-in only so the default wheel contains zero SQLite.
+traffic-capture-sqlite = ["meshy-dcc-gateway?/traffic-capture-sqlite"]
 mdns = ["meshy-dcc-gateway?/mdns"]
 python-bindings = ["pyo3", "meshy-dcc-actions/python-bindings", "meshy-dcc-skills/python-bindings", "meshy-dcc-artefact/python-bindings", "dep:meshy-dcc-pybridge", "meshy-dcc-pybridge/python-bindings", "meshy-dcc-host/python-bindings"]
 # Enable `pyo3-stub-gen` annotations on this crate's PyO3 types.

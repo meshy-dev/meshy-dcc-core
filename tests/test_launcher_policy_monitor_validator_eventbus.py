@@ -19,9 +19,9 @@ import time
 
 import pytest
 
+import meshy_dcc_core
 from meshy_dcc_core import EventBus
 from meshy_dcc_core import InputValidator
-from meshy_dcc_core import PyBufferPool
 from meshy_dcc_core import PyCrashRecoveryPolicy
 from meshy_dcc_core import PyDccLauncher
 from meshy_dcc_core import PyProcessMonitor
@@ -29,6 +29,9 @@ from meshy_dcc_core import SkillMetadata
 from meshy_dcc_core import ToolDeclaration
 from meshy_dcc_core import ToolRegistry
 from meshy_dcc_core import ToolValidator
+
+PyBufferPool = getattr(meshy_dcc_core, "PyBufferPool", None)
+_SKIP_SHM = pytest.mark.skipif(PyBufferPool is None, reason="Built without the `shm` Cargo feature")
 
 # PyDccLauncher
 # ---------------------------------------------------------------------------
@@ -901,6 +904,7 @@ class TestInputValidatorBasic:
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_SHM
 class TestPyBufferPool:
     def test_init(self):
         pool = PyBufferPool(capacity=4, buffer_size=1024)

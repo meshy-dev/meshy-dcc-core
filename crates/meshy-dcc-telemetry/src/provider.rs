@@ -6,19 +6,28 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(feature = "otel")]
 use opentelemetry::metrics::Meter;
+#[cfg(feature = "otel")]
 use opentelemetry::trace::{Tracer, TracerProvider as _};
+#[cfg(feature = "otel")]
 use opentelemetry::{KeyValue, global};
+#[cfg(feature = "otel")]
 use opentelemetry_sdk::Resource;
+#[cfg(feature = "otel")]
 use opentelemetry_sdk::metrics::SdkMeterProvider;
+#[cfg(feature = "otel")]
 use opentelemetry_sdk::trace::{SdkTracerProvider, TracerProviderBuilder};
+#[cfg(feature = "otel")]
 use tracing_opentelemetry::OpenTelemetryLayer;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::error::TelemetryError;
-use crate::types::{ExporterBackend, LogFormat, TelemetryConfig};
+#[cfg(feature = "otel")]
+use crate::types::ExporterBackend;
+use crate::types::{LogFormat, TelemetryConfig};
 
 #[cfg(feature = "otlp-exporter")]
 use opentelemetry_otlp::{WithExportConfig, WithTonicConfig};
@@ -33,22 +42,27 @@ use tonic::metadata::{Ascii, MetadataKey, MetadataValue};
 
 /// Holds live provider handles so we can shut them down cleanly.
 pub struct TelemetryHandle {
+    #[cfg(feature = "otel")]
     tracer_provider: Option<SdkTracerProvider>,
+    #[cfg(feature = "otel")]
     meter_provider: Option<SdkMeterProvider>,
 }
 
 impl TelemetryHandle {
     /// Flush all pending spans/metrics and shut down the exporters gracefully.
     pub fn shutdown(&self) {
-        if let Some(ref tp) = self.tracer_provider
-            && let Err(e) = tp.shutdown()
+        #[cfg(feature = "otel")]
         {
-            tracing::warn!("tracer provider shutdown error: {e}");
-        }
-        if let Some(ref mp) = self.meter_provider
-            && let Err(e) = mp.shutdown()
-        {
-            tracing::warn!("meter provider shutdown error: {e}");
+            if let Some(ref tp) = self.tracer_provider
+                && let Err(e) = tp.shutdown()
+            {
+                tracing::warn!("tracer provider shutdown error: {e}");
+            }
+            if let Some(ref mp) = self.meter_provider
+                && let Err(e) = mp.shutdown()
+            {
+                tracing::warn!("meter provider shutdown error: {e}");
+            }
         }
     }
 }
@@ -71,53 +85,64 @@ pub fn init(cfg: &TelemetryConfig) -> Result<(), TelemetryError> {
         return Err(TelemetryError::AlreadyInitialized);
     }
 
-    // Build OpenTelemetry Resource.
-    // OTEL_SERVICE_NAME and OTEL_RESOURCE_ATTRIBUTES env vars take priority
-    // over the values in TelemetryConfig (standard OTel precedence rules).
-    let service_name = std::env::var("OTEL_SERVICE_NAME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| cfg.service_name.clone());
+    #[cfg(feature = "otel")]
+    let (tracer_provider, meter_provider) = {
+        // Build OpenTelemetry Resource.
+        // OTEL_SERVICE_NAME and OTEL_RESOURCE_ATTRIBUTES env vars take priority
+        // over the values in TelemetryConfig (standard OTel precedence rules).
+        let service_name = std::env::var("OTEL_SERVICE_NAME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cfg.service_name.clone());
 
-    let mut kv = vec![
-        KeyValue::new("service.name", service_name),
-        KeyValue::new("service.version", cfg.service_version.clone()),
-    ];
+        let mut kv = vec![
+            KeyValue::new("service.name", service_name),
+            KeyValue::new("service.version", cfg.service_version.clone()),
+        ];
 
-    // Parse OTEL_RESOURCE_ATTRIBUTES: key=value,key=value,...
-    if let Ok(raw) = std::env::var("OTEL_RESOURCE_ATTRIBUTES") {
-        for pair in raw.split(',') {
-            if let Some((k, v)) = pair.split_once('=') {
-                let k = k.trim().to_string();
-                let v = v.trim().to_string();
-                if !k.is_empty() {
-                    kv.push(KeyValue::new(k, v));
+        // Parse OTEL_RESOURCE_ATTRIBUTES: key=value,key=value,...
+        if let Ok(raw) = std::env::var("OTEL_RESOURCE_ATTRIBUTES") {
+            for pair in raw.split(',') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    let k = k.trim().to_string();
+                    let v = v.trim().to_string();
+                    if !k.is_empty() {
+                        kv.push(KeyValue::new(k, v));
+                    }
                 }
             }
         }
-    }
 
-    for (k, v) in &cfg.extra_attributes {
-        kv.push(KeyValue::new(k.clone(), v.clone()));
-    }
-    let resource = Resource::builder_empty().with_attributes(kv).build();
+        for (k, v) in &cfg.extra_attributes {
+            kv.push(KeyValue::new(k.clone(), v.clone()));
+        }
+        let resource = Resource::builder_empty().with_attributes(kv).build();
 
-    // Build tracer provider
-    let tracer_provider = if cfg.enable_tracing {
-        Some(build_tracer_provider(cfg, &cfg.exporter, resource.clone())?)
-    } else {
-        None
+        // Build tracer provider
+        let tracer_provider = if cfg.enable_tracing {
+            Some(build_tracer_provider(cfg, &cfg.exporter, resource.clone())?)
+        } else {
+            None
+        };
+
+        // Build meter provider
+        let meter_provider = if cfg.enable_metrics {
+            Some(build_meter_provider(cfg, &cfg.exporter, resource)?)
+        } else {
+            None
+        };
+
+        if let Some(ref tp) = tracer_provider {
+            global::set_tracer_provider(tp.clone());
+        }
+        (tracer_provider, meter_provider)
     };
 
-    // Build meter provider
-    let meter_provider = if cfg.enable_metrics {
-        Some(build_meter_provider(cfg, &cfg.exporter, resource)?)
-    } else {
-        None
-    };
-
-    if let Some(ref tp) = tracer_provider {
-        global::set_tracer_provider(tp.clone());
+    #[cfg(not(feature = "otel"))]
+    if cfg.enable_tracing && cfg.exporter == crate::types::ExporterBackend::Otlp {
+        return Err(TelemetryError::OtlpConfig(
+            "OTLP exporter requires the 'otlp-exporter' feature to be enabled".to_string(),
+        ));
     }
 
     // Install tracing subscriber. Some hosts initialise the shared logging
@@ -125,21 +150,32 @@ pub fn init(cfg: &TelemetryConfig) -> Result<(), TelemetryError> {
     // that case direct OpenTelemetry spans still export through the global
     // provider above, even though a tracing-opentelemetry layer cannot be
     // installed retroactively.
+    #[cfg_attr(not(feature = "otel"), allow(unused_mut))]
     let mut direct_span_fallback = false;
-    if let Err(err) = install_subscriber(cfg, tracer_provider.as_ref()) {
+    #[cfg(feature = "otel")]
+    let sub_result = install_subscriber(cfg, tracer_provider.as_ref());
+    #[cfg(not(feature = "otel"))]
+    let sub_result = install_subscriber_plain(cfg);
+    if let Err(err) = sub_result {
         if is_global_subscriber_already_set(&err) {
-            direct_span_fallback = tracer_provider.is_some();
+            #[cfg(feature = "otel")]
+            {
+                direct_span_fallback = tracer_provider.is_some();
+            }
         } else {
             return Err(err);
         }
     }
 
     let handle = TelemetryHandle {
+        #[cfg(feature = "otel")]
         tracer_provider,
+        #[cfg(feature = "otel")]
         meter_provider: meter_provider.clone(),
     };
 
     // Register meter provider globally before storing handle
+    #[cfg(feature = "otel")]
     if let Some(ref mp) = handle.meter_provider {
         global::set_meter_provider(mp.clone());
     }
@@ -214,17 +250,20 @@ pub fn try_init_default() -> Result<(), TelemetryError> {
 // ── Named tracer / meter accessors ────────────────────────────────────────────
 
 /// Get a named [`Tracer`] from the global provider.
+#[cfg(feature = "otel")]
 pub fn tracer(name: &'static str) -> impl Tracer {
     global::tracer(name)
 }
 
 /// Get a named [`Meter`] from the global provider.
+#[cfg(feature = "otel")]
 pub fn meter(name: &'static str) -> Meter {
     global::meter(name)
 }
 
 // ── Internal builders ─────────────────────────────────────────────────────────
 
+#[cfg(feature = "otel")]
 fn build_tracer_provider(
     _cfg: &TelemetryConfig,
     backend: &ExporterBackend,
@@ -266,6 +305,7 @@ fn build_tracer_provider(
     Ok(builder.build())
 }
 
+#[cfg(feature = "otel")]
 fn build_meter_provider(
     cfg: &TelemetryConfig,
     backend: &ExporterBackend,
@@ -326,6 +366,7 @@ fn otlp_metadata(cfg: &TelemetryConfig) -> Result<MetadataMap, String> {
     Ok(metadata)
 }
 
+#[cfg(feature = "otel")]
 fn install_subscriber(
     cfg: &TelemetryConfig,
     tracer_provider: Option<&SdkTracerProvider>,
@@ -370,6 +411,22 @@ fn install_subscriber(
     }
 
     Ok(())
+}
+
+#[cfg(not(feature = "otel"))]
+fn install_subscriber_plain(cfg: &TelemetryConfig) -> Result<(), TelemetryError> {
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let subscriber = tracing_subscriber::registry().with(env_filter);
+    match cfg.log_format {
+        LogFormat::Json => subscriber
+            .with(tracing_subscriber::fmt::layer().json())
+            .try_init()
+            .map_err(|e| TelemetryError::TracerProviderSetup(e.to_string())),
+        LogFormat::Text => subscriber
+            .with(tracing_subscriber::fmt::layer())
+            .try_init()
+            .map_err(|e| TelemetryError::TracerProviderSetup(e.to_string())),
+    }
 }
 
 fn is_global_subscriber_already_set(err: &TelemetryError) -> bool {
@@ -418,6 +475,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "otel")]
     mod test_build_tracer_provider {
         use super::*;
 
@@ -474,6 +532,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "otel")]
     mod test_build_meter_provider {
         use super::*;
 

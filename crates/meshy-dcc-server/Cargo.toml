@@ -129,7 +129,7 @@ otlp-exporter = [
     "meshy-dcc-telemetry/otlp-exporter",
     "meshy-dcc-gateway?/otlp-export",
 ]
-telemetry = ["dep:meshy-dcc-telemetry"]
+telemetry = ["dep:meshy-dcc-telemetry", "meshy-dcc-telemetry/otel"]
 
 # Opt-in local Tracy profiling through meshy-dcc-logging's existing subscriber.
 tracy = ["meshy-dcc-logging/tracy"]

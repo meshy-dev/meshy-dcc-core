@@ -8,7 +8,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use meshy_dcc_catalog::CatalogEntry;
-use meshy_dcc_gateway_admin::{FeedbackReportRow, FeedbackSubmissionKind};
+use meshy_dcc_gateway_core::feedback_report::{FeedbackReportRow, FeedbackSubmissionKind};
 use meshy_dcc_models::{
     FeedbackReport, FeedbackRoute, FeedbackRouteTarget, FindingV1, route_finding,
 };
@@ -119,6 +119,7 @@ pub async fn handle_v1_feedback(
         } else {
             receipt["routed"] = json!(false);
         }
+        #[cfg(feature = "admin-persist-sqlite")]
         if let Some(row) = persist_finding(&gateway, finding, route.as_ref()).await {
             receipt["report_id"] = json!(row.id);
             receipt["occurrence_count"] = json!(row.occurrence_count);
@@ -235,15 +236,6 @@ async fn persist_finding(
             None
         }
     }
-}
-
-#[cfg(not(feature = "admin-persist-sqlite"))]
-async fn persist_finding(
-    _gateway: &GatewayState,
-    _finding: &FindingV1,
-    _route: Option<&FeedbackRoute>,
-) -> Option<meshy_dcc_db::FeedbackFindingRow> {
-    None
 }
 
 enum Submission {

@@ -65,7 +65,9 @@ pub mod prometheus;
 
 // Convenient root-level re-exports
 pub use error::TelemetryError;
-pub use provider::{init, is_initialized, meter, shutdown, tracer};
+pub use provider::{init, is_initialized, shutdown};
+#[cfg(feature = "otel")]
+pub use provider::{meter, tracer};
 pub use recorder::ToolRecorder;
 pub use report::{BenchReport, REPORT_SCHEMA_VERSION, StageReport};
 pub use types::{ExporterBackend, LogFormat, TelemetryConfig, ToolMetrics};

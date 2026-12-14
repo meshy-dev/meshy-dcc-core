@@ -16,6 +16,11 @@ import pytest
 # Import local modules
 import meshy_dcc_core
 
+pytestmark = pytest.mark.skipif(
+    getattr(meshy_dcc_core, "UsdStage", None) is None,
+    reason="Built without the `usd` Cargo feature",
+)
+
 # ── SdfPath ───────────────────────────────────────────────────────────────────
 
 

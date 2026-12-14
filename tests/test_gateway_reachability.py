@@ -90,7 +90,11 @@ class TestAdminDefaults:
             if not handle.is_gateway:
                 pytest.skip(f"Race: port {gateway_port} taken before gateway election")
             assert _wait_reachable("127.0.0.1", gateway_port, budget=2.0)
-            assert _http_status(f"http://127.0.0.1:{gateway_port}/admin") == 200
+            assert _http_status(f"http://127.0.0.1:{gateway_port}/health") == 200
+            admin_status = _http_status(f"http://127.0.0.1:{gateway_port}/admin")
+            if admin_status == 404:
+                pytest.skip("wheel built without the `admin` Cargo feature")
+            assert admin_status == 200
             assert _http_status(f"http://127.0.0.1:{gateway_port}/admin/api/health") == 200
         finally:
             handle.shutdown()

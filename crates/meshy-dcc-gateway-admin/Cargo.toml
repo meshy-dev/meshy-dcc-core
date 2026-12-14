@@ -17,6 +17,7 @@ axum.workspace = true
 chrono = { version = "0.4", features = ["serde"] }
 meshy-dcc-catalog.workspace = true
 meshy-dcc-db = { path = "../meshy-dcc-db", default-features = false }
+meshy-dcc-gateway-core.workspace = true
 meshy-dcc-models.workspace = true
 meshy-dcc-transport.workspace = true
 parking_lot.workspace = true

@@ -9,18 +9,22 @@ import json
 
 import pytest
 
-from meshy_dcc_core import SdfPath
+import meshy_dcc_core
 from meshy_dcc_core import ToolDispatcher
 from meshy_dcc_core import ToolRegistry
-from meshy_dcc_core import UsdPrim
-from meshy_dcc_core import UsdStage
-from meshy_dcc_core import VtValue
+
+SdfPath = getattr(meshy_dcc_core, "SdfPath", None)
+UsdPrim = getattr(meshy_dcc_core, "UsdPrim", None)
+UsdStage = getattr(meshy_dcc_core, "UsdStage", None)
+VtValue = getattr(meshy_dcc_core, "VtValue", None)
+_SKIP_USD = pytest.mark.skipif(UsdStage is None, reason="Built without the `usd` Cargo feature")
 
 # ---------------------------------------------------------------------------
 # UsdStage advanced ops
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_USD
 class TestUsdStageHasPrim:
     """has_prim basic and edge cases."""
 
@@ -51,6 +55,7 @@ class TestUsdStageHasPrim:
         assert stage.has_prim("/Sphere") is False
 
 
+@_SKIP_USD
 class TestUsdStageRemovePrim:
     """remove_prim happy path and edge cases."""
 
@@ -99,6 +104,7 @@ class TestUsdStageRemovePrim:
         assert len(stage.traverse()) == 0
 
 
+@_SKIP_USD
 class TestUsdStageDefaultPrim:
     """default_prim property (read) and set_default_prim method."""
 
@@ -147,6 +153,7 @@ class TestUsdStageDefaultPrim:
         assert back is not None
 
 
+@_SKIP_USD
 class TestUsdStageListPrimsCount:
     """list_prims and prim_count methods."""
 
@@ -189,6 +196,7 @@ class TestUsdStageListPrimsCount:
         assert stage.prim_count() == 1
 
 
+@_SKIP_USD
 class TestUsdStagePrivsOfType:
     """prims_of_type: filtering prims by USD type name."""
 
@@ -258,6 +266,7 @@ class TestUsdStagePrivsOfType:
         assert isinstance(result_lower, list)
 
 
+@_SKIP_USD
 class TestUsdStageMetricsWithOps:
     """metrics() after various operations."""
 

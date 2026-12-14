@@ -41,9 +41,9 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     # Rust 1.95's Darwin cdylib stripping can misalign LINKEDIT string tables,
     # rejected by macOS 27 dyld (rust-lang/rust#158410). Keep the wheel unstripped
     # until the pinned toolchain includes the fix; executable profiles stay intact.
-    CARGO_PROFILE_DIST_STRIP=none uvx --from 'maturin>=1.0,<2.0' maturin build --profile dist --out "$out"
+    CARGO_PROFILE_DIST_STRIP=none uvx --from 'maturin>=1.0,<2.0' maturin build --profile dist --compression-level 9 --out "$out"
 else
-    uvx --from 'maturin>=1.0,<2.0' maturin build --profile dist --out "$out"
+    uvx --from 'maturin>=1.0,<2.0' maturin build --profile dist --compression-level 9 --out "$out"
 fi
 
 # Windows also gets meshy-dcc-launcher.exe, which runs the link handler and

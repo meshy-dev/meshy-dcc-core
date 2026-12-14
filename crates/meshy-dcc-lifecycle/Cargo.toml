@@ -8,7 +8,7 @@ repository.workspace = true
 
 [dependencies]
 meshy-dcc-catalog.workspace = true
-meshy-dcc-attestation.workspace = true
+meshy-dcc-attestation = { workspace = true, optional = true }
 meshy-dcc-gateway-ensure.workspace = true
 meshy-dcc-paths.workspace = true
 meshy-dcc-jsonrpc.workspace = true
@@ -33,6 +33,12 @@ glob = "0.3"
 # Deflate backend for zip: flate2's default (miniz_oxide).
 flate2 = "1"
 zip = { version = "9.5", default-features = false, features = ["deflate-flate2"] }
+
+[features]
+default = ["attestation"]
+# Verify Sigstore attestations on remote install catalogs. Enabled by default
+# for CLI/server builds; opted out by the slim Python wheel gateway.
+attestation = ["dep:meshy-dcc-attestation"]
 
 [dev-dependencies]
 hex = "0.4"

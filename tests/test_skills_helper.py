@@ -229,6 +229,10 @@ def test_skills_helper_file_helpers_are_bounded(tmp_path) -> None:
         skills_helper.file_digest(path, max_bytes=4)
 
 
+@pytest.mark.skipif(
+    not hasattr(pytest.importorskip("meshy_dcc_core._core"), "lz4_compress"),
+    reason="Built without the `shm` Cargo feature",
+)
 def test_skills_helper_lz4_roundtrip_and_limits() -> None:
     payload = b"payload-" * 2048
 

@@ -8,9 +8,16 @@ from __future__ import annotations
 
 import pytest
 
-from meshy_dcc_core import SdfPath
-from meshy_dcc_core import UsdStage
-from meshy_dcc_core import VtValue
+import meshy_dcc_core
+
+SdfPath = getattr(meshy_dcc_core, "SdfPath", None)
+UsdStage = getattr(meshy_dcc_core, "UsdStage", None)
+VtValue = getattr(meshy_dcc_core, "VtValue", None)
+
+pytestmark = pytest.mark.skipif(
+    UsdStage is None,
+    reason="Built without the `usd` Cargo feature",
+)
 
 # ===========================================================================
 # SdfPath tests

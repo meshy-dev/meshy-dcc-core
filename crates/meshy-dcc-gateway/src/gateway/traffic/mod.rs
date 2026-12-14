@@ -29,7 +29,9 @@ pub use self::frame::{
     TrafficFrame, basic_gateway_source, correlation, gateway_source, http_post, mcp_message,
 };
 use self::redaction::{TrafficRedactionSnapshot, TrafficRedactor};
-use self::sink::{JsonlTrafficSink, LiveTrafficSink, SqliteTrafficSink, TrafficSink};
+#[cfg(feature = "traffic-capture-sqlite")]
+use self::sink::SqliteTrafficSink;
+use self::sink::{JsonlTrafficSink, LiveTrafficSink, TrafficSink};
 
 pub const TRAFFIC_FRAME_EVENT: &str = "traffic.frame";
 pub const TRAFFIC_FRAME_SCHEMA_VERSION: u32 = 1;
@@ -472,6 +474,7 @@ pub enum TrafficCaptureError {
     InvalidRule(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[cfg(feature = "traffic-capture-sqlite")]
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
 }
@@ -495,17 +498,27 @@ fn open_sink(
             }))
         }
         "sqlite" => {
-            let path = sink.path_required()?;
-            let resolved = resolve_capture_path(base_dir, &path);
-            Ok(Some(OpenedTrafficSink {
-                sink: Arc::new(SqliteTrafficSink::open(&resolved)?),
-                descriptor: TrafficSinkSnapshot {
-                    kind: "sqlite".to_string(),
-                    path: Some(resolved.to_string_lossy().to_string()),
-                    ring_buffer_capacity: None,
-                },
-                live_sink: None,
-            }))
+            #[cfg(feature = "traffic-capture-sqlite")]
+            {
+                let path = sink.path_required()?;
+                let resolved = resolve_capture_path(base_dir, &path);
+                Ok(Some(OpenedTrafficSink {
+                    sink: Arc::new(SqliteTrafficSink::open(&resolved)?),
+                    descriptor: TrafficSinkSnapshot {
+                        kind: "sqlite".to_string(),
+                        path: Some(resolved.to_string_lossy().to_string()),
+                        ring_buffer_capacity: None,
+                    },
+                    live_sink: None,
+                }))
+            }
+            #[cfg(not(feature = "traffic-capture-sqlite"))]
+            {
+                let _ = (sink, base_dir);
+                Err(TrafficCaptureError::UnsupportedSink(
+                    "sqlite (rebuild with the traffic-capture-sqlite feature)".to_string(),
+                ))
+            }
         }
         "admin_live" => {
             let capacity = live_ring_capacity(sink.ring_buffer);
@@ -783,6 +796,7 @@ redact:
         );
     }
 
+    #[cfg(feature = "traffic-capture-sqlite")]
     #[test]
     fn sqlite_sink_indexes_frames_for_replay_and_diff() {
         let dir = tempfile::tempdir().unwrap();
@@ -817,6 +831,28 @@ filters:
         assert_eq!(row.1, "sess-1");
         assert_eq!(row.2, "tools/call");
         assert_eq!(row.3, "/mcp");
+    }
+
+    #[cfg(not(feature = "traffic-capture-sqlite"))]
+    #[test]
+    fn sqlite_sink_reports_unsupported_when_feature_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("traffic_capture.yaml");
+        std::fs::write(
+            &config_path,
+            r#"
+enabled: true
+sinks:
+  - kind: sqlite
+    path: capture.db
+"#,
+        )
+        .unwrap();
+
+        let err = TrafficCapture::from_config_path(&config_path).unwrap_err();
+        assert!(
+            matches!(err, TrafficCaptureError::UnsupportedSink(msg) if msg.contains("traffic-capture-sqlite"))
+        );
     }
 
     #[test]

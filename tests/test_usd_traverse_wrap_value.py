@@ -18,16 +18,19 @@ from __future__ import annotations
 
 import pytest
 
+import meshy_dcc_core
 from meshy_dcc_core import BooleanWrapper
 from meshy_dcc_core import FloatWrapper
 from meshy_dcc_core import IntWrapper
-from meshy_dcc_core import SdfPath
 from meshy_dcc_core import StringWrapper
-from meshy_dcc_core import UsdStage
-from meshy_dcc_core import VtValue
 from meshy_dcc_core import unwrap_parameters
 from meshy_dcc_core import unwrap_value
 from meshy_dcc_core import wrap_value
+
+SdfPath = getattr(meshy_dcc_core, "SdfPath", None)
+UsdStage = getattr(meshy_dcc_core, "UsdStage", None)
+VtValue = getattr(meshy_dcc_core, "VtValue", None)
+_SKIP_USD = pytest.mark.skipif(UsdStage is None, reason="Built without the `usd` Cargo feature")
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -47,6 +50,7 @@ def _stage_with_prims(prims: list[tuple[str, str]]) -> UsdStage:
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_USD
 class TestUsdStageTraverse:
     def test_traverse_empty_stage_returns_empty(self):
         stage = UsdStage("empty")
@@ -145,6 +149,7 @@ class TestUsdStageTraverse:
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_USD
 class TestUsdStagePrimsOfType:
     def test_prims_of_type_returns_empty_for_nonexistent_type(self):
         stage = _stage_with_prims([("/M", "Mesh")])
@@ -230,6 +235,7 @@ class TestUsdStagePrimsOfType:
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_USD
 class TestSdfPathChildParent:
     def test_child_creates_correct_path(self):
         p = SdfPath("/World")

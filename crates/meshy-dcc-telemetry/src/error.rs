@@ -48,6 +48,7 @@ pub enum TelemetryError {
     },
 }
 
+#[cfg(feature = "otel")]
 impl From<opentelemetry_sdk::error::OTelSdkError> for TelemetryError {
     fn from(e: opentelemetry_sdk::error::OTelSdkError) -> Self {
         TelemetryError::TracerProviderSetup(e.to_string())
@@ -104,6 +105,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "otel")]
     mod test_error_from {
         use super::*;
 

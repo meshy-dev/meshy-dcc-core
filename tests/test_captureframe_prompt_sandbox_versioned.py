@@ -12,16 +12,19 @@ import tempfile
 
 import pytest
 
+import meshy_dcc_core
 from meshy_dcc_core import CaptureFrame
 from meshy_dcc_core import Capturer
 from meshy_dcc_core import PromptArgument
 from meshy_dcc_core import PromptDefinition
-from meshy_dcc_core import PySharedBuffer
 from meshy_dcc_core import SandboxContext
 from meshy_dcc_core import SandboxPolicy
 from meshy_dcc_core import ToolRegistry
 from meshy_dcc_core import VersionConstraint
 from meshy_dcc_core import VersionedRegistry
+
+PySharedBuffer = getattr(meshy_dcc_core, "PySharedBuffer", None)
+_SKIP_SHM = pytest.mark.skipif(PySharedBuffer is None, reason="Built without the `shm` Cargo feature")
 
 # ─────────────────────────── CaptureFrame ────────────────────────────
 
@@ -160,6 +163,7 @@ class TestCaptureFrameProperties:
 # ─────────────────────── PySharedBuffer clear + open ─────────────────────────
 
 
+@_SKIP_SHM
 class TestPySharedBufferClearAndOpen:
     """PySharedBuffer.clear() and cross-instance open verification."""
 

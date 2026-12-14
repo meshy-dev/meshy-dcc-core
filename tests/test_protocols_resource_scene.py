@@ -19,15 +19,18 @@ from __future__ import annotations
 
 import pytest
 
+import meshy_dcc_core
 from meshy_dcc_core import CaptureResult
 from meshy_dcc_core import DccErrorCode
 from meshy_dcc_core import PromptArgument
 from meshy_dcc_core import PromptDefinition
-from meshy_dcc_core import PySceneDataKind
 from meshy_dcc_core import ResourceAnnotations
 from meshy_dcc_core import ResourceDefinition
 from meshy_dcc_core import ResourceTemplateDefinition
 from meshy_dcc_core import ScriptLanguage
+
+PySceneDataKind = getattr(meshy_dcc_core, "PySceneDataKind", None)
+_SKIP_SHM = pytest.mark.skipif(PySceneDataKind is None, reason="Built without the `shm` Cargo feature")
 
 # ---------------------------------------------------------------------------
 # ResourceAnnotations
@@ -279,6 +282,7 @@ class TestPromptDefinition:
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_SHM
 class TestPySceneDataKind:
     def test_geometry_exists(self):
         k = PySceneDataKind.Geometry

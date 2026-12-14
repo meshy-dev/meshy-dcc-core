@@ -19,6 +19,7 @@ workspace = true
 # returns CapabilityRecord arrays), so serde is a hard dependency.
 serde = { workspace = true }
 serde_json = { workspace = true }
+http = { workspace = true }
 uuid = { workspace = true }
 chrono = { version = "0.4", features = ["serde"] }
 meshy-dcc-gateway-search = { workspace = true }

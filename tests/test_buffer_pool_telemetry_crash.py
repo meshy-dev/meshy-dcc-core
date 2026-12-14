@@ -17,11 +17,17 @@ import pytest
 
 import meshy_dcc_core
 
+_SKIP_SHM = pytest.mark.skipif(
+    getattr(meshy_dcc_core, "PySharedBuffer", None) is None,
+    reason="Built without the `shm` Cargo feature",
+)
+
 # ---------------------------------------------------------------------------
 # PyBufferPool + PySharedBuffer
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_SHM
 class TestPyBufferPoolBasic:
     def test_construction(self) -> None:
         pool = meshy_dcc_core.PyBufferPool(4, 1024)
@@ -83,6 +89,7 @@ class TestPyBufferPoolBasic:
         assert pool.available() == 1
 
 
+@_SKIP_SHM
 class TestPySharedBuffer:
     def _make_pool_and_buf(self, capacity: int = 512) -> tuple:
         pool = meshy_dcc_core.PyBufferPool(2, capacity)

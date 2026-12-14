@@ -44,7 +44,12 @@
 pub mod capability;
 #[path = "naming/mod.rs"]
 pub mod capability_naming;
+/// Trace and caller-attribution value types shared by gateway routing and admin.
+#[allow(missing_docs)]
+pub mod domain;
 pub mod event;
+/// Persisted agent-feedback envelope types shared by gateway ingest and admin.
+pub mod feedback_report;
 
 /// Deprecated name for [`capability_naming`].
 #[deprecated(since = "0.20.9", note = "use capability_naming")]
