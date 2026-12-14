@@ -2006,9 +2006,41 @@ async fn gateway_rest_v1_call_single_tool_slug_accepts_params_alias() {
     assert_eq!(input["radius"], 3.0);
 }
 
+fn readiness_test_gateway(port: u16, ttl: Duration, tool: &str) -> (GatewayState, String) {
+    use crate::gateway::capability::{CapabilityRecord, InstanceFingerprint};
+
+    let mut gs = test_gateway_state("1.2.3");
+    gs.readiness_cache = Arc::new(crate::gateway::state::ReadinessCache::new(ttl));
+    let mut entry = ServiceEntry::new("maya", "127.0.0.1", port);
+    entry.metadata.insert(
+        crate::gateway::http_registration::ROLE_METADATA_KEY.into(),
+        crate::gateway::http_registration::ROLE_PER_DCC_SIDECAR.into(),
+    );
+    let iid = entry.instance_id;
+    gs.registry.register(entry).unwrap();
+
+    let slug = tool_slug("maya", &iid, tool);
+    let rec = CapabilityRecord::new(
+        slug.clone(),
+        tool.into(),
+        tool.into(),
+        Some("scene".into()),
+        tool,
+        vec![],
+        "maya".into(),
+        iid,
+        false,
+        true,
+        None,
+    );
+    gs.capability_index
+        .upsert_instance(iid, vec![rec], InstanceFingerprint(1));
+
+    (gs, slug)
+}
+
 #[tokio::test]
 async fn readiness_cache_skips_redundant_probes_within_ttl_and_reprobes_after_expiry() {
-    use crate::gateway::capability::{CapabilityRecord, InstanceFingerprint};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let readyz_hits = Arc::new(AtomicUsize::new(0));
@@ -2052,35 +2084,7 @@ async fn readiness_cache_skips_redundant_probes_within_ttl_and_reprobes_after_ex
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
 
-    let mut gs = test_gateway_state("1.2.3");
-    gs.readiness_cache = Arc::new(crate::gateway::state::ReadinessCache::new(
-        Duration::from_millis(120),
-    ));
-
-    let mut entry = ServiceEntry::new("maya", "127.0.0.1", port);
-    entry.metadata.insert(
-        crate::gateway::http_registration::ROLE_METADATA_KEY.into(),
-        crate::gateway::http_registration::ROLE_PER_DCC_SIDECAR.into(),
-    );
-    let iid = entry.instance_id;
-    gs.registry.register(entry).unwrap();
-
-    let slug = tool_slug("maya", &iid, "scene__ping");
-    let rec = CapabilityRecord::new(
-        slug.clone(),
-        "scene__ping".into(),
-        "scene__ping".into(),
-        Some("scene".into()),
-        "ping",
-        vec![],
-        "maya".into(),
-        iid,
-        false,
-        true,
-        None,
-    );
-    gs.capability_index
-        .upsert_instance(iid, vec![rec], InstanceFingerprint(1));
+    let (gs, slug) = readiness_test_gateway(port, Duration::from_millis(120), "scene__ping");
 
     // Back-to-back calls within TTL must issue only 1 readiness probe.
     for _ in 0..3 {
@@ -2126,7 +2130,6 @@ async fn readiness_cache_skips_redundant_probes_within_ttl_and_reprobes_after_ex
 
 #[tokio::test]
 async fn readiness_cache_evicts_immediately_on_backend_failure() {
-    use crate::gateway::capability::{CapabilityRecord, InstanceFingerprint};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let readyz_hits = Arc::new(AtomicUsize::new(0));
@@ -2178,36 +2181,7 @@ async fn readiness_cache_evicts_immediately_on_backend_failure() {
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
 
-    let mut gs = test_gateway_state("1.2.3");
-    // Long TTL so only eviction can force a second probe.
-    gs.readiness_cache = Arc::new(crate::gateway::state::ReadinessCache::new(
-        Duration::from_secs(30),
-    ));
-
-    let mut entry = ServiceEntry::new("maya", "127.0.0.1", port);
-    entry.metadata.insert(
-        crate::gateway::http_registration::ROLE_METADATA_KEY.into(),
-        crate::gateway::http_registration::ROLE_PER_DCC_SIDECAR.into(),
-    );
-    let iid = entry.instance_id;
-    gs.registry.register(entry).unwrap();
-
-    let slug = tool_slug("maya", &iid, "scene__ping");
-    let rec = CapabilityRecord::new(
-        slug.clone(),
-        "scene__ping".into(),
-        "scene__ping".into(),
-        Some("scene".into()),
-        "ping",
-        vec![],
-        "maya".into(),
-        iid,
-        false,
-        true,
-        None,
-    );
-    gs.capability_index
-        .upsert_instance(iid, vec![rec], InstanceFingerprint(1));
+    let (gs, slug) = readiness_test_gateway(port, Duration::from_secs(30), "scene__ping");
 
     // Call 1 populates cache (1 probe).
     let (status, _) = response_json(
@@ -2258,7 +2232,6 @@ async fn readiness_cache_evicts_immediately_on_backend_failure() {
 
 #[tokio::test]
 async fn readiness_cache_does_not_renew_expired_probe_after_long_call() {
-    use crate::gateway::capability::{CapabilityRecord, InstanceFingerprint};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let readyz_hits = Arc::new(AtomicUsize::new(0));
@@ -2306,35 +2279,7 @@ async fn readiness_cache_does_not_renew_expired_probe_after_long_call() {
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
 
-    let mut gs = test_gateway_state("1.2.3");
-    gs.readiness_cache = Arc::new(crate::gateway::state::ReadinessCache::new(
-        Duration::from_millis(80),
-    ));
-
-    let mut entry = ServiceEntry::new("maya", "127.0.0.1", port);
-    entry.metadata.insert(
-        crate::gateway::http_registration::ROLE_METADATA_KEY.into(),
-        crate::gateway::http_registration::ROLE_PER_DCC_SIDECAR.into(),
-    );
-    let iid = entry.instance_id;
-    gs.registry.register(entry).unwrap();
-
-    let slug = tool_slug("maya", &iid, "scene__slow_ping");
-    let rec = CapabilityRecord::new(
-        slug.clone(),
-        "scene__slow_ping".into(),
-        "scene__slow_ping".into(),
-        Some("scene".into()),
-        "slow ping",
-        vec![],
-        "maya".into(),
-        iid,
-        false,
-        true,
-        None,
-    );
-    gs.capability_index
-        .upsert_instance(iid, vec![rec], InstanceFingerprint(1));
+    let (gs, slug) = readiness_test_gateway(port, Duration::from_millis(80), "scene__slow_ping");
 
     // Call 1 probes readiness at t=0, then executes for 140ms (> 80ms TTL).
     let (status, body) = response_json(
@@ -2369,4 +2314,86 @@ async fn readiness_cache_does_not_renew_expired_probe_after_long_call() {
     );
 
     server.abort();
+}
+
+#[tokio::test]
+async fn readiness_cache_late_success_cannot_restore_readiness_after_a_failed_probe() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    let readyz_hits = Arc::new(AtomicUsize::new(0));
+    let call_hits = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let readyz_hits_srv = readyz_hits.clone();
+    let call_hits_srv = call_hits.clone();
+    let entered_srv = entered.clone();
+    let resume_srv = resume.clone();
+
+    let app = axum::Router::new()
+        .route(
+            "/v1/readyz",
+            axum::routing::get(move || {
+                let hits = readyz_hits_srv.clone();
+                async move {
+                    let ready = hits.fetch_add(1, Ordering::SeqCst) == 0;
+                    axum::Json(json!({"process": true, "dispatcher": true, "dcc": ready}))
+                }
+            }),
+        )
+        .route(
+            "/mcp",
+            axum::routing::post(move |axum::Json(req): axum::Json<Value>| {
+                let hits = call_hits_srv.clone();
+                let entered = entered_srv.clone();
+                let resume = resume_srv.clone();
+                async move {
+                    if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                        entered.notify_one();
+                        resume.notified().await;
+                    }
+                    axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": {"content": [{"type": "text", "text": "ok"}], "isError": false}
+                    }))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+    // Keep the first probe within its TTL throughout the controlled interleaving.
+    let (gs, slug) = readiness_test_gateway(port, Duration::from_secs(30), "scene__ping");
+    let invoke = || {
+        handle_v1_call(
+            State(gs.clone()),
+            HeaderMap::new(),
+            Json(json!({"tool_slug": slug, "arguments": {}})),
+        )
+    };
+    let overlapping_call = async {
+        entered.notified().await;
+        assert_eq!(invoke().await.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(readyz_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(call_hits.load(Ordering::SeqCst), 1);
+        resume.notify_one();
+    };
+    let (first, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(invoke(), overlapping_call)
+    })
+    .await
+    .expect("the second call must be able to probe while the first is in flight");
+    assert_eq!(first.status(), StatusCode::OK);
+
+    let retry = invoke().await;
+    server.abort();
+    assert_eq!(
+        call_hits.load(Ordering::SeqCst),
+        1,
+        "the host is still unready"
+    );
+    assert_eq!(readyz_hits.load(Ordering::SeqCst), 3);
+    assert_eq!(retry.status(), StatusCode::BAD_GATEWAY);
 }

@@ -812,12 +812,14 @@ pub async fn call_service(
         meta_with_agent_context(meta, agent_context),
         host_ms,
     );
-    let needs_readiness_check = !is_backend_job_tool(&record.backend_tool);
-    let call_result = if is_backend_job_tool(&record.backend_tool)
-        || (entry_uses_sidecar_dispatch(&entry) && !use_discovery_dispatch)
-    {
-        let require_ready =
-            needs_readiness_check && !gs.readiness_cache.is_fresh(entry.instance_id, &url);
+    let job_tool = is_backend_job_tool(&record.backend_tool);
+    let via_backend = job_tool || (entry_uses_sidecar_dispatch(&entry) && !use_discovery_dispatch);
+    let readiness_probe = if via_backend && !job_tool {
+        gs.readiness_cache.probe_if_needed(entry.instance_id, &url)
+    } else {
+        None
+    };
+    let call_result = if via_backend {
         // MCP metadata belongs beside arguments, never inside tool kwargs.
         let params = json!({
             "name": &record.callable_id,
@@ -832,7 +834,7 @@ pub async fn call_service(
                 method: "tools/call",
                 params: Some(params),
                 request_id: Some(request_id.clone()),
-                require_ready,
+                require_ready: readiness_probe.is_some(),
                 trace_context,
                 traffic_capture: Some(&gs.traffic_capture),
                 timeout,
@@ -860,9 +862,8 @@ pub async fn call_service(
 
     match call_result {
         Ok((mut result, readiness_verified_at)) => {
-            if let Some(verified_at) = readiness_verified_at {
-                gs.readiness_cache
-                    .mark_ready_at(entry.instance_id, &url, verified_at);
+            if let (Some(probe), Some(verified_at)) = (readiness_probe, readiness_verified_at) {
+                probe.mark_ready_at(verified_at);
             }
             inject_call_instance_meta(&mut result, &entry);
             Ok(result)
