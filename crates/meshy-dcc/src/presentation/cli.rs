@@ -1456,15 +1456,16 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
         );
     }
 
-    let show_update_notices = DESKTOP_UPDATES_SUPPORTED && !explicit_update_command;
     super::update_cmd::surface_cached_cli_update(
         &mut value,
         &writer,
         &base_url,
-        show_update_notices,
+        DESKTOP_UPDATES_SUPPORTED && !explicit_update_command,
     )?;
 
-    if show_update_notices
+    // A gateway reading only the previous registry also needs a restart
+    // when the client has no desktop updater.
+    if !explicit_update_command
         && !failed
         && explicit_exit_code.unwrap_or_default() == 0
         && let Some(notice) = gateway_ensure::pending_server_update_notice()
