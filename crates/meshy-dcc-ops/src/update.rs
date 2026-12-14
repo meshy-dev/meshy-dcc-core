@@ -2,6 +2,7 @@
 //! `meshy-dcc update` and `POST /admin/api/update`.
 
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::Context;
 use meshy_dcc_lifecycle::domain::rest::Endpoint;
@@ -18,6 +19,165 @@ pub const CLI_VERSION: &str = meshy_dcc_updater::meshy_release::PRODUCT_VERSION;
 
 pub const SUCCESS_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 pub const FAILURE_RETRY_INTERVAL_SECS: u64 = 60 * 60;
+
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const VERSION_PROBE_POLL: Duration = Duration::from_millis(20);
+
+/// Parse a release version from `--version` output (such as `"meshy-dcc 0.2.9"`,
+/// `"meshy-dcc-server 0.3.0"`, or `"v0.2.9"`).
+#[must_use]
+pub fn parse_binary_version_output(output: &str) -> Option<String> {
+    let line = output.lines().find(|line| !line.trim().is_empty())?.trim();
+    let token = line.split_whitespace().last()?;
+    let version = token.trim().strip_prefix('v').unwrap_or(token.trim());
+    is_valid_version_token(version).then(|| version.to_owned())
+}
+
+fn is_valid_version_token(version: &str) -> bool {
+    if version.is_empty() || version.len() > 128 {
+        return false;
+    }
+    if !version
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+    {
+        return false;
+    }
+    let core = version.split(['-', '+']).next().unwrap_or_default();
+    let mut segments = core.split('.');
+    let first = segments.next().unwrap_or_default();
+    let second = segments.next().unwrap_or_default();
+    !first.is_empty()
+        && !second.is_empty()
+        && first.bytes().all(|b| b.is_ascii_digit())
+        && second.bytes().all(|b| b.is_ascii_digit())
+        && segments.all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn same_executable(left: &Path, right: &Path) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => crate::current_exe::resolve(left) == crate::current_exe::resolve(right),
+    }
+}
+
+/// Resolve the installed build version of `target_exe`.
+///
+/// When `target_exe` refers to the currently running executable, returns
+/// `current_process_version` directly without spawning a subprocess. For a
+/// sibling binary on disk, probes `target_exe --version` with
+/// `LEAVE_STAGED_UPDATE_ENV=1` so probing never applies a pending update stage.
+pub async fn resolve_installed_binary_version(
+    target_exe: &Path,
+    current_process_version: &str,
+) -> Result<String, String> {
+    let target = target_exe.to_path_buf();
+    let current = current_process_version.to_owned();
+    tokio::task::spawn_blocking(move || {
+        resolve_installed_binary_version_blocking(&target, &current)
+    })
+    .await
+    .map_err(|err| format!("resolving installed binary version failed: {err}"))?
+}
+
+fn resolve_installed_binary_version_blocking(
+    target_exe: &Path,
+    current_process_version: &str,
+) -> Result<String, String> {
+    if crate::current_exe::current_exe()
+        .ok()
+        .is_some_and(|me| same_executable(target_exe, &me))
+    {
+        return Ok(current_process_version.to_owned());
+    }
+    probe_binary_version(target_exe)
+}
+
+fn probe_binary_version(path: &Path) -> Result<String, String> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+
+    let mut command = Command::new(path);
+    command
+        .arg("--version")
+        .env(
+            meshy_dcc_updater::leave_staged::LEAVE_STAGED_UPDATE_ENV,
+            "1",
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = command.spawn().map_err(|err| {
+        format!(
+            "failed to determine installed version of {}: {err}",
+            path.display()
+        )
+    })?;
+    let deadline = std::time::Instant::now() + VERSION_PROBE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "probing installed version of {} timed out after {} s",
+                        path.display(),
+                        VERSION_PROBE_TIMEOUT.as_secs()
+                    ));
+                }
+                std::thread::sleep(VERSION_PROBE_POLL);
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "waiting for version probe of {} failed: {err}",
+                    path.display()
+                ));
+            }
+        }
+    };
+
+    let mut stdout = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        let _ = pipe.read_to_string(&mut stdout);
+    }
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+
+    if !status.success() {
+        let detail = stderr.trim();
+        let detail = if detail.is_empty() {
+            format!("exited with status {status}")
+        } else {
+            detail.to_string()
+        };
+        return Err(format!(
+            "failed to determine installed version of {}: {detail}",
+            path.display()
+        ));
+    }
+
+    parse_binary_version_output(&stdout)
+        .or_else(|| parse_binary_version_output(&stderr))
+        .ok_or_else(|| {
+            format!(
+                "could not parse installed version from {} --version output",
+                path.display()
+            )
+        })
+}
 
 /// Which executable a staged binary update is bound to.
 #[derive(Debug, Clone, Copy)]
@@ -197,6 +357,7 @@ pub async fn apply_checked_update(
     let downloaded_path = downloaded.path().to_path_buf();
     let sha256 = downloaded.sha256().clone();
     let stage_binary = binary_name.to_owned();
+    let source_version = info.current_version.clone();
     let stage_downloaded = downloaded_path.clone();
 
     tokio::task::spawn_blocking(move || match explicit_target {
@@ -204,6 +365,7 @@ pub async fn apply_checked_update(
             &stage_downloaded,
             &stage_binary,
             &target_exe,
+            &source_version,
             &sha256,
         ),
         None => Updater::stage_verified_update(&stage_downloaded, &stage_binary, &sha256),
@@ -277,12 +439,14 @@ pub async fn stage_server_update_from_check(
     let downloaded_path = downloaded.path().to_path_buf();
     let sha256 = downloaded.sha256().clone();
     let target_exe = target_exe.to_path_buf();
+    let source_version = info.current_version.clone();
     let stage_downloaded = downloaded_path.clone();
     let staged = tokio::task::spawn_blocking(move || {
         Updater::stage_verified_update_for(
             &stage_downloaded,
             SERVER_BINARY_NAME,
             &target_exe,
+            &source_version,
             &sha256,
         )
     })
@@ -579,7 +743,7 @@ mod tests {
 
         let cli_info = UpdateInfo {
             update_available: true,
-            current_version: CLI_VERSION.into(),
+            current_version: "0.2.9".into(),
             latest_version: "99.0.0".into(),
             download_url: Some(format!("http://{addr}/cli.bin")),
             sha256: Some(cli_sha),
@@ -595,15 +759,25 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(cli_res["status"], "staged");
+        assert_eq!(cli_res["current_version"], "0.2.9");
         assert_eq!(cli_res["latest_version"], "99.0.0");
         assert!(meshy_dcc_updater::staged_update_pending(
             CLI_BINARY_NAME,
             &fake_cli
         ));
+        assert!(
+            meshy_dcc_updater::apply_staged_binary_update_for_build(
+                CLI_BINARY_NAME,
+                &fake_cli,
+                "0.2.9",
+            )
+            .unwrap()
+        );
+        assert_eq!(std::fs::read(&fake_cli).unwrap(), new_cli_bytes);
 
         let server_info = UpdateInfo {
             update_available: true,
-            current_version: CLI_VERSION.into(),
+            current_version: "0.2.9".into(),
             latest_version: "99.0.0".into(),
             download_url: Some(format!("http://{addr}/server.bin")),
             sha256: Some(server_sha),
@@ -612,12 +786,78 @@ mod tests {
         };
         let srv_res = stage_server_update_from_check(Ok(server_info), &fake_server).await;
         assert_eq!(srv_res["status"], "staged");
+        assert_eq!(srv_res["current_version"], "0.2.9");
         assert_eq!(srv_res["latest_version"], "99.0.0");
         assert!(meshy_dcc_updater::staged_update_pending(
             SERVER_BINARY_NAME,
             &fake_server
         ));
+        assert!(
+            meshy_dcc_updater::apply_staged_binary_update_for_build(
+                SERVER_BINARY_NAME,
+                &fake_server,
+                "0.2.9",
+            )
+            .unwrap()
+        );
+        assert_eq!(std::fs::read(&fake_server).unwrap(), new_server_bytes);
 
         server.abort();
+    }
+
+    #[test]
+    fn parses_standard_binary_version_outputs() {
+        assert_eq!(
+            parse_binary_version_output("meshy-dcc 0.2.9\n"),
+            Some("0.2.9".into())
+        );
+        assert_eq!(
+            parse_binary_version_output("meshy-dcc-server 0.3.0-rc.1\r\n"),
+            Some("0.3.0-rc.1".into())
+        );
+        assert_eq!(parse_binary_version_output("v1.2.3"), Some("1.2.3".into()));
+        assert_eq!(parse_binary_version_output("meshy-dcc unknown"), None);
+        assert_eq!(parse_binary_version_output(""), None);
+    }
+
+    #[tokio::test]
+    async fn resolve_installed_binary_version_probes_sibling_with_leave_staged_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let path = dir.path().join("meshy-dcc");
+                std::fs::write(
+                    &path,
+                    "#!/bin/sh\nif [ \"$MESHY_DCC_LEAVE_STAGED_UPDATE\" != \"1\" ]; then exit 42; fi\necho \"meshy-dcc 0.2.9\"\n",
+                )
+                .unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                path
+            }
+            #[cfg(windows)]
+            {
+                let path = dir.path().join("meshy-dcc.cmd");
+                std::fs::write(
+                    &path,
+                    "@echo off\r\nif not \"%MESHY_DCC_LEAVE_STAGED_UPDATE%\"==\"1\" exit /b 42\r\necho meshy-dcc 0.2.9\r\n",
+                )
+                .unwrap();
+                path
+            }
+        };
+
+        let resolved = resolve_installed_binary_version(&script, "0.3.0")
+            .await
+            .unwrap();
+        assert_eq!(resolved, "0.2.9");
+
+        // Running executable resolves directly without spawning.
+        let current = crate::current_exe::current_exe().unwrap();
+        let self_ver = resolve_installed_binary_version(&current, "9.8.7")
+            .await
+            .unwrap();
+        assert_eq!(self_ver, "9.8.7");
     }
 }

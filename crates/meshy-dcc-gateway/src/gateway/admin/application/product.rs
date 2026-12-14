@@ -14,9 +14,10 @@
 //! - `POST /api/update`             — stage updates in-process, then spawn a
 //!   detached `meshy-dcc gateway restart` so this HTTP 202 reply returns first
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::Json;
@@ -25,13 +26,14 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use meshy_dcc_lifecycle::application::install::InstallExecutionReport;
 use meshy_dcc_lifecycle::domain::install::InstallRequest;
 use meshy_dcc_ops::agent_skill;
 use meshy_dcc_ops::connectors;
 use meshy_dcc_ops::report::{self, InProcessGatewayReportContext};
 use meshy_dcc_ops::update::{
     CLI_BINARY_NAME, CLI_VERSION, SERVER_BINARY_NAME, StageTarget, apply_checked_update,
-    package_managed_payload, stage_server_update_from_check,
+    package_managed_payload, resolve_installed_binary_version, stage_server_update_from_check,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -115,16 +117,21 @@ fn valid_id(value: &str) -> bool {
 }
 
 /// One install at a time: two would race on the same host files.
-fn install_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+fn install_lock() -> &'static Arc<tokio::sync::Mutex<()>> {
+    static LOCK: OnceLock<Arc<tokio::sync::Mutex<()>>> = OnceLock::new();
+    LOCK.get_or_init(|| Arc::new(tokio::sync::Mutex::new(())))
 }
 
 /// `GET /admin/api/connectors`
 pub async fn handle_connectors() -> Response {
+    let offline = match connectors::install_offline_from_env() {
+        Ok(offline) => offline,
+        Err(message) => return error(StatusCode::BAD_GATEWAY, "connectors_failed", message),
+    };
+    let catalog = connectors::catalog_path_from_env();
     match tokio::time::timeout(
         READ_TIMEOUT,
-        connectors::list_dcc_types(None, None, false, None),
+        connectors::list_dcc_types(catalog.as_deref(), None, offline, None),
     )
     .await
     {
@@ -156,8 +163,63 @@ pub struct InstallConnectorBody {
     pub dcc_path: Option<PathBuf>,
 }
 
+/// Run an install worker while keeping both `lock` and the gateway's busy
+/// admin-write counter held for the full lifetime of the worker — even when
+/// the HTTP deadline fires first and the worker keeps running in the
+/// background.
+pub(crate) async fn run_connector_install_with_timeout<F>(
+    s: &AdminState,
+    lock: &'static Arc<tokio::sync::Mutex<()>>,
+    timeout: Duration,
+    work: F,
+) -> Response
+where
+    F: Future<Output = anyhow::Result<InstallExecutionReport>> + Send + 'static,
+{
+    let Ok(lock_guard) = Arc::clone(lock).try_lock_owned() else {
+        return error(
+            StatusCode::CONFLICT,
+            "install_in_progress",
+            "another connector is being installed",
+        );
+    };
+    let busy_guard = s.gateway.ingress.begin_owned_admin_write();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let result = work.await;
+        drop(lock_guard);
+        drop(busy_guard);
+        let _ = tx.send(result);
+    });
+
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(Ok(report))) => Json(report).into_response(),
+        Ok(Ok(Err(err))) => error(
+            StatusCode::BAD_GATEWAY,
+            "install_failed",
+            format!("{err:#}"),
+        ),
+        Ok(Err(_)) => error(
+            StatusCode::BAD_GATEWAY,
+            "install_failed",
+            "connector install task exited unexpectedly",
+        ),
+        Err(_) => error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "operation_timeout",
+            format!(
+                "connector install did not finish within {} s; it may still be completing in the background",
+                timeout.as_secs()
+            ),
+        ),
+    }
+}
+
 /// `POST /admin/api/connectors/install`
-pub async fn handle_connector_install(Json(body): Json<InstallConnectorBody>) -> Response {
+pub async fn handle_connector_install(
+    State(s): State<AdminState>,
+    Json(body): Json<InstallConnectorBody>,
+) -> Response {
     if !valid_id(&body.dcc_type) {
         return error(
             StatusCode::BAD_REQUEST,
@@ -183,44 +245,27 @@ pub async fn handle_connector_install(Json(body): Json<InstallConnectorBody>) ->
             "the app location must be a full path",
         );
     }
-    let Ok(_guard) = install_lock().try_lock() else {
-        return error(
-            StatusCode::CONFLICT,
-            "install_in_progress",
-            "another connector is being installed",
-        );
+    let offline = match connectors::install_offline_from_env() {
+        Ok(offline) => offline,
+        Err(message) => return error(StatusCode::BAD_GATEWAY, "install_failed", message),
     };
     let request = InstallRequest {
         dcc_type: body.dcc_type,
         version: None,
-        catalog_path: None,
-        python: None,
-        dcc_path: body.dcc_path,
-        plugin_source: None,
-        adobe_debug_root: None,
+        catalog_path: connectors::catalog_path_from_env(),
+        python: connectors::install_python_from_env(),
+        dcc_path: body.dcc_path.or_else(connectors::dcc_path_from_env),
+        plugin_source: connectors::plugin_source_from_env(),
+        adobe_debug_root: connectors::adobe_debug_root_from_env(),
         project: body.project,
     };
-    match tokio::time::timeout(
+    run_connector_install_with_timeout(
+        &s,
+        install_lock(),
         INSTALL_TIMEOUT,
-        connectors::execute_connector_install(request, false, true),
+        connectors::execute_connector_install(request, offline, true),
     )
     .await
-    {
-        Ok(Ok(report)) => Json(report).into_response(),
-        Ok(Err(err)) => error(
-            StatusCode::BAD_GATEWAY,
-            "install_failed",
-            format!("{err:#}"),
-        ),
-        Err(_) => error(
-            StatusCode::GATEWAY_TIMEOUT,
-            "operation_timeout",
-            format!(
-                "connector install did not finish within {} s",
-                INSTALL_TIMEOUT.as_secs()
-            ),
-        ),
-    }
 }
 
 /// `GET /admin/api/agents`
@@ -376,9 +421,9 @@ pub async fn handle_report(State(s): State<AdminState>, Json(body): Json<ReportB
 }
 
 /// One update at a time: two would race on the same staged files.
-fn update_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+fn update_lock() -> &'static Arc<tokio::sync::Mutex<()>> {
+    static LOCK: OnceLock<Arc<tokio::sync::Mutex<()>>> = OnceLock::new();
+    LOCK.get_or_init(|| Arc::new(tokio::sync::Mutex::new(())))
 }
 
 fn manifest_error_to_update_error(
@@ -446,10 +491,14 @@ async fn run_in_process_update(s: &AdminState) -> Result<Value, String> {
         }
     };
 
+    let cli_version = match cli_exe.as_deref() {
+        Some(path) => resolve_installed_binary_version(path, &s.gateway.server_version).await?,
+        None => CLI_VERSION.to_owned(),
+    };
     let cli_check = crate::gateway::handlers::update_impl::evaluate_manifest_entry(
         &manifest,
         CLI_BINARY_NAME,
-        CLI_VERSION,
+        &cli_version,
     )
     .map_err(|(status, body)| manifest_error_to_update_error(status, &body));
 
@@ -465,13 +514,23 @@ async fn run_in_process_update(s: &AdminState) -> Result<Value, String> {
     if value.get("error").is_none()
         && let Some(server_exe) = server_exe
     {
-        let server_check = crate::gateway::handlers::update_impl::evaluate_manifest_entry(
-            &manifest,
-            SERVER_BINARY_NAME,
-            &s.gateway.server_version,
-        )
-        .map_err(|(status, body)| manifest_error_to_update_error(status, &body));
-        let server = stage_server_update_from_check(server_check, &server_exe).await;
+        let server = match resolve_installed_binary_version(&server_exe, &s.gateway.server_version)
+            .await
+        {
+            Ok(server_version) => {
+                let server_check = crate::gateway::handlers::update_impl::evaluate_manifest_entry(
+                    &manifest,
+                    SERVER_BINARY_NAME,
+                    &server_version,
+                )
+                .map_err(|(status, body)| manifest_error_to_update_error(status, &body));
+                stage_server_update_from_check(server_check, &server_exe).await
+            }
+            Err(message) => json!({
+                "status": "failed",
+                "message": message,
+            }),
+        };
         value["server_update"] = server;
     }
 
@@ -499,19 +558,39 @@ async fn run_in_process_update(s: &AdminState) -> Result<Value, String> {
 /// - `up_to_date`: this gateway already runs the latest release.
 /// - `update_failed` (502): the update result says why; nothing was restarted.
 pub async fn handle_update(State(s): State<AdminState>) -> Response {
-    let Ok(_guard) = update_lock().try_lock() else {
+    let Ok(lock_guard) = Arc::clone(update_lock()).try_lock_owned() else {
         return error(
             StatusCode::CONFLICT,
             "update_in_progress",
             "an update is already running",
         );
     };
-    let update = match tokio::time::timeout(UPDATE_TIMEOUT, run_in_process_update(&s)).await {
-        Ok(Ok(update)) => update,
-        Ok(Err(message)) => {
+    let busy_guard = s.gateway.ingress.begin_owned_admin_write();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let state_for_update = s.clone();
+    tokio::spawn(async move {
+        let result = run_in_process_update(&state_for_update).await;
+        let _ = tx.send((result, lock_guard, busy_guard));
+    });
+    let (update, _lock_guard, _busy_guard) = match tokio::time::timeout(UPDATE_TIMEOUT, rx).await {
+        Ok(Ok((Ok(update), lock_guard, busy_guard))) => (update, lock_guard, busy_guard),
+        Ok(Ok((Err(message), lock_guard, busy_guard))) => {
+            drop(lock_guard);
+            drop(busy_guard);
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({"ok": false, "error": "update_failed", "message": message})),
+            )
+                .into_response();
+        }
+        Ok(Err(_)) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "ok": false,
+                    "error": "update_failed",
+                    "message": "update task exited unexpectedly",
+                })),
             )
                 .into_response();
         }
@@ -520,7 +599,7 @@ pub async fn handle_update(State(s): State<AdminState>) -> Response {
                 StatusCode::GATEWAY_TIMEOUT,
                 "operation_timeout",
                 format!(
-                    "update did not finish within {} s",
+                    "update did not finish within {} s; it may still be completing in the background",
                     UPDATE_TIMEOUT.as_secs()
                 ),
             );

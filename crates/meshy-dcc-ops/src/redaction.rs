@@ -83,7 +83,11 @@ fn endpoint_key(key: &str) -> bool {
 
 fn identifier_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    lower == "pid" || lower.ends_with("_pid") || lower.ends_with("_id")
+    lower == "pid"
+        || lower.ends_with("_pid")
+        || lower.ends_with("_id")
+        || lower == "instance_short"
+        || lower == "display_name"
 }
 
 /// Redact a short value if it contains an absolute path, URI scheme, or credential marker.

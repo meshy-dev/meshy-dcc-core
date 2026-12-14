@@ -194,6 +194,20 @@ pub fn sanitize_environment(mut snapshot: Value, registry_dir: Option<PathBuf>) 
     {
         direct.remove("not_ready_instances");
     }
+    if let Some(dead) = snapshot.pointer_mut("/local/inventory/dead")
+        && let Some(rows) = dead.as_array()
+    {
+        *dead = Value::Array(
+            rows.iter()
+                .map(|row| {
+                    json!({
+                        "dcc_type": row.get("dcc_type").cloned().unwrap_or(Value::Null),
+                        "status": row.get("status").cloned().unwrap_or(Value::Null),
+                    })
+                })
+                .collect(),
+        );
+    }
     snapshot["connectors"] = installed_connectors();
     snapshot["instances"] = registry_dir.map(live_instances).unwrap_or(Value::Null);
     project_public_doctor(&snapshot)
@@ -634,5 +648,71 @@ mod tests {
         assert_eq!(env["gateway"]["status"]["pid"], "[id-redacted]");
         assert!(env["connectors"].is_array());
         assert!(env["instances"].is_array());
+    }
+
+    #[test]
+    fn dead_connectors_do_not_expose_names_or_short_identifiers_in_reports() {
+        use meshy_dcc_transport::discovery::file_registry::FileRegistry;
+        use meshy_dcc_transport::discovery::types::ServiceEntry;
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = FileRegistry::new(dir.path()).unwrap();
+        let mut dead = ServiceEntry::new("maya", "127.0.0.1", 18080);
+        dead.display_name = Some("ClientSecretProject-HeroRig".into());
+        dead.pid = Some(999_999);
+        dead.host_pid = Some(999_998);
+        dead.last_heartbeat = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        let dead_id = dead.instance_id.to_string();
+        let dead_short: String = dead
+            .instance_id
+            .simple()
+            .to_string()
+            .chars()
+            .take(8)
+            .collect();
+        registry.register(dead).unwrap();
+
+        // In-process gateway environment path:
+        let in_process = collect_in_process_environment(&InProcessGatewayReportContext {
+            registry_dir: dir.path().to_path_buf(),
+            own_port: 19765,
+            server_version: CLI_VERSION.into(),
+        });
+        assert_eq!(
+            in_process["local"]["inventory"]["dead"],
+            json!([{"dcc_type": "maya", "status": "available"}])
+        );
+        let serialized_gateway = in_process.to_string();
+        assert!(!serialized_gateway.contains("ClientSecretProject-HeroRig"));
+        assert!(!serialized_gateway.contains(&dead_short));
+        assert!(!serialized_gateway.contains(&dead_id));
+
+        // CLI doctor -> sanitize_environment path:
+        let inventory = local_registry::inspect_local_instances(dir.path().to_path_buf());
+        let cli_snapshot = json!({
+            "profile": { "selected": { "mode": "local" } },
+            "local": {
+                "registry_dir": dir.path(),
+                "inventory": local_inventory_json(dir.path(), &inventory),
+            },
+        });
+        let sanitized_cli = sanitize_environment(cli_snapshot, Some(dir.path().to_path_buf()));
+        assert_eq!(
+            sanitized_cli["local"]["inventory"]["dead"],
+            json!([{"dcc_type": "maya", "status": "available"}])
+        );
+        let serialized_cli = sanitized_cli.to_string();
+        assert!(!serialized_cli.contains("ClientSecretProject-HeroRig"));
+        assert!(!serialized_cli.contains(&dead_short));
+        assert!(!serialized_cli.contains(&dead_id));
+
+        // Defense-in-depth in project_public_doctor for any remaining objects:
+        let projected = project_public_doctor(&json!({
+            "display_name": "ClientSecretProject-HeroRig",
+            "instance_short": dead_short,
+        }));
+        assert_eq!(projected["display_name"], "[id-redacted]");
+        assert_eq!(projected["instance_short"], "[id-redacted]");
     }
 }

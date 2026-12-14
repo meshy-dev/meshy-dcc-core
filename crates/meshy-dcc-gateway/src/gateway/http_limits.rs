@@ -78,6 +78,12 @@ impl GatewayIngressState {
         AdminWrite(&self.pending_admin_writes)
     }
 
+    #[cfg(feature = "admin")]
+    pub(crate) fn begin_owned_admin_write(self: &Arc<Self>) -> OwnedAdminWrite {
+        self.pending_admin_writes.fetch_add(1, Ordering::Relaxed);
+        OwnedAdminWrite(Arc::clone(self))
+    }
+
     pub(crate) fn pending_admin_writes(&self) -> usize {
         self.pending_admin_writes.load(Ordering::Relaxed)
     }
@@ -119,6 +125,16 @@ struct AdminWrite<'a>(&'a AtomicUsize);
 impl Drop for AdminWrite<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "admin")]
+pub(crate) struct OwnedAdminWrite(Arc<GatewayIngressState>);
+
+#[cfg(feature = "admin")]
+impl Drop for OwnedAdminWrite {
+    fn drop(&mut self) {
+        self.0.pending_admin_writes.fetch_sub(1, Ordering::Relaxed);
     }
 }
 

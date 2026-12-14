@@ -13,6 +13,75 @@ use meshy_dcc_lifecycle::application::local_registry::list_local_instances;
 use meshy_dcc_lifecycle::domain::install::{InstallPlan, InstallRequest};
 use serde_json::Value;
 
+/// Environment variable toggling offline mode for connector catalog listing
+/// and installation, matching `meshy-dcc dcc-types --offline` and
+/// `meshy-dcc install --offline`.
+pub const INSTALL_OFFLINE_ENV: &str = "MESHY_DCC_INSTALL_OFFLINE";
+
+/// Parse `MESHY_DCC_INSTALL_OFFLINE` using the same boolean semantics as the
+/// `meshy-dcc` CLI (`clap`'s `BoolValueParser`: exact `"true"` or `"false"`).
+pub fn parse_install_offline(raw: &str) -> Result<bool, String> {
+    match raw {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(format!(
+            "invalid value '{other}' for {INSTALL_OFFLINE_ENV} (expected 'true' or 'false')"
+        )),
+    }
+}
+
+/// Read `MESHY_DCC_INSTALL_OFFLINE` from the process environment using the
+/// same boolean semantics as `meshy-dcc dcc-types` and `meshy-dcc install`.
+pub fn install_offline_from_env() -> Result<bool, String> {
+    match std::env::var(INSTALL_OFFLINE_ENV) {
+        Ok(value) => parse_install_offline(&value),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!(
+            "invalid non-UTF-8 value for {INSTALL_OFFLINE_ENV} (expected 'true' or 'false')"
+        )),
+    }
+}
+
+fn non_empty_env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn non_empty_env_string(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+/// Read `MESHY_DCC_CATALOG_PATH` if set and non-empty.
+#[must_use]
+pub fn catalog_path_from_env() -> Option<PathBuf> {
+    non_empty_env_path("MESHY_DCC_CATALOG_PATH")
+}
+
+/// Read `MESHY_DCC_INSTALL_PYTHON` if set and non-empty.
+#[must_use]
+pub fn install_python_from_env() -> Option<String> {
+    non_empty_env_string("MESHY_DCC_INSTALL_PYTHON")
+}
+
+/// Read `MESHY_DCC_DCC_PATH` if set and non-empty.
+#[must_use]
+pub fn dcc_path_from_env() -> Option<PathBuf> {
+    non_empty_env_path("MESHY_DCC_DCC_PATH")
+}
+
+/// Read `MESHY_DCC_PLUGIN_SOURCE` if set and non-empty.
+#[must_use]
+pub fn plugin_source_from_env() -> Option<PathBuf> {
+    non_empty_env_path("MESHY_DCC_PLUGIN_SOURCE")
+}
+
+/// Read `MESHY_DCC_ADOBE_DEBUG_ROOT` if set and non-empty.
+#[must_use]
+pub fn adobe_debug_root_from_env() -> Option<PathBuf> {
+    non_empty_env_path("MESHY_DCC_ADOBE_DEBUG_ROOT")
+}
+
 /// List catalog connector types with installed receipts, or inspect discovery
 /// for a single `dcc_type`, returning the shared JSON contract for
 /// `meshy-dcc dcc-types` and `GET /admin/api/connectors`.
@@ -145,5 +214,23 @@ mod tests {
             .unwrap();
         assert_eq!(report.status, "failed");
         assert!(report.exit_code != 0);
+    }
+
+    #[test]
+    fn install_offline_env_matches_cli_boolean_semantics() {
+        let _unset = meshy_dcc_test_utils::EnvVarGuard::set(INSTALL_OFFLINE_ENV, None);
+        assert_eq!(install_offline_from_env(), Ok(false));
+        drop(_unset);
+
+        let _true = meshy_dcc_test_utils::EnvVarGuard::set(INSTALL_OFFLINE_ENV, Some("true"));
+        assert_eq!(install_offline_from_env(), Ok(true));
+        drop(_true);
+
+        let _false = meshy_dcc_test_utils::EnvVarGuard::set(INSTALL_OFFLINE_ENV, Some("false"));
+        assert_eq!(install_offline_from_env(), Ok(false));
+        drop(_false);
+
+        let _invalid = meshy_dcc_test_utils::EnvVarGuard::set(INSTALL_OFFLINE_ENV, Some("maybe"));
+        assert!(install_offline_from_env().is_err());
     }
 }

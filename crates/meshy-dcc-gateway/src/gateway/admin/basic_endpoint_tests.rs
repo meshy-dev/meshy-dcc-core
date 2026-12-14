@@ -870,6 +870,7 @@ mod endpoint_contracts {
                 "MESHY_DCC_INSTALL_CACHE",
                 Some(cache_file.to_str().unwrap()),
             ),
+            (meshy_dcc_ops::connectors::INSTALL_OFFLINE_ENV, Some("true")),
         ]);
 
         let (status, body) = body_json(admin_router(), "/api/connectors").await;
@@ -895,6 +896,253 @@ mod endpoint_contracts {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["status"], "failed", "{body}");
         assert_eq!(body["dcc_type"], "unknown_host_xyz", "{body}");
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn connector_routes_honor_offline_env_without_network_requests() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let cache_file = dir.path().join("install-catalog.json");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let proxy_hits = Arc::clone(&hits);
+        let proxy = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                proxy_hits.fetch_add(1, Ordering::SeqCst);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        let proxy_url = format!("http://{proxy_addr}");
+
+        // Offline mode: both connector list and install skip network refresh
+        // completely (0 proxy requests) and accept the local catalog.
+        {
+            let _env = meshy_dcc_test_utils::EnvVarsGuard::set(&[
+                ("MESHY_DCC_DATA_DIR", Some(data_dir.to_str().unwrap())),
+                (
+                    "MESHY_DCC_INSTALL_CACHE",
+                    Some(cache_file.to_str().unwrap()),
+                ),
+                ("MESHY_DCC_CATALOG_PATH", None),
+                ("HTTPS_PROXY", Some(&proxy_url)),
+                ("https_proxy", Some(&proxy_url)),
+                ("NO_PROXY", Some("127.0.0.1,localhost,::1")),
+                ("no_proxy", Some("127.0.0.1,localhost,::1")),
+                (meshy_dcc_ops::connectors::INSTALL_OFFLINE_ENV, Some("true")),
+            ]);
+
+            let (status, body) = body_json(admin_router(), "/api/connectors").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["catalog"]["source"], "bundled", "{body}");
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+            let (status, body) = send(
+                admin_router(),
+                post_json(
+                    "/api/connectors/install",
+                    json!({"dcc_type": "unity"}),
+                    Some([127, 0, 0, 1]),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_ne!(
+                body["error"]["code"], "INSTALL_CATALOG_UNAVAILABLE",
+                "{body}"
+            );
+            if cfg!(any(
+                all(target_os = "macos", target_arch = "aarch64"),
+                all(target_os = "windows", target_arch = "x86_64")
+            )) {
+                assert_eq!(body["error"]["code"], "NO_EXECUTABLE_STEPS", "{body}");
+            }
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+        }
+
+        // Online mode (`false`): both routes attempt a catalog refresh via the
+        // proxy, and install refuses the unverified local fallback at preflight.
+        {
+            let _env = meshy_dcc_test_utils::EnvVarsGuard::set(&[
+                ("MESHY_DCC_DATA_DIR", Some(data_dir.to_str().unwrap())),
+                (
+                    "MESHY_DCC_INSTALL_CACHE",
+                    Some(cache_file.to_str().unwrap()),
+                ),
+                ("MESHY_DCC_CATALOG_PATH", None),
+                ("HTTPS_PROXY", Some(&proxy_url)),
+                ("https_proxy", Some(&proxy_url)),
+                ("NO_PROXY", Some("127.0.0.1,localhost,::1")),
+                ("no_proxy", Some("127.0.0.1,localhost,::1")),
+                (
+                    meshy_dcc_ops::connectors::INSTALL_OFFLINE_ENV,
+                    Some("false"),
+                ),
+            ]);
+
+            let (status, body) = body_json(admin_router(), "/api/connectors").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let hits_after_list = hits.load(Ordering::SeqCst);
+            assert!(hits_after_list > 0, "expected online catalog check");
+
+            let (status, body) = send(
+                admin_router(),
+                post_json(
+                    "/api/connectors/install",
+                    json!({"dcc_type": "unity"}),
+                    Some([127, 0, 0, 1]),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            if cfg!(any(
+                all(target_os = "macos", target_arch = "aarch64"),
+                all(target_os = "windows", target_arch = "x86_64")
+            )) {
+                assert_eq!(
+                    body["error"]["code"], "INSTALL_CATALOG_UNAVAILABLE",
+                    "{body}"
+                );
+            }
+            assert!(
+                hits.load(Ordering::SeqCst) > hits_after_list,
+                "expected online install catalog check"
+            );
+        }
+
+        // Invalid boolean value fails cleanly, matching CLI clap semantics.
+        {
+            let before_invalid = hits.load(Ordering::SeqCst);
+            let _env = meshy_dcc_test_utils::EnvVarsGuard::set(&[(
+                meshy_dcc_ops::connectors::INSTALL_OFFLINE_ENV,
+                Some("maybe"),
+            )]);
+            let (status, body) = body_json(admin_router(), "/api/connectors").await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+            assert_eq!(body["error"], "connectors_failed");
+            let (status, body) = send(
+                admin_router(),
+                post_json(
+                    "/api/connectors/install",
+                    json!({"dcc_type": "omniverse"}),
+                    Some([127, 0, 0, 1]),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+            assert_eq!(body["error"], "install_failed");
+            assert_eq!(hits.load(Ordering::SeqCst), before_invalid);
+        }
+
+        proxy.abort();
+    }
+
+    #[tokio::test]
+    async fn timed_out_connector_install_retains_lock_and_busy_guard_until_worker_finishes() {
+        use std::sync::OnceLock;
+        use std::time::Duration;
+
+        static TEST_LOCK: OnceLock<Arc<tokio::sync::Mutex<()>>> = OnceLock::new();
+        let lock = TEST_LOCK.get_or_init(|| Arc::new(tokio::sync::Mutex::new(())));
+
+        let state = AdminState::new(make_gateway_state());
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let report = || meshy_dcc_lifecycle::application::install::InstallExecutionReport {
+            catalog: None,
+            schema_version: 1,
+            status: "completed".into(),
+            dcc_type: "blender".into(),
+            adapter_version: "0.1.0".into(),
+            core_version: meshy_dcc_ops::update::CLI_VERSION.into(),
+            stage: "done".into(),
+            exit_code: 0,
+            steps: Vec::new(),
+            rollback: meshy_dcc_lifecycle::application::install::InstallRollbackReport {
+                attempted: false,
+                status: "not_needed".into(),
+                failure_count: 0,
+            },
+            next_steps: Vec::new(),
+            receipt_path: None,
+            verify: meshy_dcc_lifecycle::application::install::InstallVerifyReport {
+                directly_usable: true,
+                failure_stage: None,
+                failure_reason: None,
+            },
+            error: None,
+            package_dir: None,
+        };
+
+        let first =
+            crate::gateway::admin::application::product::run_connector_install_with_timeout(
+                &state,
+                lock,
+                Duration::from_millis(50),
+                async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        let _ = started_tx.send(());
+                        let _ = release_rx.recv();
+                        Ok(report())
+                    })
+                    .await
+                    .unwrap();
+                    let _ = finished_tx.send(());
+                    result
+                },
+            )
+            .await;
+        assert_eq!(first.status(), StatusCode::GATEWAY_TIMEOUT);
+        started_rx.await.unwrap();
+
+        // Worker is still running in the background: both the busy guard and
+        // the install mutex must remain held.
+        assert_eq!(state.gateway.ingress.pending_admin_writes(), 1);
+        let concurrent =
+            crate::gateway::admin::application::product::run_connector_install_with_timeout(
+                &state,
+                lock,
+                Duration::from_secs(1),
+                async move { Ok(report()) },
+            )
+            .await;
+        assert_eq!(concurrent.status(), StatusCode::CONFLICT);
+        let concurrent_bytes = axum::body::to_bytes(concurrent.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let concurrent_body: Value = serde_json::from_slice(&concurrent_bytes).unwrap();
+        assert_eq!(concurrent_body["error"], "install_in_progress");
+
+        // Let the blocking worker finish; lock and busy guard must both clear.
+        release_tx.send(()).unwrap();
+        finished_rx.await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while state.gateway.ingress.pending_admin_writes() != 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "busy guard did not release after worker completion"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let next = crate::gateway::admin::application::product::run_connector_install_with_timeout(
+            &state,
+            lock,
+            Duration::from_secs(1),
+            async move { Ok(report()) },
+        )
+        .await;
+        assert_eq!(next.status(), StatusCode::OK);
+        assert_eq!(state.gateway.ingress.pending_admin_writes(), 0);
     }
 
     #[allow(clippy::await_holding_lock)]
@@ -978,19 +1226,27 @@ mod endpoint_contracts {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn report_preview_and_send_execute_in_process_without_cli_binary() {
+        use axum::extract::State as AxumState;
         use axum::routing::post;
+        use std::sync::Mutex;
+        use std::time::{Duration, SystemTime};
 
         let dir = tempfile::tempdir().unwrap();
         let missing_cli = dir.path().join("no-such-meshy-dcc");
+        let received = Arc::new(Mutex::new(Vec::<Value>::new()));
         let intake = Router::new()
             .route(
                 "/ok",
-                post(|| async {
-                    (
-                        StatusCode::ACCEPTED,
-                        axum::Json(json!({"report_id": "rep-1"})),
-                    )
-                }),
+                post(
+                    |AxumState(log): AxumState<Arc<Mutex<Vec<Value>>>>,
+                     axum::Json(payload): axum::Json<Value>| async move {
+                        log.lock().unwrap().push(payload);
+                        (
+                            StatusCode::ACCEPTED,
+                            axum::Json(json!({"report_id": "rep-1"})),
+                        )
+                    },
+                ),
             )
             .route(
                 "/fail",
@@ -1000,10 +1256,28 @@ mod endpoint_contracts {
                         axum::Json(json!({"error": "no intake"})),
                     )
                 }),
-            );
+            )
+            .with_state(Arc::clone(&received));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, intake).await.unwrap() });
+
+        let gw = make_gateway_state();
+        let mut dead =
+            meshy_dcc_transport::discovery::types::ServiceEntry::new("maya", "127.0.0.1", 18080);
+        dead.display_name = Some("PrivateStudioScene-Hero".into());
+        dead.pid = Some(999_999);
+        dead.host_pid = Some(999_998);
+        dead.last_heartbeat = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        let dead_short: String = dead
+            .instance_id
+            .simple()
+            .to_string()
+            .chars()
+            .take(8)
+            .collect();
+        gw.registry.register(dead).unwrap();
+        let router = build_admin_router(AdminState::new(gw));
 
         let report_req = |send: bool| {
             post_json(
@@ -1024,7 +1298,7 @@ mod endpoint_contracts {
                 (meshy_dcc_ops::report::REPORT_URL_ENV, Some(&ok_url)),
             ]);
 
-            let (status, body) = send(admin_router(), report_req(false)).await;
+            let (status, body) = send(router.clone(), report_req(false)).await;
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["status"], "preview");
             assert!(body["bytes"].as_u64().is_some_and(|n| n > 0));
@@ -1034,6 +1308,13 @@ mod endpoint_contracts {
             );
             assert_eq!(body["report"]["source"], "ui");
             assert_eq!(body["report"]["summary"], "it broke");
+            assert_eq!(
+                body["report"]["environment"]["local"]["inventory"]["dead"],
+                json!([{"dcc_type": "maya", "status": "available"}])
+            );
+            let preview_text = body["report"].to_string();
+            assert!(!preview_text.contains("PrivateStudioScene-Hero"));
+            assert!(!preview_text.contains(&dead_short));
             assert_eq!(
                 body["send_command"],
                 json!([
@@ -1047,10 +1328,15 @@ mod endpoint_contracts {
                 ])
             );
 
-            let (status, body) = send(admin_router(), report_req(true)).await;
+            let (status, body) = send(router.clone(), report_req(true)).await;
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["status"], "sent");
             assert_eq!(body["report_id"], "rep-1");
+            let sent = received.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            let sent_text = sent[0].to_string();
+            assert!(!sent_text.contains("PrivateStudioScene-Hero"));
+            assert!(!sent_text.contains(&dead_short));
         }
 
         {
@@ -1064,12 +1350,41 @@ mod endpoint_contracts {
                 (meshy_dcc_ops::report::REPORT_URL_ENV, Some(&fail_url)),
             ]);
 
-            let (status, body) = send(admin_router(), report_req(true)).await;
+            let (status, body) = send(router, report_req(true)).await;
             assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
             assert_eq!(body["status"], "failed");
         }
 
         server.abort();
+    }
+
+    fn write_versioned_cli_stub(
+        dir: &std::path::Path,
+        name: &str,
+        version: &str,
+    ) -> std::path::PathBuf {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let path = dir.join(name);
+            // Fails loudly on any invocation other than `--version` so tests
+            // still prove the gateway never shells out for update staging.
+            let script = format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"meshy-dcc {version}\"; exit 0; fi\nexit 99\n"
+            );
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+        #[cfg(windows)]
+        {
+            let path = dir.join(format!("{name}.cmd"));
+            let script = format!(
+                "@echo off\r\nif \"%~1\"==\"--version\" (echo meshy-dcc {version}& exit /b 0)\r\nexit /b 99\r\n"
+            );
+            std::fs::write(&path, script).unwrap();
+            path
+        }
     }
 
     /// The test gateway was not started as the standalone service, so a
@@ -1083,9 +1398,8 @@ mod endpoint_contracts {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
-        // Plain non-executable file: proves the gateway never spawns it.
-        let fake_cli = dir.path().join("meshy-dcc");
-        std::fs::write(&fake_cli, b"old cli binary").unwrap();
+        let fake_cli =
+            write_versioned_cli_stub(dir.path(), "meshy-dcc", meshy_dcc_ops::update::CLI_VERSION);
 
         let new_cli = b"new cli binary v99".to_vec();
         let good_sha: String = Sha256::digest(&new_cli)
@@ -1205,6 +1519,150 @@ mod endpoint_contracts {
         .await;
         assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
         assert_eq!(body["error"], "update_failed");
+
+        server.abort();
+    }
+
+    /// Mixed-version install: gateway runs `0.3.0` while its sibling CLI is
+    /// still `0.2.9`. Staging records `0.2.9` as the source build version so
+    /// the older CLI accepts and applies the stage at next startup.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn update_now_mixed_version_sibling_stages_and_applies_as_older_build() {
+        use axum::routing::get;
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let older_cli = write_versioned_cli_stub(dir.path(), "meshy-dcc-old", "0.2.9");
+        let catchup_cli = write_versioned_cli_stub(dir.path(), "meshy-dcc-catchup", "0.2.9");
+
+        let upgraded_031 = b"upgraded-cli-0.3.1".to_vec();
+        let sha_031: String = Sha256::digest(&upgraded_031)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let upgraded_030 = b"upgraded-cli-0.3.0".to_vec();
+        let sha_030: String = Sha256::digest(&upgraded_030)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let manifest_031 = json!({
+            "meshy-dcc": {
+                "version": "0.3.1",
+                "url": format!("http://{addr}/cli-031.bin"),
+                "sha256": sha_031,
+            }
+        });
+        let manifest_030 = json!({
+            "meshy-dcc": {
+                "version": "0.3.0",
+                "url": format!("http://{addr}/cli-030.bin"),
+                "sha256": sha_030,
+            }
+        });
+        let mock = Router::new()
+            .route(
+                "/m031.json",
+                get(move || async move { axum::Json(manifest_031.clone()) }),
+            )
+            .route(
+                "/m030.json",
+                get(move || async move { axum::Json(manifest_030.clone()) }),
+            )
+            .route(
+                "/cli-031.bin",
+                get({
+                    let bytes = upgraded_031.clone();
+                    move || async move { bytes }
+                }),
+            )
+            .route(
+                "/cli-030.bin",
+                get({
+                    let bytes = upgraded_030.clone();
+                    move || async move { bytes }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let router_with_manifest = |manifest_url: String| {
+            let mut gw = make_gateway_state();
+            gw.update_manifest_url = Some(manifest_url);
+            gw.server_version = "0.3.0".to_string();
+            build_admin_router(AdminState::new(gw))
+        };
+        let home_str = home.to_str().unwrap();
+
+        // Case 1: gateway 0.3.0, sibling CLI 0.2.9, manifest 0.3.1.
+        {
+            let _env = meshy_dcc_test_utils::EnvVarsGuard::set(&[
+                (
+                    crate::gateway::admin::application::product::CLI_BIN_ENV,
+                    Some(older_cli.to_str().unwrap()),
+                ),
+                ("HOME", Some(home_str)),
+                ("XDG_DATA_HOME", Some(home_str)),
+                ("APPDATA", Some(home_str)),
+            ]);
+            let (status, body) = send(
+                router_with_manifest(format!("http://{addr}/m031.json")),
+                post_json("/api/update", json!({}), Some([127, 0, 0, 1])),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["status"], "staged");
+            assert_eq!(body["update"]["current_version"], "0.2.9");
+            assert_eq!(body["update"]["latest_version"], "0.3.1");
+            assert_eq!(body["update"]["status"], "staged");
+
+            // Actually load and apply the stage as a 0.2.9 CLI build: previously
+            // rejected because source_build_version was stamped with gateway 0.3.0.
+            let applied = meshy_dcc_updater::apply_staged_binary_update_for_build(
+                meshy_dcc_ops::update::CLI_BINARY_NAME,
+                &older_cli,
+                "0.2.9",
+            )
+            .unwrap();
+            assert!(applied, "0.2.9 CLI must accept and apply its staged update");
+            assert_eq!(std::fs::read(&older_cli).unwrap(), upgraded_031);
+        }
+
+        // Case 2: gateway is already 0.3.0, sibling CLI is 0.2.9, manifest 0.3.0.
+        // The sibling CLI must still be detected as outdated, staged, and applied.
+        {
+            let _env = meshy_dcc_test_utils::EnvVarsGuard::set(&[
+                (
+                    crate::gateway::admin::application::product::CLI_BIN_ENV,
+                    Some(catchup_cli.to_str().unwrap()),
+                ),
+                ("HOME", Some(home_str)),
+                ("XDG_DATA_HOME", Some(home_str)),
+                ("APPDATA", Some(home_str)),
+            ]);
+            let (status, body) = send(
+                router_with_manifest(format!("http://{addr}/m030.json")),
+                post_json("/api/update", json!({}), Some([127, 0, 0, 1])),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["update"]["current_version"], "0.2.9");
+            assert_eq!(body["update"]["latest_version"], "0.3.0");
+            assert_eq!(body["update"]["status"], "staged");
+
+            let applied = meshy_dcc_updater::apply_staged_binary_update_for_build(
+                meshy_dcc_ops::update::CLI_BINARY_NAME,
+                &catchup_cli,
+                "0.2.9",
+            )
+            .unwrap();
+            assert!(applied, "0.2.9 CLI must accept catch-up stage to 0.3.0");
+            assert_eq!(std::fs::read(&catchup_cli).unwrap(), upgraded_030);
+        }
 
         server.abort();
     }
