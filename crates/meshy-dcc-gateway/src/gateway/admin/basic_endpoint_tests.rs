@@ -1900,4 +1900,181 @@ mod endpoint_contracts {
 
         server.abort();
     }
+
+    /// When `MESHY_DCC_SERVER_BIN` points to a server binary outside the CLI's
+    /// directory while another unstaged `meshy-dcc-server` sits beside the CLI,
+    /// `POST /admin/api/update` must stage the override copy and forward that
+    /// exact path to `meshy-dcc gateway restart --gateway-bin <path>`.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn update_now_restart_passes_staged_override_server_bin_over_cli_sibling() {
+        use axum::routing::get;
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cli_dir = dir.path().join("cli-dir");
+        let override_dir = dir.path().join("override-dir");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        std::fs::create_dir_all(&override_dir).unwrap();
+
+        let capture_tmp = dir.path().join("restart-args.tmp");
+        let capture_file = dir.path().join("restart-args.txt");
+
+        let cli_bin = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let path = cli_dir.join("meshy-dcc");
+                let script = format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"meshy-dcc 0.3.0\"; exit 0; fi\nprintf '%s\\n' \"$@\" > \"{}\"\nmv \"{}\" \"{}\"\n",
+                    capture_tmp.display(),
+                    capture_tmp.display(),
+                    capture_file.display()
+                );
+                std::fs::write(&path, script).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                path
+            }
+            #[cfg(windows)]
+            {
+                let path = cli_dir.join("meshy-dcc.cmd");
+                let script = format!(
+                    "@echo off\r\nif \"%~1\"==\"--version\" goto version\r\ntype nul > \"{}\"\r\n:loop\r\nif \"%~1\"==\"\" goto done\r\necho %~1>> \"{}\"\r\nshift\r\ngoto loop\r\n:done\r\nmove /y \"{}\" \"{}\" >nul\r\nexit /b 0\r\n:version\r\necho meshy-dcc 0.3.0\r\nexit /b 0\r\n",
+                    capture_tmp.display(),
+                    capture_tmp.display(),
+                    capture_tmp.display(),
+                    capture_file.display()
+                );
+                std::fs::write(&path, script).unwrap();
+                path
+            }
+        };
+
+        // Unstaged server copy sitting beside the CLI, plus the override server
+        // copy in a separate directory.
+        let cli_sibling_server =
+            write_versioned_binary_stub(&cli_dir, "meshy-dcc-server", "meshy-dcc-server", "0.3.0");
+        let override_server = write_versioned_binary_stub(
+            &override_dir,
+            "meshy-dcc-server",
+            "meshy-dcc-server",
+            "0.3.0",
+        );
+
+        let cli_bytes = b"upgraded-cli-0.3.1".to_vec();
+        let srv_bytes = b"upgraded-server-0.3.1".to_vec();
+        let sha = |bytes: &[u8]| -> String {
+            Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let manifest = json!({
+            "meshy-dcc": {
+                "version": "0.3.1",
+                "url": format!("http://{addr}/cli.bin"),
+                "sha256": sha(&cli_bytes),
+            },
+            "meshy-dcc-server": {
+                "version": "0.3.1",
+                "url": format!("http://{addr}/srv.bin"),
+                "sha256": sha(&srv_bytes),
+            }
+        });
+        let mock = Router::new()
+            .route(
+                "/manifest.json",
+                get(move || async move { axum::Json(manifest.clone()) }),
+            )
+            .route(
+                "/cli.bin",
+                get({
+                    let bytes = cli_bytes.clone();
+                    move || async move { bytes }
+                }),
+            )
+            .route(
+                "/srv.bin",
+                get({
+                    let bytes = srv_bytes.clone();
+                    move || async move { bytes }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let mut gw = make_gateway_state();
+        gw.update_manifest_url = Some(format!("http://{addr}/manifest.json"));
+        gw.server_version = "0.3.0".to_string();
+        gw.adapter_dcc = Some("gateway".to_string());
+        let router = build_admin_router(AdminState::new(gw));
+
+        let home_str = home.to_str().unwrap();
+        let _env = meshy_dcc_test_utils::EnvVarsGuard::set(&[
+            (
+                crate::gateway::admin::application::product::CLI_BIN_ENV,
+                Some(cli_bin.to_str().unwrap()),
+            ),
+            (
+                crate::gateway::admin::application::product::SERVER_BIN_ENV,
+                Some(override_server.to_str().unwrap()),
+            ),
+            ("HOME", Some(home_str)),
+            ("XDG_DATA_HOME", Some(home_str)),
+            ("APPDATA", Some(home_str)),
+        ]);
+
+        let (status, body) = send(
+            router,
+            post_json("/api/update", json!({}), Some([127, 0, 0, 1])),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["status"], "restarting");
+        assert_eq!(body["target_version"], "0.3.1");
+
+        // Only the override server copy was staged, never the CLI's sibling copy.
+        assert!(meshy_dcc_updater::staged_update_pending(
+            meshy_dcc_ops::update::SERVER_BINARY_NAME,
+            &override_server
+        ));
+        assert!(!meshy_dcc_updater::staged_update_pending(
+            meshy_dcc_ops::update::SERVER_BINARY_NAME,
+            &cli_sibling_server
+        ));
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !capture_file.is_file() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "detached restart command did not execute in time"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let args: Vec<String> = std::fs::read_to_string(&capture_file)
+            .unwrap()
+            .lines()
+            .map(|line| line.trim().to_string())
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "gateway" && pair[1] == "restart"),
+            "expected `gateway restart` in argv: {args:?}"
+        );
+        let gateway_bin_pos = args
+            .iter()
+            .position(|arg| arg == "--gateway-bin")
+            .unwrap_or_else(|| panic!("expected --gateway-bin in argv: {args:?}"));
+        assert_eq!(
+            std::path::Path::new(&args[gateway_bin_pos + 1]),
+            override_server.as_path(),
+            "restart must launch the staged override server, not the unstaged sibling"
+        );
+
+        server.abort();
+    }
 }

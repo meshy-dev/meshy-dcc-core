@@ -465,7 +465,13 @@ fn manifest_error_to_update_error(
     }
 }
 
-async fn run_in_process_update(s: &AdminState) -> Result<Value, String> {
+struct InProcessUpdateOutcome {
+    value: Value,
+    cli_exe: Option<PathBuf>,
+    server_exe: Option<PathBuf>,
+}
+
+async fn run_in_process_update(s: &AdminState) -> Result<InProcessUpdateOutcome, String> {
     let (cli_exe, server_exe, pm_marker) = tokio::task::spawn_blocking(|| {
         let cli_exe = cli_path();
         let server_exe = server_path(cli_exe.as_deref());
@@ -484,16 +490,24 @@ async fn run_in_process_update(s: &AdminState) -> Result<Value, String> {
     .map_err(|err| format!("resolving update targets failed: {err}"))?;
 
     if let Some(marker) = pm_marker {
-        return Ok(package_managed_payload(&marker));
+        return Ok(InProcessUpdateOutcome {
+            value: package_managed_payload(&marker),
+            cli_exe,
+            server_exe,
+        });
     }
 
     let Some(manifest_url) = s.gateway.update_manifest_url.as_deref() else {
-        return Ok(json!({
-            "status": "not_configured",
-            "error": "update_manifest_url_not_configured",
-            "message": "Update manifest URL is not configured for this gateway.",
-            "update_available": false,
-        }));
+        return Ok(InProcessUpdateOutcome {
+            value: json!({
+                "status": "not_configured",
+                "error": "update_manifest_url_not_configured",
+                "message": "Update manifest URL is not configured for this gateway.",
+                "update_available": false,
+            }),
+            cli_exe,
+            server_exe,
+        });
     };
 
     let Some(cli_exe) = cli_exe else {
@@ -504,12 +518,16 @@ async fn run_in_process_update(s: &AdminState) -> Result<Value, String> {
     {
         Ok(manifest) => manifest,
         Err(err) => {
-            return Ok(json!({
-                "status": "manifest_error",
-                "error": "failed_to_fetch_update_manifest",
-                "message": err.to_string(),
-                "update_available": false,
-            }));
+            return Ok(InProcessUpdateOutcome {
+                value: json!({
+                    "status": "manifest_error",
+                    "error": "failed_to_fetch_update_manifest",
+                    "message": err.to_string(),
+                    "update_available": false,
+                }),
+                cli_exe: Some(cli_exe),
+                server_exe,
+            });
         }
     };
 
@@ -531,9 +549,9 @@ async fn run_in_process_update(s: &AdminState) -> Result<Value, String> {
     .map_err(|err| format!("{err:#}"))?;
 
     if value.get("error").is_none()
-        && let Some(server_exe) = server_exe
+        && let Some(server_exe) = server_exe.as_deref()
     {
-        let server = match resolve_installed_binary_version(&server_exe, &s.gateway.server_version)
+        let server = match resolve_installed_binary_version(server_exe, &s.gateway.server_version)
             .await
         {
             Ok(server_version) => {
@@ -543,7 +561,7 @@ async fn run_in_process_update(s: &AdminState) -> Result<Value, String> {
                     &server_version,
                 )
                 .map_err(|(status, body)| manifest_error_to_update_error(status, &body));
-                stage_server_update_from_check(server_check, &server_exe).await
+                stage_server_update_from_check(server_check, server_exe).await
             }
             Err(message) => json!({
                 "status": "failed",
@@ -563,7 +581,11 @@ async fn run_in_process_update(s: &AdminState) -> Result<Value, String> {
         value["gateway_restart"] = json!({ "status": "skipped", "reason": "no_restart" });
     }
 
-    Ok(value)
+    Ok(InProcessUpdateOutcome {
+        value,
+        cli_exe: Some(cli_exe),
+        server_exe,
+    })
 }
 
 /// `POST /admin/api/update`: the "Update now" button.
@@ -591,8 +613,8 @@ pub async fn handle_update(State(s): State<AdminState>) -> Response {
         let result = run_in_process_update(&state_for_update).await;
         let _ = tx.send((result, lock_guard, busy_guard));
     });
-    let (update, _lock_guard, _busy_guard) = match tokio::time::timeout(UPDATE_TIMEOUT, rx).await {
-        Ok(Ok((Ok(update), lock_guard, busy_guard))) => (update, lock_guard, busy_guard),
+    let (outcome, _lock_guard, _busy_guard) = match tokio::time::timeout(UPDATE_TIMEOUT, rx).await {
+        Ok(Ok((Ok(outcome), lock_guard, busy_guard))) => (outcome, lock_guard, busy_guard),
         Ok(Ok((Err(message), lock_guard, busy_guard))) => {
             drop(lock_guard);
             drop(busy_guard);
@@ -624,6 +646,11 @@ pub async fn handle_update(State(s): State<AdminState>) -> Response {
             );
         }
     };
+    let InProcessUpdateOutcome {
+        value: update,
+        cli_exe,
+        server_exe,
+    } = outcome;
     let server = update["server_update"]["status"].as_str();
     if update.get("error").is_some() || matches!(server, Some("failed" | "unknown")) {
         let message = update["server_update"]["message"]
@@ -663,7 +690,9 @@ pub async fn handle_update(State(s): State<AdminState>) -> Response {
         .into_response();
     }
     let base_url = format!("http://127.0.0.1:{}", s.gateway.own_port);
-    if let Err(err) = spawn_gateway_restart(&s, &base_url) {
+    if let Err(err) =
+        spawn_gateway_restart(&s, &base_url, cli_exe.as_deref(), server_exe.as_deref())
+    {
         return (
             StatusCode::BAD_GATEWAY,
             Json(json!({
@@ -686,9 +715,19 @@ pub async fn handle_update(State(s): State<AdminState>) -> Response {
 }
 
 /// Start `meshy-dcc gateway restart` for this gateway, with its own idle
-/// and network settings, in a process that outlives it.
-fn spawn_gateway_restart(s: &AdminState, base_url: &str) -> Result<(), String> {
-    let cli = cli_path().ok_or("meshy-dcc was not found next to the gateway")?;
+/// and network settings, in a process that outlives it. When `server_exe` was
+/// resolved and staged, pass it via `--gateway-bin` so restart launches the
+/// exact executable that received the staged update.
+fn spawn_gateway_restart(
+    s: &AdminState,
+    base_url: &str,
+    cli_exe: Option<&Path>,
+    server_exe: Option<&Path>,
+) -> Result<(), String> {
+    let cli = cli_exe
+        .map(Path::to_path_buf)
+        .or_else(cli_path)
+        .ok_or("meshy-dcc was not found next to the gateway")?;
     let idle = if s.gateway.gateway_persist {
         0
     } else {
@@ -715,7 +754,11 @@ fn spawn_gateway_restart(s: &AdminState, base_url: &str) -> Result<(), String> {
         .args(["--remote-host", &remote_host, "--remote-port"])
         .arg(remote_port.to_string())
         // The successor may wait out TCP TIME_WAIT on the port, as auto-start does.
-        .args(["--wait-timeout-secs", "90"])
+        .args(["--wait-timeout-secs", "90"]);
+    if let Some(server) = server_exe {
+        command.arg("--gateway-bin").arg(server);
+    }
+    command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
