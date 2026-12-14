@@ -137,30 +137,8 @@ impl MarketplaceWsState {
 
 // ── Upgrade handler ───────────────────────────────────────────────────────
 
-pub(crate) fn is_origin_trusted(origin_str: &str) -> bool {
-    let origin_lower = origin_str.to_lowercase();
-
-    if origin_lower.starts_with("http://localhost") || origin_lower.starts_with("https://localhost")
-    {
-        let rest = if origin_lower.starts_with("https://") {
-            &origin_lower["https://localhost".len()..]
-        } else {
-            &origin_lower["http://localhost".len()..]
-        };
-        return rest.is_empty() || rest.starts_with(':');
-    }
-
-    if origin_lower.starts_with("http://127.0.0.1") || origin_lower.starts_with("https://127.0.0.1")
-    {
-        let rest = if origin_lower.starts_with("https://") {
-            &origin_lower["https://127.0.0.1".len()..]
-        } else {
-            &origin_lower["http://127.0.0.1".len()..]
-        };
-        return rest.is_empty() || rest.starts_with(':');
-    }
-
-    false
+pub(crate) fn is_origin_trusted(headers: &axum::http::HeaderMap) -> bool {
+    headers.contains_key(header::ORIGIN) && crate::gateway::origin_guard::from_own_page(headers)
 }
 
 /// `GET /marketplace/ws` — upgrade to a WebSocket connection.
@@ -172,18 +150,8 @@ pub async fn handle_marketplace_ws(
     headers: axum::http::HeaderMap,
     State(state): State<MarketplaceWsState>,
 ) -> impl IntoResponse {
-    // Check Origin header. Reject if missing or untrusted.
-    let origin_ok = if let Some(origin) = headers.get(header::ORIGIN) {
-        if let Ok(origin_str) = origin.to_str() {
-            is_origin_trusted(origin_str)
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-
-    if !origin_ok {
+    // Check Origin header. Reject if missing or not the gateway's own page.
+    if !is_origin_trusted(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
 
@@ -1144,18 +1112,54 @@ mod tests {
         assert!(json.contains("\"result\":\"subscribed\""));
     }
 
-    /// Verify origin trusted validation.
+    /// Verify origin trusted validation requires exact own-page loopback match.
     #[test]
     fn test_is_origin_trusted() {
-        assert!(is_origin_trusted("http://localhost"));
-        assert!(is_origin_trusted("http://localhost:3000"));
-        assert!(is_origin_trusted("https://localhost"));
-        assert!(is_origin_trusted("http://127.0.0.1"));
-        assert!(is_origin_trusted("http://127.0.0.1:8080"));
-        assert!(is_origin_trusted("https://127.0.0.1"));
+        let make = |host: Option<&str>, origin: Option<&str>| {
+            let mut headers = axum::http::HeaderMap::new();
+            if let Some(h) = host {
+                headers.insert(header::HOST, h.parse().unwrap());
+            }
+            if let Some(o) = origin {
+                headers.insert(header::ORIGIN, o.parse().unwrap());
+            }
+            headers
+        };
 
-        assert!(!is_origin_trusted("http://example.com"));
-        assert!(!is_origin_trusted("null"));
-        assert!(!is_origin_trusted("file://"));
+        assert!(is_origin_trusted(&make(
+            Some("127.0.0.1:19765"),
+            Some("http://127.0.0.1:19765")
+        )));
+        assert!(is_origin_trusted(&make(
+            Some("localhost:19765"),
+            Some("http://localhost:19765")
+        )));
+        assert!(is_origin_trusted(&make(
+            Some("[::1]:19765"),
+            Some("http://[::1]:19765")
+        )));
+
+        // Cross-port loopback, non-loopback, missing Origin, and opaque origins are refused.
+        assert!(!is_origin_trusted(&make(
+            Some("127.0.0.1:19765"),
+            Some("http://localhost:3000")
+        )));
+        assert!(!is_origin_trusted(&make(
+            Some("127.0.0.1:19765"),
+            Some("http://127.0.0.1:8080")
+        )));
+        assert!(!is_origin_trusted(&make(Some("127.0.0.1:19765"), None)));
+        assert!(!is_origin_trusted(&make(
+            Some("127.0.0.1:19765"),
+            Some("http://example.com")
+        )));
+        assert!(!is_origin_trusted(&make(
+            Some("127.0.0.1:19765"),
+            Some("null")
+        )));
+        assert!(!is_origin_trusted(&make(
+            Some("127.0.0.1:19765"),
+            Some("file://")
+        )));
     }
 }

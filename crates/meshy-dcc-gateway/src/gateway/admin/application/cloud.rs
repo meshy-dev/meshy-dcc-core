@@ -24,10 +24,8 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
-use axum::body::Body;
-use axum::extract::{Path, Query, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::middleware::Next;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use meshy_dcc_cloud::import_params::is_import_ticket;
 use meshy_dcc_cloud::import_params::{
@@ -45,7 +43,8 @@ use uuid::Uuid;
 
 use crate::gateway::admin::state::AdminState;
 use crate::gateway::import::ImportService;
-use crate::gateway::origin_guard::is_loopback_authority;
+pub(crate) use crate::gateway::origin_guard::from_own_page;
+pub use crate::gateway::origin_guard::own_page_only;
 
 /// Maximum number of pending `meshy-dcc://import` items retained in memory.
 const MAX_PENDING_IMPORTS: usize = 32;
@@ -71,55 +70,6 @@ fn error_response(status: StatusCode, code: &str, message: impl Into<String>) ->
         })),
     )
         .into_response()
-}
-
-/// Route layer: a browser may call this only from the gateway's own pages.
-///
-/// Other pages on this computer (a dev server on `localhost:3000`, say) pass
-/// the gateway-wide origin guard, but must not read the user's account status
-/// or Meshy library, get download links, start a sign-in, sign the user out,
-/// or list, queue, confirm or dismiss imports. The allowlist environment
-/// variables of the origin guard do not apply here.
-pub async fn own_page_only(req: Request<Body>, next: Next) -> Response {
-    if !from_own_page(req.headers()) {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "origin_not_allowed",
-            "only the Meshy DCC window of this gateway can make this request",
-        );
-    }
-    next.run(req).await
-}
-
-/// Whether a request comes from a page this gateway served, or from a program
-/// that is not a browser (no `Origin` and no `Sec-Fetch-Site`).
-pub(crate) fn from_own_page(headers: &HeaderMap) -> bool {
-    let origins: Vec<_> = headers.get_all(header::ORIGIN).iter().collect();
-    let fetch_site = headers
-        .get("sec-fetch-site")
-        .map(|value| value.to_str().unwrap_or_default());
-    if origins.is_empty() && fetch_site.is_none() {
-        return true;
-    }
-    // A loopback address the browser cannot have reached by DNS rebinding.
-    let Some(host) = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|host| is_loopback_authority(host))
-    else {
-        return false;
-    };
-    match origins.as_slice() {
-        // Same-origin GET requests carry no `Origin`.
-        [] => fetch_site == Some("same-origin"),
-        [origin] => origin
-            .to_str()
-            .ok()
-            .and_then(|origin| origin.strip_prefix("http://"))
-            .is_some_and(|authority| authority.eq_ignore_ascii_case(host)),
-        _ => false,
-    }
 }
 
 fn validate_optional_name(name: Option<String>) -> Result<Option<String>, String> {

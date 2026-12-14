@@ -68,20 +68,23 @@ pub(crate) fn browser(method: Method, uri: &str, origin: &str, body: &str) -> Re
 }
 
 #[test]
-fn website_imports_are_off_unless_turned_on() {
-    for off in [
+fn website_imports_are_on_by_default_unless_disabled() {
+    for on in [
         None,
         Some(""),
-        Some("0"),
-        Some("false"),
-        Some("no"),
-        Some("off"),
+        Some("   "),
+        Some("1"),
+        Some("true"),
+        Some("TRUE"),
+        Some("yes"),
+        Some("on"),
+        Some(" On "),
         Some("2"),
     ] {
-        assert!(!import_enabled_from(off), "{off:?}");
+        assert!(import_enabled_from(on), "{on:?}");
     }
-    for on in ["1", "true", "TRUE", "yes", "on", " On "] {
-        assert!(import_enabled_from(Some(on)), "{on}");
+    for off in ["0", "false", "FALSE", "no", "NO", "off", " Off "] {
+        assert!(!import_enabled_from(Some(off)), "{off}");
     }
 }
 
@@ -1127,4 +1130,146 @@ async fn a_website_ticket_import_uses_the_redeemed_format() {
         redeemer.formats_sent(),
         vec![vec!["glb".to_string(), "fbx".to_string()]; 3]
     );
+}
+
+/// Browser guard hardening on `/webapp/v1/*`:
+/// - Arbitrary loopback ports (e.g. `http://localhost:3000`) are refused with
+///   `403 origin_not_allowed` and no CORS headers.
+/// - Same-port gateway own page (`http://127.0.0.1:19765`, `http://localhost:19765`)
+///   is accepted.
+/// - Missing `Origin` with `Sec-Fetch-Site: cross-site`, `same-site`, empty, or
+///   unknown is refused with `403 origin_not_allowed` and no CORS headers;
+///   `same-origin` and `none` pass.
+/// - Non-exact loopback `Host` values (LAN IPs, `127.0.0.2`, `app.localhost`,
+///   missing port) are refused with `403 host_not_allowed` and no CORS headers.
+/// - Non-browser requests (no `Origin`, no `Sec-Fetch-Site`) continue working.
+#[tokio::test]
+async fn webapp_v1_hardens_loopback_ports_fetch_site_and_exact_hosts() {
+    let dir = tempfile::tempdir().unwrap();
+    let gs = gateway_state(dir.path());
+    let app = loopback_router(&gs, WebappBridge::new(true));
+
+    let assert_no_cors = |headers: &HeaderMap, ctx: &str| {
+        assert!(
+            headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+            "{ctx}: unexpected ACAO"
+        );
+        assert!(
+            headers
+                .get("access-control-allow-private-network")
+                .is_none(),
+            "{ctx}: unexpected ACAPN"
+        );
+    };
+
+    // Different loopback ports -> 403 origin_not_allowed, no CORS headers.
+    for origin in [
+        "http://localhost:3000",
+        "http://127.0.0.1:5173",
+        "http://[::1]:3000",
+        "http://localhost",
+        "http://127.0.0.1",
+    ] {
+        for (method, uri, body) in [
+            (Method::GET, "/webapp/v1/status", ""),
+            (Method::POST, "/webapp/v1/import", "{}"),
+            (Method::OPTIONS, "/webapp/v1/import", ""),
+        ] {
+            let (status, headers, resp_body) =
+                read(&app, browser(method.clone(), uri, origin, body)).await;
+            assert_error(status.as_u16(), &resp_body, "origin_not_allowed");
+            assert_no_cors(&headers, &format!("{origin} {method} {uri}"));
+        }
+    }
+
+    // Gateway's own page on the matching Host port is accepted.
+    for (host, origin) in [
+        ("127.0.0.1:19765", "http://127.0.0.1:19765"),
+        ("127.0.0.1:19765", "http://localhost:19765"),
+        ("localhost:19765", "http://localhost:19765"),
+        ("localhost:19765", "http://127.0.0.1:19765"),
+        ("[::1]:19765", "http://[::1]:19765"),
+    ] {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/webapp/v1/status")
+            .header(header::HOST, host)
+            .header(header::ORIGIN, origin)
+            .body(Body::empty())
+            .unwrap();
+        let (status, headers, _) = read(&app, req).await;
+        assert_eq!(status, StatusCode::OK, "{host} / {origin}");
+        assert_eq!(
+            headers
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some(origin)
+        );
+    }
+
+    // Missing Origin + Sec-Fetch-Site: cross-site / same-site / empty / unknown -> 403, no CORS.
+    for site in ["cross-site", "same-site", "", "unknown"] {
+        for (method, uri) in [
+            (Method::GET, "/webapp/v1/status"),
+            (Method::POST, "/webapp/v1/import"),
+            (Method::OPTIONS, "/webapp/v1/import"),
+        ] {
+            let req = Request::builder()
+                .method(method.clone())
+                .uri(uri)
+                .header(header::HOST, "127.0.0.1:19765")
+                .header("sec-fetch-site", site)
+                .body(Body::empty())
+                .unwrap();
+            let (status, headers, resp_body) = read(&app, req).await;
+            assert_error(status.as_u16(), &resp_body, "origin_not_allowed");
+            assert_no_cors(&headers, &format!("site={site:?} {method} {uri}"));
+        }
+    }
+
+    // Missing Origin + Sec-Fetch-Site: same-origin or none -> 200.
+    for site in ["same-origin", "none"] {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/webapp/v1/status")
+            .header(header::HOST, "127.0.0.1:19765")
+            .header("sec-fetch-site", site)
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _) = read(&app, req).await;
+        assert_eq!(status, StatusCode::OK, "site={site}");
+    }
+
+    // Browser Host check requires exact loopback authority (non-loopback IPs,
+    // other loopback names, and missing/invalid ports are refused with no CORS).
+    for bad_host in [
+        "192.168.1.20:19765",
+        "10.0.0.5:19765",
+        "127.0.0.2:19765",
+        "app.localhost:19765",
+        "127.0.0.1",
+        "localhost:019765",
+        "127.0.0.1:0",
+    ] {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/webapp/v1/status")
+            .header(header::HOST, bad_host)
+            .header(header::ORIGIN, "https://www.meshy.ai")
+            .body(Body::empty())
+            .unwrap();
+        let (status, headers, resp_body) = read(&app, req).await;
+        assert_error(status.as_u16(), &resp_body, "host_not_allowed");
+        assert_no_cors(&headers, bad_host);
+    }
+
+    // Non-browser client (no Origin, no Sec-Fetch-Site) continues to work.
+    let cli_req = Request::builder()
+        .method(Method::GET)
+        .uri("/webapp/v1/status")
+        .header(header::HOST, "127.0.0.1:19765")
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, _) = read(&app, cli_req).await;
+    assert_eq!(status, StatusCode::OK);
 }

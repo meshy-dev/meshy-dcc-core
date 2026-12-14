@@ -19,7 +19,7 @@ use super::handlers::{
     handle_v1_update_download,
 };
 use super::http_limits::rate_limit_middleware;
-use super::origin_guard::{cors_layer, origin_guard};
+use super::origin_guard::{cors_layer, origin_guard, own_page_only};
 use super::state::GatewayState;
 
 /// Build the gateway `Router` with all discovery, SSE, REST, and proxy routes.
@@ -184,13 +184,10 @@ pub fn build_gateway_router_with_admin(
 }
 
 fn build_base_router(state: GatewayState) -> Router {
-    Router::new()
-        .route(
-            "/v1/activity",
-            routing::get(super::lifecycle::activity_endpoint),
-        )
-        .route("/health", routing::get(handle_health))
-        .route("/instances", routing::get(handle_instances))
+    // Browser-originated requests to execution, lifecycle, registration, and
+    // skill-mutation routes must come from the gateway's own loopback page
+    // (non-browser CLI/adapter clients send no Origin/Sec-Fetch-Site and pass).
+    let own_page_routes = Router::new()
         // GET /mcp → SSE stream; POST /mcp → JSON-RPC handler
         .route(
             "/mcp",
@@ -199,12 +196,6 @@ fn build_base_router(state: GatewayState) -> Router {
         .route("/mcp/{instance_id}", routing::post(handle_proxy_instance))
         .route("/mcp/dcc/{dcc_type}", routing::post(handle_proxy_dcc))
         .route("/gateway/yield", routing::post(handle_gateway_yield))
-        // ── #654 dynamic-capability REST API ─────────────────────────
-        .route("/v1/instances", routing::get(handle_instances))
-        .route(
-            "/v1/instances/{instance_id}/context",
-            routing::get(handle_v1_instance_context),
-        )
         .route(
             "/v1/instances/register",
             routing::post(handle_v1_instances_register),
@@ -217,25 +208,12 @@ fn build_base_router(state: GatewayState) -> Router {
             "/v1/instances/deregister",
             routing::post(handle_v1_instances_deregister),
         )
-        .route("/v1/healthz", routing::get(handle_v1_healthz))
-        .route("/v1/readyz", routing::get(handle_v1_readyz))
         .route("/v1/feedback", routing::post(handle_v1_feedback))
-        .route("/v1/openapi.json", routing::get(handle_v1_openapi))
-        .route("/docs", routing::get(handle_v1_docs))
-        .route("/v1/skills", routing::get(handle_v1_skills))
-        .route("/v1/list_skills", routing::post(handle_v1_list_skills))
-        .route("/v1/search", routing::post(handle_v1_search))
         .route("/v1/load_skill", routing::post(handle_v1_load_skill))
         .route("/v1/unload_skill", routing::post(handle_v1_unload_skill))
-        .route("/v1/describe", routing::post(handle_v1_describe))
-        .route("/v1/tools/{slug}", routing::get(handle_v1_describe_path))
         .route(
             "/v1/dcc/{dcc_type}/instances/{instance_id}/call",
             routing::post(handle_v1_dcc_instance_call),
-        )
-        .route(
-            "/v1/dcc/{dcc_type}/instances/{instance_id}/describe",
-            routing::get(handle_v1_dcc_instance_describe),
         )
         .route(
             "/v1/dcc/{dcc_type}/instances/{instance_id}/stop",
@@ -243,6 +221,35 @@ fn build_base_router(state: GatewayState) -> Router {
         )
         .route("/v1/call", routing::post(handle_v1_call))
         .route("/v1/call_batch", routing::post(handle_v1_call_batch))
+        .route_layer(middleware::from_fn(own_page_only));
+
+    Router::new()
+        .merge(own_page_routes)
+        .route(
+            "/v1/activity",
+            routing::get(super::lifecycle::activity_endpoint),
+        )
+        .route("/health", routing::get(handle_health))
+        .route("/instances", routing::get(handle_instances))
+        // ── #654 dynamic-capability REST API ─────────────────────────
+        .route("/v1/instances", routing::get(handle_instances))
+        .route(
+            "/v1/instances/{instance_id}/context",
+            routing::get(handle_v1_instance_context),
+        )
+        .route("/v1/healthz", routing::get(handle_v1_healthz))
+        .route("/v1/readyz", routing::get(handle_v1_readyz))
+        .route("/v1/openapi.json", routing::get(handle_v1_openapi))
+        .route("/docs", routing::get(handle_v1_docs))
+        .route("/v1/skills", routing::get(handle_v1_skills))
+        .route("/v1/list_skills", routing::post(handle_v1_list_skills))
+        .route("/v1/search", routing::post(handle_v1_search))
+        .route("/v1/describe", routing::post(handle_v1_describe))
+        .route("/v1/tools/{slug}", routing::get(handle_v1_describe_path))
+        .route(
+            "/v1/dcc/{dcc_type}/instances/{instance_id}/describe",
+            routing::get(handle_v1_dcc_instance_describe),
+        )
         .route("/v1/context", routing::get(handle_v1_context))
         // ── #1505 gateway-controlled binary updates ──────────────────────
         .route("/v1/update/check", routing::get(handle_v1_update_check))
@@ -260,10 +267,11 @@ fn build_base_router(state: GatewayState) -> Router {
 #[cfg(feature = "admin")]
 fn marketplace_ws_router(admin_state: super::admin::state::AdminState) -> Router {
     let ws_state = MarketplaceWsState::new(admin_state);
-    // Installs packages on this computer: loopback peers only, like the admin
-    // marketplace endpoints.
+    // Installs packages on this computer: loopback peers and the gateway's own
+    // page only, like the admin marketplace endpoints.
     Router::new()
         .route("/marketplace/ws", routing::get(handle_marketplace_ws))
+        .route_layer(middleware::from_fn(own_page_only))
         .route_layer(axum::middleware::from_fn(
             super::admin::application::product::local_only,
         ))

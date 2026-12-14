@@ -50,7 +50,10 @@ use meshy_dcc_gateway::account::{AccountState, GatewayAccount};
 use meshy_dcc_gateway::import::{ImportService, InstallCommand, import_body_limit};
 use meshy_dcc_gateway::{ExtensionContext, LoopbackExtension, register_loopback_extension};
 
-pub use cors::{BUILTIN_WEBAPP_ORIGINS, WEBAPP_ALLOWED_ORIGINS_ENV, webapp_origin_allowed};
+pub use cors::{
+    BUILTIN_WEBAPP_ORIGINS, WEBAPP_ALLOWED_ORIGINS_ENV, webapp_origin_allowed,
+    webapp_origin_allowed_for_host,
+};
 pub use status::{
     DccAction, DccInstance, DccStatus, StatusResponse, WEBAPP_PROTOCOL_VERSION, dcc_statuses,
 };
@@ -58,8 +61,8 @@ pub use status::{
 /// Where the routes are nested on the gateway.
 pub const WEBAPP_MOUNT_PREFIX: &str = "/webapp/v1";
 
-/// Turns on imports started from the Meshy website (`/webapp/v1/import`).
-/// Off unless set to `1`, `true`, `yes` or `on`.
+/// Controls imports started from the Meshy website (`/webapp/v1/import`).
+/// On by default; set to `0`, `false`, `no` or `off` to disable.
 pub const WEBAPP_IMPORT_ENV: &str = "MESHY_DCC_WEBAPP_IMPORT";
 
 /// Error code returned while website imports are off, and the `/status`
@@ -67,19 +70,19 @@ pub const WEBAPP_IMPORT_ENV: &str = "MESHY_DCC_WEBAPP_IMPORT";
 pub const IMPORT_NOT_ENABLED: &str = "import_not_enabled";
 
 /// Message returned while website imports are off.
-pub const IMPORT_NOT_ENABLED_MESSAGE: &str = "Importing from the Meshy website is turned off in this version of Meshy DCC. To turn it on, start the gateway with MESHY_DCC_WEBAPP_IMPORT=1.";
+pub const IMPORT_NOT_ENABLED_MESSAGE: &str = "Importing from the Meshy website is disabled (MESHY_DCC_WEBAPP_IMPORT=0). Unset MESHY_DCC_WEBAPP_IMPORT or set MESHY_DCC_WEBAPP_IMPORT=1 and restart the gateway to turn it back on.";
 
-/// Whether [`WEBAPP_IMPORT_ENV`] turns website imports on.
+/// Whether [`WEBAPP_IMPORT_ENV`] leaves website imports enabled (on by default).
 #[must_use]
 pub fn webapp_import_enabled_from_env() -> bool {
     import_enabled_from(std::env::var(WEBAPP_IMPORT_ENV).ok().as_deref())
 }
 
 fn import_enabled_from(value: Option<&str>) -> bool {
-    value.is_some_and(|value| {
+    !value.is_some_and(|value| {
         matches!(
             value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
+            "0" | "false" | "no" | "off"
         )
     })
 }

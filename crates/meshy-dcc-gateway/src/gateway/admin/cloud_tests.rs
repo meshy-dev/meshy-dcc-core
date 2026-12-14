@@ -412,7 +412,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn other_local_pages_pass_the_gateway_guard_but_not_the_account_routes() {
+    async fn other_local_pages_are_refused_everywhere_without_cors_reflection() {
         let dir = tempfile::tempdir().unwrap();
         let admin = enabled_admin_state(dir.path());
         let app = crate::gateway::router::build_gateway_router_with_admin(
@@ -424,8 +424,9 @@ mod tests {
             ("host", "127.0.0.1:19765"),
             ("origin", "http://localhost:3000"),
         ];
-        // The gateway-wide guard lets a loopback page through...
-        let (status, _) = send_from(
+        // The tightened gateway-wide guard refuses cross-port loopback origins
+        // even on read-only endpoints.
+        let (status, body) = send_from(
             app.clone(),
             Method::GET,
             "/admin/api/connectors",
@@ -433,11 +434,13 @@ mod tests {
             None,
         )
         .await;
-        assert_ne!(status, StatusCode::FORBIDDEN);
-        // ...the account and link-import routes do not.
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"], "origin_not_allowed");
+
+        // Neither preflight nor actual requests on account/import routes get
+        // CORS reflection or access.
         for (method, uri, body) in own_page_routes() {
             let uri = format!("/admin{uri}");
-            // CORS answers the preflight for a loopback page...
             let mut preflight = Request::builder()
                 .method(Method::OPTIONS)
                 .uri(&uri)
@@ -449,14 +452,10 @@ mod tests {
                 .unwrap();
             preflight.extensions_mut().insert(ConnectInfo(local_peer()));
             let resp = app.clone().oneshot(preflight).await.unwrap();
-            assert_eq!(
-                resp.headers()
-                    .get("access-control-allow-origin")
-                    .and_then(|v| v.to_str().ok()),
-                Some("http://localhost:3000"),
-                "preflight {uri}"
+            assert!(
+                resp.headers().get("access-control-allow-origin").is_none(),
+                "preflight {uri} unexpectedly reflected CORS"
             );
-            // ...but the request itself is refused.
             let (status, body) = send_from(app.clone(), method, &uri, &headers, body).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
             assert_eq!(body["error"], "origin_not_allowed", "{uri}");
@@ -496,6 +495,39 @@ mod tests {
             let uri = format!("/admin{uri}");
             let (status, body) = send_from(app.clone(), method, &uri, &headers, body).await;
             refused.push((uri, status, body["error"].clone()));
+        }
+        for (method, uri, body) in [
+            (
+                Method::POST,
+                "/admin/api/connectors/install",
+                Some(json!({"dcc_type": "blender"})),
+            ),
+            (
+                Method::POST,
+                "/admin/api/memory/forget",
+                Some(json!({"key": "k"})),
+            ),
+            (
+                Method::POST,
+                "/admin/api/instances/11111111/update",
+                Some(json!({})),
+            ),
+            (Method::POST, "/v1/experiments", Some(json!({}))),
+            (Method::POST, "/v1/recordings/start", Some(json!({}))),
+            (Method::GET, "/marketplace/ws", None),
+            (
+                Method::POST,
+                "/mcp",
+                Some(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})),
+            ),
+            (
+                Method::POST,
+                "/v1/call",
+                Some(json!({"tool_slug": "blender.scene.list", "arguments": {}})),
+            ),
+        ] {
+            let (status, body) = send_from(app.clone(), method, uri, &headers, body).await;
+            refused.push((uri.to_string(), status, body["error"].clone()));
         }
         unsafe {
             std::env::remove_var(ALLOWED_HOSTS_ENV);
@@ -1279,5 +1311,310 @@ mod tests {
         assert_eq!(auth["reauth_required"], true);
 
         server.abort();
+    }
+
+    async fn send_raw(
+        router: Router,
+        method: Method,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> (StatusCode, axum::http::HeaderMap, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let req_body = match body {
+            Some(val) => {
+                builder = builder.header("content-type", "application/json");
+                axum::body::Body::from(serde_json::to_vec(&val).unwrap())
+            }
+            None => axum::body::Body::empty(),
+        };
+        let mut req = builder.body(req_body).unwrap();
+        req.extensions_mut().insert(ConnectInfo(local_peer()));
+        let resp = router.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let resp_headers = resp.headers().clone();
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        (
+            status,
+            resp_headers,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// Every newly `own_page_only`-protected route across admin local writes,
+    /// memory/experiments/recordings/instance updates, marketplace WebSocket,
+    /// and gateway MCP/REST mutation routes refuses cross-port loopback origins
+    /// and cross-site/same-site browser requests without Origin, while allowing
+    /// non-browser CLI/adapter requests through.
+    #[tokio::test]
+    async fn unified_own_page_only_protects_admin_ws_mcp_and_v1_mutations() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = enabled_admin_state(dir.path());
+        let app = crate::gateway::router::build_gateway_router_with_admin(
+            make_gateway_state(),
+            Some(admin),
+            "/admin",
+        );
+
+        let protected_routes: Vec<(Method, &str, Option<Value>)> = vec![
+            // Admin local_changes routes
+            (
+                Method::POST,
+                "/admin/api/connectors/install",
+                Some(json!({"dcc_type": "blender"})),
+            ),
+            (
+                Method::POST,
+                "/admin/api/agents/skill",
+                Some(json!({"agents": ["cursor"]})),
+            ),
+            (
+                Method::POST,
+                "/admin/api/report",
+                Some(json!({"summary": "test"})),
+            ),
+            (Method::POST, "/admin/api/update", None),
+            (
+                Method::PUT,
+                "/admin/api/settings",
+                Some(json!({"update_check": true})),
+            ),
+            (Method::GET, "/admin/api/telemetry/preview", None),
+            (Method::POST, "/admin/api/skill-library/reload", None),
+            (
+                Method::POST,
+                "/admin/api/skill-paths",
+                Some(json!({"path": "/nonexistent"})),
+            ),
+            (Method::DELETE, "/admin/api/skill-paths/id-1", None),
+            (Method::PUT, "/admin/api/integrations", Some(json!({}))),
+            (
+                Method::POST,
+                "/admin/api/integrations/test",
+                Some(json!({})),
+            ),
+            (
+                Method::POST,
+                "/admin/api/marketplace/install",
+                Some(json!({"name": "pkg"})),
+            ),
+            (
+                Method::POST,
+                "/admin/api/marketplace/uninstall",
+                Some(json!({"name": "pkg"})),
+            ),
+            (
+                Method::POST,
+                "/admin/api/marketplace/sources",
+                Some(json!({"url": "https://example.test/index.json"})),
+            ),
+            (
+                Method::POST,
+                "/admin/api/marketplace/update",
+                Some(json!({})),
+            ),
+            // Additional admin & debug write/sensitive routes
+            (
+                Method::POST,
+                "/admin/api/memory/forget",
+                Some(json!({"key": "k"})),
+            ),
+            (
+                Method::POST,
+                "/admin/api/instances/11111111/update",
+                Some(json!({})),
+            ),
+            (Method::POST, "/v1/experiments", Some(json!({}))),
+            (Method::POST, "/v1/experiments/exp-1/runs", Some(json!({}))),
+            (
+                Method::POST,
+                "/v1/experiments/exp-1/judge-results",
+                Some(json!({})),
+            ),
+            (Method::POST, "/v1/recordings/start", Some(json!({}))),
+            (Method::POST, "/v1/recordings/stop", Some(json!({}))),
+            (Method::POST, "/v1/recordings/review", Some(json!({}))),
+            (Method::POST, "/v1/recordings/compile", Some(json!({}))),
+            (
+                Method::POST,
+                "/v1/recordings/replay/validate",
+                Some(json!({})),
+            ),
+            (Method::GET, "/v1/recordings/rec-1", None),
+            // Marketplace WebSocket
+            (Method::GET, "/marketplace/ws", None),
+            // Core gateway MCP & REST execution/mutation routes
+            (
+                Method::POST,
+                "/mcp",
+                Some(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})),
+            ),
+            (Method::GET, "/mcp", None),
+            (
+                Method::POST,
+                "/mcp/11111111",
+                Some(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})),
+            ),
+            (
+                Method::POST,
+                "/mcp/dcc/blender",
+                Some(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})),
+            ),
+            (Method::POST, "/gateway/yield", Some(json!({}))),
+            (
+                Method::POST,
+                "/v1/call",
+                Some(json!({"tool_slug": "blender.scene.list", "arguments": {}})),
+            ),
+            (Method::POST, "/v1/call_batch", Some(json!({"calls": []}))),
+            (
+                Method::POST,
+                "/v1/dcc/blender/instances/11111111/call",
+                Some(json!({"backend_tool": "scene.list", "arguments": {}})),
+            ),
+            (
+                Method::POST,
+                "/v1/dcc/blender/instances/11111111/stop",
+                Some(json!({})),
+            ),
+            (
+                Method::POST,
+                "/v1/load_skill",
+                Some(json!({"skill_name": "test"})),
+            ),
+            (
+                Method::POST,
+                "/v1/unload_skill",
+                Some(json!({"skill_name": "test"})),
+            ),
+            (Method::POST, "/v1/instances/register", Some(json!({}))),
+            (Method::POST, "/v1/instances/heartbeat", Some(json!({}))),
+            (Method::POST, "/v1/instances/deregister", Some(json!({}))),
+            (Method::POST, "/v1/feedback", Some(json!({}))),
+        ];
+
+        let blocked_header_sets: Vec<(&str, Vec<(&str, &str)>)> = vec![
+            (
+                "cross-port localhost:3000",
+                vec![
+                    ("host", "127.0.0.1:19765"),
+                    ("origin", "http://localhost:3000"),
+                ],
+            ),
+            (
+                "no origin + cross-site",
+                vec![
+                    ("host", "127.0.0.1:19765"),
+                    ("sec-fetch-site", "cross-site"),
+                ],
+            ),
+            (
+                "no origin + same-site",
+                vec![("host", "127.0.0.1:19765"), ("sec-fetch-site", "same-site")],
+            ),
+            (
+                "no origin + none (own_page_only blocks address-bar navigation on mutations)",
+                vec![("host", "127.0.0.1:19765"), ("sec-fetch-site", "none")],
+            ),
+        ];
+
+        for (label, headers) in &blocked_header_sets {
+            for (method, uri, body) in &protected_routes {
+                let (status, resp_headers, resp_body) =
+                    send_raw(app.clone(), method.clone(), uri, headers, body.clone()).await;
+                assert_eq!(
+                    status,
+                    StatusCode::FORBIDDEN,
+                    "{label}: {method} {uri} -> {resp_body}"
+                );
+                assert_eq!(
+                    resp_body["error"], "origin_not_allowed",
+                    "{label}: {method} {uri}"
+                );
+                assert!(
+                    resp_headers.get("access-control-allow-origin").is_none(),
+                    "{label}: {method} {uri} must not reflect CORS headers"
+                );
+            }
+        }
+
+        // Read-only admin routes also reject missing Origin + cross-site/same-site
+        // without reflecting CORS headers.
+        for site in ["cross-site", "same-site", "", "unknown"] {
+            let headers = [("host", "127.0.0.1:19765"), ("sec-fetch-site", site)];
+            for uri in ["/admin/api/health", "/admin/api/instances", "/health"] {
+                let (status, resp_headers, resp_body) =
+                    send_raw(app.clone(), Method::GET, uri, &headers, None).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{site} {uri}");
+                assert_eq!(resp_body["error"], "origin_not_allowed", "{site} {uri}");
+                assert!(
+                    resp_headers.get("access-control-allow-origin").is_none(),
+                    "{site} {uri}"
+                );
+            }
+        }
+
+        // Non-browser CLI/adapter requests (no Origin, no Sec-Fetch-Site)
+        // continue to pass through to /mcp, /v1/call, and /admin/api/*.
+        let cli_headers = [("host", "127.0.0.1:19765")];
+        for (method, uri, body) in [
+            (Method::GET, "/admin/api/health", None),
+            (Method::GET, "/admin/api/telemetry/preview", None),
+            (
+                Method::POST,
+                "/mcp",
+                Some(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})),
+            ),
+            (
+                Method::POST,
+                "/v1/call",
+                Some(json!({"tool_slug": "blender.scene.list", "arguments": {}})),
+            ),
+            (Method::POST, "/v1/experiments", Some(json!({}))),
+        ] {
+            let (status, _, resp_body) =
+                send_raw(app.clone(), method.clone(), uri, &cli_headers, body).await;
+            assert_ne!(
+                resp_body["error"], "origin_not_allowed",
+                "CLI request blocked on {method} {uri} ({status})"
+            );
+            assert_ne!(
+                status,
+                StatusCode::FORBIDDEN,
+                "CLI request got 403 on {method} {uri}: {resp_body}"
+            );
+        }
+
+        // Gateway's own page (same-origin loopback) passes own_page_only on
+        // mutation endpoints.
+        let own_page_headers = [
+            ("host", "127.0.0.1:19765"),
+            ("origin", "http://127.0.0.1:19765"),
+            ("sec-fetch-site", "same-origin"),
+        ];
+        for (method, uri, body) in [
+            (Method::GET, "/admin/api/telemetry/preview", None),
+            (
+                Method::POST,
+                "/mcp",
+                Some(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})),
+            ),
+            (
+                Method::POST,
+                "/v1/call",
+                Some(json!({"tool_slug": "blender.scene.list", "arguments": {}})),
+            ),
+        ] {
+            let (status, _, resp_body) =
+                send_raw(app.clone(), method.clone(), uri, &own_page_headers, body).await;
+            assert_ne!(
+                status,
+                StatusCode::FORBIDDEN,
+                "own page blocked on {method} {uri}: {resp_body}"
+            );
+        }
     }
 }
