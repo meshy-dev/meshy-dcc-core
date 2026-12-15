@@ -82,6 +82,10 @@ const DEFAULT_CALL_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_WAIT_READY_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_START_INSTANCE_TIMEOUT_SECS: u64 = 300;
 
+// The updater's `meshy-dcc` release always contains the embedded gateway.
+// Client-only builds use the same executable name but a different channel.
+const DESKTOP_UPDATES_SUPPORTED: bool = cfg!(feature = "gateway");
+
 #[cfg(feature = "gateway")]
 const CLI_VERSION_STRING: &str = meshy_dcc_updater::meshy_release::PRODUCT_VERSION;
 #[cfg(not(feature = "gateway"))]
@@ -149,12 +153,13 @@ pub async fn run() -> anyhow::Result<()> {
     // legacy ones included, for the next command that acts, and ask the
     // helpers they start to do the same.
     let parsed = Args::try_parse();
-    let read_only = matches!(&parsed, Ok(args) if leaves_staged_update_alone(&args.command));
-    if read_only {
+    let leave_updates = !DESKTOP_UPDATES_SUPPORTED
+        || matches!(&parsed, Ok(args) if leaves_staged_update_alone(&args.command));
+    if leave_updates {
         leave_staged::leave_in_place();
     }
     let helper = leave_staged::requested_by_parent() && is_staged_update_helper(&parsed);
-    if !read_only && !helper && apply_staged_update() {
+    if !leave_updates && !helper && apply_staged_update() {
         let error =
             meshy_dcc_updater::relaunch_current_exe(&[("MESHY_DCC_UPDATE_JUST_APPLIED", "1")]);
         anyhow::bail!("could not start the updated meshy-dcc: {error}");
@@ -362,6 +367,19 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
         command,
     } = args;
 
+    // Refuse before any gateway probe, auto-start, or background work.
+    let explicit_update_command = matches!(&command, Command::Update { .. });
+    if !DESKTOP_UPDATES_SUPPORTED && explicit_update_command {
+        return Err(crate::domain::refusal::Refusal::new(
+            crate::domain::refusal::RefusalKind::Unavailable,
+            "feature_disabled",
+            "Desktop updates are unavailable in this client-only build. Check for and install \
+             updates through the original installation channel, or rebuild from source with \
+             the same Cargo features.",
+        )
+        .into());
+    }
+
     // Inspections bypass update, Skill refresh and telemetry writes as well as gateway auto-start.
     if is_read_only_inspection(&command) {
         let value = match &command {
@@ -447,7 +465,6 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             meshy_dcc_updater::telemetry::DOCS_URL
         ));
     }
-    let explicit_update_command = matches!(&command, Command::Update { .. });
     let marketplace_update_check = (!is_hot_command(&command)
         && !crate::application::update::is_background_refresh()
         && !crate::application::update::update_checks_turned_off())
@@ -1448,9 +1465,11 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
         &mut value,
         &writer,
         &base_url,
-        !explicit_update_command,
+        DESKTOP_UPDATES_SUPPORTED && !explicit_update_command,
     )?;
 
+    // A gateway reading only the previous registry also needs a restart
+    // when the client has no desktop updater.
     if !explicit_update_command
         && !failed
         && explicit_exit_code.unwrap_or_default() == 0

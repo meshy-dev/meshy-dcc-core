@@ -27,4 +27,5 @@ mod discovery_cli_e2e;
 mod discovery_decision_contract;
 mod feedback_cli_e2e;
 mod install_planner;
+#[cfg(feature = "gateway")]
 mod local_requests_skip_the_proxy;

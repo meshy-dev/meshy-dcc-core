@@ -306,7 +306,7 @@ fn xml_escape(raw: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-fn shell_single_quote(raw: &str) -> String {
+pub(super) fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 

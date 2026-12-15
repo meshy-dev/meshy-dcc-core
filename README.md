@@ -61,6 +61,11 @@ Package-managed deployments leave global agent Skills unchanged on ordinary
 invocations. Run `agent-skill --execute` explicitly to install or update them;
 automatic refresh remains available for direct CLI installations.
 
+If `meshy-dcc --version` reports `(client-only)`, use your original installation
+channel to check for and install updates. For a source build, rebuild with the
+same Cargo features. These clients skip desktop update checks and leave staged
+desktop updates for the desktop installation.
+
 In mainland China, use `cdn.meshy.cn` in place of `cdn.meshy.ai`.
 
 Both install scripts also run `meshy-dcc service install`, which registers two

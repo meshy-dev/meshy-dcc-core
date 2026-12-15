@@ -404,7 +404,7 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: crate::presentation::telemetry_cmd::TelemetryAction,
     },
-    /// Check for and apply gateway-controlled binary updates.
+    /// Check for and apply desktop binary updates (unavailable in client-only builds).
     Update {
         #[command(subcommand)]
         action: crate::presentation::update_cmd::UpdateAction,

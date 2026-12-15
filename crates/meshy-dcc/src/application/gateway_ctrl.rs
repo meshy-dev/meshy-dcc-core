@@ -297,6 +297,63 @@ fn live_gateway_sentinel_pid(
     (pids.len() == 1).then(|| pids[0])
 }
 
+// Probe only on an explicit restart. A second client-only CLI can parse
+// "gateway --help" too, but it has no daemon listener options.
+#[cfg(not(feature = "gateway"))]
+async fn verify_gateway_mode(binary: &Path) -> anyhow::Result<()> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    let executable = super::current_exe::resolve(binary);
+    // Released desktop CLIs can apply a stage before printing help, even
+    // with a leave-staged request. Give just the probe empty staging roots
+    // on every platform, including the updater's temporary fallback.
+    let scratch = tempfile::tempdir().context("creating a gateway probe directory")?;
+    let mut child = tokio::process::Command::new(&executable)
+        .args(["gateway", "--help"])
+        .env("HOME", scratch.path())
+        .env("XDG_DATA_HOME", scratch.path())
+        .env("APPDATA", scratch.path())
+        .env("TMPDIR", scratch.path())
+        .env("TEMP", scratch.path())
+        .env("TMP", scratch.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("could not check the replacement gateway")?;
+    let probe = async {
+        let mut output = Vec::new();
+        child
+            .stdout
+            .take()
+            .expect("piped stdout")
+            .take(64 * 1024)
+            .read_to_end(&mut output)
+            .await?;
+        let help = String::from_utf8_lossy(&output);
+        let supported = [
+            "--host",
+            "--port",
+            "--remote-host",
+            "--remote-port",
+            "--gateway-idle-timeout-secs",
+        ]
+        .iter()
+        .all(|flag| help.split_whitespace().any(|word| word == *flag));
+        Ok::<_, std::io::Error>(child.wait().await?.success() && supported)
+    };
+    anyhow::ensure!(
+        tokio::time::timeout(Duration::from_secs(10), probe)
+            .await
+            .context("replacement gateway check timed out")??,
+        "{} cannot run gateway mode. Restart through the desktop installation that owns the gateway.",
+        executable.display()
+    );
+    Ok(())
+}
+
 pub async fn run_gateway_daemon(request: GatewayDaemonRequest) -> anyhow::Result<Value> {
     match request {
         GatewayDaemonRequest::Start(start) => {
@@ -317,6 +374,8 @@ pub async fn run_gateway_daemon(request: GatewayDaemonRequest) -> anyhow::Result
                 .and_then(|opts| opts.gateway_bin.as_ref());
             let resolved_bin =
                 crate::application::gateway_discovery::resolve_gateway_bin(configured_bin).await?;
+            #[cfg(not(feature = "gateway"))]
+            verify_gateway_mode(&resolved_bin).await?;
             if let Some(opts) = args.start_opts.as_mut() {
                 opts.gateway_bin = Some(resolved_bin);
             }

@@ -68,7 +68,7 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
             .await
             .is_none()
     {
-        server_update::note_previous_registry_gateway(args);
+        server_update::note_previous_registry_gateway(args, replacement_executable);
         return Ok(ensure_result(
             args,
             true,
@@ -87,7 +87,7 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
             if ensure::gateway_health_ok(&args.host, args.port).await
                 && !server_update::restart_left_behind_gateway(args, replacement_executable).await?
             {
-                server_update::note_previous_registry_gateway(args);
+                server_update::note_previous_registry_gateway(args, replacement_executable);
                 return Ok(ensure_result(
                     args,
                     true,
@@ -217,6 +217,7 @@ fn ensure_result(
 // ── Binary resolution (CLI-specific: uses gateway_discovery) ────────────────
 
 struct GatewayExecutable {
+    discovered_path: PathBuf,
     path: PathBuf,
     update_binary: Option<&'static str>,
 }
@@ -236,6 +237,7 @@ async fn resolve_gateway_bin(args: &EnsureGatewayArgs) -> anyhow::Result<Gateway
         }
     });
     Ok(GatewayExecutable {
+        discovered_path: executable,
         path,
         update_binary,
     })
