@@ -220,6 +220,30 @@ fn scene_import_v1(object: &Map<String, Value>) -> Option<SceneImport> {
     })
 }
 
+/// The spelling of a local path handed to a host application.
+///
+/// On Windows `std::fs::canonicalize` returns extended-length paths such as
+/// `\\?\C:\Assets\model.obj`, and some hosts mangle that prefix when they
+/// resolve files the model references. A path with an exact plain spelling is
+/// therefore delivered without the prefix. A path that has none (too long, a
+/// reserved device name, a trailing dot or space, a UNC share or a device
+/// path) is delivered unchanged, so it is still checked by the same rules.
+/// Other platforms deliver every path unchanged.
+///
+/// Only the delivered argument changes: callers keep the canonical path for
+/// their own checks, receipts and cleanup.
+#[must_use]
+pub fn host_delivery_path(path: &Path) -> &Path {
+    #[cfg(windows)]
+    {
+        dunce::simplified(path)
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
 /// One file to import, as a `meshy_dcc_core.asset_import` v1
 /// `ImportToSceneRequest` for a connector's declared tool.
 #[derive(Debug, Clone, Copy)]
@@ -263,7 +287,7 @@ impl SceneImportRequest<'_> {
                 .map(|(channel, path)| {
                     (
                         channel.clone(),
-                        Value::String(path.to_string_lossy().into_owned()),
+                        Value::String(host_delivery_path(path).to_string_lossy().into_owned()),
                     )
                 })
                 .collect();
@@ -280,7 +304,7 @@ impl SceneImportRequest<'_> {
             "descriptor": {
                 "asset_id": asset_id,
                 "variants": [{
-                    "local_path": self.local_path.to_string_lossy(),
+                    "local_path": host_delivery_path(self.local_path).to_string_lossy(),
                     "format": self.format,
                     "preferred": true,
                 }],
@@ -391,5 +415,105 @@ mod tests {
             Some(&json!(false))
         );
         assert_eq!(scene_import_value(Some(&json!([1]))), None);
+    }
+
+    fn delivered(request_path: &str, textures: &[(&str, &str)]) -> Value {
+        let textures: BTreeMap<String, PathBuf> = textures
+            .iter()
+            .map(|(channel, path)| ((*channel).to_string(), PathBuf::from(path)))
+            .collect();
+        SceneImportRequest {
+            local_path: Path::new(request_path),
+            format: "obj",
+            name: None,
+            animation: None,
+            conflict_policy: None,
+            textures: &textures,
+        }
+        .to_arguments()
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn other_platforms_deliver_paths_unchanged() {
+        for path in [
+            "/tmp/assets/model.obj",
+            "/tmp/资产 目录/模型 1.obj",
+            r"\\?\C:\Temp\model.obj",
+        ] {
+            assert_eq!(host_delivery_path(Path::new(path)), Path::new(path));
+            let args = delivered(path, &[("base_color", path)]);
+            assert_eq!(args["descriptor"]["variants"][0]["local_path"], path);
+            assert_eq!(args["descriptor"]["extra"]["textures"]["base_color"], path);
+        }
+    }
+
+    /// A canonical path to a GLB with no separate textures: the model file
+    /// itself is the only path the host reads.
+    #[cfg(windows)]
+    #[test]
+    fn windows_delivers_a_plain_main_model_path_without_textures() {
+        let args = SceneImportRequest {
+            local_path: Path::new(r"\\?\C:\Temp\qa-040\qa_textured_cube.glb"),
+            format: "glb",
+            name: None,
+            animation: None,
+            conflict_policy: None,
+            textures: &BTreeMap::new(),
+        }
+        .to_arguments();
+
+        assert_eq!(
+            args["descriptor"]["variants"][0]["local_path"],
+            r"C:\Temp\qa-040\qa_textured_cube.glb"
+        );
+        assert_eq!(args["descriptor"]["variants"][0]["format"], "glb");
+        assert!(args["descriptor"]["extra"].get("textures").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drops_the_extended_prefix_only_when_the_plain_path_is_exact() {
+        let long_dir = "d".repeat(250);
+        let long = format!(r"\\?\C:\{long_dir}\model.obj");
+        let cases: Vec<(&str, &str)> = vec![
+            (r"\\?\C:\Temp\model.obj", r"C:\Temp\model.obj"),
+            (r"\\?\C:\资产 目录\模型 1.obj", r"C:\资产 目录\模型 1.obj"),
+            (r"C:\Temp\model.obj", r"C:\Temp\model.obj"),
+            // No exact plain spelling: delivered as given.
+            (
+                r"\\?\UNC\server\share\model.obj",
+                r"\\?\UNC\server\share\model.obj",
+            ),
+            (r"\\server\share\model.obj", r"\\server\share\model.obj"),
+            (r"\\.\C:\Temp\model.obj", r"\\.\C:\Temp\model.obj"),
+            (
+                r"\\?\GLOBALROOT\Device\HarddiskVolume1\model.obj",
+                r"\\?\GLOBALROOT\Device\HarddiskVolume1\model.obj",
+            ),
+            (r"\\?\C:\Temp\CON", r"\\?\C:\Temp\CON"),
+            (r"\\?\C:\Temp\nul.obj", r"\\?\C:\Temp\nul.obj"),
+            (r"\\?\C:\Temp\model.obj.", r"\\?\C:\Temp\model.obj."),
+            (r"\\?\C:\Temp\model.obj ", r"\\?\C:\Temp\model.obj "),
+            (long.as_str(), long.as_str()),
+        ];
+        for (given, expected) in cases {
+            assert_eq!(
+                host_delivery_path(Path::new(given)),
+                Path::new(expected),
+                "{given}"
+            );
+            let args = delivered(given, &[("base_color", given), ("normal", given)]);
+            assert_eq!(
+                args["descriptor"]["variants"][0]["local_path"], expected,
+                "{given}"
+            );
+            for channel in ["base_color", "normal"] {
+                assert_eq!(
+                    args["descriptor"]["extra"]["textures"][channel], expected,
+                    "{given} {channel}"
+                );
+            }
+        }
     }
 }

@@ -716,11 +716,31 @@ class TestDccServerBase:
         )
         monkeypatch.setattr("meshy_dcc_core._server.runtime.time.sleep", lambda _secs: None)
 
-        server.start()
+        guardians = []
 
-        assert server._gateway_election is None
-        assert server.get_gateway_election_status()["gateway_runtime_mode"] == "embedded-fallback"
-        assert server._config.instance_metadata["gateway_recovery_driver"] == "none"
+        class _Guardian:
+            def __init__(self, **kwargs):
+                guardians.append(kwargs)
+
+            def start(self):
+                return True
+
+            def status(self):
+                return {"guardian_running": True}
+
+            def stop(self, timeout=1.0):
+                return True
+
+        monkeypatch.setattr("meshy_dcc_core._server.runtime.GatewayDaemonGuardian", _Guardian)
+
+        server.start()
+        try:
+            assert server._gateway_election is None
+            assert server.get_gateway_election_status()["gateway_runtime_mode"] == "embedded-fallback"
+            # The guardian keeps trying to start the gateway; the host never elects itself.
+            assert len(guardians) == 1
+        finally:
+            server.stop()
 
     def test_start_skips_embedded_election_when_daemon_backed(self, tmp_path, monkeypatch):
         server = self._make_server(tmp_path)

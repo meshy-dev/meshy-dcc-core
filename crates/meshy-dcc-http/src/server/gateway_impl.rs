@@ -77,7 +77,7 @@ pub(crate) async fn start_gateway_runner(
     };
 
     let runner = match GatewayRunner::new(gateway_config) {
-        Ok(runner) => runner,
+        Ok(runner) => runner.with_election(config.gateway.gateway_election),
         Err(err) => {
             tracing::warn!("Failed to create GatewayRunner: {err}");
             return None;

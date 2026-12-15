@@ -27,6 +27,7 @@ from meshy_dcc_core._server._gateway_registry import _resolve_registry_dir
 from meshy_dcc_core._server._gateway_registry import _write_sentinel_entry
 from meshy_dcc_core._server._gateway_server_bin import _get_core_version
 from meshy_dcc_core._server._gateway_server_bin import _resolve_server_bin
+from meshy_dcc_core._server._gateway_server_bin import resolve_takeover_binary
 from meshy_dcc_core._version_util import parse_semver as _parse_semver
 from meshy_dcc_core.constants import ENV_DCC_TYPE
 from meshy_dcc_core.constants import ENV_GATEWAY_ENSURE_TIMEOUT_SECS
@@ -47,6 +48,32 @@ _LAUNCH_LOCK_STALE_SECS_DEFAULT = 30.0
 # Idle timeout of a gateway a host process starts; the same value as
 # AUTO_ENSURE_DEFAULT in crates/meshy-dcc-gateway/src/gateway/idle_timeout.rs.
 _AUTO_ENSURE_GATEWAY_IDLE_TIMEOUT_DEFAULT = 300
+# After a takeover the successor may have to wait for the old gateway's closed
+# connections to leave TIME_WAIT before it can bind (30 s on macOS for a
+# gateway that predates the fix). Waiting less would make the guardian give up
+# and start a second gateway while the first is still coming up.
+_TAKEOVER_READY_TIMEOUT_FLOOR_SECS = 35.0
+
+# Reported once per (running version, reason) so the patrol does not repeat it.
+_TAKEOVER_SKIP_REPORTED: set[tuple[str, str]] = set()
+
+GATEWAY_BINARY_NOT_FOUND = "gateway_binary_not_found"
+INSTALL_HINT = (
+    "Meshy DCC (meshy-dcc) is not installed on this computer, so the gateway, "
+    "importing from the Meshy website and the Meshy DCC window are unavailable. "
+    "Install it with `curl -fsSL https://cdn.meshy.ai/meshy-dcc-core/install.sh | bash` "
+    "(macOS, Linux) or `irm https://cdn.meshy.ai/meshy-dcc-core/install.ps1 | iex` "
+    "(Windows PowerShell), then restart this application. A copy in another "
+    "location can be named with MESHY_DCC_SERVER_BIN."
+)
+UPDATE_HINT = (
+    "The installed Meshy DCC (meshy-dcc) is too old or a client-only build and "
+    "cannot run the gateway, so the gateway, importing from the Meshy website and "
+    "the Meshy DCC window are unavailable. Update it with "
+    "`curl -fsSL https://cdn.meshy.ai/meshy-dcc-core/install.sh | bash` (macOS, Linux) "
+    "or `irm https://cdn.meshy.ai/meshy-dcc-core/install.ps1 | iex` (Windows "
+    "PowerShell), or with the channel you installed it from, then restart this application."
+)
 
 
 def _is_healthy(host: str, port: int, timeout: float) -> bool:
@@ -308,7 +335,7 @@ def build_gateway_daemon_command(
     server_bin: str | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Build argv and env for ``meshy-dcc-server gateway``."""
-    exe = (server_bin or "").strip() or _resolve_server_bin()
+    exe = (server_bin or "").strip() or _resolve_server_bin(registry_dir)
     cmd = [
         exe,
         "gateway",
@@ -376,11 +403,35 @@ def _try_version_takeover(
         # Running gateway is same or newer — no takeover needed.
         return None
 
+    # Only ask the running gateway to leave when a gateway at least as new as
+    # this core can replace it. Without one the yield leaves the port empty,
+    # or brings the same old gateway back and repeats the takeover forever.
+    takeover_bin, skip_reason = resolve_takeover_binary(
+        our_version,
+        registry_dir=registry_dir,
+        server_bin=server_bin,
+    )
+    if takeover_bin is None:
+        report_key = (gateway_version, skip_reason)
+        if report_key not in _TAKEOVER_SKIP_REPORTED:
+            _TAKEOVER_SKIP_REPORTED.add(report_key)
+            logger.info(
+                "version takeover skipped: running gateway %s is older than %s, but no "
+                "meshy-dcc %s or newer is available (%s); registering with the running gateway",
+                gateway_version,
+                our_version,
+                our_version,
+                skip_reason,
+            )
+        return None
+
     logger.info(
-        "version takeover: our version %s is newer than running gateway %s — triggering takeover",
+        "version takeover: our version %s is newer than running gateway %s — triggering takeover with %s",
         our_version,
         gateway_version,
+        takeover_bin,
     )
+    ready_timeout = max(timeout_secs, _TAKEOVER_READY_TIMEOUT_FLOOR_SECS)
 
     cooperative_yield_requested = _request_gateway_yield(
         gateway_host,
@@ -427,7 +478,7 @@ def _try_version_takeover(
             gateway_port,
             registry_dir=str(registry_path),
             minimum_version=our_version,
-            timeout_secs=timeout_secs,
+            timeout_secs=ready_timeout,
         ):
             return {"ok": True, "reason": "takeover_spawned_by_peer"}
         return {"ok": False, "reason": "takeover_lock_in_progress_timeout"}
@@ -440,7 +491,7 @@ def _try_version_takeover(
             dcc_type=dcc_type,
             gateway_persist=gateway_persist,
             gateway_idle_timeout_secs=gateway_idle_timeout_secs,
-            server_bin=server_bin,
+            server_bin=takeover_bin,
         )
         try:
             spawn = launch_detached(cmd, env=env, cwd=Path.cwd())
@@ -459,7 +510,7 @@ def _try_version_takeover(
             gateway_port,
             registry_dir=str(registry_path),
             minimum_version=our_version,
-            timeout_secs=timeout_secs,
+            timeout_secs=ready_timeout,
         ):
             return {
                 "ok": True,
@@ -534,17 +585,29 @@ def ensure_gateway_daemon(
             "registry_dir": str(registry_path),
         }
 
-    cmd, env = build_gateway_daemon_command(
-        gateway_host=gateway_host,
-        gateway_port=gateway_port,
-        registry_dir=str(registry_path),
-        dcc_type=dcc_type,
-        gateway_persist=gateway_persist,
-        gateway_idle_timeout_secs=gateway_idle_timeout_secs,
-        server_bin=server_bin,
-    )
-
+    # Everything after taking the launch lock runs under the finally that
+    # releases it.
     try:
+        exe = (server_bin or "").strip() or _resolve_server_bin(str(registry_path))
+        if not exe:
+            # Every binary found was rejected: say update rather than install.
+            _unused, rejection = resolve_takeover_binary("0.0.0", registry_dir=str(registry_path))
+            return {
+                "ok": False,
+                "reason": GATEWAY_BINARY_NOT_FOUND,
+                "error": INSTALL_HINT if rejection == "no_gateway_binary" else UPDATE_HINT,
+                "registry_dir": str(registry_path),
+            }
+        cmd, env = build_gateway_daemon_command(
+            gateway_host=gateway_host,
+            gateway_port=gateway_port,
+            registry_dir=str(registry_path),
+            dcc_type=dcc_type,
+            gateway_persist=gateway_persist,
+            gateway_idle_timeout_secs=gateway_idle_timeout_secs,
+            server_bin=exe,
+        )
+
         try:
             if _is_application_ready(gateway_host, gateway_port, timeout=0.5):
                 return {"ok": True, "reason": "already_healthy", "registry_dir": str(registry_path)}

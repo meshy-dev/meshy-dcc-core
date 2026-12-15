@@ -255,6 +255,23 @@ class BridgeFallbackClient:
             return self._active.call(method, **params)
 
 
+def _response_id(raw: Any) -> int | str | None:
+    """Return the pending-request key a response's ``id`` refers to.
+
+    Some hosts' JSON parsers read every number as a float, so request ``5``
+    comes back as ``5.0``; an integral float names the same request. ``bool``
+    is not an id even though it subclasses ``int``, and any other value
+    (fractional float, list, object) matches nothing.
+    """
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, str)):
+        return raw
+    if isinstance(raw, float) and raw.is_integer():
+        return int(raw)
+    return None
+
+
 @dataclass(frozen=True)
 class ReverseBridgeRequest:
     """Request envelope consumed by a reverse-connection DCC plugin."""
@@ -318,8 +335,9 @@ class ReverseBridgeSession:
                     return request
 
     def submit_response(self, request_id: int, *, result: Any = None, error: Mapping[str, Any] | None = None) -> bool:
+        key = _response_id(request_id)
         with self._pending_lock:
-            future = self._pending.pop(request_id, None)
+            future = self._pending.pop(key, None) if isinstance(key, int) else None
         if future is None or future.done():
             return False
         if error is not None:
@@ -650,9 +668,9 @@ class DccBridge:
         self._dcc_connected.set()
 
     def _handle_response(self, msg: dict) -> None:
-        req_id = msg.get("id")
+        req_id = _response_id(msg.get("id"))
         with self._pending_lock:
-            fut = self._pending.pop(req_id, None) if isinstance(req_id, (str, int)) else None
+            fut = self._pending.pop(req_id, None) if req_id is not None else None
         if fut is None or fut.done():
             logger.warning("Received response for unknown id: %r", req_id)
             return

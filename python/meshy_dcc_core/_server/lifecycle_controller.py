@@ -127,6 +127,10 @@ class LifecycleController:
             owner._handle.mcp_url(),
         )
         self._runtime_ctrl().start_gateway_guardian_if_needed()
+        if getattr(owner, "_gateway_runtime_mode", "") == "embedded-fallback":
+            # Without a guardian nothing else publishes why the gateway is
+            # missing; the registry row carries it for `meshy-dcc list`.
+            owner._publish_gateway_runtime_metadata()
 
         return owner._handle
 
@@ -223,6 +227,10 @@ class LifecycleController:
                 "[%s] Cannot promote to gateway: gateway_port is not configured",
                 owner._dcc_name,
             )
+            return False
+        if getattr(owner._config, "gateway_election", True) is False:
+            # Restarting would not bind the port; keep the running server.
+            logger.debug("[%s] Not promoting: this host does not serve the gateway", owner._dcc_name)
             return False
 
         old_handle = owner._handle

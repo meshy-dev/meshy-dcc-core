@@ -28,10 +28,19 @@ def _reset_server_bin_state():
     gsb._SERVER_VERSION_DRIFT_WARNED = set()
     gsb._SERVER_BIN_WARNED = set()
     gsb._clear_probe_cache()
+    gg._TAKEOVER_SKIP_REPORTED.clear()
     yield
     gsb._clear_probe_cache()
+    gg._TAKEOVER_SKIP_REPORTED.clear()
     gsb._SERVER_VERSION_DRIFT_WARNED = saved_drift
     gsb._SERVER_BIN_WARNED = saved_resolution
+
+
+@pytest.fixture(autouse=True)
+def _no_installed_gateway(request, monkeypatch):
+    """Keep binaries installed on the test machine out of resolution."""
+    if "real_install_locations" not in request.keywords:
+        monkeypatch.setattr(gsb, "_known_location_candidates", lambda registry_dir=None: [])
 
 
 def _wait_until(predicate, *, timeout: float = 10.0, interval: float = 0.01) -> bool:
@@ -467,7 +476,7 @@ def test_resolve_server_bin_warns_when_nothing_found(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, logger=gsb.__name__):
         resolved = gg._resolve_server_bin()
 
-    assert resolved == "meshy-dcc"
+    assert resolved == ""
     assert any("unavailable" in record.getMessage() for record in caplog.records)
 
 
@@ -603,7 +612,7 @@ def test_ensure_gateway_daemon_spawns_and_becomes_healthy(tmp_path, monkeypatch)
         return {"ok": True, "pid": 1}
 
     monkeypatch.setattr(gg, "launch_detached", _launch_detached)
-    monkeypatch.setattr(gg, "_resolve_server_bin", lambda: "meshy-dcc-server")
+    monkeypatch.setattr(gg, "_resolve_server_bin", lambda *_a, **_k: "meshy-dcc-server")
     monkeypatch.setenv("MESHY_DCC_GATEWAY_PORT", "9876")
     result = gg.ensure_gateway_daemon(
         gateway_host="127.0.0.1",
@@ -634,7 +643,7 @@ def test_ensure_gateway_daemon_ignores_probes_from_foreign_threads(tmp_path, mon
     """
     _install_scoped_readiness_probe(monkeypatch, host="127.0.0.1", port=9876, healthy_after=3)
     monkeypatch.setattr(gg, "launch_detached", lambda cmd, **_kwargs: {"ok": True, "pid": 1})
-    monkeypatch.setattr(gg, "_resolve_server_bin", lambda: "meshy-dcc-server")
+    monkeypatch.setattr(gg, "_resolve_server_bin", lambda *_a, **_k: "meshy-dcc-server")
 
     stop_probing = threading.Event()
     foreign_probes = []
@@ -674,7 +683,7 @@ def test_ensure_gateway_daemon_spawn_failure_returns_embedded_fallback_reason(mo
         "launch_detached",
         lambda *_a, **_k: {"ok": False, "reason": "spawn_failed", "error": "spawn fail"},
     )
-    monkeypatch.setattr(gg, "_resolve_server_bin", lambda: "meshy-dcc-server")
+    monkeypatch.setattr(gg, "_resolve_server_bin", lambda *_a, **_k: "meshy-dcc-server")
     result = gg.ensure_gateway_daemon(
         gateway_host="127.0.0.1",
         gateway_port=19765,
@@ -776,7 +785,7 @@ def test_ensure_gateway_daemon_recovers_stale_launch_lock(tmp_path, monkeypatch)
 
     monkeypatch.setenv("MESHY_DCC_GATEWAY_LAUNCH_LOCK_STALE_SECS", "1")
     monkeypatch.setattr(gg, "launch_detached", _launch_detached)
-    monkeypatch.setattr(gg, "_resolve_server_bin", lambda: "meshy-dcc-server")
+    monkeypatch.setattr(gg, "_resolve_server_bin", lambda *_a, **_k: "meshy-dcc-server")
 
     result = gg.ensure_gateway_daemon(
         gateway_host="127.0.0.1",
@@ -1160,7 +1169,7 @@ def test_guardian_stop_keeps_a_thread_that_refuses_to_exit_visible():
 
 
 def test_build_gateway_daemon_command_includes_persist_flags(monkeypatch, tmp_path):
-    monkeypatch.setattr(gg, "_resolve_server_bin", lambda: "meshy-dcc-server")
+    monkeypatch.setattr(gg, "_resolve_server_bin", lambda *_a, **_k: "meshy-dcc-server")
     cmd, env = gg.build_gateway_daemon_command(
         gateway_host="127.0.0.1",
         gateway_port=19765,
@@ -1217,7 +1226,7 @@ def test_gateway_child_drops_parent_ui_target_but_preserves_configuration(monkey
 
 
 def test_build_gateway_daemon_command_uses_adapter_idle_timeout_by_default(monkeypatch, tmp_path):
-    monkeypatch.setattr(gg, "_resolve_server_bin", lambda: "meshy-dcc-server")
+    monkeypatch.setattr(gg, "_resolve_server_bin", lambda *_a, **_k: "meshy-dcc-server")
     cmd, env = gg.build_gateway_daemon_command(
         gateway_host="127.0.0.1",
         gateway_port=19765,
@@ -1256,7 +1265,7 @@ def test_ensure_gateway_daemon_spawn_includes_persist_flags(tmp_path, monkeypatc
         return {"ok": True, "pid": 99}
 
     monkeypatch.setattr(gg, "launch_detached", _launch_detached)
-    monkeypatch.setattr(gg, "_resolve_server_bin", lambda: "meshy-dcc-server")
+    monkeypatch.setattr(gg, "_resolve_server_bin", lambda *_a, **_k: "meshy-dcc-server")
     result = gg.ensure_gateway_daemon(
         gateway_host="127.0.0.1",
         gateway_port=9876,
@@ -1331,7 +1340,7 @@ def test_start_guardian_replaces_dead_guardian(monkeypatch, runtime_controller):
     """P1: start_gateway_guardian_if_needed replaces a dead guardian."""
     monkeypatch.setattr(gg, "_is_application_ready", lambda *a, **k: False)
     monkeypatch.setattr(gg, "ensure_gateway_daemon", lambda **kw: {"ok": True, "reason": "spawned"})
-    monkeypatch.setattr(gg, "_resolve_server_bin", lambda: "meshy-dcc-server")
+    monkeypatch.setattr(gg, "_resolve_server_bin", lambda *_a, **_k: "meshy-dcc-server")
 
     ctrl, owner = runtime_controller
 
@@ -1358,7 +1367,7 @@ def test_guardian_watchdog_detects_dead_guardian(monkeypatch, runtime_controller
     """P1: Watchdog loop detects dead guardian and triggers restart."""
     monkeypatch.setattr(gg, "_is_application_ready", lambda *a, **k: False)
     monkeypatch.setattr(gg, "ensure_gateway_daemon", lambda **kw: {"ok": True, "reason": "spawned"})
-    monkeypatch.setattr(gg, "_resolve_server_bin", lambda: "meshy-dcc-server")
+    monkeypatch.setattr(gg, "_resolve_server_bin", lambda *_a, **_k: "meshy-dcc-server")
 
     ctrl, owner = runtime_controller
 
@@ -1407,6 +1416,87 @@ def test_ensure_gateway_daemon_if_needed_retries_before_fallback(monkeypatch):
     assert result is False
     assert owner._gateway_runtime_mode == "embedded-fallback"
     assert owner._gateway_daemon_status["reason"] == "spawn_failed"
+
+
+def test_ensure_gateway_daemon_if_needed_tells_the_user_to_install_a_missing_binary(monkeypatch, caplog):
+    """No gateway binary: no retries, no in-process gateway, an install hint."""
+    from meshy_dcc_core._server import runtime as rt_mod
+
+    calls = []
+    monkeypatch.setattr(
+        rt_mod,
+        "ensure_gateway_daemon",
+        lambda **kw: calls.append(kw) or {"ok": False, "reason": gg.GATEWAY_BINARY_NOT_FOUND, "error": gg.INSTALL_HINT},
+    )
+    monkeypatch.setattr(rt_mod.time, "sleep", lambda *_a: pytest.fail("a missing binary is not retried"))
+
+    ctrl, owner = _make_runtime_controller()
+    with caplog.at_level(logging.WARNING, logger=rt_mod.__name__):
+        result = ctrl.ensure_gateway_daemon_if_needed()
+
+    assert result is False
+    assert len(calls) == 1
+    assert owner._gateway_runtime_mode == "embedded-fallback"
+    assert owner._gateway_daemon_status["reason"] == gg.GATEWAY_BINARY_NOT_FOUND
+    hints = [r.getMessage() for r in caplog.records if "install.sh" in r.getMessage()]
+    assert len(hints) == 1 and "Meshy DCC (meshy-dcc) is not installed" in hints[0]
+
+
+def test_strict_gateway_error_carries_the_install_hint(monkeypatch):
+    from meshy_dcc_core._server import runtime as rt_mod
+
+    monkeypatch.setattr(
+        rt_mod,
+        "ensure_gateway_daemon",
+        lambda **kw: {"ok": False, "reason": gg.GATEWAY_BINARY_NOT_FOUND, "error": gg.INSTALL_HINT},
+    )
+    ctrl, _owner = _make_runtime_controller(_strict_gateway=True)
+
+    with pytest.raises(RuntimeError, match=r"install\.sh"):
+        ctrl.ensure_gateway_daemon_if_needed()
+
+
+def test_embedded_fallback_host_keeps_a_guardian_and_recovers(monkeypatch):
+    """After a failed start the guardian still brings the gateway up later."""
+    from meshy_dcc_core._server import runtime as rt_mod
+
+    created = []
+
+    class _Guardian:
+        def __init__(self, **kwargs):
+            created.append(kwargs)
+
+        def start(self):
+            return True
+
+        def status(self):
+            return {"guardian_running": True}
+
+        def stop(self, timeout=1.0):
+            return True
+
+    monkeypatch.setattr(rt_mod, "GatewayDaemonGuardian", _Guardian)
+    published = []
+    ctrl, owner = _make_runtime_controller(
+        _gateway_runtime_mode="embedded-fallback",
+        _publish_gateway_runtime_metadata=staticmethod(lambda: published.append(True)),
+    )
+    try:
+        ctrl.start_gateway_guardian_if_needed()
+
+        assert len(created) == 1
+        published_at_start = len(published)
+        created[0]["status_callback"]({"ok": False, "reason": gg.GATEWAY_BINARY_NOT_FOUND})
+        assert owner._gateway_runtime_mode == "embedded-fallback"
+        for not_yet_up in ("guardian_started", "launch_in_progress", "spawned"):
+            created[0]["status_callback"]({"ok": True, "reason": not_yet_up})
+            assert owner._gateway_runtime_mode == "embedded-fallback"
+        assert len(published) == published_at_start
+        created[0]["status_callback"]({"ok": True, "reason": "healthy"})
+        assert owner._gateway_runtime_mode == "daemon-backed"
+        assert len(published) == published_at_start + 1
+    finally:
+        ctrl.stop_gateway_guardian()
 
 
 def test_ensure_gateway_daemon_if_needed_succeeds_on_retry(monkeypatch):
@@ -1795,14 +1885,15 @@ def test_try_version_takeover_uses_admin_health_and_cooperative_yield(monkeypatc
         lambda *a, **k: pytest.fail("cooperative yield must not rewrite FileRegistry"),
     )
     monkeypatch.setattr(gg, "_is_application_ready", lambda *a, **k: False)
-    monkeypatch.setattr(gg, "_wait_managed_gateway_ready", lambda *a, **k: True)
+    ready_waits = []
+    monkeypatch.setattr(gg, "_wait_managed_gateway_ready", lambda *a, **k: ready_waits.append(k) or True)
 
     def _launch_detached(cmd, **kwargs):
         launches.append((cmd, kwargs))
         return {"ok": True, "pid": 4242}
 
     monkeypatch.setattr(gg, "launch_detached", _launch_detached)
-    monkeypatch.setattr(gg, "_resolve_server_bin", lambda: "meshy-dcc-server")
+    monkeypatch.setattr(gg, "resolve_takeover_binary", lambda *a, **k: ("meshy-dcc-server", ""))
 
     result = gg._try_version_takeover(
         gateway_host="127.0.0.1",
@@ -1822,6 +1913,354 @@ def test_try_version_takeover_uses_admin_health_and_cooperative_yield(monkeypatc
     assert result["new_version"] == "0.19.14"
     assert yield_requests[0]["challenger_version"] == "0.19.14"
     assert launches[0][0][:2] == ["meshy-dcc-server", "gateway"]
+    # The successor may wait out the old gateway's TIME_WAIT before binding.
+    assert ready_waits[0]["timeout_secs"] >= 35.0
+
+
+# ---------------------------------------------------------------------------
+# Takeover needs a verified successor
+# ---------------------------------------------------------------------------
+
+
+def _fake_binaries(monkeypatch, tmp_path, *, on_path=None, elsewhere=None):
+    """Create fake binaries and answer their ``--version`` probes.
+
+    *on_path* and *elsewhere* map a file name to ``(version, server_capable)``,
+    or to ``None`` for a binary without a recognizable version banner.
+    """
+    probes = {}
+    path_dir = tmp_path / "path"
+    other_dir = tmp_path / "other"
+    path_dir.mkdir(exist_ok=True)
+    other_dir.mkdir(exist_ok=True)
+    which = {}
+    known = []
+    for directory, binaries, is_path in ((path_dir, on_path or {}, True), (other_dir, elsewhere or {}, False)):
+        for name, probe in binaries.items():
+            binary = directory / name
+            binary.write_text("", encoding="utf-8")
+            probes[str(binary)] = probe
+            if is_path:
+                which[name] = str(binary)
+            else:
+                known.append(str(binary))
+    monkeypatch.delenv(gsb.ENV_SERVER_BIN, raising=False)
+    monkeypatch.setattr(gsb.shutil, "which", lambda name: which.get(name))
+    monkeypatch.setattr(gsb, "_known_location_candidates", lambda registry_dir=None: list(known))
+    monkeypatch.setattr(gsb, "_probe_server_binary", lambda binary: probes.get(binary))
+    return path_dir, other_dir
+
+
+@pytest.mark.parametrize(
+    ("on_path", "expected", "reason"),
+    [
+        ({"meshy-dcc": ("0.4.0", True)}, "meshy-dcc", ""),
+        ({"meshy-dcc": ("0.5.1", True)}, "meshy-dcc", ""),
+        ({"meshy-dcc-server": ("0.4.0", True)}, "meshy-dcc-server", ""),
+        ({"meshy-dcc": ("0.4.0", False)}, None, "client_only"),
+        # 0.3.0 meshy-dcc prints a plain banner but is only a client.
+        ({"meshy-dcc": ("0.3.0", True)}, None, "not_multi_call"),
+        ({"meshy-dcc-server": ("0.3.0", True)}, None, "older_than_core"),
+        ({"meshy-dcc": None}, None, "unverified"),
+        ({}, None, "no_gateway_binary"),
+        # An old CLI on PATH does not hide a gateway-capable server next to it.
+        ({"meshy-dcc": ("0.3.0", True), "meshy-dcc-server": ("0.4.0", True)}, "meshy-dcc-server", ""),
+    ],
+)
+def test_resolve_takeover_binary_requires_a_verified_gateway_at_least_as_new_as_core(
+    monkeypatch, tmp_path, on_path, expected, reason
+):
+    path_dir, _other = _fake_binaries(monkeypatch, tmp_path, on_path=on_path)
+
+    binary, why = gsb.resolve_takeover_binary("0.4.0")
+
+    assert binary == (str(path_dir / expected) if expected else None)
+    assert why == reason
+
+
+def test_resolve_takeover_binary_finds_an_installed_gateway_off_path(monkeypatch, tmp_path):
+    _path_dir, other_dir = _fake_binaries(
+        monkeypatch,
+        tmp_path,
+        on_path={"meshy-dcc": ("0.3.0", True)},
+        elsewhere={"meshy-dcc": ("0.4.0", True)},
+    )
+
+    binary, why = gsb.resolve_takeover_binary("0.4.0")
+
+    assert (binary, why) == (str(other_dir / "meshy-dcc"), "")
+
+
+def test_resolve_takeover_binary_only_checks_an_explicit_binary(monkeypatch, tmp_path):
+    path_dir, _other = _fake_binaries(
+        monkeypatch,
+        tmp_path,
+        on_path={"meshy-dcc": ("0.4.0", True), "meshy-dcc-server": ("0.3.0", True)},
+    )
+    old_server = str(path_dir / "meshy-dcc-server")
+
+    assert gsb.resolve_takeover_binary("0.4.0", server_bin=old_server) == (None, "older_than_core")
+    monkeypatch.setenv(gsb.ENV_SERVER_BIN, old_server)
+    assert gsb.resolve_takeover_binary("0.4.0") == (None, "older_than_core")
+
+
+def _old_gateway_running(monkeypatch, *, running="0.3.0", ours="0.4.0"):
+    yields = []
+    monkeypatch.setattr(gg, "_get_core_version", lambda: ours)
+    monkeypatch.setattr(gg, "_read_gateway_version_from_registry", lambda *a, **k: running)
+    monkeypatch.setattr(gg, "_request_gateway_yield", lambda *a, **k: yields.append(k) or True)
+    monkeypatch.setattr(gg, "_write_sentinel_entry", lambda *a, **k: yields.append(k) or True)
+    monkeypatch.setattr(gg, "launch_detached", lambda *a, **k: pytest.fail("no gateway may be started"))
+    return yields
+
+
+def _takeover(tmp_path):
+    return gg._try_version_takeover(
+        gateway_host="127.0.0.1",
+        gateway_port=19765,
+        registry_dir=str(tmp_path),
+        dcc_type="blender",
+        timeout_secs=15.0,
+        gateway_persist=False,
+        gateway_idle_timeout_secs=None,
+        server_bin=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "on_path",
+    [
+        {},
+        {"meshy-dcc": ("0.3.0", True)},
+        {"meshy-dcc": ("0.3.0", True), "meshy-dcc-server": ("0.3.0", True)},
+        {"meshy-dcc": ("0.4.0", False)},
+    ],
+)
+def test_takeover_leaves_an_older_gateway_running_without_a_successor(monkeypatch, tmp_path, caplog, on_path):
+    """An old gateway stays when nothing can replace it.
+
+    With an 0.3.0 ``meshy-dcc`` on PATH the guardian used to ask the gateway
+    to leave, start the same old gateway again and repeat that every patrol.
+    """
+    _fake_binaries(monkeypatch, tmp_path, on_path=on_path)
+    yields = _old_gateway_running(monkeypatch)
+
+    with caplog.at_level(logging.INFO, logger=gg.__name__):
+        for _ in range(3):
+            assert _takeover(tmp_path) is None
+
+    assert yields == []
+    skipped = [r for r in caplog.records if "version takeover skipped" in r.getMessage()]
+    assert len(skipped) == 1
+
+
+def test_takeover_starts_the_verified_successor(monkeypatch, tmp_path):
+    path_dir, _other = _fake_binaries(monkeypatch, tmp_path, on_path={"meshy-dcc": ("0.4.0", True)})
+    yields = _old_gateway_running(monkeypatch)
+    launches = []
+    monkeypatch.setattr(gg, "_is_application_ready", lambda *a, **k: False)
+    monkeypatch.setattr(gg, "_wait_managed_gateway_ready", lambda *a, **k: True)
+    monkeypatch.setattr(gg, "launch_detached", lambda cmd, **k: launches.append(cmd) or {"ok": True, "pid": 1})
+
+    result = _takeover(tmp_path)
+
+    assert result is not None and result["reason"] == "version_takeover_spawned"
+    assert len(yields) == 1
+    assert launches[0][:2] == [str(path_dir / "meshy-dcc"), "gateway"]
+
+
+def test_ensure_gateway_daemon_reports_a_missing_binary_without_spawning(monkeypatch, tmp_path):
+    _fake_binaries(monkeypatch, tmp_path)
+    monkeypatch.setitem(sys.modules, "meshy_dcc_server", None)
+    monkeypatch.setattr(gg, "_is_application_ready", lambda *a, **k: False)
+    monkeypatch.setattr(gg, "launch_detached", lambda *a, **k: pytest.fail("nothing to start"))
+
+    result = gg.ensure_gateway_daemon(
+        gateway_host="127.0.0.1",
+        gateway_port=19765,
+        registry_dir=str(tmp_path),
+        dcc_type="blender",
+    )
+
+    assert result["ok"] is False
+    assert result["reason"] == gg.GATEWAY_BINARY_NOT_FOUND
+    assert "install.sh" in result["error"]
+    assert not (tmp_path / "gateway-launch.lock").exists()
+
+
+def test_ensure_gateway_daemon_releases_the_launch_lock_when_discovery_fails(monkeypatch, tmp_path):
+    monkeypatch.setattr(gg, "_is_application_ready", lambda *a, **k: False)
+    monkeypatch.setattr(gg, "_wait_gateway_ready", lambda *a, **k: False)
+
+    def _broken(registry_dir=None):
+        raise RuntimeError("discovery failed")
+
+    monkeypatch.setattr(gg, "_resolve_server_bin", _broken)
+
+    with pytest.raises(RuntimeError):
+        gg.ensure_gateway_daemon(
+            gateway_host="127.0.0.1",
+            gateway_port=19765,
+            registry_dir=str(tmp_path),
+            dcc_type="blender",
+        )
+
+    assert not (tmp_path / "gateway-launch.lock").exists()
+
+
+@pytest.mark.parametrize(
+    ("on_path", "hint"),
+    [
+        ({"meshy-dcc": ("0.3.0", True)}, "UPDATE_HINT"),
+        ({"meshy-dcc": ("0.4.0", False)}, "UPDATE_HINT"),
+    ],
+)
+def test_ensure_gateway_daemon_asks_to_update_an_unusable_binary(monkeypatch, tmp_path, on_path, hint):
+    _fake_binaries(monkeypatch, tmp_path, on_path=on_path)
+    monkeypatch.setitem(sys.modules, "meshy_dcc_server", None)
+    monkeypatch.setattr(gg, "_is_application_ready", lambda *a, **k: False)
+    monkeypatch.setattr(gg, "launch_detached", lambda *a, **k: pytest.fail("nothing usable to start"))
+
+    result = gg.ensure_gateway_daemon(
+        gateway_host="127.0.0.1",
+        gateway_port=19765,
+        registry_dir=str(tmp_path),
+        dcc_type="blender",
+    )
+
+    assert result["reason"] == gg.GATEWAY_BINARY_NOT_FOUND
+    assert result["error"] == getattr(gg, hint)
+
+
+def test_promotion_is_refused_without_restarting_when_the_host_does_not_elect():
+    from meshy_dcc_core._server.lifecycle_controller import LifecycleController
+
+    class _Server:
+        def start(self):
+            pytest.fail("the running server must not be restarted")
+
+    class _Handle:
+        def shutdown(self):
+            pytest.fail("the running server must not be shut down")
+
+    owner = types.SimpleNamespace(
+        is_gateway=False,
+        _dcc_name="blender",
+        _config=types.SimpleNamespace(gateway_port=19765, gateway_election=False),
+        _handle=_Handle(),
+        _server=_Server(),
+    )
+
+    assert LifecycleController(owner)._upgrade_to_gateway() is False
+
+
+# ---------------------------------------------------------------------------
+# Known install locations
+# ---------------------------------------------------------------------------
+
+
+def _executable(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("", encoding="utf-8")
+    return path
+
+
+@pytest.mark.real_install_locations
+def test_known_locations_include_the_install_dirs(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    install_dir = tmp_path / "custom-bin"
+    custom = _executable(install_dir / "meshy-dcc")
+    local = _executable(home / ".local" / "bin" / "meshy-dcc")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv(gsb.ENV_MCP_INSTALL_DIR, str(install_dir))
+    monkeypatch.setattr(gsb, "_launch_agent_candidate", lambda: None)
+    monkeypatch.setattr(gsb, "_run_key_candidate", lambda: None)
+
+    candidates = gsb._known_location_candidates(str(tmp_path / "registry"))
+
+    assert candidates[:2] == [str(custom), str(local)]
+
+
+@pytest.mark.real_install_locations
+def test_known_locations_include_the_service_program_and_previous_gateways(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.delenv(gsb.ENV_MCP_INSTALL_DIR, raising=False)
+    service_bin = _executable(tmp_path / "service" / "meshy-dcc")
+    sentinel_bin = _executable(tmp_path / "sentinel" / "meshy-dcc-server")
+    host_exe = _executable(tmp_path / "Blender.app" / "blender")
+    monkeypatch.setattr(gsb, "_launch_agent_candidate", lambda: str(service_bin))
+    monkeypatch.setattr(gsb, "_run_key_candidate", lambda: None)
+    registry = tmp_path / "registry"
+    registry.mkdir()
+    rows = [
+        {"dcc_type": "__gateway__", "metadata": {"gateway_process_exe": str(host_exe)}},
+        {"dcc_type": "__gateway__", "metadata": {"gateway_process_exe": str(sentinel_bin)}},
+        {"dcc_type": "__gateway__", "metadata": {"gateway_process_exe": str(tmp_path / "gone" / "meshy-dcc")}},
+        {"dcc_type": "blender", "metadata": {"gateway_process_exe": str(service_bin)}},
+    ]
+    (registry / "services.json").write_text(json.dumps(rows), encoding="utf-8")
+
+    candidates = gsb._known_location_candidates(str(registry))
+
+    # A host process's executable is never probed, and missing files are skipped.
+    assert candidates == [str(service_bin), str(sentinel_bin)]
+
+
+@pytest.mark.real_install_locations
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), reason="needs POSIX permissions")
+def test_an_unreadable_install_location_does_not_hide_the_gateway_on_path(monkeypatch, tmp_path):
+    locked = tmp_path / "studio"
+    _executable(locked / "bin" / "meshy-dcc")
+    monkeypatch.setenv(gsb.ENV_MCP_INSTALL_DIR, str(locked / "bin"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(gsb, "_launch_agent_candidate", lambda: None)
+
+    def _no_registry_access(registry_dir):
+        raise PermissionError("registry")
+
+    monkeypatch.setattr(gsb, "_sentinel_candidates", _no_registry_access)
+    on_path = _executable(tmp_path / "path" / "meshy-dcc")
+    monkeypatch.delenv(gsb.ENV_SERVER_BIN, raising=False)
+    monkeypatch.setattr(gsb.shutil, "which", lambda name: str(on_path) if name == "meshy-dcc" else None)
+    monkeypatch.setattr(gsb, "_probe_server_binary", lambda binary: ("0.4.0", True))
+    locked.chmod(0)
+    try:
+        assert gsb._known_location_candidates(str(tmp_path / "registry")) == []
+        assert gsb._resolve_server_bin(str(tmp_path / "registry")) == str(on_path)
+    finally:
+        locked.chmod(0o755)
+
+
+def test_launch_agent_program_comes_from_the_plist(tmp_path):
+    import plistlib
+
+    plist = tmp_path / "ai.meshy.dcc.gateway.plist"
+    plist.write_bytes(plistlib.dumps({"ProgramArguments": ["/Users/me/.local/bin/meshy-dcc", "gateway", "--standby"]}))
+
+    assert gsb._program_from_launch_agent(plist) == "/Users/me/.local/bin/meshy-dcc"
+    assert gsb._program_from_launch_agent(tmp_path / "missing.plist") is None
+    plist.write_bytes(b"not a plist")
+    assert gsb._program_from_launch_agent(plist) is None
+
+
+@pytest.mark.parametrize(
+    ("command", "program"),
+    [
+        (
+            r'"C:\Users\me\AppData\Local\Programs\Meshy DCC\meshy-dcc-launcher.exe" gateway --daemon',
+            r"C:\Users\me\AppData\Local\Programs\Meshy DCC\meshy-dcc.exe",
+        ),
+        (r'"C:\Users\me\.local\bin\meshy-dcc.exe" gateway --daemon', r"C:\Users\me\.local\bin\meshy-dcc.exe"),
+        (r"C:\tools\meshy-dcc.exe gateway", r"C:\tools\meshy-dcc.exe"),
+        ('"unterminated', None),
+        ("", None),
+    ],
+)
+def test_run_entry_names_the_gateway_program(command, program):
+    assert gsb._program_from_run_command(command) == program
 
 
 # ---------------------------------------------------------------------------
@@ -1866,7 +2305,7 @@ def test_watchdog_immediate_retry_on_guardian_death(monkeypatch, runtime_control
     """PIP-1416: watchdog immediately probes the new guardian after restart."""
     monkeypatch.setattr(gg, "_is_application_ready", lambda *a, **k: False)
     monkeypatch.setattr(gg, "ensure_gateway_daemon", lambda **kw: {"ok": True, "reason": "spawned"})
-    monkeypatch.setattr(gg, "_resolve_server_bin", lambda: "meshy-dcc-server")
+    monkeypatch.setattr(gg, "_resolve_server_bin", lambda *_a, **_k: "meshy-dcc-server")
 
     ctrl, owner = runtime_controller
 

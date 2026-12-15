@@ -16,9 +16,10 @@ use serde::Serialize;
 /// until a `meshy-dcc://` link starts it again. On macOS launchd runs that
 /// gateway itself (no `--daemon`), so it restarts it after a crash, stops it on
 /// `service uninstall` and writes its output to the log files. It also runs
-/// with `--standby`: when a DCC app already hosts the gateway, the service
-/// waits and takes the port over once that app closes, instead of exiting
-/// cleanly, which launchd's `KeepAlive` would not restart.
+/// with `--standby`: when a DCC app with an older connector already hosts the
+/// gateway (current connectors never do), the service waits and takes the
+/// port over once that app closes, instead of exiting cleanly, which
+/// launchd's `KeepAlive` would not restart.
 pub const MACOS_LAUNCH_AGENT_LABEL: &str = "ai.meshy.dcc.gateway";
 /// macOS LaunchAgent plist filename.
 pub const MACOS_LAUNCH_AGENT_PLIST: &str = "ai.meshy.dcc.gateway.plist";

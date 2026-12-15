@@ -159,4 +159,5 @@ markers = [
     "dcc: marks tests that require a DCC application (e.g., Blender)",
     "anyio: async test that needs an anyio backend (mcp Python SDK e2e suite)",
     "qt: live-Qt tests via pytest-qt (skipped when PySide6/pytest-qt not installed)",
+    "real_install_locations: gateway binary lookup reads the install locations the test sets up",
 ]

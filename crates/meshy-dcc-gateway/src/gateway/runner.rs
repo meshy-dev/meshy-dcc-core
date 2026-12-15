@@ -5,6 +5,9 @@ use super::*;
 
 use futures::FutureExt;
 
+/// Delay before the challenger's first bind retry.
+const CHALLENGER_FIRST_RETRY: Duration = Duration::from_secs(1);
+
 /// Extract a human-readable message from a panic payload.
 fn panic_message(info: &dyn std::any::Any) -> String {
     if let Some(s) = info.downcast_ref::<&str>() {
@@ -148,6 +151,8 @@ pub struct GatewayRunner {
     pub config: GatewayConfig,
     /// Shared file-based service registry.
     pub registry: Arc<FileRegistry>,
+    /// Whether [`Self::start`] competes for `config.gateway_port`.
+    election: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,7 +174,19 @@ impl GatewayRunner {
         Ok(Self {
             config,
             registry: Arc::new(registry),
+            election: true,
         })
+    }
+
+    /// Choose whether [`Self::start`] competes for the gateway port.
+    ///
+    /// With `false` the process only registers as an instance: it never binds
+    /// `config.gateway_port`, never starts a challenger and never asks the
+    /// resident gateway to yield. On by default.
+    #[must_use]
+    pub fn with_election(mut self, election: bool) -> Self {
+        self.election = election;
+        self
     }
 
     /// Register `entry`, start heartbeat, and run the liveness-aware gateway election.
@@ -225,7 +242,7 @@ impl GatewayRunner {
             gateway_supervisor,
             gateway_thread,
             sentinel_key,
-        ) = if self.config.gateway_port > 0 {
+        ) = if self.config.gateway_port > 0 && self.election {
             let outcome = self
                 .run_election_with_startup_ready(Some(startup_ready_rx))
                 .await?;
@@ -238,6 +255,12 @@ impl GatewayRunner {
                 outcome.sentinel_key,
             )
         } else {
+            if self.config.gateway_port > 0 {
+                tracing::info!(
+                    port = self.config.gateway_port,
+                    "Gateway election disabled — registering as a plain instance"
+                );
+            }
             (false, None, None, None, None, None)
         };
 
@@ -802,10 +825,23 @@ impl GatewayRunner {
             request_cooperative_yield(&yield_client, &yield_url, &own_ver, &gw_ver).await;
 
             // ── Retry loop ────────────────────────────────────────────────
-            let max_retries = (timeout_secs / poll_interval_secs).max(1);
+            // The shorter first retry adds one attempt, so the loop still
+            // covers the whole timeout.
+            let first_retry_saved = Duration::from_secs(poll_interval_secs)
+                .saturating_sub(CHALLENGER_FIRST_RETRY)
+                .as_secs();
+            let max_retries =
+                (timeout_secs / poll_interval_secs).max(1) + u64::from(first_retry_saved > 0);
             let mut failed_bind_attempts: u32 = 0;
             for attempt in 1..=max_retries {
-                tokio::time::sleep(Duration::from_secs(poll_interval_secs)).await;
+                // A cooperative yield usually frees the port within a second,
+                // so the first retry comes sooner than the regular interval.
+                let delay = if attempt == 1 {
+                    Duration::from_secs(poll_interval_secs).min(CHALLENGER_FIRST_RETRY)
+                } else {
+                    Duration::from_secs(poll_interval_secs)
+                };
+                tokio::time::sleep(delay).await;
 
                 if let Some(listener) = try_bind_port_opt(&host, port).await {
                     tracing::info!(

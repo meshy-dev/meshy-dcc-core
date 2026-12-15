@@ -329,3 +329,69 @@ def test_dcc_bridge_wraps_python_310_futures_timeout(monkeypatch) -> None:
     assert info.value.outcome == "unknown"
     assert bridge._pending == {}
     assert bridge._send_started == set()
+
+
+@pytest.mark.parametrize(
+    ("wire_id", "matches"),
+    [
+        (5, True),
+        # A host whose JSON parser reads numbers as floats echoes 5 as 5.0.
+        (5.0, True),
+        (5.5, False),
+        ("5", False),
+        (True, False),
+        (None, False),
+        ([5], False),
+    ],
+)
+def test_dcc_bridge_matches_responses_by_integral_id(wire_id, matches) -> None:
+    bridge = DccBridge(timeout=0.01)
+    future: concurrent.futures.Future = concurrent.futures.Future()
+    bridge._pending[5] = future
+
+    bridge._handle_response({"type": "response", "id": wire_id, "result": {"ok": 1}})
+
+    assert future.done() is matches
+    assert (5 in bridge._pending) is not matches
+    if matches:
+        assert future.result() == {"ok": 1}
+
+
+def test_dcc_bridge_matches_string_ids_exactly() -> None:
+    bridge = DccBridge(timeout=0.01)
+    future: concurrent.futures.Future = concurrent.futures.Future()
+    bridge._pending["req-1"] = future
+
+    bridge._handle_response({"type": "response", "id": "req-1", "result": None})
+
+    assert future.done()
+    assert bridge._pending == {}
+
+
+def test_dcc_bridge_does_not_read_true_as_request_one() -> None:
+    bridge = DccBridge(timeout=0.01)
+    future: concurrent.futures.Future = concurrent.futures.Future()
+    bridge._pending[1] = future
+
+    bridge._handle_response({"type": "response", "id": True, "result": None})
+
+    assert not future.done()
+    assert 1 in bridge._pending
+
+
+@pytest.mark.parametrize(("wire_id", "matches"), [(1, True), (1.0, True), (1.5, False), (True, False)])
+def test_reverse_bridge_session_matches_integral_ids(wire_id, matches) -> None:
+    session = ReverseBridgeSession(timeout=1.0)
+    session._next_id = 1
+    result: dict = {}
+    caller = threading.Thread(target=lambda: result.setdefault("value", session.call("scene.info")))
+    caller.start()
+    request = session.next_request(timeout=1.0)
+    assert request is not None and request.id == 1
+
+    assert session.submit_response(wire_id, result={"ok": True}) is matches
+    if not matches:
+        assert session.submit_response(1, result={"ok": True})
+    caller.join(timeout=2.0)
+
+    assert result["value"] == {"ok": True}

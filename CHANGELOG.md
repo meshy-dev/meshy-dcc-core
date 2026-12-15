@@ -37,6 +37,11 @@ one version line.
   and switching pages preserves your selections.
 - The smaller default Python wheel requires Python 3.9 or later. USD and
   shared memory bindings are optional for custom builds.
+- Connectors no longer run the gateway inside the DCC app. They start the
+  installed `meshy-dcc` gateway and register with it. When `meshy-dcc` is
+  not installed, the connector still loads and its log explains how to
+  install Meshy DCC to enable the gateway, website imports and the Meshy
+  DCC window.
 
 ### Fixed
 
@@ -58,6 +63,22 @@ one version line.
 - Meshy DCC retries sending unsent anonymous usage summaries to the
   analytics service at startup and hourly. Turning telemetry off stops
   retries.
+- A connector replaces an older running gateway only when a newer
+  `meshy-dcc` is available to take its place. Send To and the Meshy DCC
+  window no longer disappear after opening an app with a newer
+  connector, and an older `meshy-dcc` on PATH no longer makes the
+  gateway restart every half minute.
+- Connectors find `meshy-dcc` in its install locations when the app was
+  started from the Dock, Finder or a launcher without your shell's PATH.
+- Handing the gateway over to a newer version on macOS and Linux no longer
+  leaves it unreachable for about 30 seconds.
+- `meshy-dcc list` shows the version of connectors that report it only
+  as their server version.
+- On Windows, local imports pass model and texture paths without the
+  `\\?\` prefix, so 3ds Max keeps the textures of OBJ models and
+  Houdini opens GLB files.
+- Tool calls and imports no longer time out with connectors whose host
+  returns numeric request IDs as decimals, such as Godot.
 
 ### Removed
 
