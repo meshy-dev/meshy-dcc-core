@@ -635,14 +635,10 @@ entries:
             - "C:/Program Files/Derivative/TouchDesigner*/bin/TouchDesigner.exe"
           host:
             extract: true
-            uninstall:
-              - ["{package_dir}/bin/meshy-dcc-touchdesigner.cmd", "uninstall", "--yes", "--json"]
             steps:
               - ["{package_dir}/bin/meshy-dcc-touchdesigner.cmd", "install", "--dcc-path", "{dcc_path}", "--yes", "--json"]
       host:
         extract: true
-        uninstall:
-          - ["{package_dir}/bin/meshy-dcc-touchdesigner", "uninstall", "--yes", "--json"]
         steps:
           - ["{package_dir}/bin/meshy-dcc-touchdesigner", "install", "--dcc-path", "{dcc_path}", "--yes", "--json"]
 
