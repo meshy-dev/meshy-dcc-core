@@ -337,7 +337,7 @@ class ReverseBridgeSession:
     def submit_response(self, request_id: int, *, result: Any = None, error: Mapping[str, Any] | None = None) -> bool:
         key = _response_id(request_id)
         with self._pending_lock:
-            future = self._pending.pop(key, None) if key is not None else None
+            future = self._pending.pop(key, None) if isinstance(key, int) else None
         if future is None or future.done():
             return False
         if error is not None:
