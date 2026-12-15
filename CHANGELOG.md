@@ -75,7 +75,8 @@ one version line.
 - `meshy-dcc list` shows the version of connectors that report it only
   as their server version.
 - On Windows, local imports pass model and texture paths without the
-  `\\?\` prefix, so 3ds Max keeps the textures of OBJ models.
+  `\\?\` prefix, so 3ds Max keeps the textures of OBJ models and
+  Houdini opens GLB files.
 - Tool calls and imports no longer time out with connectors whose host
   returns numeric request IDs as decimals, such as Godot.
 
