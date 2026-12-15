@@ -209,7 +209,7 @@ fn find_beside(exe: &Path) -> Option<PathBuf> {
     let current_exe = crate::application::current_exe::resolve(exe);
     let exe_dir = current_exe.parent()?;
     let candidate = exe_dir.join(GATEWAY_BINARY_NAME_WITH_EXT);
-    if candidate.is_file() {
+    if candidate.is_file() && !meshy_dcc_updater::is_server_alias(&candidate) {
         Some(candidate)
     } else {
         None
@@ -252,6 +252,24 @@ mod tests {
         let found = find_beside(&link_exe).expect("gateway beside the real binary");
         assert_eq!(found, crate::application::current_exe::resolve(&server));
         assert_eq!(find_beside(&real_exe), Some(found));
+    }
+
+    #[test]
+    fn a_server_link_is_not_a_separate_gateway_or_update_target() {
+        let root = tempfile::tempdir().unwrap();
+        let cli = root
+            .path()
+            .join(format!("meshy-dcc{}", std::env::consts::EXE_SUFFIX));
+        let server = root.path().join(GATEWAY_BINARY_NAME_WITH_EXT);
+        std::fs::write(&cli, b"cli").unwrap();
+        std::fs::hard_link(&cli, &server).unwrap();
+        assert_eq!(find_beside(&cli), None);
+        std::fs::remove_file(&server).unwrap();
+        std::fs::write(&server, b"cli").unwrap();
+        assert_eq!(
+            find_beside(&cli),
+            Some(crate::application::current_exe::resolve(&server))
+        );
     }
 
     #[test]

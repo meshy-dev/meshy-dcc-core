@@ -34,8 +34,8 @@ const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
 
 pub use update_set::{
     UpdateSetSource, UpdateTarget, apply_staged_binary_update, apply_staged_update_set,
-    clear_staged_binary_update, install_verified_sibling, stage_update_set,
-    stage_verified_binary_update, staged_update_pending,
+    clear_staged_binary_update, install_verified_sibling, is_server_alias, shares_update_target,
+    stage_update_set, stage_verified_binary_update, staged_update_pending,
 };
 
 #[doc(hidden)]

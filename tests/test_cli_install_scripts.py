@@ -203,6 +203,13 @@ function Start-Process {
     param([string] $FilePath, [object[]] $ArgumentList, [switch] $Wait, [switch] $PassThru, [switch] $NoNewWindow)
     [pscustomobject]@{ ExitCode = 0 }
 }
+if ($env:TEST_NO_HARD_LINKS -eq "1") {
+    function New-Item {
+        param([string] $ItemType, [string] $Path, [string] $Target, [switch] $Force)
+        if ($ItemType -eq "HardLink") { throw "Hard links are unavailable" }
+        Microsoft.PowerShell.Management\\New-Item -ItemType $ItemType -Path $Path -Force:$Force
+    }
+}
 try {
     & $env:INSTALL_SCRIPT -Version v0.2.0 -InstallDir $env:TEST_INSTALL_DIR
 } finally {
@@ -307,6 +314,7 @@ def test_sh_latest_uses_manifest_pinned_urls_and_installs_verified_binaries(tmp_
     assert result.returncode == 0, result.stderr
     assert (tmp_path / "install" / "meshy-dcc").read_bytes() == binary
     assert (tmp_path / "install" / "meshy-dcc-server").read_bytes() == binary
+    assert not (tmp_path / "install" / "meshy-dcc-server").samefile(tmp_path / "install" / "meshy-dcc")
     requests = (tmp_path / "requests.log").read_text(encoding="utf-8").splitlines()
     assert requests == [
         f"{OFFICIAL_RELEASE}/latest.txt",
@@ -980,6 +988,7 @@ def test_powershell_latest_uses_manifest_pinned_url_and_installs_verified_binary
     assert result.returncode == 0, result.stderr
     assert (tmp_path / "install" / "meshy-dcc.exe").read_bytes() == binary
     assert (tmp_path / "install" / "meshy-dcc-server.exe").read_bytes() == binary
+    assert not (tmp_path / "install" / "meshy-dcc-server.exe").samefile(tmp_path / "install" / "meshy-dcc.exe")
     requests = (tmp_path / "requests.log").read_text(encoding="utf-8").splitlines()
     assert requests == [
         f"{OFFICIAL_RELEASE}/v0-2-0/meshy-dcc-update-manifest-windows-x64.json",
@@ -1014,75 +1023,101 @@ def test_powershell_launcher_checksum_mismatch_installs_nothing(tmp_path: Path) 
     assert not (tmp_path / "install" / "meshy-dcc-launcher.exe").exists()
 
 
-def test_sh_single_binary_multicall_manifest_installs_and_removes_legacy_server(tmp_path: Path) -> None:
+@pytest.mark.skipif(os.name == "nt", reason="Git Bash emulates Unix symlinks with copies")
+@pytest.mark.parametrize("transitional", [False, True])
+@pytest.mark.parametrize("upgrade", [False, True])
+def test_sh_multicall_installs_a_relative_server_link(
+    tmp_path: Path, transitional: bool, upgrade: bool
+) -> None:
     install_dir = tmp_path / "install"
-    install_dir.mkdir()
-    legacy_server = install_dir / "meshy-dcc-server"
-    legacy_server.write_bytes(b"old-0.3-server")
+    cli = install_dir / "meshy-dcc"
+    server = install_dir / "meshy-dcc-server"
+    if upgrade:
+        install_dir.mkdir()
+        cli.write_bytes(b"old-0.3-cli")
+        server.write_bytes(b"old-0.3-server")
     binary = b'#!/bin/sh\necho "$*" >> "$ARG_LOG"\n'
     manifest = _manifest(platform="macos-arm64", binary=binary)
-    manifest.pop("meshy-dcc-server")
+    if transitional:
+        manifest["meshy-dcc-server"] = dict(manifest["meshy-dcc"])
+    else:
+        manifest.pop("meshy-dcc-server")
     result = _run_sh_installer(tmp_path, manifest, binary)
 
     assert result.returncode == 0, result.stderr
-    assert (install_dir / "meshy-dcc").read_bytes() == binary
-    assert not legacy_server.exists()
-
-
-def test_sh_multicall_compat_alias_manifest_skips_duplicate_server_and_cleans_legacy(
-    tmp_path: Path,
-) -> None:
-    install_dir = tmp_path / "install"
-    install_dir.mkdir()
-    legacy_server = install_dir / "meshy-dcc-server"
-    legacy_server.write_bytes(b"old-0.3-server")
-    binary = b'#!/bin/sh\necho "$*" >> "$ARG_LOG"\n'
-    manifest = _manifest(platform="macos-arm64", binary=binary)
-    # Transitional Multi-Call manifest: meshy-dcc-server aliases meshy-dcc.
-    manifest["meshy-dcc-server"] = dict(manifest["meshy-dcc"])
-    result = _run_sh_installer(tmp_path, manifest, binary)
-
-    assert result.returncode == 0, result.stderr
-    assert (install_dir / "meshy-dcc").read_bytes() == binary
-    assert not legacy_server.exists()
+    assert cli.read_bytes() == binary
+    assert server.readlink() == Path("meshy-dcc")
+    assert server.samefile(cli)
     requests = (tmp_path / "requests.log").read_text(encoding="utf-8").splitlines()
     assert not any("meshy-dcc-server-" in url for url in requests)
 
+    # A self-update replaces the CLI atomically. The old command must still
+    # launch the new image with the name and arguments that select server mode.
+    new = install_dir / "new"
+    new.write_bytes(b'#!/bin/sh\necho "updated ${0##*/} $*"\n')
+    new.chmod(0o755)
+    new.replace(cli)
+    assert subprocess.check_output([server, "sidecar", "--help"], text=True).strip() == (
+        "updated meshy-dcc-server sidecar --help"
+    )
 
-def test_powershell_multicall_compat_alias_manifest_skips_duplicate_server_and_cleans_legacy(
-    tmp_path: Path,
+    rerun = _run_sh_installer(tmp_path, manifest, binary)
+    assert rerun.returncode == 0, rerun.stderr
+    assert server.readlink() == Path("meshy-dcc")
+    assert server.read_bytes() == binary
+
+
+@pytest.mark.parametrize("transitional", [False, True])
+@pytest.mark.parametrize("upgrade", [False, True])
+def test_powershell_multicall_installs_a_server_hard_link(
+    tmp_path: Path, transitional: bool, upgrade: bool
 ) -> None:
     install_dir = tmp_path / "install"
-    install_dir.mkdir()
-    legacy_server = install_dir / "meshy-dcc-server.exe"
-    legacy_server.write_bytes(b"old-0.3-server")
+    cli = install_dir / "meshy-dcc.exe"
+    server = install_dir / "meshy-dcc-server.exe"
+    if upgrade:
+        install_dir.mkdir()
+        cli.write_bytes(b"old-0.3-cli")
+        server.write_bytes(b"old-0.3-server")
     binary = b"verified windows multicall cli"
     manifest = _manifest(platform="windows-x86_64", binary=binary, launcher=True)
-    manifest["meshy-dcc-server"] = dict(manifest["meshy-dcc"])
+    if transitional:
+        manifest["meshy-dcc-server"] = dict(manifest["meshy-dcc"])
+    else:
+        manifest.pop("meshy-dcc-server")
     result = _run_ps_installer(tmp_path, manifest, binary)
 
     assert result.returncode == 0, result.stderr
-    assert (install_dir / "meshy-dcc.exe").read_bytes() == binary
+    assert cli.read_bytes() == binary
+    assert server.samefile(cli)
+    assert not server.is_symlink()
     assert (install_dir / "meshy-dcc-launcher.exe").read_bytes() == binary
-    assert not legacy_server.exists()
     requests = (tmp_path / "requests.log").read_text(encoding="utf-8").splitlines()
     assert not any("meshy-dcc-server-" in url for url in requests)
+    # Both filenames already share a file on a repeated install.
+    rerun = _run_ps_installer(tmp_path, manifest, binary)
+    assert rerun.returncode == 0, rerun.stderr
+    assert server.samefile(cli)
 
 
-def test_powershell_single_binary_multicall_manifest_installs_and_removes_legacy_server(tmp_path: Path) -> None:
+def test_powershell_failed_link_preserves_both_binaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     install_dir = tmp_path / "install"
     install_dir.mkdir()
-    legacy_server = install_dir / "meshy-dcc-server.exe"
-    legacy_server.write_bytes(b"old-0.3-server")
-    binary = b"verified windows multicall cli"
-    manifest = _manifest(platform="windows-x86_64", binary=binary, launcher=True)
+    cli = install_dir / "meshy-dcc.exe"
+    server = install_dir / "meshy-dcc-server.exe"
+    cli.write_bytes(b"old-cli")
+    server.write_bytes(b"old-server")
+    binary = b"new"
+    manifest = _manifest(platform="windows-x86_64", binary=binary)
     manifest.pop("meshy-dcc-server")
+    monkeypatch.setenv("TEST_NO_HARD_LINKS", "1")
     result = _run_ps_installer(tmp_path, manifest, binary)
 
-    assert result.returncode == 0, result.stderr
-    assert (install_dir / "meshy-dcc.exe").read_bytes() == binary
-    assert (install_dir / "meshy-dcc-launcher.exe").read_bytes() == binary
-    assert not legacy_server.exists()
+    assert result.returncode != 0
+    assert "hard link" in result.stderr.lower()
+    assert cli.read_bytes() == b"old-cli"
+    assert server.read_bytes() == b"old-server"
+    assert set(install_dir.iterdir()) == {server, cli}
 
 
 def test_powershell_checksum_mismatch_preserves_existing_binary(tmp_path: Path) -> None:

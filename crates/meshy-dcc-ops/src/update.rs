@@ -399,6 +399,15 @@ pub async fn stage_server_update_from_check(
     check_result: Result<UpdateInfo, UpdateError>,
     target_exe: &Path,
 ) -> Value {
+    stage_gateway_update_from_check(SERVER_BINARY_NAME, check_result, target_exe).await
+}
+
+/// Use the same release asset and update slot that the gateway will check on startup.
+pub async fn stage_gateway_update_from_check(
+    binary_name: &'static str,
+    check_result: Result<UpdateInfo, UpdateError>,
+    target_exe: &Path,
+) -> Value {
     if let Some(marker) = package_manager::read_marker_for(target_exe) {
         return json!({
             "status": "failed",
@@ -408,7 +417,9 @@ pub async fn stage_server_update_from_check(
 
     let info = match check_result {
         Ok(info) => info,
-        Err(UpdateError::Gateway { error, .. }) if error == "binary_not_found" => {
+        Err(UpdateError::Gateway { error, .. })
+            if binary_name == SERVER_BINARY_NAME && error == "binary_not_found" =>
+        {
             return json!({
                 "status": "retired",
                 "message": "Standalone meshy-dcc-server is retired in this release; meshy-dcc runs the gateway directly.",
@@ -431,7 +442,7 @@ pub async fn stage_server_update_from_check(
         });
     }
 
-    let updater = Updater::for_download(SERVER_BINARY_NAME, &info.current_version);
+    let updater = Updater::for_download(binary_name, &info.current_version);
     let downloaded = match updater.download_verified_update(&info).await {
         Ok(asset) => asset,
         Err(error) => {
@@ -450,7 +461,7 @@ pub async fn stage_server_update_from_check(
     let staged = tokio::task::spawn_blocking(move || {
         Updater::stage_verified_update_for(
             &stage_downloaded,
-            SERVER_BINARY_NAME,
+            binary_name,
             &target_exe,
             &source_version,
             &sha256,

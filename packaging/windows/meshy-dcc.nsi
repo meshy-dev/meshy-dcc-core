@@ -2,8 +2,8 @@
 ; administrator rights. Build it with scripts/release/build_windows_installer.sh.
 ;
 ; It installs the Multi-Call meshy-dcc.exe and meshy-dcc-launcher.exe to
-; %LOCALAPPDATA%\Programs\Meshy DCC (cleaning up any legacy meshy-dcc-server.exe
-; from earlier releases), runs `meshy-dcc service install` (the meshy-dcc://
+; %LOCALAPPDATA%\Programs\Meshy DCC, links the legacy meshy-dcc-server.exe
+; name to the CLI, runs `meshy-dcc service install` (the meshy-dcc://
 ; link handler and the startup entry, both through the launcher so no console
 ; window opens), adds the folder to the user PATH, adds a Start menu shortcut
 ; and an Add/Remove Programs entry, and starts the gateway. The uninstaller
@@ -71,19 +71,25 @@ VIAddVersionKey /LANG=0 "LegalCopyright" "Meshy"
 
 LangString OpenApp ${LANG_ENGLISH} "Open Meshy DCC"
 LangString OpenApp ${LANG_SIMPCHINESE} "打开 Meshy DCC"
+LangString LinkFailed ${LANG_ENGLISH} "Could not create the meshy-dcc-server.exe hard link in the install folder."
+LangString LinkFailed ${LANG_SIMPCHINESE} "无法在安装目录中创建 meshy-dcc-server.exe 硬链接。"
 LangString ServiceFailed ${LANG_ENGLISH} "Meshy DCC is installed, but its background service and meshy-dcc:// links could not be set up. Open a new terminal and run: meshy-dcc service install"
 LangString ServiceFailed ${LANG_SIMPCHINESE} "Meshy DCC 已安装，但后台服务和 meshy-dcc:// 链接没有设置成功。请打开新的终端运行：meshy-dcc service install"
 
 ; A file in use (an earlier gateway still running) cannot be overwritten, but
 ; it can be renamed; the renamed copy is removed by the next install or the
 ; uninstaller.
-!macro InstallBinary NAME
+!macro ClearBinary NAME
   Delete "$INSTDIR\${NAME}.old"
   ClearErrors
   Delete "$INSTDIR\${NAME}"
   ${If} ${Errors}
     Rename "$INSTDIR\${NAME}" "$INSTDIR\${NAME}.old"
   ${EndIf}
+!macroend
+
+!macro InstallBinary NAME
+  !insertmacro ClearBinary "${NAME}"
   ; A backslash: makensis on Windows splits File paths only at "\" (it reads
   ; "dir/name" as a file name), and makensis elsewhere converts "\" to "/".
   File "${BIN_DIR}\${NAME}"
@@ -120,8 +126,14 @@ Section "Install"
     Pop $0
   ${EndIf}
 
-  !insertmacro RemoveBinary "meshy-dcc-server.exe"
+  !insertmacro ClearBinary "meshy-dcc-server.exe"
   !insertmacro InstallBinary "meshy-dcc.exe"
+  ; Sidecar callers use this executable name. No second payload is needed.
+  System::Call 'Kernel32::CreateHardLinkW(w "$INSTDIR\meshy-dcc-server.exe", w "$INSTDIR\meshy-dcc.exe", p 0) i.r0'
+  ${If} $0 == 0
+    SetErrorLevel 1
+    Abort "$(LinkFailed)"
+  ${EndIf}
   !insertmacro InstallBinary "meshy-dcc-launcher.exe"
   File "/oname=meshy-dcc.ico" "${ICON}"
   WriteUninstaller "$INSTDIR\uninstall.exe"
