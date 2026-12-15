@@ -486,7 +486,11 @@ pub(crate) enum Command {
         /// Local model file path to import directly into the target DCC instance.
         #[arg(long, value_name = "PATH", conflicts_with_all = ["url", "task_id"])]
         path: Option<PathBuf>,
-        /// Asset format (e.g. `glb`, `fbx`, `obj`). Required with `--task-id`.
+        /// Use matching images beside a loose model as texture maps. This can
+        /// replace authored materials. ZIP imports use only bundled images.
+        #[arg(long, requires = "path", conflicts_with_all = ["url", "task_id"])]
+        sibling_textures: bool,
+        /// Asset format (e.g. `glb`, `fbx`, `obj`). Required with `--task-id` and local ZIP archives.
         #[arg(long)]
         format: Option<String>,
         /// Optional display name for the imported asset.

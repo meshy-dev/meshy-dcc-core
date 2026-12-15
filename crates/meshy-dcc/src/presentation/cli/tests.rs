@@ -12,6 +12,33 @@ use crate::application::gateway_profile::GatewayTarget;
 use crate::presentation::feedback_cmd::FeedbackAction;
 
 #[test]
+fn sibling_texture_matching_requires_a_local_path_and_explicit_opt_in() {
+    let import = ["meshy-dcc", "import", "--instance-id", "abcd1234"];
+    for enabled in [false, true] {
+        let mut args = import.to_vec();
+        args.extend(["--path", "Hero.glb"]);
+        if enabled {
+            args.push("--sibling-textures");
+        }
+        assert!(matches!(
+            Args::try_parse_from(args).unwrap().command,
+            Command::Import { sibling_textures, .. } if sibling_textures == enabled
+        ));
+    }
+
+    for source in [
+        &[][..],
+        &["--url", "https://example.invalid/hero.glb"],
+        &["--task-id", "hero", "--format", "glb"],
+    ] {
+        let mut args = import.to_vec();
+        args.extend_from_slice(source);
+        args.push("--sibling-textures");
+        assert!(Args::try_parse_from(args).is_err(), "{source:?}");
+    }
+}
+
+#[test]
 fn auth_assets_import_service_and_handle_url_cli_surface_parses() {
     use crate::presentation::auth_cmd::{AssetsAction, AuthAction};
     use crate::presentation::service_cmd::ServiceAction;

@@ -261,6 +261,11 @@ on its next start, or at once with `meshy-dcc gateway restart`.
    meshy-dcc import --instance-id ID --path /absolute/model.glb
    ```
 
+   For a loose model, let the host read its authored materials. Add
+   `--sibling-textures` only when the user wants nearby images used as texture
+   maps. Even `model.png` can replace the base color of `model.glb`. Local ZIP
+   archives require `--format` and use the images inside the archive.
+
    Choose a format the host imports well (GLB for Blender, Godot, Substance 3D Painter,
    Unreal; FBX or OBJ for Unity; OBJ for ZBrush). When targeting a host with an open
    project (such as Substance 3D Painter), keep `--conflict-policy ask` unless the user
