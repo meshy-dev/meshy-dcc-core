@@ -2320,13 +2320,47 @@ mod tests {
             .expect("loose local import with sibling textures should succeed");
         assert_eq!(result["status"], "ok");
         let captured = captured_call.lock().unwrap().take().unwrap();
+        // Hosts get the plain spelling of each canonical path (Windows drops
+        // the `\\?\` prefix canonicalize adds).
+        let delivered = |path: &std::path::Path| {
+            let canonical = path.canonicalize().unwrap();
+            let delivered = meshy_dcc_models::import_params::host_delivery_path(&canonical)
+                .to_string_lossy()
+                .into_owned();
+            assert!(!delivered.starts_with(r"\\?\"), "{delivered}");
+            delivered
+        };
+        assert_eq!(
+            captured["descriptor"]["variants"][0]["local_path"],
+            delivered(&hero_path)
+        );
         assert_eq!(
             captured["descriptor"]["extra"]["textures"],
             json!({
-                "base_color": preview.canonicalize().unwrap(),
-                "normal": hero_normal.canonicalize().unwrap(),
+                "base_color": delivered(&preview),
+                "normal": delivered(&hero_normal),
             })
         );
+
+        // The same file named with forward slashes reaches the host the same way.
+        let forward = PathBuf::from(hero_path.to_string_lossy().replace('\\', "/"));
+        let result = run_cli_import(
+            &base_url,
+            &control,
+            CliImportRequest {
+                source: ImportSource::Path {
+                    path: forward,
+                    format: None,
+                    sibling_textures: true,
+                },
+                ..request(true)
+            },
+        )
+        .await
+        .expect("loose local import named with forward slashes should succeed");
+        assert_eq!(result["status"], "ok");
+        let forward_captured = captured_call.lock().unwrap().take().unwrap();
+        assert_eq!(forward_captured["descriptor"], captured["descriptor"]);
         server.abort();
     }
 

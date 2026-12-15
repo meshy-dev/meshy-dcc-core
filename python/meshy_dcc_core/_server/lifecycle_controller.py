@@ -127,6 +127,10 @@ class LifecycleController:
             owner._handle.mcp_url(),
         )
         self._runtime_ctrl().start_gateway_guardian_if_needed()
+        if getattr(owner, "_gateway_runtime_mode", "") == "embedded-fallback":
+            # Without a guardian nothing else publishes why the gateway is
+            # missing; the registry row carries it for `meshy-dcc list`.
+            owner._publish_gateway_runtime_metadata()
 
         return owner._handle
 

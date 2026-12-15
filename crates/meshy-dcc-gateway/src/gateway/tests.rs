@@ -1536,3 +1536,47 @@ async fn test_run_election_spawns_challenger_when_bind_fails_with_no_resident() 
     }
     drop(occupier);
 }
+
+#[tokio::test]
+async fn test_runner_without_election_registers_but_never_binds_the_gateway_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = ephemeral_port();
+    let runner = make_runner_in(dir.path(), port).with_election(false);
+    let entry = ServiceEntry::new("blender", "127.0.0.1", 0);
+    let key = entry.key();
+
+    let handle = runner.start(entry, None).await.unwrap();
+
+    assert!(!handle.is_gateway);
+    assert!(
+        runner.registry.get(&key).is_some(),
+        "the instance still registers"
+    );
+    assert!(
+        runner
+            .registry
+            .list_instances(GATEWAY_SENTINEL_DCC_TYPE)
+            .is_empty(),
+        "no gateway or challenger sentinel is written"
+    );
+    // The free port stays free: no bind, and no challenger waiting to take it.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let probe = std::net::TcpListener::bind(("127.0.0.1", port));
+    assert!(probe.is_ok(), "gateway port was taken: {:?}", probe.err());
+    drop(handle);
+}
+
+#[test]
+fn test_adapter_version_from_server_version_only_breaks_same_core_ties() {
+    // Connectors that only pass their package version as the server version
+    // now publish it as the adapter version, so it is compared in layer 2.
+    let filled = ElectionInfo::new("0.4.0", Some("0.1.5"), Some("blender"));
+    let missing = ElectionInfo::new("0.4.0", None, Some("blender"));
+    assert!(is_newer_election(filled, missing));
+    assert!(!is_newer_election(missing, filled));
+    // It never outranks a newer core or the standalone gateway.
+    let newer_core = ElectionInfo::new("0.4.1", None, Some("maya"));
+    assert!(!is_newer_election(filled, newer_core));
+    let standalone = ElectionInfo::new("0.4.0", None, Some(STANDALONE_GATEWAY_DCC));
+    assert!(!is_newer_election(filled, standalone));
+}

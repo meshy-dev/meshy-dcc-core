@@ -229,6 +229,10 @@ def build_mcp_http_config(
     # Explicit port (including 0 to disable) overrides the Rust default.
     if gateway.port is not None:
         config.gateway_port = gateway.port
+    # A host never serves the gateway itself: the wheel lacks the Send To and
+    # admin routes. The gateway port is still used to find, start and watch
+    # the meshy-dcc gateway, and this server registers as a plain instance.
+    config.gateway_election = False
     if gateway.registry_dir:
         config.registry_dir = gateway.registry_dir
 
@@ -239,9 +243,10 @@ def build_mcp_http_config(
         config.scene = gateway.scene
 
     config.dcc_type = options.dcc_name
-    # Only the adapter's own declaration names its version; the registry never
-    # infers it from serverInfo or core's version. An empty one is unknown.
-    config.adapter_version = options.sidecar.adapter_version or None
+    # The adapter's version: its own declaration, else the server version the
+    # adapter passed in (connectors pass their package version there). Core's
+    # version is never used, so a value here always names the adapter.
+    config.adapter_version = options.sidecar.adapter_version or options.server_version or None
     if options.observability.job_retention_hours is not None:
         config.job_retention_hours = options.observability.job_retention_hours
     # Only an explicitly supplied DCC PID creates a second lifetime. When the

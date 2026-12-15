@@ -74,6 +74,8 @@ mod build;
         standalone_main_thread_execution => features.standalone_main_thread_execution: bool => [get, set],
         /// Gateway election port.
         gateway_port => gateway.gateway_port: u16 => [get, set],
+        /// Whether this process competes for the gateway port.
+        gateway_election => gateway.gateway_election: bool => [get, set],
         /// Optional remote gateway bind host.
         gateway_remote_host => gateway.remote_host: Option<String> => [get(clone), set],
         /// Optional remote gateway port.

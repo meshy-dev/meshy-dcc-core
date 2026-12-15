@@ -240,7 +240,9 @@ class TestResolvedServerConfig:
             config_class = PureMcpHttpConfig
         monkeypatch.setattr(server_config, "resolve_mcp_http_config_class", lambda: config_class)
 
-        for declared, expected in (("0.1.3", "0.1.3"), ("", None), (None, None)):
+        # A declared adapter version wins; without one the server version the
+        # adapter passed names it (connectors pass their own version there).
+        for declared, expected in (("0.1.3", "0.1.3"), ("", "0.9.0"), (None, "0.9.0")):
             opts = DccServerOptions.from_env(
                 "blender",
                 tmp_path,
@@ -254,6 +256,31 @@ class TestResolvedServerConfig:
             assert config.adapter_version == expected
             assert config.server_version == "0.9.0"
             assert config.instance_metadata["meshy_dcc_server_version"] == "0.2.4"
+
+        # Core's own version never stands in for the adapter's.
+        for server_version in (None, ""):
+            opts = DccServerOptions.from_env("blender", tmp_path, port=0, server_version=server_version)
+            config = build_mcp_http_config(opts, package_version="0.2.4", version_provider=lambda: "5.0")
+            assert config.adapter_version is None
+
+    @pytest.mark.parametrize("implementation", ["native", "pure"])
+    def test_build_mcp_http_config_never_lets_the_host_serve_the_gateway(self, tmp_path, monkeypatch, implementation):
+        from meshy_dcc_core._runtime.mcp_http_config import McpHttpConfig as PureMcpHttpConfig
+        from meshy_dcc_core._server import config as server_config
+
+        if implementation == "native":
+            config_class = pytest.importorskip("meshy_dcc_core._core").McpHttpConfig
+        else:
+            config_class = PureMcpHttpConfig
+        monkeypatch.setattr(server_config, "resolve_mcp_http_config_class", lambda: config_class)
+        assert config_class(port=0).gateway_election is True
+
+        opts = DccServerOptions.from_env("blender", tmp_path, port=0, gateway_port=19765)
+        config = build_mcp_http_config(opts, package_version="0.4.0", version_provider=lambda: "5.0")
+
+        # The port still locates and supervises the gateway; only the election is off.
+        assert config.gateway_port == 19765
+        assert config.gateway_election is False
 
     def test_build_mcp_http_config_propagates_standalone_main_thread(self, tmp_path):
         opts = DccServerOptions.from_env(

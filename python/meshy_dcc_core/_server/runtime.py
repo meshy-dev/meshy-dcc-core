@@ -8,6 +8,8 @@ import threading
 import time
 from typing import Any
 
+from meshy_dcc_core._server.gateway_guardian import GATEWAY_BINARY_NOT_FOUND
+from meshy_dcc_core._server.gateway_guardian import INSTALL_HINT
 from meshy_dcc_core._server.gateway_guardian import GatewayDaemonGuardian
 from meshy_dcc_core._server.gateway_guardian import ensure_gateway_daemon
 from meshy_dcc_core.constants import ENV_GUARDIAN_WATCHDOG_INTERVAL
@@ -82,14 +84,16 @@ class ServerRuntimeController:
 
         last_result = result
 
-        # Attempts 2..(_RETRY_COUNT+1): retry with backoff
-        for attempt in range(1, _RETRY_COUNT + 1):
+        # Attempts 2..(_RETRY_COUNT+1): retry with backoff. A missing binary
+        # does not appear within seconds, so it is not retried.
+        retries = 0 if result.get("reason") == GATEWAY_BINARY_NOT_FOUND else _RETRY_COUNT
+        for attempt in range(1, retries + 1):
             logger.warning(
                 "[%s] Gateway daemon ensure failed (%s), retry %d/%d in %ss",
                 dcc_name,
                 last_result.get("reason", "unknown"),
                 attempt,
-                _RETRY_COUNT,
+                retries,
                 _RETRY_INTERVAL_SECS,
             )
             time.sleep(_RETRY_INTERVAL_SECS)
@@ -106,7 +110,7 @@ class ServerRuntimeController:
                     "[%s] Gateway daemon recovered on retry %d/%d",
                     dcc_name,
                     attempt,
-                    _RETRY_COUNT,
+                    retries,
                 )
                 return True
             last_result = retry_result
@@ -118,23 +122,26 @@ class ServerRuntimeController:
         if strict:
             raise RuntimeError(
                 f"[{dcc_name}] Gateway daemon ensure failed after "
-                f"1 + {_RETRY_COUNT} attempts "
+                f"1 + {retries} attempts "
                 f"(reason: {last_result.get('reason', 'unknown')}). "
                 f"Strict gateway mode is enabled (MESHY_DCC_STRICT_GATEWAY=1); "
                 f"refusing to run without the machine gateway."
             )
 
-        # Run as a plain instance. The CLI starts the machine gateway when an
-        # agent needs it; this host never promotes itself later, because
-        # promotion restarts the server and changes the instance id.
+        # Run as a plain instance; the host never serves the gateway itself.
+        # The CLI or the background service starts the machine gateway, which
+        # then finds this instance in the registry.
         owner._gateway_runtime_mode = "embedded-fallback"
         owner._gateway_daemon_status = dict(last_result)
+        if last_result.get("reason") == GATEWAY_BINARY_NOT_FOUND:
+            logger.warning("[%s] %s", dcc_name, INSTALL_HINT)
+            return False
         logger.warning(
             "[%s] Gateway daemon ensure failed after 1 + %d attempts "
             "(reason: %s, error: %s). Running without a gateway guardian "
             "(gateway_runtime_mode=embedded-fallback).",
             dcc_name,
-            _RETRY_COUNT,
+            retries,
             last_result.get("reason", "unknown"),
             last_result.get("error", "(none)"),
         )

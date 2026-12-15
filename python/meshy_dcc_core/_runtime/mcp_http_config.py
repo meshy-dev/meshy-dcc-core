@@ -35,6 +35,7 @@ class McpHttpConfig:
     enable_tool_cache: bool = False
     enable_prometheus: bool = False
     gateway_port: int = 19765
+    gateway_election: bool = True
     registry_dir: str | None = None
     dcc_version: str | None = ""
     scene: str | None = ""
@@ -74,6 +75,7 @@ class McpHttpConfig:
         self.enable_tool_cache = bool(kwargs.pop("enable_tool_cache", False))
         self.enable_prometheus = bool(kwargs.pop("enable_prometheus", False))
         self.gateway_port = int(kwargs.pop("gateway_port", 19765))
+        self.gateway_election = bool(kwargs.pop("gateway_election", True))
         self.registry_dir = kwargs.pop("registry_dir", None)
         for name in ("dcc_version", "scene", "dcc_type"):
             value = kwargs.pop(name, "")

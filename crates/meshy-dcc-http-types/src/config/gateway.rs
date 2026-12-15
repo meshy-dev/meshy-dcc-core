@@ -32,6 +32,11 @@ pub struct GatewaySettings {
     /// `0` disables the gateway entirely. Default: 0 (disabled).
     pub gateway_port: u16,
 
+    /// Whether this process competes for `gateway_port`. With `false` it
+    /// registers as a plain instance and never binds the gateway port.
+    /// Default: `true`.
+    pub gateway_election: bool,
+
     /// Optional second gateway listener for remote/LAN clients.
     ///
     /// This listener does not participate in gateway election; it is opened
@@ -142,6 +147,7 @@ impl Default for GatewaySettings {
     fn default() -> Self {
         Self {
             gateway_port: 0,
+            gateway_election: true,
             remote_host: None,
             remote_gateway_port: 0,
             registry_dir: None,

@@ -104,6 +104,8 @@ jobs:
         run: cargo test --no-fail-fast -p meshy-dcc-sidecar -p meshy-dcc-host-rpc -p meshy-dcc-catalog -p meshy-dcc-marketplace -p meshy-dcc-attestation -p meshy-dcc-tunnel-protocol -p meshy-dcc-tunnel-relay -p meshy-dcc-tunnel-agent
       - name: cargo test -p meshy-dcc-db --all-features
         run: cargo test --no-fail-fast -p meshy-dcc-db --all-features
+      - name: Test Windows path delivery to hosts
+        run: cargo test --no-fail-fast -p meshy-dcc-models --lib import_params
 
   rust-checks:
     runs-on: ubuntu-latest
