@@ -414,7 +414,8 @@ mod tests {
             .unwrap();
 
         // Keep both clients alive until after shutdown to force server-first
-        // closure. Match gateway/bind.rs rather than a reuse-enabled listener.
+        // closure. Bind exclusively (stricter than gateway/bind.rs on Unix) so
+        // the fixture proves the port itself is released.
         let replacement =
             socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
         replacement.set_reuse_address(false).unwrap();

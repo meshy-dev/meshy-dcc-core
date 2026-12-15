@@ -66,6 +66,14 @@ INSTALL_HINT = (
     "(Windows PowerShell), then restart this application. A copy in another "
     "location can be named with MESHY_DCC_SERVER_BIN."
 )
+UPDATE_HINT = (
+    "The installed Meshy DCC (meshy-dcc) is too old or a client-only build and "
+    "cannot run the gateway, so the gateway, importing from the Meshy website and "
+    "the Meshy DCC window are unavailable. Update it with "
+    "`curl -fsSL https://cdn.meshy.ai/meshy-dcc-core/install.sh | bash` (macOS, Linux) "
+    "or `irm https://cdn.meshy.ai/meshy-dcc-core/install.ps1 | iex` (Windows "
+    "PowerShell), or with the channel you installed it from, then restart this application."
+)
 
 
 def _is_healthy(host: str, port: int, timeout: float) -> bool:
@@ -580,10 +588,12 @@ def ensure_gateway_daemon(
     exe = (server_bin or "").strip() or _resolve_server_bin(str(registry_path))
     if not exe:
         launch_lock.release()
+        # Every binary found was rejected: say update rather than install.
+        _unused, rejection = resolve_takeover_binary("0.0.0", registry_dir=str(registry_path))
         return {
             "ok": False,
             "reason": GATEWAY_BINARY_NOT_FOUND,
-            "error": INSTALL_HINT,
+            "error": INSTALL_HINT if rejection == "no_gateway_binary" else UPDATE_HINT,
             "registry_dir": str(registry_path),
         }
     cmd, env = build_gateway_daemon_command(

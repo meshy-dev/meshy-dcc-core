@@ -432,10 +432,10 @@ def _resolve_server_bin(registry_dir: Optional[str] = None) -> str:
             _warn_on_server_version_drift(version or "", source)
             return binary
         if rejection == "unverified":
-            # Preserve PATH precedence for older binaries without a usable
-            # --version, but prefer a verified gateway if one is available.
-            if source == "PATH":
-                unverified = unverified or binary
+            # Older binaries lack a usable --version, and a first run can be
+            # slow to answer; keep the first one as a last resort, but prefer
+            # a verified gateway if one is available.
+            unverified = unverified or binary
         elif rejection == "client_only":
             _warn_once(
                 _WARN_CLIENT_ONLY,

@@ -228,6 +228,10 @@ class LifecycleController:
                 owner._dcc_name,
             )
             return False
+        if getattr(owner._config, "gateway_election", True) is False:
+            # Restarting would not bind the port; keep the running server.
+            logger.debug("[%s] Not promoting: this host does not serve the gateway", owner._dcc_name)
+            return False
 
         old_handle = owner._handle
         if old_handle is not None:

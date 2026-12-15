@@ -327,9 +327,11 @@ class DccGatewayElection:
         handles roughly every second until TIME_WAIT clears (~2 minutes
         on Windows).
 
-        The Rust ``try_bind_port`` uses ``SO_REUSEADDR = false`` for
-        first-wins semantics. We mirror that here so the probe answers
-        exactly the question "would Rust's bind succeed right now?":
+        The probe binds without ``SO_REUSEADDR``. On Windows that matches
+        the Rust ``try_bind_port`` exactly. On Unix the Rust bind sets
+        ``SO_REUSEADDR`` and passes TIME_WAIT remnants, so this probe is
+        stricter there: it can report a port as busy a little longer, which
+        only delays promotion. Its answers:
 
         * ``bind()`` succeeds → port is genuinely free → ``True``
         * ``bind()`` raises ``OSError(EADDRINUSE)`` → port held by an
@@ -351,8 +353,8 @@ class DccGatewayElection:
         """
         probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
-            # ``SO_REUSEADDR = 0`` matches Rust ``socket.set_reuse_address(false)``
-            # in ``crates/meshy-dcc-gateway/src/gateway/bind.rs::try_bind_port``.
+            # ``SO_REUSEADDR = 0``: never more permissive than the Rust bind in
+            # ``crates/meshy-dcc-gateway/src/gateway/bind.rs::try_bind_port``.
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
             probe.bind((self._gateway_host, self._gateway_port))
             return True

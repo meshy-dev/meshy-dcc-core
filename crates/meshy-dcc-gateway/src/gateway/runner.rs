@@ -825,7 +825,13 @@ impl GatewayRunner {
             request_cooperative_yield(&yield_client, &yield_url, &own_ver, &gw_ver).await;
 
             // ── Retry loop ────────────────────────────────────────────────
-            let max_retries = (timeout_secs / poll_interval_secs).max(1);
+            // The shorter first retry adds one attempt, so the loop still
+            // covers the whole timeout.
+            let first_retry_saved = Duration::from_secs(poll_interval_secs)
+                .saturating_sub(CHALLENGER_FIRST_RETRY)
+                .as_secs();
+            let max_retries =
+                (timeout_secs / poll_interval_secs).max(1) + u64::from(first_retry_saved > 0);
             let mut failed_bind_attempts: u32 = 0;
             for attempt in 1..=max_retries {
                 // A cooperative yield usually frees the port within a second,

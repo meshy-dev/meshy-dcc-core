@@ -27,6 +27,13 @@ pub(crate) async fn try_bind_port(
             .map_err(|e: std::net::AddrParseError| {
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string())
             })?;
+    #[cfg(unix)]
+    if port != 0 && port_has_listener(addr).await {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            format!("another listener accepts connections on port {port}"),
+        ));
+    }
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
     #[cfg(unix)]
     {
@@ -39,6 +46,34 @@ pub(crate) async fn try_bind_port(
     socket.listen(128)?;
     socket.set_nonblocking(true)?;
     tokio::net::TcpListener::from_std(std::net::TcpListener::from(socket))
+}
+
+/// Whether something already listens on `addr`'s port.
+///
+/// On BSD-derived systems such as macOS, `SO_REUSEADDR` also lets a bind to
+/// one address succeed while another socket listens on the wildcard address
+/// for the same port (or the other way round). A listener anywhere on the
+/// port must still win, so the bind first tries to connect to it. Only
+/// leftovers in TIME_WAIT refuse that connection and let the bind go ahead.
+#[cfg(unix)]
+async fn port_has_listener(addr: std::net::SocketAddr) -> bool {
+    let target = if addr.ip().is_unspecified() {
+        let loopback = match addr {
+            std::net::SocketAddr::V4(_) => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            std::net::SocketAddr::V6(_) => std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        };
+        std::net::SocketAddr::new(loopback, addr.port())
+    } else {
+        addr
+    };
+    matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            tokio::net::TcpStream::connect(target),
+        )
+        .await,
+        Ok(Ok(_))
+    )
 }
 
 /// `Option`-returning wrapper kept for the call sites that only care about
@@ -69,6 +104,20 @@ mod tests {
     async fn a_live_listener_still_excludes_a_second_bind() {
         let first = try_bind_port("127.0.0.1", 0).await.unwrap();
         let port = first.local_addr().unwrap().port();
+
+        let err = try_bind_port("127.0.0.1", port).await.unwrap_err();
+
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+    }
+
+    /// With `SO_REUSEADDR`, macOS would let a bind to the loopback address
+    /// share a port with a wildcard listener. The gateway must still lose.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_wildcard_listener_excludes_a_loopback_bind() {
+        // std sets SO_REUSEADDR on Unix listeners, like the gateway does.
+        let wildcard = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let port = wildcard.local_addr().unwrap().port();
 
         let err = try_bind_port("127.0.0.1", port).await.unwrap_err();
 

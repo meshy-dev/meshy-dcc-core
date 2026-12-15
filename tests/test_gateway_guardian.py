@@ -1442,6 +1442,63 @@ def test_ensure_gateway_daemon_if_needed_tells_the_user_to_install_a_missing_bin
     assert len(hints) == 1 and "Meshy DCC (meshy-dcc) is not installed" in hints[0]
 
 
+def test_strict_gateway_error_carries_the_install_hint(monkeypatch):
+    from meshy_dcc_core._server import runtime as rt_mod
+
+    monkeypatch.setattr(
+        rt_mod,
+        "ensure_gateway_daemon",
+        lambda **kw: {"ok": False, "reason": gg.GATEWAY_BINARY_NOT_FOUND, "error": gg.INSTALL_HINT},
+    )
+    ctrl, _owner = _make_runtime_controller(_strict_gateway=True)
+
+    with pytest.raises(RuntimeError, match=r"install\.sh"):
+        ctrl.ensure_gateway_daemon_if_needed()
+
+
+def test_embedded_fallback_host_keeps_a_guardian_and_recovers(monkeypatch):
+    """After a failed start the guardian still brings the gateway up later."""
+    from meshy_dcc_core._server import runtime as rt_mod
+
+    created = []
+
+    class _Guardian:
+        def __init__(self, **kwargs):
+            created.append(kwargs)
+
+        def start(self):
+            return True
+
+        def status(self):
+            return {"guardian_running": True}
+
+        def stop(self, timeout=1.0):
+            return True
+
+    monkeypatch.setattr(rt_mod, "GatewayDaemonGuardian", _Guardian)
+    published = []
+    ctrl, owner = _make_runtime_controller(
+        _gateway_runtime_mode="embedded-fallback",
+        _publish_gateway_runtime_metadata=staticmethod(lambda: published.append(True)),
+    )
+    try:
+        ctrl.start_gateway_guardian_if_needed()
+
+        assert len(created) == 1
+        published_at_start = len(published)
+        created[0]["status_callback"]({"ok": False, "reason": gg.GATEWAY_BINARY_NOT_FOUND})
+        assert owner._gateway_runtime_mode == "embedded-fallback"
+        for not_yet_up in ("guardian_started", "launch_in_progress", "spawned"):
+            created[0]["status_callback"]({"ok": True, "reason": not_yet_up})
+            assert owner._gateway_runtime_mode == "embedded-fallback"
+        assert len(published) == published_at_start
+        created[0]["status_callback"]({"ok": True, "reason": "healthy"})
+        assert owner._gateway_runtime_mode == "daemon-backed"
+        assert len(published) == published_at_start + 1
+    finally:
+        ctrl.stop_gateway_guardian()
+
+
 def test_ensure_gateway_daemon_if_needed_succeeds_on_retry(monkeypatch):
     """First attempt fails, retry succeeds — must not fall back."""
     from meshy_dcc_core._server import runtime as rt_mod
@@ -2029,6 +2086,52 @@ def test_ensure_gateway_daemon_reports_a_missing_binary_without_spawning(monkeyp
     assert result["reason"] == gg.GATEWAY_BINARY_NOT_FOUND
     assert "install.sh" in result["error"]
     assert not (tmp_path / "gateway-launch.lock").exists()
+
+
+@pytest.mark.parametrize(
+    ("on_path", "hint"),
+    [
+        ({"meshy-dcc": ("0.3.0", True)}, "UPDATE_HINT"),
+        ({"meshy-dcc": ("0.4.0", False)}, "UPDATE_HINT"),
+    ],
+)
+def test_ensure_gateway_daemon_asks_to_update_an_unusable_binary(monkeypatch, tmp_path, on_path, hint):
+    _fake_binaries(monkeypatch, tmp_path, on_path=on_path)
+    monkeypatch.setitem(sys.modules, "meshy_dcc_server", None)
+    monkeypatch.setattr(gg, "_is_application_ready", lambda *a, **k: False)
+    monkeypatch.setattr(gg, "launch_detached", lambda *a, **k: pytest.fail("nothing usable to start"))
+
+    result = gg.ensure_gateway_daemon(
+        gateway_host="127.0.0.1",
+        gateway_port=19765,
+        registry_dir=str(tmp_path),
+        dcc_type="blender",
+    )
+
+    assert result["reason"] == gg.GATEWAY_BINARY_NOT_FOUND
+    assert result["error"] == getattr(gg, hint)
+
+
+def test_promotion_is_refused_without_restarting_when_the_host_does_not_elect():
+    from meshy_dcc_core._server.lifecycle_controller import LifecycleController
+
+    class _Server:
+        def start(self):
+            pytest.fail("the running server must not be restarted")
+
+    class _Handle:
+        def shutdown(self):
+            pytest.fail("the running server must not be shut down")
+
+    owner = types.SimpleNamespace(
+        is_gateway=False,
+        _dcc_name="blender",
+        _config=types.SimpleNamespace(gateway_port=19765, gateway_election=False),
+        _handle=_Handle(),
+        _server=_Server(),
+    )
+
+    assert LifecycleController(owner)._upgrade_to_gateway() is False
 
 
 # ---------------------------------------------------------------------------

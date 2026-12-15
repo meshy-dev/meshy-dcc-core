@@ -220,8 +220,6 @@ fn scene_import_v1(object: &Map<String, Value>) -> Option<SceneImport> {
     })
 }
 
-/// One file to import, as a `meshy_dcc_core.asset_import` v1
-/// `ImportToSceneRequest` for a connector's declared tool.
 /// The spelling of a local path handed to a host application.
 ///
 /// On Windows `std::fs::canonicalize` returns extended-length paths such as
@@ -246,6 +244,8 @@ pub fn host_delivery_path(path: &Path) -> &Path {
     }
 }
 
+/// One file to import, as a `meshy_dcc_core.asset_import` v1
+/// `ImportToSceneRequest` for a connector's declared tool.
 #[derive(Debug, Clone, Copy)]
 pub struct SceneImportRequest<'a> {
     pub local_path: &'a Path,
@@ -446,6 +446,29 @@ mod tests {
             assert_eq!(args["descriptor"]["variants"][0]["local_path"], path);
             assert_eq!(args["descriptor"]["extra"]["textures"]["base_color"], path);
         }
+    }
+
+    /// A canonical path to a GLB with no separate textures: the model file
+    /// itself is the only path the host reads.
+    #[cfg(windows)]
+    #[test]
+    fn windows_delivers_a_plain_main_model_path_without_textures() {
+        let args = SceneImportRequest {
+            local_path: Path::new(r"\\?\C:\Temp\qa-040\qa_textured_cube.glb"),
+            format: "glb",
+            name: None,
+            animation: None,
+            conflict_policy: None,
+            textures: &BTreeMap::new(),
+        }
+        .to_arguments();
+
+        assert_eq!(
+            args["descriptor"]["variants"][0]["local_path"],
+            r"C:\Temp\qa-040\qa_textured_cube.glb"
+        );
+        assert_eq!(args["descriptor"]["variants"][0]["format"], "glb");
+        assert!(args["descriptor"]["extra"].get("textures").is_none());
     }
 
     #[cfg(windows)]
