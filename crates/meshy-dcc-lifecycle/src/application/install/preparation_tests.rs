@@ -444,10 +444,22 @@ fn software_observation_fixtures() -> Vec<(&'static str, &'static str, &'static 
             "home/Applications/SketchUp 2027/SketchUp.app/Contents/MacOS/SketchUp",
         ),
         (
+            "sketchup",
+            "windows-x86_64",
+            "drive-c/Program Files/SketchUp/SketchUp 2026/SketchUp/SketchUp.exe",
+            "program-files/SketchUp/SketchUp 2027/SketchUp.exe",
+        ),
+        (
             "touchdesigner",
             "macos-arm64",
             "absolute/Applications/TouchDesigner.app/Contents/MacOS/TouchDesigner",
             "home/Applications/TouchDesigner.2025.30060.app/Contents/MacOS/TouchDesigner",
+        ),
+        (
+            "touchdesigner",
+            "windows-x86_64",
+            "drive-c/Program Files/Derivative/TouchDesigner/bin/TouchDesigner.exe",
+            "program-files/Derivative/TouchDesigner 2025/bin/TouchDesigner.exe",
         ),
         (
             "freecad",
@@ -532,7 +544,7 @@ fn every_available_editor_platform_observes_missing_single_and_multiple_installa
         available, covered,
         "every available catalog platform needs a discovery fixture"
     );
-    assert_eq!(covered.len(), 27);
+    assert_eq!(covered.len(), 29);
 
     for (dcc, platform, first, second) in fixtures {
         let root = tempfile::tempdir().unwrap();
