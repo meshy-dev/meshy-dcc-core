@@ -276,6 +276,53 @@ def test_resolve_server_bin_skips_client_only_cli_and_falls_back_to_server(
     assert all(env.get("MESHY_DCC_LEAVE_STAGED_UPDATE") == "1" for env in seen_probe_envs)
 
 
+@pytest.mark.parametrize(
+    ("first_result", "client_only"),
+    [
+        (subprocess.TimeoutExpired("meshy-dcc", 1), True),
+        (subprocess.TimeoutExpired("meshy-dcc", 1), False),
+        (OSError("temporarily unavailable"), True),
+        (subprocess.CalledProcessError(1, "meshy-dcc"), True),
+        ("", True),
+        ("unexpected 0.4.0", True),
+        ("meshy-dcc unknown", True),
+        ("meshy-dcc 0.4.0 (unknown)", True),
+    ],
+)
+def test_resolve_server_bin_retries_inconclusive_cli_probe(monkeypatch, tmp_path, caplog, first_result, client_only):
+    """Use a verified fallback while the CLI capability is unknown, then retry the unchanged CLI."""
+    cli, server = tmp_path / "meshy-dcc", tmp_path / "meshy-dcc-server"
+    cli.touch()
+    server.touch()
+    probes = []
+
+    def probe(cmd, **_kwargs):
+        probes.append(cmd[0])
+        if cmd[0] == str(server):
+            stdout = "meshy-dcc-server 0.4.0"
+        elif len(probes) == 1:
+            if isinstance(first_result, Exception):
+                raise first_result
+            stdout = first_result
+        else:
+            stdout = "meshy-dcc 0.4.0" + (" (client-only)" if client_only else "")
+        return subprocess.CompletedProcess(cmd, 0, stdout=stdout)
+
+    monkeypatch.delenv(gsb.ENV_SERVER_BIN, raising=False)
+    monkeypatch.setenv(gsb.ENV_CORE_VERSION, "0.4.0")
+    monkeypatch.setattr(gsb.shutil, "which", lambda name: str(tmp_path / name))
+    monkeypatch.setattr(subprocess, "run", probe)
+
+    assert gg._resolve_server_bin() == str(server)
+    assert probes == [str(cli), str(server)]
+    assert "client-only" not in caplog.text
+    expected = str(server if client_only else cli)
+    assert gg._resolve_server_bin() == expected
+    assert gg._resolve_server_bin() == expected
+    assert probes == [str(cli), str(server), str(cli)]
+    assert ("client-only" in caplog.text) == client_only
+
+
 def test_resolve_server_bin_invalidates_probe_cache_on_in_place_replacement(
     monkeypatch, tmp_path
 ):
@@ -324,7 +371,7 @@ def test_resolve_server_bin_invalidates_probe_cache_on_in_place_replacement(
 
     # If os.stat fails later (file removed), the stale cache entry is evicted rather than reused.
     cli_path.unlink()
-    assert gsb._probe_server_binary(str(cli_path)) == ("", True)
+    assert gsb._probe_server_binary(str(cli_path)) is None
     assert probe_calls == [str(cli_path), str(server_path), str(cli_path), str(cli_path)]
 
 
@@ -486,8 +533,9 @@ def test_resolve_server_bin_ignores_package_version_when_path_supplies_binary(mo
 
 
 @pytest.mark.parametrize("timed_out", [False, True])
-def test_resolve_server_bin_probes_path_version_once(monkeypatch, tmp_path, caplog, timed_out):
-    binary_path = tmp_path / "meshy-dcc-server"
+@pytest.mark.parametrize("name", ["meshy-dcc", "meshy-dcc-server"])
+def test_resolve_server_bin_caches_only_verified_path_versions(monkeypatch, tmp_path, caplog, timed_out, name):
+    binary_path = tmp_path / name
     binary_path.write_text("", encoding="utf-8")
     binary = str(binary_path)
     probes = []
@@ -497,17 +545,17 @@ def test_resolve_server_bin_probes_path_version_once(monkeypatch, tmp_path, capl
         probes.append((cmd, kwargs["timeout"]))
         if timed_out:
             raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
-        return subprocess.CompletedProcess(cmd, 0, stdout="meshy-dcc-server 0.19.8\n")
+        return subprocess.CompletedProcess(cmd, 0, stdout=f"{name} 0.19.8\n")
 
     monkeypatch.delenv(gsb.ENV_SERVER_BIN, raising=False)
     monkeypatch.setenv(gsb.ENV_CORE_VERSION, "0.20.28")
-    monkeypatch.setattr(gsb.shutil, "which", lambda _name: binary)
+    monkeypatch.setattr(gsb.shutil, "which", lambda candidate: binary if candidate == name else None)
     monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
     monkeypatch.setattr(subprocess, "run", probe)
     assert gg._resolve_server_bin() == binary
     assert gg._resolve_server_bin() == binary
 
-    assert probes == [([binary, "--version"], 1)]
+    assert probes == [([binary, "--version"], 1)] * (2 if timed_out else 1)
     drift_messages = [record.getMessage() for record in caplog.records if "does not match" in record.getMessage()]
     expected = 0 if timed_out else 1
     assert len(drift_messages) == expected
