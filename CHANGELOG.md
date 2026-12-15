@@ -3,6 +3,73 @@
 Meshy DCC Core release notes. Crates, the Python wheel and the product share
 one version line.
 
+## 0.4.0 (unreleased)
+
+### Added
+
+- Meshy DCC tells the website which apps are ready for Send To, which
+  need to open first and which need a connector update. It redeems an
+  import ticket with the linked Meshy account. Meshy picks a file format
+  the selected connector supports, so import links can omit the format.
+- A local connection page lets you sign in or switch Meshy accounts while
+  an import waits. Waiting imports resume automatically after sign-in.
+  The connection and sign-in result pages follow your system theme.
+- Send To waits while Meshy prepares a model or animation and retries
+  temporary download failures. You can cancel during app startup,
+  sign-in, file preparation or download.
+- The connector catalog now offers OpenUSD on Apple silicon and Windows x64,
+  and SketchUp and TouchDesigner on Apple silicon.
+
+### Changed
+
+- Website imports are on by default. Meshy DCC checks the exact browser
+  origin and accepts website imports only on this computer. Only the
+  local management page can change settings from a browser.
+- Website and local imports use each connector's standard scene import
+  tool. Meshy DCC sends textures by material channel and checks which
+  objects the connector imported. If an app opens for an import, only
+  that instance receives the model.
+- The Multi-Call `meshy-dcc` executable runs the CLI, server and sidecar.
+  A client-only build is available for use with a separate server. It
+  skips desktop self-updates.
+- The Meshy DCC window manages connectors and agent skills without
+  starting a separate CLI process. Developer Mode panels load on demand,
+  and switching pages preserves your selections.
+- The smaller default Python wheel requires Python 3.9 or later. USD and
+  shared memory bindings are optional for custom builds.
+
+### Fixed
+
+- Importing a local model preserves its original materials. Meshy DCC
+  only looks for textures alongside the model when you ask it to, so a
+  nearby preview image no longer replaces those materials.
+- Meshy sign-in and downloads respect proxy settings. Local connections
+  to DCC apps bypass the proxy.
+- Send To reports an open project conflict instead of waiting for an
+  answer the website cannot provide. The Meshy DCC window still asks
+  before replacing an open project.
+- USDZ and 3MF files are imported as models without unpacking them as
+  ZIP archives.
+- Updates keep the `meshy-dcc-server` command available even after an
+  interruption. Connectors retry inconclusive version checks and prefer
+  a verified server.
+- Meshy DCC reuses recent readiness checks. A late response from a
+  disconnected app can no longer mark it ready again.
+- Meshy DCC retries sending unsent anonymous usage summaries to the
+  analytics service at startup and hourly. Turning telemetry off stops
+  retries.
+
+### Removed
+
+- Website imports and import links no longer accept direct download URLs.
+  The CLI still accepts Meshy download URLs.
+- The separate `meshy-dcc-core-semantic` package has been removed from
+  the source tree. The Python semantic search extra uses FastEmbed.
+- The default Python wheel no longer includes SQLite job history. Updated
+  connectors for Blender, Maya, 3ds Max, Houdini, OpenUSD and TouchDesigner
+  warn if you set a job database path and keep history in memory for the
+  current session. Clear the path if another connector fails to start.
+
 ## 0.3.0 (2026-12-05)
 
 ### Added
