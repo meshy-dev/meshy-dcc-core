@@ -585,28 +585,29 @@ def ensure_gateway_daemon(
             "registry_dir": str(registry_path),
         }
 
-    exe = (server_bin or "").strip() or _resolve_server_bin(str(registry_path))
-    if not exe:
-        launch_lock.release()
-        # Every binary found was rejected: say update rather than install.
-        _unused, rejection = resolve_takeover_binary("0.0.0", registry_dir=str(registry_path))
-        return {
-            "ok": False,
-            "reason": GATEWAY_BINARY_NOT_FOUND,
-            "error": INSTALL_HINT if rejection == "no_gateway_binary" else UPDATE_HINT,
-            "registry_dir": str(registry_path),
-        }
-    cmd, env = build_gateway_daemon_command(
-        gateway_host=gateway_host,
-        gateway_port=gateway_port,
-        registry_dir=str(registry_path),
-        dcc_type=dcc_type,
-        gateway_persist=gateway_persist,
-        gateway_idle_timeout_secs=gateway_idle_timeout_secs,
-        server_bin=exe,
-    )
-
+    # Everything after taking the launch lock runs under the finally that
+    # releases it.
     try:
+        exe = (server_bin or "").strip() or _resolve_server_bin(str(registry_path))
+        if not exe:
+            # Every binary found was rejected: say update rather than install.
+            _unused, rejection = resolve_takeover_binary("0.0.0", registry_dir=str(registry_path))
+            return {
+                "ok": False,
+                "reason": GATEWAY_BINARY_NOT_FOUND,
+                "error": INSTALL_HINT if rejection == "no_gateway_binary" else UPDATE_HINT,
+                "registry_dir": str(registry_path),
+            }
+        cmd, env = build_gateway_daemon_command(
+            gateway_host=gateway_host,
+            gateway_port=gateway_port,
+            registry_dir=str(registry_path),
+            dcc_type=dcc_type,
+            gateway_persist=gateway_persist,
+            gateway_idle_timeout_secs=gateway_idle_timeout_secs,
+            server_bin=exe,
+        )
+
         try:
             if _is_application_ready(gateway_host, gateway_port, timeout=0.5):
                 return {"ok": True, "reason": "already_healthy", "registry_dir": str(registry_path)}

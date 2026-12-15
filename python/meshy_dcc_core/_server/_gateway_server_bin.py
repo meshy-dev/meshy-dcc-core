@@ -20,6 +20,7 @@ import sys
 import threading
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import Callable
 from typing import Optional
 
 if TYPE_CHECKING:
@@ -373,15 +374,31 @@ def _known_location_candidates(registry_dir: Optional[str] = None) -> list[str]:
     gateway sentinel written by a host process names the host's executable,
     which must never be run with ``--version``.
     """
-    raw: list[Optional[str]] = [*_install_dir_candidates(), _launch_agent_candidate(), _run_key_candidate()]
-    raw.extend(_sentinel_candidates(registry_dir))
+    raw: list[Optional[str]] = []
+    sources: tuple[Callable[[], Any], ...] = (
+        _install_dir_candidates,
+        _launch_agent_candidate,
+        _run_key_candidate,
+        lambda: _sentinel_candidates(registry_dir),
+    )
+    for source in sources:
+        # An unreadable home or install directory rules out that location only.
+        try:
+            found = source()
+        except (OSError, RuntimeError):
+            continue
+        raw.extend(found if isinstance(found, list) else [found])
     seen: set[str] = set()
     candidates: list[str] = []
     for candidate in raw:
         if not candidate or _binary_stem(candidate) not in _GATEWAY_BINARY_STEMS:
             continue
-        key = _path_key(candidate)
-        if key in seen or not Path(candidate).is_file():
+        try:
+            key = _path_key(candidate)
+            if key in seen or not Path(candidate).is_file():
+                continue
+        except (OSError, ValueError):
+            # A directory this user cannot traverse is not a usable install.
             continue
         seen.add(key)
         candidates.append(candidate)

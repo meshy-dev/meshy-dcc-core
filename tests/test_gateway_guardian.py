@@ -2088,6 +2088,26 @@ def test_ensure_gateway_daemon_reports_a_missing_binary_without_spawning(monkeyp
     assert not (tmp_path / "gateway-launch.lock").exists()
 
 
+def test_ensure_gateway_daemon_releases_the_launch_lock_when_discovery_fails(monkeypatch, tmp_path):
+    monkeypatch.setattr(gg, "_is_application_ready", lambda *a, **k: False)
+    monkeypatch.setattr(gg, "_wait_gateway_ready", lambda *a, **k: False)
+
+    def _broken(registry_dir=None):
+        raise RuntimeError("discovery failed")
+
+    monkeypatch.setattr(gg, "_resolve_server_bin", _broken)
+
+    with pytest.raises(RuntimeError):
+        gg.ensure_gateway_daemon(
+            gateway_host="127.0.0.1",
+            gateway_port=19765,
+            registry_dir=str(tmp_path),
+            dcc_type="blender",
+        )
+
+    assert not (tmp_path / "gateway-launch.lock").exists()
+
+
 @pytest.mark.parametrize(
     ("on_path", "hint"),
     [
@@ -2187,6 +2207,31 @@ def test_known_locations_include_the_service_program_and_previous_gateways(monke
 
     # A host process's executable is never probed, and missing files are skipped.
     assert candidates == [str(service_bin), str(sentinel_bin)]
+
+
+@pytest.mark.real_install_locations
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), reason="needs POSIX permissions")
+def test_an_unreadable_install_location_does_not_hide_the_gateway_on_path(monkeypatch, tmp_path):
+    locked = tmp_path / "studio"
+    _executable(locked / "bin" / "meshy-dcc")
+    monkeypatch.setenv(gsb.ENV_MCP_INSTALL_DIR, str(locked / "bin"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(gsb, "_launch_agent_candidate", lambda: None)
+
+    def _no_registry_access(registry_dir):
+        raise PermissionError("registry")
+
+    monkeypatch.setattr(gsb, "_sentinel_candidates", _no_registry_access)
+    on_path = _executable(tmp_path / "path" / "meshy-dcc")
+    monkeypatch.delenv(gsb.ENV_SERVER_BIN, raising=False)
+    monkeypatch.setattr(gsb.shutil, "which", lambda name: str(on_path) if name == "meshy-dcc" else None)
+    monkeypatch.setattr(gsb, "_probe_server_binary", lambda binary: ("0.4.0", True))
+    locked.chmod(0)
+    try:
+        assert gsb._known_location_candidates(str(tmp_path / "registry")) == []
+        assert gsb._resolve_server_bin(str(tmp_path / "registry")) == str(on_path)
+    finally:
+        locked.chmod(0o755)
 
 
 def test_launch_agent_program_comes_from_the_plist(tmp_path):
