@@ -432,30 +432,9 @@ body {
 }
 
 .pd-logo {
+  aspect-ratio: 1;
   flex: none;
-  height: 20px;
   object-fit: contain;
-  width: 20px;
-}
-
-.pd-logo.s14 {
-  height: 14px;
-  width: 14px;
-}
-
-.pd-logo.s16 {
-  height: 16px;
-  width: 16px;
-}
-
-.pd-logo.s18 {
-  height: 18px;
-  width: 18px;
-}
-
-.pd-logo.s28 {
-  height: 28px;
-  width: 28px;
 }
 
 .pd-avatar {

@@ -386,13 +386,13 @@ function Overview({ t, data, onNavigate, onRecheck, onShowStart }: {
           <h2 id="pd-installed-title" className="pd-h2">{t('product.installed.title')}</h2>
           <div className="pd-card pd-installed">
             <div className="pd-installed-row">
-              <img src={MESHY_ICON} alt="" className="pd-logo" />
+              <img src={MESHY_ICON} alt="" width={20} height={20} className="pd-logo" />
               <span>{PRODUCT_NAME}</span>
               <span>{version ?? '—'}</span>
             </div>
             <div>
               <div className="pd-installed-row">
-                <img src={MESHY_ICON} alt="" className="pd-logo" />
+                <img src={MESHY_ICON} alt="" width={20} height={20} className="pd-logo" />
                 <span>{t('product.installed.skill')}</span>
                 <span>{version ?? '—'}</span>
               </div>
