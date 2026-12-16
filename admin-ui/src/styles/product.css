@@ -482,6 +482,11 @@ body {
   font-weight: 600;
 }
 
+.pd-btn.primary .pd-logo {
+  /* The button stays lime in both themes. */
+  color-scheme: light;
+}
+
 .pd-btn.secondary {
   background: var(--pd-secondary);
   box-shadow: inset 0 0 0 1px var(--pd-secondary-ring);
