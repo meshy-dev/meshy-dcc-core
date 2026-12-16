@@ -9,24 +9,10 @@ import type {
   OpenApiSpec,
 } from '../admin-types';
 
-// Hosts the product pages draw use their small SVG logos: every inlined
-// icon is repeated in each row that shows it (a 45 KB PNG per skill row).
-import mayaIcon from '../assets/product/dcc/Maya-color.svg';
-import blenderIcon from '../assets/product/dcc/Blender-color.svg';
-import houdiniIcon from '../assets/dcc-icons/houdini.png';
-import maxIcon from '../assets/product/dcc/3DSMax-color.svg';
-import cinema4dIcon from '../assets/dcc-icons/cinema4d.png';
+import { DCC_LOGOS } from './dcc-logos';
 import photoshopIcon from '../assets/dcc-icons/photoshop.png';
-import zbrushIcon from '../assets/dcc-icons/zbrush.png';
-import unrealIcon from '../assets/product/dcc/Unreal-color.svg';
-import godotIcon from '../assets/product/dcc/GODOT-color.svg';
-import freecadIcon from '../assets/product/dcc/FreeCAD-color.png';
-import openscadIcon from '../assets/product/dcc/OpenSCAD-color.png';
-import materialMakerIcon from '../assets/product/dcc/MaterialMaker-color.png';
-import unityIcon from '../assets/dcc-icons/unity.png';
 import figmaIcon from '../assets/dcc-icons/figma.png';
 import nukeIcon from '../assets/dcc-icons/nuke.png';
-import substancePainterIcon from '../assets/dcc-icons/substance_painter.png';
 import gimpIcon from '../assets/dcc-icons/gimp.png';
 import inkscapeIcon from '../assets/dcc-icons/inkscape.png';
 import kritaIcon from '../assets/dcc-icons/krita.png';
@@ -41,25 +27,15 @@ import vscodeIcon from '../assets/icons/vscode.svg';
 // ── DCC icons ────────────────────────────────────────────────────────────────
 
 export const DCC_ICON_MAP: Record<string, string> = {
-  maya: mayaIcon,
-  blender: blenderIcon,
-  houdini: houdiniIcon,
-  '3dsmax': maxIcon,
-  c4d: cinema4dIcon,
+  ...DCC_LOGOS,
   photoshop: photoshopIcon,
-  zbrush: zbrushIcon,
-  unreal: unrealIcon,
-  unity: unityIcon,
   figma: figmaIcon,
   nuke: nukeIcon,
-  substance_painter: substancePainterIcon,
+  substance_painter: DCC_LOGOS.substance3d_painter,
   gimp: gimpIcon,
   inkscape: inkscapeIcon,
   krita: kritaIcon,
-  godot: godotIcon,
-  freecad: freecadIcon,
-  openscad: openscadIcon,
-  materialmaker: materialMakerIcon,
+  materialmaker: DCC_LOGOS['material-maker'],
 };
 export const DCC_ICON_FALLBACK = puzzleIcon;
 

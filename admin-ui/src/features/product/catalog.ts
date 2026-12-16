@@ -3,20 +3,6 @@
 
 import meshyLogo from '../../assets/product/brand/meshy-logo-green.svg';
 import meshyIcon from '../../assets/product/brand/meshy-icon-render-64.svg';
-import blender from '../../assets/product/dcc/Blender-color.svg';
-import unity from '../../assets/product/dcc/Unity-icon.svg';
-import godot from '../../assets/product/dcc/GODOT-color.svg';
-import unreal from '../../assets/product/dcc/Unreal-color.svg';
-import maya from '../../assets/product/dcc/Maya-color.svg';
-import max from '../../assets/product/dcc/3DSMax-color.svg';
-import omniverse from '../../assets/product/dcc/Omniverse-color.svg';
-import roblox from '../../assets/product/dcc/roblox-white.svg';
-import zbrush from '../../assets/product/dcc/ZBrush-color.svg';
-import houdini from '../../assets/product/dcc/Houdini-color.png';
-import painter from '../../assets/product/dcc/SubstancePainter-color.png';
-import freecad from '../../assets/product/dcc/FreeCAD-color.png';
-import openscad from '../../assets/product/dcc/OpenSCAD-color.png';
-import materialMaker from '../../assets/product/dcc/MaterialMaker-color.png';
 import claudeCode from '../../assets/product/agents/claudecode-color.svg';
 import codex from '../../assets/product/agents/codex-color.svg';
 import cursor from '../../assets/product/agents/cursor.svg';
@@ -73,23 +59,7 @@ export const DCC_NAMES: Record<string, string> = {
   photoshop: 'Photoshop',
 };
 
-/// Official logos only; a host without one is shown by name.
-export const DCC_LOGOS: Record<string, Logo> = {
-  blender: { src: blender },
-  unity: { src: unity, mono: true },
-  godot: { src: godot },
-  unreal: { src: unreal },
-  maya: { src: maya },
-  '3dsmax': { src: max },
-  omniverse: { src: omniverse },
-  roblox: { src: roblox, mono: true },
-  zbrush: { src: zbrush },
-  houdini: { src: houdini },
-  substance3d_painter: { src: painter },
-  freecad: { src: freecad },
-  openscad: { src: openscad },
-  'material-maker': { src: materialMaker },
-};
+export { DCC_LOGOS } from '../../platform/dcc-logos';
 
 /// Minimum host versions the shipped connectors support.
 export const DCC_REQUIREMENTS: Record<string, string> = {

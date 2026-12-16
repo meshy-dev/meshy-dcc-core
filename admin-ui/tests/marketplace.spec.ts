@@ -158,6 +158,46 @@ test.describe('Marketplace Panel', () => {
     await expect(crossDccCard.locator('.marketplace-card-icon-fallback')).toHaveText('C');
   });
 
+  test('keeps adaptive logos bright on dark banners in light mode', async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem('meshy-dcc-admin-theme', 'light'));
+    const hosts = ['unreal', 'roblox', 'sketchup'];
+    await mockMarketplaceApi(page, {
+      catalog: hosts.map((name) => ({
+        name, dcc: [name], description: name, tags: [], version: '1.0.0',
+        install: { type: 'git', url: 'https://example.com/skills.git' },
+      })),
+      installed: [], sources: [], outdated: [],
+    });
+    await gotoMarketplace(page, '/admin/?panel=discover&discoverTab=marketplace');
+    await expect(page.locator('html')).toHaveCSS('color-scheme', 'light');
+
+    for (const host of hosts) {
+      const card = page.locator(`.marketplace-card[data-name="${host}"]`);
+      const logo = card.locator('.marketplace-card-media-icon');
+      await logo.evaluate((img: HTMLImageElement) => img.decode());
+      // Sample the composited image, including the banner's shade overlay.
+      const png = await logo.screenshot();
+      const brightFraction = await page.evaluate(async (base64) => {
+        const image = new Image();
+        image.src = `data:image/png;base64,${base64}`;
+        await image.decode();
+        const canvas = document.createElement('canvas');
+        canvas.width = image.width;
+        canvas.height = image.height;
+        const ctx = canvas.getContext('2d')!;
+        ctx.drawImage(image, 0, 0);
+        const { data } = ctx.getImageData(0, 0, image.width, image.height);
+        let bright = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          if (Math.min(data[i], data[i + 1], data[i + 2]) > 180) bright++;
+        }
+        return bright / (image.width * image.height);
+      }, png.toString('base64'));
+      expect.soft(brightFraction, host).toBeGreaterThan(0.1);
+      await expect(card.locator('.marketplace-card-icon')).toHaveCSS('color-scheme', 'light');
+    }
+  });
+
   test('shows a localized gateway diagnostic when catalog returns HTML', async ({ page }) => {
     await page.route('**/admin/api/**', async (route) => {
       const url = new URL(route.request().url());

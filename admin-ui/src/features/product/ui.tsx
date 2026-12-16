@@ -3,7 +3,7 @@
 import { useState, type ReactNode } from 'react';
 
 import type { InterpolationValues, MessageKey } from '../../i18n';
-import { AGENT_LOGOS, DCC_LOGOS, type Logo } from './catalog';
+import { AGENT_LOGOS, DCC_LOGOS } from './catalog';
 
 export type T = (key: MessageKey, values?: InterpolationValues) => string;
 
@@ -48,9 +48,8 @@ export function Icon({ name, size = 16, stroke = 1.8 }: { name: IconName; size?:
 
 // ── Logos ─────────────────────────────────────────────────────────────────────
 
-function LogoImage({ logo, name, size }: { logo: Logo | undefined; name: string; size: number }) {
-  const cls = `pd-logo s${size}`;
-  if (!logo) {
+function LogoImage({ src, mono, name, size }: { src?: string; mono?: boolean; name: string; size: number }) {
+  if (!src) {
     // No official logo: the initial stands in, so lists keep their rhythm.
     return (
       <span className="pd-avatar" style={{ width: size, height: size }} aria-hidden="true">
@@ -58,15 +57,15 @@ function LogoImage({ logo, name, size }: { logo: Logo | undefined; name: string;
       </span>
     );
   }
-  return <img src={logo.src} alt="" className={logo.mono ? `${cls} pd-mono` : cls} />;
+  return <img src={src} alt="" width={size} height={size} className={mono ? 'pd-logo pd-mono' : 'pd-logo'} />;
 }
 
 export function DccLogo({ dccType, name, size = 20 }: { dccType: string; name: string; size?: number }) {
-  return <LogoImage logo={DCC_LOGOS[dccType]} name={name} size={size} />;
+  return <LogoImage src={DCC_LOGOS[dccType]} name={name} size={size} />;
 }
 
 export function AgentLogo({ id, name, size = 20 }: { id: string; name: string; size?: number }) {
-  return <LogoImage logo={AGENT_LOGOS[id]} name={name} size={size} />;
+  return <LogoImage {...AGENT_LOGOS[id]} name={name} size={size} />;
 }
 
 // ── Controls ──────────────────────────────────────────────────────────────────

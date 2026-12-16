@@ -172,6 +172,7 @@
   background:
     radial-gradient(circle at 78% 18%, rgba(22, 185, 230, 0.28), transparent 34%),
     linear-gradient(145deg, #0b1f45 0%, #07162f 58%, #102b54 100%);
+  color-scheme: dark;
   display: flex;
   height: 100%;
   justify-content: center;
