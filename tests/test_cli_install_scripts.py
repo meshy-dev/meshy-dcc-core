@@ -1135,6 +1135,26 @@ def test_powershell_can_replace_both_names_of_a_running_binary(tmp_path: Path) -
             assert server.samefile(cli)
         finally:
             old.terminate()
+    rerun = _run_ps_installer(tmp_path, manifest, binary)
+    assert rerun.returncode == 0, rerun.stderr
+    assert set(install_dir.iterdir()) == {server, cli}
+
+
+def test_powershell_retries_only_retired_installer_backups(tmp_path: Path) -> None:
+    install_dir = tmp_path / "install"
+    install_dir.mkdir()
+    stem = ".meshy-dcc-12345678-1234-1234-1234-123456789abc.exe"
+    retired = install_dir / (stem + ".retired")
+    rollback = install_dir / (stem + ".old")
+    other = install_dir / ".meshy-dcc-project.exe.retired"
+    for file in (retired, rollback, other):
+        file.write_bytes(b"keep unless retired")
+    binary = b"verified replacement"
+    manifest = _manifest(platform="windows-x86_64", binary=binary)
+    result = _run_ps_installer(tmp_path, manifest, binary)
+    assert result.returncode == 0, result.stderr
+    assert not retired.exists()
+    assert rollback.read_bytes() == other.read_bytes() == b"keep unless retired"
 
 
 def test_powershell_restores_server_if_cli_replacement_fails(tmp_path: Path) -> None:

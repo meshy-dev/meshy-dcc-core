@@ -167,7 +167,6 @@ function Get-VerifiedBinaries([string] $source) {
     return $manifestVersion
 }
 
-$backups = @{}
 function Install-VerifiedBinaries([string[]] $names) {
     # Windows can rename a running image even when it cannot replace it.
     # Move both names aside before putting either new executable in place.
@@ -192,7 +191,15 @@ function Install-VerifiedBinaries([string[]] $names) {
         foreach ($target in $saved.Keys) { [System.IO.File]::Move($saved[$target], $target) }
         throw
     }
-    foreach ($target in $saved.Keys) { $backups[$target] = $saved[$target] }
+    # Only a completed replacement can retire backups. A failed rollback
+    # keeps its .old files out of automatic cleanup.
+    foreach ($backup in $saved.Values) {
+        try {
+            [System.IO.File]::Move($backup, [System.IO.Path]::ChangeExtension($backup, "retired"))
+        } catch {
+            Write-Warning "Could not retire the previous executable at $backup."
+        }
+    }
 }
 
 try {
@@ -265,9 +272,12 @@ if ($skipService) {
     }
 }
 
-# A version upgrade releases the old image when service setup restarts it.
-foreach ($backup in $backups.Values) {
-    Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+# A matching service may still hold its image. Retry on subsequent installs.
+$retiredName = '^\.meshy-dcc(?:-server|-launcher)?-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.exe\.retired$'
+foreach ($file in Get-ChildItem -LiteralPath $InstallDir -Filter ".meshy-dcc-*.exe.retired" -File -Force) {
+    if ($file.Name -cmatch $retiredName) {
+        Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
+    }
 }
 
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")

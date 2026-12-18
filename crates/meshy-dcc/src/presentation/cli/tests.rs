@@ -20,7 +20,7 @@ fn service_install_targets_this_computer_even_with_a_remote_profile_or_url() {
     let local = default_base_url(Some("19884"));
     let install = Args::parse_from(["meshy-dcc", "service", "install"]).command;
     let list = Args::parse_from(["meshy-dcc", "list"]).command;
-    for url in [None, Some(remote)] {
+    for url in [None, Some(remote), Some("http://127.0.0.1:19885")] {
         let target = store.resolve(None, url).unwrap();
         assert_eq!(
             command_endpoint(&install, &target, url, &local).base_url,
@@ -28,7 +28,7 @@ fn service_install_targets_this_computer_even_with_a_remote_profile_or_url() {
         );
         assert_eq!(
             command_endpoint(&list, &target, url, &local).base_url,
-            remote
+            url.unwrap_or(remote)
         );
     }
 }
