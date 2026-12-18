@@ -39,6 +39,77 @@ const row = (patch: Partial<InstanceRow>): InstanceRow => ({
 });
 
 describe('connectorViews', () => {
+  const payload = {
+    dcc_types: [{ dcc_type: 'blender', adapters: [{ name: 'b', version: '0.1.5', catalog_install_available: true }] }],
+    installed: [{ dcc_type: 'blender', adapter_version: '0.1.0', core_version: '0.2.0', installed_at: 1 }],
+  };
+  const old = { dcc_type: 'blender', adapter_version: '0.1.4', unsupported_reason: 'adapter_upgrade_required' };
+
+  it('uses disk evidence even without a receipt and ignores a deleted extension', () => {
+    expect(connectorViews({ ...payload, installed: [], disk_versions: { blender: '0.1.3' } })[0])
+      .toMatchObject({ state: 'installed', installedVersion: '0.1.3', updateAvailable: true });
+    expect(connectorViews({ ...payload, disk_versions: { blender: null } })[0])
+      .toMatchObject({ state: 'available', updateAvailable: false });
+  });
+
+  it('shows a live upgrade refusal, then asks for restart once the disk is current', () => {
+    expect(connectorViews(payload, [old])[0])
+      .toMatchObject({ installedVersion: '0.1.4', upgradeRequired: true, updateAvailable: true });
+    expect(connectorViews({ ...payload, disk_versions: { blender: '0.1.5' } }, [old])[0])
+      .toMatchObject({ installedVersion: '0.1.5', restartRequired: true, updateAvailable: false });
+  });
+
+  it('only suggests restarting a host whose own profile is current', () => {
+    const profiles = { ...payload, disk_versions: { blender: { '4.5': '0.1.4', '5.0': '0.1.5' } } };
+    expect(connectorViews(profiles, [{ ...old, host_version: '4.5.1' }])[0])
+      .toMatchObject({ installedVersion: '0.1.4', updateAvailable: true, restartRequired: false });
+    expect(connectorViews(profiles, [{ ...old, host_version: '5.0.1' }])[0])
+      .toMatchObject({ installedVersion: '0.1.5', updateAvailable: false, restartRequired: true });
+    expect(connectorViews(profiles, [old])[0].updateAvailable).toBe(true);
+    expect(connectorViews(profiles, [{ ...old, version: '5.0.1' }, { ...old, version: '4.5.1' }])[0].updateAvailable).toBe(true);
+    expect(connectorViews(profiles)[0].installedVersion).toBe('0.1.5');
+  });
+
+  it('uses a verified global package to prompt for restart without applying that to other projects', () => {
+    const maya = {
+      dcc_types: [{ dcc_type: 'maya', adapters: [{ name: 'm', version: '0.1.5', catalog_install_available: true }] }],
+      installed: [{ ...payload.installed[0], dcc_type: 'maya', adapter_version: '0.1.5', package_dir: '/package' }],
+    };
+    const running = [{ ...old, dcc_type: 'maya', registered_at_unix: 1 }];
+    expect(connectorViews(maya, running)[0])
+      .toMatchObject({ installedVersion: '0.1.5', restartRequired: true, updateAvailable: false });
+    expect(connectorViews(maya, [{ ...running[0], registered_at_unix: 2 }])[0])
+      .toMatchObject({ installedVersion: '0.1.4', restartRequired: false, updateAvailable: true });
+    expect(connectorViews({ ...maya, installed: [{ ...maya.installed[0], project: '/other' }] }, running)[0])
+      .toMatchObject({ restartRequired: false, updateAvailable: true });
+  });
+
+  it('still offers the current release when the old host reports no version', () => {
+    const unversioned = { ...old, adapter_version: null };
+    const view = connectorViews({ ...payload, installed: [], disk_versions: { blender: '0.1.4' } }, [unversioned])[0];
+    expect(view).toMatchObject({ installedVersion: '0.1.4', running: true, upgradeRequired: true, updateAvailable: true });
+    const deleted = connectorViews({ ...payload, disk_versions: { blender: null } }, [unversioned])[0];
+    expect(deleted).toMatchObject({ state: 'available', upgradeRequired: true, updateAvailable: false });
+  });
+
+  it('matches live names across separator aliases without offering a downgrade', () => {
+    const view = connectorViews({
+      dcc_types: [{ dcc_type: 'material-maker', adapters: [{ name: 'm', version: '0.1.4', catalog_install_available: true }] }],
+    }, [{ dcc_type: 'material_maker', adapter_version: '0.1.5' }])[0];
+    expect(view).toMatchObject({ installedVersion: '0.1.5', running: true, updateAvailable: false });
+  });
+
+  it('does not hide an outdated project behind a newer install in another project', () => {
+    const view = connectorViews({
+      dcc_types: [{ dcc_type: 'unity', adapters: [{ name: 'u', version: '0.1.5', catalog_install_available: true, per_project: true }] }],
+      installed: ['0.1.4', '0.1.5'].map((adapter_version, index) => ({
+        ...payload.installed[0], dcc_type: 'unity', project: '/project-' + index, adapter_version,
+      })),
+    })[0];
+    expect(view.updateAvailable).toBe(true);
+    expect(view.updates).toEqual([{ version: '0.1.4', project: '/project-0' }]);
+  });
+
   it('orders installed, available, then coming soon, and spots updates', () => {
     const views = connectorViews({
       dcc_types: [

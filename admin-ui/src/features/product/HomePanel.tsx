@@ -1,7 +1,8 @@
 import { useState } from 'react';
 
 import type { HealthPayload, InstanceRow, Panel } from '../../admin-types';
-import { RestartTimeout, errorMessage, useUpdateCheck, useUpdateNow } from './api';
+import { RestartTimeout, errorMessage, useConnectorsQuery, useUpdateCheck, useUpdateNow } from './api';
+import { ConnectorPathForm, UpdateActions, useConnectorInstaller } from './ConnectorUpdates';
 import { MESHY_ICON, PRODUCT_NAME, WEBSITE_URL, dccName } from './catalog';
 import {
   appLabel,
@@ -177,6 +178,12 @@ function Overview({ t, data, onNavigate, onRecheck, onShowStart }: {
   const version = health?.version;
   const update = useUpdateCheck(version);
   const updateNow = useUpdateNow();
+  const catalog = useConnectorsQuery();
+  const installer = useConnectorInstaller(t);
+  const checking = update.isFetching || catalog.isFetching;
+  const allCurrent = !checking && !catalog.isError && !update.isError && catalog.data
+    && catalog.data.catalog?.latest_checked !== false
+    && !data.connectors.some((c) => c.updateAvailable || c.upgradeRequired || c.restartRequired);
   const service = health?.service;
   const counts = toneCounts(instances);
   const stuck = instances.find((row) => instanceTone(row) === 'notResponding');
@@ -197,11 +204,11 @@ function Overview({ t, data, onNavigate, onRecheck, onShowStart }: {
     : service?.started_by && service.started_by !== 'gateway'
       ? t('product.overview.uptime.startedBy', { app: dccName(service.started_by) })
       : t('product.overview.uptime.idle', { seconds: service?.idle_timeout_secs ?? 30 });
-  const checkNote = update.isError
+  const checkNote = update.isError || catalog.isError
     ? t('product.installed.checkFailed')
     : update.data?.update_available
       ? t('product.installed.available', { product: PRODUCT_NAME, version: update.data.latest_version ?? '' })
-      : update.data
+      : update.data && allCurrent
         ? t('product.installed.upToDate')
         : '';
   const updateNote = updateNow.isPending
@@ -212,7 +219,7 @@ function Overview({ t, data, onNavigate, onRecheck, onShowStart }: {
         ? t('product.installed.updateFailed', { message: errorMessage(updateNow.error) })
         : updateNow.data?.status === 'staged'
           ? t('product.installed.updateStaged', { app: dccName(updateNow.data.started_by ?? '') })
-          : updateNow.data?.status === 'up_to_date'
+          : updateNow.data?.status === 'up_to_date' && allCurrent
             ? t('product.installed.upToDate')
             : null;
   const breakdown = (Object.keys(counts) as InstanceTone[])
@@ -410,24 +417,37 @@ function Overview({ t, data, onNavigate, onRecheck, onShowStart }: {
               </div>
             </div>
             {installed.length > 0 ? <div className="pd-hrule" style={{ margin: '2px 8px' }} aria-hidden="true" /> : null}
-            {installed.map((c) => (
-              <div className="pd-installed-row" key={c.dccType}>
-                <DccLogo dccType={c.dccType} name={c.name} />
-                <span>{t('product.installed.connector', { app: c.name })}</span>
-                <span>{c.installedVersion}</span>
-              </div>
-            ))}
+            {installed.map((c) => {
+              const outcome = installer.outcomes[c.dccType];
+              return (
+                <div key={c.dccType}>
+                  <div className="pd-installed-row">
+                    <DccLogo dccType={c.dccType} name={c.name} />
+                    <span>{t('product.installed.connector', { app: c.name })}</span>
+                    <span>{c.updates[0]?.version ?? c.installedVersion ?? '—'}{c.updateAvailable && ` → ${c.adapter?.version}`}</span>
+                  </div>
+                  {data.local && c.updateAvailable && (
+                    <div className="pd-update-actions"><UpdateActions view={c} installer={installer} t={t} /></div>
+                  )}
+                  {data.local && <ConnectorPathForm view={c} installer={installer} t={t} />}
+                  {outcome && <p role="status" className={outcome.tone === 'err' ? 'pd-error' : 'pd-note'}>{outcome.text}</p>}
+                </div>
+              );
+            })}
             <div className="pd-installed-foot">
               {/* Only this computer may update it; a remote viewer gets local_only. */}
               {update.data?.update_available && data.local ? (
-                <button type="button" className="pd-btn sm primary" style={{ width: '100%' }} disabled={updateNow.isPending}
+                <button type="button" className="pd-btn sm primary" style={{ width: '100%' }} disabled={updateNow.isPending || installer.pending}
                   onClick={() => updateNow.mutate()}>
                   {updateNow.isPending ? t('product.installed.updating') : t('product.installed.updateNow')}
                 </button>
               ) : null}
               <button type="button" className="pd-btn sm secondary" style={{ width: '100%' }}
-                disabled={update.isFetching || updateNow.isPending} onClick={() => void update.refetch()}>
-                {update.isFetching ? t('product.installed.checking') : t('product.installed.check')}
+                disabled={checking || updateNow.isPending || installer.pending} onClick={() => {
+                  void update.refetch();
+                  void catalog.refetch();
+                }}>
+                {checking ? t('product.installed.checking') : t('product.installed.check')}
               </button>
               <span className="pd-note" aria-live="polite">{updateNote ?? checkNote}</span>
             </div>
