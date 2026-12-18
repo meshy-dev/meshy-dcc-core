@@ -35,7 +35,9 @@ impl Running {
         Self {
             version: health["version"].as_str().map(str::to_owned),
             started_by: service["started_by"].as_str().map(str::to_owned),
-            persist: service["persist"].as_bool().unwrap_or(false),
+            // A daemon restart can also disable the idle timer with zero.
+            persist: service["persist"].as_bool().unwrap_or(false)
+                || service["idle_timeout_secs"].as_u64() == Some(0),
             idle_timeout_secs: service["idle_timeout_secs"]
                 .as_u64()
                 .unwrap_or(meshy_dcc_gateway_ensure::idle_timeout::SERVER_DEFAULT),
@@ -76,6 +78,12 @@ pub async fn restart_local_gateway_with(
                 "The gateway did not report its version; run `meshy-dcc gateway restart`.",
             );
         }
+        None if persist => {
+            return match start_service(&host, port, target_version).await {
+                Ok(version) => json!({"status":"started","new_version":version}),
+                Err(error) => json!({"status":"failed","message":format!("{error:#}")}),
+            };
+        }
         None => {
             return json!({
                 "status": "not_running",
@@ -106,6 +114,49 @@ pub async fn restart_local_gateway_with(
         persist,
         restart.err(),
     )
+}
+
+/// Registration starts the macOS LaunchAgent. Windows only records a Run
+/// entry, so run the same command now. Wait for the service on both systems.
+async fn start_service(
+    host: &str,
+    port: u16,
+    target: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    #[cfg(windows)]
+    let _lock = {
+        let registry = crate::application::gateway_ensure::default_registry_dir()?;
+        std::fs::create_dir_all(&registry)?;
+        match meshy_dcc_gateway_ensure::acquire_launch_lock(&registry.join("gateway-launch.lock")) {
+            Ok(lock) => {
+                if !meshy_dcc_gateway_ensure::gateway_health_ok(host, port).await {
+                    let status = crate::application::service::windows_start_command(
+                        &std::env::current_exe()?,
+                    )
+                    .env("MESHY_DCC_GATEWAY_PORT", port.to_string())
+                    .status()?;
+                    anyhow::ensure!(
+                        status.success(),
+                        "Background service startup failed ({status})."
+                    );
+                }
+                Some(lock)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let timeout = Duration::from_secs(meshy_dcc_gateway_ensure::resolve_ensure_timeout_secs(0));
+    meshy_dcc_gateway_ensure::wait_gateway_ready(host, port, timeout).await?;
+    let health = admin_health(host, port)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("Could not verify the background service."))?;
+    let running = Running::from_health(&health);
+    anyhow::ensure!(
+        running.persist && target.is_none_or(|target| running.version.as_deref() == Some(target)),
+        "Could not verify the installed background service. Run `meshy-dcc gateway status` to check."
+    );
+    Ok(running.version)
 }
 
 /// Why this gateway must not, or need not, be restarted.
@@ -247,6 +298,39 @@ mod tests {
         }))
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn service_install_waits_for_the_launch_agent_but_update_does_not_start_one() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            // Both calls initially find the port unready on admin and health.
+            for (index, mut socket) in listener.incoming().flatten().enumerate() {
+                let mut request = [0; 2048];
+                let _ = socket.read(&mut request);
+                let status = if index < 4 { "503 Starting" } else { "200 OK" };
+                let body =
+                    r#"{"version":"1.0.0","service":{"started_by":"gateway","persist":true}}"#;
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                if index >= 4 && request.starts_with(b"GET /admin/api/health ") {
+                    break;
+                }
+            }
+        });
+        assert_eq!(
+            restart_local_gateway(&url, Some("1.0.0")).await["status"],
+            "not_running"
+        );
+        let outcome = restart_local_gateway_with(&url, Some("1.0.0"), None, true).await;
+        assert_eq!(outcome["status"], "started", "{outcome}");
+        server.join().unwrap();
+    }
+
     #[test]
     fn an_app_hosted_gateway_is_never_restarted() {
         let outcome = refuse(&running("0.2.1", "blender"), Some("0.2.2"), true).unwrap();
@@ -265,6 +349,14 @@ mod tests {
     fn service_install_makes_an_idle_stopping_gateway_persistent() {
         let idle_stopping = running("0.2.2", "gateway");
         assert!(refuse(&idle_stopping, Some("0.2.2"), true).is_none());
+        let no_idle_timer = Running::from_health(&json!({
+            "version": "0.2.2",
+            "service": {"started_by": "gateway", "persist": false, "idle_timeout_secs": 0}
+        }));
+        assert_eq!(
+            refuse(&no_idle_timer, Some("0.2.2"), true).unwrap()["status"],
+            "not_needed"
+        );
         let mut persistent = running("0.2.2", "gateway");
         persistent.persist = true;
         assert_eq!(

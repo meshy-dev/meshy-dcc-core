@@ -39,6 +39,7 @@ pub const MACOS_CODESIGN_PATH: &str = "/usr/bin/codesign";
 pub const URL_SCHEME: &str = "meshy-dcc";
 /// Windows Run key value name for gateway autostart.
 pub const WINDOWS_RUN_VALUE_NAME: &str = "MeshyDccGateway";
+const WINDOWS_START_ARGS: [&str; 3] = ["gateway", "--daemon", "--gateway-persist"];
 /// Bundle identifier of the downloadable Meshy DCC app (`packaging/macos`).
 pub const MACOS_DESKTOP_BUNDLE_ID: &str = "ai.meshy.dcc.desktop";
 /// Windows launcher shipped next to `meshy-dcc.exe` by the installer: it runs
@@ -268,7 +269,7 @@ pub fn build_windows_plan(cli_bin: &Path, launcher: Option<&Path>) -> WindowsSer
         WindowsRegistryEntry {
             key: run_key.clone(),
             value_name: Some(WINDOWS_RUN_VALUE_NAME.to_string()),
-            value_data: format!("\"{exe}\" gateway --daemon --gateway-persist"),
+            value_data: format!("\"{exe}\" {}", WINDOWS_START_ARGS.join(" ")),
         },
     ];
 
@@ -589,7 +590,7 @@ pub fn install_service(opts: &InstallOptions) -> anyhow::Result<serde_json::Valu
         }
         let reload = runtime
             .as_ref()
-            .is_none_or(|runtime| runtime.action == RuntimeCopyAction::Copy);
+            .is_some_and(|runtime| runtime.action == RuntimeCopyAction::Copy);
         apply_macos_install(&plan, &handler, reload)?;
         if let Some((path, line)) = &profile {
             append_path_line(path, line)?;
@@ -1108,9 +1109,8 @@ fn install_macos_shell_fallback_app(plan: &MacOsServicePlan) -> anyhow::Result<(
 }
 
 #[cfg(target_os = "macos")]
-/// `reload` restarts the service even when its LaunchAgent is unchanged and
-/// loaded (the CLI's own `service install`, or new binaries copied in);
-/// otherwise opening the Meshy DCC app again leaves a running gateway alone.
+/// Reload when a new runtime was copied in. Otherwise leave an unchanged
+/// running agent alone. The CLI checks the running version after registration.
 fn apply_macos_install(
     plan: &MacOsServicePlan,
     handler: &MacUrlHandler,
@@ -1173,16 +1173,29 @@ fn apply_macos_install(
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|status| status.success());
-    if reload || !unchanged || !loaded {
-        let _ = std::process::Command::new("launchctl")
-            .args(["bootout", &domain])
-            .arg(&plan.plist_path)
-            .status();
-        let _ = std::process::Command::new("launchctl")
+    let output = if loaded && unchanged && !reload {
+        // Without -k this starts a stopped job but never replaces a live one.
+        std::process::Command::new("launchctl")
+            .arg("kickstart")
+            .arg(format!("{domain}/{}", plan.label))
+            .output()?
+    } else {
+        if loaded {
+            let _ = std::process::Command::new("launchctl")
+                .args(["bootout", &domain])
+                .arg(&plan.plist_path)
+                .output();
+        }
+        std::process::Command::new("launchctl")
             .args(["bootstrap", &domain])
             .arg(&plan.plist_path)
-            .status();
-    }
+            .output()?
+    };
+    anyhow::ensure!(
+        output.status.success(),
+        "Could not start the login service: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
 
     Ok(())
 }
@@ -1215,11 +1228,22 @@ fn remove_generated_applet(path: &Path) -> anyhow::Result<()> {
     std::fs::remove_dir_all(path).with_context(|| format!("removing {}", path.display()))
 }
 
+#[cfg(any(windows, test))]
+pub(super) fn windows_start_command(exe: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(exe);
+    command
+        .args(WINDOWS_START_ARGS)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null());
+    command
+}
+
 #[cfg(windows)]
 fn apply_windows_install(plan: &WindowsServicePlan) -> anyhow::Result<()> {
     for cmd in windows_reg_add_commands(plan) {
         let status = std::process::Command::new(&cmd[0])
             .args(&cmd[1..])
+            .stdout(std::process::Stdio::null())
             .status()
             .with_context(|| format!("failed to execute {}", cmd.join(" ")))?;
         anyhow::ensure!(status.success(), "command failed: {}", cmd.join(" "));
@@ -1357,6 +1381,22 @@ mod tests {
         assert_eq!(commands.len(), 4);
         assert_eq!(commands[0][0], "reg");
         assert_eq!(commands[0][1], "add");
+        let start = windows_start_command(&bin);
+        assert_eq!(start.get_program(), bin.as_os_str());
+        assert!(
+            start
+                .get_args()
+                .eq(["gateway", "--daemon", "--gateway-persist"])
+        );
+        let args = start
+            .get_args()
+            .map(|s| s.to_str().unwrap())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            plan.entries[3].value_data,
+            format!("\"{}\" {args}", bin.display())
+        );
     }
 
     #[test]

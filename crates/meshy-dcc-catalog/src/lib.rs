@@ -337,15 +337,16 @@ pub struct CatalogHostInstall {
     /// expose it as `{package_dir}`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub extract: bool,
-    /// Commands that install the package, run in order after `uninstall`.
+    /// Commands that install or replace the package, run in order.
     #[serde(default)]
     pub steps: Vec<Vec<String>>,
     /// Commands run only for `install --project`, after `steps`, to set up
     /// one project (for hosts whose plugins live in the project).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_steps: Vec<Vec<String>>,
-    /// Commands that remove a previous install. Install runs them first and
-    /// ignores their exit status, so a reinstall starts clean.
+    /// Native host commands remove the previous extension before installing
+    /// an archive. Extracted installers manage replacement themselves.
+    /// In both cases the first command supplies rollback for a completed step.
     #[serde(default)]
     pub uninstall: Vec<Vec<String>>,
     /// start-instance argv template written to the launch plan.

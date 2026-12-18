@@ -5,8 +5,8 @@
 ; %LOCALAPPDATA%\Programs\Meshy DCC, links the legacy meshy-dcc-server.exe
 ; name to the CLI, runs `meshy-dcc service install` (the meshy-dcc://
 ; link handler and the startup entry, both through the launcher so no console
-; window opens), adds the folder to the user PATH, adds a Start menu shortcut
-; and an Add/Remove Programs entry, and starts the gateway. The uninstaller
+; window opens, and immediate startup), adds the folder to the user PATH,
+; a Start menu shortcut and an Add/Remove Programs entry. The uninstaller
 ; reverses each step and keeps the user's data in ~\.meshy-dcc.
 
 Unicode true
@@ -161,9 +161,6 @@ Section "Install"
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
 
-  ; Start the gateway now (persistent, as the startup entry starts it), so a
-  ; Send To from the browser works right away.
-  Exec '"$INSTDIR\meshy-dcc-launcher.exe" gateway --daemon --gateway-persist'
 SectionEnd
 
 Section "Uninstall"

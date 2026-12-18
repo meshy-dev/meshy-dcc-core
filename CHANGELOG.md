@@ -3,6 +3,18 @@
 Meshy DCC Core release notes. Crates, the Python wheel and the product share
 one version line.
 
+## 0.4.1 (unreleased)
+
+### Fixed
+
+- Meshy DCC starts the background service during installation so Send To
+  works without signing out and back in. Both install scripts explain how
+  to sign in to Meshy and send a model.
+- Connectors with their own installer now check app compatibility before
+  replacing an existing installation.
+- Connectors without job storage support warn and continue when
+  `MESHY_DCC_JOB_STORAGE_PATH` is set globally.
+
 ## 0.4.0 (2026-12-15)
 
 ### Added

@@ -166,7 +166,10 @@ class TestMayaInstallPlan:
 
     def test_install_plan_has_maya_entry(self) -> None:
         """meshy-dcc install --dcc-type maya must produce a valid InstallPlan."""
-        result = self._run_install("--dcc-type", "maya")
+        # Supply a stand-in host for the plan only, even on machines without Maya.
+        result = self._run_install(
+            "--dcc-type", "maya", "--catalog", str(REPO_ROOT / "meshy-dcc-catalog.yml"), "--dcc-path", sys.executable
+        )
         assert result.returncode == 0, f"CLI returned {result.returncode}: {result.stderr[:500]}"
 
         plan = json.loads(result.stdout)
@@ -179,7 +182,11 @@ class TestMayaInstallPlan:
         assert len(steps) >= 1, f"Expected at least 1 step, got: {len(steps)}"
 
         step_names = [s.get("name", "") for s in steps]
-        assert step_names == ["install-pip", "register-dcc", "verify"]
+        assert step_names == ["install-host-package", "write-launch-plan", "register-dcc", "verify"]
+        host = steps[0]["action"]
+        assert host["extract_to"]
+        assert host["steps"][0][1] == "install"
+        assert host["uninstall"][0][1] == "uninstall"
 
     def test_install_plan_accepts_version_filter(self) -> None:
         """Install plan with --version must not error."""

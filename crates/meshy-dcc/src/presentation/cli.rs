@@ -1412,7 +1412,26 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             ))
             .await?
         }
-        Command::Service { action } => Box::pin(super::service_cmd::run(action, &base_url)).await?,
+        Command::Service { action } => {
+            let value = Box::pin(super::service_cmd::run(action, &base_url)).await?;
+            let startup_failed = matches!(
+                value["gateway_restart"]["status"].as_str(),
+                Some("failed" | "unknown")
+            );
+            if writer.format() == OutputFormat::Human
+                && let Some(summary) = super::service_cmd::install_summary(&value)
+            {
+                println!("{summary}");
+                if startup_failed {
+                    std::process::exit(exit_code.as_i32());
+                }
+                return Ok(());
+            }
+            if startup_failed {
+                explicit_exit_code = Some(exit_code.as_i32());
+            }
+            value
+        }
         Command::HandleUrl {
             uri,
             yes,
