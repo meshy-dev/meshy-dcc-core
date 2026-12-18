@@ -1,6 +1,6 @@
 /// Queries and mutations behind the user-facing pages.
 
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { API_BASE, AdminApiError, adminJsonResponse, apiJson } from '../../admin-ui-core';
 import type { AgentsPayload, ConnectorsPayload, InstallReport, ReportResult, SkillLibrary, SkillReloadResult, UpdateCheck } from './model';
@@ -53,12 +53,13 @@ export function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-export function useConnectorsQuery(enabled = true) {
+export function useConnectorsQuery(enabled = true, refreshOnMount = false) {
   return useQuery({
     queryKey: keys.connectors,
     queryFn: () => apiJson<ConnectorsPayload>('/connectors'),
     enabled,
     staleTime: 60_000,
+    refetchOnMount: refreshOnMount ? 'always' : true,
   });
 }
 
@@ -71,9 +72,14 @@ export function useAgentsQuery(enabled = true) {
   });
 }
 
+export function useInstallingConnector() {
+  return useIsMutating({ mutationKey: keys.connectors }) > 0;
+}
+
 export function useInstallConnector() {
   const client = useQueryClient();
   return useMutation({
+    mutationKey: keys.connectors,
     mutationFn: (body: { dcc_type: string; project?: string; dcc_path?: string }) =>
       postJson<InstallReport>('/connectors/install', body, INSTALL_TIMEOUT_MS),
     onSettled: () => client.invalidateQueries({ queryKey: keys.connectors }),
