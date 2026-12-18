@@ -1115,6 +1115,43 @@ def test_powershell_multicall_installs_a_server_hard_link(
     assert server.samefile(cli)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows locks mapped executables")
+def test_powershell_can_replace_both_names_of_a_running_binary(tmp_path: Path) -> None:
+    install_dir = tmp_path / "install"
+    install_dir.mkdir()
+    cli = install_dir / "meshy-dcc.exe"
+    server = install_dir / "meshy-dcc-server.exe"
+    shutil.copyfile(Path(os.environ["SYSTEMROOT"]) / "System32" / "ping.exe", cli)
+    server.hardlink_to(cli)
+    binary = b"verified replacement"
+    manifest = _manifest(platform="windows-x86_64", binary=binary)
+    manifest.pop("meshy-dcc-server")
+    with subprocess.Popen([cli, "-n", "60", "127.0.0.1"], stdout=subprocess.DEVNULL) as old:
+        try:
+            result = _run_ps_installer(tmp_path, manifest, binary)
+            assert result.returncode == 0, result.stderr
+            assert old.poll() is None
+            assert cli.read_bytes() == binary
+            assert server.samefile(cli)
+        finally:
+            old.terminate()
+
+
+def test_powershell_restores_server_if_cli_replacement_fails(tmp_path: Path) -> None:
+    install_dir = tmp_path / "install"
+    cli = install_dir / "meshy-dcc.exe"
+    cli.mkdir(parents=True)
+    server = install_dir / "meshy-dcc-server.exe"
+    server.write_bytes(b"old-server")
+    binary = b"verified replacement"
+    manifest = _manifest(platform="windows-x86_64", binary=binary)
+    manifest.pop("meshy-dcc-server")
+    result = _run_ps_installer(tmp_path, manifest, binary)
+    assert result.returncode != 0
+    assert server.read_bytes() == b"old-server"
+    assert set(install_dir.iterdir()) == {server, cli}
+
+
 def test_powershell_failed_link_preserves_both_binaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     install_dir = tmp_path / "install"
     install_dir.mkdir()

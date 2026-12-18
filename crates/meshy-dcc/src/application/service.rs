@@ -1201,6 +1201,24 @@ fn apply_macos_install(
 }
 
 #[cfg(target_os = "macos")]
+pub(super) fn restart_launch_agent() -> anyhow::Result<()> {
+    let uid = unsafe { libc::getuid() };
+    let output = std::process::Command::new("launchctl")
+        .args([
+            "kickstart",
+            "-k",
+            &format!("gui/{uid}/{MACOS_LAUNCH_AGENT_LABEL}"),
+        ])
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "Could not restart the login service: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 fn apply_macos_uninstall(plan: &MacOsServicePlan) -> anyhow::Result<()> {
     let uid = unsafe { libc::getuid() };
     let domain = format!("gui/{uid}");

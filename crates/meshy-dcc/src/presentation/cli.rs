@@ -78,6 +78,24 @@ fn default_base_url(gateway_port: Option<&str>) -> String {
             |port| format!("http://127.0.0.1:{port}"),
         )
 }
+
+fn command_endpoint(
+    command: &Command,
+    target: &gateway_profile::GatewayTarget,
+    base_url: Option<&str>,
+    default_endpoint: &str,
+) -> Endpoint {
+    // Login services run locally even when DCC calls use a remote profile.
+    if matches!(command, Command::Service { .. }) {
+        return Endpoint::new(default_endpoint);
+    }
+    target.endpoint_or_default(
+        base_url
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(default_endpoint),
+    )
+}
+
 const DEFAULT_CALL_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_WAIT_READY_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_START_INSTANCE_TIMEOUT_SECS: u64 = 300;
@@ -484,11 +502,11 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
     let gateway_target = profile_store.resolve(gateway.as_deref(), base_url.as_deref())?;
     let default_endpoint =
         default_base_url(std::env::var("MESHY_DCC_GATEWAY_PORT").ok().as_deref());
-    let endpoint = gateway_target.endpoint_or_default(
-        base_url
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or(&default_endpoint),
+    let endpoint = command_endpoint(
+        &command,
+        &gateway_target,
+        base_url.as_deref(),
+        &default_endpoint,
     );
     let base_url = endpoint.base_url.clone();
     // A registry the command names wins, so it runs even when the default
