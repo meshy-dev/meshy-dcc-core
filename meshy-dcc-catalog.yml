@@ -226,7 +226,7 @@ entries:
     dcc: ["roblox"]
     url: "https://www.meshy.ai"
     tags: ["adapter", "meshy", "roblox"]
-    version: "0.1.5"
+    version: "0.1.6"
     min_core_version: "0.4.0"
     maintainer: "Meshy"
     policy:
@@ -238,16 +238,16 @@ entries:
       type: host-package
       platforms:
         macos-arm64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/roblox/v0-1-5/meshy-dcc-roblox-macos-arm64.zip"
-          sha256: "02c38bd1b24d955dc12eb08f743f8055d24d8b75c80fb8851fb9a7ffb5c056e2"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/roblox/v0-1-5/meshy-dcc-roblox-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/roblox-v0.1.5/meshy-dcc-roblox-macos-arm64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/roblox/v0-1-6/meshy-dcc-roblox-macos-arm64.zip"
+          sha256: "6ed7b1302337a1ae3f8ef0447a4e2ae5ca54b40ac7430279f18613ced46fa65d"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/roblox/v0-1-6/meshy-dcc-roblox-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/roblox-v0.1.6/meshy-dcc-roblox-macos-arm64.zip"]
           dcc_paths:
             - "/Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio"
             - "~/Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio"
         windows-x86_64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/roblox/v0-1-5/meshy-dcc-roblox-windows-x64.zip"
-          sha256: "11243f528dbc9c81ed13c4ecc21c4b4b9f956fca2fdc8c594bd7fcfd4b8af1e2"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/roblox/v0-1-5/meshy-dcc-roblox-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/roblox-v0.1.5/meshy-dcc-roblox-windows-x64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/roblox/v0-1-6/meshy-dcc-roblox-windows-x64.zip"
+          sha256: "43cac242c6a3c94c8779d2e60001b9e65142180086e9834c1c3c7c1c72a6aa47"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/roblox/v0-1-6/meshy-dcc-roblox-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/roblox-v0.1.6/meshy-dcc-roblox-windows-x64.zip"]
           dcc_paths:
             - "%LOCALAPPDATA%/Roblox/Versions/*/RobloxStudioBeta.exe"
             - "~/AppData/Local/Roblox/Versions/*/RobloxStudioBeta.exe"
