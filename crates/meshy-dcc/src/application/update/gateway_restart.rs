@@ -99,11 +99,14 @@ pub async fn restart_local_gateway_with(
     if persist {
         start.gateway_idle_timeout_secs = 0;
     }
-    let restart = gateway_ctrl::run_gateway_daemon(GatewayDaemonRequest::Restart {
-        start,
-        stop_timeout_secs: STOP_TIMEOUT_SECS,
-    })
-    .await;
+    let restart = gateway_ctrl::run_gateway_daemon(restart_request(start, persist))
+        .await
+        .map(drop);
+    #[cfg(target_os = "macos")]
+    let restart = match restart {
+        Ok(()) if persist => restart_launch_agent(&host, port).await,
+        outcome => outcome,
+    };
     let after = admin_health(&host, port)
         .await
         .map(|health| Running::from_health(&health));
@@ -114,6 +117,37 @@ pub async fn restart_local_gateway_with(
         persist,
         restart.err(),
     )
+}
+
+fn restart_request(
+    start: GatewayDaemonStartRequest,
+    service_install: bool,
+) -> GatewayDaemonRequest {
+    // Retain the normal ownership checks before stopping the old process.
+    // Only launchd should start the replacement for a registered Mac service.
+    if cfg!(target_os = "macos") && service_install {
+        return GatewayDaemonRequest::Stop(gateway_ctrl::GatewayDaemonStopRequest {
+            host: start.host,
+            port: start.port,
+            registry_dir: start.registry_dir,
+            wait_timeout_secs: STOP_TIMEOUT_SECS,
+        });
+    }
+    GatewayDaemonRequest::Restart {
+        start,
+        stop_timeout_secs: STOP_TIMEOUT_SECS,
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn restart_launch_agent(host: &str, port: u16) -> anyhow::Result<()> {
+    crate::application::service::restart_launch_agent()?;
+    meshy_dcc_gateway_ensure::wait_gateway_ready(
+        host,
+        port,
+        Duration::from_secs(START_TIMEOUT_SECS),
+    )
+    .await
 }
 
 /// Registration starts the macOS LaunchAgent. Windows only records a Run
@@ -296,6 +330,19 @@ mod tests {
             "version": version,
             "service": {"started_by": started_by, "persist": false, "idle_timeout_secs": 30},
         }))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn service_upgrade_leaves_the_replacement_to_launchd() {
+        let start = start_request("127.0.0.1", 19884, &running("0.3.0", "gateway"));
+        assert!(matches!(
+            restart_request(start.clone(), false),
+            GatewayDaemonRequest::Restart { .. }
+        ));
+        assert!(
+            matches!(restart_request(start, true), GatewayDaemonRequest::Stop(stop) if stop.port == 19884)
+        );
     }
 
     #[cfg(target_os = "macos")]

@@ -167,14 +167,32 @@ function Get-VerifiedBinaries([string] $source) {
     return $manifestVersion
 }
 
-function Install-VerifiedBinary([string] $binary) {
-    $target = Join-Path $InstallDir "$binary.exe"
-    if (Test-Path -LiteralPath $target) {
-        # PowerShell coerces $null to an empty backup path for File.Replace.
-        [System.IO.File]::Replace($downloads[$binary], $target, [NullString]::Value)
-    } else {
-        [System.IO.File]::Move($downloads[$binary], $target)
+$backups = @{}
+function Install-VerifiedBinaries([string[]] $names) {
+    # Windows can rename a running image even when it cannot replace it.
+    # Move both names aside before putting either new executable in place.
+    $saved = @{}
+    $placed = @()
+    try {
+        foreach ($binary in $names) {
+            $target = Join-Path $InstallDir "$binary.exe"
+            if (Test-Path -LiteralPath $target) {
+                $backup = $downloads[$binary] + ".old"
+                [System.IO.File]::Move($target, $backup)
+                $saved[$target] = $backup
+            }
+        }
+        foreach ($binary in $names) {
+            $target = Join-Path $InstallDir "$binary.exe"
+            [System.IO.File]::Move($downloads[$binary], $target)
+            $placed += $target
+        }
+    } catch {
+        foreach ($target in $placed) { [System.IO.File]::Delete($target) }
+        foreach ($target in $saved.Keys) { [System.IO.File]::Move($saved[$target], $target) }
+        throw
     }
+    foreach ($target in $saved.Keys) { $backups[$target] = $saved[$target] }
 }
 
 try {
@@ -204,12 +222,11 @@ try {
             throw "Cannot create the meshy-dcc-server.exe hard link in $InstallDir. $($_.Exception.Message)"
         }
     }
-    Install-VerifiedBinary "meshy-dcc-server"
-    Install-VerifiedBinary "meshy-dcc"
+    Install-VerifiedBinaries @("meshy-dcc-server", "meshy-dcc")
     # Before `service install`, which registers the launcher when it is there.
     if ($fetched -contains "meshy-dcc-launcher") {
         try {
-            Install-VerifiedBinary "meshy-dcc-launcher"
+            Install-VerifiedBinaries @("meshy-dcc-launcher")
         } catch {
             Write-Warning "Could not replace meshy-dcc-launcher.exe (in use?); links keep the previous one."
         }
@@ -246,6 +263,11 @@ if ($skipService) {
     if ($svc.ExitCode -ne 0) {
         Write-Warning "Could not finish background service setup. Run: meshy-dcc service install"
     }
+}
+
+# A version upgrade releases the old image when service setup restarts it.
+foreach ($backup in $backups.Values) {
+    Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
 }
 
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
