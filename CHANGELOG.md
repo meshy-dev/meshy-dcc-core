@@ -3,6 +3,20 @@
 Meshy DCC Core release notes. Crates, the Python wheel and the product share
 one version line.
 
+## 0.4.1 (unreleased)
+
+### Fixed
+
+- Overview checks installed connectors alongside Core and offers updates
+  for each outdated connector or project. The connector list uses running
+  versions and checks the Blender extension on disk.
+
+### Added
+
+- Meshy DCC prompts when Send To needs a connector update and reminds you
+  to restart the app. Connector links highlight the requested app and
+  open its project field when needed.
+
 ## 0.4.0 (2026-12-15)
 
 ### Added

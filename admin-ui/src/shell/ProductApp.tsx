@@ -16,6 +16,8 @@ import {
   useAgentsQuery,
   useConnectorsQuery,
 } from '../features/product';
+import { useImportTargets } from '../features/product/api';
+import { UpgradeBanner } from '../features/product/ConnectorUpdates';
 import { useStatsQuery } from '../hooks/queries';
 import type { SupportedLocale } from '../i18n';
 import type { ThemeMode } from '../theme';
@@ -59,11 +61,15 @@ export function ProductApp({
   onRecheckWorkers,
   t,
 }: ProductAppProps) {
-  const connectorsQuery = useConnectorsQuery(activePanel === 'home' || activePanel === 'connectors');
+  const targets = useImportTargets(localPage && connectedRows.length > 0 && health?.service?.cloud_enabled !== false);
+  const liveTargets = connectedRows.length && !targets.isError ? targets.data?.instances : undefined;
+  const needsUpgrade = liveTargets?.some((row) => row.unsupported_reason === 'adapter_upgrade_required');
+  const connectorsQuery = useConnectorsQuery(activePanel === 'home' || activePanel === 'connectors' || needsUpgrade === true);
   const agentsQuery = useAgentsQuery(activePanel === 'home' || activePanel === 'agents');
   const allTimeStatsQuery = useStatsQuery(activePanel === 'home', 'all');
 
-  const connectorList = useMemo(() => connectorViews(connectorsQuery.data), [connectorsQuery.data]);
+  const connectorList = useMemo(() => connectorViews(connectorsQuery.data, liveTargets ?? connectedRows),
+    [connectorsQuery.data, liveTargets, connectedRows]);
   const agentList = useMemo(() => agentEntries(agentsQuery.data), [agentsQuery.data]);
   const homeData = useMemo(() => ({
     health,
@@ -107,6 +113,8 @@ export function ProductApp({
         cloudQueriesEnabled={cloudQueriesEnabled}
         onNavigate={onNavigate}
       />
+      {activePanel !== 'connectors' && connectorList.filter((view) => view.upgradeRequired || view.restartRequired)
+        .map((view) => <UpgradeBanner key={view.dccType} view={view} local={localPage} t={t} />)}
       <PanelBoundary key={activePanel} message={(message) => t('common.status.panelError', { message })}>
         {activePanel === 'home' && (
           <HomePanel t={t} data={homeData} onNavigate={onNavigate} onRecheck={onRecheckWorkers} />
@@ -120,7 +128,7 @@ export function ProductApp({
             onNavigate={onNavigate}
           />
         )}
-        {activePanel === 'connectors' && <ConnectorsPanel t={t} local={localPage} />}
+        {activePanel === 'connectors' && <ConnectorsPanel t={t} local={localPage} views={connectorList} />}
         {activePanel === 'skills' && <SkillsPanel t={t} local={localPage} rows={connectedRows} />}
         {activePanel === 'agents' && <AgentsPanel t={t} local={localPage} />}
         {activePanel === 'settings' && (

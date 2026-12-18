@@ -4,6 +4,8 @@
 //! offloading synchronous catalog parsing, filesystem discovery, and blocking
 //! installation work onto `tokio::task::spawn_blocking`.
 
+mod inventory;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -116,8 +118,10 @@ pub async fn list_dcc_types(
         } else {
             let mut output = serde_json::to_value(service.dcc_types(catalog_ref)?)
                 .context("failed to serialize dcc-types output")?;
-            output["installed"] = serde_json::to_value(receipt::list())
-                .context("failed to serialize installed receipts")?;
+            output["disk_versions"] = inventory::disk_versions();
+            output["installed"] =
+                serde_json::to_value(inventory::present_receipts(receipt::list()))
+                    .context("failed to serialize installed receipts")?;
             output
         };
         output["catalog"] = serde_json::to_value(service.catalog_provenance(catalog_ref))
