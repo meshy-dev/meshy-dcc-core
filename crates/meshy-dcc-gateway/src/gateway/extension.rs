@@ -144,9 +144,9 @@ pub fn management_page_url(listener: std::net::SocketAddr, admin_path: &str) -> 
             std::net::IpAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
         });
     }
-    // The page answers at the path itself; the path with a trailing `/` is
-    // not routed.
-    format!("http://{addr}{}", admin_path.trim_end_matches('/'))
+    // The page is nested at the path as configured, so its index answers
+    // there exactly.
+    format!("http://{addr}{admin_path}")
 }
 
 fn registry() -> &'static parking_lot::RwLock<Vec<Arc<dyn LoopbackExtension>>> {
@@ -231,7 +231,7 @@ mod management_page_tests {
         );
         assert_eq!(
             url("127.0.0.1:19765", "/admin/"),
-            "http://127.0.0.1:19765/admin"
+            "http://127.0.0.1:19765/admin/"
         );
         assert_eq!(url("127.0.0.1:4100", "/ops"), "http://127.0.0.1:4100/ops");
         assert_eq!(
