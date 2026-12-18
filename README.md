@@ -71,8 +71,8 @@ In mainland China, use `cdn.meshy.cn` in place of `cdn.meshy.ai`.
 Both install scripts also run `meshy-dcc service install`, which registers two
 things for your user account:
 
-- the gateway as a sign-in item, so it starts when you sign in and keeps
-  running (a LaunchAgent, `ai.meshy.dcc.gateway`, on macOS; a `Run` entry,
+- the gateway as a sign-in item. It starts immediately and at each sign-in
+  (a LaunchAgent, `ai.meshy.dcc.gateway`, on macOS; a `Run` entry,
   `MeshyDccGateway`, on Windows);
 - the handler for `meshy-dcc://` links (a small `Meshy DCC.app` in
   `~/Applications` on macOS; per-user registry entries on Windows).

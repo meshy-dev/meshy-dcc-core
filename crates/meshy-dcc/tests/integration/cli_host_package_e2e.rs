@@ -99,7 +99,7 @@ fn package(temp: &TempDir) -> Vec<u8> {
 }
 
 #[test]
-fn host_package_runs_uninstall_then_install_and_writes_launch_plan() {
+fn native_host_removes_before_install_and_writes_launch_plan() {
     let temp = TempDir::new().unwrap();
     let bytes = package(&temp);
     let url = serve(bytes.clone());

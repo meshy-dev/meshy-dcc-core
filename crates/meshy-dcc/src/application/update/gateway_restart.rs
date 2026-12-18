@@ -35,7 +35,9 @@ impl Running {
         Self {
             version: health["version"].as_str().map(str::to_owned),
             started_by: service["started_by"].as_str().map(str::to_owned),
-            persist: service["persist"].as_bool().unwrap_or(false),
+            // A daemon restart can also disable the idle timer with zero.
+            persist: service["persist"].as_bool().unwrap_or(false)
+                || service["idle_timeout_secs"].as_u64() == Some(0),
             idle_timeout_secs: service["idle_timeout_secs"]
                 .as_u64()
                 .unwrap_or(meshy_dcc_gateway_ensure::idle_timeout::SERVER_DEFAULT),
@@ -76,6 +78,12 @@ pub async fn restart_local_gateway_with(
                 "The gateway did not report its version; run `meshy-dcc gateway restart`.",
             );
         }
+        None if persist => {
+            return match start_service(&host, port, target_version).await {
+                Ok(version) => json!({"status":"started","new_version":version}),
+                Err(error) => json!({"status":"failed","message":format!("{error:#}")}),
+            };
+        }
         None => {
             return json!({
                 "status": "not_running",
@@ -91,11 +99,14 @@ pub async fn restart_local_gateway_with(
     if persist {
         start.gateway_idle_timeout_secs = 0;
     }
-    let restart = gateway_ctrl::run_gateway_daemon(GatewayDaemonRequest::Restart {
-        start,
-        stop_timeout_secs: STOP_TIMEOUT_SECS,
-    })
-    .await;
+    let restart = gateway_ctrl::run_gateway_daemon(restart_request(start, persist))
+        .await
+        .map(drop);
+    #[cfg(target_os = "macos")]
+    let restart = match restart {
+        Ok(()) if persist => restart_launch_agent(&host, port).await,
+        outcome => outcome,
+    };
     let after = admin_health(&host, port)
         .await
         .map(|health| Running::from_health(&health));
@@ -106,6 +117,92 @@ pub async fn restart_local_gateway_with(
         persist,
         restart.err(),
     )
+}
+
+fn restart_request(
+    start: GatewayDaemonStartRequest,
+    service_install: bool,
+) -> GatewayDaemonRequest {
+    // Retain the normal ownership checks before stopping the old process.
+    // Only launchd should start the replacement for a registered Mac service.
+    if cfg!(target_os = "macos") && service_install {
+        return GatewayDaemonRequest::Stop(gateway_ctrl::GatewayDaemonStopRequest {
+            host: start.host,
+            port: start.port,
+            registry_dir: start.registry_dir,
+            wait_timeout_secs: STOP_TIMEOUT_SECS,
+        });
+    }
+    GatewayDaemonRequest::Restart {
+        start,
+        stop_timeout_secs: STOP_TIMEOUT_SECS,
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn restart_launch_agent(host: &str, port: u16) -> anyhow::Result<()> {
+    crate::application::service::restart_launch_agent()?;
+    meshy_dcc_gateway_ensure::wait_gateway_ready(
+        host,
+        port,
+        Duration::from_secs(START_TIMEOUT_SECS),
+    )
+    .await
+}
+
+#[cfg(any(windows, test))]
+fn run_service_launcher(command: &mut std::process::Command) -> anyhow::Result<()> {
+    // The launcher logs the detached process ID to stderr even on success.
+    let output = command.output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        let status = output.status;
+        if detail.is_empty() {
+            anyhow::bail!("Background service startup failed ({status}).");
+        }
+        anyhow::bail!("Background service startup failed ({status}): {detail}");
+    }
+    Ok(())
+}
+
+/// Registration starts the macOS LaunchAgent. Windows only records a Run
+/// entry, so run the same command now. Wait for the service on both systems.
+async fn start_service(
+    host: &str,
+    port: u16,
+    target: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    #[cfg(windows)]
+    let _lock = {
+        let registry = crate::application::gateway_ensure::default_registry_dir()?;
+        std::fs::create_dir_all(&registry)?;
+        match meshy_dcc_gateway_ensure::acquire_launch_lock(&registry.join("gateway-launch.lock")) {
+            Ok(lock) => {
+                if !meshy_dcc_gateway_ensure::gateway_health_ok(host, port).await {
+                    let mut command = crate::application::service::windows_start_command(
+                        &std::env::current_exe()?,
+                    );
+                    command.env("MESHY_DCC_GATEWAY_PORT", port.to_string());
+                    run_service_launcher(&mut command)?;
+                }
+                Some(lock)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let timeout = Duration::from_secs(meshy_dcc_gateway_ensure::resolve_ensure_timeout_secs(0));
+    meshy_dcc_gateway_ensure::wait_gateway_ready(host, port, timeout).await?;
+    let health = admin_health(host, port)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("Could not verify the background service."))?;
+    let running = Running::from_health(&health);
+    anyhow::ensure!(
+        running.persist && target.is_none_or(|target| running.version.as_deref() == Some(target)),
+        "Could not verify the installed background service. Run `meshy-dcc gateway status` to check."
+    );
+    Ok(running.version)
 }
 
 /// Why this gateway must not, or need not, be restarted.
@@ -129,6 +226,15 @@ fn refuse(before: &Running, target_version: Option<&str>, persist: bool) -> Opti
             "old_version": before.version,
             "new_version": before.version,
         }));
+    }
+    // A manual LAN binding is not permission to expose a port at every
+    // login. Leave that process serving its clients while launchd waits.
+    #[cfg(target_os = "macos")]
+    if persist && before.network_listener.is_some() {
+        return Some(skipped(
+            "network_listener",
+            "Kept the existing network listener running. Restart it with your network settings to use the installed service version.",
+        ));
     }
     None
 }
@@ -240,11 +346,103 @@ fn skipped(reason: &str, message: &str) -> Value {
 mod tests {
     use super::*;
 
+    #[test]
+    fn service_launcher_only_reports_stderr_on_failure() {
+        use std::process::Command;
+
+        // Run in a child so the test observes inherited stderr as PowerShell would.
+        if std::env::var_os("TEST_SERVICE_LAUNCHER").is_some() {
+            let launch = |code: u8| {
+                #[cfg(windows)]
+                let mut command = Command::new("cmd.exe");
+                #[cfg(windows)]
+                command.args([
+                    "/d",
+                    "/c",
+                    &format!("echo diagnostic 1>&2 & exit /b {code}"),
+                ]);
+                #[cfg(not(windows))]
+                let mut command = Command::new("sh");
+                #[cfg(not(windows))]
+                command.args(["-c", &format!("echo diagnostic >&2; exit {code}")]);
+                run_service_launcher(&mut command)
+            };
+            launch(0).unwrap();
+            let message = launch(17).unwrap_err().to_string();
+            assert!(
+                message.contains("17") && message.contains("diagnostic"),
+                "{message}"
+            );
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .arg("service_launcher_only_reports_stderr_on_failure")
+            .env("TEST_SERVICE_LAUNCHER", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     fn running(version: &str, started_by: &str) -> Running {
         Running::from_health(&json!({
             "version": version,
             "service": {"started_by": started_by, "persist": false, "idle_timeout_secs": 30},
         }))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn service_upgrade_leaves_the_replacement_to_launchd() {
+        let start = start_request("127.0.0.1", 19884, &running("0.3.0", "gateway"));
+        assert!(matches!(
+            restart_request(start.clone(), false),
+            GatewayDaemonRequest::Restart { .. }
+        ));
+        assert!(
+            matches!(restart_request(start, true), GatewayDaemonRequest::Stop(stop) if stop.port == 19884)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn service_install_waits_for_the_launch_agent_but_update_does_not_start_one() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            // Both calls initially find the port unready on admin and health.
+            for (index, mut socket) in listener.incoming().flatten().enumerate() {
+                let mut request = [0; 2048];
+                let _ = socket.read(&mut request);
+                let status = if index < 4 { "503 Starting" } else { "200 OK" };
+                let body =
+                    r#"{"version":"1.0.0","service":{"started_by":"gateway","persist":true}}"#;
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                if index >= 4 && request.starts_with(b"GET /admin/api/health ") {
+                    break;
+                }
+            }
+        });
+        assert_eq!(
+            restart_local_gateway(&url, Some("1.0.0")).await["status"],
+            "not_running"
+        );
+        let outcome = restart_local_gateway_with(&url, Some("1.0.0"), None, true).await;
+        assert_eq!(outcome["status"], "started", "{outcome}");
+        server.join().unwrap();
     }
 
     #[test]
@@ -265,6 +463,14 @@ mod tests {
     fn service_install_makes_an_idle_stopping_gateway_persistent() {
         let idle_stopping = running("0.2.2", "gateway");
         assert!(refuse(&idle_stopping, Some("0.2.2"), true).is_none());
+        let no_idle_timer = Running::from_health(&json!({
+            "version": "0.2.2",
+            "service": {"started_by": "gateway", "persist": false, "idle_timeout_secs": 0}
+        }));
+        assert_eq!(
+            refuse(&no_idle_timer, Some("0.2.2"), true).unwrap()["status"],
+            "not_needed"
+        );
         let mut persistent = running("0.2.2", "gateway");
         persistent.persist = true;
         assert_eq!(
@@ -336,5 +542,16 @@ mod tests {
             (request.remote_host.as_str(), request.remote_port),
             ("0.0.0.0", 19766)
         );
+        assert!(refuse(&before, Some("0.2.2"), false).is_none());
+        #[cfg(target_os = "macos")]
+        {
+            let outcome = refuse(&before, Some("0.2.2"), true).unwrap();
+            assert_eq!(outcome["status"], "skipped");
+            assert_eq!(outcome["reason"], "network_listener");
+            assert_eq!(
+                refuse(&before, Some("0.2.1"), true).unwrap()["status"],
+                "not_needed"
+            );
+        }
     }
 }

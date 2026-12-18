@@ -970,10 +970,14 @@ fn execute_host_package(
         package: &package,
     };
 
-    // A failed uninstall only means nothing was installed yet.
-    for argv in uninstall {
-        if let Ok(mut command) = values.command(argv) {
-            let _ = command.stderr(Stdio::null()).status();
+    // Native extension managers need a clean install of the archive. An
+    // extracted installer owns replacement and checks host compatibility
+    // first. Its removal command is only for rollback after success.
+    if targets.extract_to.is_none() {
+        for argv in uninstall {
+            if let Ok(mut command) = values.command(argv) {
+                let _ = command.stderr(Stdio::null()).status();
+            }
         }
     }
     for argv in steps.iter().chain(project_steps) {
@@ -1658,6 +1662,67 @@ mod tests {
             let _ = socket.write_all(&body);
         });
         url
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejected_host_downgrade_preserves_connector_and_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        let host_version = root.path().join("version");
+        let connector = root.path().join("bootstrap.py");
+        let receipt = root.path().join("receipt.json");
+        let package = root.path().join("package");
+        let bytes = zip_of(|zip| {
+            use std::io::Write as _;
+            zip.start_file(
+                "installer",
+                zip::write::SimpleFileOptions::default().unix_permissions(0o755),
+            )
+            .unwrap();
+            zip.write_all(
+                br#"#!/bin/sh
+if [ "$1" = uninstall ]; then rm -f "$3" "$4"; exit; fi
+[ "$(cat "$2")" -ge 2025 ] || { echo "unsupported version" >&2; exit 1; }
+echo bootstrap > "$3" && echo '{}' > "$4"
+"#,
+            )
+            .unwrap();
+        });
+        let command = |action: &str| {
+            vec![
+                "{package_dir}/installer".into(),
+                action.into(),
+                "{dcc_path}".into(),
+                connector.display().to_string(),
+                receipt.display().to_string(),
+            ]
+        };
+        let install = || {
+            execute_host_package(
+                &serve_once(bytes.clone()),
+                &[],
+                &sha256_of(&bytes),
+                HostTargets {
+                    dcc_path: Some(&host_version),
+                    extract_to: Some(&package),
+                    project: None,
+                },
+                &[command("uninstall")],
+                &[command("install")],
+                &[],
+            )
+        };
+        fs::write(&host_version, "2025").unwrap();
+        assert!(matches!(
+            install().unwrap(),
+            Some(StepRollback::Command { .. })
+        ));
+        fs::write(&host_version, "2023").unwrap();
+        assert!(
+            matches!(install(), Err(InstallError::StepFailed { message, .. }) if message.contains("unsupported version"))
+        );
+        assert_eq!(fs::read_to_string(connector).unwrap(), "bootstrap\n");
+        assert_eq!(fs::read_to_string(receipt).unwrap(), "{}\n");
     }
 
     fn assert_nothing_escaped(root: &Path, outside: &Path, dest: &Path) {

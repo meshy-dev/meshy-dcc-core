@@ -24,6 +24,15 @@ one version line.
 - Overview checks installed connectors alongside Core and offers updates
   for each outdated connector or project. The connector list uses running
   versions and checks the Blender extension on disk.
+- Meshy DCC starts the background service during installation so Send To
+  works without signing out and back in. Both install scripts explain how
+  to sign in to Meshy and send a model. Successful setup on Windows no
+  longer prints a startup log or a false warning in PowerShell 5.1.
+  The installer also verifies downloads when `Get-FileHash` is unavailable.
+- Connectors with their own installer now check app compatibility before
+  replacing an existing installation.
+- Connectors without job storage support warn and continue when
+  `MESHY_DCC_JOB_STORAGE_PATH` is set globally.
 
 ## 0.4.0 (2026-12-15)
 
