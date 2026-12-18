@@ -45,9 +45,10 @@ pub struct GatewayInfo {
     pub persistent: bool,
     /// Whether this is the standalone gateway rather than one hosted by a DCC.
     pub standalone: bool,
-    /// The management page on the loopback listener (what `meshy-dcc ui`
-    /// opens, e.g. `http://127.0.0.1:19765/admin`); `None` when this gateway
-    /// serves no management page.
+    /// The management page on the loopback listener, at the gateway's admin
+    /// path (with the default path, what `meshy-dcc ui` opens:
+    /// `http://127.0.0.1:19765/admin`); `None` when this gateway serves no
+    /// management page.
     pub management_page_url: Option<String>,
 }
 

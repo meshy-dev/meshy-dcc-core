@@ -31,18 +31,20 @@ pub const WEBAPP_PROTOCOL_VERSION: u32 = 3;
 pub struct StatusResponse {
     pub protocol_version: u32,
     pub core_version: String,
-    /// The local management page, the page `meshy-dcc ui` opens (for
-    /// example `http://127.0.0.1:19765/admin`); left out when the gateway
-    /// serves none.
+    /// The local management page on the gateway's loopback listener (with
+    /// the default admin path, the page `meshy-dcc ui` opens:
+    /// `http://127.0.0.1:19765/admin`); left out when the gateway serves
+    /// none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ui_url: Option<String>,
     /// The credential file holds a Meshy sign-in (an expired access token
     /// counts); never `MESHY_API_KEY`.
     pub account_connected: bool,
     /// Whether that sign-in can import now: `signed_out`, `signed_in`, or
-    /// `reauth_required` when the user has to sign in again (Meshy refused
-    /// the refresh token, the last refresh failed, or the access token
-    /// expired with no refresh token). Never `MESHY_API_KEY`.
+    /// `reauth_required` when the user has to sign in again: Meshy refused
+    /// the refresh token, or the access token is due for renewal and cannot
+    /// be renewed (the last refresh failed, or there is no refresh token).
+    /// Never `MESHY_API_KEY`.
     pub account_state: AccountState,
     pub dccs: Vec<DccStatus>,
 }

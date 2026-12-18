@@ -90,13 +90,14 @@ describe('cloudSessionUsable', () => {
     expect(cloudSessionUsable({ signed_in: true, expired: true, has_refresh_token: false })).toBe(false);
   });
 
-  it('asks for sign-in again after a failed renewal', () => {
+  it('asks for sign-in again once an expired session failed to renew', () => {
     expect(
       cloudSessionUsable({ signed_in: true, expired: true, has_refresh_token: true, refresh_failed: true }),
     ).toBe(false);
+    // The access token still has time left: calls go on with it.
     expect(
       cloudSessionUsable({ signed_in: true, expired: false, has_refresh_token: true, refresh_failed: true }),
-    ).toBe(false);
+    ).toBe(true);
   });
 });
 

@@ -14,10 +14,11 @@ one version line.
 
 ### Fixed
 
-- A Meshy sign-in whose token could not be renewed no longer looks usable.
-  After a failed renewal, or once the access token expires with nothing to
-  renew it, the website and the management page ask you to sign in again.
-  The next successful renewal or sign-in clears this.
+- A Meshy sign-in whose token cannot be renewed no longer looks usable.
+  When the access token is due and the last renewal failed, or there is
+  nothing to renew it with, the website, the connection page and the
+  management page ask you to sign in again. The next successful renewal or
+  sign-in clears this.
 
 ## 0.4.0 (2026-12-15)
 

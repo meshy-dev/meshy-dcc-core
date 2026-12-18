@@ -1232,8 +1232,8 @@ pub(crate) async fn start_gateway_tasks(
     let (gw_router, extension_state) = (build_gateway_router(gw_state.clone()), gw_state);
 
     let actual = listener.local_addr()?;
-    // The management page as `meshy-dcc ui` opens it, for the extensions to
-    // point the user at; none without one.
+    // The management page, for the extensions to point the user at; none
+    // without one.
     #[cfg(feature = "admin")]
     let management_page_url = extension_state
         .debug_routes_enabled

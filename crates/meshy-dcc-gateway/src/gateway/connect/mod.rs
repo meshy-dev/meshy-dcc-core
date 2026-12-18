@@ -159,7 +159,8 @@ fn connect_page(
     region: Region,
     not_cancelled: bool,
 ) -> Response {
-    let account = state.account.view();
+    // The website sends the user here to sign in again when it is told so.
+    let account = state.account.usable_view();
     let waiting = state.imports.awaiting_account();
     html(
         status,

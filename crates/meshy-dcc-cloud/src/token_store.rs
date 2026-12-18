@@ -269,14 +269,17 @@ impl StoredCredentials {
     }
 
     /// Whether the user has to sign in again before these credentials can
-    /// make a call, as far as the file tells at `now_secs`: the last refresh
-    /// failed, or the access token has expired and there is no refresh
-    /// token to renew it. No network: a refresh that would fail now but was
-    /// never tried does not count.
+    /// make a call, as far as the file tells at `now_secs`: the access token
+    /// expires within the refresh window (when a call would renew it first)
+    /// and cannot be renewed, because the last refresh failed or there is
+    /// no refresh token. No network: a refresh that would fail now but was
+    /// never tried does not count, and a refresh that failed while the
+    /// access token still has time left (after a refused call) counts only
+    /// once the token is due.
     #[must_use]
     pub fn needs_sign_in(&self, now_secs: u64) -> bool {
-        self.refresh_failed_at.is_some()
-            || (now_secs >= self.expires_at && !self.has_refresh_token())
+        self.is_expiring_within(REFRESH_WINDOW_SECS, now_secs)
+            && (self.refresh_failed_at.is_some() || !self.has_refresh_token())
     }
 }
 
@@ -375,8 +378,9 @@ pub struct AuthStatus {
     /// has to sign in again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reauth_required: bool,
-    /// Signed in, but the last attempt to refresh the tokens failed: calls
-    /// fail until a refresh succeeds or the user signs in again.
+    /// Signed in, but the last attempt to refresh the tokens failed. Once
+    /// the access token is due, calls fail until a refresh succeeds or the
+    /// user signs in again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refresh_failed: bool,
 }
@@ -949,40 +953,43 @@ mod tests {
     }
 
     /// When stored credentials need a new sign-in before they can make a
-    /// call: the last refresh failed, or the access token expired with no
-    /// refresh token. An expired token that can still be refreshed does not.
+    /// call: the access token is due (expired, or within the refresh window
+    /// a call renews it in) and cannot be renewed, because the last refresh
+    /// failed or there is no refresh token. A due token that can still be
+    /// refreshed does not, nor does a token with time left.
     #[test]
     fn credentials_need_a_sign_in_once_they_cannot_be_renewed() {
         let now = 1_000_000;
-        let live = StoredCredentials {
-            expires_at: now + 3600,
+        let due_at = [now - 3600, now, now + REFRESH_WINDOW_SECS];
+        let live_at = [now + REFRESH_WINDOW_SECS + 1, now + 3600];
+        let with = |expires_at: u64, refresh_token: Option<&str>, failed: bool| StoredCredentials {
+            expires_at,
+            refresh_token: refresh_token.map(str::to_string),
+            refresh_failed_at: failed.then_some(now - 5),
             ..sample_credentials()
         };
-        assert!(!live.needs_sign_in(now));
 
-        let expired = StoredCredentials {
-            expires_at: now,
-            ..live.clone()
-        };
-        assert!(!expired.needs_sign_in(now), "a refresh token renews it");
-
-        for refresh_token in [None, Some(String::new()), Some("  ".to_string())] {
-            let unrenewable = StoredCredentials {
-                refresh_token: refresh_token.clone(),
-                ..expired.clone()
-            };
-            assert!(!unrenewable.has_refresh_token());
-            assert!(unrenewable.needs_sign_in(now), "{refresh_token:?}");
-            // Not yet expired: still usable.
-            assert!(!unrenewable.needs_sign_in(now - 1));
+        for expires_at in due_at {
+            assert!(!with(expires_at, Some("refresh"), false).needs_sign_in(now));
+            assert!(with(expires_at, Some("refresh"), true).needs_sign_in(now));
+            for refresh_token in [None, Some(""), Some("  ")] {
+                let unrenewable = with(expires_at, refresh_token, false);
+                assert!(!unrenewable.has_refresh_token());
+                assert!(unrenewable.needs_sign_in(now), "{refresh_token:?}");
+            }
         }
-
-        for creds in [live, expired] {
-            let failed = StoredCredentials {
-                refresh_failed_at: Some(now - 5),
-                ..creds
-            };
-            assert!(failed.needs_sign_in(now));
+        for expires_at in live_at {
+            for (refresh_token, failed) in [
+                (Some("refresh"), false),
+                (Some("refresh"), true),
+                (None, false),
+                (None, true),
+            ] {
+                assert!(
+                    !with(expires_at, refresh_token, failed).needs_sign_in(now),
+                    "{expires_at} {refresh_token:?} {failed}"
+                );
+            }
         }
     }
 

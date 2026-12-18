@@ -214,12 +214,13 @@ async fn handle_status(State(state): State<StatusState>) -> Response {
     if let Some(installable) = &state.installable {
         targets.install_commands.clone_from(installable);
     }
+    let account = state.account.sign_in_states();
     let payload = StatusResponse {
         protocol_version: WEBAPP_PROTOCOL_VERSION,
         core_version: state.core_version.clone(),
         ui_url: state.ui_url.clone(),
-        account_connected: state.account.view().state == AccountState::SignedIn,
-        account_state: state.account.usable_state(),
+        account_connected: account.stored == AccountState::SignedIn,
+        account_state: account.usable,
         dccs: dcc_statuses(state.import_enabled, &targets),
     };
     (StatusCode::OK, Json(payload)).into_response()

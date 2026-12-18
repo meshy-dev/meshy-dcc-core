@@ -1036,6 +1036,15 @@ async fn account_connected_reads_the_credential_file() {
         })
         .unwrap();
     assert_eq!(connected().await, (json!(true), json!("reauth_required")));
+    // A refresh failed while the access token still has time left: calls
+    // go on with it.
+    store
+        .save(&meshy_dcc_cloud::StoredCredentials {
+            refresh_failed_at: Some(2),
+            ..live.clone()
+        })
+        .unwrap();
+    assert_eq!(connected().await, (json!(true), json!("signed_in")));
     // Expired with nothing to renew it.
     store
         .save(&meshy_dcc_cloud::StoredCredentials {
