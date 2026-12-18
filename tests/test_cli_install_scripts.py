@@ -178,7 +178,9 @@ def _powershell() -> str:
     return executable
 
 
-def _run_ps_installer(tmp_path: Path, manifest: dict, binary: bytes) -> subprocess.CompletedProcess[str]:
+def _run_ps_installer(
+    tmp_path: Path, manifest: dict, binary: bytes, *, service_shell: str | None = None
+) -> subprocess.CompletedProcess[str]:
     manifest_path = tmp_path / "manifest.json"
     binary_path = tmp_path / "cli.exe"
     request_log = tmp_path / "requests.log"
@@ -186,6 +188,8 @@ def _run_ps_installer(tmp_path: Path, manifest: dict, binary: bytes) -> subproce
     wrapper = tmp_path / "invoke-installer.ps1"
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     binary_path.write_bytes(binary)
+    if service_shell and os.name != "nt":
+        binary_path.chmod(0o755)
     wrapper.write_text(
         """$ErrorActionPreference = "Stop"
 $originalUserPath = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -200,11 +204,9 @@ function Invoke-WebRequest {
         throw "Unexpected URL: $Uri"
     }
 }
-function Start-Process {
-    param([string] $FilePath, [object[]] $ArgumentList, [switch] $Wait, [switch] $PassThru, [switch] $NoNewWindow)
-    $proc = [pscustomobject]@{ ExitCode = 0 }
-    $proc | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {}
-    $proc
+if ($env:MESHY_DCC_NO_SERVICE -eq "1") {
+    # File replacement tests install inert bytes, so skip agent setup too.
+    function Start-Process { [pscustomobject]@{ ExitCode = 0 } }
 }
 if ($env:TEST_NO_HARD_LINKS -eq "1") {
     function New-Item {
@@ -232,10 +234,12 @@ try {
             "FIXTURE_MANIFEST": str(manifest_path),
             "FIXTURE_BINARY": str(binary_path),
             "REQUEST_LOG": str(request_log),
+            "MESHY_DCC_NO_SERVICE": "0" if service_shell else "1",
+            "ARG_LOG": str(tmp_path / "args.log"),
         }
     )
     return subprocess.run(
-        [_powershell(), "-NoLogo", "-NoProfile", "-File", str(wrapper)],
+        [service_shell or _powershell(), "-NoLogo", "-NoProfile", "-File", str(wrapper)],
         capture_output=True,
         env=env,
         text=True,
@@ -282,9 +286,60 @@ def test_installers_do_not_recommend_remote_pipe_execution() -> None:
 
 def test_powershell_waits_only_for_the_service_installer() -> None:
     source = PS_INSTALLER.read_text(encoding="utf-8")
-    service = source.split("$svc = Start-Process", 1)[1].split("if ($svc.ExitCode", 1)[0]
+    service = source.split("if ($skipService)", 1)[1].split("if ($svc.ExitCode", 1)[0]
     assert "-Wait" not in service
+    assert "Start-Process" not in service
+    assert "[System.Diagnostics.Process]::Start(" in service
     assert "$svc.WaitForExit()" in service
+
+
+@pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"] if os.name == "nt" else ["pwsh"])
+@pytest.mark.parametrize("exit_code", [0, 17])
+def test_powershell_service_exit_code(tmp_path: Path, shell: str, exit_code: int) -> None:
+    executable = shutil.which(shell)
+    if not executable:
+        pytest.skip("PowerShell is unavailable")
+    if os.name == "nt":
+        # Windows PowerShell can compile a standalone .NET Framework console app.
+        compiler = shutil.which("powershell.exe")
+        if not compiler:
+            pytest.skip("PowerShell is unavailable")
+        build = tmp_path / "build.ps1"
+        build.write_text(
+            """$ErrorActionPreference = "Stop"
+if ($PSVersionTable.PSVersion.ToString(2) -ne "5.1") { throw "Expected Windows PowerShell 5.1" }
+Add-Type -OutputAssembly stub.exe -OutputType ConsoleApplication -TypeDefinition @'
+using System;
+using System.IO;
+public class Stub {
+    public static int Main(string[] args) {
+        File.AppendAllText(Environment.GetEnvironmentVariable("ARG_LOG"), string.Join(" ", args) + Environment.NewLine);
+        return args[2] == "service" ? SERVICE_EXIT : 0;
+    }
+}
+'@""".replace("SERVICE_EXIT", str(exit_code)),
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [compiler, "-NoProfile", "-File", str(build)],
+            cwd=tmp_path,
+            env=_isolated_env(tmp_path),
+            check=True,
+            timeout=30,
+        )
+        binary = (tmp_path / "stub.exe").read_bytes()
+    else:
+        binary = f'#!/bin/sh\necho "$*" >> "$ARG_LOG"\nif [ "$3" = service ]; then exit {exit_code}; fi\n'.encode()
+    result = _run_ps_installer(
+        tmp_path, _manifest(platform="windows-x86_64", binary=binary), binary, service_shell=executable
+    )
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "args.log").read_text().splitlines() == [
+        "--output human agent-skill --execute",
+        "--output human service install",
+    ]
+    assert ("Could not finish background service setup" in result.stdout) == (exit_code != 0)
+    assert SEND_TO_HINT in result.stdout
 
 
 def test_install_docs_pipe_only_official_installers_and_never_bypass_policy() -> None:
