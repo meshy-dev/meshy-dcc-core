@@ -237,12 +237,14 @@ $skipService = $NoService.IsPresent -or ($env:MESHY_DCC_NO_SERVICE -in @("1", "t
 if ($skipService) {
     Write-Host "Skipping background service and meshy-dcc:// registration (-NoService / MESHY_DCC_NO_SERVICE=1)."
 } else {
-    Write-Host "Registering the background gateway service and meshy-dcc:// URL handler:"
+    # Wait only for the CLI. Waiting for the whole process tree would
+    # include the persistent background service it starts.
     $svc = Start-Process -FilePath $cli -ArgumentList @(
         "--output", "human", "service", "install"
-    ) -Wait -PassThru -NoNewWindow
+    ) -PassThru -NoNewWindow
+    $svc.WaitForExit()
     if ($svc.ExitCode -ne 0) {
-        Write-Warning "Could not register the background service automatically; run: meshy-dcc service install"
+        Write-Warning "Could not finish background service setup. Run: meshy-dcc service install"
     }
 }
 
@@ -258,3 +260,4 @@ if ($pathParts -notcontains $InstallDir) {
 }
 Write-Host ""
 Write-Host "Next: run 'meshy-dcc ui' in a new terminal to pick the apps to connect."
+Write-Host "Sign in to your Meshy account in the dashboard, then open a model on meshy.ai and click Send to."

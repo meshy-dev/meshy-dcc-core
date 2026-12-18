@@ -130,10 +130,6 @@ class JobPersistenceManager:
         # than passing them to ``Path``; real configured values remain strict
         # strings/path-like objects and are never rewritten.
         explicit_path = self._coerce_configured_path(configured_path)
-        if explicit_path is None:
-            explicit_path = os.environ.get(ENV_JOB_STORAGE_PATH)
-        has_explicit_path = explicit_path is not None
-        configured_db_path = str(Path(explicit_path).expanduser()) if explicit_path else None
         try:
             core = importlib.import_module("meshy_dcc_core._core")
             feature_enabled = getattr(core, "job_persistence_feature_enabled", lambda: False)()
@@ -145,17 +141,18 @@ class JobPersistenceManager:
         except Exception:
             feature_enabled = False
         if not feature_enabled:
-            self._state = "unavailable" if has_explicit_path else "disabled"
+            # A global default can reach connectors without SQLite. Leave it
+            # out of the native config too, or server startup will reject it.
+            self._state = "unavailable" if explicit_path else "disabled"
             self._last_error_kind = "feature_disabled"
-            if has_explicit_path:
-                config.job_storage_path = configured_db_path
             logger.warning(
                 "[%s] job-persist-sqlite feature is unavailable; persistence remains %s",
                 self._dcc_name,
-                "unavailable" if has_explicit_path else "disabled",
+                self._state,
             )
             return
-        db_path = configured_db_path or self._resolve_db_path()
+        path = explicit_path or os.environ.get(ENV_JOB_STORAGE_PATH)
+        db_path = str(Path(path).expanduser()) if path else self._resolve_db_path()
         if db_path is None:
             self._state = "unavailable"
             self._last_error_kind = "path"

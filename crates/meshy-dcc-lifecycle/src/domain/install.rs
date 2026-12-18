@@ -170,7 +170,7 @@ pub enum InstallStepAction {
         /// catalog asks for extraction.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         extract_to: Option<PathBuf>,
-        /// argv templates run first, exit status ignored, so a reinstall starts clean.
+        /// Removal commands for native archive replacement or step rollback.
         uninstall: Vec<Vec<String>>,
         /// argv templates that install `{package}`, run in order.
         steps: Vec<Vec<String>>,

@@ -250,6 +250,47 @@ class TestJobPersistenceDefaults:
         assert manager.last_error_kind == "feature_disabled"
         config.job_storage_path = None
 
+    def test_featureless_server_ignores_global_job_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from types import SimpleNamespace
+
+        from meshy_dcc_core.constants import ENV_JOB_STORAGE_PATH
+
+        db = tmp_path / "jobs.sqlite3"
+        monkeypatch.setenv(ENV_JOB_STORAGE_PATH, str(db))
+        stub, skills = _make_stub_class(tmp_path)
+        with (
+            patch("meshy_dcc_core.server_base.create_adapter_server", return_value=MagicMock()),
+            patch("meshy_dcc_core.server_base.DccServerBase._init_file_logging", return_value=str(tmp_path)),
+            patch("meshy_dcc_core._server.observability.importlib") as imports,
+        ):
+            imports.import_module.return_value = SimpleNamespace(job_persistence_feature_enabled=lambda: False)
+            server = stub(_options("maya", skills, port=0))
+        assert server._config.job_storage_path is None
+        assert not db.exists()
+        assert "job-persist-sqlite feature is unavailable" in caplog.text
+
+    def test_supported_build_still_probes_global_job_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+
+        from meshy_dcc_core._server.observability import JobPersistenceManager
+        from meshy_dcc_core.constants import ENV_JOB_STORAGE_PATH
+
+        db = str(tmp_path / "jobs.sqlite3")
+        monkeypatch.setenv(ENV_JOB_STORAGE_PATH, db)
+        manager = JobPersistenceManager("maya", log_dir=str(tmp_path))
+        config = SimpleNamespace(job_storage_path=None)
+        with patch("meshy_dcc_core._server.observability.importlib") as imports:
+            imports.import_module.return_value = SimpleNamespace(job_persistence_feature_enabled=lambda: True)
+            with patch.object(manager, "_probe_storage") as probe:
+                manager.init(config)
+        probe.assert_called_once_with(db)
+        assert manager.state == "healthy"
+        assert config.job_storage_path == db
+
     def test_explicit_path_on_featureless_build_is_unavailable(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

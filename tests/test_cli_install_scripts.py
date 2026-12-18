@@ -17,6 +17,7 @@ PS_INSTALLER = ROOT / "scripts" / "install-cli.ps1"
 OFFICIAL_RELEASE = "https://cdn.meshy.ai/meshy-dcc-core"
 GITHUB_RELEASES = "https://github.com/meshy-dev/meshy-dcc-core/releases"
 INSTALL_DOCS = (ROOT / "README.md",)
+SEND_TO_HINT = "Sign in to your Meshy account in the dashboard, then open a model on meshy.ai and click Send to."
 
 
 def _shell() -> str:
@@ -201,7 +202,9 @@ function Invoke-WebRequest {
 }
 function Start-Process {
     param([string] $FilePath, [object[]] $ArgumentList, [switch] $Wait, [switch] $PassThru, [switch] $NoNewWindow)
-    [pscustomobject]@{ ExitCode = 0 }
+    $proc = [pscustomobject]@{ ExitCode = 0 }
+    $proc | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {}
+    $proc
 }
 if ($env:TEST_NO_HARD_LINKS -eq "1") {
     function New-Item {
@@ -275,6 +278,13 @@ def test_installers_do_not_recommend_remote_pipe_execution() -> None:
     )
     for path in (SH_INSTALLER, PS_INSTALLER):
         assert forbidden.search(path.read_text(encoding="utf-8")) is None, path
+
+
+def test_powershell_waits_only_for_the_service_installer() -> None:
+    source = PS_INSTALLER.read_text(encoding="utf-8")
+    service = source.split("$svc = Start-Process", 1)[1].split("if ($svc.ExitCode", 1)[0]
+    assert "-Wait" not in service
+    assert "$svc.WaitForExit()" in service
 
 
 def test_install_docs_pipe_only_official_installers_and_never_bypass_policy() -> None:
@@ -425,7 +435,7 @@ def test_sh_default_install_writes_the_same_profile_block_as_before(
     lines = result.stdout.splitlines()
     assert f"Added {home}/.local/bin to PATH in {home}/{profile}." in lines
     assert "Open a new terminal to run meshy-dcc by name." in lines
-    assert lines[-1] == f"Next: run '{home}/.local/bin/meshy-dcc ui' to pick the apps to connect."
+    assert lines[-2] == f"Next: run '{home}/.local/bin/meshy-dcc ui' to pick the apps to connect."
 
 
 @pytest.mark.parametrize(("shell", "profile"), SH_SHELLS)
@@ -462,7 +472,7 @@ def test_sh_resolves_a_relative_install_dir_from_the_working_folder(
     installed = _shell_path(work / folder)
     assert (work / folder / "meshy-dcc").read_bytes() == SH_BINARY
     assert _home_files(tmp_path) == {".zshrc": _path_block(installed)}
-    assert result.stdout.splitlines()[-1] == f"Next: run '{installed}/meshy-dcc ui' to pick the apps to connect."
+    assert result.stdout.splitlines()[-2] == f"Next: run '{installed}/meshy-dcc ui' to pick the apps to connect."
 
 
 @NEEDS_SYMLINKS
@@ -564,7 +574,7 @@ def test_sh_install_dir_with_a_trailing_slash_matches_the_folder_on_path(tmp_pat
 
     assert result.returncode == 0, result.stderr
     assert _home_files(tmp_path) == {}
-    assert result.stdout.splitlines()[-1] == "Next: run 'meshy-dcc ui' to pick the apps to connect."
+    assert result.stdout.splitlines()[-2] == "Next: run 'meshy-dcc ui' to pick the apps to connect."
 
 
 @pytest.mark.parametrize(("given", "earlier"), [("{dir}/", "{dir}"), ("{dir}/", "{dir}/"), ("{dir}", "{dir}/")])
@@ -589,7 +599,7 @@ def test_sh_a_path_entry_with_a_trailing_slash_counts_as_on_path(tmp_path: Path)
 
     assert result.returncode == 0, result.stderr
     assert _home_files(tmp_path) == {}
-    assert result.stdout.splitlines()[-1] == "Next: run 'meshy-dcc ui' to pick the apps to connect."
+    assert result.stdout.splitlines()[-2] == "Next: run 'meshy-dcc ui' to pick the apps to connect."
 
 
 @pytest.mark.parametrize(
@@ -627,7 +637,11 @@ def test_sh_next_step_names_meshy_dcc_alone_only_when_that_runs_the_new_install(
 
     assert result.returncode == 0, result.stderr
     shown = "meshy-dcc" if by_name else f"{installed}/meshy-dcc"
-    assert result.stdout.splitlines()[-2:] == ["", f"Next: run '{shown} ui' to pick the apps to connect."]
+    assert result.stdout.splitlines()[-3:] == [
+        "",
+        f"Next: run '{shown} ui' to pick the apps to connect.",
+        SEND_TO_HINT,
+    ]
     # Only the message changes: the profile line is added when the folder isn't on PATH.
     on_path = any("{dir}" in entry for entry in entries)
     assert _home_files(tmp_path) == ({} if on_path else {".zshrc": _path_block(installed)})
@@ -650,7 +664,7 @@ def test_sh_next_step_names_meshy_dcc_alone_when_a_symlink_on_path_leads_to_the_
     result = _install_sh(tmp_path, shell="/bin/zsh", path_prefix=f"{on_path}/")
 
     assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines()[-1] == "Next: run 'meshy-dcc ui' to pick the apps to connect."
+    assert result.stdout.splitlines()[-2] == "Next: run 'meshy-dcc ui' to pick the apps to connect."
 
 
 EARLIER_SPELLINGS = ["//", "/./"]
@@ -684,7 +698,7 @@ def test_sh_rerun_finds_the_folder_as_an_earlier_install_spelled_it(
     assert "Open a new terminal" not in result.stdout
     lines = result.stdout.splitlines()
     if on_path:
-        assert lines[-1] == "Next: run 'meshy-dcc ui' to pick the apps to connect."
+        assert lines[-2] == "Next: run 'meshy-dcc ui' to pick the apps to connect."
     else:
         assert f"{installed} is already added to PATH in {shown_profile}." in lines
 
@@ -729,7 +743,7 @@ def test_sh_quotes_the_install_dir_in_the_path_line(tmp_path: Path, name: str) -
     assert not list(tmp_path.rglob("PWNED"))
     lines = result.stdout.splitlines()
     assert f"Added {_shell_path(installed)} to PATH in {_shell_path(profile)}." in lines
-    assert lines[-1] == f"Next: run '{_shell_path(installed)}/meshy-dcc ui' to pick the apps to connect."
+    assert lines[-2] == f"Next: run '{_shell_path(installed)}/meshy-dcc ui' to pick the apps to connect."
 
 
 @pytest.mark.parametrize("piped_to_bash", [False, True])
@@ -742,7 +756,7 @@ def test_sh_prints_the_path_line_as_is(tmp_path: Path, piped_to_bash: bool) -> N
     lines = result.stdout.splitlines()
     assert f"Add {installed} to PATH to run meshy-dcc from any terminal:" in lines
     assert f'  export PATH="{_quoted(installed)}:$PATH"' in lines
-    assert lines[-1] == f"Next: run '{installed}/meshy-dcc ui' to pick the apps to connect."
+    assert lines[-2] == f"Next: run '{installed}/meshy-dcc ui' to pick the apps to connect."
 
 
 @pytest.mark.parametrize(("value", "work"), UNUSABLE_DIRS)
@@ -986,6 +1000,7 @@ def test_powershell_latest_uses_manifest_pinned_url_and_installs_verified_binary
     )
 
     assert result.returncode == 0, result.stderr
+    assert SEND_TO_HINT in result.stdout
     assert (tmp_path / "install" / "meshy-dcc.exe").read_bytes() == binary
     assert (tmp_path / "install" / "meshy-dcc-server.exe").read_bytes() == binary
     assert not (tmp_path / "install" / "meshy-dcc-server.exe").samefile(tmp_path / "install" / "meshy-dcc.exe")
