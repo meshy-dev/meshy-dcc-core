@@ -330,9 +330,8 @@ case "$NO_SERVICE" in
         echo "Skipping background service and meshy-dcc:// registration (--no-service / MESHY_DCC_NO_SERVICE=1)."
         ;;
     *)
-        echo "Registering the background gateway service and meshy-dcc:// URL handler:"
         "$TARGET" --output human service install \
-            || echo "Could not register the background service automatically; run: meshy-dcc service install" >&2
+            || echo "Could not finish background service setup. Run: meshy-dcc service install" >&2
         ;;
 esac
 
@@ -400,3 +399,4 @@ case "$FOUND" in
 esac
 echo
 printf "Next: run '%s ui' to pick the apps to connect.\n" "$RUN"
+echo "Sign in to your Meshy account in the dashboard, then open a model on meshy.ai and click Send to."

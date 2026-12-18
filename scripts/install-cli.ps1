@@ -94,6 +94,20 @@ function Get-File([string] $uri, [string] $outFile) {
     }
 }
 
+# An intermediate process can pass PowerShell 7 module paths to Windows
+# PowerShell 5.1, leaving Get-FileHash unavailable. Stream the file with .NET.
+function Get-DownloadSha256([string] $file) {
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    $stream = $null
+    try {
+        $stream = (Get-Item -LiteralPath $file -Force).OpenRead()
+        return [System.BitConverter]::ToString($sha256.ComputeHash($stream)).Replace("-", "")
+    } finally {
+        if ($stream) { $stream.Dispose() }
+        $sha256.Dispose()
+    }
+}
+
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 $manifestTmp = Join-Path $InstallDir (".meshy-dcc-manifest-" + [System.Guid]::NewGuid() + ".json")
 $binaries = @("meshy-dcc")
@@ -159,7 +173,7 @@ function Get-VerifiedBinaries([string] $source) {
         }
 
         Get-File (Get-FetchUrl $source $assetUrl) $downloads[$binary]
-        $actualSha256 = (Get-FileHash -LiteralPath $downloads[$binary] -Algorithm SHA256).Hash
+        $actualSha256 = Get-DownloadSha256 $downloads[$binary]
         if ($actualSha256 -ine $expectedSha256) {
             throw "$binary SHA-256 does not match the official release manifest"
         }
@@ -167,13 +181,38 @@ function Get-VerifiedBinaries([string] $source) {
     return $manifestVersion
 }
 
-function Install-VerifiedBinary([string] $binary) {
-    $target = Join-Path $InstallDir "$binary.exe"
-    if (Test-Path -LiteralPath $target) {
-        # PowerShell coerces $null to an empty backup path for File.Replace.
-        [System.IO.File]::Replace($downloads[$binary], $target, [NullString]::Value)
-    } else {
-        [System.IO.File]::Move($downloads[$binary], $target)
+function Install-VerifiedBinaries([string[]] $names) {
+    # Windows can rename a running image even when it cannot replace it.
+    # Move both names aside before putting either new executable in place.
+    $saved = @{}
+    $placed = @()
+    try {
+        foreach ($binary in $names) {
+            $target = Join-Path $InstallDir "$binary.exe"
+            if (Test-Path -LiteralPath $target) {
+                $backup = $downloads[$binary] + ".old"
+                [System.IO.File]::Move($target, $backup)
+                $saved[$target] = $backup
+            }
+        }
+        foreach ($binary in $names) {
+            $target = Join-Path $InstallDir "$binary.exe"
+            [System.IO.File]::Move($downloads[$binary], $target)
+            $placed += $target
+        }
+    } catch {
+        foreach ($target in $placed) { [System.IO.File]::Delete($target) }
+        foreach ($target in $saved.Keys) { [System.IO.File]::Move($saved[$target], $target) }
+        throw
+    }
+    # Only a completed replacement can retire backups. A failed rollback
+    # keeps its .old files out of automatic cleanup.
+    foreach ($backup in $saved.Values) {
+        try {
+            [System.IO.File]::Move($backup, [System.IO.Path]::ChangeExtension($backup, "retired"))
+        } catch {
+            Write-Warning "Could not retire the previous executable at $backup."
+        }
     }
 }
 
@@ -204,12 +243,11 @@ try {
             throw "Cannot create the meshy-dcc-server.exe hard link in $InstallDir. $($_.Exception.Message)"
         }
     }
-    Install-VerifiedBinary "meshy-dcc-server"
-    Install-VerifiedBinary "meshy-dcc"
+    Install-VerifiedBinaries @("meshy-dcc-server", "meshy-dcc")
     # Before `service install`, which registers the launcher when it is there.
     if ($fetched -contains "meshy-dcc-launcher") {
         try {
-            Install-VerifiedBinary "meshy-dcc-launcher"
+            Install-VerifiedBinaries @("meshy-dcc-launcher")
         } catch {
             Write-Warning "Could not replace meshy-dcc-launcher.exe (in use?); links keep the previous one."
         }
@@ -237,12 +275,29 @@ $skipService = $NoService.IsPresent -or ($env:MESHY_DCC_NO_SERVICE -in @("1", "t
 if ($skipService) {
     Write-Host "Skipping background service and meshy-dcc:// registration (-NoService / MESHY_DCC_NO_SERVICE=1)."
 } else {
-    Write-Host "Registering the background gateway service and meshy-dcc:// URL handler:"
-    $svc = Start-Process -FilePath $cli -ArgumentList @(
-        "--output", "human", "service", "install"
-    ) -Wait -PassThru -NoNewWindow
-    if ($svc.ExitCode -ne 0) {
-        Write-Warning "Could not register the background service automatically; run: meshy-dcc service install"
+    # Wait only for the CLI. Waiting for the whole process tree would
+    # include the persistent background service it starts.
+    # Keep the process handle so Windows PowerShell 5.1 can read the exit code.
+    $start = [System.Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $cli
+    $start.Arguments = "--output human service install"
+    $start.UseShellExecute = $false
+    $svc = [System.Diagnostics.Process]::Start($start)
+    try {
+        $svc.WaitForExit()
+        if ($svc.ExitCode -ne 0) {
+            Write-Warning "Could not finish background service setup. Run: meshy-dcc service install"
+        }
+    } finally {
+        $svc.Dispose()
+    }
+}
+
+# A matching service may still hold its image. Retry on subsequent installs.
+$retiredName = '^\.meshy-dcc(?:-server|-launcher)?-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.exe\.retired$'
+foreach ($file in Get-ChildItem -LiteralPath $InstallDir -Filter ".meshy-dcc-*.exe.retired" -File -Force) {
+    if ($file.Name -cmatch $retiredName) {
+        Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -258,3 +313,4 @@ if ($pathParts -notcontains $InstallDir) {
 }
 Write-Host ""
 Write-Host "Next: run 'meshy-dcc ui' in a new terminal to pick the apps to connect."
+Write-Host "Sign in to your Meshy account in the dashboard, then open a model on meshy.ai and click Send to."

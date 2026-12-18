@@ -60,6 +60,23 @@ pub(crate) async fn run(action: ServiceAction, base_url: &str) -> anyhow::Result
     }
 }
 
+/// Keep dry-run plans and status queries detailed.
+pub(crate) fn install_summary(result: &Value) -> Option<String> {
+    if result["status"] != "installed" {
+        return None;
+    }
+    let startup = &result["gateway_restart"];
+    let detail = match startup["status"].as_str() {
+        Some("started" | "restarted" | "not_needed") => "Meshy DCC is running.",
+        _ => startup["message"]
+            .as_str()
+            .unwrap_or("Could not confirm startup. Run `meshy-dcc gateway status` to check."),
+    };
+    Some(format!(
+        "Registered the background service and meshy-dcc:// links. {detail}"
+    ))
+}
+
 /// A standalone gateway of another version (an earlier install's, say) still
 /// holds the port after `service install`; restart it onto what was just
 /// installed, persistent like the service, so links and Send To from the
@@ -82,6 +99,24 @@ async fn restart_onto_this_install(base_url: &str, installed: &Value) -> Value {
         (Some(env!("CARGO_PKG_VERSION")), None)
     };
     crate::application::update::restart_local_gateway_with(base_url, target, server, true).await
+}
+
+#[cfg(all(test, feature = "gateway"))]
+mod install_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn human_install_output_is_short_and_reports_startup_failures() {
+        let mut result = json!({"status":"installed","gateway_restart":{"status":"started"}});
+        let summary = install_summary(&result).unwrap();
+        assert!(summary.contains("running"));
+        assert!(summary.contains("meshy-dcc://"));
+        assert!(!summary.contains('{'));
+        result["gateway_restart"] = json!({"status":"failed","message":"Timed out"});
+        assert!(install_summary(&result).unwrap().contains("Timed out"));
+        assert!(install_summary(&json!({"status":"dry_run"})).is_none());
+    }
 }
 
 #[cfg(all(test, not(feature = "gateway")))]

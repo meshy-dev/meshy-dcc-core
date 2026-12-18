@@ -17,6 +17,7 @@ PS_INSTALLER = ROOT / "scripts" / "install-cli.ps1"
 OFFICIAL_RELEASE = "https://cdn.meshy.ai/meshy-dcc-core"
 GITHUB_RELEASES = "https://github.com/meshy-dev/meshy-dcc-core/releases"
 INSTALL_DOCS = (ROOT / "README.md",)
+SEND_TO_HINT = "Sign in to your Meshy account in the dashboard, then open a model on meshy.ai and click Send to."
 
 
 def _shell() -> str:
@@ -43,7 +44,13 @@ def _isolated_env(tmp_path: Path) -> dict[str, str]:
     # one, and a SHELL whose profile it leaves alone.
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
-    env = {name: value for name, value in os.environ.items() if name != "ZDOTDIR" and not name.startswith("XDG_")}
+    # When pwsh starts Python, its module paths can shadow the modules that
+    # Windows PowerShell 5.1 needs. Let each shell build its own search path.
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name != "ZDOTDIR" and not name.startswith("XDG_") and name.upper() != "PSMODULEPATH"
+    }
     env.update({"HOME": str(home), "USERPROFILE": str(home), "SHELL": "/bin/sh"})
     if os.name == "nt":
         # Windows PowerShell 5.1 takes $HOME from these.
@@ -177,7 +184,9 @@ def _powershell() -> str:
     return executable
 
 
-def _run_ps_installer(tmp_path: Path, manifest: dict, binary: bytes) -> subprocess.CompletedProcess[str]:
+def _run_ps_installer(
+    tmp_path: Path, manifest: dict, binary: bytes, *, service_shell: str | None = None
+) -> subprocess.CompletedProcess[str]:
     manifest_path = tmp_path / "manifest.json"
     binary_path = tmp_path / "cli.exe"
     request_log = tmp_path / "requests.log"
@@ -185,6 +194,8 @@ def _run_ps_installer(tmp_path: Path, manifest: dict, binary: bytes) -> subproce
     wrapper = tmp_path / "invoke-installer.ps1"
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     binary_path.write_bytes(binary)
+    if service_shell and os.name != "nt":
+        binary_path.chmod(0o755)
     wrapper.write_text(
         """$ErrorActionPreference = "Stop"
 $originalUserPath = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -199,9 +210,12 @@ function Invoke-WebRequest {
         throw "Unexpected URL: $Uri"
     }
 }
-function Start-Process {
-    param([string] $FilePath, [object[]] $ArgumentList, [switch] $Wait, [switch] $PassThru, [switch] $NoNewWindow)
-    [pscustomobject]@{ ExitCode = 0 }
+if ($env:MESHY_DCC_NO_SERVICE -eq "1") {
+    # File replacement tests install inert bytes, so skip agent setup too.
+    function Start-Process { [pscustomobject]@{ ExitCode = 0 } }
+}
+if ($env:TEST_NO_FILE_HASH -eq "1") {
+    function Get-FileHash { throw "Get-FileHash unavailable" }
 }
 if ($env:TEST_NO_HARD_LINKS -eq "1") {
     function New-Item {
@@ -229,10 +243,12 @@ try {
             "FIXTURE_MANIFEST": str(manifest_path),
             "FIXTURE_BINARY": str(binary_path),
             "REQUEST_LOG": str(request_log),
+            "MESHY_DCC_NO_SERVICE": "0" if service_shell else "1",
+            "ARG_LOG": str(tmp_path / "args.log"),
         }
     )
     return subprocess.run(
-        [_powershell(), "-NoLogo", "-NoProfile", "-File", str(wrapper)],
+        [service_shell or _powershell(), "-NoLogo", "-NoProfile", "-File", str(wrapper)],
         capture_output=True,
         env=env,
         text=True,
@@ -275,6 +291,87 @@ def test_installers_do_not_recommend_remote_pipe_execution() -> None:
     )
     for path in (SH_INSTALLER, PS_INSTALLER):
         assert forbidden.search(path.read_text(encoding="utf-8")) is None, path
+
+
+def test_powershell_uses_its_own_module_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PSModulePath", "parent-shell-modules")
+    assert "PSMODULEPATH" not in {key.upper() for key in _isolated_env(tmp_path)}
+
+
+@pytest.mark.parametrize("tampered", [False, True])
+def test_powershell_verifies_downloads_without_get_file_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tampered: bool
+) -> None:
+    monkeypatch.setenv("TEST_NO_FILE_HASH", "1")
+    binary = b"verified windows cli"
+    manifest = _manifest(platform="windows-x86_64", binary=binary)
+    result = _run_ps_installer(tmp_path, manifest, b"tampered" if tampered else binary)
+    cli = tmp_path / "install" / "meshy-dcc.exe"
+    if tampered:
+        assert result.returncode != 0
+        assert "SHA-256 does not match" in result.stderr
+        assert not cli.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert cli.read_bytes() == binary
+
+
+def test_powershell_waits_only_for_the_service_installer() -> None:
+    source = PS_INSTALLER.read_text(encoding="utf-8")
+    service = source.split("if ($skipService)", 1)[1].split("if ($svc.ExitCode", 1)[0]
+    assert "-Wait" not in service
+    assert "Start-Process" not in service
+    assert "[System.Diagnostics.Process]::Start(" in service
+    assert "$svc.WaitForExit()" in service
+
+
+@pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"] if os.name == "nt" else ["pwsh"])
+@pytest.mark.parametrize("exit_code", [0, 17])
+def test_powershell_service_exit_code(tmp_path: Path, shell: str, exit_code: int) -> None:
+    executable = shutil.which(shell)
+    if not executable:
+        pytest.skip("PowerShell is unavailable")
+    if os.name == "nt":
+        # Windows PowerShell can compile a standalone .NET Framework console app.
+        compiler = shutil.which("powershell.exe")
+        if not compiler:
+            pytest.skip("PowerShell is unavailable")
+        build = tmp_path / "build.ps1"
+        build.write_text(
+            """$ErrorActionPreference = "Stop"
+if ($PSVersionTable.PSVersion.ToString(2) -ne "5.1") { throw "Expected Windows PowerShell 5.1" }
+Add-Type -OutputAssembly stub.exe -OutputType ConsoleApplication -TypeDefinition @'
+using System;
+using System.IO;
+public class Stub {
+    public static int Main(string[] args) {
+        File.AppendAllText(Environment.GetEnvironmentVariable("ARG_LOG"), string.Join(" ", args) + Environment.NewLine);
+        return args[2] == "service" ? SERVICE_EXIT : 0;
+    }
+}
+'@""".replace("SERVICE_EXIT", str(exit_code)),
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [compiler, "-NoProfile", "-File", str(build)],
+            cwd=tmp_path,
+            env=_isolated_env(tmp_path),
+            check=True,
+            timeout=30,
+        )
+        binary = (tmp_path / "stub.exe").read_bytes()
+    else:
+        binary = f'#!/bin/sh\necho "$*" >> "$ARG_LOG"\nif [ "$3" = service ]; then exit {exit_code}; fi\n'.encode()
+    result = _run_ps_installer(
+        tmp_path, _manifest(platform="windows-x86_64", binary=binary), binary, service_shell=executable
+    )
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "args.log").read_text().splitlines() == [
+        "--output human agent-skill --execute",
+        "--output human service install",
+    ]
+    assert ("Could not finish background service setup" in result.stdout) == (exit_code != 0)
+    assert SEND_TO_HINT in result.stdout
 
 
 def test_install_docs_pipe_only_official_installers_and_never_bypass_policy() -> None:
@@ -425,7 +522,7 @@ def test_sh_default_install_writes_the_same_profile_block_as_before(
     lines = result.stdout.splitlines()
     assert f"Added {home}/.local/bin to PATH in {home}/{profile}." in lines
     assert "Open a new terminal to run meshy-dcc by name." in lines
-    assert lines[-1] == f"Next: run '{home}/.local/bin/meshy-dcc ui' to pick the apps to connect."
+    assert lines[-2] == f"Next: run '{home}/.local/bin/meshy-dcc ui' to pick the apps to connect."
 
 
 @pytest.mark.parametrize(("shell", "profile"), SH_SHELLS)
@@ -462,7 +559,7 @@ def test_sh_resolves_a_relative_install_dir_from_the_working_folder(
     installed = _shell_path(work / folder)
     assert (work / folder / "meshy-dcc").read_bytes() == SH_BINARY
     assert _home_files(tmp_path) == {".zshrc": _path_block(installed)}
-    assert result.stdout.splitlines()[-1] == f"Next: run '{installed}/meshy-dcc ui' to pick the apps to connect."
+    assert result.stdout.splitlines()[-2] == f"Next: run '{installed}/meshy-dcc ui' to pick the apps to connect."
 
 
 @NEEDS_SYMLINKS
@@ -564,7 +661,7 @@ def test_sh_install_dir_with_a_trailing_slash_matches_the_folder_on_path(tmp_pat
 
     assert result.returncode == 0, result.stderr
     assert _home_files(tmp_path) == {}
-    assert result.stdout.splitlines()[-1] == "Next: run 'meshy-dcc ui' to pick the apps to connect."
+    assert result.stdout.splitlines()[-2] == "Next: run 'meshy-dcc ui' to pick the apps to connect."
 
 
 @pytest.mark.parametrize(("given", "earlier"), [("{dir}/", "{dir}"), ("{dir}/", "{dir}/"), ("{dir}", "{dir}/")])
@@ -589,7 +686,7 @@ def test_sh_a_path_entry_with_a_trailing_slash_counts_as_on_path(tmp_path: Path)
 
     assert result.returncode == 0, result.stderr
     assert _home_files(tmp_path) == {}
-    assert result.stdout.splitlines()[-1] == "Next: run 'meshy-dcc ui' to pick the apps to connect."
+    assert result.stdout.splitlines()[-2] == "Next: run 'meshy-dcc ui' to pick the apps to connect."
 
 
 @pytest.mark.parametrize(
@@ -627,7 +724,11 @@ def test_sh_next_step_names_meshy_dcc_alone_only_when_that_runs_the_new_install(
 
     assert result.returncode == 0, result.stderr
     shown = "meshy-dcc" if by_name else f"{installed}/meshy-dcc"
-    assert result.stdout.splitlines()[-2:] == ["", f"Next: run '{shown} ui' to pick the apps to connect."]
+    assert result.stdout.splitlines()[-3:] == [
+        "",
+        f"Next: run '{shown} ui' to pick the apps to connect.",
+        SEND_TO_HINT,
+    ]
     # Only the message changes: the profile line is added when the folder isn't on PATH.
     on_path = any("{dir}" in entry for entry in entries)
     assert _home_files(tmp_path) == ({} if on_path else {".zshrc": _path_block(installed)})
@@ -650,7 +751,7 @@ def test_sh_next_step_names_meshy_dcc_alone_when_a_symlink_on_path_leads_to_the_
     result = _install_sh(tmp_path, shell="/bin/zsh", path_prefix=f"{on_path}/")
 
     assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines()[-1] == "Next: run 'meshy-dcc ui' to pick the apps to connect."
+    assert result.stdout.splitlines()[-2] == "Next: run 'meshy-dcc ui' to pick the apps to connect."
 
 
 EARLIER_SPELLINGS = ["//", "/./"]
@@ -684,7 +785,7 @@ def test_sh_rerun_finds_the_folder_as_an_earlier_install_spelled_it(
     assert "Open a new terminal" not in result.stdout
     lines = result.stdout.splitlines()
     if on_path:
-        assert lines[-1] == "Next: run 'meshy-dcc ui' to pick the apps to connect."
+        assert lines[-2] == "Next: run 'meshy-dcc ui' to pick the apps to connect."
     else:
         assert f"{installed} is already added to PATH in {shown_profile}." in lines
 
@@ -729,7 +830,7 @@ def test_sh_quotes_the_install_dir_in_the_path_line(tmp_path: Path, name: str) -
     assert not list(tmp_path.rglob("PWNED"))
     lines = result.stdout.splitlines()
     assert f"Added {_shell_path(installed)} to PATH in {_shell_path(profile)}." in lines
-    assert lines[-1] == f"Next: run '{_shell_path(installed)}/meshy-dcc ui' to pick the apps to connect."
+    assert lines[-2] == f"Next: run '{_shell_path(installed)}/meshy-dcc ui' to pick the apps to connect."
 
 
 @pytest.mark.parametrize("piped_to_bash", [False, True])
@@ -742,7 +843,7 @@ def test_sh_prints_the_path_line_as_is(tmp_path: Path, piped_to_bash: bool) -> N
     lines = result.stdout.splitlines()
     assert f"Add {installed} to PATH to run meshy-dcc from any terminal:" in lines
     assert f'  export PATH="{_quoted(installed)}:$PATH"' in lines
-    assert lines[-1] == f"Next: run '{installed}/meshy-dcc ui' to pick the apps to connect."
+    assert lines[-2] == f"Next: run '{installed}/meshy-dcc ui' to pick the apps to connect."
 
 
 @pytest.mark.parametrize(("value", "work"), UNUSABLE_DIRS)
@@ -986,6 +1087,7 @@ def test_powershell_latest_uses_manifest_pinned_url_and_installs_verified_binary
     )
 
     assert result.returncode == 0, result.stderr
+    assert SEND_TO_HINT in result.stdout
     assert (tmp_path / "install" / "meshy-dcc.exe").read_bytes() == binary
     assert (tmp_path / "install" / "meshy-dcc-server.exe").read_bytes() == binary
     assert not (tmp_path / "install" / "meshy-dcc-server.exe").samefile(tmp_path / "install" / "meshy-dcc.exe")
@@ -1098,6 +1200,63 @@ def test_powershell_multicall_installs_a_server_hard_link(
     rerun = _run_ps_installer(tmp_path, manifest, binary)
     assert rerun.returncode == 0, rerun.stderr
     assert server.samefile(cli)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows locks mapped executables")
+def test_powershell_can_replace_both_names_of_a_running_binary(tmp_path: Path) -> None:
+    install_dir = tmp_path / "install"
+    install_dir.mkdir()
+    cli = install_dir / "meshy-dcc.exe"
+    server = install_dir / "meshy-dcc-server.exe"
+    shutil.copyfile(Path(os.environ["SYSTEMROOT"]) / "System32" / "ping.exe", cli)
+    server.hardlink_to(cli)
+    binary = b"verified replacement"
+    manifest = _manifest(platform="windows-x86_64", binary=binary)
+    manifest.pop("meshy-dcc-server")
+    with subprocess.Popen([cli, "-n", "60", "127.0.0.1"], stdout=subprocess.DEVNULL) as old:
+        try:
+            result = _run_ps_installer(tmp_path, manifest, binary)
+            assert result.returncode == 0, result.stderr
+            assert old.poll() is None
+            assert cli.read_bytes() == binary
+            assert server.samefile(cli)
+        finally:
+            old.terminate()
+    rerun = _run_ps_installer(tmp_path, manifest, binary)
+    assert rerun.returncode == 0, rerun.stderr
+    assert set(install_dir.iterdir()) == {server, cli}
+
+
+def test_powershell_retries_only_retired_installer_backups(tmp_path: Path) -> None:
+    install_dir = tmp_path / "install"
+    install_dir.mkdir()
+    stem = ".meshy-dcc-12345678-1234-1234-1234-123456789abc.exe"
+    retired = install_dir / (stem + ".retired")
+    rollback = install_dir / (stem + ".old")
+    other = install_dir / ".meshy-dcc-project.exe.retired"
+    for file in (retired, rollback, other):
+        file.write_bytes(b"keep unless retired")
+    binary = b"verified replacement"
+    manifest = _manifest(platform="windows-x86_64", binary=binary)
+    result = _run_ps_installer(tmp_path, manifest, binary)
+    assert result.returncode == 0, result.stderr
+    assert not retired.exists()
+    assert rollback.read_bytes() == other.read_bytes() == b"keep unless retired"
+
+
+def test_powershell_restores_server_if_cli_replacement_fails(tmp_path: Path) -> None:
+    install_dir = tmp_path / "install"
+    cli = install_dir / "meshy-dcc.exe"
+    cli.mkdir(parents=True)
+    server = install_dir / "meshy-dcc-server.exe"
+    server.write_bytes(b"old-server")
+    binary = b"verified replacement"
+    manifest = _manifest(platform="windows-x86_64", binary=binary)
+    manifest.pop("meshy-dcc-server")
+    result = _run_ps_installer(tmp_path, manifest, binary)
+    assert result.returncode != 0
+    assert server.read_bytes() == b"old-server"
+    assert set(install_dir.iterdir()) == {server, cli}
 
 
 def test_powershell_failed_link_preserves_both_binaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

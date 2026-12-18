@@ -340,12 +340,11 @@ jobs:
           uv export --locked --extra test --no-emit-project --no-hashes --python 3.12 -o "$RUNNER_TEMP/test-requirements.txt"
           uv venv .venv --python 3.12
           uv pip install --python .venv/Scripts/python.exe -r "$RUNNER_TEMP/test-requirements.txt"
-      # Run from pwsh, which also runs the PowerShell tests (Windows PowerShell
-      # 5.1 is not covered here); the sh tests find Git's sh.exe themselves.
+      # Log each service exit code under both Windows PowerShell 5.1 and pwsh.
       - name: pytest
         env:
           PYTHONPATH: ${{ github.workspace }}/python
-        run: ./.venv/Scripts/python.exe -m pytest tests/test_cli_install_scripts.py -q --tb=short -rs --junitxml="$env:RUNNER_TEMP/pytest.xml"
+        run: ./.venv/Scripts/python.exe -m pytest tests/test_cli_install_scripts.py -v --tb=short -rs --junitxml="$env:RUNNER_TEMP/pytest.xml"
       # The sh and PowerShell tests both ran: none was skipped for want of its
       # interpreter, and at least one of each passed. Other skips are allowed;
       # pytest -rs lists them.
