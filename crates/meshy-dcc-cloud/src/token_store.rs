@@ -100,6 +100,13 @@ pub struct StoredCredentials {
     /// their next refresh or sign-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in_id: Option<String>,
+    /// When (Unix epoch seconds) the last attempt to refresh these tokens
+    /// failed for a reason other than Meshy refusing the refresh token (that
+    /// stores a [`ReauthMarker`] instead): no answer, an error status, an
+    /// answer that cannot be read. Only a refresh writes it; a successful
+    /// refresh or a new sign-in stores credentials without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_failed_at: Option<u64>,
 }
 
 /// What `auth.json` holds once Meshy refused the refresh token: the user has
@@ -252,6 +259,25 @@ impl StoredCredentials {
     pub fn is_expiring_within(&self, window_secs: u64, now_secs: u64) -> bool {
         now_secs.saturating_add(window_secs) >= self.expires_at
     }
+
+    /// Whether a refresh token is stored (a blank one does not count).
+    #[must_use]
+    pub fn has_refresh_token(&self) -> bool {
+        self.refresh_token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty())
+    }
+
+    /// Whether the user has to sign in again before these credentials can
+    /// make a call, as far as the file tells at `now_secs`: the last refresh
+    /// failed, or the access token has expired and there is no refresh
+    /// token to renew it. No network: a refresh that would fail now but was
+    /// never tried does not count.
+    #[must_use]
+    pub fn needs_sign_in(&self, now_secs: u64) -> bool {
+        self.refresh_failed_at.is_some()
+            || (now_secs >= self.expires_at && !self.has_refresh_token())
+    }
 }
 
 impl fmt::Debug for StoredCredentials {
@@ -277,6 +303,7 @@ impl fmt::Debug for StoredCredentials {
                 "sign_in_id",
                 &self.sign_in_id.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("refresh_failed_at", &self.refresh_failed_at)
             .finish()
     }
 }
@@ -348,6 +375,10 @@ pub struct AuthStatus {
     /// has to sign in again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reauth_required: bool,
+    /// Signed in, but the last attempt to refresh the tokens failed: calls
+    /// fail until a refresh succeeds or the user signs in again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refresh_failed: bool,
 }
 
 /// Guard holding both the in-process async mutex and the cross-process `fs4` file lock.
@@ -473,6 +504,15 @@ impl TokenStore {
         self.write_file(&serde_json::to_vec_pretty(marker)?)
     }
 
+    /// Replace the credentials with `creds`, while holding the refresh lock.
+    pub(crate) fn save_locked(
+        &self,
+        creds: &StoredCredentials,
+        _lock: &RefreshLockGuard,
+    ) -> Result<(), CloudError> {
+        self.save(creds)
+    }
+
     fn write_file(&self, payload: &[u8]) -> Result<(), CloudError> {
         std::fs::create_dir_all(&self.root_dir)?;
         restrict_dir_permissions(&self.root_dir);
@@ -568,6 +608,7 @@ impl TokenStore {
                 generation: None,
                 store_path,
                 reauth_required: false,
+                refresh_failed: false,
             });
         }
 
@@ -575,6 +616,7 @@ impl TokenStore {
             Some(StoredAuth::Credentials(creds)) => {
                 let now = now_unix_secs();
                 let expires_in_secs = (creds.expires_at as i64) - (now as i64);
+                let has_refresh_token = creds.has_refresh_token();
                 Ok(AuthStatus {
                     signed_in: true,
                     source: Some(CredentialSource::OAuthStore),
@@ -584,13 +626,11 @@ impl TokenStore {
                     expires_at: Some(creds.expires_at),
                     expires_in_secs: Some(expires_in_secs),
                     expired: expires_in_secs <= 0,
-                    has_refresh_token: creds
-                        .refresh_token
-                        .as_deref()
-                        .is_some_and(|t| !t.trim().is_empty()),
+                    has_refresh_token,
                     generation: Some(creds.generation),
                     store_path,
                     reauth_required: false,
+                    refresh_failed: creds.refresh_failed_at.is_some(),
                 })
             }
             Some(StoredAuth::ReauthRequired(marker)) => Ok(AuthStatus {
@@ -606,6 +646,7 @@ impl TokenStore {
                 generation: Some(marker.generation),
                 store_path,
                 reauth_required: true,
+                refresh_failed: false,
             }),
             None => Ok(AuthStatus {
                 signed_in: false,
@@ -620,6 +661,7 @@ impl TokenStore {
                 generation: None,
                 store_path,
                 reauth_required: false,
+                refresh_failed: false,
             }),
         }
     }
@@ -692,6 +734,7 @@ mod tests {
             user_id: Some("user-secret-id-4242".to_string()),
             token_endpoint: None,
             sign_in_id: Some("sign-in-1".to_string()),
+            refresh_failed_at: None,
         }
     }
 
@@ -901,6 +944,86 @@ mod tests {
             LocalAccount::SignedIn {
                 region: Region::Global,
                 user_id: None
+            }
+        );
+    }
+
+    /// When stored credentials need a new sign-in before they can make a
+    /// call: the last refresh failed, or the access token expired with no
+    /// refresh token. An expired token that can still be refreshed does not.
+    #[test]
+    fn credentials_need_a_sign_in_once_they_cannot_be_renewed() {
+        let now = 1_000_000;
+        let live = StoredCredentials {
+            expires_at: now + 3600,
+            ..sample_credentials()
+        };
+        assert!(!live.needs_sign_in(now));
+
+        let expired = StoredCredentials {
+            expires_at: now,
+            ..live.clone()
+        };
+        assert!(!expired.needs_sign_in(now), "a refresh token renews it");
+
+        for refresh_token in [None, Some(String::new()), Some("  ".to_string())] {
+            let unrenewable = StoredCredentials {
+                refresh_token: refresh_token.clone(),
+                ..expired.clone()
+            };
+            assert!(!unrenewable.has_refresh_token());
+            assert!(unrenewable.needs_sign_in(now), "{refresh_token:?}");
+            // Not yet expired: still usable.
+            assert!(!unrenewable.needs_sign_in(now - 1));
+        }
+
+        for creds in [live, expired] {
+            let failed = StoredCredentials {
+                refresh_failed_at: Some(now - 5),
+                ..creds
+            };
+            assert!(failed.needs_sign_in(now));
+        }
+    }
+
+    /// The refresh failure is an optional field: files without it load as
+    /// before, and it round-trips without touching the tokens' redaction.
+    #[test]
+    fn a_recorded_refresh_failure_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(dir.path());
+        let creds = sample_credentials();
+        store.save(&creds).unwrap();
+        let raw = std::fs::read_to_string(store.auth_path()).unwrap();
+        assert!(!raw.contains("refresh_failed_at"), "{raw}");
+        let status = store.status(false).unwrap();
+        assert!(status.signed_in && !status.refresh_failed);
+        let status_json = serde_json::to_string(&status).unwrap();
+        assert!(!status_json.contains("refresh_failed"), "{status_json}");
+
+        let failed = StoredCredentials {
+            refresh_failed_at: Some(1_700_000_000),
+            ..creds
+        };
+        store.save(&failed).unwrap();
+        assert_eq!(store.load_credentials().unwrap(), Some(failed.clone()));
+        let status = store.status(false).unwrap();
+        assert!(status.signed_in && status.refresh_failed && !status.reauth_required);
+        let status_json = serde_json::to_string(&status).unwrap();
+        assert!(
+            status_json.contains("\"refresh_failed\":true"),
+            "{status_json}"
+        );
+        assert!(!status_json.contains("msy_secret"), "{status_json}");
+        let debug = format!("{failed:?}");
+        assert!(debug.contains("refresh_failed_at"));
+        assert!(!debug.contains("msy_secret"), "{debug}");
+        // Still the same sign-in, as far as the file tells.
+        assert_eq!(
+            store.local_account(),
+            LocalAccount::SignedIn {
+                region: Region::Global,
+                user_id: Some("user-secret-id-4242".to_string()),
             }
         );
     }

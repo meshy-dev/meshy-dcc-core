@@ -89,6 +89,15 @@ describe('cloudSessionUsable', () => {
     expect(cloudSessionUsable({ signed_in: false, expired: false, has_refresh_token: false })).toBe(false);
     expect(cloudSessionUsable({ signed_in: true, expired: true, has_refresh_token: false })).toBe(false);
   });
+
+  it('asks for sign-in again after a failed renewal', () => {
+    expect(
+      cloudSessionUsable({ signed_in: true, expired: true, has_refresh_token: true, refresh_failed: true }),
+    ).toBe(false);
+    expect(
+      cloudSessionUsable({ signed_in: true, expired: false, has_refresh_token: true, refresh_failed: true }),
+    ).toBe(false);
+  });
 });
 
 describe('imports', () => {

@@ -272,6 +272,8 @@ export type CloudAuthStatus = {
   generation?: number | null;
   /** Meshy refused the stored sign-in: connect again (`signed_in` is false). */
   reauth_required?: boolean;
+  /** Signed in, but the last renewal of the sign-in failed: connect again. */
+  refresh_failed?: boolean;
   /** A sign-in is waiting for the browser. */
   link_pending?: boolean;
   /** Why the last sign-in ended without signing in. */
@@ -280,9 +282,10 @@ export type CloudAuthStatus = {
 
 /// Whether the stored sign-in can still make cloud calls. An expired access
 /// token with a refresh token still counts: the gateway renews it on the next
-/// call, and a renewal the server refuses comes back as `not_signed_in`.
+/// call, and a renewal the server refuses comes back as `not_signed_in`. A
+/// sign-in whose last renewal failed does not count until one succeeds.
 export function cloudSessionUsable(status: CloudAuthStatus | undefined): boolean {
-  if (!status?.signed_in) return false;
+  if (!status?.signed_in || status.refresh_failed) return false;
   return !status.expired || Boolean(status.has_refresh_token);
 }
 

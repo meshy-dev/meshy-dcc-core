@@ -23,7 +23,7 @@ use serde::Serialize;
 use meshy_dcc_cloud::link::{LINK_TTL, LinkOutcome, LinkParams, LinkSession};
 use meshy_dcc_cloud::redeem::{MeshyTicketRedeemer, RedeemFuture, TicketRedeemer};
 use meshy_dcc_cloud::{
-    AuthManager, CloudError, CloudProfile, LocalAccount, RedeemUrl, SignIn, TokenStore,
+    AuthManager, CloudError, CloudProfile, LocalAccount, RedeemUrl, SignIn, StoredAuth, TokenStore,
 };
 
 pub use meshy_dcc_cloud::Region;
@@ -225,6 +225,28 @@ impl GatewayAccount {
             region,
             link_pending,
             link_error,
+        }
+    }
+
+    /// Whether this computer's Meshy sign-in can make calls now, from the
+    /// credential file alone (no network, no refresh, no lock, never
+    /// `MESHY_API_KEY`): [`AccountState::ReauthRequired`] also when the
+    /// stored credentials need a new sign-in (the last refresh failed, or
+    /// the access token expired without a refresh token), which
+    /// [`Self::view`] still reports as signed in.
+    #[must_use]
+    pub fn usable_state(&self) -> AccountState {
+        self.usable_state_at(meshy_dcc_cloud::token_store::now_unix_secs())
+    }
+
+    fn usable_state_at(&self, now_secs: u64) -> AccountState {
+        match self.token_store().load() {
+            Ok(Some(StoredAuth::Credentials(creds))) if creds.needs_sign_in(now_secs) => {
+                AccountState::ReauthRequired
+            }
+            Ok(Some(StoredAuth::Credentials(_))) => AccountState::SignedIn,
+            Ok(Some(StoredAuth::ReauthRequired(_))) => AccountState::ReauthRequired,
+            Ok(None) | Err(_) => AccountState::SignedOut,
         }
     }
 

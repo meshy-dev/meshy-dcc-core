@@ -8,6 +8,7 @@
       "protocol_version": 3,
       "core_version": "0.4.0",
       "account_connected": false,
+      "account_state": "signed_out",
       "dccs": [
         {
           "dcc_type": "3dsmax",
@@ -642,6 +643,7 @@
       "protocol_version": 3,
       "core_version": "0.4.0",
       "account_connected": false,
+      "account_state": "signed_out",
       "dccs": [
         {
           "dcc_type": "3dsmax",

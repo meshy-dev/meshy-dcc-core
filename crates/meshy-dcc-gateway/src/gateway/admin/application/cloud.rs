@@ -507,7 +507,8 @@ fn map_cloud_error(err: CloudError) -> Response {
 /// Returns public-safe sign-in metadata (never exposes tokens or local secret
 /// paths). The Meshy account sign-in comes first; `MESHY_API_KEY` is reported
 /// (`source: "env_api_key"`) only without one. `reauth_required` says Meshy
-/// refused the stored sign-in and the user has to connect again.
+/// refused the stored sign-in and the user has to connect again;
+/// `refresh_failed` that the last attempt to renew the stored sign-in failed.
 /// `link_pending` says a sign-in waits for the browser; `link_error` why the
 /// last one ended without signing in.
 pub async fn handle_cloud_auth_status(State(state): State<AdminState>) -> Response {
@@ -539,6 +540,7 @@ pub async fn handle_cloud_auth_status(State(state): State<AdminState>) -> Respon
             "has_refresh_token": status.has_refresh_token,
             "generation": status.generation,
             "reauth_required": status.reauth_required,
+            "refresh_failed": status.refresh_failed,
             "link_pending": link.link_pending,
             "link_error": link.link_error,
         }))

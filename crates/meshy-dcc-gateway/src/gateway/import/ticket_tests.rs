@@ -759,6 +759,7 @@ fn signed_in_account(
             user_id: Some("user-1".to_string()),
             token_endpoint: None,
             sign_in_id: None,
+            refresh_failed_at: None,
         })
         .unwrap();
     GatewayAccount::new(AccountConfig {
