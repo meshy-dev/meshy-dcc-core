@@ -9,7 +9,8 @@ one version line.
 
 - Meshy DCC starts the background service during installation so Send To
   works without signing out and back in. Both install scripts explain how
-  to sign in to Meshy and send a model.
+  to sign in to Meshy and send a model. Successful setup on Windows no
+  longer prints a startup log or a false warning in PowerShell 5.1.
 - Connectors with their own installer now check app compatibility before
   replacing an existing installation.
 - Connectors without job storage support warn and continue when

@@ -263,12 +263,19 @@ if ($skipService) {
 } else {
     # Wait only for the CLI. Waiting for the whole process tree would
     # include the persistent background service it starts.
-    $svc = Start-Process -FilePath $cli -ArgumentList @(
-        "--output", "human", "service", "install"
-    ) -PassThru -NoNewWindow
-    $svc.WaitForExit()
-    if ($svc.ExitCode -ne 0) {
-        Write-Warning "Could not finish background service setup. Run: meshy-dcc service install"
+    # Keep the process handle so Windows PowerShell 5.1 can read the exit code.
+    $start = [System.Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $cli
+    $start.Arguments = "--output human service install"
+    $start.UseShellExecute = $false
+    $svc = [System.Diagnostics.Process]::Start($start)
+    try {
+        $svc.WaitForExit()
+        if ($svc.ExitCode -ne 0) {
+            Write-Warning "Could not finish background service setup. Run: meshy-dcc service install"
+        }
+    } finally {
+        $svc.Dispose()
     }
 }
 

@@ -150,6 +150,22 @@ async fn restart_launch_agent(host: &str, port: u16) -> anyhow::Result<()> {
     .await
 }
 
+#[cfg(any(windows, test))]
+fn run_service_launcher(command: &mut std::process::Command) -> anyhow::Result<()> {
+    // The launcher logs the detached process ID to stderr even on success.
+    let output = command.output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        let status = output.status;
+        if detail.is_empty() {
+            anyhow::bail!("Background service startup failed ({status}).");
+        }
+        anyhow::bail!("Background service startup failed ({status}): {detail}");
+    }
+    Ok(())
+}
+
 /// Registration starts the macOS LaunchAgent. Windows only records a Run
 /// entry, so run the same command now. Wait for the service on both systems.
 async fn start_service(
@@ -164,15 +180,11 @@ async fn start_service(
         match meshy_dcc_gateway_ensure::acquire_launch_lock(&registry.join("gateway-launch.lock")) {
             Ok(lock) => {
                 if !meshy_dcc_gateway_ensure::gateway_health_ok(host, port).await {
-                    let status = crate::application::service::windows_start_command(
+                    let mut command = crate::application::service::windows_start_command(
                         &std::env::current_exe()?,
-                    )
-                    .env("MESHY_DCC_GATEWAY_PORT", port.to_string())
-                    .status()?;
-                    anyhow::ensure!(
-                        status.success(),
-                        "Background service startup failed ({status})."
                     );
+                    command.env("MESHY_DCC_GATEWAY_PORT", port.to_string());
+                    run_service_launcher(&mut command)?;
                 }
                 Some(lock)
             }
@@ -333,6 +345,52 @@ fn skipped(reason: &str, message: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_launcher_only_reports_stderr_on_failure() {
+        use std::process::Command;
+
+        // Run in a child so the test observes inherited stderr as PowerShell would.
+        if std::env::var_os("TEST_SERVICE_LAUNCHER").is_some() {
+            let launch = |code: u8| {
+                #[cfg(windows)]
+                let mut command = Command::new("cmd.exe");
+                #[cfg(windows)]
+                command.args([
+                    "/d",
+                    "/c",
+                    &format!("echo diagnostic 1>&2 & exit /b {code}"),
+                ]);
+                #[cfg(not(windows))]
+                let mut command = Command::new("sh");
+                #[cfg(not(windows))]
+                command.args(["-c", &format!("echo diagnostic >&2; exit {code}")]);
+                run_service_launcher(&mut command)
+            };
+            launch(0).unwrap();
+            let message = launch(17).unwrap_err().to_string();
+            assert!(
+                message.contains("17") && message.contains("diagnostic"),
+                "{message}"
+            );
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .arg("service_launcher_only_reports_stderr_on_failure")
+            .env("TEST_SERVICE_LAUNCHER", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     fn running(version: &str, started_by: &str) -> Running {
         Running::from_health(&json!({
