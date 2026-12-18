@@ -94,6 +94,20 @@ function Get-File([string] $uri, [string] $outFile) {
     }
 }
 
+# An intermediate process can pass PowerShell 7 module paths to Windows
+# PowerShell 5.1, leaving Get-FileHash unavailable. Stream the file with .NET.
+function Get-DownloadSha256([string] $file) {
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    $stream = $null
+    try {
+        $stream = (Get-Item -LiteralPath $file -Force).OpenRead()
+        return [System.BitConverter]::ToString($sha256.ComputeHash($stream)).Replace("-", "")
+    } finally {
+        if ($stream) { $stream.Dispose() }
+        $sha256.Dispose()
+    }
+}
+
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 $manifestTmp = Join-Path $InstallDir (".meshy-dcc-manifest-" + [System.Guid]::NewGuid() + ".json")
 $binaries = @("meshy-dcc")
@@ -159,7 +173,7 @@ function Get-VerifiedBinaries([string] $source) {
         }
 
         Get-File (Get-FetchUrl $source $assetUrl) $downloads[$binary]
-        $actualSha256 = (Get-FileHash -LiteralPath $downloads[$binary] -Algorithm SHA256).Hash
+        $actualSha256 = Get-DownloadSha256 $downloads[$binary]
         if ($actualSha256 -ine $expectedSha256) {
             throw "$binary SHA-256 does not match the official release manifest"
         }

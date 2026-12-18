@@ -44,7 +44,13 @@ def _isolated_env(tmp_path: Path) -> dict[str, str]:
     # one, and a SHELL whose profile it leaves alone.
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
-    env = {name: value for name, value in os.environ.items() if name != "ZDOTDIR" and not name.startswith("XDG_")}
+    # When pwsh starts Python, its module paths can shadow the modules that
+    # Windows PowerShell 5.1 needs. Let each shell build its own search path.
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name != "ZDOTDIR" and not name.startswith("XDG_") and name.upper() != "PSMODULEPATH"
+    }
     env.update({"HOME": str(home), "USERPROFILE": str(home), "SHELL": "/bin/sh"})
     if os.name == "nt":
         # Windows PowerShell 5.1 takes $HOME from these.
@@ -208,6 +214,9 @@ if ($env:MESHY_DCC_NO_SERVICE -eq "1") {
     # File replacement tests install inert bytes, so skip agent setup too.
     function Start-Process { [pscustomobject]@{ ExitCode = 0 } }
 }
+if ($env:TEST_NO_FILE_HASH -eq "1") {
+    function Get-FileHash { throw "Get-FileHash unavailable" }
+}
 if ($env:TEST_NO_HARD_LINKS -eq "1") {
     function New-Item {
         param([string] $ItemType, [string] $Path, [string] $Target, [switch] $Force)
@@ -282,6 +291,29 @@ def test_installers_do_not_recommend_remote_pipe_execution() -> None:
     )
     for path in (SH_INSTALLER, PS_INSTALLER):
         assert forbidden.search(path.read_text(encoding="utf-8")) is None, path
+
+
+def test_powershell_uses_its_own_module_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PSModulePath", "parent-shell-modules")
+    assert "PSMODULEPATH" not in {key.upper() for key in _isolated_env(tmp_path)}
+
+
+@pytest.mark.parametrize("tampered", [False, True])
+def test_powershell_verifies_downloads_without_get_file_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tampered: bool
+) -> None:
+    monkeypatch.setenv("TEST_NO_FILE_HASH", "1")
+    binary = b"verified windows cli"
+    manifest = _manifest(platform="windows-x86_64", binary=binary)
+    result = _run_ps_installer(tmp_path, manifest, b"tampered" if tampered else binary)
+    cli = tmp_path / "install" / "meshy-dcc.exe"
+    if tampered:
+        assert result.returncode != 0
+        assert "SHA-256 does not match" in result.stderr
+        assert not cli.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert cli.read_bytes() == binary
 
 
 def test_powershell_waits_only_for_the_service_installer() -> None:
