@@ -3,7 +3,7 @@
 Meshy DCC Core release notes. Crates, the Python wheel and the product share
 one version line.
 
-## 0.4.1 (unreleased)
+## 0.4.1 (2026-12-18)
 
 ### Added
 
