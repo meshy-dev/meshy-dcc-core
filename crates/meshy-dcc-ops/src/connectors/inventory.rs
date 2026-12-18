@@ -2,7 +2,7 @@
 //! intact, including receipts for projects on temporarily disconnected drives.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::receipt::InstallReceipt;
 
@@ -17,49 +17,49 @@ pub(super) fn present_receipts(mut receipts: Vec<InstallReceipt>) -> Vec<Install
     receipts
 }
 
-/// A missing key means no probe is available. Null means the extension is absent.
+/// Explicit overrides share one extension directory. Otherwise Blender
+/// separates its user repositories by host version. Return no local paths.
 pub(super) fn disk_versions() -> serde_json::Value {
-    let blender = extensions_root().as_deref().and_then(extension_version);
-    serde_json::json!({ "blender": blender })
-}
-
-// Blender installs its zip directly, so there is no extracted package path
-// on the receipt. Inspect the user repository targeted by the installer.
-fn extensions_root() -> Option<PathBuf> {
-    if let Some(root) = super::non_empty_env_path("BLENDER_USER_EXTENSIONS") {
-        return Some(root);
+    let root = super::non_empty_env_path("BLENDER_USER_EXTENSIONS").or_else(|| {
+        super::non_empty_env_path("BLENDER_USER_RESOURCES").map(|p| p.join("extensions"))
+    });
+    if let Some(root) = root {
+        return serde_json::json!({ "blender": extension_version(&root) });
     }
-    if let Some(root) = super::non_empty_env_path("BLENDER_USER_RESOURCES") {
-        return Some(root.join("extensions"));
-    }
-    let base = dirs::config_dir()?.join(if cfg!(windows) {
+    let Some(config) = dirs::config_dir() else {
+        return serde_json::json!({});
+    };
+    let base = config.join(if cfg!(windows) {
         "Blender Foundation/Blender"
     } else if cfg!(target_os = "macos") {
         "Blender"
     } else {
         "blender"
     });
-    // A previous profile can still contain a copy after the active one
-    // has been removed. Look in the newest profile, not the newest install.
-    latest_profile(&base).map(|profile| profile.join("extensions"))
+    serde_json::json!({ "blender": profile_versions(&base) })
 }
 
-fn latest_profile(base: &Path) -> Option<PathBuf> {
-    let profile = fs::read_dir(base)
-        .ok()?
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let (major, minor) = name.to_str()?.split_once('.')?;
-            let key = (major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?);
-            entry
-                .file_type()
-                .ok()?
-                .is_dir()
-                .then(|| (key, entry.path()))
-        })
-        .max()?;
-    Some(profile.1)
+fn profile_versions(base: &Path) -> serde_json::Value {
+    let mut profiles = serde_json::Map::new();
+    let Ok(entries) = fs::read_dir(base) else {
+        return serde_json::Value::Object(profiles);
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some((major, minor)) = name.to_str().and_then(|s| s.split_once('.')) else {
+            continue;
+        };
+        let (Ok(major), Ok(minor)) = (major.parse::<u32>(), minor.parse::<u32>()) else {
+            continue;
+        };
+        let key = format!("{major}.{minor}");
+        if name != key.as_str() || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let version = extension_version(&entry.path().join("extensions"));
+        profiles.insert(key, serde_json::json!(version));
+    }
+    serde_json::Value::Object(profiles)
 }
 
 fn extension_version(root: &Path) -> Option<String> {
@@ -97,12 +97,25 @@ mod tests {
     }
 
     #[test]
-    fn newest_profile_is_selected_numerically_even_if_the_extension_is_missing() {
+    fn profiles_keep_separate_versions_and_removals() {
         let base = tempfile::tempdir().unwrap();
         for name in ["4.9", "4.10", "other"] {
             fs::create_dir(base.path().join(name)).unwrap();
         }
-        assert_eq!(latest_profile(base.path()), Some(base.path().join("4.10")));
+        let package = base
+            .path()
+            .join("4.9/extensions/user_default/meshy_dcc_blender");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join("__init__.py"), "").unwrap();
+        fs::write(
+            package.join("blender_manifest.toml"),
+            "id = 'meshy_dcc_blender'\nversion = '0.1.4'",
+        )
+        .unwrap();
+        assert_eq!(
+            profile_versions(base.path()),
+            serde_json::json!({"4.9":"0.1.4","4.10":null})
+        );
     }
 
     #[test]

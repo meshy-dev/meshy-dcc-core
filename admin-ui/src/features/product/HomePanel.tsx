@@ -2,7 +2,7 @@ import { useState } from 'react';
 
 import type { HealthPayload, InstanceRow, Panel } from '../../admin-types';
 import { RestartTimeout, errorMessage, useConnectorsQuery, useUpdateCheck, useUpdateNow } from './api';
-import { UpdateActions, useConnectorInstaller } from './ConnectorUpdates';
+import { ConnectorPathForm, UpdateActions, useConnectorInstaller } from './ConnectorUpdates';
 import { MESHY_ICON, PRODUCT_NAME, WEBSITE_URL, dccName } from './catalog';
 import {
   appLabel,
@@ -429,6 +429,7 @@ function Overview({ t, data, onNavigate, onRecheck, onShowStart }: {
                   {data.local && c.updateAvailable && (
                     <div className="pd-update-actions"><UpdateActions view={c} installer={installer} t={t} /></div>
                   )}
+                  {data.local && <ConnectorPathForm view={c} installer={installer} t={t} />}
                   {outcome && <p role="status" className={outcome.tone === 'err' ? 'pd-error' : 'pd-note'}>{outcome.text}</p>}
                 </div>
               );

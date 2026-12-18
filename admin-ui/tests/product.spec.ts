@@ -177,6 +177,56 @@ test.describe('meshy-dcc ui', () => {
     expect(requests).toEqual([{ dcc_type: 'unity', project: '/demo' }]);
   });
 
+  test('a connector update on Overview preserves the project when the app path is required', async ({ page }) => {
+    await page.route('**/admin/api/connectors', (route) => route.fulfill({ json: {
+      dcc_types: [{ dcc_type: 'godot', adapters: [{ version: '0.1.5', per_project: true, catalog_install_available: true }] }],
+      installed: [{ dcc_type: 'godot', adapter_version: '0.1.4', project: '/game' }],
+    } }));
+    const sent: unknown[] = [];
+    await page.route('**/admin/api/connectors/install', (route) => {
+      const body = route.request().postDataJSON();
+      sent.push(body);
+      return route.fulfill({ json: body.dcc_path ? { status: 'partial', adapter_version: '0.1.5' }
+        : { status: 'failed', error: { code: 'DCC_PATH_REQUIRED' } } });
+    });
+    await open(page, 'home');
+    const panel = page.locator('.pd-installed');
+    await panel.getByRole('button', { name: /Update .*game/ }).click();
+    await panel.getByRole('textbox').fill('/apps/Godot');
+    await panel.getByRole('button', { name: 'Install', exact: true }).click();
+    await expect(panel).toContainText('Godot connector 0.1.5 installed');
+    expect(sent).toEqual([{ dcc_type: 'godot', project: '/game' }, { dcc_type: 'godot', project: '/game', dcc_path: '/apps/Godot' }]);
+  });
+
+  test('the connector banner asks for the open project even with another outdated receipt', async ({ page }) => {
+    await page.route('**/admin/api/imports/targets', (route) => route.fulfill({ json: {
+      instances: [{ dcc_type: 'godot', adapter_version: '0.1.3', unsupported_reason: 'adapter_upgrade_required' }],
+    } }));
+    await page.route('**/admin/api/connectors', (route) => route.fulfill({ json: {
+      dcc_types: [{ dcc_type: 'godot', adapters: [{ version: '0.1.5', per_project: true, catalog_install_available: true }] }],
+      installed: [{ dcc_type: 'godot', adapter_version: '0.1.4', project: '/other' }],
+    } }));
+    const sent: unknown[] = [];
+    await page.route('**/admin/api/connectors/install', (route) => {
+      const body = route.request().postDataJSON();
+      sent.push(body);
+      return route.fulfill({ json: body.dcc_path ? { status: 'partial', adapter_version: '0.1.5' }
+        : { status: 'failed', error: { code: 'DCC_PATH_REQUIRED' } } });
+    });
+    await open(page, 'home');
+    page.on('dialog', (dialog) => dialog.accept());
+    const banner = page.locator('.pd-upgrade');
+    await expect(page.locator('.pd-installed')).toContainText('/other');
+    await expect(banner).not.toContainText('/other');
+    await banner.getByRole('button', { name: 'Update', exact: true }).click();
+    await banner.getByPlaceholder('Full path of the project folder').fill('/current');
+    await banner.getByRole('button', { name: 'Install', exact: true }).click();
+    await banner.getByRole('textbox', { name: 'Where Godot is installed' }).fill('/apps/Godot');
+    await banner.getByRole('button', { name: 'Install', exact: true }).click();
+    await expect(banner).toContainText('Godot connector 0.1.5 installed');
+    expect(sent).toEqual([{ dcc_type: 'godot', project: '/current' }, { dcc_type: 'godot', project: '/current', dcc_path: '/apps/Godot' }]);
+  });
+
   test('an old running connector prompts before updating and can be declined', async ({ page }) => {
     await page.route('**/admin/api/imports/targets', (route) => route.fulfill({ json: {
       instances: [{ dcc_type: 'blender', adapter_version: '0.0.9', unsupported_reason: 'adapter_upgrade_required' }],

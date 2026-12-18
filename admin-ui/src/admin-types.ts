@@ -893,6 +893,7 @@ export type InstanceRow = {
   pid: number | null;
   host?: string;
   port?: number;
+  registered_at_unix?: number | null;
   uptime_secs: number | null;
   version: string | null;
   server_version: string | null;

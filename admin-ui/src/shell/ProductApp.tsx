@@ -68,8 +68,13 @@ export function ProductApp({
   const agentsQuery = useAgentsQuery(activePanel === 'home' || activePanel === 'agents');
   const allTimeStatsQuery = useStatsQuery(activePanel === 'home', 'all');
 
-  const connectorList = useMemo(() => connectorViews(connectorsQuery.data, liveTargets ?? connectedRows),
-    [connectorsQuery.data, liveTargets, connectedRows]);
+  const connectorList = useMemo(() => {
+    const live = liveTargets?.map((target) => ({
+      ...target,
+      registered_at_unix: connectedRows.find((row) => row.instance_id === target.instance_id)?.registered_at_unix,
+    }));
+    return connectorViews(connectorsQuery.data, live ?? connectedRows);
+  }, [connectorsQuery.data, liveTargets, connectedRows]);
   const agentList = useMemo(() => agentEntries(agentsQuery.data), [agentsQuery.data]);
   const homeData = useMemo(() => ({
     health,
