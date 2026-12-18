@@ -135,6 +135,66 @@ test.describe('meshy-dcc ui', () => {
     await expect(page.locator('.pd-step')).toHaveCount(3);
   });
 
+  test('a connector link focuses a card and opens its project form without installing', async ({ page }) => {
+    let installs = 0;
+    await page.route('**/admin/api/connectors/install', (route) => { installs++; return route.abort(); });
+    await page.setViewportSize({ width: 1050, height: 330 });
+    await page.goto('/admin/?tab=connectors&dcc=godot');
+    const card = page.locator('.pd-list li[aria-current="true"]');
+    await expect(card).toContainText('Godot');
+    await expect(card).toBeInViewport();
+    await expect(card.getByRole('textbox')).toBeFocused();
+    await expect.poll(() => page.locator('main').evaluate((main) => main.scrollTop)).toBeGreaterThan(0);
+    await expect(page.getByRole('searchbox')).toHaveValue('');
+    await expect(page.locator('.pd-list li').filter({ hasText: 'Blender' })).toBeVisible();
+    expect(installs).toBe(0);
+  });
+
+  test('checking again refreshes the connector catalog and updates the selected project', async ({ page }) => {
+    let latest = '0.1.0';
+    let installed = '0.1.0';
+    await page.route('**/v1/update/check**', (route) => route.fulfill({ json: { update_available: false } }));
+    await page.route('**/admin/api/connectors', (route) => route.fulfill({ json: {
+      dcc_types: [{ dcc_type: 'unity', adapters: [{ version: latest, per_project: true, catalog_install_available: true }] }],
+      installed: [{ dcc_type: 'unity', adapter_version: installed, project: '/demo' }],
+    } }));
+    const requests: unknown[] = [];
+    await page.route('**/admin/api/connectors/install', (route) => {
+      requests.push(route.request().postDataJSON());
+      installed = latest;
+      return route.fulfill({ json: { status: 'partial', adapter_version: installed } });
+    });
+    await open(page, 'home');
+    await expect(page.locator('.pd-installed')).toContainText('Everything is up to date');
+    latest = '0.1.1';
+    await page.getByRole('button', { name: 'Check for updates' }).click();
+    const panel = page.locator('.pd-installed');
+    await expect(panel).toContainText('0.1.0 → 0.1.1');
+    await expect(panel).not.toContainText('Everything is up to date');
+    page.on('dialog', (dialog) => dialog.accept());
+    await panel.getByRole('button', { name: /Update .*demo/ }).click();
+    await expect(panel).toContainText('Unity connector 0.1.1 installed');
+    expect(requests).toEqual([{ dcc_type: 'unity', project: '/demo' }]);
+  });
+
+  test('an old running connector prompts before updating and can be declined', async ({ page }) => {
+    await page.route('**/admin/api/imports/targets', (route) => route.fulfill({ json: {
+      instances: [{ dcc_type: 'blender', adapter_version: '0.0.9', unsupported_reason: 'adapter_upgrade_required' }],
+    } }));
+    let installs = 0;
+    await page.route('**/admin/api/connectors/install', (route) => { installs++; return route.abort(); });
+    await open(page, 'home', { start: 'shown' });
+    const banner = page.locator('.pd-banner').filter({ hasText: 'Blender' });
+    await expect(banner).toContainText('Restart Blender');
+    const dialog = page.waitForEvent('dialog');
+    const click = banner.getByRole('button', { name: 'Update', exact: true }).click();
+    const prompt = await dialog;
+    expect(prompt.message()).toContain('Restart Blender');
+    await prompt.dismiss();
+    await click;
+    expect(installs).toBe(0);
+  });
+
   test('connectors are grouped and a per-project connector asks for the folder', async ({ page }) => {
     await open(page, 'connectors');
     const list = page.locator('.pd-list');

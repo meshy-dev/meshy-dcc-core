@@ -11,6 +11,9 @@ one version line.
   management page and whether the linked Meshy account can import right
   now, so the website can ask you to sign in again before sending a model.
   The existing fields keep their meaning.
+- Meshy DCC prompts when Send To needs a connector update and reminds you
+  to restart the app. Connector links highlight the requested app and
+  open its project field when needed.
 
 ### Fixed
 
@@ -18,6 +21,9 @@ one version line.
   When the access token is due and the last renewal failed, or there is
   nothing to renew it with, the website and the connection page ask you to
   sign in again. The next successful renewal or sign-in clears this.
+- Overview checks installed connectors alongside Core and offers updates
+  for each outdated connector or project. The connector list uses running
+  versions and checks the Blender extension on disk.
 
 ## 0.4.0 (2026-12-15)
 

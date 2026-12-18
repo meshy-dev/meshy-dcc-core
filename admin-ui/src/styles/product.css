@@ -1136,6 +1136,33 @@ span.pd-stat-label {
   border-top: 1px solid var(--pd-line);
 }
 
+.pd-list > li[aria-current],
+.pd-chips > li[aria-current] {
+  background: var(--pd-accent-soft);
+  box-shadow: inset 3px 0 var(--pd-accent);
+}
+
+.pd-upgrade {
+  margin: 0 auto 16px;
+  max-width: 1120px;
+  width: 100%;
+}
+
+.pd-update-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
+}
+
+.pd-update-actions .pd-btn, .pd-list-actions .pd-btn, .pd-upgrade .pd-btn {
+  height: auto;
+  max-width: 100%;
+  min-height: 28px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
 .pd-list-text {
   display: flex;
   /* Narrow enough to keep the logo beside the text at phone width. */
@@ -1168,6 +1195,7 @@ span.pd-stat-label {
 
 .pd-list-actions {
   align-items: center;
+  max-width: 100%;
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
