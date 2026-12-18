@@ -22,8 +22,9 @@ use serde::Serialize;
 
 use meshy_dcc_cloud::link::{LINK_TTL, LinkOutcome, LinkParams, LinkSession};
 use meshy_dcc_cloud::redeem::{MeshyTicketRedeemer, RedeemFuture, TicketRedeemer};
+use meshy_dcc_cloud::token_store::now_unix_secs;
 use meshy_dcc_cloud::{
-    AuthManager, CloudError, CloudProfile, LocalAccount, RedeemUrl, SignIn, TokenStore,
+    AuthManager, CloudError, CloudProfile, RedeemUrl, SignIn, StoredAuth, TokenStore,
 };
 
 pub use meshy_dcc_cloud::Region;
@@ -103,6 +104,20 @@ pub enum AccountState {
     SignedIn,
     SignedOut,
     ReauthRequired,
+}
+
+/// The credential file's sign-in, read once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignInStates {
+    /// Whether the file holds a sign-in: credentials (an expired access
+    /// token counts) are [`AccountState::SignedIn`], the marker a refused
+    /// refresh leaves [`AccountState::ReauthRequired`].
+    pub stored: AccountState,
+    /// Whether that sign-in can make calls now: also
+    /// [`AccountState::ReauthRequired`] for credentials whose access token
+    /// expires within the refresh window and cannot be renewed (the last
+    /// refresh failed, or there is no refresh token).
+    pub usable: AccountState,
 }
 
 /// The account as this computer sees it: from the credential file and this
@@ -209,22 +224,77 @@ impl GatewayAccount {
     }
 
     /// The account view, the sign-in table read before the credential file.
+    /// Credentials count as signed in also when they need a new sign-in; see
+    /// [`Self::usable_view`].
     #[must_use]
     pub fn view(&self) -> AccountView {
-        let (link_pending, link_error) = {
-            let links = self.inner.links.lock();
-            (links.active.is_some(), links.error)
-        };
-        let (state, region) = match self.token_store().local_account() {
-            LocalAccount::SignedIn { region, .. } => (AccountState::SignedIn, Some(region)),
-            LocalAccount::SignedOut => (AccountState::SignedOut, None),
-            LocalAccount::ReauthRequired { region } => (AccountState::ReauthRequired, Some(region)),
-        };
+        let (link_pending, link_error) = self.link_state();
+        let (states, region) = self.sign_in_states_at(now_unix_secs());
         AccountView {
-            state,
+            state: states.stored,
             region,
             link_pending,
             link_error,
+        }
+    }
+
+    /// [`Self::view`] with the state [`Self::usable_state`] reports: what a
+    /// page that asks the user to sign in again shows.
+    #[must_use]
+    pub fn usable_view(&self) -> AccountView {
+        let (link_pending, link_error) = self.link_state();
+        let (states, region) = self.sign_in_states_at(now_unix_secs());
+        AccountView {
+            state: states.usable,
+            region,
+            link_pending,
+            link_error,
+        }
+    }
+
+    /// Whether this computer's Meshy sign-in can make calls now
+    /// ([`SignInStates::usable`]).
+    #[must_use]
+    pub fn usable_state(&self) -> AccountState {
+        self.sign_in_states().usable
+    }
+
+    /// The credential file read once: whether it holds a sign-in and whether
+    /// that sign-in can make calls now.
+    #[must_use]
+    pub fn sign_in_states(&self) -> SignInStates {
+        self.sign_in_states_at(now_unix_secs()).0
+    }
+
+    fn link_state(&self) -> (bool, Option<&'static str>) {
+        let links = self.inner.links.lock();
+        (links.active.is_some(), links.error)
+    }
+
+    /// The states at `now_secs` and the region of the stored sign-in. No
+    /// network, no refresh, no lock, never `MESHY_API_KEY`; a file that
+    /// cannot be read is signed out.
+    fn sign_in_states_at(&self, now_secs: u64) -> (SignInStates, Option<Region>) {
+        let both = |state| SignInStates {
+            stored: state,
+            usable: state,
+        };
+        match self.token_store().load() {
+            Ok(Some(StoredAuth::Credentials(creds))) => (
+                SignInStates {
+                    stored: AccountState::SignedIn,
+                    usable: if creds.needs_sign_in(now_secs) {
+                        AccountState::ReauthRequired
+                    } else {
+                        AccountState::SignedIn
+                    },
+                },
+                Some(creds.region),
+            ),
+            Ok(Some(StoredAuth::ReauthRequired(marker))) => {
+                (both(AccountState::ReauthRequired), Some(marker.region))
+            }
+            Ok(None) | Err(_) => (both(AccountState::SignedOut), None),
         }
     }
 

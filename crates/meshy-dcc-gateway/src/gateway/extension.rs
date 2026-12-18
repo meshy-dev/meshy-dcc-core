@@ -45,17 +45,26 @@ pub struct GatewayInfo {
     pub persistent: bool,
     /// Whether this is the standalone gateway rather than one hosted by a DCC.
     pub standalone: bool,
+    /// The management page on the loopback listener, at the gateway's admin
+    /// path (with the default path, what `meshy-dcc ui` opens:
+    /// `http://127.0.0.1:19765/admin`); `None` when this gateway serves no
+    /// management page.
+    pub management_page_url: Option<String>,
 }
 
 /// What an extension gets from the gateway that mounts it.
 #[derive(Clone)]
 pub struct ExtensionContext {
     state: GatewayState,
+    management_page_url: Option<String>,
 }
 
 impl ExtensionContext {
-    pub(crate) fn new(state: GatewayState) -> Self {
-        Self { state }
+    pub(crate) fn new(state: GatewayState, management_page_url: Option<String>) -> Self {
+        Self {
+            state,
+            management_page_url,
+        }
     }
 
     /// Facts about this gateway.
@@ -66,6 +75,7 @@ impl ExtensionContext {
             port: self.state.own_port,
             persistent: self.state.gateway_persist,
             standalone: self.state.adapter_dcc.as_deref() == Some("gateway"),
+            management_page_url: self.management_page_url.clone(),
         }
     }
 
@@ -122,6 +132,23 @@ impl ExtensionContext {
     }
 }
 
+/// The address of the management page mounted at `admin_path` on the
+/// loopback listener bound to `listener`: the address the browser opens, so
+/// an unspecified bind address becomes the loopback address of its family.
+#[must_use]
+pub fn management_page_url(listener: std::net::SocketAddr, admin_path: &str) -> String {
+    let mut addr = listener;
+    if addr.ip().is_unspecified() {
+        addr.set_ip(match addr.ip() {
+            std::net::IpAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+            std::net::IpAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+        });
+    }
+    // The page is nested at the path as configured, so its index answers
+    // there exactly.
+    format!("http://{addr}{admin_path}")
+}
+
 fn registry() -> &'static parking_lot::RwLock<Vec<Arc<dyn LoopbackExtension>>> {
     static REGISTRY: OnceLock<parking_lot::RwLock<Vec<Arc<dyn LoopbackExtension>>>> =
         OnceLock::new();
@@ -153,15 +180,28 @@ pub fn registered_loopback_extensions() -> Vec<Arc<dyn LoopbackExtension>> {
 }
 
 /// Nest each extension's routes into `router` (the loopback listener's
-/// router), behind the gateway's rate limit and request tracing.
+/// router), behind the gateway's rate limit and request tracing. The
+/// extensions see no management page; see
+/// [`mount_loopback_extensions_with_management_page`].
 pub fn mount_loopback_extensions(
-    mut router: Router,
+    router: Router,
     state: &GatewayState,
     extensions: &[Arc<dyn LoopbackExtension>],
 ) -> Router {
+    mount_loopback_extensions_with_management_page(router, state, extensions, None)
+}
+
+/// [`mount_loopback_extensions`] on a router that serves the management page
+/// at `management_page_url` ([`GatewayInfo::management_page_url`]).
+pub fn mount_loopback_extensions_with_management_page(
+    mut router: Router,
+    state: &GatewayState,
+    extensions: &[Arc<dyn LoopbackExtension>],
+    management_page_url: Option<String>,
+) -> Router {
     let ingress = state.ingress.clone();
     let rate_limit_enabled = ingress.limits().rate_limit_per_minute_per_ip > 0;
-    let context = ExtensionContext::new(state.clone());
+    let context = ExtensionContext::new(state.clone(), management_page_url);
     for extension in extensions {
         let mut routes = extension.router(&context);
         if rate_limit_enabled {
@@ -176,4 +216,29 @@ pub fn mount_loopback_extensions(
         );
     }
     router
+}
+
+#[cfg(test)]
+mod management_page_tests {
+    use super::management_page_url;
+
+    #[test]
+    fn the_management_page_url_is_what_the_browser_opens() {
+        let url = |addr: &str, path: &str| management_page_url(addr.parse().unwrap(), path);
+        assert_eq!(
+            url("127.0.0.1:19765", "/admin"),
+            "http://127.0.0.1:19765/admin"
+        );
+        assert_eq!(
+            url("127.0.0.1:19765", "/admin/"),
+            "http://127.0.0.1:19765/admin/"
+        );
+        assert_eq!(url("127.0.0.1:4100", "/ops"), "http://127.0.0.1:4100/ops");
+        assert_eq!(
+            url("0.0.0.0:19765", "/admin"),
+            "http://127.0.0.1:19765/admin"
+        );
+        assert_eq!(url("[::1]:19765", "/admin"), "http://[::1]:19765/admin");
+        assert_eq!(url("[::]:19765", "/admin"), "http://[::1]:19765/admin");
+    }
 }

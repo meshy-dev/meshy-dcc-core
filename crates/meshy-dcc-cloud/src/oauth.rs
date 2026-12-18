@@ -966,7 +966,10 @@ impl AuthManager {
                 }
                 return Err(CloudError::ReauthRequired);
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                self.record_refresh_failure(&current, &refresh_token, &lock);
+                return Err(err);
+            }
         };
 
         let refreshed_at = now_unix_secs();
@@ -990,9 +993,37 @@ impl AuthManager {
             sign_in_id: current
                 .sign_in_id
                 .or_else(|| Some(uuid::Uuid::new_v4().simple().to_string())),
+            refresh_failed_at: None,
         };
         self.store.save(&updated)?;
         Ok(updated)
+    }
+
+    /// Mark the stored credentials as ones whose refresh failed, so the
+    /// status views can tell the account cannot make calls now; the tokens
+    /// stay for the next refresh to try again. Marks only the credentials
+    /// the refresh was for, in case a writer that does not take the lock
+    /// replaced them meanwhile, and keeps their generation and update time
+    /// (a refresh in waiting, or a sign-in check, takes either for a new
+    /// token). Best effort: the refresh error matters more than this write.
+    fn record_refresh_failure(
+        &self,
+        refreshed: &StoredCredentials,
+        refresh_token: &str,
+        lock: &crate::token_store::RefreshLockGuard,
+    ) {
+        let Ok(Some(StoredAuth::Credentials(mut stored))) = self.store.load() else {
+            return;
+        };
+        if stored.generation != refreshed.generation
+            || stored.refresh_token.as_deref() != Some(refresh_token)
+        {
+            return;
+        }
+        stored.refresh_failed_at = Some(now_unix_secs());
+        if let Err(err) = self.store.save_locked(&stored, lock) {
+            tracing::warn!(error = %err, "could not record the failed token refresh");
+        }
     }
 
     /// Store the tokens of a sign-in that just completed.
@@ -1058,6 +1089,7 @@ impl AuthManager {
             user_id: token_resp.user_id,
             token_endpoint: Some(metadata.token_endpoint),
             sign_in_id: Some(uuid::Uuid::new_v4().simple().to_string()),
+            refresh_failed_at: None,
         };
         self.store.save(&creds)?;
         Ok(creds)
@@ -1621,6 +1653,7 @@ mod tests {
                 user_id: None,
                 token_endpoint: None,
                 sign_in_id: None,
+                refresh_failed_at: None,
             })
             .unwrap();
 
@@ -1795,6 +1828,7 @@ mod tests {
             user_id: Some("user-1".to_string()),
             token_endpoint: None,
             sign_in_id: None,
+            refresh_failed_at: None,
         }
     }
 
@@ -2245,11 +2279,114 @@ mod tests {
         assert!(store.status(false).unwrap().signed_in);
     }
 
+    /// A refresh that fails without a refusal keeps the tokens for the next
+    /// try and records the failure, which the status views show as "sign in
+    /// again"; a later refresh that succeeds clears it.
+    #[tokio::test]
+    async fn a_failed_refresh_is_recorded_until_one_succeeds() {
+        let answer = Arc::new(parking_lot::Mutex::new(StatusCode::SERVICE_UNAVAILABLE));
+        let current = answer.clone();
+        let app = Router::new().route(
+            "/openapi/oauth/token",
+            post(move || {
+                let status = *current.lock();
+                async move {
+                    if status == StatusCode::OK {
+                        (
+                            status,
+                            Json(json!({
+                                "access_token": "access_v2",
+                                "token_type": "Bearer",
+                                "expires_in": 3600
+                            })),
+                        )
+                    } else {
+                        (status, Json(json!({ "message": "try again later" })))
+                    }
+                }
+            }),
+        );
+        let (issuer, server) = serve(app).await;
+        let temp = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(temp.path());
+        let before = expiring_credentials(&issuer);
+        store.save(&before).unwrap();
+        let auth = manager_for(&store, &issuer);
+        assert!(!before.needs_sign_in(now_unix_secs()));
+
+        auth.refresh_single_flight(1, None).await.unwrap_err();
+        let failed = store.load_credentials().unwrap().unwrap();
+        let failed_at = failed.refresh_failed_at.expect("the failure is recorded");
+        assert!(failed_at >= before.updated_at);
+        // Only the record changed: the same tokens, generation and update
+        // time, so no waiting refresh or sign-in check takes it for new
+        // tokens.
+        assert_eq!(
+            StoredCredentials {
+                refresh_failed_at: None,
+                ..failed.clone()
+            },
+            before
+        );
+        assert!(failed.needs_sign_in(now_unix_secs()));
+        let status = store.status(false).unwrap();
+        assert!(status.signed_in && status.refresh_failed && !status.reauth_required);
+        let raw = std::fs::read_to_string(store.auth_path()).unwrap();
+        assert!(raw.contains("\"refresh_failed_at\""), "{raw}");
+
+        // The next call tries again; the failure stays while it fails.
+        auth.refresh_single_flight(1, None).await.unwrap_err();
+        assert!(store.status(false).unwrap().refresh_failed);
+
+        *answer.lock() = StatusCode::OK;
+        let renewed = auth.refresh_single_flight(1, None).await.unwrap();
+        assert_eq!(renewed.access_token, "access_v2");
+        assert_eq!(renewed.refresh_failed_at, None);
+        assert!(!renewed.needs_sign_in(now_unix_secs()));
+        let status = store.status(false).unwrap();
+        assert!(status.signed_in && !status.refresh_failed);
+        let raw = std::fs::read_to_string(store.auth_path()).unwrap();
+        assert!(!raw.contains("refresh_failed_at"), "{raw}");
+
+        server.abort();
+    }
+
+    /// A sign-in clears a recorded refresh failure.
+    #[tokio::test]
+    async fn a_sign_in_clears_a_failed_refresh() {
+        let (issuer, server) = token_endpoint_answering(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "message": "try again later" }),
+        )
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(temp.path());
+        store.save(&expiring_credentials(&issuer)).unwrap();
+        let auth = manager_for(&store, &issuer);
+        auth.refresh_single_flight(1, None).await.unwrap_err();
+        assert!(store.status(false).unwrap().refresh_failed);
+
+        let tokens: TokenEndpointResponse = serde_json::from_value(json!({
+            "access_token": "access_again",
+            "refresh_token": "refresh_again",
+            "expires_in": 3600
+        }))
+        .unwrap();
+        let creds = auth
+            .save_sign_in(OAuthMetadata::fallback(&profile_at(&issuer)), tokens)
+            .await
+            .unwrap();
+        assert_eq!(creds.refresh_failed_at, None);
+        assert!(!store.status(false).unwrap().refresh_failed);
+        server.abort();
+    }
+
     /// What the token endpoint answers a refresh with, once the test lets it.
     #[derive(Clone, Copy)]
     enum RefreshAnswer {
         Refused,
         Renewed,
+        Failed,
     }
 
     /// An issuer whose refresh waits for `release`, while device sign-in
@@ -2308,6 +2445,10 @@ mod tests {
                             RefreshAnswer::Refused => (
                                 StatusCode::BAD_REQUEST,
                                 Json(json!({ "error": "invalid_grant" })),
+                            ),
+                            RefreshAnswer::Failed => (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(json!({ "message": "try again later" })),
                             ),
                             RefreshAnswer::Renewed => (
                                 StatusCode::OK,
@@ -2369,6 +2510,13 @@ mod tests {
         let stored = sign_in_during_a_refresh(RefreshAnswer::Refused).await;
         assert_eq!(stored.access_token, "access_new_login");
         assert_eq!(stored.refresh_token.as_deref(), Some("refresh_new_login"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_leaves_a_sign_in_that_completed_meanwhile_unmarked() {
+        let stored = sign_in_during_a_refresh(RefreshAnswer::Failed).await;
+        assert_eq!(stored.access_token, "access_new_login");
+        assert_eq!(stored.refresh_failed_at, None);
     }
 
     #[tokio::test]

@@ -221,8 +221,9 @@ fn keys(value: &Value) -> Vec<&str> {
     keys
 }
 
-/// `protocol_version` 3, `core_version`, `account_connected` and `dccs`, and
-/// nothing of the protocol 2 response.
+/// `protocol_version` 3, `core_version`, `account_connected`,
+/// `account_state` and `dccs`, and nothing of the protocol 2 response.
+/// `ui_url` only with a management page.
 #[tokio::test]
 async fn status_has_the_protocol_3_shape() {
     let body = Scenario::on()
@@ -236,6 +237,7 @@ async fn status_has_the_protocol_3_shape() {
         keys(&body),
         [
             "account_connected",
+            "account_state",
             "core_version",
             "dccs",
             "protocol_version"
@@ -244,6 +246,7 @@ async fn status_has_the_protocol_3_shape() {
     assert_eq!(body["protocol_version"], 3);
     assert_eq!(body["core_version"], "0.2.4");
     assert_eq!(body["account_connected"], false);
+    assert_eq!(body["account_state"], "signed_out");
     let dccs = body["dccs"].as_array().unwrap();
     assert_eq!(dccs.len(), 3, "{body}");
     for dcc in dccs {
@@ -979,11 +982,13 @@ fn credentials(issuer: &str) -> meshy_dcc_cloud::StoredCredentials {
         user_id: Some(USER.to_string()),
         token_endpoint: None,
         sign_in_id: None,
+        refresh_failed_at: None,
     }
 }
 
 /// `account_connected` is whether the credential file holds a sign-in (an
-/// expired access token counts); nothing else about the account is shown.
+/// expired access token counts); `account_state` whether that sign-in can
+/// import now. Nothing else about the account is shown.
 #[tokio::test]
 async fn account_connected_reads_the_credential_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -994,16 +999,60 @@ async fn account_connected_reads_the_credential_file() {
     let connected = async || {
         let (status, body) = send(&app, Method::GET, "/webapp/v1/status", None).await;
         assert_eq!(status, 200, "{body}");
-        for hidden in ["SECRET", USER, "fingerprint", "acct1_", "region"] {
+        for hidden in [
+            "SECRET",
+            USER,
+            "fingerprint",
+            "acct1_",
+            "region",
+            "refresh_failed",
+        ] {
             assert!(!body.to_string().contains(hidden), "{hidden}: {body}");
         }
-        body["account_connected"].clone()
+        (
+            body["account_connected"].clone(),
+            body["account_state"].clone(),
+        )
     };
 
-    assert_eq!(connected().await, false);
+    assert_eq!(connected().await, (json!(false), json!("signed_out")));
     let store = account.token_store();
+    // Long expired, with a refresh token: renewed on the next call.
     store.save(&credentials("https://api.meshy.ai")).unwrap();
-    assert_eq!(connected().await, true);
+    assert_eq!(connected().await, (json!(true), json!("signed_in")));
+    // Unexpired.
+    let live = meshy_dcc_cloud::StoredCredentials {
+        expires_at: u64::MAX / 2,
+        ..credentials("https://api.meshy.ai")
+    };
+    store.save(&live).unwrap();
+    assert_eq!(connected().await, (json!(true), json!("signed_in")));
+    // Expired, and the last refresh failed: still connected, as before, but
+    // the user has to sign in again.
+    store
+        .save(&meshy_dcc_cloud::StoredCredentials {
+            refresh_failed_at: Some(2),
+            ..credentials("https://api.meshy.ai")
+        })
+        .unwrap();
+    assert_eq!(connected().await, (json!(true), json!("reauth_required")));
+    // A refresh failed while the access token still has time left: calls
+    // go on with it.
+    store
+        .save(&meshy_dcc_cloud::StoredCredentials {
+            refresh_failed_at: Some(2),
+            ..live.clone()
+        })
+        .unwrap();
+    assert_eq!(connected().await, (json!(true), json!("signed_in")));
+    // Expired with nothing to renew it.
+    store
+        .save(&meshy_dcc_cloud::StoredCredentials {
+            refresh_token: None,
+            ..credentials("https://api.meshy.ai")
+        })
+        .unwrap();
+    assert_eq!(connected().await, (json!(true), json!("reauth_required")));
     let marker = meshy_dcc_cloud::ReauthMarker {
         reauth_required: true,
         region: Region::Global,
@@ -1011,9 +1060,127 @@ async fn account_connected_reads_the_credential_file() {
         generation: 2,
     };
     std::fs::write(store.auth_path(), serde_json::to_vec(&marker).unwrap()).unwrap();
-    assert_eq!(connected().await, false, "the sign-in is no longer valid");
+    assert_eq!(
+        connected().await,
+        (json!(false), json!("reauth_required")),
+        "the sign-in is no longer valid"
+    );
     std::fs::write(store.auth_path(), b"{").unwrap();
-    assert_eq!(connected().await, false, "an unreadable file");
+    assert_eq!(
+        connected().await,
+        (json!(false), json!("signed_out")),
+        "an unreadable file"
+    );
+}
+
+/// A refresh that fails against Meshy's token endpoint turns
+/// `account_state` to `reauth_required` without touching
+/// `account_connected`; a refresh that succeeds turns it back.
+#[tokio::test]
+async fn a_failed_refresh_asks_the_website_for_a_new_sign_in() {
+    use axum::Router;
+    use axum::http::StatusCode;
+    use axum::routing::post;
+
+    let renew = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let answer = renew.clone();
+    let meshy = Router::new().route(
+        "/openapi/oauth/token",
+        post(move || {
+            let renew = answer.load(Ordering::SeqCst);
+            async move {
+                if renew {
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "access_token": "access-RENEWED-SECRET",
+                            "token_type": "Bearer",
+                            "expires_in": 3600
+                        })),
+                    )
+                } else {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(json!({ "message": "try again later" })),
+                    )
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, meshy).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let gs = gateway_state(dir.path());
+    let creds = tempfile::tempdir().unwrap();
+    let account = GatewayAccount::new(AccountConfig {
+        token_store_dir: Some(creds.path().to_path_buf()),
+        oauth_issuer_override: Some(issuer.clone()),
+        mcp_url_override: Some(format!("{issuer}/mcp")),
+        disable_env_api_key: true,
+        ..AccountConfig::default()
+    });
+    account.token_store().save(&credentials(&issuer)).unwrap();
+    let app = loopback_router(&gs, WebappBridge::new(true).with_account(account.clone()));
+    let state = async || {
+        let (status, body) = send(&app, Method::GET, "/webapp/v1/status", None).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(!body.to_string().contains("SECRET"), "{body}");
+        (
+            body["account_connected"].clone(),
+            body["account_state"].clone(),
+        )
+    };
+    assert_eq!(state().await, (json!(true), json!("signed_in")));
+
+    let auth = account.config().auth_manager(Region::Global).unwrap();
+    auth.resolve_bearer_token().await.unwrap_err();
+    assert_eq!(state().await, (json!(true), json!("reauth_required")));
+
+    renew.store(true, Ordering::SeqCst);
+    auth.resolve_bearer_token().await.unwrap();
+    assert_eq!(state().await, (json!(true), json!("signed_in")));
+    server.abort();
+}
+
+/// `ui_url` is the management page the gateway serves, as `meshy-dcc ui`
+/// opens it; without one it is left out.
+#[tokio::test]
+async fn ui_url_names_the_management_page() {
+    use meshy_dcc_gateway::build_gateway_router;
+    use meshy_dcc_gateway::extension::{
+        management_page_url, mount_loopback_extensions_with_management_page,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let gs = gateway_state(dir.path());
+    let url = management_page_url("127.0.0.1:19765".parse().unwrap(), "/admin");
+    let app = mount_loopback_extensions_with_management_page(
+        build_gateway_router(gs.clone()),
+        &gs,
+        &[Arc::new(WebappBridge::new(true))],
+        Some(url),
+    );
+    let (status, body) = send(&app, Method::GET, "/webapp/v1/status", None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ui_url"], "http://127.0.0.1:19765/admin");
+
+    // Website imports off: still there, the page is how to turn them on.
+    let app = mount_loopback_extensions_with_management_page(
+        build_gateway_router(gs.clone()),
+        &gs,
+        &[Arc::new(WebappBridge::new(false))],
+        Some("http://127.0.0.1:19765/admin".to_string()),
+    );
+    let (_, body) = send(&app, Method::GET, "/webapp/v1/status", None).await;
+    assert_eq!(body["ui_url"], "http://127.0.0.1:19765/admin");
+
+    let app = loopback_router(&gs, WebappBridge::new(true));
+    let (_, body) = send(&app, Method::GET, "/webapp/v1/status", None).await;
+    assert!(body.get("ui_url").is_none(), "{body}");
 }
 
 /// A loopback port that accepts connections, counts them and never answers.

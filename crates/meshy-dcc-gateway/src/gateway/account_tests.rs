@@ -66,6 +66,7 @@ fn credentials(region: Region, user_id: Option<&str>) -> StoredCredentials {
         user_id: user_id.map(str::to_string),
         token_endpoint: None,
         sign_in_id: None,
+        refresh_failed_at: None,
     }
 }
 
@@ -155,6 +156,111 @@ async fn the_reauth_marker_is_its_own_state() {
     assert_eq!(
         serde_json::to_value(account.view()).unwrap(),
         json!({"state": "reauth_required", "region": "cn", "link_pending": false})
+    );
+}
+
+/// Whether the sign-in can make calls: signed out, signed in, or "sign in
+/// again" for the reauth marker, and for an access token that is due with a
+/// failed refresh or nothing to renew it. The view keeps reporting the last
+/// two as signed in; the usable view, the connect page's, does not.
+#[test]
+fn the_usable_state_asks_for_a_new_sign_in_when_the_tokens_cannot_be_renewed() {
+    let now = 1_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let account = account_at(dir.path(), "http://127.0.0.1:9");
+    let store = account.token_store();
+    let usable = |now| account.sign_in_states_at(now).0;
+    let states = |stored, usable| SignInStates { stored, usable };
+    assert_eq!(
+        usable(now),
+        states(AccountState::SignedOut, AccountState::SignedOut)
+    );
+
+    // Expired, with a refresh token: renewed on the next call.
+    let expired = StoredCredentials {
+        expires_at: now - 60,
+        ..credentials(Region::Global, Some(USER))
+    };
+    store.save(&expired).unwrap();
+    assert_eq!(
+        usable(now),
+        states(AccountState::SignedIn, AccountState::SignedIn)
+    );
+    assert_eq!(account.usable_state(), AccountState::SignedIn);
+
+    // Expired, and the last refresh failed.
+    let failed = StoredCredentials {
+        refresh_failed_at: Some(now - 5),
+        ..expired.clone()
+    };
+    store.save(&failed).unwrap();
+    assert_eq!(
+        usable(now),
+        states(AccountState::SignedIn, AccountState::ReauthRequired)
+    );
+    assert_eq!(account.usable_state(), AccountState::ReauthRequired);
+    assert_eq!(account.view().state, AccountState::SignedIn);
+    let page = account.usable_view();
+    assert_eq!(page.state, AccountState::ReauthRequired);
+    assert_eq!(page.region, Some(Region::Global));
+    assert!(!format!("{page:?}").contains(USER));
+
+    // A refresh failed while the access token still has time left (after
+    // a refused call): calls go on with it until it is due.
+    store
+        .save(&StoredCredentials {
+            expires_at: now + 3600,
+            ..failed.clone()
+        })
+        .unwrap();
+    assert_eq!(
+        usable(now),
+        states(AccountState::SignedIn, AccountState::SignedIn)
+    );
+    assert_eq!(
+        usable(now + 3600 - 30),
+        states(AccountState::SignedIn, AccountState::ReauthRequired)
+    );
+
+    // No refresh token: usable until the token is due.
+    store
+        .save(&StoredCredentials {
+            refresh_token: None,
+            expires_at: now + 600,
+            ..expired.clone()
+        })
+        .unwrap();
+    assert_eq!(
+        usable(now),
+        states(AccountState::SignedIn, AccountState::SignedIn)
+    );
+    assert_eq!(
+        usable(now + 600 - 30),
+        states(AccountState::SignedIn, AccountState::ReauthRequired)
+    );
+
+    // The marker a refused refresh leaves.
+    std::fs::write(
+        store.auth_path(),
+        serde_json::to_vec(&ReauthMarker {
+            reauth_required: true,
+            region: Region::Global,
+            user_id: Some(USER.to_string()),
+            generation: 2,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        usable(now),
+        states(AccountState::ReauthRequired, AccountState::ReauthRequired)
+    );
+
+    // An unreadable file is signed out.
+    std::fs::write(store.auth_path(), b"{").unwrap();
+    assert_eq!(
+        usable(now),
+        states(AccountState::SignedOut, AccountState::SignedOut)
     );
 }
 

@@ -7,8 +7,9 @@
 //! specific to that browser entry point:
 //!
 //! - its four routes, with the website's own request and response shapes:
-//!   `GET /webapp/v1/status` (the version, whether a Meshy account is
-//!   connected, and what to do for each DCC; see [`StatusResponse`]),
+//!   `GET /webapp/v1/status` (the version, the management page, whether a
+//!   Meshy account is connected and can import, and what to do for each
+//!   DCC; see [`StatusResponse`]),
 //!   `POST /webapp/v1/import`, `GET /webapp/v1/jobs/{job_id}` and
 //!   `POST /webapp/v1/jobs/{job_id}/cancel` (see [`api`]);
 //! - when the website falls back to its older Send To plugins
@@ -169,8 +170,10 @@ impl LoopbackExtension for WebappBridge {
             context.register_activity_probe(service.activity_probe());
             context.register_activity_probe(account.activity_probe());
         }
+        let gateway = context.gateway_info();
         let status = StatusState {
-            core_version: context.gateway_info().version,
+            core_version: gateway.version,
+            ui_url: gateway.management_page_url,
             import_enabled: self.import_enabled,
             service: service.clone(),
             account,
@@ -193,6 +196,7 @@ impl LoopbackExtension for WebappBridge {
 #[derive(Clone)]
 struct StatusState {
     core_version: String,
+    ui_url: Option<String>,
     import_enabled: bool,
     service: ImportService,
     account: GatewayAccount,
@@ -210,10 +214,13 @@ async fn handle_status(State(state): State<StatusState>) -> Response {
     if let Some(installable) = &state.installable {
         targets.install_commands.clone_from(installable);
     }
+    let account = state.account.sign_in_states();
     let payload = StatusResponse {
         protocol_version: WEBAPP_PROTOCOL_VERSION,
         core_version: state.core_version.clone(),
-        account_connected: state.account.view().state == AccountState::SignedIn,
+        ui_url: state.ui_url.clone(),
+        account_connected: account.stored == AccountState::SignedIn,
+        account_state: account.usable,
         dccs: dcc_statuses(state.import_enabled, &targets),
     };
     (StatusCode::OK, Json(payload)).into_response()
