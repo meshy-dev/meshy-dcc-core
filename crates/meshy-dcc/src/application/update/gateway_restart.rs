@@ -215,6 +215,15 @@ fn refuse(before: &Running, target_version: Option<&str>, persist: bool) -> Opti
             "new_version": before.version,
         }));
     }
+    // A manual LAN binding is not permission to expose a port at every
+    // login. Leave that process serving its clients while launchd waits.
+    #[cfg(target_os = "macos")]
+    if persist && before.network_listener.is_some() {
+        return Some(skipped(
+            "network_listener",
+            "Kept the existing network listener running. Restart it with your network settings to use the installed service version.",
+        ));
+    }
     None
 }
 
@@ -475,5 +484,16 @@ mod tests {
             (request.remote_host.as_str(), request.remote_port),
             ("0.0.0.0", 19766)
         );
+        assert!(refuse(&before, Some("0.2.2"), false).is_none());
+        #[cfg(target_os = "macos")]
+        {
+            let outcome = refuse(&before, Some("0.2.2"), true).unwrap();
+            assert_eq!(outcome["status"], "skipped");
+            assert_eq!(outcome["reason"], "network_listener");
+            assert_eq!(
+                refuse(&before, Some("0.2.1"), true).unwrap()["status"],
+                "not_needed"
+            );
+        }
     }
 }
