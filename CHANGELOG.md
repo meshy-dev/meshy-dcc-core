@@ -5,6 +5,20 @@ one version line.
 
 ## 0.4.1 (2026-12-19)
 
+### Added
+
+- The website's status check now includes the address of the local
+  management page and whether the linked Meshy account can import right
+  now, so the website can ask you to sign in again before sending a model.
+  The existing fields keep their meaning.
+
+### Fixed
+
+- A Meshy sign-in whose token cannot be renewed no longer looks usable.
+  When the access token is due and the last renewal failed, or there is
+  nothing to renew it with, the website and the connection page ask you to
+  sign in again. The next successful renewal or sign-in clears this.
+
 ## 0.4.0 (2026-12-15)
 
 ### Added

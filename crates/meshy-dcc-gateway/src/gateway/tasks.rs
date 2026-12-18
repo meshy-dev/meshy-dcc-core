@@ -1231,13 +1231,22 @@ pub(crate) async fn start_gateway_tasks(
     #[cfg(not(feature = "admin"))]
     let (gw_router, extension_state) = (build_gateway_router(gw_state.clone()), gw_state);
 
+    let actual = listener.local_addr()?;
+    // The management page, for the extensions to point the user at; none
+    // without one.
+    #[cfg(feature = "admin")]
+    let management_page_url = extension_state
+        .debug_routes_enabled
+        .then(|| super::extension::management_page_url(actual, &admin_path));
+    #[cfg(not(feature = "admin"))]
+    let management_page_url = None;
+
     // The yield handler must only mark this listener's own registration.
     let gw_router = gw_router.layer(axum::Extension(sentinel_key));
 
     #[cfg(feature = "prometheus")]
     let gw_router = super::metrics::attach_gateway_metrics_route(gw_router);
 
-    let actual = listener.local_addr()?;
     let remote_actual = remote_listener
         .as_ref()
         .and_then(|listener| listener.local_addr().ok());
@@ -1257,10 +1266,11 @@ pub(crate) async fn start_gateway_tasks(
     let connections = connections::Connections::new();
     let local_listener = connections.listener(listener);
     let local_yield_rx = yield_rx.clone();
-    let local_router = super::extension::mount_loopback_extensions(
+    let local_router = super::extension::mount_loopback_extensions_with_management_page(
         gw_router.clone(),
         &extension_state,
         &super::extension::registered_loopback_extensions(),
+        management_page_url,
     );
     let gw_handle = tokio::spawn(async move {
         use std::net::SocketAddr;

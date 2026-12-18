@@ -523,6 +523,7 @@ mod tests {
                 user_id: None,
                 token_endpoint: None,
                 sign_in_id: None,
+                refresh_failed_at: None,
             })
             .unwrap();
 
@@ -616,6 +617,7 @@ mod tests {
                 user_id: None,
                 token_endpoint: None,
                 sign_in_id: None,
+                refresh_failed_at: None,
             })
             .unwrap();
         let metadata = OAuthMetadata::fallback(&profile);
@@ -711,6 +713,7 @@ mod tests {
                 user_id: None,
                 token_endpoint: None,
                 sign_in_id: None,
+                refresh_failed_at: None,
             })
             .unwrap();
         let metadata = OAuthMetadata::fallback(&profile);
@@ -791,6 +794,7 @@ mod tests {
                 user_id: None,
                 token_endpoint: None,
                 sign_in_id: None,
+                refresh_failed_at: None,
             })
             .unwrap();
         let metadata = OAuthMetadata::fallback(&profile);
