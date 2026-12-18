@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 
 import type { MessageKey } from '../../i18n';
 import { errorMessage, useConnectorsQuery } from './api';
-import { UpdateActions, useConnectorInstaller } from './ConnectorUpdates';
+import { ConnectorPathForm, UpdateActions, useConnectorInstaller } from './ConnectorUpdates';
 import { DCC_LOGOS, DCC_REQUIREMENTS } from './catalog';
 import { connectorKey, connectorProjects, type ConnectorView } from './model';
 import { Command, DccLogo, Icon, Tag, type T } from './ui';
@@ -34,19 +34,13 @@ function installCommand(view: ConnectorView, t: T): string {
   return `meshy-dcc install --dcc-type ${view.dccType}${project} --execute`;
 }
 
-/// The path an install still needs: a project folder, or where the app is
-/// when the CLI could not find it.
-type PathForm = { dccType: string; kind: 'project' | 'app'; project?: string };
-
 export function ConnectorsPanel({ t, local, views }: { t: T; local: boolean; views: ConnectorView[] }) {
   const query = useConnectorsQuery(true, true);
   const [filter, setFilter] = useState<Filter>('all');
   const [search, setSearch] = useState('');
   const [requested] = useState(() => new URL(window.location.href).searchParams.get('dcc')?.trim());
-  const [form, setForm] = useState<PathForm | null>(null);
-  const [formPath, setFormPath] = useState('');
   const installer = useConnectorInstaller(t);
-  const { pending, outcomes } = installer;
+  const { pending, outcomes, runInstall, openProject } = installer;
   const target = requested ? views.find((view) => connectorKey(view.dccType) === connectorKey(requested)) : undefined;
   const focus = target?.dccType;
   const focusedCard = useRef<HTMLLIElement>(null);
@@ -54,9 +48,9 @@ export function ConnectorsPanel({ t, local, views }: { t: T; local: boolean; vie
   useEffect(() => {
     if (!target || positioned.current || !focusedCard.current) return;
     positioned.current = true;
-    if (local && target.perProject && target.installable) setForm({ dccType: target.dccType, kind: 'project' });
+    if (local && target.perProject && target.installable) openProject(target);
     focusedCard.current.scrollIntoView({ block: 'center' });
-  }, [target, local]);
+  }, [target, local, openProject]);
 
   const count = (state: Filter) => views.filter((v) => v.state === state).length;
   const needle = search.trim().toLowerCase();
@@ -64,16 +58,6 @@ export function ConnectorsPanel({ t, local, views }: { t: T; local: boolean; vie
     && (!needle || v.name.toLowerCase().includes(needle) || v.dccType.includes(needle)));
   const listed = matches.filter((v) => v.state !== 'soon');
   const soon = matches.filter((v) => v.state === 'soon');
-
-  const runInstall = async (view: ConnectorView, paths: { project?: string; dcc_path?: string } = {}) => {
-    const result = await installer.runInstall(view, paths);
-    if (result === 'installed') setForm(null);
-    if (result === 'appMissing') {
-      setForm({ dccType: view.dccType, kind: 'app', project: paths.project });
-      setFormPath('');
-    }
-    return result;
-  };
 
   const description = (view: ConnectorView) => {
     const parts = [
@@ -104,15 +88,11 @@ export function ConnectorsPanel({ t, local, views }: { t: T; local: boolean; vie
 
   const actions = (view: ConnectorView) => {
     if (!view.installable) return null;
-    const openProject = () => {
-      setForm({ dccType: view.dccType, kind: 'project' });
-      setFormPath('');
-    };
     return (
       <>
-        <UpdateActions view={view} t={t} installer={{ ...installer, runInstall }} onProject={openProject} />
+        <UpdateActions view={view} t={t} installer={installer} />
         {view.perProject && !view.updates.some((update) => !update.project) ? (
-          <button type="button" className="pd-btn secondary" disabled={pending} onClick={openProject}>
+          <button type="button" className="pd-btn secondary" disabled={pending} onClick={() => openProject(view)}>
             {t('product.connectors.addToProject')}
           </button>
         ) : null}
@@ -178,26 +158,7 @@ export function ConnectorsPanel({ t, local, views }: { t: T; local: boolean; vie
                 </div>
                 {local ? <div className="pd-list-actions">{actions(view)}</div> : null}
                 {!local && view.installable ? <div className="pd-result"><Command text={installCommand(view, t)} t={t} /></div> : null}
-                {local && form?.dccType === view.dccType ? (
-                  <form className="pd-project-form" onSubmit={(e) => {
-                    e.preventDefault();
-                    const path = formPath.trim();
-                    if (path) void runInstall(view, form.kind === 'app' ? { dcc_path: path, project: form.project } : { project: path });
-                  }}>
-                    <label className="pd-sr-only" htmlFor={`pd-path-${view.dccType}`}>
-                      {form.kind === 'app' ? t('product.connectors.app.label', { app: view.name }) : t('product.connectors.project.label')}
-                    </label>
-                    <input id={`pd-path-${view.dccType}`} className="pd-input pd-mono-text" value={formPath} autoFocus
-                      placeholder={form.kind === 'app' ? t('product.connectors.app.placeholder', { app: view.name }) : t('product.connectors.project.placeholder')}
-                      onChange={(e) => setFormPath(e.target.value)} />
-                    <button type="submit" className="pd-btn primary" disabled={!formPath.trim() || pending}>
-                      {t('product.connectors.install')}
-                    </button>
-                    <button type="button" className="pd-btn tertiary" disabled={pending} onClick={() => setForm(null)}>
-                      {t('product.action.cancel')}
-                    </button>
-                  </form>
-                ) : null}
+                {local && <ConnectorPathForm view={view} installer={installer} t={t} />}
                 {outcome ? (
                   <p className={outcome.tone === 'err' ? 'pd-result pd-error' : 'pd-result pd-note'} role="status">{outcome.text}</p>
                 ) : null}

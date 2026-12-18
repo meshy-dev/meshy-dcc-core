@@ -21,16 +21,20 @@ export type InstallReceipt = {
   core_version: string;
   installed_at: number;
   project?: string;
+  package_dir?: string;
 };
 
 export type ConnectorsPayload = {
   dcc_types: { dcc_type: string; adapters: ConnectorAdapter[] }[];
   installed?: InstallReceipt[];
   catalog?: { latest_checked?: boolean };
-  disk_versions?: Record<string, string | null>;
+  disk_versions?: Record<string, string | null | Record<string, string | null>>;
 };
 
 type LiveConnector = {
+  registered_at_unix?: number | null;
+  host_version?: string | null;
+  version?: string | null;
   dcc_type: string;
   adapter_version?: string | null;
   unsupported_reason?: string | null;
@@ -115,6 +119,24 @@ export function connectorKey(dcc: string): string {
   return dcc.toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
+function diskVersion(payload: ConnectorsPayload, dcc: string, running: LiveConnector[]) {
+  const profiles = payload.disk_versions?.[dcc];
+  if (!profiles || typeof profiles === 'string') return profiles;
+  if (!running.length) {
+    const newest = Object.keys(profiles).reduce((a, b) => !a || isNewer(b, a) ? b : a, '');
+    return profiles[newest] ?? null;
+  }
+  // A different profile cannot establish that restarting this app will help.
+  let oldest: string | undefined;
+  for (const row of running) {
+    const key = (row.host_version ?? row.version)?.match(/^([0-9]+[.][0-9]+)(?:[.]|$)/)?.[1];
+    const version = key ? profiles[key] : undefined;
+    if (!version) return version;
+    if (!oldest || isNewer(oldest, version)) oldest = version;
+  }
+  return oldest;
+}
+
 export function connectorViews(payload: ConnectorsPayload | undefined, live: LiveConnector[] = []): ConnectorView[] {
   if (!payload) return [];
   const receipts = payload.installed ?? [];
@@ -128,8 +150,15 @@ export function connectorViews(payload: ConnectorsPayload | undefined, live: Liv
       const upgradeRequired = running.some((row) => row.unsupported_reason === 'adapter_upgrade_required');
       const versions = running.flatMap((row) => row.adapter_version ? [row.adapter_version] : []);
       const oldest = versions.reduce<string | undefined>((a, b) => !a || isNewer(a, b) ? b : a, undefined);
-      const disk = payload.disk_versions?.[entry.dcc_type];
-      const recorded = installs.at(-1)?.adapter_version;
+      const receipt = installs.at(-1);
+      const recorded = receipt?.adapter_version;
+      // The inventory only returns extracted packages whose marker still exists.
+      // A verified global install can supersede a module still loaded in memory.
+      const verifiedGlobal = payload.disk_versions?.[entry.dcc_type] === undefined
+        && !adapter?.per_project && !receipt?.project && receipt?.package_dir
+        && running.every((row) => row.registered_at_unix != null && row.registered_at_unix <= receipt.installed_at);
+      const disk = verifiedGlobal && !isNewer(oldest, recorded)
+        ? recorded : diskVersion(payload, entry.dcc_type, running);
       const installedVersion = disk === undefined ? oldest ?? recorded : disk ?? undefined;
       const installed = Boolean(installedVersion || (disk === undefined && upgradeRequired));
       const state: ConnectorState = installed ? 'installed' : installable ? 'available' : 'soon';

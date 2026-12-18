@@ -59,6 +59,31 @@ describe('connectorViews', () => {
       .toMatchObject({ installedVersion: '0.1.5', restartRequired: true, updateAvailable: false });
   });
 
+  it('only suggests restarting a host whose own profile is current', () => {
+    const profiles = { ...payload, disk_versions: { blender: { '4.5': '0.1.4', '5.0': '0.1.5' } } };
+    expect(connectorViews(profiles, [{ ...old, host_version: '4.5.1' }])[0])
+      .toMatchObject({ installedVersion: '0.1.4', updateAvailable: true, restartRequired: false });
+    expect(connectorViews(profiles, [{ ...old, host_version: '5.0.1' }])[0])
+      .toMatchObject({ installedVersion: '0.1.5', updateAvailable: false, restartRequired: true });
+    expect(connectorViews(profiles, [old])[0].updateAvailable).toBe(true);
+    expect(connectorViews(profiles, [{ ...old, version: '5.0.1' }, { ...old, version: '4.5.1' }])[0].updateAvailable).toBe(true);
+    expect(connectorViews(profiles)[0].installedVersion).toBe('0.1.5');
+  });
+
+  it('uses a verified global package to prompt for restart without applying that to other projects', () => {
+    const maya = {
+      dcc_types: [{ dcc_type: 'maya', adapters: [{ name: 'm', version: '0.1.5', catalog_install_available: true }] }],
+      installed: [{ ...payload.installed[0], dcc_type: 'maya', adapter_version: '0.1.5', package_dir: '/package' }],
+    };
+    const running = [{ ...old, dcc_type: 'maya', registered_at_unix: 1 }];
+    expect(connectorViews(maya, running)[0])
+      .toMatchObject({ installedVersion: '0.1.5', restartRequired: true, updateAvailable: false });
+    expect(connectorViews(maya, [{ ...running[0], registered_at_unix: 2 }])[0])
+      .toMatchObject({ installedVersion: '0.1.4', restartRequired: false, updateAvailable: true });
+    expect(connectorViews({ ...maya, installed: [{ ...maya.installed[0], project: '/other' }] }, running)[0])
+      .toMatchObject({ restartRequired: false, updateAvailable: true });
+  });
+
   it('still offers the current release when the old host reports no version', () => {
     const unversioned = { ...old, adapter_version: null };
     const view = connectorViews({ ...payload, installed: [], disk_versions: { blender: '0.1.4' } }, [unversioned])[0];
