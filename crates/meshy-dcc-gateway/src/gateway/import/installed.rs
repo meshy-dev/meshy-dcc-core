@@ -3,7 +3,7 @@
 //! Combines the bundled catalog's declarations, install receipts and launch
 //! plans. Returns no filesystem paths.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::catalog::bundled_entries;
@@ -69,26 +69,31 @@ pub(crate) fn classify_installed_dccs_from_receipts(
         }
     }
 
+    // A global receipt supersedes old project receipts even when timestamps tie.
+    let global_receipts: BTreeSet<_> = receipts
+        .iter()
+        .filter(|receipt| receipt.project.is_none())
+        .map(|receipt| dcc_key(&receipt.dcc_type))
+        .collect();
     let mut installed: BTreeMap<String, InstalledDccInfo> = BTreeMap::new();
 
     for receipt in receipts {
         let dcc = normalize_dcc(&receipt.dcc_type);
-        let lookup_key =
-            meshy_dcc_lifecycle::application::instance_launch::plan::normalized_dcc_key(&dcc);
-        let launch_plan_exists = meshy_dcc_lifecycle::application::instance_launch::can_start_host(
-            registry_dir,
-            transition,
-            &dcc,
-        );
-
-        // Catalog declarations are authoritative for built-in hosts: an incidental
-        // `project` path on an older receipt must not turn a global host (e.g.
-        // Blender, Painter, Maya, 3ds Max, Houdini) into a non-launchable per-project host.
+        let lookup_key = dcc_key(&dcc);
         let per_project = catalog_by_dcc
             .get(&lookup_key)
             .copied()
             .unwrap_or(receipt.project.is_some());
-        let can_auto_launch = !per_project && launch_plan_exists;
+        let project_receipt_for_global = !per_project && receipt.project.is_some();
+        if project_receipt_for_global && global_receipts.contains(&lookup_key) {
+            continue;
+        }
+        let can_auto_launch = !per_project
+            && meshy_dcc_lifecycle::application::instance_launch::can_start_host(
+                registry_dir,
+                transition,
+                &dcc,
+            );
 
         installed.insert(
             dcc.clone(),
@@ -100,7 +105,9 @@ pub(crate) fn classify_installed_dccs_from_receipts(
                 adapter_version: Some(receipt.adapter_version.clone()),
                 per_project,
                 can_auto_launch,
-                installed: true,
+                // After a switch to global installation, a project receipt alone
+                // cannot establish that opening the host would connect it.
+                installed: !project_receipt_for_global || can_auto_launch,
             },
         );
     }
@@ -216,6 +223,60 @@ mod tests {
                 !info.can_auto_launch,
                 "expected {per_proj} can_auto_launch == false"
             );
+        }
+    }
+
+    #[test]
+    fn global_install_requires_a_global_receipt_or_a_usable_plan_after_migration() {
+        use meshy_dcc_lifecycle::application::install::receipt::InstallReceipt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let classify = |receipts: &[InstallReceipt]| {
+            super::classify_installed_dccs_from_receipts(
+                super::bundled_entries(),
+                receipts,
+                dir.path(),
+                None,
+            )
+        };
+        let project = InstallReceipt {
+            dcc_type: "blender".into(),
+            adapter_version: "1.0.0".into(),
+            core_version: "0.4.0".into(),
+            installed_at: 1,
+            project: Some(dir.path().join("project")),
+            package_dir: None,
+        };
+        let global = InstallReceipt {
+            project: None,
+            adapter_version: "2.0.0".into(),
+            ..project.clone()
+        };
+
+        assert!(classify(&[]).is_empty());
+        let legacy = classify(std::slice::from_ref(&project));
+        assert!(!legacy[0].installed);
+        assert!(!legacy[0].per_project);
+        assert!(!legacy[0].can_auto_launch);
+        for receipts in [
+            vec![global.clone()],
+            vec![project.clone(), global.clone()],
+            vec![global.clone(), project.clone()],
+        ] {
+            let hosts = classify(&receipts);
+            assert_eq!(hosts.len(), 1);
+            assert!(hosts[0].installed);
+            assert!(!hosts[0].can_auto_launch);
+            assert_eq!(hosts[0].adapter_version.as_deref(), Some("2.0.0"));
+        }
+
+        let plans = dir
+            .path()
+            .join(meshy_dcc_lifecycle::domain::start_instance::LAUNCH_PLAN_DIR_NAME);
+        write_plan(&plans, "blender", &[]);
+        for receipts in [vec![project.clone()], vec![project, global]] {
+            let hosts = classify(&receipts);
+            assert!(hosts[0].installed && hosts[0].can_auto_launch);
         }
     }
 

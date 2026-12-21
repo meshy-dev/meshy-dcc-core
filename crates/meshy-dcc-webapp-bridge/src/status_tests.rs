@@ -335,6 +335,10 @@ async fn each_step_of_the_conclusion() {
         .published("3dsmax", false)
         .published("houdini", false);
     let not_enabled = expect("legacy", Some("import_not_enabled"), None, &[]);
+    let mut legacy_project = Scenario::on()
+        .installed("maya", false, false)
+        .published("maya", false);
+    legacy_project.installed[0].installed = false;
     let rows: Vec<(&str, Scenario, &str, Option<Expected>)> = vec![
         // 1. Website imports are off: every DCC, whatever its state.
         ("1/off-live", off.clone(), "blender", Some(not_enabled)),
@@ -472,6 +476,17 @@ async fn each_step_of_the_conclusion() {
             Some(expect("open", Some("host_not_running"), None, &[])),
         ),
         // 5. Not installed.
+        (
+            "5/project-receipt-before-global-install",
+            legacy_project,
+            "maya",
+            Some(expect(
+                "legacy",
+                Some("adapter_not_installed"),
+                Some("meshy-dcc install --dcc-type maya --execute"),
+                &[],
+            )),
+        ),
         (
             "5/not-installed",
             Scenario::on().published("3dsmax", false),

@@ -150,7 +150,9 @@ export function connectorViews(payload: ConnectorsPayload | undefined, live: Liv
       const upgradeRequired = running.some((row) => row.unsupported_reason === 'adapter_upgrade_required');
       const versions = running.flatMap((row) => row.adapter_version ? [row.adapter_version] : []);
       const oldest = versions.reduce<string | undefined>((a, b) => !a || isNewer(a, b) ? b : a, undefined);
-      const receipt = installs.at(-1);
+      // Keep offering a global update for old projects until a global receipt exists.
+      const globalReceipt = adapter?.per_project ? undefined : installs.filter((r) => !r.project).at(-1);
+      const receipt = globalReceipt ?? installs.at(-1);
       const recorded = receipt?.adapter_version;
       // The inventory only returns extracted packages whose marker still exists.
       // A verified global install can supersede a module still loaded in memory.
