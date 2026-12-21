@@ -410,8 +410,17 @@ impl PendingImportStore {
         {
             return Err(DismissRefusal::ImportUnsettled);
         }
+        let declined =
+            item.status == PendingImportStatus::Pending && item.attempt_request_id.is_none();
         item.status = PendingImportStatus::Dismissed;
-        Ok(item.clone())
+        let item = item.clone();
+        drop(guard);
+        if declined {
+            crate::gateway::import::notify_local(crate::gateway::import::ImportEvent::Dismissed {
+                dcc: &item.dcc_type,
+            });
+        }
+        Ok(item)
     }
 }
 

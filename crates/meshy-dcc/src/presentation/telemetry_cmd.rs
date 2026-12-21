@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 pub(crate) enum TelemetryAction {
     /// Show whether anonymous usage telemetry is on, and why.
     Status,
-    /// Print the request the next daily send would post. Sends nothing.
+    /// Preview the next report from a running gateway without sending it.
     Preview,
     /// Turn telemetry on.
     On,
@@ -59,7 +59,9 @@ pub(crate) async fn run(base_url: &str, action: TelemetryAction) -> anyhow::Resu
                 .get(&url)
                 .send()
                 .await
-                .with_context(|| format!("could not reach the gateway at {base_url}"))?;
+                .with_context(|| {
+                    format!("telemetry preview requires a running gateway at {base_url}")
+                })?;
             let status = response.status();
             let body: Value = response.json().await.unwrap_or(Value::Null);
             anyhow::ensure!(

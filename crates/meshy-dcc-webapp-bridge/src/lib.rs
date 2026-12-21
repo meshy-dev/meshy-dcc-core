@@ -32,6 +32,7 @@ pub mod api;
 mod cors;
 pub mod diagnostics;
 mod status;
+mod usage;
 
 #[cfg(test)]
 mod api_tests;
@@ -153,6 +154,17 @@ impl WebappBridge {
 }
 
 impl LoopbackExtension for WebappBridge {
+    fn telemetry_rows(
+        &self,
+        counts: &meshy_dcc_gateway::telemetry::Counters,
+    ) -> Vec<(&'static str, serde_json::Value)> {
+        usage::rows(counts)
+    }
+
+    fn local_import(&self, event: meshy_dcc_gateway::import::ImportEvent<'_>) {
+        usage::local(event);
+    }
+
     fn mount_prefix(&self) -> &str {
         WEBAPP_MOUNT_PREFIX
     }
@@ -167,7 +179,8 @@ impl LoopbackExtension for WebappBridge {
         }
         .accepting_urls(false)
         .expecting_tickets()
-        .non_interactive();
+        .non_interactive()
+        .with_observer(usage::website);
         let account = self.account.clone().unwrap_or_else(|| context.account());
         if self.import_enabled {
             context.register_activity_probe(service.activity_probe());

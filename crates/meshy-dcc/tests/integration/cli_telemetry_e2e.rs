@@ -9,7 +9,7 @@ use serde_json::Value;
 
 const NOTICE_TEXT: &str = "anonymous, aggregate usage counts";
 
-fn cli(home: &Path, envs: &[(&str, &str)], args: &[&str]) -> Output {
+fn command(home: &Path, envs: &[(&str, &str)]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_meshy-dcc"));
     command
         .env("HOME", home)
@@ -40,6 +40,10 @@ fn cli(home: &Path, envs: &[(&str, &str)], args: &[&str]) -> Output {
         command.env(key, value);
     }
     command
+}
+
+fn cli(home: &Path, envs: &[(&str, &str)], args: &[&str]) -> Output {
+    command(home, envs)
         .args(["--no-auto-gateway", "--output", "json"])
         .args(args)
         .output()
@@ -121,6 +125,32 @@ fn switches_persist_in_settings_and_reset_makes_a_new_id() {
 }
 
 #[test]
+fn preview_never_starts_a_stopped_gateway() {
+    let home = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    // Leave automatic startup enabled. An attempt to launch this missing
+    // executable would fail before reaching the preview request.
+    let result = command(home.path(), &[])
+        .env("MESHY_DCC_GATEWAY_PORT", port.to_string())
+        .arg("--auto-gateway-bin")
+        .arg(home.path().join("absent-gateway"))
+        .args(["telemetry", "preview"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(
+        stderr(&result).contains("preview requires a running gateway"),
+        "{}",
+        stderr(&result)
+    );
+    assert!(!home.path().join(".meshy-dcc/telemetry").exists());
+}
+
+#[test]
 fn bug_report_never_carries_the_install_id() {
     let home = tempfile::tempdir().unwrap();
     let id = json(&cli(home.path(), &[], &["telemetry", "reset"]))["install_id"]
@@ -136,4 +166,55 @@ fn bug_report_never_carries_the_install_id() {
         stderr(&report)
     );
     assert!(!text.contains(&id));
+}
+
+#[test]
+fn installation_counts_are_local_private_and_opt_out() {
+    let home = tempfile::tempdir().unwrap();
+    let counters = home.path().join(".meshy-dcc/telemetry/counters.log");
+    // Force a plan error independently of any cached installation catalog.
+    let missing = home.path().join("private_catalog.yml");
+    let install = [
+        "install",
+        "--execute",
+        "--offline",
+        "--catalog",
+        missing.to_str().unwrap(),
+        "--dcc-type",
+        "private_connector",
+        "--project",
+        "private_project",
+    ];
+    let failed = cli(home.path(), &[], &install);
+    assert!(!failed.status.success());
+    let report: Value = serde_json::from_slice(&failed.stdout)
+        .unwrap_or_else(|err| panic!("{err}: {}", stderr(&failed)));
+    assert_eq!(report["error"]["code"], "INSTALL_PLAN_FAILED", "{report}");
+    let text = std::fs::read_to_string(&counters).unwrap();
+    assert!(text.contains("install|cli|other|submitted"));
+    assert!(
+        text.contains(
+            "install|cli|other|error|install_preflight_failed|install:INSTALL_PLAN_FAILED"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("private"));
+    json(&cli(home.path(), &[], &["telemetry", "off"]));
+    cli(home.path(), &[], &install);
+    assert!(!counters.exists());
+}
+
+#[cfg(feature = "webapp-import")]
+#[test]
+fn invalid_import_link_counts_no_link_data() {
+    let home = tempfile::tempdir().unwrap();
+    let link = [
+        "handle-url",
+        "meshy-dcc://import?v=2&dcc=blender&ticket=private_ticket&name=private_scene",
+    ];
+    assert!(!cli(home.path(), &[], &link).status.success());
+    let text =
+        std::fs::read_to_string(home.path().join(".meshy-dcc/telemetry/counters.log")).unwrap();
+    assert!(text.contains("import|link|blender|error|precheck|invalid_link|link:invalid"));
+    assert!(!text.contains("private"));
 }

@@ -107,6 +107,7 @@ impl std::fmt::Debug for Fingerprint {
 /// One tracked import job.
 #[derive(Debug, Clone)]
 pub(crate) struct JobRecord {
+    pub observer: Option<fn(super::ImportEvent<'_>)>,
     pub job_id: String,
     pub request_id: String,
     pub status: JobStatus,
@@ -148,6 +149,7 @@ pub(crate) struct JobRecord {
 impl JobRecord {
     pub(crate) fn running(request: &ValidatedImportRequest, stage: &str) -> Self {
         Self {
+            observer: None,
             job_id: format!("job-{}", Uuid::new_v4().simple()),
             request_id: request.request_id.clone(),
             status: JobStatus::Running,
@@ -254,6 +256,31 @@ impl JobRecord {
             self.stage = stage.to_string();
         }
         self.finish()
+    }
+
+    /// Move the notification out of the store once, even when no client
+    /// polls this job. Run observers only after releasing the store lock.
+    fn completion(&mut self) -> Option<impl FnOnce() + use<>> {
+        let finished = self.finished_at?;
+        let observe = self.observer.take()?;
+        let dcc = self.request.dcc_type.clone();
+        let ticket = matches!(self.request.source, AssetSource::Ticket(_));
+        let stage = self.stage.clone();
+        let code = self.code.clone();
+        let diagnostics = self.diagnostics();
+        let details = self.details.clone();
+        let elapsed_ms = millis(finished.saturating_duration_since(self.created_at));
+        Some(move || {
+            observe(super::ImportEvent::Finished {
+                dcc: &dcc,
+                ticket,
+                stage: &stage,
+                code: code.as_deref(),
+                diagnostics: diagnostics.as_ref(),
+                details: details.as_ref(),
+                elapsed_ms,
+            })
+        })
     }
 
     /// Mark the job ended. Returns its staged directory when it is to be
@@ -782,12 +809,21 @@ impl ImportJobStore {
     /// staged directories that were let go.
     fn with<R>(&self, f: impl FnOnce(&mut Jobs, &mut Vec<PathBuf>) -> R) -> R {
         let mut removed = Vec::new();
-        let result = {
+        let (result, notifications) = {
             let mut jobs = self.inner.lock();
             removed.extend(jobs.tidy());
-            f(&mut jobs, &mut removed)
+            let result = f(&mut jobs, &mut removed);
+            let notifications = jobs
+                .jobs
+                .values_mut()
+                .filter_map(JobRecord::completion)
+                .collect::<Vec<_>>();
+            (result, notifications)
         };
         remove_dirs(&removed);
+        for notify in notifications {
+            notify();
+        }
         result
     }
 

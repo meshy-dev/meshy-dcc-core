@@ -137,6 +137,11 @@ test.describe('meshy-dcc ui', () => {
 
   test('a connector link focuses a card and opens its project form without installing', async ({ page }) => {
     let installs = 0;
+    const actions: unknown[] = [];
+    await page.route('**/admin/api/connectors/activity', (route) => {
+      actions.push(route.request().postDataJSON());
+      return route.fulfill({ json: { ok: true } });
+    });
     await page.route('**/admin/api/connectors/install', (route) => { installs++; return route.abort(); });
     await page.setViewportSize({ width: 1050, height: 330 });
     await page.goto('/admin/?tab=connectors&dcc=godot');
@@ -147,6 +152,12 @@ test.describe('meshy-dcc ui', () => {
     await expect.poll(() => page.locator('main').evaluate((main) => main.scrollTop)).toBeGreaterThan(0);
     await expect(page.getByRole('searchbox')).toHaveValue('');
     await expect(page.locator('.pd-list li').filter({ hasText: 'Blender' })).toBeVisible();
+    await card.getByRole('textbox').fill('/private/project');
+    await card.getByRole('button', { name: 'Cancel' }).click();
+    await expect.poll(() => actions).toEqual([
+      { dcc_type: 'godot', outcome: 'form_opened' },
+      { dcc_type: 'godot', outcome: 'form_cancelled' },
+    ]);
     expect(installs).toBe(0);
   });
 

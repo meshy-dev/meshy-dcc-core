@@ -1,5 +1,5 @@
 import { useCallback, useId, useState } from 'react';
-import { errorCode, errorMessage, useInstallConnector, useInstallingConnector } from './api';
+import { countConnectorActivity, errorCode, errorMessage, useInstallConnector, useInstallingConnector } from './api';
 import type { ConnectorView, InstallReport } from './model';
 import type { T } from './ui';
 
@@ -22,12 +22,16 @@ export function useConnectorInstaller(t: T) {
   const pending = useInstallingConnector();
   const [form, setForm] = useState<PathForm | null>(null);
   const openProject = useCallback((view: ConnectorView) => {
+    countConnectorActivity(view.dccType, 'form_opened');
     setForm({ dccType: view.dccType, kind: 'project' });
   }, []);
   const [outcomes, setOutcomes] = useState<Record<string, Outcome>>({});
 
   const runInstall = async (view: ConnectorView, paths: Paths = {}) => {
-    if (view.running && !window.confirm(t('product.connectors.restartConfirm', { app: view.name }))) return;
+    if (view.running && !window.confirm(t('product.connectors.restartConfirm', { app: view.name }))) {
+      countConnectorActivity(view.dccType, 'restart_declined');
+      return;
+    }
     setOutcomes((prev) => ({ ...prev, [view.dccType]: { tone: 'busy', text: t('product.connectors.installing') } }));
     let outcome: Outcome;
     try {
@@ -41,7 +45,10 @@ export function useConnectorInstaller(t: T) {
           ? { tone: 'err', text: t('product.connectors.app.notFound', { app: view.name }) }
           : { tone: 'err', text: t('product.connectors.failed', { reason: reportReason(report) }) };
       if (installed) setForm(null);
-      if (appMissing) setForm({ dccType: view.dccType, kind: 'app', project: paths.project });
+      if (appMissing) {
+        countConnectorActivity(view.dccType, 'form_opened');
+        setForm({ dccType: view.dccType, kind: 'app', project: paths.project });
+      }
     } catch (err) {
       const code = errorCode(err);
       outcome = code === 'install_in_progress'
@@ -51,7 +58,11 @@ export function useConnectorInstaller(t: T) {
     setOutcomes((prev) => ({ ...prev, [view.dccType]: outcome }));
   };
 
-  return { pending, outcomes, runInstall, form, openProject, closeForm: () => setForm(null) };
+  const closeForm = () => {
+    if (form) countConnectorActivity(form.dccType, 'form_cancelled');
+    setForm(null);
+  };
+  return { pending, outcomes, runInstall, form, openProject, closeForm };
 }
 
 type Installer = ReturnType<typeof useConnectorInstaller>;

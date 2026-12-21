@@ -212,9 +212,21 @@ fn attach_cors_headers(headers: &mut HeaderMap, origin: Option<&str>, is_preflig
 /// Scoped Origin + CORS + Private Network Access middleware for `/webapp/v1/*`.
 pub async fn webapp_origin_cors_middleware(
     State(context): State<ExtensionContext>,
-    req: Request<Body>,
+    mut req: Request<Body>,
     next: Next,
 ) -> Response {
+    let import = req.uri().path() == "/import" && req.method() == Method::POST;
+    let received_at = std::time::SystemTime::now();
+    if import {
+        req.extensions_mut()
+            .insert(meshy_dcc_gateway::import::ImportArrival(received_at));
+    }
+    let forbidden = |code: &str, message: String| {
+        if import {
+            crate::usage::refused("", code, received_at);
+        }
+        forbidden(code, message)
+    };
     let has_origin = req.headers().contains_key(header::ORIGIN);
     let has_fetch_site = req.headers().contains_key("sec-fetch-site");
     let from_browser = has_origin || has_fetch_site;
@@ -283,6 +295,9 @@ pub async fn webapp_origin_cors_middleware(
     }
 
     let mut resp = next.run(req).await;
+    if import && resp.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        crate::usage::refused("", "payload_too_large", received_at);
+    }
     if allowed_origin.is_some() {
         attach_cors_headers(resp.headers_mut(), allowed_origin.as_deref(), false);
     }

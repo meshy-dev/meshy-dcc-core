@@ -19,7 +19,7 @@ const NOTHING_IMPORTED: &str = "nothing_imported";
 
 /// The gateway's error kinds of an import call, as `svc:<kind>` reports
 /// them; any other is `svc:other`.
-const SERVICE_ERROR_KINDS: &[&str] = &[
+pub(crate) const SERVICE_ERROR_KINDS: &[&str] = &[
     "affinity-violation",
     "ambiguous",
     "backend-error",
@@ -47,7 +47,7 @@ const SERVICE_ERROR_KINDS: &[&str] = &[
 ];
 
 /// Why a host start stopped, as the lifecycle names it; `launch:<state>`.
-const LAUNCH_BLOCKING_STATES: &[&str] = &[
+pub(crate) const LAUNCH_BLOCKING_STATES: &[&str] = &[
     "adapter_bootstrap",
     "ambiguous_reuse",
     "authorization_required",

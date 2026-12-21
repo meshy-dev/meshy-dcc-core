@@ -1064,12 +1064,16 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             if execute {
                 // `--execute` is the mutation opt-in; JSON mode must never add
                 // an interactive prompt to the machine-readable contract.
+                let usage =
+                    meshy_dcc_ops::connectors::usage::Attempt::submitted(&req.dcc_type, true);
                 let report = Box::pin(meshy_dcc_ops::connectors::execute_connector_install(
                     req,
                     offline,
                     non_interactive || json,
                 ))
-                .await?;
+                .await
+                .inspect_err(|_| usage.failed("install_failed"))?;
+                usage.report(&report);
                 explicit_exit_code = Some(report.exit_code);
                 to_json(report)?
             } else {
@@ -1574,13 +1578,20 @@ async fn run_handle_url(
     } = options;
 
     if !no_auto_gateway {
-        let _ = gateway_ctrl::ensure_local_gateway_for_endpoint(
+        let ensured = gateway_ctrl::ensure_local_gateway_for_endpoint(
             &Endpoint::new(resolved_base_url),
             auto_gateway_bin,
             auto_gateway_timeout_secs,
             true,
         )
-        .await?;
+        .await;
+        #[cfg(feature = "webapp-import")]
+        if ensured.is_err()
+            && let HandledUrl::Import(payload) = &parsed
+        {
+            crate::application::handle_url::link_refusal(&payload.dcc, "unavailable");
+        }
+        ensured?;
     }
 
     match parsed {
@@ -1601,6 +1612,11 @@ async fn run_handle_url(
         HandledUrl::Import(payload) => {
             if !yes {
                 if non_interactive {
+                    #[cfg(feature = "webapp-import")]
+                    crate::application::handle_url::link_refusal(
+                        &payload.dcc,
+                        "confirmation_required",
+                    );
                     return Err(Refusal::new(
                         RefusalKind::InvalidInput,
                         "confirmation_required",
@@ -1639,13 +1655,22 @@ async fn run_handle_url(
                     }
                     // The gateway refused this link (an invalid parameter, or
                     // imports turned off): say so rather than ask anyway.
-                    Err(err) if err.downcast_ref::<Refusal>().is_some() => return Err(err),
+                    Err(err) if err.downcast_ref::<Refusal>().is_some() => {
+                        #[cfg(feature = "webapp-import")]
+                        crate::application::handle_url::link_refusal(&payload.dcc, "invalid_link");
+                        return Err(err);
+                    }
                     Err(_) => {}
                 }
 
                 // Fallback for gateways without `/admin/api/pending-imports`:
                 // prompt in a terminal or fail closed if no TTY is attached.
                 if !std::io::stdin().is_terminal() {
+                    #[cfg(feature = "webapp-import")]
+                    crate::application::handle_url::link_refusal(
+                        &payload.dcc,
+                        "confirmation_required",
+                    );
                     return Err(Refusal::new(
                         RefusalKind::InvalidInput,
                         "confirmation_required",
@@ -1668,6 +1693,8 @@ async fn run_handle_url(
                 std::io::stdin().read_line(&mut answer)?;
                 let confirmed = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
                 if !confirmed {
+                    #[cfg(feature = "webapp-import")]
+                    crate::application::handle_url::link_refusal(&payload.dcc, "import_declined");
                     return Err(Refusal::new(
                         RefusalKind::InvalidInput,
                         "import_declined",
