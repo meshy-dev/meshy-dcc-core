@@ -192,9 +192,8 @@ entries:
     maintainer: "Meshy"
     policy:
       installation: available
-    # Installs per project folder: `meshy-dcc install --dcc-type zbrush --project <folder>`.
-    # setup-project writes <folder>/.meshy-dcc/launch-plan.json (ZBrush -script <bridge>);
-    # nothing goes into the ZBrush installation or its settings.
+    # The adapter records a global ZBrush -script launch plan without changing
+    # the ZBrush installation or its settings.
     install:
       type: host-package
       platforms:
@@ -211,15 +210,23 @@ entries:
           mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/zbrush/v0-1-5/meshy-dcc-zbrush-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/zbrush-v0.1.5/meshy-dcc-zbrush-windows-x64.zip"]
           dcc_paths:
             - "%ProgramFiles%/Maxon ZBrush 20*/ZBrush.exe"
+            - "%ProgramFiles%/Maxon/ZBrush 20*/ZBrush.exe"
+            - "%ProgramFiles%/ZBrush 20*/ZBrush.exe"
             - "C:/Program Files/Maxon ZBrush 20*/ZBrush.exe"
+            - "C:/Program Files/Maxon/ZBrush 20*/ZBrush.exe"
+            - "C:/Program Files/ZBrush 20*/ZBrush.exe"
           host:
             extract: true
-            project_steps:
-              - ["{package_dir}/python/python.exe", "-m", "meshy_dcc_zbrush", "setup-project", "{project}", "--dcc-path", "{dcc_path}", "--json"]
+            steps:
+              - ["{package_dir}/python/python.exe", "-m", "meshy_dcc_zbrush", "setup-global", "--dcc-path", "{dcc_path}", "--json"]
+            uninstall:
+              - ["{package_dir}/python/python.exe", "-m", "meshy_dcc_zbrush", "uninstall-global", "--dcc-path", "{dcc_path}", "--yes", "--json"]
       host:
         extract: true
-        project_steps:
-          - ["{package_dir}/bin/meshy-dcc-zbrush", "setup-project", "{project}", "--dcc-path", "{dcc_path}", "--json"]
+        steps:
+          - ["{package_dir}/bin/meshy-dcc-zbrush", "setup-global", "--dcc-path", "{dcc_path}", "--json"]
+        uninstall:
+          - ["{package_dir}/bin/meshy-dcc-zbrush", "uninstall-global", "--dcc-path", "{dcc_path}", "--yes", "--json"]
 
   - name: "meshy-dcc-roblox"
     description: "Meshy DCC adapter for Roblox Studio: place tree, instance edits and Meshy GLB import"
@@ -231,9 +238,8 @@ entries:
     maintainer: "Meshy"
     policy:
       installation: available
-    # Installs per project: `meshy-dcc install --dcc-type roblox --project <dir with one .rbxl/.rbxlx>`.
-    # The installer also writes the Studio plugin to the user's local plugins folder;
-    # the sidecar selects Studio itself at launch; these paths only observe it.
+    # The adapter installs the shared Studio plugin and records the sidecar's
+    # global launch plan. The sidecar locates Studio at launch after updates.
     install:
       type: host-package
       platforms:
@@ -255,12 +261,16 @@ entries:
             - "C:/Program Files (x86)/Roblox/Versions/*/RobloxStudioBeta.exe"
           host:
             extract: true
-            project_steps:
-              - ["{package_dir}/python/python.exe", "-I", "-m", "meshy_dcc_roblox", "install", "--project", "{project}"]
+            steps:
+              - ["{package_dir}/python/python.exe", "-I", "-m", "meshy_dcc_roblox", "install"]
+            uninstall:
+              - ["{package_dir}/python/python.exe", "-I", "-m", "meshy_dcc_roblox", "uninstall", "--global"]
       host:
         extract: true
-        project_steps:
-          - ["{package_dir}/python/bin/python3.11", "-I", "-m", "meshy_dcc_roblox", "install", "--project", "{project}"]
+        steps:
+          - ["{package_dir}/python/bin/python3.11", "-I", "-m", "meshy_dcc_roblox", "install"]
+        uninstall:
+          - ["{package_dir}/python/bin/python3.11", "-I", "-m", "meshy_dcc_roblox", "uninstall", "--global"]
 
   - name: "meshy-dcc-maya"
     description: "Meshy DCC adapter for Autodesk Maya 2023+: scene, import, materials, rendering and save tools"
