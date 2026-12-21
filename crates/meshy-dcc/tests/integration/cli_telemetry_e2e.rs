@@ -137,3 +137,46 @@ fn bug_report_never_carries_the_install_id() {
     );
     assert!(!text.contains(&id));
 }
+
+#[test]
+fn installation_counts_are_local_private_and_opt_out() {
+    let home = tempfile::tempdir().unwrap();
+    let counters = home.path().join(".meshy-dcc/telemetry/counters.log");
+    let install = [
+        "install",
+        "--execute",
+        "--offline",
+        "--dcc-type",
+        "private_connector",
+        "--project",
+        "private_project",
+    ];
+    let failed = cli(home.path(), &[], &install);
+    assert!(!failed.status.success());
+    let text = std::fs::read_to_string(&counters).unwrap();
+    assert!(text.contains("install|cli|other|submitted"));
+    assert!(
+        text.contains(
+            "install|cli|other|error|install_preflight_failed|install:INSTALL_PLAN_FAILED"
+        )
+    );
+    assert!(!text.contains("private"));
+    json(&cli(home.path(), &[], &["telemetry", "off"]));
+    cli(home.path(), &[], &install);
+    assert!(!counters.exists());
+}
+
+#[cfg(feature = "webapp-import")]
+#[test]
+fn invalid_import_link_counts_no_link_data() {
+    let home = tempfile::tempdir().unwrap();
+    let link = [
+        "handle-url",
+        "meshy-dcc://import?v=2&dcc=blender&ticket=private_ticket&name=private_scene",
+    ];
+    assert!(!cli(home.path(), &[], &link).status.success());
+    let text =
+        std::fs::read_to_string(home.path().join(".meshy-dcc/telemetry/counters.log")).unwrap();
+    assert!(text.contains("import|link|blender|error|precheck|invalid_link|link:invalid"));
+    assert!(!text.contains("private"));
+}

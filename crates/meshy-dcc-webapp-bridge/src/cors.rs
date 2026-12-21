@@ -215,6 +215,14 @@ pub async fn webapp_origin_cors_middleware(
     req: Request<Body>,
     next: Next,
 ) -> Response {
+    let import =
+        req.uri().path() == "/import" && matches!(*req.method(), Method::POST | Method::OPTIONS);
+    let forbidden = |code: &str, message: String| {
+        if import {
+            crate::usage::refused("", code);
+        }
+        forbidden(code, message)
+    };
     let has_origin = req.headers().contains_key(header::ORIGIN);
     let has_fetch_site = req.headers().contains_key("sec-fetch-site");
     let from_browser = has_origin || has_fetch_site;
@@ -283,6 +291,9 @@ pub async fn webapp_origin_cors_middleware(
     }
 
     let mut resp = next.run(req).await;
+    if import && resp.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        crate::usage::refused("", "payload_too_large");
+    }
     if allowed_origin.is_some() {
         attach_cors_headers(resp.headers_mut(), allowed_origin.as_deref(), false);
     }

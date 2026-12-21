@@ -145,7 +145,17 @@ pub fn parse_meshy_dcc_url(raw: &str) -> anyhow::Result<HandledUrl> {
         .collect();
 
     match action.as_str() {
-        "import" => parse_import_params(&params).map(HandledUrl::Import),
+        "import" => {
+            let result = parse_import_params(&params);
+            #[cfg(feature = "webapp-import")]
+            if result.is_err() {
+                meshy_dcc_webapp_bridge::usage::link_refusal(
+                    params.get("dcc").map_or("", String::as_str),
+                    "invalid_link",
+                );
+            }
+            result.map(HandledUrl::Import)
+        }
         "open" => parse_open_params(&params).map(HandledUrl::Open),
         other => Err(invalid_uri(
             "unsupported_action",

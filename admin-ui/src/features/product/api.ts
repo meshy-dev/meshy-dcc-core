@@ -72,6 +72,10 @@ export function useAgentsQuery(enabled = true) {
   });
 }
 
+export function countConnectorActivity(dcc_type: string, outcome: 'form_opened' | 'form_cancelled' | 'restart_declined') {
+  void postJson('/connectors/activity', { dcc_type, outcome }, 3000).catch(() => {});
+}
+
 export function useInstallingConnector() {
   return useIsMutating({ mutationKey: keys.connectors }) > 0;
 }

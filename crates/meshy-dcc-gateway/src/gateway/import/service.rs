@@ -202,6 +202,37 @@ impl Drop for Submission {
     }
 }
 
+/// Facts for an entry point observing imports. Treat diagnostics and details
+/// as untrusted. Only allowlisted codes may enter usage counters.
+#[derive(Clone, Copy)]
+pub enum ImportEvent<'a> {
+    Refused {
+        dcc: &'a str,
+        ticket: bool,
+        code: &'a str,
+        diagnostics: Option<&'a super::ImportDiagnostics>,
+        elapsed_ms: u64,
+    },
+    Finished {
+        dcc: &'a str,
+        ticket: bool,
+        stage: &'a str,
+        code: Option<&'a str>,
+        diagnostics: Option<&'a super::ImportDiagnostics>,
+        details: Option<&'a Value>,
+        elapsed_ms: u64,
+    },
+    Dismissed {
+        dcc: &'a str,
+    },
+}
+
+pub(crate) fn notify_local(event: ImportEvent<'_>) {
+    for extension in crate::gateway::extension::registered_loopback_extensions() {
+        extension.local_import(event);
+    }
+}
+
 /// Imports a Meshy CDN asset into one exact live DCC instance, as a tracked
 /// job. Clones share the same jobs.
 ///
@@ -223,6 +254,7 @@ pub struct ImportService {
     /// What a non-interactive import passes as its conflict policy.
     non_interactive_policy: ConflictPolicy,
     handed_out: HandedOut,
+    observer: Option<fn(ImportEvent<'_>)>,
 }
 
 /// The import services of one gateway, for its own pages that show the
@@ -332,6 +364,7 @@ impl ImportService {
             interactive: true,
             non_interactive_policy: NON_INTERACTIVE_CONFLICT_POLICY,
             handed_out: HandedOut::default(),
+            observer: None,
         }
     }
 
@@ -459,6 +492,14 @@ impl ImportService {
         }
     }
 
+    /// Observe rejections and exactly one final result per admitted job.
+    /// Observers run outside the job store lock and must return promptly.
+    #[must_use]
+    pub fn with_observer(mut self, observer: fn(ImportEvent<'_>)) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
     /// Validate `raw`, pick its target instance and start the import job.
     /// `surface` is the route prefix the request came through, used only in
     /// error messages. A request ID that already has a job returns that job.
@@ -470,6 +511,25 @@ impl ImportService {
     /// start or confirm the host first. The account is not checked here: a
     /// ticket job waits for one when it redeems the ticket.
     pub async fn submit(
+        &self,
+        raw: &Value,
+        surface: &str,
+    ) -> Result<ImportAcceptedResponse, ImportRejection> {
+        let started = std::time::Instant::now();
+        self.submit_inner(raw, surface).await.inspect_err(|err| {
+            if let Some(observe) = self.observer {
+                observe(ImportEvent::Refused {
+                    dcc: raw["dcc_type"].as_str().unwrap_or_default(),
+                    ticket: raw.get("ticket").is_some(),
+                    code: &err.body.code,
+                    diagnostics: err.body.diagnostics.as_ref(),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                });
+            }
+        })
+    }
+
+    async fn submit_inner(
         &self,
         raw: &Value,
         surface: &str,
@@ -679,9 +739,10 @@ impl ImportService {
     /// its request ID already has.
     fn admit(
         &self,
-        record: JobRecord,
+        mut record: JobRecord,
         start: impl FnOnce(JobContext, String),
     ) -> Result<ImportAcceptedResponse, ImportRejection> {
+        record.observer = self.observer;
         match self.jobs.admit(record) {
             Admission::Inserted(record) => {
                 let accepted = record.accepted();

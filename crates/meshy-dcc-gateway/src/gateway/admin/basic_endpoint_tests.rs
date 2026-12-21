@@ -830,9 +830,36 @@ mod endpoint_contracts {
     }
 
     #[tokio::test]
+    async fn connector_activity_accepts_only_form_actions_and_known_hosts() {
+        let app = admin_router();
+        for (payload, expected) in [
+            (
+                json!({"dcc_type":"unity","outcome":"form_opened"}),
+                StatusCode::OK,
+            ),
+            (
+                json!({"dcc_type":"unity","outcome":"form_cancelled","project":"private"}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                json!({"dcc_type":"unity","outcome":"ok"}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                json!({"dcc_type":"artist","outcome":"form_cancelled"}),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let req = post_json("/api/connectors/activity", payload, Some([127, 0, 0, 1]));
+            assert_eq!(send(app.clone(), req).await.0, expected);
+        }
+    }
+
+    #[tokio::test]
     async fn installs_and_config_writes_refuse_remote_peers() {
         let app = admin_router();
         for (method, uri) in [
+            ("POST", "/api/connectors/activity"),
             ("POST", "/api/report"),
             ("POST", "/api/update"),
             ("POST", "/api/skill-library/reload"),
@@ -1093,6 +1120,7 @@ mod endpoint_contracts {
                 &state,
                 lock,
                 Duration::from_millis(50),
+                meshy_dcc_ops::connectors::usage::Attempt::submitted("blender", false),
                 async move {
                     let result = tokio::task::spawn_blocking(move || {
                         let _ = started_tx.send(());
@@ -1117,6 +1145,7 @@ mod endpoint_contracts {
                 &state,
                 lock,
                 Duration::from_secs(1),
+                meshy_dcc_ops::connectors::usage::Attempt::submitted("blender", false),
                 async move { Ok(report()) },
             )
             .await;
@@ -1143,6 +1172,7 @@ mod endpoint_contracts {
             &state,
             lock,
             Duration::from_secs(1),
+            meshy_dcc_ops::connectors::usage::Attempt::submitted("blender", false),
             async move { Ok(report()) },
         )
         .await;

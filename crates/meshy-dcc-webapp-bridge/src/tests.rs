@@ -1273,3 +1273,126 @@ async fn webapp_v1_hardens_loopback_ports_fetch_site_and_exact_hosts() {
     let (status, _, _) = read(&app, cli_req).await;
     assert_eq!(status, StatusCode::OK);
 }
+
+#[test]
+fn import_usage_is_bounded_and_excludes_untrusted_text() {
+    let mut counts = meshy_dcc_gateway::telemetry::Counters::default();
+    for n in 1..=215 {
+        counts.counts.insert(
+            format!(
+                "import|webapp|blender|error|downloading|download_failed|cdn_http:503|1.0.{n}|1"
+            ),
+            2,
+        );
+    }
+    for secret in [
+        "/Users/artist/scene.blend",
+        "private_project",
+        "mdt_private_ticket",
+        "private_token",
+        "artist",
+    ] {
+        counts.counts.insert(
+            format!("import|link|{secret}|error|submit|{secret}|svc:{secret}|{secret}|1"),
+            20,
+        );
+        counts.counts.insert(
+            format!("import|webapp|blender|error|importing|import_failed|adapter:{secret}|1.2.3|0"),
+            20,
+        );
+    }
+    let rows = crate::usage::rows(&counts);
+    assert_eq!(rows.len(), 200);
+    for (name, row) in rows {
+        assert_eq!(name, "meshy_dcc_webapp_imports");
+        assert_eq!(row["count"], 2);
+        assert_eq!(row["p95"], "100-500ms");
+        assert_eq!(row["raw_error"], "cdn_http:503");
+        assert!(!row.to_string().contains("private"));
+        assert!(!row.to_string().contains("artist"));
+    }
+}
+
+#[tokio::test]
+async fn import_usage_counts_finished_jobs_without_polling() {
+    const CASE: &str = "tests::import_usage_counts_finished_jobs_without_polling";
+    if std::env::var("MESHY_DCC_USAGE_TEST").as_deref() != Ok(CASE) {
+        let root = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", CASE, "--nocapture"])
+            .env("MESHY_DCC_USAGE_TEST", CASE)
+            .env("MESHY_DCC_SETTINGS_FILE", root.path().join("settings.json"))
+            .env("MESHY_DCC_TELEMETRY_HOST", "http://127.0.0.1:9")
+            .env("MESHY_DCC_TELEMETRY", "1")
+            .env_remove("DO_NOT_TRACK");
+        for key in meshy_dcc_gateway::telemetry::CI_VARS {
+            child.env_remove(key);
+        }
+        let out = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{stdout} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let site = Site::start().await;
+    site.redeemer
+        .answer(&ticket(1), MockAnswer::Url(site.fx.cdn_url("/hero.glb")));
+    site.redeemer
+        .answer(&ticket(2), MockAnswer::Fail(RedeemFailure::TicketExpired));
+    for i in [1, 2] {
+        let body = json!({"dcc_type":"blender","ticket":ticket(i),"request_id":format!("private-request-{i}"),"name":"private_scene"});
+        assert_eq!(site.import(&body).await.0, 202);
+        assert_eq!(site.import(&body).await.0, 202);
+    }
+    for (host, origin) in [
+        ("invalid.example", "https://meshy.ai"),
+        ("127.0.0.1:19765", "https://invalid.example"),
+    ] {
+        let mut req = browser(Method::POST, "/webapp/v1/import", origin, "{}");
+        req.headers_mut()
+            .insert(header::HOST, host.parse().unwrap());
+        assert_eq!(read(&site.app, req).await.0, StatusCode::FORBIDDEN);
+    }
+    let mut large = browser(Method::POST, "/webapp/v1/import", "https://meshy.ai", "{}");
+    large
+        .headers_mut()
+        .insert(header::CONTENT_LENGTH, "2000000".parse().unwrap());
+    assert_eq!(
+        read(&site.app, large).await.0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    let end = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let counts = meshy_dcc_gateway::telemetry::read_counters(false);
+        let rows = crate::usage::rows(&counts);
+        if rows.len() >= 5 {
+            assert_eq!(rows.len(), 5);
+            assert!(rows.iter().all(|(_, r)| r["count"] == 1));
+            assert!(
+                rows.iter()
+                    .any(|(_, r)| r["outcome"] == "ok" && r["dcc_type"] == "blender")
+            );
+            for code in [
+                "ticket_expired",
+                "host_not_allowed",
+                "origin_not_allowed",
+                "payload_too_large",
+            ] {
+                assert!(
+                    rows.iter().any(|(_, r)| r["fail_reason"] == code),
+                    "{rows:?}"
+                );
+            }
+            for secret in ["private", "mdt_", BLENDER_ID, "hero.glb"] {
+                assert!(!format!("{counts:?}").contains(secret));
+            }
+            break;
+        }
+        assert!(tokio::time::Instant::now() < end, "{rows:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

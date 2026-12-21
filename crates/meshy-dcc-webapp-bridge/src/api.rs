@@ -362,11 +362,13 @@ fn shown_field(key: &str) -> Option<&str> {
 /// account is not checked here: the job waits for one if it has to.
 async fn handle_import(State(state): State<ApiState>, headers: HeaderMap, body: Bytes) -> Response {
     if !state.import_enabled {
+        crate::usage::refused("", IMPORT_NOT_ENABLED);
         return import_not_enabled();
     }
     let object = match json_object(&headers, &body) {
         Ok(object) => object,
         Err(_) => {
+            crate::usage::refused("", "invalid_payload");
             return error_response(
                 StatusCode::BAD_REQUEST,
                 WebappError::new(
@@ -376,10 +378,15 @@ async fn handle_import(State(state): State<ApiState>, headers: HeaderMap, body: 
             );
         }
     };
+    let dcc = object
+        .get("dcc_type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     if let Some(key) = object
         .keys()
         .find(|key| FORBIDDEN_FIELDS.contains(&key.as_str()))
     {
+        crate::usage::refused(dcc, "forbidden_field");
         return error_response(
             StatusCode::BAD_REQUEST,
             WebappError::new(
@@ -392,6 +399,7 @@ async fn handle_import(State(state): State<ApiState>, headers: HeaderMap, body: 
         .keys()
         .find(|key| !IMPORT_FIELDS.contains(&key.as_str()))
     {
+        crate::usage::refused(dcc, "unknown_field");
         let message = shown_field(key).map_or_else(
             || "unknown field".to_string(),
             |key| format!("unknown field '{key}'"),

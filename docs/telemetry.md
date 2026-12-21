@@ -1,8 +1,8 @@
 # Usage telemetry
 
-Meshy DCC Core rolls up anonymous usage counts once a day and sends them to
-Meshy's analytics service, so we can see which apps, connectors and skills
-people use and where tool calls fail. It never sends what you work on.
+Meshy DCC Core reports its first start and sends anonymous daily counts to
+Meshy's analytics service. They tell us which apps, connectors and skills
+people use and where installs, imports and tool calls fail. It never sends what you work on.
 
 ## Turn it off
 
@@ -61,6 +61,7 @@ Every event name starts with `meshy_dcc_`.
 | `bug_reports_sent` | Bug reports sent (the count only) |
 | `agents` | Agent kinds the agent Skill was installed into (for example `claude-code`) |
 | `window_opened` | Whether the window was opened |
+| `service_mode` | Whether the gateway stays running without connected apps (`daemon`) or exits when idle (`ephemeral`) |
 
 `dcc_type` is one of the host types in the bundled catalog, otherwise `other`.
 Versions that do not look like version numbers are sent as `other`.
@@ -108,10 +109,40 @@ Not recognized, so their skills are `custom`:
 - An app that opens and closes between two hourly checks, since the gateway
   has to ask it while it runs.
 
+### Imports and connector installation
+
+Each row counts a group of similar actions. The most frequent groups are
+kept up to the limits below. The count goes in `value`. Each row includes
+`source`, `dcc_type`, `outcome` and, when known, `adapter_version`. The
+`p50` and `p95` duration buckets use the same ranges as tool calls. Instant
+actions such as opening a form fall in the shortest bucket.
+
+Failures and cancellations can include `fail_stage` (where the action stopped),
+`fail_reason` (a standard reason code) and `raw_error`. Despite its name,
+`raw_error` is a short structured code such as `cdn_http:404`,
+`exc:ValueError` or `install:DCC_PATH_REQUIRED`. It never contains an error
+message, stack trace or command output.
+
+- `meshy_dcc_webapp_imports` counts imports from the website (`webapp`),
+  an import link (`link`) or the local library (`admin_ui`). Outcomes are
+  `ok`, `error` and `cancelled`. Rejected requests count immediately,
+  including blocked website origins and oversized submissions. An accepted
+  job counts once when it finishes, even if the page has closed. Repeated
+  checks on the same job add nothing. Up to 200 groups a day.
+- `meshy_dcc_connector_installs` counts actions in the window (`admin_ui`)
+  and CLI installs with `--execute` (`cli`). Opening or cancelling the folder
+  or app picker and declining a restart count as `form_opened`,
+  `form_cancelled` and `restart_declined`. The window reports only the app
+  type and action for these steps. A submission (`submitted`) and its result
+  (`ok` or `error`) count separately. A timeout describes the wait for the
+  installer, which may still be running. Up to 100 groups a day.
+
 ### Lifecycle events
 
-- `meshy_dcc_installed`: the first rollup on this computer (also the first
-  after upgrading from a version without telemetry). `server_version`, `os`, `arch`.
+- `meshy_dcc_installed` marks the first gateway start with telemetry enabled,
+  including after upgrading from a version without telemetry. It sends
+  `server_version`, `os`, `arch` and `launch_mode` (`service` for a persistent
+  gateway, `manual` otherwise). Installing the CLI alone sends nothing.
 - `meshy_dcc_updated`: the gateway version changed since the last rollup.
   `from_version`, `server_version`, `os`, `arch`.
 
@@ -123,7 +154,7 @@ The request body contains an `events` array. Each event uses these fields.
 |---|---|---|
 | `eventName` | `meshy_dcc_daily_usage` | One of the event names described on this page |
 | `time` | `1800000000000` | Time of this send attempt, in Unix milliseconds. Every event and the request's client-time header use the same time. |
-| `value` | `12` | Only on `meshy_dcc_tool_calls`: the row's `count` |
+| `value` | `12` | Count for each tool-call, import or connector installation row |
 | `user.customIDs.dcc_install_id` | `ff812f9c-…` | Random install ID (UUID v4) in `~/.meshy-dcc/telemetry/install_id`. It stays separate from Meshy accounts, bug reports, and cloud OAuth/MCP requests. The event omits `userID`, `email`, `ip` and `userAgent`. |
 | `user.appVersion` | `0.2.3` | Gateway version |
 | `user.statsigEnvironment.tier` | `production` | |
@@ -143,8 +174,8 @@ The limit is 200 rows a day.
 ### Never sent
 
 Tool arguments or outputs, file paths, project, scene or instance names,
-instance or request IDs, prompts, search queries, host or computer names, user
-names, OAuth tokens or API keys, Meshy account data.
+instance, job or request IDs, prompts, search queries, host or computer names, user
+names, import tickets, signed download links, OAuth tokens or API keys, Meshy account data.
 
 ## Where the numbers come from
 
@@ -154,13 +185,15 @@ names, OAuth tokens or API keys, Meshy account data.
 - Skill names: the folder each running app loaded a skill from (its own
   `get_skill_info`), checked against the package folders in the install
   receipts.
-- Searches, bug reports, agent installs, window opened: one line each in
+- Imports, connector installation actions, searches, bug reports, agent installs
+  and window opens each add one line to
   `~/.meshy-dcc/telemetry/counters.log`, appended by the CLI or gateway. The CLI
   never touches the network for telemetry.
 
 ## Cadence and failures
 
-The gateway retries queued rollups as soon as it starts. It checks for today's
+The gateway sends the first-start event immediately, separately from the
+daily usage count. It retries queued events on startup. It checks for today's
 rollup after a 5-minute delay and then every hour. Each hourly check also
 retries the queue, even if today's rollup has already been recorded.
 

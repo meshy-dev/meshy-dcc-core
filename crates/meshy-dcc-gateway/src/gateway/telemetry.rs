@@ -21,10 +21,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+pub use meshy_dcc_updater::telemetry::{CI_VARS, read_counters, sample};
 #[allow(unused_imports)]
 pub(crate) use meshy_dcc_updater::telemetry::{
-    CI_VARS, COUNTERS, INSTALL_ID, Queues, SENDING, STATE, note_opt_out, opt_out_generation,
-    parse_counters, read_counters, read_install_id,
+    COUNTERS, INSTALL_ID, Queues, SENDING, STATE, note_opt_out, opt_out_generation, parse_counters,
+    read_install_id,
 };
 pub use meshy_dcc_updater::telemetry::{
     Counters, DELAY_ENV, DOCS_URL, ENV, HOST_ENV, NOTICE, SETTING, STATSIG_CLIENT_KEY,
@@ -64,6 +65,7 @@ pub struct RollupInput {
     pub known_skills: BTreeSet<String>,
     pub counters: Counters,
     pub window_hours: u64,
+    pub persistent: bool,
 }
 
 /// A plain identifier (host type, agent id, skill name), or `other`.
@@ -106,7 +108,7 @@ static HOST_TYPES: std::sync::LazyLock<BTreeSet<String>> = std::sync::LazyLock::
         .collect()
 });
 
-fn host_type(raw: &str) -> String {
+pub fn host_type(raw: &str) -> String {
     let value = raw.trim().to_ascii_lowercase();
     if HOST_TYPES.contains(&value) {
         value
@@ -135,16 +137,67 @@ pub fn normalize_skill(raw: &str) -> String {
     raw.trim().to_ascii_lowercase().replace('_', "-")
 }
 
+const BUCKETS: [&str; 7] = [
+    "<100ms",
+    "100-500ms",
+    "0.5-1s",
+    "1-5s",
+    "5-30s",
+    "30s-2m",
+    ">2m",
+];
+
 fn latency_bucket(ms: u64) -> &'static str {
-    match ms {
-        0..100 => "<100ms",
-        100..500 => "100-500ms",
-        500..1_000 => "0.5-1s",
-        1_000..5_000 => "1-5s",
-        5_000..30_000 => "5-30s",
-        30_000..120_000 => "30s-2m",
-        _ => ">2m",
+    BUCKETS[meshy_dcc_updater::telemetry::LATENCY_BOUNDS.partition_point(|bound| ms >= *bound)]
+}
+
+/// Group validated dimensions and add weighted percentiles without expanding
+/// counts into individual samples. Keep the most frequent rows first.
+pub fn sample_rows(
+    counters: &Counters,
+    prefix: &str,
+    event: &'static str,
+    limit: usize,
+    decode: impl Fn(&[&str]) -> Option<Value>,
+) -> Vec<(&'static str, Value)> {
+    let mut groups = BTreeMap::new();
+    for (name, count) in &counters.counts {
+        let Some((labels, index)) = name.strip_prefix(prefix).and_then(|s| s.rsplit_once('|'))
+        else {
+            continue;
+        };
+        let Some(index) = index.parse::<usize>().ok().filter(|i| *i < BUCKETS.len()) else {
+            continue;
+        };
+        let Some(row) = decode(&labels.split('|').collect::<Vec<_>>()) else {
+            continue;
+        };
+        let (_, buckets) = groups.entry(row.to_string()).or_insert((row, [0u64; 7]));
+        buckets[index] += count;
     }
+    let mut rows: Vec<_> = groups
+        .into_values()
+        .map(|(mut row, buckets)| {
+            let total: u64 = buckets.iter().sum();
+            let quantile = |p: f64| {
+                let mut rank = (total.saturating_sub(1) as f64 * p).round() as u64;
+                for (n, label) in buckets.into_iter().zip(BUCKETS) {
+                    if rank < n {
+                        return label;
+                    }
+                    rank -= n;
+                }
+                BUCKETS[0]
+            };
+            row["count"] = json!(total);
+            row["p50"] = json!(quantile(0.50));
+            row["p95"] = json!(quantile(0.95));
+            (event, row)
+        })
+        .collect();
+    rows.sort_by_key(|(_, r)| std::cmp::Reverse(r["count"].as_u64()));
+    rows.truncate(limit);
+    rows
 }
 
 fn percentile(sorted: &[u64], p: f64) -> u64 {
@@ -210,6 +263,7 @@ pub fn daily_properties(input: &RollupInput) -> Value {
 
     json!({
         "schema": 1,
+        "service_mode": if input.persistent {"daemon"} else {"ephemeral"},
         "window_hours": input.window_hours,
         "cli_version": input.counters.cli_version.as_deref().map(version_text),
         "server_version": VERSION,
@@ -256,16 +310,31 @@ const SCHEMA_VERSION: u64 = 2;
 /// every event's metadata small.
 fn statsig_events(name: &str, props: &Value, install_id: &str, now_ms: u64) -> Vec<Value> {
     let mut props = props.clone();
+    if let Some(count) = props.as_object_mut().and_then(|map| map.remove("count")) {
+        let mut key = props.clone();
+        if let Some(map) = key.as_object_mut() {
+            map.remove("p50");
+            map.remove("p95");
+        }
+        return vec![wire_event(
+            name,
+            Some(count),
+            &props,
+            &key.to_string(),
+            install_id,
+            now_ms,
+        )];
+    }
     let rows = props
         .as_object_mut()
         .and_then(|map| map.remove("tool_calls"))
         .and_then(|rows| rows.as_array().cloned())
         .unwrap_or_default();
-    let mut events = vec![statsig_event(name, None, &props, "", install_id, now_ms)];
+    let mut events = vec![wire_event(name, None, &props, "", install_id, now_ms)];
     for mut row in rows {
         let count = row.as_object_mut().and_then(|map| map.remove("count"));
         let key = format!("{}/{}/{}", row["dcc_type"], row["skill"], row["outcome"]);
-        events.push(statsig_event(
+        events.push(wire_event(
             "meshy_dcc_tool_calls",
             count,
             &row,
@@ -279,7 +348,7 @@ fn statsig_events(name: &str, props: &Value, install_id: &str, now_ms: u64) -> V
 
 /// `meta.event_id` is a UUID v5 of the install ID, day, event and row, so a
 /// retry keeps the same IDs for deduplication.
-fn statsig_event(
+fn wire_event(
     name: &str,
     value: Option<Value>,
     props: &Value,
@@ -319,30 +388,52 @@ fn statsig_event(
     event
 }
 
-/// Today's events before they are shaped for sending: lifecycle
-/// (`installed` / `updated`) then the daily rollup.
+fn platform() -> Value {
+    json!({"server_version": VERSION, "os": std::env::consts::OS, "arch": std::env::consts::ARCH})
+}
+
+/// Version changes and daily counts. The first start has its own send.
 pub fn today_events(state: &State, input: &RollupInput) -> Vec<(&'static str, Value)> {
-    let platform = json!({"server_version": VERSION, "os": std::env::consts::OS, "arch": std::env::consts::ARCH});
     let mut events = Vec::new();
-    match state.last_version.as_deref() {
-        None => events.push(("meshy_dcc_installed", platform)),
-        Some(previous) if previous != VERSION => {
-            let mut props = platform;
-            props["from_version"] = json!(version_text(previous));
-            events.push(("meshy_dcc_updated", props));
-        }
-        Some(_) => {}
+    if let Some(previous) = state.last_version.as_deref().filter(|v| *v != VERSION) {
+        let mut props = platform();
+        props["from_version"] = json!(version_text(previous));
+        events.push(("meshy_dcc_updated", props));
     }
     events.push(("meshy_dcc_daily_usage", daily_properties(input)));
+    #[cfg(feature = "admin")]
+    events.extend(sample_rows(
+        &input.counters,
+        "install|",
+        "meshy_dcc_connector_installs",
+        100,
+        meshy_dcc_ops::connectors::usage::decode,
+    ));
+    for extension in super::extension::registered_loopback_extensions() {
+        events.extend(extension.telemetry_rows(&input.counters));
+    }
     events
 }
 
-/// Queue today's events and drop the oldest days past the cap.
-fn enqueue(st: &mut State, today: &[(&'static str, Value)], install_id: &str, now: u64) {
+fn queue_batch(st: &mut State, batch: Vec<Value>, now: u64) {
     let queue = &mut st.queues.statsig;
-    queue.push(events(today, install_id, now));
+    // A failed first-start send shares its day with the later daily rollup.
+    if let Some(last) = queue.last_mut()
+        && last
+            .first()
+            .and_then(|event| event["metadata"]["rolled_up_at"].as_str())
+            .is_some_and(|time| time.starts_with(&day(now)))
+    {
+        last.extend(batch);
+    } else {
+        queue.push(batch);
+    }
     let overflow = queue.len().saturating_sub(MAX_QUEUED_DAYS);
     queue.drain(..overflow);
+}
+
+fn enqueue(st: &mut State, today: &[(&'static str, Value)], install_id: &str, now: u64) {
+    queue_batch(st, events(today, install_id, now), now);
     st.last_day = Some(day(now));
     st.last_rollup_ms = Some(now);
     st.last_version = Some(VERSION.to_string());
@@ -752,6 +843,7 @@ mod gateway_side {
             connectors,
             known_skills: known,
             counters,
+            persistent: state.gateway.gateway_persist,
             window_hours: now.saturating_sub(since_ms).div_ceil(3_600_000),
         }
     }
@@ -972,16 +1064,35 @@ mod gateway_side {
         send(&current, &install_id, clock).await
     }
 
-    fn pending_startup_state() -> Option<(State, String)> {
+    fn pending_startup_state(persistent: bool) -> Option<(State, String)> {
         if !enabled() {
             return None;
         }
-        let state = State::load();
-        if state.queues.statsig.is_empty() {
-            return None;
-        }
+        let mut state = State::load();
         let id = install_id();
-        Some((State::load(), id))
+        if state.last_version.is_none() && can_send(&id) {
+            let mut props = platform();
+            props["launch_mode"] = json!(if persistent { "service" } else { "manual" });
+            let now = now_ms();
+            queue_batch(
+                &mut state,
+                events(&[("meshy_dcc_installed", props)], &id, now),
+                now,
+            );
+            state.last_version = Some(VERSION.into());
+            state.save();
+        }
+        Some((state, id))
+    }
+
+    async fn start_delivery(persistent: bool) -> bool {
+        let Ok(Some((pending_state, id))) =
+            tokio::task::spawn_blocking(move || pending_startup_state(persistent)).await
+        else {
+            return false;
+        };
+        send(&pending_state, &id, now_ms).await;
+        true
     }
 
     /// Retry pending events at startup, then roll up after a delay and check hourly.
@@ -996,11 +1107,8 @@ mod gateway_side {
             if *yield_rx.borrow() {
                 return;
             }
-            if let Ok(Some((pending_state, id))) =
-                tokio::task::spawn_blocking(pending_startup_state).await
-            {
-                send(&pending_state, &id, now_ms).await;
-            }
+            let persistent = state.gateway.gateway_persist;
+            let mut started = start_delivery(persistent).await;
             let mut wait = delay;
             loop {
                 tokio::select! {
@@ -1010,7 +1118,13 @@ mod gateway_side {
                         continue;
                     }
                 }
-                tick(&state, now_ms).await;
+                // The saved setting may have changed since startup.
+                if !started {
+                    started = start_delivery(persistent).await;
+                }
+                if started {
+                    tick(&state, now_ms).await;
+                }
                 wait = TICK;
             }
         });
@@ -1150,6 +1264,7 @@ mod tests {
                 .collect(),
             known_skills: BTreeSet::from(["blender-interchange".to_string()]),
             counters,
+            persistent: false,
             window_hours: 24,
         }
     }
@@ -1205,7 +1320,7 @@ mod tests {
             assert!(!text.contains(secret), "{secret} leaked: {text}");
         }
         let rows = props["tool_calls"].as_array().unwrap();
-        assert_eq!(events.len(), 2 + rows.len());
+        assert_eq!(events.len(), 1 + rows.len());
         for e in &events {
             let metadata = e["metadata"].as_object().unwrap();
             assert!(metadata.values().all(Value::is_string), "{e}");
@@ -1221,7 +1336,7 @@ mod tests {
             assert_eq!(user["customIDs"], json!({"dcc_install_id": id}));
         }
         assert!(
-            !events[1]["metadata"]
+            !events[0]["metadata"]
                 .as_object()
                 .unwrap()
                 .contains_key("tool_calls")
@@ -1463,12 +1578,93 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "admin")]
+    fn install_attribution_has_bounded_private_daily_rows() {
+        let mut input = seeded();
+        for secret in [
+            "/Users/artist/private-project",
+            "secret_scene",
+            "mdt_private_ticket",
+            "private_token",
+            "artist",
+        ] {
+            input.counters.counts.insert(
+                format!("install|admin_ui|{secret}|error|{secret}|{secret}|0"),
+                1,
+            );
+            input
+                .counters
+                .counts
+                .insert(format!("install|cli|{secret}|submitted|||0"), 1);
+        }
+        input.counters.counts.insert(
+            "install|admin_ui|blender|error|invalid_project|install:invalid_project|0".into(),
+            3,
+        );
+        input.counters.counts.insert(
+            "install|admin_ui|blender|error|invalid_project|install:invalid_project|5".into(),
+            1,
+        );
+        let sent = events(&today_events(&State::default(), &input), "install", 1);
+        for secret in [
+            "artist",
+            "private",
+            "secret_scene",
+            "userID",
+            "request_id",
+            "job_id",
+            "instance_id",
+        ] {
+            assert!(!json!(sent).to_string().contains(secret));
+        }
+        let row = sent
+            .iter()
+            .find(|e| e["metadata"]["fail_reason"] == "invalid_project")
+            .unwrap();
+        assert_eq!(row["eventName"], "meshy_dcc_connector_installs");
+        assert_eq!(row["value"], 4);
+        assert_eq!(row["metadata"]["p50"], "<100ms");
+        assert_eq!(row["metadata"]["p95"], "30s-2m");
+        assert_eq!(row["metadata"]["source"], "admin_ui");
+        for host in HOST_TYPES.iter() {
+            input
+                .counters
+                .counts
+                .insert(format!("install|cli|{host}|submitted|||0"), 1);
+            for outcome in [
+                "submitted",
+                "ok",
+                "form_opened",
+                "form_cancelled",
+                "restart_declined",
+            ] {
+                input
+                    .counters
+                    .counts
+                    .insert(format!("install|admin_ui|{host}|{outcome}|||0"), 1);
+            }
+        }
+        let sent = events(&today_events(&State::default(), &input), "install", 1);
+        assert_eq!(
+            sent.iter()
+                .filter(|e| e["eventName"] == "meshy_dcc_connector_installs")
+                .count(),
+            100
+        );
+    }
+
+    #[test]
     fn lifecycle_events_carry_version_metadata() {
         let st = State::default();
         let now = 1_800_000_000_000;
         let installed = events(&today_events(&st, &seeded()), "id-1", now);
-        assert_eq!(installed[0]["eventName"], "meshy_dcc_installed");
-        assert_eq!(installed[1]["eventName"], "meshy_dcc_daily_usage");
+        assert_eq!(installed[0]["eventName"], "meshy_dcc_daily_usage");
+        assert_eq!(installed[0]["metadata"]["service_mode"], "ephemeral");
+        assert!(
+            !installed
+                .iter()
+                .any(|event| event["eventName"] == "meshy_dcc_installed")
+        );
         let updated = State {
             last_version: Some("0.2.1".into()),
             ..State::default()
@@ -1835,6 +2031,81 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn first_start_sends_install_alone_before_daily_usage() {
+            let Some(admin) = isolated(
+                "first_start_sends_install_alone_before_daily_usage",
+                &[202, 202],
+                false,
+            )
+            .await
+            else {
+                return;
+            };
+            let (stop, rx) = tokio::sync::watch::channel(false);
+            bump("install|admin_ui|unity|form_cancelled|||0");
+            spawn(admin.clone(), rx);
+            wait_until(|| {
+                State::load().last_version.is_some() && State::load().queues.statsig.is_empty()
+            })
+            .await;
+            stop.send(true).unwrap();
+            let requests = received().await;
+            assert_eq!(requests.len(), 1);
+            let startup = requests[0]["body"]["events"].as_array().unwrap();
+            assert_eq!(startup.len(), 1);
+            assert_eq!(startup[0]["eventName"], "meshy_dcc_installed");
+            assert!(matches!(
+                startup[0]["metadata"]["launch_mode"].as_str(),
+                Some("manual" | "service")
+            ));
+            assert_eq!(State::load().last_rollup_ms, None);
+            assert_eq!(State::load().last_day, None);
+            let daily = tick(&admin, || NOW).await.unwrap();
+            let rows = daily[0]["body"]["events"].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0]["eventName"], "meshy_dcc_daily_usage");
+            assert_eq!(rows[1]["metadata"]["outcome"], "form_cancelled");
+            assert!(tick(&admin, || NOW + HOUR).await.is_none());
+            assert!(read_counters(false).counts.is_empty());
+        }
+
+        #[tokio::test]
+        async fn failed_first_start_retries_once_without_using_a_second_queue_day() {
+            let Some(admin) = isolated(
+                "failed_first_start_retries_once_without_using_a_second_queue_day",
+                &[503, 503, 202],
+                false,
+            )
+            .await
+            else {
+                return;
+            };
+            let (stop, rx) = tokio::sync::watch::channel(false);
+            spawn(admin.clone(), rx);
+            for _ in 0..100 {
+                if !received().await.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            stop.send(true).unwrap();
+            let requests = received().await;
+            let installed = &requests[0]["body"]["events"][0];
+            let now = installed["time"].as_u64().unwrap();
+            let daily = tick(&admin, || now).await.unwrap();
+            assert_eq!(daily[0]["body"]["events"].as_array().unwrap().len(), 2);
+            assert_eq!(daily[0]["body"]["events"][0], *installed);
+            let (stop, rx) = tokio::sync::watch::channel(false);
+            spawn(admin, rx);
+            wait_until(|| State::load().queues.statsig.is_empty()).await;
+            stop.send(true).unwrap();
+            let retried = received().await;
+            let rows = retried[2]["body"]["events"].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0]["metadata"], installed["metadata"]);
+        }
+
+        #[tokio::test]
         async fn startup_flushes_only_pending_events_when_enabled() {
             let Some(admin) = isolated(
                 "startup_flushes_only_pending_events_when_enabled",
@@ -1845,6 +2116,9 @@ mod tests {
             else {
                 return;
             };
+            meshy_dcc_updater::settings::set_bool(SETTING, false).unwrap();
+            bump("install|admin_ui|unity|form_cancelled|||0");
+            assert!(read_counters(false).counts.is_empty());
             let (stop, rx) = tokio::sync::watch::channel(false);
             spawn(admin.clone(), rx);
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1856,6 +2130,7 @@ mod tests {
                 NOW,
             );
             State {
+                last_version: Some(VERSION.into()),
                 last_day: Some(day(NOW)),
                 last_rollup_ms: Some(NOW),
                 queues: Queues {

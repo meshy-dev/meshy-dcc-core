@@ -124,7 +124,13 @@ async fn handle_import(
         Ok(object) => Value::Object(object),
         Err(response) => return response,
     };
-    match state.service.submit(&raw, &state.surface).await {
+    // The management page posts with Origin. Other local programs can
+    // use this same endpoint for URL imports, outside the page's counts.
+    let mut service = state.service;
+    if raw.get("ticket").is_some() || headers.contains_key(header::ORIGIN) {
+        service = service.with_observer(super::service::notify_local);
+    }
+    match service.submit(&raw, &state.surface).await {
         Ok(accepted) => (StatusCode::ACCEPTED, Json(accepted)).into_response(),
         Err(err) => rejection(err),
     }
