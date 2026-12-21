@@ -766,6 +766,7 @@ impl ImportService {
             let mut err = ImportErrorResponse::new(failure.code, scrub_message(&failure.message));
             err.command = failure.command;
             err.supported_formats = failure.supported_formats;
+            err.diagnostics = failure.diagnostics.map(|diagnostics| *diagnostics);
             return Err(ImportRejection::new(status, err));
         }
         let mut record = JobRecord::running(&validated, "downloading");

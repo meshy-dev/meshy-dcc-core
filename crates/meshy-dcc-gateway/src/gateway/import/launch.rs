@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use meshy_dcc_lifecycle::application::instance_launch::{StartHostRequest, start_host};
+use meshy_dcc_lifecycle::domain::start_instance::BlockingState;
 
 use super::host::HostError;
 use super::jobs::LAUNCH_START_TIMEOUT;
@@ -25,7 +26,9 @@ pub(crate) async fn launch_host(
         interval: Duration::from_millis(500),
     })
     .await
-    .map_err(|error| HostError::new("launch_failed", format!("{error:#}"), false))?;
+    .map_err(|error| {
+        HostError::new("launch_failed", format!("{error:#}"), false).because("launch_error")
+    })?;
     if report.get("ok").and_then(Value::as_bool) == Some(true) {
         return Ok(report
             .get("instance_id")
@@ -37,10 +40,19 @@ pub(crate) async fn launch_host(
         .and_then(Value::as_str)
         .unwrap_or("the host could not be started")
         .to_string();
-    let code = if report.get("blocking_state").and_then(Value::as_str) == Some("timeout") {
-        "launch_timeout"
-    } else {
-        "launch_failed"
+    let blocking = report
+        .get("blocking_state")
+        .cloned()
+        .and_then(|state| serde_json::from_value::<BlockingState>(state).ok());
+    let error = match blocking {
+        Some(BlockingState::Timeout) => {
+            HostError::new("launch_timeout", message, false).because("launch_timeout")
+        }
+        // Why the start stopped, as the lifecycle names it.
+        Some(state) if state != BlockingState::None => {
+            HostError::new("launch_failed", message, false).because(state.as_str())
+        }
+        _ => HostError::new("launch_failed", message, false).because("launch_not_ready"),
     };
-    Err(HostError::new(code, message, false))
+    Err(error)
 }

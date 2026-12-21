@@ -21,10 +21,11 @@ use serde::Serialize;
 use serde_json::Value;
 
 use meshy_dcc_gateway::import::{
-    CandidateInstance, ImportAcceptedResponse, ImportErrorResponse, ImportRejection, ImportService,
-    JobStatus, JobStatusResponse, json_object,
+    CandidateInstance, ImportAcceptedResponse, ImportDiagnostics, ImportErrorResponse,
+    ImportRejection, ImportService, JobStatus, JobStatusResponse, json_object,
 };
 
+use crate::diagnostics::{adapter_version, diagnose, host_version};
 use crate::status::DccInstance;
 use crate::{IMPORT_NOT_ENABLED, IMPORT_NOT_ENABLED_MESSAGE};
 
@@ -89,6 +90,12 @@ pub struct WebappError {
     /// The command that installs or upgrades the connector.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// The host version of the instance the request picked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_version: Option<String>,
+    /// The connector version of the instance the request picked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter_version: Option<String>,
 }
 
 impl WebappError {
@@ -101,6 +108,7 @@ impl WebappError {
 
 impl From<ImportErrorResponse> for WebappError {
     fn from(error: ImportErrorResponse) -> Self {
+        let (host_version, adapter_version) = versions(error.diagnostics.as_ref());
         Self {
             status: "error",
             legacy_fallback: legacy_fallback(&error.code),
@@ -112,8 +120,24 @@ impl From<ImportErrorResponse> for WebappError {
                 .map(|candidates| candidates.iter().map(DccInstance::from).collect()),
             can_auto_launch: error.can_auto_launch,
             command: error.command,
+            host_version,
+            adapter_version,
         }
     }
+}
+
+/// The target's host and connector versions, as the website takes them.
+fn versions(diagnostics: Option<&ImportDiagnostics>) -> (Option<String>, Option<String>) {
+    let Some(diagnostics) = diagnostics else {
+        return (None, None);
+    };
+    (
+        diagnostics.host_version.as_deref().and_then(host_version),
+        diagnostics
+            .adapter_version
+            .as_deref()
+            .and_then(adapter_version),
+    )
 }
 
 impl From<&CandidateInstance> for DccInstance {
@@ -123,6 +147,10 @@ impl From<&CandidateInstance> for DccInstance {
             instance_short: candidate.instance_short.clone(),
             display_name: candidate.display_name.clone(),
             host_version: candidate.host_version.clone(),
+            adapter_version: candidate
+                .adapter_version
+                .as_deref()
+                .and_then(adapter_version),
             status: candidate.status.clone(),
         }
     }
@@ -204,12 +232,22 @@ pub struct WebappJob {
     pub supported_formats: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub available_formats: Option<Vec<String>>,
+    /// The target's host version, once the job has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_version: Option<String>,
+    /// The target's connector version, once the job has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter_version: Option<String>,
 }
 
 impl From<JobStatusResponse> for WebappJob {
-    fn from(job: JobStatusResponse) -> Self {
+    fn from(mut job: JobStatusResponse) -> Self {
         let status = WebappJobStatus::from(job.status);
         let ended_with_error = status == WebappJobStatus::Error;
+        let (host_version, adapter_version) = versions(job.diagnostics.as_ref());
+        if ended_with_error && let Some(code) = job.code.clone() {
+            diagnose_failure(&mut job, &code);
+        }
         Self {
             job_id: job.job_id,
             request_id: job.request_id,
@@ -233,6 +271,38 @@ impl From<JobStatusResponse> for WebappJob {
             command: job.command,
             supported_formats: job.supported_formats,
             available_formats: job.available_formats,
+            host_version,
+            adapter_version,
+        }
+    }
+}
+
+/// Add the structured diagnostics of a job that failed with `code` to its
+/// `details`: `raw_error` and `exception_type`. An empty import becomes
+/// `readback_empty`.
+fn diagnose_failure(job: &mut JobStatusResponse, code: &str) {
+    let diagnosis = diagnose(
+        code,
+        &job.stage,
+        job.details.as_ref(),
+        job.diagnostics.as_ref(),
+    );
+    if let Some((code, message)) = diagnosis.code {
+        job.code = Some(code.to_string());
+        job.message = Some(message.to_string());
+        job.retryable = Some(false);
+    }
+    let added = [
+        ("raw_error", diagnosis.raw_error),
+        ("exception_type", diagnosis.exception_type),
+    ];
+    for (key, value) in added {
+        let Some(value) = value else { continue };
+        let details = job
+            .details
+            .get_or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(details) = details.as_object_mut() {
+            details.insert(key.to_string(), Value::String(value));
         }
     }
 }

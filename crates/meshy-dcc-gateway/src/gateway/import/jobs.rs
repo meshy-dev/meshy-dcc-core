@@ -41,9 +41,9 @@ use super::targets::{
     Declaration, build_target, in_declaration_grace, per_project, read_declaration,
 };
 use super::types::{
-    AssetSource, ConflictPolicy, ImportAcceptedResponse, ImportContract, ImportTarget,
-    ImportTicket, JobStatus, JobStatusResponse, UnsupportedReason, ValidatedImportRequest,
-    retryable_code,
+    AssetSource, ConflictPolicy, ImportAcceptedResponse, ImportContract, ImportDiagnostics,
+    ImportTarget, ImportTicket, JobStatus, JobStatusResponse, UnsupportedReason,
+    ValidatedImportRequest, retryable_code,
 };
 
 /// Most jobs kept in memory.
@@ -135,6 +135,8 @@ pub(crate) struct JobRecord {
     /// When a `needs_action` job expires.
     pub action_deadline: Option<Instant>,
     pub target: Option<ImportTarget>,
+    /// What went wrong, as far as the service knows, once the job failed.
+    pub diagnostics: ImportDiagnostics,
     pub request: ValidatedImportRequest,
     pub staged: Option<StagedAsset>,
     /// Cancelled when the job is: its background work stops.
@@ -166,6 +168,7 @@ impl JobRecord {
             finished_at: None,
             action_deadline: None,
             target: None,
+            diagnostics: ImportDiagnostics::default(),
             request: request.clone(),
             staged: None,
             cancelled: CancellationToken::new(),
@@ -193,7 +196,18 @@ impl JobRecord {
             command: self.command.clone(),
             supported_formats: self.supported_formats.clone(),
             available_formats: self.available_formats.clone(),
+            diagnostics: self.diagnostics(),
         }
+    }
+
+    /// The failure's facts and the target's versions, when there are any.
+    fn diagnostics(&self) -> Option<ImportDiagnostics> {
+        let mut diagnostics = self.diagnostics.clone();
+        if let Some(target) = &self.target {
+            diagnostics.host_version = target.host_version.clone();
+            diagnostics.adapter_version = target.adapter_version.clone();
+        }
+        (!diagnostics.is_empty()).then_some(diagnostics)
     }
 
     #[must_use]
@@ -226,6 +240,7 @@ impl JobRecord {
         self.command = failure.command;
         self.supported_formats = failure.supported_formats;
         self.available_formats = failure.available_formats;
+        self.diagnostics = failure.diagnostics.map(|d| *d).unwrap_or_default();
         if let Some(stage) = failure.stage {
             self.stage = stage.to_string();
         }
@@ -336,6 +351,7 @@ impl TicketClock {
             ),
         )
         .download_step("redeem")
+        .because("prepare_timeout")
     }
 }
 
@@ -486,6 +502,13 @@ fn fetch_failure(error: &AssetFetchError) -> JobFailure {
         .download_step("fetch")
         .at("downloading");
     failure.retryable = Some(error.is_retryable());
+    match error {
+        AssetFetchError::CdnStatus { status, .. } => {
+            failure.diagnostics_mut().http_status = Some(status.as_u16());
+        }
+        AssetFetchError::DownloadFailed(_) => failure = failure.because("download_error"),
+        _ => {}
+    }
     failure
 }
 
@@ -499,6 +522,7 @@ fn download_timed_out(step: &str) -> JobFailure {
         ),
     )
     .download_step(step)
+    .because("download_timeout")
     .at("downloading")
 }
 
@@ -518,6 +542,8 @@ pub(crate) struct JobFailure {
     pub available_formats: Option<Vec<String>>,
     /// Boxed: rarely set, and it keeps every `Result<_, JobFailure>` small.
     pub details: Option<Box<Value>>,
+    /// What went wrong, as far as the service knows. Boxed as `details` is.
+    pub diagnostics: Option<Box<ImportDiagnostics>>,
 }
 
 impl JobFailure {
@@ -531,7 +557,25 @@ impl JobFailure {
             supported_formats: None,
             available_formats: None,
             details: None,
+            diagnostics: None,
         }
+    }
+
+    /// The failure's facts, to fill in.
+    fn diagnostics_mut(&mut self) -> &mut ImportDiagnostics {
+        self.diagnostics.get_or_insert_default()
+    }
+
+    /// The failure, caused by the step `cause`.
+    pub(crate) fn because(mut self, cause: &'static str) -> Self {
+        self.diagnostics_mut().cause = Some(cause);
+        self
+    }
+
+    /// The failure, with what the service knows of it.
+    pub(crate) fn with_diagnostics(mut self, diagnostics: ImportDiagnostics) -> Self {
+        self.diagnostics = (!diagnostics.is_empty()).then(|| Box::new(diagnostics));
+        self
     }
 
     /// How a failed redeem ends the job. `formats` are those it sent.
@@ -825,7 +869,8 @@ impl ImportJobStore {
                 )
             } else {
                 JobFailure::new("internal_error", "the import stopped unexpectedly")
-            };
+            }
+            .because("abandoned");
             tracing::warn!(code = %failure.code, "an import stopped without ending its job");
             removed.extend(job.fail(failure));
         });
@@ -885,7 +930,12 @@ impl ImportJobStore {
     }
 
     /// Record the outcome of an import call on a running job.
-    fn apply(&self, job_id: &str, outcome: ImportOutcome) -> Option<Instant> {
+    fn apply(
+        &self,
+        job_id: &str,
+        outcome: ImportOutcome,
+        diagnostics: ImportDiagnostics,
+    ) -> Option<Instant> {
         self.with(|jobs, removed| {
             let job = jobs
                 .jobs
@@ -898,6 +948,7 @@ impl ImportJobStore {
                     job.code = None;
                     job.message = message.map(|m| scrub_message(&m));
                     job.details = None;
+                    job.diagnostics = ImportDiagnostics::default();
                     job.readback = Some(readback);
                     job.retryable = None;
                     removed.extend(job.finish());
@@ -906,7 +957,8 @@ impl ImportJobStore {
                 // Nobody can answer a non-interactive job's question: it ends,
                 // its staged files go, and the host was left as it was.
                 ImportOutcome::NeedsAction { code, .. } if !job.request.interactive => {
-                    removed.extend(job.fail(unanswerable(&code, job).at("importing")));
+                    let failure = unanswerable(&code, job).with_diagnostics(diagnostics);
+                    removed.extend(job.fail(failure.at("importing")));
                     None
                 }
                 ImportOutcome::NeedsAction {
@@ -925,7 +977,8 @@ impl ImportJobStore {
                     Some(deadline)
                 }
                 ImportOutcome::Error { code, message } => {
-                    removed.extend(job.fail(JobFailure::new(&code, message).at("importing")));
+                    let failure = JobFailure::new(&code, message).with_diagnostics(diagnostics);
+                    removed.extend(job.fail(failure.at("importing")));
                     None
                 }
             }
@@ -971,6 +1024,7 @@ impl ImportJobStore {
             job.code = None;
             job.message = None;
             job.details = None;
+            job.diagnostics = ImportDiagnostics::default();
             job.retryable = None;
             job.action_deadline = None;
             job.request.conflict_policy = policy;
@@ -1087,7 +1141,8 @@ impl Launches {
                         "launch_timeout",
                         format!("{dcc_type} did not start within {LAUNCH_START_TIMEOUT:?}"),
                         false,
-                    )),
+                    )
+                    .because("launch_timeout")),
                 }
             })
             .await
@@ -1234,6 +1289,7 @@ impl JobContext {
                                 request.dcc_type
                             ),
                         )
+                        .because("no_instance_id")
                         .at("launching_host"),
                     );
                     return;
@@ -1244,10 +1300,11 @@ impl JobContext {
                     } else {
                         "launch_failed"
                     };
-                    ctx.jobs.fail(
-                        &id,
-                        JobFailure::new(code, error.message).at("launching_host"),
-                    );
+                    let mut failure = JobFailure::new(code, error.message);
+                    if let Some(cause) = error.cause {
+                        failure = failure.because(cause);
+                    }
+                    ctx.jobs.fail(&id, failure.at("launching_host"));
                     return;
                 }
             };
@@ -1281,10 +1338,13 @@ impl JobContext {
             None
         };
         let Ok(uuid) = Uuid::parse_str(instance_id) else {
-            return fail(JobFailure::new(
-                "launch_failed",
-                "the started host reported an invalid instance ID",
-            ));
+            return fail(
+                JobFailure::new(
+                    "launch_failed",
+                    "the started host reported an invalid instance ID",
+                )
+                .because("invalid_instance_id"),
+            );
         };
         // The job names the instance it waits for, and fails with it.
         self.jobs.update(job_id, |job| {
@@ -1312,19 +1372,25 @@ impl JobContext {
                     }
                 }
             } else if seen {
-                return fail(JobFailure::new(
-                    "instance_offline",
-                    format!("the {} instance closed before the import", request.dcc_type),
-                ));
+                return fail(
+                    JobFailure::new(
+                        "instance_offline",
+                        format!("the {} instance closed before the import", request.dcc_type),
+                    )
+                    .because("instance_closed"),
+                );
             }
             if Instant::now() >= deadline {
-                return fail(JobFailure::new(
-                    "launch_timeout",
-                    format!(
-                        "{} did not connect within {LAUNCH_REGISTRATION_TIMEOUT:?}",
-                        request.dcc_type
-                    ),
-                ));
+                return fail(
+                    JobFailure::new(
+                        "launch_timeout",
+                        format!(
+                            "{} did not connect within {LAUNCH_REGISTRATION_TIMEOUT:?}",
+                            request.dcc_type
+                        ),
+                    )
+                    .because("registration_timeout"),
+                );
             }
             tokio::time::sleep(POLL_INTERVAL).await;
         }
@@ -1528,6 +1594,7 @@ impl JobContext {
                         target.display_name, target.instance_short
                     ),
                 )
+                .because("instance_closed")
                 .at("awaiting_account"));
             }
             clock.redeem_again(Instant::now());
@@ -1672,7 +1739,7 @@ impl JobContext {
     ) {
         // Meshy packages name their images by material channel.
         let textures = meshy_texture_channels(&staged.primary_file, &staged.texture_files);
-        let outcome = execute_import(
+        let (outcome, diagnostics) = execute_import(
             self.host.as_ref(),
             target,
             request,
@@ -1683,7 +1750,7 @@ impl JobContext {
         .await;
         let unknown =
             matches!(&outcome, ImportOutcome::Error { code, .. } if code == "outcome_unknown");
-        if let Some(deadline) = self.jobs.apply(job_id, outcome) {
+        if let Some(deadline) = self.jobs.apply(job_id, outcome, diagnostics) {
             self.expire_at(deadline);
         }
         if unknown {
@@ -1720,11 +1787,22 @@ impl JobContext {
 }
 
 /// Check `request` against what `target` declared. The failure carries the
-/// code, and the command or formats the user needs. A ticket's format and
-/// animation are known, and checked, only once it is redeemed.
+/// code, the command or formats the user needs, and the target's versions.
+/// A ticket's format and animation are known, and checked, only once it is
+/// redeemed.
 // Called once per import; a refusal is the job's failure as it is.
 #[allow(clippy::result_large_err)]
 pub(crate) fn check_request(
+    host: &dyn ImportHost,
+    target: &ImportTarget,
+    request: &ValidatedImportRequest,
+) -> Result<(), JobFailure> {
+    check_contract(host, target, request)
+        .map_err(|failure| failure.with_diagnostics(ImportDiagnostics::of_target(target)))
+}
+
+#[allow(clippy::result_large_err)]
+fn check_contract(
     host: &dyn ImportHost,
     target: &ImportTarget,
     request: &ValidatedImportRequest,
@@ -1923,7 +2001,11 @@ mod tests {
             request.interactive = false;
             let job_id = importing(&store, &request, &staging);
 
-            assert_eq!(store.apply(&job_id, question(asked)), None, "{asked}");
+            assert_eq!(
+                store.apply(&job_id, question(asked), ImportDiagnostics::default()),
+                None,
+                "{asked}"
+            );
             let job = store.get(&job_id).unwrap();
             assert_eq!(job.status, JobStatus::Error, "{asked}");
             assert_eq!(job.code.as_deref(), Some(code), "{asked}");
@@ -1947,7 +2029,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let job_id = importing(&store, &request(1), dir.path());
 
-        let deadline = store.apply(&job_id, question("project_already_open"));
+        let deadline = store.apply(
+            &job_id,
+            question("project_already_open"),
+            ImportDiagnostics::default(),
+        );
         assert!(deadline.is_some());
         let job = store.get(&job_id).unwrap();
         assert_eq!(job.status, JobStatus::NeedsAction);
