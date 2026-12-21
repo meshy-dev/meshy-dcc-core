@@ -1352,6 +1352,7 @@ async fn import_usage_counts_finished_jobs_without_polling() {
         );
         return;
     }
+    crate::register();
     let site = Site::start().await;
     site.redeemer
         .answer(&ticket(1), MockAnswer::Url(site.fx.cdn_url("/hero.glb")));
@@ -1401,9 +1402,30 @@ async fn import_usage_counts_finished_jobs_without_polling() {
                     "{rows:?}"
                 );
             }
-            for secret in ["private", "mdt_", BLENDER_ID, "hero.glb"] {
+            let forbidden = [
+                "private", "mdt_", BLENDER_ID, "hero.glb", "artist", "userID",
+            ];
+            for secret in forbidden {
                 assert!(!format!("{counts:?}").contains(secret));
             }
+            let mut input = meshy_dcc_gateway::telemetry::RollupInput {
+                counters: counts,
+                ..Default::default()
+            };
+            input.counters.counts.insert(
+                "import|link|artist|error|private_scene|mdt_private_ticket|private_token|/private-project|0".into(), 1,
+            );
+            let events = meshy_dcc_gateway::telemetry::assert_private_rollup(&input, &forbidden);
+            let imports = events
+                .iter()
+                .filter(|e| e["eventName"] == "meshy_dcc_webapp_imports")
+                .collect::<Vec<_>>();
+            assert_eq!(imports.len(), 5);
+            assert!(
+                imports
+                    .iter()
+                    .all(|e| e["value"] == 1 && e["metadata"]["source"] == "webapp")
+            );
             break;
         }
         assert!(tokio::time::Instant::now() < end, "{rows:?}");

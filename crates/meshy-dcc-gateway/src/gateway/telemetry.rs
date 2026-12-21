@@ -301,6 +301,45 @@ fn events(today: &[(&'static str, Value)], install_id: &str, now_ms: u64) -> Vec
         .collect()
 }
 
+/// Exercise the real registered providers and wire format from extension
+/// tests without linking any extension into the gateway.
+#[cfg(any(test, feature = "test-support"))]
+pub fn assert_private_rollup(input: &RollupInput, forbidden: &[&str]) -> Vec<Value> {
+    let id = "11111111-2222-4333-8444-555555555555";
+    let today = today_events(&State::default(), input);
+    let events = events(&today, id, 1_800_000_000_000);
+    assert_private_events(&events, id, forbidden);
+    for event in &events {
+        assert_eq!(
+            event["metadata"]["rolled_up_at"],
+            "2027-01-15T08:00:00.000Z"
+        );
+    }
+    events
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn assert_private_events(events: &[Value], id: &str, forbidden: &[&str]) {
+    let text = serde_json::to_string(events).unwrap();
+    for &secret in forbidden {
+        assert!(!text.contains(secret), "{secret} leaked: {text}");
+    }
+    for e in events {
+        let metadata = e["metadata"].as_object().unwrap();
+        assert!(metadata.values().all(Value::is_string), "{e}");
+        assert!(serde_json::to_string(metadata).unwrap().len() <= 4096);
+        assert!(e["eventName"].as_str().unwrap().len() <= 64);
+        assert_eq!(metadata["client_type"], "meshy_dcc");
+
+        let user = e["user"].as_object().unwrap();
+        assert_eq!(
+            user.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+            BTreeSet::from(["appVersion", "customIDs", "statsigEnvironment"])
+        );
+        assert_eq!(user["customIDs"], json!({"dcc_install_id": id}));
+    }
+}
+
 /// Payload version carried in `meta.schema_version`.
 const SCHEMA_VERSION: u64 = 2;
 
@@ -1309,32 +1348,15 @@ mod tests {
         );
 
         // Check the serialized payload too, including the per-event size limit.
-        let id = "11111111-2222-4333-8444-555555555555";
-        let today = today_events(&State::default(), &seeded());
-        let events = events(&today, id, 1_800_000_000_000);
-        let text = serde_json::to_string(&events).unwrap();
-        for secret in [
-            "artist", "secret", "Users", "scene", "rig", "macbook", "Hero", "9f1c2d3e", "req-",
-            "dragon", "/", "\\\\",
-        ] {
-            assert!(!text.contains(secret), "{secret} leaked: {text}");
-        }
+        let events = assert_private_rollup(
+            &seeded(),
+            &[
+                "artist", "secret", "Users", "scene", "rig", "macbook", "Hero", "9f1c2d3e", "req-",
+                "dragon", "/", "\\\\",
+            ],
+        );
         let rows = props["tool_calls"].as_array().unwrap();
         assert_eq!(events.len(), 1 + rows.len());
-        for e in &events {
-            let metadata = e["metadata"].as_object().unwrap();
-            assert!(metadata.values().all(Value::is_string), "{e}");
-            assert!(serde_json::to_string(metadata).unwrap().len() <= 4096);
-            assert!(e["eventName"].as_str().unwrap().len() <= 64);
-            assert_eq!(metadata["client_type"], "meshy_dcc");
-            assert_eq!(metadata["rolled_up_at"], "2027-01-15T08:00:00.000Z");
-            let user = e["user"].as_object().unwrap();
-            assert_eq!(
-                user.keys().map(String::as_str).collect::<BTreeSet<_>>(),
-                BTreeSet::from(["appVersion", "customIDs", "statsigEnvironment"])
-            );
-            assert_eq!(user["customIDs"], json!({"dcc_install_id": id}));
-        }
         assert!(
             !events[0]["metadata"]
                 .as_object()
@@ -2043,6 +2065,9 @@ mod tests {
             };
             let (stop, rx) = tokio::sync::watch::channel(false);
             bump("install|admin_ui|unity|form_cancelled|||0");
+            bump(
+                "import|link|artist|error|private_scene|mdt_private_ticket|private_token|/private-project|0",
+            );
             spawn(admin.clone(), rx);
             wait_until(|| {
                 State::load().last_version.is_some() && State::load().queues.statsig.is_empty()
@@ -2053,6 +2078,28 @@ mod tests {
             assert_eq!(requests.len(), 1);
             let startup = requests[0]["body"]["events"].as_array().unwrap();
             assert_eq!(startup.len(), 1);
+            assert_private_events(
+                startup,
+                &install_id(),
+                &["artist", "private", "mdt_", "userID"],
+            );
+            assert_eq!(
+                startup[0]["metadata"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from([
+                    "server_version",
+                    "os",
+                    "arch",
+                    "launch_mode",
+                    "client_type",
+                    "rolled_up_at",
+                    "meta"
+                ])
+            );
             assert_eq!(startup[0]["eventName"], "meshy_dcc_installed");
             assert!(matches!(
                 startup[0]["metadata"]["launch_mode"].as_str(),

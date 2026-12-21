@@ -9,7 +9,7 @@ use serde_json::Value;
 
 const NOTICE_TEXT: &str = "anonymous, aggregate usage counts";
 
-fn cli(home: &Path, envs: &[(&str, &str)], args: &[&str]) -> Output {
+fn command(home: &Path, envs: &[(&str, &str)]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_meshy-dcc"));
     command
         .env("HOME", home)
@@ -40,6 +40,10 @@ fn cli(home: &Path, envs: &[(&str, &str)], args: &[&str]) -> Output {
         command.env(key, value);
     }
     command
+}
+
+fn cli(home: &Path, envs: &[(&str, &str)], args: &[&str]) -> Output {
+    command(home, envs)
         .args(["--no-auto-gateway", "--output", "json"])
         .args(args)
         .output()
@@ -118,6 +122,32 @@ fn switches_persist_in_settings_and_reset_makes_a_new_id() {
     ));
     assert_eq!(dnt["enabled"], false);
     assert_eq!(dnt["disabled_reason"], "DO_NOT_TRACK");
+}
+
+#[test]
+fn preview_never_starts_a_stopped_gateway() {
+    let home = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    // Leave automatic startup enabled. An attempt to launch this missing
+    // executable would fail before reaching the preview request.
+    let result = command(home.path(), &[])
+        .env("MESHY_DCC_GATEWAY_PORT", port.to_string())
+        .arg("--auto-gateway-bin")
+        .arg(home.path().join("absent-gateway"))
+        .args(["telemetry", "preview"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(
+        stderr(&result).contains("preview requires a running gateway"),
+        "{}",
+        stderr(&result)
+    );
+    assert!(!home.path().join(".meshy-dcc/telemetry").exists());
 }
 
 #[test]

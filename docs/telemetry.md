@@ -25,7 +25,8 @@ Other commands:
 
 - `meshy-dcc telemetry status` shows whether telemetry is on, what turned it
   off, and the destination.
-- `meshy-dcc telemetry preview` shows the full request the gateway would build
+- `meshy-dcc telemetry preview` requires a running gateway. It never starts
+  or restarts one. It shows the full request the gateway would build
   from its current state and the preview time, including the URL, headers and
   body. If today's rollup has already been sent and the queue is empty, the
   preview shows no request. Nothing is sent.
