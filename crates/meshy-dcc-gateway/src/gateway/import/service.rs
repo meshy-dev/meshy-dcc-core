@@ -222,12 +222,18 @@ pub enum ImportEvent<'a> {
         details: Option<&'a Value>,
         elapsed_ms: u64,
     },
+    LinkRefused {
+        dcc: &'a str,
+        reason: &'a str,
+    },
     Dismissed {
         dcc: &'a str,
     },
 }
 
-pub(crate) fn notify_local(event: ImportEvent<'_>) {
+/// Let registered extensions observe local imports, including links that
+/// were declined before a job could start.
+pub fn notify_local(event: ImportEvent<'_>) {
     for extension in crate::gateway::extension::registered_loopback_extensions() {
         extension.local_import(event);
     }

@@ -149,10 +149,7 @@ pub fn parse_meshy_dcc_url(raw: &str) -> anyhow::Result<HandledUrl> {
             let result = parse_import_params(&params);
             #[cfg(feature = "webapp-import")]
             if result.is_err() {
-                meshy_dcc_webapp_bridge::usage::link_refusal(
-                    params.get("dcc").map_or("", String::as_str),
-                    "invalid_link",
-                );
+                link_refusal(params.get("dcc").map_or("", String::as_str), "invalid_link");
             }
             result.map(HandledUrl::Import)
         }
@@ -162,6 +159,12 @@ pub fn parse_meshy_dcc_url(raw: &str) -> anyhow::Result<HandledUrl> {
             format!("unsupported meshy-dcc:// action '{other}'; expected 'import' or 'open'"),
         )),
     }
+}
+
+#[cfg(feature = "webapp-import")]
+pub(crate) fn link_refusal(dcc: &str, reason: &str) {
+    use meshy_dcc_gateway::import::{ImportEvent, notify_local};
+    notify_local(ImportEvent::LinkRefused { dcc, reason });
 }
 
 fn parse_import_params(params: &BTreeMap<String, String>) -> anyhow::Result<ImportUriPayload> {

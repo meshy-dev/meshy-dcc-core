@@ -209,7 +209,7 @@ fn count(
 }
 
 /// Count a link that never reached the gateway's import service.
-pub fn link_refusal(dcc: &str, reason: &str) {
+fn link_refusal(dcc: &str, reason: &str) {
     let (code, raw) = match reason {
         "import_declined" => ("cancelled", "link:declined"),
         "confirmation_required" => ("invalid_link", "link:confirmation_required"),
@@ -246,6 +246,7 @@ pub(crate) fn website(event: ImportEvent<'_>) {
 
 fn observe(source: &str, event: ImportEvent<'_>) {
     let (dcc, stage, code, facts, details, ms) = match event {
+        ImportEvent::LinkRefused { dcc, reason } => return link_refusal(dcc, reason),
         ImportEvent::Dismissed { dcc } => return link_refusal(dcc, "import_declined"),
         ImportEvent::Refused {
             dcc,

@@ -1589,7 +1589,7 @@ async fn run_handle_url(
         if ensured.is_err()
             && let HandledUrl::Import(payload) = &parsed
         {
-            meshy_dcc_webapp_bridge::usage::link_refusal(&payload.dcc, "unavailable");
+            crate::application::handle_url::link_refusal(&payload.dcc, "unavailable");
         }
         ensured?;
     }
@@ -1613,7 +1613,7 @@ async fn run_handle_url(
             if !yes {
                 if non_interactive {
                     #[cfg(feature = "webapp-import")]
-                    meshy_dcc_webapp_bridge::usage::link_refusal(
+                    crate::application::handle_url::link_refusal(
                         &payload.dcc,
                         "confirmation_required",
                     );
@@ -1657,7 +1657,7 @@ async fn run_handle_url(
                     // imports turned off): say so rather than ask anyway.
                     Err(err) if err.downcast_ref::<Refusal>().is_some() => {
                         #[cfg(feature = "webapp-import")]
-                        meshy_dcc_webapp_bridge::usage::link_refusal(&payload.dcc, "invalid_link");
+                        crate::application::handle_url::link_refusal(&payload.dcc, "invalid_link");
                         return Err(err);
                     }
                     Err(_) => {}
@@ -1667,7 +1667,7 @@ async fn run_handle_url(
                 // prompt in a terminal or fail closed if no TTY is attached.
                 if !std::io::stdin().is_terminal() {
                     #[cfg(feature = "webapp-import")]
-                    meshy_dcc_webapp_bridge::usage::link_refusal(
+                    crate::application::handle_url::link_refusal(
                         &payload.dcc,
                         "confirmation_required",
                     );
@@ -1694,7 +1694,7 @@ async fn run_handle_url(
                 let confirmed = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
                 if !confirmed {
                     #[cfg(feature = "webapp-import")]
-                    meshy_dcc_webapp_bridge::usage::link_refusal(&payload.dcc, "import_declined");
+                    crate::application::handle_url::link_refusal(&payload.dcc, "import_declined");
                     return Err(Refusal::new(
                         RefusalKind::InvalidInput,
                         "import_declined",

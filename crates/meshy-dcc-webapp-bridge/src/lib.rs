@@ -32,7 +32,7 @@ pub mod api;
 mod cors;
 pub mod diagnostics;
 mod status;
-pub mod usage;
+mod usage;
 
 #[cfg(test)]
 mod api_tests;

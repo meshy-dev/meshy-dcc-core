@@ -53,9 +53,9 @@ pub use installed::dcc_key;
 pub use jobs::AwaitingImport;
 #[cfg(test)]
 pub(crate) use service::SUBMIT_HOLD;
-#[cfg(feature = "admin")]
-pub(crate) use service::notify_local;
-pub use service::{GatewayImports, ImportEvent, ImportRejection, ImportService, ResolveOutcome};
+pub use service::{
+    GatewayImports, ImportEvent, ImportRejection, ImportService, ResolveOutcome, notify_local,
+};
 pub use types::*;
 
 pub use meshy_dcc_cloud::asset::AssetFetcher;
