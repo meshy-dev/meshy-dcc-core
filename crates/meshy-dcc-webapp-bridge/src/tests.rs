@@ -1315,8 +1315,13 @@ fn import_usage_is_bounded_and_excludes_untrusted_text() {
             20,
         );
     }
-    let rows = crate::usage::rows(&counts);
-    assert_eq!(rows.len(), 200);
+    let mut rows = crate::usage::rows(&counts);
+    assert_eq!(rows.len(), 201);
+    let (_, marker) = rows.pop().unwrap();
+    assert_eq!(marker["truncated"], true);
+    assert_eq!(marker["dropped_count"], 30);
+    assert_eq!(marker["dropped_groups"], 15);
+    assert_eq!(marker["totals"]["webapp"]["terminal"]["error"], 430);
     for (name, row) in rows {
         assert_eq!(name, "meshy_dcc_webapp_imports");
         assert_eq!(row["count"], 2);
@@ -1360,9 +1365,20 @@ async fn import_usage_counts_finished_jobs_without_polling() {
         .answer(&ticket(2), MockAnswer::Fail(RedeemFailure::TicketExpired));
     for i in [1, 2] {
         let body = json!({"dcc_type":"blender","ticket":ticket(i),"request_id":format!("private-request-{i}"),"name":"private_scene"});
-        assert_eq!(site.import(&body).await.0, 202);
-        assert_eq!(site.import(&body).await.0, 202);
+        let (first, retry) = tokio::join!(site.import(&body), site.import(&body));
+        assert_eq!((first.0, retry.0), (202, 202));
+        assert_eq!(first.1["job_id"], retry.1["job_id"]);
+        if i == 1 {
+            site.job(first.1["job_id"].as_str().unwrap()).await;
+        }
     }
+    let denied = browser(
+        Method::OPTIONS,
+        "/webapp/v1/import",
+        "https://invalid.example",
+        "{}",
+    );
+    assert_eq!(read(&site.app, denied).await.0, StatusCode::FORBIDDEN);
     for (host, origin) in [
         ("invalid.example", "https://meshy.ai"),
         ("127.0.0.1:19765", "https://invalid.example"),
@@ -1380,13 +1396,53 @@ async fn import_usage_counts_finished_jobs_without_polling() {
         read(&site.app, large).await.0,
         StatusCode::PAYLOAD_TOO_LARGE
     );
+    // An earlier arrival and today's replay must still produce just one
+    // receipt. The job itself finishes on the current day.
+    site.redeemer
+        .answer(&ticket(3), MockAnswer::Fail(RedeemFailure::TicketExpired));
+    let prior = json!({"dcc_type":"blender","ticket":ticket(3),"request_id":"prior-day"});
+    let before_midnight = std::time::UNIX_EPOCH + Duration::from_secs(20_001 * 86_400 - 1);
+    site.service
+        .clone()
+        .expecting_tickets()
+        .with_observer(crate::usage::website)
+        .submit_at(&prior, crate::WEBAPP_MOUNT_PREFIX, before_midnight)
+        .await
+        .unwrap();
+    assert_eq!(site.import(&prior).await.0, 202);
     let end = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         let counts = meshy_dcc_gateway::telemetry::read_counters(false);
         let rows = crate::usage::rows(&counts);
-        if rows.len() >= 5 {
-            assert_eq!(rows.len(), 5);
-            assert!(rows.iter().all(|(_, r)| r["count"] == 1));
+        if rows.iter().any(|(_, r)| r["outcome"] == "ok")
+            && rows
+                .iter()
+                .filter(|(_, r)| r["fail_reason"] == "ticket_expired")
+                .map(|(_, r)| r["count"].as_u64().unwrap())
+                .sum::<u64>()
+                >= 2
+        {
+            let total = |phase: &str, outcome: &str| {
+                rows.iter()
+                    .filter(|(_, r)| r["phase"] == phase && r["outcome"] == outcome)
+                    .map(|(_, r)| r["count"].as_u64().unwrap())
+                    .sum::<u64>()
+            };
+            assert_eq!(total("received", "accepted"), 3);
+            let previous = rows
+                .iter()
+                .filter(|(_, r)| r["activity_day"] == "2024-10-04")
+                .collect::<Vec<_>>();
+            assert_eq!(previous.len(), 1);
+            assert_eq!(previous[0].1["outcome"], "accepted");
+            assert_eq!(previous[0].1["count"], 1);
+            assert_eq!(total("received", "rejected"), 3);
+            assert_eq!(total("terminal", "ok"), 1);
+            assert_eq!(total("terminal", "error"), 2);
+            assert!(
+                rows.iter()
+                    .all(|(_, r)| r["activity_day"].as_str().unwrap().len() == 10)
+            );
             assert!(
                 rows.iter()
                     .any(|(_, r)| r["outcome"] == "ok" && r["dcc_type"] == "blender")
@@ -1420,12 +1476,17 @@ async fn import_usage_counts_finished_jobs_without_polling() {
                 .iter()
                 .filter(|e| e["eventName"] == "meshy_dcc_webapp_imports")
                 .collect::<Vec<_>>();
-            assert_eq!(imports.len(), 5);
-            assert!(
+            assert_eq!(
                 imports
                     .iter()
-                    .all(|e| e["value"] == 1 && e["metadata"]["source"] == "webapp")
+                    .map(|e| e["value"].as_u64().unwrap())
+                    .sum::<u64>(),
+                9
             );
+            for event in imports {
+                assert_eq!(event["metadata"]["event_value"], event["value"].to_string());
+                assert_eq!(event["metadata"]["source"], "webapp");
+            }
             break;
         }
         assert!(tokio::time::Instant::now() < end, "{rows:?}");

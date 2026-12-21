@@ -21,7 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-pub use meshy_dcc_updater::telemetry::{CI_VARS, read_counters, sample};
+pub use meshy_dcc_updater::telemetry::{CI_VARS, read_counters, sample_at};
 #[allow(unused_imports)]
 pub(crate) use meshy_dcc_updater::telemetry::{
     COUNTERS, INSTALL_ID, Queues, SENDING, STATE, note_opt_out, opt_out_generation, parse_counters,
@@ -151,37 +151,20 @@ fn latency_bucket(ms: u64) -> &'static str {
     BUCKETS[meshy_dcc_updater::telemetry::LATENCY_BOUNDS.partition_point(|bound| ms >= *bound)]
 }
 
-/// Group validated dimensions and add weighted percentiles without expanding
-/// counts into individual samples. Keep the most frequent rows first.
-pub fn sample_rows(
-    counters: &Counters,
-    prefix: &str,
-    event: &'static str,
-    limit: usize,
-    decode: impl Fn(&[&str]) -> Option<Value>,
-) -> Vec<(&'static str, Value)> {
-    let mut groups = BTreeMap::new();
-    for (name, count) in &counters.counts {
-        let Some((labels, index)) = name.strip_prefix(prefix).and_then(|s| s.rsplit_once('|'))
-        else {
-            continue;
-        };
-        let Some(index) = index.parse::<usize>().ok().filter(|i| *i < BUCKETS.len()) else {
-            continue;
-        };
-        let Some(row) = decode(&labels.split('|').collect::<Vec<_>>()) else {
-            continue;
-        };
-        let (_, buckets) = groups.entry(row.to_string()).or_insert((row, [0u64; 7]));
-        buckets[index] += count;
-    }
-    let mut rows: Vec<_> = groups
-        .into_values()
-        .map(|(mut row, buckets)| {
-            let total: u64 = buckets.iter().sum();
+#[derive(Default)]
+struct Samples {
+    count: u64,
+    buckets: [u64; BUCKETS.len()],
+}
+
+impl Samples {
+    fn summarize(self, mut row: Value) -> Value {
+        row["count"] = json!(self.count);
+        let timed: u64 = self.buckets.iter().sum();
+        if timed > 0 {
             let quantile = |p: f64| {
-                let mut rank = (total.saturating_sub(1) as f64 * p).round() as u64;
-                for (n, label) in buckets.into_iter().zip(BUCKETS) {
+                let mut rank = ((timed - 1) as f64 * p).round() as u64;
+                for (n, label) in self.buckets.into_iter().zip(BUCKETS) {
                     if rank < n {
                         return label;
                     }
@@ -189,15 +172,105 @@ pub fn sample_rows(
                 }
                 BUCKETS[0]
             };
-            row["count"] = json!(total);
             row["p50"] = json!(quantile(0.50));
             row["p95"] = json!(quantile(0.95));
-            (event, row)
-        })
-        .collect();
-    rows.sort_by_key(|(_, r)| std::cmp::Reverse(r["count"].as_u64()));
-    rows.truncate(limit);
-    rows
+            row["latency_buckets"] = json!(self.buckets);
+        }
+        row
+    }
+}
+
+fn truncation_marker(rows: &[Value], limit: usize) -> Value {
+    let mut totals = json!({});
+    let mut dropped = 0;
+    for (i, row) in rows.iter().enumerate() {
+        let count = row["count"].as_u64().unwrap();
+        if i >= limit {
+            dropped += count;
+        }
+        let source = &mut totals[row["source"].as_str().unwrap()];
+        let parent = match row["phase"].as_str() {
+            Some(phase) => &mut source[phase],
+            None => source,
+        };
+        let total = &mut parent[row["outcome"].as_str().unwrap()];
+        *total = json!(total.as_u64().unwrap_or(0) + count);
+    }
+    json!({
+        "activity_day": rows[0]["activity_day"],
+        "truncated": true,
+        "count": dropped,
+        "dropped_groups": rows.len() - limit,
+        "dropped_count": dropped,
+        "totals": totals,
+    })
+}
+
+/// Group validated dimensions by UTC activity day. Keep the most frequent
+/// groups per day and account for the long tail in one additional row.
+pub fn sample_rows(
+    counters: &Counters,
+    prefix: &str,
+    event: &'static str,
+    limit: usize,
+    decode: impl Fn(&[&str]) -> Option<Value>,
+) -> Vec<(&'static str, Value)> {
+    let mut days = BTreeMap::new();
+    for (name, count) in &counters.counts {
+        let Some((labels, bucket)) = name.strip_prefix(prefix).and_then(|s| s.rsplit_once('|'))
+        else {
+            continue;
+        };
+        let (date, bucket) = match bucket.split_once(':') {
+            Some((days, index)) => {
+                let Ok(days) = days.parse::<u32>() else {
+                    continue;
+                };
+                // Bound the date to four-digit years.
+                if days > 2_932_896 {
+                    continue;
+                }
+                (day(u64::from(days) * 86_400_000), index)
+            }
+            // Older local counters did not record an activity day.
+            None => ("unknown".into(), bucket),
+        };
+        let index = if bucket == "-" {
+            None
+        } else {
+            let Some(index) = bucket.parse::<usize>().ok().filter(|i| *i < BUCKETS.len()) else {
+                continue;
+            };
+            Some(index)
+        };
+        let Some(mut row) = decode(&labels.split('|').collect::<Vec<_>>()) else {
+            continue;
+        };
+        row["activity_day"] = json!(date);
+        let groups = days.entry(date).or_insert_with(BTreeMap::new);
+        let (_, samples) = groups
+            .entry(row.to_string())
+            .or_insert_with(|| (row, Samples::default()));
+        samples.count += count;
+        if let Some(index) = index {
+            samples.buckets[index] += count;
+        }
+    }
+    let mut result = Vec::new();
+    for groups in days.into_values() {
+        let mut rows: Vec<_> = groups
+            .into_values()
+            .map(|(row, samples)| samples.summarize(row))
+            .collect();
+        rows.sort_by_key(|r| std::cmp::Reverse(r["count"].as_u64()));
+        if rows.len() > limit {
+            let marker = truncation_marker(&rows, limit);
+            rows.truncate(limit);
+            rows.push(marker);
+        }
+        result.extend(rows.into_iter().map(|row| (event, row)));
+    }
+    result
 }
 
 fn percentile(sorted: &[u64], p: f64) -> u64 {
@@ -263,6 +336,7 @@ pub fn daily_properties(input: &RollupInput) -> Value {
 
     json!({
         "schema": 1,
+        // Snapshot of persistence configuration, not evidence of OS auto-start.
         "service_mode": if input.persistent {"daemon"} else {"ephemeral"},
         "window_hours": input.window_hours,
         "cli_version": input.counters.cli_version.as_deref().map(version_text),
@@ -352,8 +426,17 @@ fn statsig_events(name: &str, props: &Value, install_id: &str, now_ms: u64) -> V
     if let Some(count) = props.as_object_mut().and_then(|map| map.remove("count")) {
         let mut key = props.clone();
         if let Some(map) = key.as_object_mut() {
-            map.remove("p50");
-            map.remove("p95");
+            // Counts and distributions are measurements, not row dimensions.
+            for key in [
+                "p50",
+                "p95",
+                "latency_buckets",
+                "dropped_groups",
+                "dropped_count",
+                "totals",
+            ] {
+                map.remove(key);
+            }
         }
         return vec![wire_event(
             name,
@@ -407,6 +490,9 @@ fn wire_event(
             (k.clone(), Value::String(text))
         })
         .collect();
+    if let Some(count) = &value {
+        metadata.insert("event_value".into(), Value::String(count.to_string()));
+    }
     metadata.insert("client_type".into(), json!("meshy_dcc"));
     metadata.insert("rolled_up_at".into(), json!(iso_utc(now_ms)));
     let meta = json!({"event_id": event_id, "schema_version": SCHEMA_VERSION});
@@ -1111,6 +1197,7 @@ mod gateway_side {
         let id = install_id();
         if state.last_version.is_none() && can_send(&id) {
             let mut props = platform();
+            // Snapshot of persistence configuration, not evidence of OS auto-start.
             props["launch_mode"] = json!(if persistent { "service" } else { "manual" });
             let now = now_ms();
             queue_batch(
@@ -1124,7 +1211,7 @@ mod gateway_side {
         Some((state, id))
     }
 
-    async fn start_delivery(persistent: bool) -> bool {
+    pub(super) async fn start_delivery(persistent: bool) -> bool {
         let Ok(Some((pending_state, id))) =
             tokio::task::spawn_blocking(move || pending_startup_state(persistent)).await
         else {
@@ -1370,6 +1457,9 @@ mod tests {
         assert_eq!(calls.len(), rows.len());
         let counted: u64 = calls.iter().map(|e| e["value"].as_u64().unwrap()).sum();
         assert_eq!(counted, 15);
+        for call in &calls {
+            assert_eq!(call["metadata"]["event_value"], call["value"].to_string());
+        }
         assert_eq!(
             calls[0]["metadata"]
                 .as_object()
@@ -1380,6 +1470,7 @@ mod tests {
             BTreeSet::from([
                 "client_type",
                 "dcc_type",
+                "event_value",
                 "meta",
                 "outcome",
                 "p50",
@@ -1645,6 +1736,8 @@ mod tests {
             .unwrap();
         assert_eq!(row["eventName"], "meshy_dcc_connector_installs");
         assert_eq!(row["value"], 4);
+        assert_eq!(row["metadata"]["event_value"], "4");
+        assert_eq!(row["metadata"]["latency_buckets"], "[3,0,0,0,0,1,0]");
         assert_eq!(row["metadata"]["p50"], "<100ms");
         assert_eq!(row["metadata"]["p95"], "30s-2m");
         assert_eq!(row["metadata"]["source"], "admin_ui");
@@ -1671,8 +1764,56 @@ mod tests {
             sent.iter()
                 .filter(|e| e["eventName"] == "meshy_dcc_connector_installs")
                 .count(),
-            100
+            101
         );
+        let marker = sent.last().unwrap();
+        assert_eq!(marker["metadata"]["truncated"], "true");
+        assert_eq!(
+            marker["metadata"]["event_value"],
+            marker["metadata"]["dropped_count"]
+        );
+        assert!(
+            marker["metadata"]["dropped_groups"]
+                .as_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                > 0
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "admin")]
+    fn activity_days_split_rows_and_ids_and_untimed_actions_skip_latency() {
+        let mut input = RollupInput::default();
+        for day in [20000, 20001] {
+            for action in [
+                "form_opened",
+                "form_cancelled",
+                "restart_declined",
+                "submitted",
+            ] {
+                input
+                    .counters
+                    .counts
+                    .insert(format!("install|admin_ui|unity|{action}|||{day}:-"), 2);
+            }
+        }
+        let rows = events(&today_events(&State::default(), &input), "install", 1);
+        assert_eq!(rows.len(), 9);
+        let mut ids = BTreeSet::new();
+        let mut days = BTreeSet::new();
+        for event in &rows[1..] {
+            let m = &event["metadata"];
+            days.insert(m["activity_day"].as_str().unwrap());
+            assert!(ids.insert(m["meta"].as_str().unwrap()));
+            assert_eq!(m["event_value"], "2");
+            assert_eq!(event["value"], 2);
+            for key in ["p50", "p95", "latency_buckets"] {
+                assert!(m.get(key).is_none());
+            }
+        }
+        assert_eq!(days, BTreeSet::from(["2024-10-04", "2024-10-05"]));
     }
 
     #[test]
@@ -2050,6 +2191,28 @@ mod tests {
                 requests[1]["client_time"],
                 retry[0]["headers"]["statsig-client-time"]
             );
+        }
+
+        #[tokio::test]
+        async fn upgrading_does_not_repeat_first_start() {
+            let Some(admin) =
+                isolated("upgrading_does_not_repeat_first_start", &[202], false).await
+            else {
+                return;
+            };
+            State {
+                last_version: Some("0.1.0".into()),
+                ..State::default()
+            }
+            .save();
+            assert!(super::super::gateway_side::start_delivery(false).await);
+            assert!(received().await.is_empty());
+            let sent = tick(&admin, || NOW).await.unwrap();
+            let rows = sent[0]["body"]["events"].as_array().unwrap();
+            assert_eq!(rows[0]["eventName"], "meshy_dcc_updated");
+            assert_eq!(rows[1]["eventName"], "meshy_dcc_daily_usage");
+            assert_eq!(received().await.len(), 1);
+            assert!(rows.iter().all(|e| e["eventName"] != "meshy_dcc_installed"));
         }
 
         #[tokio::test]

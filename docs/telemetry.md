@@ -62,7 +62,7 @@ Every event name starts with `meshy_dcc_`.
 | `bug_reports_sent` | Bug reports sent (the count only) |
 | `agents` | Agent kinds the agent Skill was installed into (for example `claude-code`) |
 | `window_opened` | Whether the window was opened |
-| `service_mode` | Whether the gateway stays running without connected apps (`daemon`) or exits when idle (`ephemeral`) |
+| `service_mode` | Snapshot of the persistence setting at rollup time, configured to stay running (`daemon`) or exit when idle (`ephemeral`). This does not verify OS auto-start. |
 
 `dcc_type` is one of the host types in the bundled catalog, otherwise `other`.
 Versions that do not look like version numbers are sent as `other`.
@@ -112,39 +112,60 @@ Not recognized, so their skills are `custom`:
 
 ### Imports and connector installation
 
-Each row counts a group of similar actions. The most frequent groups are
-kept up to the limits below. The count goes in `value`. Each row includes
-`source`, `dcc_type`, `outcome` and, for numbered releases, `adapter_version`.
-Versions with custom build labels are omitted from these rows. The
-`p50` and `p95` duration buckets use the same ranges as tool calls. Instant
-actions such as opening a form fall in the shortest bucket.
+Each detail row counts actions with the same UTC `activity_day`, `source`,
+`dcc_type`, `outcome` and other dimensions. A report can include more than
+one activity day. Older counters without a date use `unknown`. The count is in `value` and copied to `metadata.event_value`
+as a string. Use either copy once. Numbered connector releases can include
+`adapter_version`. Custom build labels are omitted.
 
-Failures and cancellations can include `fail_stage` (where the action stopped),
-`fail_reason` (a standard reason code) and `raw_error`. Despite its name,
-`raw_error` is a short structured code such as `cdn_http:404`,
-`exc:ValueError` or `install:DCC_PATH_REQUIRED`. It never contains an error
-message, stack trace or command output.
+Failures and cancellations can include `fail_stage`, `fail_reason` and
+`raw_error`. Despite its name, `raw_error` is a short structured code such
+as `cdn_http:404`, `exc:ValueError` or `install:DCC_PATH_REQUIRED`. It never
+contains an error message, stack trace or command output.
 
-- `meshy_dcc_webapp_imports` counts imports from the website (`webapp`),
-  an import link (`link`) or the local library (`admin_ui`). Outcomes are
-  `ok`, `error` and `cancelled`. Rejected requests count immediately,
-  including blocked website origins and oversized submissions. An accepted
-  job counts once when it finishes, even if the page has closed. Repeated
-  checks on the same job add nothing. Up to 200 groups a day.
-- `meshy_dcc_connector_installs` counts actions in the window (`admin_ui`)
-  and CLI installs with `--execute` (`cli`). Opening or cancelling the folder
-  or app picker and declining a restart count as `form_opened`,
-  `form_cancelled` and `restart_declined`. The window reports only the app
-  type and action for these steps. A submission (`submitted`) and its result
-  (`ok` or `error`) count separately. A timeout describes the wait for the
-  installer, which may still be running. Up to 100 groups a day.
+Timed actions include `p50`, `p95` and `latency_buckets`. The last field is a
+JSON array of seven counts in the order of the tool-call ranges above.
+Actions without a measured duration omit all three fields.
+
+**`meshy_dcc_webapp_imports`** covers the website (`webapp`), import links
+(`link`) and local library (`admin_ui`). Up to 200 detail groups per UTC day.
+
+- `phase=received` counts a new admission (`accepted`) or synchronous refusal
+  (`rejected`) on the request arrival day. This includes blocked website
+  import posts and oversized submissions. Preflight requests, job polling
+  and retries returning an existing job add nothing. A refused submission
+  creates no job, so a new attempt is evaluated separately.
+- `phase=terminal` counts `ok`, `error` or `cancelled` on the completion day,
+  even if the page closed. Invalid links and dismissed confirmations are
+  link outcomes only. A job may finish on another day or never finish.
+  Keep the two phases separate when counting imports.
+
+**`meshy_dcc_connector_installs`** covers the window (`admin_ui`) and CLI
+installs with `--execute` (`cli`). Up to 100 detail groups per UTC day.
+Opening or cancelling the folder or app picker and declining a restart
+count as `form_opened`, `form_cancelled` and `restart_declined`. The window
+reports only the app type and action for these steps. A submission
+(`submitted`) and its result (`ok` or `error` with `fail_reason`) count
+separately. A timeout describes the wait for the installer, which may
+still be running.
+
+**When a limit is exceeded**, the most frequent groups are kept. One extra
+row for that event and activity day has `truncated=true`, `dropped_groups`
+and `dropped_count`. Its count equals the omitted actions. Adding that count
+to the retained details recovers the full count. Its `totals` field is a JSON
+object containing **all** counts before truncation, grouped by source, then
+phase (imports only), then outcome. Use those totals alone for breakdowns
+on a truncated day. Limits apply separately to each report.
 
 ### Lifecycle events
 
 - `meshy_dcc_installed` marks the first gateway start with telemetry enabled,
   including after upgrading from a version without telemetry. It sends
   `server_version`, `os`, `arch` and `launch_mode` (`service` for a persistent
-  gateway, `manual` otherwise). Installing the CLI alone sends nothing.
+  gateway, `manual` otherwise). This snapshots the persistence setting at
+  first start. It cannot verify successful OS auto-start. Upgrades from a
+  version that recorded first start do not send it again. Installing the CLI
+  alone sends nothing.
 - `meshy_dcc_updated`: the gateway version changed since the last rollup.
   `from_version`, `server_version`, `os`, `arch`.
 
@@ -161,16 +182,17 @@ The request body contains an `events` array. Each event uses these fields.
 | `user.appVersion` | `0.2.3` | Gateway version |
 | `user.statsigEnvironment.tier` | `production` | |
 | `metadata` | | The event fields described above, with each value stored as a string. Lists such as `connectors` are JSON text, and null values are omitted. |
+| `metadata.event_value` | `"12"` | String copy of the top-level count for tool calls, imports and connector installations |
 | `metadata.client_type` | `meshy_dcc` | |
 | `metadata.rolled_up_at` | `2026-12-08T03:06:12.345Z` | Original rollup time in ISO 8601 UTC with milliseconds. Shared by all events in the rollup and retained on retry. |
-| `metadata.meta` | `{"event_id":"…","schema_version":2}` | JSON text. `event_id` is a UUID v5 of the install ID, rollup UTC day, event name and row. It stays the same on retry so duplicate deliveries can be recognized. |
+| `metadata.meta` | `{"event_id":"…","schema_version":2}` | JSON text. `event_id` is a UUID v5 of the install ID, rollup UTC day, event name and row (including `activity_day` and `phase` where present). It stays the same on retry so duplicate deliveries can be recognized. |
 
 For events queued by an older version, the gateway derives `rolled_up_at` from
 the original `time` and keeps their `meta.schema_version` at `1`.
 
 The `meshy_dcc_daily_usage` event omits `tool_calls`. Each row goes in its own
 `meshy_dcc_tool_calls` event with `dcc_type`, `skill`, `outcome`, `p50`, `p95`,
-`client_type`, `rolled_up_at` and `meta` in `metadata`, and the count in `value`.
+`client_type`, `rolled_up_at` and `meta` in `metadata`, and the count in `value` and `metadata.event_value`.
 The limit is 200 rows a day.
 
 ### Never sent
@@ -187,8 +209,8 @@ names, import tickets, signed download links, OAuth tokens or API keys, Meshy ac
 - Skill names: the folder each running app loaded a skill from (its own
   `get_skill_info`), checked against the package folders in the install
   receipts.
-- Imports, connector installation actions, searches, bug reports, agent installs
-  and window opens each add one line to
+- Each observed import phase, connector installation action, search, bug
+  report, agent install or window opening adds one line to
   `~/.meshy-dcc/telemetry/counters.log`, appended by the CLI or gateway. The CLI
   never touches the network for telemetry.
 

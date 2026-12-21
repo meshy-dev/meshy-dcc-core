@@ -21,8 +21,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use meshy_dcc_gateway::import::{
-    CandidateInstance, ImportAcceptedResponse, ImportDiagnostics, ImportErrorResponse,
-    ImportRejection, ImportService, JobStatus, JobStatusResponse, json_object,
+    CandidateInstance, ImportAcceptedResponse, ImportArrival, ImportDiagnostics,
+    ImportErrorResponse, ImportRejection, ImportService, JobStatus, JobStatusResponse, json_object,
 };
 
 use crate::diagnostics::{adapter_version, diagnose, host_version};
@@ -360,15 +360,20 @@ fn shown_field(key: &str) -> Option<&str> {
 /// `POST /webapp/v1/import`. In order: the website import switch, the body
 /// (its own fields only), the request ID, then the target instance. The
 /// account is not checked here: the job waits for one if it has to.
-async fn handle_import(State(state): State<ApiState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn handle_import(
+    State(state): State<ApiState>,
+    ImportArrival(received_at): ImportArrival,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if !state.import_enabled {
-        crate::usage::refused("", IMPORT_NOT_ENABLED);
+        crate::usage::refused("", IMPORT_NOT_ENABLED, received_at);
         return import_not_enabled();
     }
     let object = match json_object(&headers, &body) {
         Ok(object) => object,
         Err(_) => {
-            crate::usage::refused("", "invalid_payload");
+            crate::usage::refused("", "invalid_payload", received_at);
             return error_response(
                 StatusCode::BAD_REQUEST,
                 WebappError::new(
@@ -386,7 +391,7 @@ async fn handle_import(State(state): State<ApiState>, headers: HeaderMap, body: 
         .keys()
         .find(|key| FORBIDDEN_FIELDS.contains(&key.as_str()))
     {
-        crate::usage::refused(dcc, "forbidden_field");
+        crate::usage::refused(dcc, "forbidden_field", received_at);
         return error_response(
             StatusCode::BAD_REQUEST,
             WebappError::new(
@@ -399,7 +404,7 @@ async fn handle_import(State(state): State<ApiState>, headers: HeaderMap, body: 
         .keys()
         .find(|key| !IMPORT_FIELDS.contains(&key.as_str()))
     {
-        crate::usage::refused(dcc, "unknown_field");
+        crate::usage::refused(dcc, "unknown_field", received_at);
         let message = shown_field(key).map_or_else(
             || "unknown field".to_string(),
             |key| format!("unknown field '{key}'"),
@@ -411,7 +416,11 @@ async fn handle_import(State(state): State<ApiState>, headers: HeaderMap, body: 
     }
     match state
         .service
-        .submit(&Value::Object(object), crate::WEBAPP_MOUNT_PREFIX)
+        .submit_at(
+            &Value::Object(object),
+            crate::WEBAPP_MOUNT_PREFIX,
+            received_at,
+        )
         .await
     {
         Ok(accepted) => {

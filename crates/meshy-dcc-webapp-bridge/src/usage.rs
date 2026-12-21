@@ -4,9 +4,10 @@
 use crate::diagnostics::{self, adapter_version, diagnose};
 use meshy_dcc_gateway::{
     import::ImportEvent,
-    telemetry::{Counters, host_type, sample, sample_rows},
+    telemetry::{Counters, host_type, sample_at, sample_rows},
 };
 use serde_json::{Value, json};
+use std::time::SystemTime;
 
 const REASONS: &[&str] = &[
     "invalid_payload",
@@ -172,6 +173,11 @@ fn release_version(version: &str) -> Option<String> {
     adapter_version(version).filter(|v| !v.contains(['-', '+']))
 }
 
+enum Observation {
+    Received(SystemTime, Option<u64>),
+    Terminal(Option<u64>),
+}
+
 fn count(
     source: &str,
     dcc: &str,
@@ -179,13 +185,27 @@ fn count(
     reason: &str,
     raw: &str,
     version: &str,
-    ms: u64,
+    observation: Observation,
 ) {
     let dcc = host_type(dcc);
-    let outcome = match reason {
-        "" => "ok",
-        "cancelled" => "cancelled",
-        _ => "error",
+    let (outcome, at, ms) = match observation {
+        Observation::Received(at, ms) => (
+            if reason.is_empty() {
+                "accepted"
+            } else {
+                "rejected"
+            },
+            at,
+            ms,
+        ),
+        Observation::Terminal(ms) => {
+            let outcome = match reason {
+                "" => "ok",
+                "cancelled" => "cancelled",
+                _ => "error",
+            };
+            (outcome, SystemTime::now(), ms)
+        }
     };
     let reason = if reason.is_empty() || REASONS.contains(&reason) {
         reason
@@ -207,9 +227,10 @@ fn count(
         _ => "",
     };
     let version = release_version(version).unwrap_or_default();
-    sample(
+    sample_at(
         &format!("import|{source}|{dcc}|{outcome}|{stage}|{reason}|{raw}|{version}"),
         ms,
+        at,
     );
 }
 
@@ -221,10 +242,18 @@ fn link_refusal(dcc: &str, reason: &str) {
         "unavailable" => ("internal_error", "link:unavailable"),
         _ => ("invalid_link", "link:invalid"),
     };
-    count("link", dcc, "precheck", code, raw, "", 0);
+    count(
+        "link",
+        dcc,
+        "precheck",
+        code,
+        raw,
+        "",
+        Observation::Terminal(None),
+    );
 }
 
-pub(crate) fn refused(dcc: &str, code: &str) {
+pub(crate) fn refused(dcc: &str, code: &str, received_at: SystemTime) {
     let stage = if matches!(
         code,
         "host_not_allowed" | "origin_not_allowed" | "payload_too_large"
@@ -233,12 +262,21 @@ pub(crate) fn refused(dcc: &str, code: &str) {
     } else {
         "submit"
     };
-    count("webapp", dcc, stage, code, "", "", 0);
+    count(
+        "webapp",
+        dcc,
+        stage,
+        code,
+        "",
+        "",
+        Observation::Received(received_at, None),
+    );
 }
 
 pub(crate) fn local(event: ImportEvent<'_>) {
     let source = match event {
-        ImportEvent::Finished { ticket: false, .. }
+        ImportEvent::Accepted { ticket: false, .. }
+        | ImportEvent::Finished { ticket: false, .. }
         | ImportEvent::Refused { ticket: false, .. } => "admin_ui",
         _ => "link",
     };
@@ -250,16 +288,37 @@ pub(crate) fn website(event: ImportEvent<'_>) {
 }
 
 fn observe(source: &str, event: ImportEvent<'_>) {
-    let (dcc, stage, code, facts, details, ms) = match event {
+    let (dcc, stage, code, facts, details, observation) = match event {
+        ImportEvent::Accepted {
+            dcc, received_at, ..
+        } => {
+            return count(
+                source,
+                dcc,
+                "",
+                "",
+                "",
+                "",
+                Observation::Received(received_at, None),
+            );
+        }
         ImportEvent::LinkRefused { dcc, reason } => return link_refusal(dcc, reason),
         ImportEvent::Dismissed { dcc } => return link_refusal(dcc, "import_declined"),
         ImportEvent::Refused {
+            received_at,
             dcc,
             code,
             diagnostics,
             elapsed_ms,
             ..
-        } => (dcc, "submit", code, diagnostics, None, elapsed_ms),
+        } => (
+            dcc,
+            "submit",
+            code,
+            diagnostics,
+            None,
+            Observation::Received(received_at, Some(elapsed_ms)),
+        ),
         ImportEvent::Finished {
             dcc,
             stage,
@@ -274,7 +333,7 @@ fn observe(source: &str, event: ImportEvent<'_>) {
             code.unwrap_or_default(),
             diagnostics,
             details,
-            elapsed_ms,
+            Observation::Terminal(Some(elapsed_ms)),
         ),
     };
     let diagnosis = diagnose(code, stage, details, facts);
@@ -288,7 +347,7 @@ fn observe(source: &str, event: ImportEvent<'_>) {
         diagnosis.code.map_or(code, |(replacement, _)| replacement),
         diagnosis.raw_error.as_deref().unwrap_or_default(),
         version,
-        ms,
+        observation,
     );
 }
 
@@ -302,7 +361,7 @@ pub(crate) fn rows(counters: &Counters) -> Vec<(&'static str, Value)> {
             let [
                 source @ ("webapp" | "link" | "admin_ui"),
                 dcc,
-                outcome @ ("ok" | "error" | "cancelled"),
+                outcome @ ("accepted" | "rejected" | "ok" | "error" | "cancelled"),
                 step,
                 reason,
                 raw,
@@ -317,6 +376,7 @@ pub(crate) fn rows(counters: &Counters) -> Vec<(&'static str, Value)> {
                 return None;
             }
             Some(json!({
+                "phase": if matches!(outcome,"accepted"|"rejected") { "received" } else { "terminal" },
                 "source": source,
                 "dcc_type": host_type(dcc),
                 "outcome": outcome,

@@ -112,8 +112,29 @@ async fn handle_targets(State(state): State<RouteState>) -> Response {
     Json(state.service.targets().await).into_response()
 }
 
+/// Capture the UTC arrival time before buffering a potentially slow body.
+#[derive(Clone, Copy)]
+pub struct ImportArrival(pub std::time::SystemTime);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ImportArrival {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<Self>()
+                .map_or_else(std::time::SystemTime::now, |at| at.0),
+        ))
+    }
+}
+
 async fn handle_import(
     State(state): State<RouteState>,
+    ImportArrival(received_at): ImportArrival,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -130,7 +151,7 @@ async fn handle_import(
     if raw.get("ticket").is_some() || headers.contains_key(header::ORIGIN) {
         service = service.with_observer(super::service::notify_local);
     }
-    match service.submit(&raw, &state.surface).await {
+    match service.submit_at(&raw, &state.surface, received_at).await {
         Ok(accepted) => (StatusCode::ACCEPTED, Json(accepted)).into_response(),
         Err(err) => rejection(err),
     }

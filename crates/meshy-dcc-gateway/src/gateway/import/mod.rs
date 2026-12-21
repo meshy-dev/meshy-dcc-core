@@ -46,8 +46,8 @@ pub use catalog::{connector_install_command, install_command};
 pub use executor::{ImportOutcome, parse_import_result};
 pub use host::{GatewayImportHost, HostError, ImportHost, IndexedTool, InstalledHostsProvider};
 pub use http::{
-    IMPORT_JSON_BODY_LIMIT, ImportGate, import_body_limit, import_cancel_routes, import_routes,
-    json_object,
+    IMPORT_JSON_BODY_LIMIT, ImportArrival, ImportGate, import_body_limit, import_cancel_routes,
+    import_routes, json_object,
 };
 pub use installed::dcc_key;
 pub use jobs::AwaitingImport;

@@ -194,10 +194,26 @@ pub fn bump(name: &str) {
 }
 
 /// Append a diagnostic sample without changing the last CLI version.
-/// Store only a latency bucket, never a timestamp or exact duration.
-pub fn sample(labels: &str, elapsed_ms: u64) {
-    let index = LATENCY_BOUNDS.partition_point(|bound| elapsed_ms >= *bound);
-    append_counter(&format!("{labels}|{index}"), "");
+/// Persist only the UTC day and an optional duration bucket.
+pub fn sample(labels: &str, elapsed_ms: Option<u64>) {
+    sample_at(labels, elapsed_ms, std::time::SystemTime::now());
+}
+
+/// Attribute a delayed observation to the day the action happened.
+pub fn sample_at(labels: &str, elapsed_ms: Option<u64>, at: std::time::SystemTime) {
+    let Ok(since_epoch) = at.duration_since(std::time::UNIX_EPOCH) else {
+        return;
+    };
+    let day = since_epoch.as_secs() / 86_400;
+    let bucket = elapsed_ms.map_or_else(
+        || "-".to_owned(),
+        |ms| {
+            LATENCY_BOUNDS
+                .partition_point(|bound| ms >= *bound)
+                .to_string()
+        },
+    );
+    append_counter(&format!("{labels}|{day}:{bucket}"), "");
 }
 
 pub const LATENCY_BOUNDS: [u64; 6] = [100, 500, 1000, 5000, 30000, 120000];

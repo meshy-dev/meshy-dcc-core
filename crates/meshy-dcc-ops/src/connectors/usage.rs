@@ -73,7 +73,7 @@ pub fn form(dcc: &str, action: FormAction) {
         FormAction::FormCancelled => "form_cancelled",
         FormAction::RestartDeclined => "restart_declined",
     };
-    sample(&format!("install|admin_ui|{}|{outcome}||", host(dcc)), 0);
+    sample(&format!("install|admin_ui|{}|{outcome}||", host(dcc)), None);
 }
 
 pub struct Attempt {
@@ -85,7 +85,7 @@ impl Attempt {
     pub fn submitted(dcc: &str, cli: bool) -> Self {
         let source = if cli { "cli" } else { "admin_ui" };
         let prefix = format!("install|{source}|{}", host(dcc));
-        sample(&format!("{prefix}|submitted||"), 0);
+        sample(&format!("{prefix}|submitted||"), None);
         Self {
             prefix,
             started: Instant::now(),
@@ -139,7 +139,7 @@ impl Attempt {
         let version = numeric_version(version).unwrap_or_default();
         sample(
             &format!("{}|{outcome}|{reason}|{raw}|{version}", self.prefix),
-            self.started.elapsed().as_millis() as u64,
+            Some(self.started.elapsed().as_millis() as u64),
         );
     }
 }
