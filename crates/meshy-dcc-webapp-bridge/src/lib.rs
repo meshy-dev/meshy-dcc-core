@@ -30,10 +30,13 @@
 
 pub mod api;
 mod cors;
+pub mod diagnostics;
 mod status;
 
 #[cfg(test)]
 mod api_tests;
+#[cfg(test)]
+mod diagnostics_tests;
 #[cfg(test)]
 mod status_tests;
 #[cfg(test)]

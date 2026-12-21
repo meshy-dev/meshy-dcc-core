@@ -33,8 +33,9 @@ use super::staging::spawn_staging_sweeper;
 use super::targets::discover_targets;
 use super::types::{
     AssetSource, CandidateInstance, ConflictPolicy, IMPORT_PROTOCOL_VERSION,
-    ImportAcceptedResponse, ImportErrorResponse, ImportTarget, ImportTicket, JobStatus,
-    JobStatusResponse, NON_INTERACTIVE_CONFLICT_POLICY, TargetsResponse, ValidatedImportRequest,
+    ImportAcceptedResponse, ImportDiagnostics, ImportErrorResponse, ImportTarget, ImportTicket,
+    JobStatus, JobStatusResponse, NON_INTERACTIVE_CONFLICT_POLICY, TargetsResponse,
+    ValidatedImportRequest,
 };
 
 const ALLOWED_IMPORT_KEYS: &[&str] = &[
@@ -754,6 +755,8 @@ impl ImportService {
             // Registered moments ago: wait for its declaration in the job.
             let mut record = JobRecord::running(&validated, "launching_host");
             record.instance_id = Some(target.instance_id.clone());
+            // Its versions, should it close before it declares.
+            record.diagnostics = ImportDiagnostics::of_target(&target);
             return self.admit(record, move |ctx, job_id| ctx.spawn_import(job_id, target));
         }
         if let Err(failure) = check_request(self.host.as_ref(), &target, &validated) {
@@ -766,6 +769,7 @@ impl ImportService {
             let mut err = ImportErrorResponse::new(failure.code, scrub_message(&failure.message));
             err.command = failure.command;
             err.supported_formats = failure.supported_formats;
+            err.diagnostics = failure.diagnostics.map(|diagnostics| *diagnostics);
             return Err(ImportRejection::new(status, err));
         }
         let mut record = JobRecord::running(&validated, "downloading");

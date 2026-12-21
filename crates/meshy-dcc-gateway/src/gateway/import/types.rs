@@ -347,6 +347,51 @@ pub struct JobStatusResponse {
     /// Meshy said.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub available_formats: Option<Vec<String>>,
+    /// What the service knows of the job's target and failure, for a
+    /// caller that reports them in its own terms. Never serialized.
+    #[serde(skip)]
+    pub diagnostics: Option<ImportDiagnostics>,
+}
+
+/// Raw facts about an import: the target's versions and what went wrong,
+/// as the import service saw them. Never serialized: the import routes do
+/// not answer with them. The connector's answer may hold scene names and
+/// paths, so a caller takes only what it knows to be safe from it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ImportDiagnostics {
+    /// The target's host version, as its instance registered it.
+    pub host_version: Option<String>,
+    /// The target's connector version, as its instance registered it.
+    pub adapter_version: Option<String>,
+    /// What the connector's import tool answered a call that did not
+    /// import, as it came back.
+    pub tool_result: Option<Value>,
+    /// The gateway's error kind of an import call it refused or that broke
+    /// (`skill-not-loaded`, `host-died`, ...).
+    pub service_error: Option<String>,
+    /// The step inside the import service that failed, a fixed name
+    /// (`launch_timeout`, `prepare_timeout`, `instance_closed`, ...).
+    pub cause: Option<&'static str>,
+    /// The HTTP status of a refused download.
+    pub http_status: Option<u16>,
+}
+
+impl ImportDiagnostics {
+    /// The target's versions and nothing else.
+    #[must_use]
+    pub fn of_target(target: &ImportTarget) -> Self {
+        Self {
+            host_version: target.host_version.clone(),
+            adapter_version: target.adapter_version.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// Whether it holds nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Whether retrying a request that failed with `code` can succeed without the
@@ -385,6 +430,10 @@ pub struct ImportErrorResponse {
     pub command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supported_formats: Option<Vec<String>>,
+    /// The versions of the instance the request picked, when it picked
+    /// one. Never serialized.
+    #[serde(skip)]
+    pub diagnostics: Option<ImportDiagnostics>,
 }
 
 impl ImportErrorResponse {
@@ -402,6 +451,7 @@ impl ImportErrorResponse {
             per_project: None,
             command: None,
             supported_formats: None,
+            diagnostics: None,
         }
     }
 }

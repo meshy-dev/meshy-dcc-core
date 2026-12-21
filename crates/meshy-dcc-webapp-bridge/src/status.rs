@@ -20,6 +20,7 @@ use meshy_dcc_gateway::import::{
 };
 
 use crate::IMPORT_NOT_ENABLED;
+use crate::diagnostics::adapter_version;
 
 /// Version of the `/webapp/v1` routes. The management page's import routes
 /// keep their own ([`meshy_dcc_gateway::import::IMPORT_PROTOCOL_VERSION`]).
@@ -78,6 +79,10 @@ pub struct DccStatus {
     /// the same.
     pub formats: Option<Vec<String>>,
     pub accepts_animation: Option<bool>,
+    /// The connector's version: the one every live instance registered, else
+    /// the installed one. Left out when neither is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter_version: Option<String>,
     /// The live instances to import into; empty unless [`DccAction::Import`].
     pub instances: Vec<DccInstance>,
 }
@@ -89,6 +94,9 @@ pub struct DccInstance {
     pub instance_short: String,
     pub display_name: String,
     pub host_version: Option<String>,
+    /// The instance's connector version; left out when it registered none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter_version: Option<String>,
     pub status: String,
 }
 
@@ -99,6 +107,7 @@ impl From<&ImportTarget> for DccInstance {
             instance_short: target.instance_short.clone(),
             display_name: target.display_name.clone(),
             host_version: target.host_version.clone(),
+            adapter_version: target.adapter_version.as_deref().and_then(adapter_version),
             status: target.status.clone(),
         }
     }
@@ -184,6 +193,27 @@ impl Facts<'_> {
         )
     }
 
+    /// The connector version every live instance registered, else the
+    /// installed one.
+    fn adapter_version(&self) -> Option<String> {
+        let mut versions = self
+            .instances
+            .iter()
+            .map(|target| target.adapter_version.as_deref());
+        let live = match versions.next() {
+            Some(first) => versions
+                .all(|version| version == first)
+                .then_some(first)
+                .flatten(),
+            None => None,
+        };
+        live.or_else(|| {
+            self.installed
+                .and_then(|dcc| dcc.adapter_version.as_deref())
+        })
+        .and_then(adapter_version)
+    }
+
     /// The conclusion, in order; `None` when every live instance declines
     /// imports (`scene_import: false`).
     fn status(&self, import_enabled: bool) -> Option<DccStatus> {
@@ -206,6 +236,7 @@ impl Facts<'_> {
             command: None,
             formats: None,
             accepts_animation: None,
+            adapter_version: self.adapter_version(),
             instances: Vec::new(),
         };
         // 1. Website imports are off.
