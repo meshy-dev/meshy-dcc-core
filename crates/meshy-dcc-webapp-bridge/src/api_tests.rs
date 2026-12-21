@@ -755,10 +755,14 @@ async fn an_instance_that_just_registered_is_waited_for() {
             .starts_with("meshy-dcc install --dcc-type c4d "),
         "{job}"
     );
+    assert_eq!(job["host_version"], "1.0", "{job}");
     let job = site.ended(&jobs[1]).await;
     assert_eq!(job["code"], "instance_offline", "{job}");
     assert_eq!(job["retryable"], true);
     assert_eq!(job["legacy_fallback"], false);
+    // It closed before it declared; the job still names its versions.
+    assert_eq!(job["details"]["raw_error"], "host:closed_before_declare");
+    assert_eq!(job["host_version"], "1.0", "{job}");
     assert!(site.redeemer.redeemed().is_empty());
 }
 

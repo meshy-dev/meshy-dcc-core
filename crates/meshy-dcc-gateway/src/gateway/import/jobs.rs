@@ -135,7 +135,8 @@ pub(crate) struct JobRecord {
     /// When a `needs_action` job expires.
     pub action_deadline: Option<Instant>,
     pub target: Option<ImportTarget>,
-    /// What went wrong, as far as the service knows, once the job failed.
+    /// The versions of the instance the job waits for, and what went wrong,
+    /// as far as the service knows, once the job failed.
     pub diagnostics: ImportDiagnostics,
     pub request: ValidatedImportRequest,
     pub staged: Option<StagedAsset>,
@@ -240,7 +241,15 @@ impl JobRecord {
         self.command = failure.command;
         self.supported_formats = failure.supported_formats;
         self.available_formats = failure.available_formats;
-        self.diagnostics = failure.diagnostics.map(|d| *d).unwrap_or_default();
+        // The versions the job saw before, unless the failure names newer.
+        let mut diagnostics = failure.diagnostics.map(|d| *d).unwrap_or_default();
+        diagnostics.host_version = diagnostics
+            .host_version
+            .or_else(|| self.diagnostics.host_version.take());
+        diagnostics.adapter_version = diagnostics
+            .adapter_version
+            .or_else(|| self.diagnostics.adapter_version.take());
+        self.diagnostics = diagnostics;
         if let Some(stage) = failure.stage {
             self.stage = stage.to_string();
         }
@@ -1356,6 +1365,13 @@ impl JobContext {
             let live = self.host.live_instances().await;
             if let Some(entry) = live.iter().find(|entry| entry.instance_id == uuid) {
                 seen = true;
+                // The versions it registered, should it close before it declares.
+                self.jobs.update(job_id, |job| {
+                    job.diagnostics.host_version.clone_from(&entry.version);
+                    job.diagnostics
+                        .adapter_version
+                        .clone_from(&entry.adapter_version);
+                });
                 let now = SystemTime::now();
                 match read_declaration(entry) {
                     Declaration::Missing if in_declaration_grace(entry, now) => {}

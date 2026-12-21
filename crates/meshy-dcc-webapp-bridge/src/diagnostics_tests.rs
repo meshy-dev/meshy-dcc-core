@@ -155,7 +155,7 @@ fn service_failures_come_from_fixed_lists() {
     );
 
     for (cause, stage, expected) in [
-        ("launch_error", "launching_host", "launch:spawn_error"),
+        ("launch_error", "launching_host", "launch:start_error"),
         ("launch_timeout", "launching_host", "launch:start_timeout"),
         ("launch_not_ready", "launching_host", "launch:start_failed"),
         ("no_instance_id", "launching_host", "launch:no_instance_id"),

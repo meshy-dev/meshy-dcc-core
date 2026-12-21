@@ -124,7 +124,8 @@ pub fn diagnose(
 /// `raw_error` for a step of the import service that failed.
 fn cause_raw_error(cause: &str, stage: &str, details: Option<&Value>) -> Option<String> {
     let (prefix, token) = match cause {
-        "launch_error" => ("launch", "spawn_error"),
+        // The start failed before or apart from running the host.
+        "launch_error" => ("launch", "start_error"),
         "launch_timeout" => ("launch", "start_timeout"),
         "launch_not_ready" => ("launch", "start_failed"),
         "no_instance_id" => ("launch", "no_instance_id"),
