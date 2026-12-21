@@ -1275,6 +1275,20 @@ async fn webapp_v1_hardens_loopback_ports_fetch_site_and_exact_hosts() {
 }
 
 #[test]
+fn import_usage_omits_custom_build_labels() {
+    let mut counts = meshy_dcc_gateway::telemetry::Counters::default();
+    for version in ["1.2.3+artist", "1.2.3-private"] {
+        counts
+            .counts
+            .insert(format!("import|webapp|blender|ok||||{version}|0"), 1);
+    }
+    let rows = crate::usage::rows(&counts);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1["count"], 2);
+    assert!(rows[0].1["adapter_version"].is_null());
+}
+
+#[test]
 fn import_usage_is_bounded_and_excludes_untrusted_text() {
     let mut counts = meshy_dcc_gateway::telemetry::Counters::default();
     for n in 1..=215 {

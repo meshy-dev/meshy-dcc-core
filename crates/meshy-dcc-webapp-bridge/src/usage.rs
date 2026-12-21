@@ -167,6 +167,11 @@ fn stage(value: &str) -> &str {
     }
 }
 
+// Custom build labels can contain names. Only report numbered releases.
+fn release_version(version: &str) -> Option<String> {
+    adapter_version(version).filter(|v| !v.contains(['-', '+']))
+}
+
 fn count(
     source: &str,
     dcc: &str,
@@ -201,7 +206,7 @@ fn count(
         value if value.starts_with("needs_action:") => "needs_action:other",
         _ => "",
     };
-    let version = adapter_version(version).unwrap_or_default();
+    let version = release_version(version).unwrap_or_default();
     sample(
         &format!("import|{source}|{dcc}|{outcome}|{stage}|{reason}|{raw}|{version}"),
         ms,
@@ -318,7 +323,7 @@ pub(crate) fn rows(counters: &Counters) -> Vec<(&'static str, Value)> {
                 "fail_stage": (!step.is_empty()).then(|| stage(step)),
                 "fail_reason": (!reason.is_empty()).then_some(reason),
                 "raw_error": (!raw.is_empty()).then_some(raw),
-                "adapter_version": adapter_version(version),
+                "adapter_version": release_version(version),
             }))
         },
     )

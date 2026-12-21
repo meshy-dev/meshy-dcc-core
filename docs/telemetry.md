@@ -113,7 +113,8 @@ Not recognized, so their skills are `custom`:
 
 Each row counts a group of similar actions. The most frequent groups are
 kept up to the limits below. The count goes in `value`. Each row includes
-`source`, `dcc_type`, `outcome` and, when known, `adapter_version`. The
+`source`, `dcc_type`, `outcome` and, for numbered releases, `adapter_version`.
+Versions with custom build labels are omitted from these rows. The
 `p50` and `p95` duration buckets use the same ranges as tool calls. Instant
 actions such as opening a form fall in the shortest bucket.
 
