@@ -142,10 +142,14 @@ fn bug_report_never_carries_the_install_id() {
 fn installation_counts_are_local_private_and_opt_out() {
     let home = tempfile::tempdir().unwrap();
     let counters = home.path().join(".meshy-dcc/telemetry/counters.log");
+    // Force a plan error independently of any cached installation catalog.
+    let missing = home.path().join("private_catalog.yml");
     let install = [
         "install",
         "--execute",
         "--offline",
+        "--catalog",
+        missing.to_str().unwrap(),
         "--dcc-type",
         "private_connector",
         "--project",
@@ -153,12 +157,16 @@ fn installation_counts_are_local_private_and_opt_out() {
     ];
     let failed = cli(home.path(), &[], &install);
     assert!(!failed.status.success());
+    let report: Value = serde_json::from_slice(&failed.stdout)
+        .unwrap_or_else(|err| panic!("{err}: {}", stderr(&failed)));
+    assert_eq!(report["error"]["code"], "INSTALL_PLAN_FAILED", "{report}");
     let text = std::fs::read_to_string(&counters).unwrap();
     assert!(text.contains("install|cli|other|submitted"));
     assert!(
         text.contains(
             "install|cli|other|error|install_preflight_failed|install:INSTALL_PLAN_FAILED"
-        )
+        ),
+        "{text}"
     );
     assert!(!text.contains("private"));
     json(&cli(home.path(), &[], &["telemetry", "off"]));
