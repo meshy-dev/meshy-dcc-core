@@ -425,7 +425,7 @@ fn client_only_update_leaves_an_older_desktop_stage_when_restart_is_refused() {
         r#"#!/bin/sh
 case "$(uname -s)" in
     Darwin) root="$HOME/Library/Application Support" ;;
-    *) root="$XDG_DATA_HOME" ;;
+    *) root="$XDG_DATA_HOME/meshy-dcc" ;;
 esac
 stage="$root/update/meshy-dcc"
 if [ -f "$stage/pending.marker" ]; then

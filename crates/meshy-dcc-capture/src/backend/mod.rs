@@ -4,7 +4,7 @@
 //! |---------|----------|----------|
 //! | [`windows::DxgiBackend`] | Windows (full-screen) | 1st |
 //! | [`wgc::WgcBackend`] | Windows (window-target) | 1st |
-//! | [`unix::X11Backend`] | Linux (X11) | 1st |
+//! | [`unix::X11Backend`] | Linux (X11) | Not implemented |
 //! | [`mock::MockBackend`] | All | Fallback |
 
 pub mod mock;
@@ -20,7 +20,7 @@ use crate::types::CaptureBackendKind;
 ///
 /// Selection order:
 /// 1. DXGI Desktop Duplication (Windows only)
-/// 2. X11 XShmGetImage (Linux only)
+/// 2. X11 XShmGetImage (Linux only, not implemented yet)
 /// 3. Mock backend (universal fallback)
 pub fn best_available() -> (Box<dyn DccCapture>, CaptureBackendKind) {
     let dxgi = windows::DxgiBackend::new();

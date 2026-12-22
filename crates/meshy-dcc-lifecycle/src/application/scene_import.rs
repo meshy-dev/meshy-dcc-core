@@ -575,7 +575,9 @@ pub struct ConnectorCatalog {
 impl ConnectorCatalog {
     #[must_use]
     pub fn new(entries: Vec<CatalogEntry>) -> Self {
-        let hosts = catalog_hosts(&entries, current_platform_key());
+        let platform =
+            meshy_dcc_updater::meshy_release::current_platform().unwrap_or("unsupported");
+        let hosts = catalog_hosts(&entries, platform);
         Self { entries, hosts }
     }
 
@@ -673,25 +675,6 @@ pub fn install_command(dcc_type: &str, per_project: bool) -> String {
 #[must_use]
 pub fn connector_install_command(dcc_type: &str) -> String {
     ConnectorCatalog::current().install_command(dcc_type)
-}
-
-/// The catalog's key for the running system.
-pub fn current_platform_key() -> &'static str {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        "macos-arm64"
-    }
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    {
-        "windows-x86_64"
-    }
-    #[cfg(not(any(
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "windows", target_arch = "x86_64")
-    )))]
-    {
-        "linux-x86_64"
-    }
 }
 
 #[cfg(test)]

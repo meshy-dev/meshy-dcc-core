@@ -631,17 +631,6 @@ fn sha256_bytes(bytes: &[u8]) -> String {
 }
 
 fn dirs_data_dir() -> Option<PathBuf> {
-    #[cfg(target_os = "linux")]
-    {
-        std::env::var("XDG_DATA_HOME")
-            .ok()
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var("HOME")
-                    .ok()
-                    .map(|h| PathBuf::from(h).join(".local").join("share"))
-            })
-    }
     #[cfg(target_os = "macos")]
     {
         std::env::var("HOME")
@@ -652,8 +641,10 @@ fn dirs_data_dir() -> Option<PathBuf> {
     {
         std::env::var("APPDATA").ok().map(PathBuf::from)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    { None::<PathBuf> }.map(|p| p.join("meshy-dcc"))
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        dirs::data_dir().map(|dir| dir.join("meshy-dcc"))
+    }
 }
 
 // ── hex is needed for SHA-256 display ────────────────────────────────────────
