@@ -22,8 +22,10 @@ use meshy_dcc_transport::discovery::file_registry::{
 use meshy_dcc_transport::discovery::types::GATEWAY_SENTINEL_DCC_TYPE;
 use serde_json::{Value, json};
 
-use super::{EnsureGatewayArgs, GatewayExecutable, ensure};
-use crate::application::gateway_ctrl::{gateway_sentinel_pid, gateway_sentinel_targets};
+use super::{EnsureGatewayArgs, GatewayExecutable, LaunchFlags, ensure};
+use crate::application::gateway_ctrl::{
+    gateway_sentinel_pid, gateway_sentinel_targets, recorded_launch_flags,
+};
 use crate::application::gateway_discovery::GATEWAY_BINARY_NAME;
 
 const RESTART_COMMAND: &str = "meshy-dcc gateway restart";
@@ -86,24 +88,27 @@ pub(super) async fn left_behind_gateway(
     update_waits.then_some(LeftBehind { pid, binary })
 }
 
-/// Restart `left_behind_gateway` when it is idle. Returns `true` when it
-/// stopped the gateway, so the caller starts a new one, and `false` when the
-/// gateway keeps running. Call it under the launch lock, so no other command
+/// Restart `left_behind_gateway` when it is idle. Returns the on/off
+/// options of the gateway it stopped, so the caller starts a new one with them,
+/// and `None` when the gateway keeps running. Call it under the launch lock, so no other command
 /// starts a gateway in between.
 pub(super) async fn restart_left_behind_gateway(
     args: &EnsureGatewayArgs,
     replacement: Option<&GatewayExecutable>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<LaunchFlags>> {
     let Some(LeftBehind { pid, binary }) = left_behind_gateway(args, replacement).await else {
-        return Ok(false);
+        return Ok(None);
     };
     if !gateway_idle(args).await {
-        return Ok(waiting(binary, "gateway_busy"));
+        waiting(binary, "gateway_busy");
+        return Ok(None);
     }
     eprintln!("info: restarting the idle gateway so the {binary} update applies");
+    let flags = recorded_launch_flags(&args.registry_dir, pid);
     if let Err(error) = ensure::stop_process(pid) {
         eprintln!("warning: could not stop the gateway (pid {pid}): {error:#}");
-        return Ok(waiting(binary, "gateway_stop_failed"));
+        waiting(binary, "gateway_stop_failed");
+        return Ok(None);
     }
     let deadline = Instant::now() + STOP_TIMEOUT;
     while ensure::is_process_alive(pid) || ensure::gateway_health_ok(&args.host, args.port).await {
@@ -116,7 +121,7 @@ pub(super) async fn restart_left_behind_gateway(
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    Ok(true)
+    Ok(Some(flags))
 }
 
 /// Note the gateway at `args`' endpoint when a release before the user
@@ -268,7 +273,7 @@ fn previous_registry_notice(pid: u32, previous: &Path, command: Option<&str>) ->
     (notice, message)
 }
 
-fn waiting(binary: &str, reason: &str) -> bool {
+fn waiting(binary: &str, reason: &str) {
     if NOTICE
         .set(json!({
             "status": "pending_restart",
@@ -280,7 +285,6 @@ fn waiting(binary: &str, reason: &str) -> bool {
     {
         eprintln!("info: a {binary} update is waiting; it takes effect after `{RESTART_COMMAND}`");
     }
-    false
 }
 
 /// `pid` holds the gateway sentinel for this endpoint. The sentinel's lock

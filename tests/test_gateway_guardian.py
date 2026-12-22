@@ -1262,7 +1262,12 @@ class _Launchd:
         monkeypatch.setattr(gws.Path, "home", classmethod(lambda _cls: home))
         monkeypatch.setattr(gws, "_registered_command", lambda: [str(self.program), "gateway", "--gateway-persist"])
         monkeypatch.setattr(gws, "_launchctl", self._launchctl)
-        for variable in ("MESHY_DCC_GATEWAY_IDLE_TIMEOUT_SECS", "MESHY_DCC_GATEWAY_REMOTE_PORT", *gws._OPTIONS):
+        for variable in (
+            "MESHY_DCC_GATEWAY_IDLE_TIMEOUT_SECS",
+            "MESHY_DCC_GATEWAY_REMOTE_PORT",
+            *gws._OPTIONS,
+            *gws.SERVICE_BLIND_ENV,
+        ):
             monkeypatch.delenv(variable, raising=False)
 
     def _launchctl(self, *args):
@@ -1300,7 +1305,9 @@ def test_a_registered_service_is_started_by_launchd(tmp_path, monkeypatch):
     assert "kickstart" in launchd.calls
 
 
-@pytest.mark.parametrize("case", ["not_loaded", "other_home", "other_registry", "other_option"])
+@pytest.mark.parametrize(
+    "case", ["not_loaded", "other_home", "other_registry", "other_option", "option_off", "other_database"]
+)
 def test_a_service_launchd_cannot_start_as_asked_still_keeps_the_gateway(tmp_path, monkeypatch, case):
     launchd = _Launchd(
         monkeypatch,
@@ -1308,8 +1315,10 @@ def test_a_service_launchd_cannot_start_as_asked_still_keeps_the_gateway(tmp_pat
         loaded=case != "not_loaded",
         plist_path=tmp_path / "other.plist" if case == "other_home" else None,
     )
-    if case == "other_option":
-        monkeypatch.setenv("MESHY_DCC_NO_ADMIN", "1")
+    if case in ("other_option", "option_off"):
+        monkeypatch.setenv("MESHY_DCC_NO_ADMIN", "1" if case == "other_option" else "0")
+    if case == "other_database":
+        monkeypatch.setenv("MESHY_DCC_GATEWAY_ADMIN_DB", str(tmp_path / "admin.db"))
     registry = tmp_path / "elsewhere" if case == "other_registry" else None
     _result, launched = _ensure_with_service(monkeypatch, tmp_path, launchd, registry=registry)
     assert "kickstart" not in launchd.calls
@@ -1324,6 +1333,12 @@ def test_a_registered_service_leaves_other_ports_and_chosen_timeouts_alone(tmp_p
     _result, launched = _ensure_with_service(monkeypatch, tmp_path, launchd)
     assert launched[0][-1] == "60"
     assert "kickstart" not in launchd.calls
+
+
+def test_the_launchers_agree_on_what_the_service_cannot_see():
+    source = Path(__file__).parent.parent / "crates/meshy-dcc-gateway-ensure/src/registered_service.rs"
+    listed = source.read_text(encoding="utf-8").split("const SERVICE_BLIND_ENV")[1].split("];")[0]
+    assert re.findall(r'"(\w+)"', listed) == list(gws.SERVICE_BLIND_ENV)
 
 
 def test_launchd_is_asked_again_while_the_old_process_exits(monkeypatch):

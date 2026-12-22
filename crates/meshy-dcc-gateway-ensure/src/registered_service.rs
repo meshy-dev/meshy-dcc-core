@@ -19,6 +19,33 @@ pub const WINDOWS_RUN_VALUE_NAME: &str = "MeshyDccGateway";
 /// The port a gateway serves unless told otherwise.
 pub const DEFAULT_GATEWAY_PORT: u16 = 19765;
 
+/// Gateway settings that come from the environment only. The OS starts the
+/// service without the caller's environment, so a caller that sets one launches
+/// its gateway itself. `python/meshy_dcc_core/constants.py` has the same list.
+const SERVICE_BLIND_ENV: [&str; 21] = [
+    "DO_NOT_TRACK",
+    "MESHY_DCC_ADMIN_PATH",
+    "MESHY_DCC_DATA_DIR",
+    "MESHY_DCC_GATEWAY_ADMIN_DB",
+    "MESHY_DCC_GATEWAY_ADMIN_RETENTION_DAYS",
+    "MESHY_DCC_GATEWAY_ALLOWED_HOSTS",
+    "MESHY_DCC_GATEWAY_ALLOWED_ORIGINS",
+    "MESHY_DCC_GATEWAY_AUDIT_DIR",
+    "MESHY_DCC_GATEWAY_AUDIT_MAX_BYTES",
+    "MESHY_DCC_GATEWAY_AUDIT_MAX_ROWS",
+    "MESHY_DCC_GATEWAY_CIRCUIT_FAILURE_THRESHOLD",
+    "MESHY_DCC_GATEWAY_CIRCUIT_OPEN_SECS",
+    "MESHY_DCC_GATEWAY_HTTP_BODY_LIMIT_BYTES",
+    "MESHY_DCC_GATEWAY_RATE_LIMIT_PER_MINUTE",
+    "MESHY_DCC_GATEWAY_READ_RETRY_MAX",
+    "MESHY_DCC_GATEWAY_RESPONSE_FORMAT",
+    "MESHY_DCC_GATEWAY_XFF_TRUSTED_DEPTH",
+    "MESHY_DCC_RELAY_SOURCES",
+    "MESHY_DCC_SETTINGS_FILE",
+    "MESHY_DCC_STALE_TIMEOUT",
+    "MESHY_DCC_TELEMETRY",
+];
+
 /// The registered service: what it runs, and on macOS the plist saying so.
 #[derive(Debug, Clone)]
 pub struct RegisteredService {
@@ -48,10 +75,24 @@ pub fn default_idle_timeout(host: &str, port: u16, default: u64) -> u64 {
     }
 }
 
+/// The idle timeout for the replacement of a gateway running with `running`. A
+/// built-in default was not a choice, so the registered service's endpoint
+/// drops it; any other value was chosen and stays.
+#[must_use]
+pub fn replacement_idle_timeout(host: &str, port: u16, running: u64) -> u64 {
+    use crate::idle_timeout::{AUTO_ENSURE_DEFAULT, CLI_AUTO_ENSURE_DEFAULT, SERVER_DEFAULT};
+    if [SERVER_DEFAULT, AUTO_ENSURE_DEFAULT, CLI_AUTO_ENSURE_DEFAULT].contains(&running) {
+        default_idle_timeout(host, port, running)
+    } else {
+        running
+    }
+}
+
 /// Have launchd start the gateway described by `context` instead of launching
 /// `exe` directly. `None`, so the caller launches it, when launchd does not
 /// have the service loaded or would run something else: another program or
-/// registry, a network listener, an idle timeout or different `flags`.
+/// registry, a network listener, an idle timeout, different `flags` or without
+/// a setting of this environment.
 #[must_use]
 pub fn start_registered_service(
     exe: &Path,
@@ -64,7 +105,10 @@ pub fn start_registered_service(
         && context.remote_port.unwrap_or(0) == 0
         && same_path(exe, &service.program)
         && same_path(registry_dir, &meshy_dcc_paths::home_registry_dir().ok()?)
-        && flags.match_args(&service.args);
+        && flags.match_args(&service.args)
+        && !SERVICE_BLIND_ENV
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
     (same && service.is_loaded() && service.start()).then_some(service)
 }
 
@@ -146,11 +190,13 @@ impl RegisteredService {
         launchctl(&["kickstart", &launch_target()]).is_some()
     }
 
-    /// End the service's process when it is another than `gateway_pid`: it
-    /// waits for the port, and would take it over with the release it was
-    /// started from. A clean exit is not restarted by launchd.
-    pub fn stop_standby(&self, gateway_pid: Option<u32>) {
-        if self.is_loaded() && self.pid().is_some_and(|pid| Some(pid) != gateway_pid) {
+    /// End the service's process when it only waits for the port that the
+    /// gateway `gateway_pid` serves: it would take the port over with the
+    /// release it was started from. A clean exit is not restarted by launchd.
+    pub fn stop_standby(&self, gateway_pid: u32) {
+        let listeners = crate::listener_pids_on_port(self.port());
+        let waits = |pid| listeners.contains(&gateway_pid) && !listeners.contains(&pid);
+        if self.is_loaded() && self.pid().is_some_and(waits) {
             let _ = launchctl(&["kill", "SIGTERM", &launch_target()]);
         }
     }
@@ -254,7 +300,7 @@ impl RegisteredService {
         false
     }
 
-    pub fn stop_standby(&self, _gateway_pid: Option<u32>) {}
+    pub fn stop_standby(&self, _gateway_pid: u32) {}
 }
 
 #[cfg(test)]
@@ -274,6 +320,13 @@ mod tests {
         assert_eq!(service(&["gateway", "--gateway-persist"]).port(), 19765);
         assert_eq!(service(&["gateway", "--port", "29765"]).port(), 29765);
         assert_eq!(service(&["gateway", "--port"]).port(), 19765);
+    }
+
+    #[test]
+    fn a_replacement_keeps_a_chosen_idle_timeout() {
+        assert_eq!(replacement_idle_timeout("127.0.0.1", 19765, 120), 120);
+        // Nothing is registered for another host, so the default stays too.
+        assert_eq!(replacement_idle_timeout("192.0.2.1", 19765, 30), 30);
     }
 
     #[test]

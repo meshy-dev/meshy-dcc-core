@@ -26,7 +26,7 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use meshy_dcc_gateway_ensure::registered_service::default_idle_timeout;
+use meshy_dcc_gateway_ensure::registered_service::replacement_idle_timeout;
 use meshy_dcc_lifecycle::application::install::InstallExecutionReport;
 use meshy_dcc_lifecycle::domain::install::InstallRequest;
 use meshy_dcc_ops::agent_skill;
@@ -797,7 +797,7 @@ fn spawn_gateway_restart(
     let idle = if s.gateway.gateway_persist {
         0
     } else {
-        default_idle_timeout(
+        replacement_idle_timeout(
             "127.0.0.1",
             s.gateway.own_port,
             s.gateway.gateway_idle_timeout_secs,

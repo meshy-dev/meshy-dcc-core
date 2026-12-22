@@ -20,6 +20,7 @@ from meshy_dcc_core.constants import ENV_DISCOVER_MDNS
 from meshy_dcc_core.constants import ENV_GATEWAY_REMOTE_PORT
 from meshy_dcc_core.constants import ENV_NO_ADMIN
 from meshy_dcc_core.constants import ENV_SEMANTIC_SEARCH_ENABLED
+from meshy_dcc_core.constants import SERVICE_BLIND_ENV
 
 _DEFAULT_GATEWAY_PORT = 19765
 _LAUNCHCTL_TIMEOUT_SECS = 10.0
@@ -96,7 +97,8 @@ def start_registered_service(cmd: list[str], env: dict[str, str], registry_path:
 
     Returns ``None``, so the caller launches it, when there is no such service,
     launchd has not loaded it, or it would run something else: another program
-    or registry, a network listener, an idle timeout or different options.
+    or registry, a network listener, an idle timeout, different options or
+    without a setting of *env*.
     """
     if sys.platform != "darwin":
         return None
@@ -112,8 +114,12 @@ def start_registered_service(cmd: list[str], env: dict[str, str], registry_path:
         return None
     for variable, flag in _OPTIONS.items():
         value = (env.get(variable) or "").strip().lower()
-        if value and (value in ("1", "true", "t", "yes", "y", "on")) != (flag in service):
+        # Off has to be set as well, or the next restart does not know of it.
+        wanted = flag if value in ("1", "true", "t", "yes", "y", "on") else f"{flag}=false"
+        if value and wanted not in service:
             return None
+    if any(env.get(name) for name in SERVICE_BLIND_ENV):
+        return None
     home_registry = Path.home() / ".meshy-dcc" / "registry"
     if not _same_path(cmd[0], service[0]) or not _same_path(registry_path, home_registry):
         return None

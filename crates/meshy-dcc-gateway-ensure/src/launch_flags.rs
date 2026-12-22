@@ -69,10 +69,7 @@ impl LaunchFlags {
     }
 
     fn rendered(&self) -> impl Iterator<Item = String> + '_ {
-        self.0.iter().map(|(flag, on)| match on {
-            true => (*flag).to_string(),
-            false => format!("{flag}=false"),
-        })
+        self.0.iter().map(|(flag, on)| render(flag, *on))
     }
 
     /// These flags, and those of `other` that are not set here.
@@ -86,13 +83,22 @@ impl LaunchFlags {
         self
     }
 
-    /// Whether a gateway started with `args` runs with the same settings.
+    /// Whether a gateway started with `args` has each of these flags set to the
+    /// same value. Off has to be set as well: left out, the next restart would
+    /// not know that it was chosen.
     /// Persistence is left out: it is compared through the idle timeout.
     pub(crate) fn match_args(&self, args: &[String]) -> bool {
         self.0
             .iter()
             .filter(|(flag, _)| *flag != GATEWAY_PERSIST)
-            .all(|(flag, on)| *on == args.iter().any(|arg| arg == flag))
+            .all(|(flag, on)| args.contains(&render(flag, *on)))
+    }
+}
+
+fn render(flag: &str, on: bool) -> String {
+    match on {
+        true => flag.to_string(),
+        false => format!("{flag}=false"),
     }
 }
 
@@ -123,6 +129,16 @@ mod tests {
             LaunchFlags::parse("--host=evil --bogus"),
             LaunchFlags::default()
         );
+    }
+
+    #[test]
+    fn a_command_matches_only_with_the_same_flags_set() {
+        let command = ["gateway".to_string(), GATEWAY_PERSIST.to_string()];
+        let set = |on| LaunchFlags::new([(NO_ADMIN, Some(on))]);
+        assert!(LaunchFlags::default().match_args(&command));
+        assert!(!set(true).match_args(&command));
+        assert!(!set(false).match_args(&command));
+        assert!(set(true).match_args(&[NO_ADMIN.to_string()]));
     }
 
     #[test]

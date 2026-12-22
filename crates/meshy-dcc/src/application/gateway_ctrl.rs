@@ -192,21 +192,25 @@ fn sentinel_holds_in(args: &GatewayCtrlArgs, transition: Option<&Path>, pid: u32
         })
 }
 
-/// The on/off options the gateway at `args`' endpoint was started with, as its
-/// registry row records them.
-pub(crate) fn recorded_launch_flags(args: &gateway_ensure::EnsureGatewayArgs) -> LaunchFlags {
-    recorded_flags(&args.registry_dir, &args.host, args.port)
+/// The on/off options the gateway `pid` was started with, as its registry row
+/// records them, here or in the transition registry.
+pub(crate) fn recorded_launch_flags(registry_dir: &Path, pid: u32) -> LaunchFlags {
+    let transition = meshy_dcc_paths::transition_registry_dir(registry_dir);
+    recorded_launch_flags_in(registry_dir, transition.as_deref(), pid)
 }
 
-fn recorded_flags(registry_dir: &Path, host: &str, port: u16) -> LaunchFlags {
+fn recorded_launch_flags_in(
+    registry_dir: &Path,
+    transition: Option<&Path>,
+    pid: u32,
+) -> LaunchFlags {
     FileRegistry::read_snapshot(registry_dir)
         .ok()
         .into_iter()
+        .chain(transition.and_then(transition_snapshot))
         .flat_map(|snapshot| snapshot.live)
         .filter(|entry| {
-            entry.dcc_type == GATEWAY_SENTINEL_DCC_TYPE
-                && gateway_sentinel_targets(entry, host, port)
-                && entry.metadata.get("gateway_role").map(String::as_str) != Some("challenger")
+            entry.dcc_type == GATEWAY_SENTINEL_DCC_TYPE && gateway_sentinel_pid(entry) == Some(pid)
         })
         .find_map(|entry| {
             Some(LaunchFlags::parse(
@@ -406,13 +410,20 @@ pub async fn run_gateway_daemon(request: GatewayDaemonRequest) -> anyhow::Result
             #[cfg(not(feature = "gateway"))]
             verify_gateway_mode(&resolved_bin).await?;
             // Read while the old gateway still has its registry row.
-            let launch_flags = recorded_flags(&args.registry_dir, &args.host, args.port);
+            let running_pid = resolve_gateway_pid(&args, true);
+            let launch_flags = running_pid
+                .map(|pid| recorded_launch_flags(&args.registry_dir, pid))
+                .unwrap_or_default();
             if let Some(opts) = args.start_opts.as_mut() {
                 opts.gateway_bin = Some(resolved_bin);
                 opts.launch_flags = launch_flags;
             }
-            if let Some(service) = registered_service(&args.host, args.port) {
-                service.stop_standby(resolve_gateway_pid(&args, true));
+            // Only for a gateway the stop below will accept.
+            if let Some(pid) = running_pid
+                && let Some(service) = registered_service(&args.host, args.port)
+                && verify_gateway_pid_ownership(&args, pid).is_ok()
+            {
+                service.stop_standby(pid);
             }
             let stopped = gateway_stop(&args, stop_timeout_secs).await?;
             let started = gateway_start(&args).await?;
@@ -1113,6 +1124,26 @@ mod tests {
 
     /// `gateway stop` waits for the sentinel of a gateway an older CLI started
     /// to go away from the transition registry, without writing it.
+    #[test]
+    fn a_restart_reads_the_options_from_the_transition_registry_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("registry");
+        let legacy = dir.path().join("legacy");
+        let pid = std::process::id();
+        let registry = FileRegistry::new(legacy.clone()).unwrap();
+        let mut entry = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", 19765);
+        entry.pid = Some(pid);
+        entry
+            .metadata
+            .insert(LAUNCH_FLAGS_METADATA.into(), "--no-admin".into());
+        registry.register(entry).unwrap();
+
+        let read = |transition, pid| recorded_launch_flags_in(&primary, transition, pid).metadata();
+        assert_eq!(read(Some(legacy.as_path()), pid), "--no-admin");
+        assert_eq!(read(Some(legacy.as_path()), pid + 1), "");
+        assert_eq!(read(None, pid), "");
+    }
+
     #[test]
     fn stop_waits_on_the_transition_registry_sentinel() {
         let dir = tempfile::tempdir().unwrap();

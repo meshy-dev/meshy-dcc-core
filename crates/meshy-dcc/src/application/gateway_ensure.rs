@@ -107,9 +107,10 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
             let mut launch_flags = args.launch_flags.clone();
             // Double-check after acquiring the lock (race protection).
             if ensure::gateway_health_ok(&args.host, args.port).await {
-                let running = super::gateway_ctrl::recorded_launch_flags(args);
-                if !server_update::restart_left_behind_gateway(args, replacement_executable).await?
-                {
+                let Some(running) =
+                    server_update::restart_left_behind_gateway(args, replacement_executable)
+                        .await?
+                else {
                     server_update::note_previous_registry_gateway(args, replacement_executable);
                     return Ok(ensure_result(
                         args,
@@ -117,7 +118,7 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
                         ensure::read_pid_from_pidfile(args.pidfile.as_deref()),
                         args.gateway_bin.clone(),
                     ));
-                }
+                };
                 launch_flags = launch_flags.or(running);
             }
 

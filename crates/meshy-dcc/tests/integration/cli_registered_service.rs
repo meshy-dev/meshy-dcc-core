@@ -71,6 +71,8 @@ impl Service {
         std::fs::create_dir_all(launchctl.parent().unwrap()).unwrap();
         std::fs::write(&launchctl, LAUNCHCTL).unwrap();
         std::fs::set_permissions(&launchctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // By setting: launchd is not used when the environment turns it off.
+        service.run(&["telemetry", "off"]);
         service
     }
 
@@ -98,7 +100,7 @@ impl Service {
             .env("PATH", path)
             .env("FAKE_LAUNCHD", self.root.path())
             .env("FAKE_PORT", self.port.to_string())
-            .env("MESHY_DCC_TELEMETRY", "0")
+            .env_remove("DO_NOT_TRACK")
             .env("MESHY_DCC_DISABLE_UPDATE_CHECK", "1");
         if port != self.port {
             // A registry tracks one gateway.
@@ -206,6 +208,42 @@ fn a_link_starts_the_registered_service_and_a_restart_leaves_it_to_launchd() {
     assert_eq!(idle_timeout(service.port), 0);
     // `-k` would cut off the request that asked for the restart.
     assert!(!service.launchctl_calls().contains("-k"));
+}
+
+/// The registry of this command knows nothing of the service, so it may not
+/// touch it, running or not.
+#[test]
+fn a_restart_with_another_registry_leaves_the_service_running() {
+    let service = Service::registered(true);
+    service.run(&["ui", "--no-open"]);
+    let before = service.launchd_pid();
+    let port = service.port.to_string();
+    let output = service
+        .cli(
+            service.port,
+            &["gateway", "restart", "--port", &port, "--registry-dir"],
+        )
+        .arg(service.path("elsewhere"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!service.launchctl_calls().contains("kill"));
+    assert!(get(service.port, "/health").is_some());
+    assert_eq!(service.launchd_pid(), before);
+}
+
+/// launchd would start the service without them.
+#[test]
+fn settings_the_service_cannot_see_keep_the_gateway_out_of_launchd() {
+    let service = Service::registered(true);
+    let mut ui = service.cli(service.port, &["ui", "--no-open"]);
+    ui.env("MESHY_DCC_GATEWAY_ADMIN_DB", service.path("other.db"))
+        .env("MESHY_DCC_NO_ADMIN", "0");
+    json_output(&ui.output().unwrap());
+    assert_eq!(service.launchd_pid(), None);
+    assert_eq!(idle_timeout(service.port), 0);
+    assert!(service.path("other.db").exists());
 }
 
 #[test]

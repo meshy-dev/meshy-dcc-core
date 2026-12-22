@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use meshy_dcc_gateway_ensure::registered_service::default_idle_timeout;
+use meshy_dcc_gateway_ensure::registered_service::replacement_idle_timeout;
 use serde_json::{Value, json};
 
 use crate::application::gateway_ctrl::{
@@ -316,7 +316,7 @@ fn start_request(host: &str, port: u16, before: &Running) -> GatewayDaemonStartR
         gateway_idle_timeout_secs: if before.persist {
             0
         } else {
-            default_idle_timeout(host, port, before.idle_timeout_secs)
+            replacement_idle_timeout(host, port, before.idle_timeout_secs)
         },
         gateway_bin: None,
         wait_timeout_secs: START_TIMEOUT_SECS,
