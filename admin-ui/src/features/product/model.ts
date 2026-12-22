@@ -11,6 +11,9 @@ export type ConnectorAdapter = {
   version?: string;
   url?: string;
   catalog_install_available: boolean;
+  supported_platforms?: string[];
+  unavailable_kind?: 'planned' | 'unsupported_platform' | 'core_upgrade_required' | 'revoked';
+  min_core_version?: string;
   per_project?: boolean;
   experimental?: boolean;
 };
@@ -87,7 +90,7 @@ export function isNewer(a: string | undefined, b: string | undefined): boolean {
 
 // ── Connectors ────────────────────────────────────────────────────────────────
 
-export type ConnectorState = 'installed' | 'available' | 'soon';
+export type ConnectorState = 'installed' | 'available' | 'blocked' | 'soon';
 
 export type ConnectorView = {
   dccType: string;
@@ -107,7 +110,7 @@ export type ConnectorView = {
 };
 
 const DISPLAY_ORDER = Object.keys(DCC_NAMES);
-const STATE_ORDER: ConnectorState[] = ['installed', 'available', 'soon'];
+const STATE_ORDER: ConnectorState[] = ['installed', 'available', 'blocked', 'soon'];
 
 function displayRank(dccType: string): number {
   const index = DISPLAY_ORDER.indexOf(dccType);
@@ -161,14 +164,15 @@ export function connectorViews(payload: ConnectorsPayload | undefined, live: Liv
         ? recorded : diskVersion(payload, entry.dcc_type, running);
       const installedVersion = disk === undefined ? oldest ?? recorded : disk ?? undefined;
       const installed = Boolean(installedVersion || (disk === undefined && upgradeRequired));
-      const state: ConnectorState = installed ? 'installed' : installable ? 'available' : 'soon';
+      const blocked = adapter?.unavailable_kind && adapter.unavailable_kind !== 'planned';
+      const state: ConnectorState = installed ? 'installed' : installable ? 'available' : blocked ? 'blocked' : 'soon';
       const latest = adapter?.version;
       // A host can keep the previous module loaded until it restarts.
       const restartRequired = Boolean(disk && !isNewer(latest, disk) && (upgradeRequired || isNewer(disk, oldest)));
       const updates: ConnectorView['updates'] = [];
       if (installable && installed && !restartRequired) {
         if (adapter?.per_project) {
-          for (const receipt of installs) {
+          for (const receipt of latestProjectReceipts(installs)) {
             if (receipt.project && isNewer(latest, receipt.adapter_version)) {
               updates.push({ project: receipt.project, version: receipt.adapter_version });
             }
@@ -202,9 +206,19 @@ export function connectorViews(payload: ConnectorsPayload | undefined, live: Liv
       || displayRank(a.dccType) - displayRank(b.dccType));
 }
 
+function latestProjectReceipts(installs: InstallReceipt[]) {
+  const latest = new Map<string, InstallReceipt>();
+  for (const receipt of installs) {
+    if (!receipt.project) continue;
+    const previous = latest.get(receipt.project);
+    if (!previous || previous.installed_at <= receipt.installed_at) latest.set(receipt.project, receipt);
+  }
+  return [...latest.values()];
+}
+
 /// Projects the connector went into, newest install per project.
-export function connectorProjects(view: ConnectorView): string[] {
-  return [...new Set(view.installs.map((r) => r.project).filter((p): p is string => Boolean(p)))];
+export function connectorProjects(view: ConnectorView) {
+  return latestProjectReceipts(view.installs);
 }
 
 // ── Instances ─────────────────────────────────────────────────────────────────

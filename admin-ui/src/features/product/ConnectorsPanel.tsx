@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 
 import type { MessageKey } from '../../i18n';
 import { errorMessage, useConnectorsQuery } from './api';
-import { ConnectorPathForm, UpdateActions, useConnectorInstaller } from './ConnectorUpdates';
+import { ConnectorPathForm, InstallFeedback, ProjectRows, UpdateActions, useInstaller } from './ConnectorUpdates';
 import { DCC_LOGOS, DCC_REQUIREMENTS } from './catalog';
 import { connectorKey, connectorProjects, type ConnectorView } from './model';
 import { Command, DccLogo, Icon, Tag, type T } from './ui';
@@ -34,13 +34,16 @@ function installCommand(view: ConnectorView, t: T): string {
   return `meshy-dcc install --dcc-type ${view.dccType}${project} --execute`;
 }
 
-export function ConnectorsPanel({ t, local, views }: { t: T; local: boolean; views: ConnectorView[] }) {
+export function ConnectorsPanel({ t, local, views, onUpdates }: { t: T; local: boolean; views: ConnectorView[]; onUpdates: () => void }) {
   const query = useConnectorsQuery(true, true);
   const [filter, setFilter] = useState<Filter>('all');
   const [search, setSearch] = useState('');
   const [requested] = useState(() => new URL(window.location.href).searchParams.get('dcc')?.trim());
-  const installer = useConnectorInstaller(t);
+  const installer = useInstaller();
   const { pending, outcomes, runInstall, openProject } = installer;
+  const busy = views.find(v => outcomes[v.dccType]?.tone === 'busy');
+  const unsupported = views.some(v => v.adapter?.unavailable_kind === 'unsupported_platform')
+    && !views.some(v => v.installable || v.adapter?.unavailable_kind === 'core_upgrade_required');
   const target = requested ? views.find((view) => connectorKey(view.dccType) === connectorKey(requested)) : undefined;
   const focus = target?.dccType;
   const focusedCard = useRef<HTMLLIElement>(null);
@@ -48,9 +51,9 @@ export function ConnectorsPanel({ t, local, views }: { t: T; local: boolean; vie
   useEffect(() => {
     if (!target || positioned.current || !focusedCard.current) return;
     positioned.current = true;
-    if (local && target.perProject && target.installable) openProject(target);
+    if (local && target.perProject && target.installable && !installer.form && !pending && !outcomes[target.dccType]) openProject(target);
     focusedCard.current.scrollIntoView({ block: 'center' });
-  }, [target, local, openProject]);
+  }, [target, local, openProject, installer.form, pending, outcomes]);
 
   const count = (state: Filter) => views.filter((v) => v.state === state).length;
   const needle = search.trim().toLowerCase();
@@ -59,24 +62,34 @@ export function ConnectorsPanel({ t, local, views }: { t: T; local: boolean; vie
   const listed = matches.filter((v) => v.state !== 'soon');
   const soon = matches.filter((v) => v.state === 'soon');
 
-  const description = (view: ConnectorView) => {
-    const parts = [
-      DESCRIPTIONS[view.dccType] ? t(DESCRIPTIONS[view.dccType]) : null,
-      DCC_REQUIREMENTS[view.dccType] ?? null,
-    ];
-    const version = view.updates[0]?.version ?? view.installedVersion ?? view.adapter?.version;
-    if (version) {
-      const status = view.state === 'installed'
-        ? view.updateAvailable
-          ? t('product.connectors.updateTo', { version: view.adapter?.version ?? '' })
-          : t('product.connectors.upToDate')
-        : null;
-      parts.push([t('product.connectors.version', { version }), status].filter(Boolean).join(', '));
-    }
-    if (view.perProject && view.state !== 'installed') parts.push(t('product.connectors.perProject'));
-    if (view.dccType === 'unreal') parts.push(t('product.connectors.unrealNote'));
-    if (view.experimental) parts.push(t('product.connectors.experimentalNote'));
-    return parts.filter(Boolean).join(' · ');
+  const metadata = (view: ConnectorView) => {
+    const { adapter, dccType } = view;
+    const version = view.perProject ? adapter?.version : view.installedVersion ?? adapter?.version;
+    const platforms = adapter?.supported_platforms ?? [];
+    const kind = !view.installable && adapter?.unavailable_kind;
+    const platformHint = platforms.length && platforms.every(p => p.startsWith('windows-'))
+      ? 'product.connectors.windowsOnly'
+      : platforms.length === 1 && platforms[0] === 'macos-arm64' ? 'product.connectors.macOnly' : 'product.connectors.unsupported';
+    return <>
+      {DESCRIPTIONS[dccType] && <span className="pd-list-desc">{t(DESCRIPTIONS[dccType])}</span>}
+      <div className="pd-connector-meta">
+        {DCC_REQUIREMENTS[dccType] && <Tag tone="muted">{DCC_REQUIREMENTS[dccType]}</Tag>}
+        {version && <Tag tone="muted">{t('product.connectors.version', { version })}</Tag>}
+        {view.perProject && <Tag tone="muted">{t('product.connectors.perProject')}</Tag>}
+        {view.running && <Tag tone="ok" dot>{t('product.connectors.running')}</Tag>}
+        {view.state === 'installed' && view.installable && (view.updateAvailable || query.data?.catalog?.latest_checked !== false) &&
+          <Tag tone={view.updateAvailable ? 'info' : 'muted'}>{view.updateAvailable
+            ? t('product.connectors.updateTo', { version: adapter?.version ?? '' }) : t('product.connectors.upToDate')}</Tag>}
+        {kind === 'unsupported_platform' && (!unsupported || focus === dccType || platformHint !== 'product.connectors.unsupported') &&
+          <Tag tone="info">{t(platformHint)}</Tag>}
+      </div>
+      {kind === 'core_upgrade_required' && <span className="pd-note">{t('product.connectors.coreRequired', { version: adapter?.min_core_version ?? '' })}</span>}
+      {kind === 'revoked' && <span className="pd-note">{t('product.connectors.unavailable')}</span>}
+      {view.installable && dccType === 'unreal' && <span className="pd-note">{t('product.connectors.unrealNote')}</span>}
+      {view.installable && dccType === '3dsmax' && <span className="pd-note">{t('product.connectors.maxNote')}</span>}
+      {view.installable && dccType === 'touchdesigner' && <span className="pd-note">{t('product.connectors.touchNote')}</span>}
+      {view.experimental && <span className="pd-list-desc">{t('product.connectors.experimentalNote')}</span>}
+    </>;
   };
 
   const statusTag = (view: ConnectorView) => {
@@ -87,10 +100,11 @@ export function ConnectorsPanel({ t, local, views }: { t: T; local: boolean; vie
   };
 
   const actions = (view: ConnectorView) => {
-    if (!view.installable) return null;
+    if (!view.installable) return view.adapter?.unavailable_kind === 'core_upgrade_required'
+      ? <button type="button" className="pd-btn secondary" onClick={onUpdates}>{t('product.connectors.goUpdate')}</button> : null;
     return (
       <>
-        <UpdateActions view={view} t={t} installer={installer} />
+        {view.updates.some(item => !item.project) && <UpdateActions view={view} t={t} installer={installer} />}
         {view.perProject && !view.updates.some((update) => !update.project) ? (
           <button type="button" className="pd-btn secondary" disabled={pending} onClick={() => openProject(view)}>
             {t('product.connectors.addToProject')}
@@ -106,13 +120,20 @@ export function ConnectorsPanel({ t, local, views }: { t: T; local: boolean; vie
   };
 
   return (
-    <div className="pd-page narrow">
+    <div className="pd-page narrow pd-connectors">
       <div className="pd-page-head">
         <div>
           <h1 className="pd-h1">{t('product.nav.connectors')}</h1>
           <p className="pd-lead">{t('product.connectors.lead')}</p>
         </div>
+        <button type="button" className="pd-btn secondary" disabled={pending || query.isFetching}
+          onClick={() => void query.refetch()}>
+          {t(query.isFetching ? 'product.installed.checking' : 'product.installed.check')}
+        </button>
       </div>
+      {unsupported && <div className="pd-banner"><span>{t('product.connectors.system')}</span></div>}
+      {query.data?.catalog?.latest_checked === false && <div className="pd-banner info"><span>{t('product.connectors.offline')}</span></div>}
+      {busy && <div className="pd-banner info"><span>{t('product.connectors.installing', { app: busy.name })}</span></div>}
 
       <div className="pd-toolbar">
         <div className="pd-segmented" role="group" aria-label={t('product.connectors.filter')}>
@@ -137,9 +158,7 @@ export function ConnectorsPanel({ t, local, views }: { t: T; local: boolean; vie
 
       {listed.length > 0 ? (
         <ul className="pd-list">
-          {listed.map((view) => {
-            const outcome = outcomes[view.dccType];
-            return (
+          {listed.map((view) => (
               <li key={view.dccType} ref={focus === view.dccType ? focusedCard : undefined}
                 aria-current={focus === view.dccType ? 'true' : undefined}>
                 <DccLogo dccType={view.dccType} name={view.name} size={28} />
@@ -149,8 +168,8 @@ export function ConnectorsPanel({ t, local, views }: { t: T; local: boolean; vie
                     {statusTag(view)}
                     {view.experimental ? <Tag tone="warn">{t('product.connectors.tag.experimental')}</Tag> : null}
                   </div>
-                  <span className="pd-list-desc">{description(view)}</span>
-                  {view.restartRequired || view.upgradeRequired ? (
+                  {metadata(view)}
+                  {view.restartRequired || (view.upgradeRequired && view.installable) ? (
                     <span className="pd-list-desc" role="status">
                       {t(view.restartRequired ? 'product.connectors.restart' : 'product.connectors.upgradeRequired', { app: view.name })}
                     </span>
@@ -158,13 +177,11 @@ export function ConnectorsPanel({ t, local, views }: { t: T; local: boolean; vie
                 </div>
                 {local ? <div className="pd-list-actions">{actions(view)}</div> : null}
                 {!local && view.installable ? <div className="pd-result"><Command text={installCommand(view, t)} t={t} /></div> : null}
+                <ProjectRows view={view} installer={installer} t={t} local={local} />
+                <InstallFeedback view={view} installer={installer} t={t} />
                 {local && <ConnectorPathForm view={view} installer={installer} t={t} />}
-                {outcome ? (
-                  <p className={outcome.tone === 'err' ? 'pd-result pd-error' : 'pd-result pd-note'} role="status">{outcome.text}</p>
-                ) : null}
               </li>
-            );
-          })}
+          ))}
         </ul>
       ) : null}
 

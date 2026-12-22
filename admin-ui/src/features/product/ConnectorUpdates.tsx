@@ -1,23 +1,18 @@
-import { useCallback, useId, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useId, useRef, useState } from 'react';
 import { countConnectorActivity, errorCode, errorMessage, useConnectorProjectsQuery, useInstallConnector, useInstallingConnector } from './api';
-import { isNewer, type ConnectorView, type InstallReport } from './model';
-import { Tag, type T } from './ui';
+import { absolutePath, appCandidates, failureHint, pathPlatform } from './connectorInstall';
+import { connectorProjects, isNewer, type ConnectorView } from './model';
+import { CopyButton, Tag, type T } from './ui';
 
-/// Why an install report failed, in the words the CLI used.
-function reportReason(report: InstallReport): string {
-  const step = report.steps?.find((s) => s.status === 'failed' && s.message);
-  return report.error?.message ?? step?.message ?? report.error?.code ?? report.status;
-}
+type Outcome =
+  | { tone: 'busy' }
+  | { tone: 'ok'; version: string; restart: boolean }
+  | { tone: 'err'; code: string | null; details: string };
 
-type Outcome = { tone: 'ok' | 'err' | 'busy'; text: string };
-
-/// The path an install still needs: a project folder, or where the app is
-/// when the CLI could not find it.
-type PathForm = { dccType: string; kind: 'project' | 'app'; project?: string };
-
+type PathForm = { dccType: string; kind: 'project' | 'app'; project?: string; candidates?: string[] };
 type Paths = { project?: string; dcc_path?: string };
 
-export function useConnectorInstaller(t: T) {
+export function useConnectorInstaller() {
   const install = useInstallConnector();
   const pending = useInstallingConnector();
   const [form, setForm] = useState<PathForm | null>(null);
@@ -26,52 +21,114 @@ export function useConnectorInstaller(t: T) {
     setForm({ dccType: view.dccType, kind: 'project' });
   }, []);
   const [outcomes, setOutcomes] = useState<Record<string, Outcome>>({});
+  const [confirmation, setConfirmation] = useState<{ view: ConnectorView; paths: Paths } | null>(null);
 
-  const runInstall = async (view: ConnectorView, paths: Paths = {}) => {
-    if (view.running && !window.confirm(t('product.connectors.restartConfirm', { app: view.name }))) {
-      countConnectorActivity(view.dccType, 'restart_declined');
-      return;
-    }
-    setOutcomes((prev) => ({ ...prev, [view.dccType]: { tone: 'busy', text: t('product.connectors.installing') } }));
-    let outcome: Outcome;
+  const execute = async (view: ConnectorView, paths: Paths) => {
+    const dccType = view.dccType;
+    const record = (outcome: Outcome) => setOutcomes(prev => ({ ...prev, [dccType]: outcome }));
+    record({ tone: 'busy' });
     try {
-      const report = await install.mutateAsync({ dcc_type: view.dccType, ...paths });
-      // `partial` is a normal install: the host registers itself when it starts.
-      const installed = report.status === 'ok' || report.status === 'partial';
-      const appMissing = report.error?.code === 'DCC_PATH_REQUIRED';
-      outcome = installed
-        ? { tone: 'ok', text: t('product.connectors.done', { app: view.name, version: report.adapter_version }) }
-        : appMissing
-          ? { tone: 'err', text: t('product.connectors.app.notFound', { app: view.name }) }
-          : { tone: 'err', text: t('product.connectors.failed', { reason: reportReason(report) }) };
-      if (installed) setForm(null);
-      if (appMissing) {
-        countConnectorActivity(view.dccType, 'form_opened');
-        setForm({ dccType: view.dccType, kind: 'app', project: paths.project });
+      const report = await install.mutateAsync({ dcc_type: dccType, ...paths });
+      // A partial install registers when the host starts.
+      if (report.status === 'ok' || report.status === 'partial') {
+        record({ tone: 'ok', version: report.adapter_version, restart: view.running });
+        setForm(null);
+        return;
+      }
+      const code = report.error?.code ?? report.status;
+      const details = [...new Set([report.error?.message, ...(report.steps ?? [])
+        .filter(step => step.status === 'failed').map(step => step.message)].filter(Boolean))].join('\n') || code;
+      record({ tone: 'err', code, details });
+      if (code === 'DCC_PATH_REQUIRED') {
+        countConnectorActivity(dccType, 'form_opened');
+        setForm({ dccType, kind: 'app', project: paths.project, candidates: appCandidates(details) });
       }
     } catch (err) {
-      const code = errorCode(err);
-      outcome = code === 'install_in_progress'
-        ? { tone: 'err', text: t('product.connectors.busy') }
-        : { tone: 'err', text: t('product.connectors.failed', { reason: errorMessage(err) }) };
+      record({ tone: 'err', code: errorCode(err), details: errorMessage(err) });
     }
-    setOutcomes((prev) => ({ ...prev, [view.dccType]: outcome }));
+  };
+
+  const runInstall = (view: ConnectorView, paths: Paths = {}) => {
+    if (pending) return;
+    if (view.running) setConfirmation({ view, paths });
+    else void execute(view, paths);
+  };
+
+  const respond = (accepted: boolean) => {
+    if (!confirmation) return;
+    setConfirmation(null);
+    if (accepted) void execute(confirmation.view, confirmation.paths);
+    else countConnectorActivity(confirmation.view.dccType, 'restart_declined');
   };
 
   const closeForm = () => {
     if (form) countConnectorActivity(form.dccType, 'form_cancelled');
     setForm(null);
   };
-  return { pending, outcomes, runInstall, form, openProject, closeForm };
+  return { pending, outcomes, runInstall, form, openProject, closeForm, confirmation, respond };
 }
 
 type Installer = ReturnType<typeof useConnectorInstaller>;
-
 type ActionProps = { view: ConnectorView; installer: Installer; t: T };
+
+export const InstallerContext = createContext<Installer | null>(null);
+export function useInstaller() {
+  const value = useContext(InstallerContext);
+  if (!value) throw new Error('Missing connector installer');
+  return value;
+}
+
+export function RestartConfirmation({ installer, t }: { installer: Installer; t: T }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const id = useId();
+  const { confirmation, respond } = installer;
+  useEffect(() => {
+    if (confirmation) ref.current?.showModal();
+  }, [confirmation]);
+  if (!confirmation) return null;
+  return (
+    <dialog ref={ref} className="pd-restart" aria-labelledby={id} onCancel={() => respond(false)}>
+      <p id={id}>{t('product.connectors.restartConfirm', { app: confirmation.view.name })}</p>
+      {confirmation.paths.project && <bdi>{confirmation.paths.project}</bdi>}
+      <div className="pd-update-actions">
+        <button type="button" className="pd-btn secondary" onClick={() => respond(false)}>{t('product.action.cancel')}</button>
+        <button type="button" className="pd-btn primary" onClick={() => respond(true)}>{t('product.connectors.proceed')}</button>
+      </div>
+    </dialog>
+  );
+}
+
+export function InstallFeedback({ view, installer, t }: ActionProps) {
+  const result = installer.outcomes[view.dccType];
+  if (!result) return null;
+  const app = view.name;
+  if (result.tone === 'busy') return (
+    <div role="status" className="pd-result pd-note"><i className="pd-spinner" />{t('product.connectors.installing', { app })}</div>
+  );
+  if (result.tone === 'ok') return (
+    <div role="status" className="pd-result pd-note">
+      {t('product.connectors.done', { app, version: result.version })}
+      {result.restart && ' ' + t('product.connectors.restart', { app })}
+    </div>
+  );
+  const hint = result.code === 'DCC_PATH_REQUIRED'
+    ? (/Found more than one/i.test(result.details) ? 'product.connectors.app.multiple' : 'product.connectors.app.notFound')
+    : failureHint(result.code, result.details);
+  return (
+    <div className="pd-result pd-install-error">
+      <p role="status" className="pd-error">{t(hint, { app })}</p>
+      <details key={result.details}>
+        <summary>{t('product.connectors.details')}</summary>
+        <pre>{result.details}</pre>
+        <CopyButton text={result.details} t={t} />
+      </details>
+    </div>
+  );
+}
 
 export function ConnectorPathForm({ view, installer, t }: ActionProps) {
   const form = installer.form;
-  if (form?.dccType !== view.dccType) return null;
+  if (!view.installable || form?.dccType !== view.dccType) return null;
   return <PathFields key={form.dccType + form.kind} view={view} installer={installer} t={t} form={form} />;
 }
 
@@ -81,6 +138,7 @@ function PathFields({ view, installer, t, form }: ActionProps & { form: PathForm
   const project = form.kind === 'project';
   const query = useConnectorProjectsQuery(view.dccType, project);
   const projects = query.isError ? [] : query.data?.projects ?? [];
+  const [invalid, setInvalid] = useState(false);
   const [manual, setManual] = useState(false);
   const expanded = !project || manual || (!query.isPending && !projects.length);
   return (
@@ -122,21 +180,34 @@ function PathFields({ view, installer, t, form }: ActionProps & { form: PathForm
         <button type="button" className="pd-btn tertiary" aria-expanded={expanded}
           disabled={pending} onClick={() => setManual(!manual)}>{t('product.connectors.recent.other')}</button>
       )}
+      {form.candidates?.map(path => (
+        <button type="button" key={path} className="pd-btn secondary pd-candidate" disabled={pending}
+          onClick={() => runInstall(view, { dcc_path: path, project: form.project })}><bdi>{path}</bdi></button>
+      ))}
       {expanded && (
         <form className="pd-path-entry" onSubmit={(e) => {
           e.preventDefault();
           const path = String(new FormData(e.currentTarget).get('path') ?? '').trim();
-          if (path) void runInstall(view, project ? { project: path } : { dcc_path: path, project: form.project });
+          if (!absolutePath(path)) {
+            setInvalid(true);
+            return;
+          }
+          runInstall(view, project ? { project: path } : { dcc_path: path, project: form.project });
         }}>
           <label className="pd-sr-only" htmlFor={id}>
             {project ? t('product.connectors.project.label') : t('product.connectors.app.label', { app: view.name })}
           </label>
           <input id={id} className="pd-input pd-mono-text" name="path" autoFocus
-            placeholder={project ? t('product.connectors.project.placeholder') : t('product.connectors.app.placeholder', { app: view.name })}
+            aria-invalid={invalid} aria-describedby={invalid ? id + '-error' : undefined}
+            onChange={() => setInvalid(false)}
+            placeholder={project ? t('product.connectors.project.placeholder')
+              : t(pathPlatform() === 'windows' ? 'product.connectors.app.windows'
+                : pathPlatform() === 'mac' ? 'product.connectors.app.placeholder' : 'product.connectors.app.other', { app: view.name })}
             required disabled={pending} />
           <button type="submit" className="pd-btn primary" disabled={pending}>{t('product.connectors.install')}</button>
         </form>
       )}
+      {invalid && <span id={id + '-error'} role="alert" className="pd-error">{t('product.connectors.absolute')}</span>}
       <button type="button" className="pd-btn tertiary" disabled={pending} onClick={installer.closeForm}>
         {t('product.action.cancel')}
       </button>
@@ -144,14 +215,41 @@ function PathFields({ view, installer, t, form }: ActionProps & { form: PathForm
   );
 }
 
+function projectName(path: string) {
+  return path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
+}
+
+export function ProjectRows({ view, installer, t, local, updatesOnly = false }: ActionProps & { local: boolean; updatesOnly?: boolean }) {
+  if (!view.perProject) return null;
+  return connectorProjects(view).map(({ project, adapter_version }) => {
+    if (!project) return null;
+    const update = view.updates.some(item => item.project === project);
+    if (updatesOnly && !update) return null;
+    const name = projectName(project);
+    return (
+      <div key={project} className="pd-project-row">
+        <bdi title={project}>{name}</bdi>
+        <span>{adapter_version}</span>
+        {local && update && <button type="button" className="pd-btn sm secondary"
+          aria-label={t('product.connectors.update') + ' ' + name} title={project}
+          disabled={installer.pending} onClick={() => installer.runInstall(view, { project })}>
+          {t('product.connectors.update')}
+        </button>}
+      </div>
+    );
+  });
+}
+
 export function UpdateActions({ view, installer, t }: ActionProps) {
-  return view.updates.map(({ project, version }, index) => (
-    <button key={project ?? index} type="button" className="pd-btn sm secondary"
-      disabled={installer.pending}
-      onClick={() => view.perProject && !project ? installer.openProject(view) : void installer.runInstall(view, { project })}>
-      {t('product.connectors.update')}{project ? ` · ${project} (${version})` : ''}
-    </button>
-  ));
+  return <>
+    <ProjectRows view={view} installer={installer} t={t} local updatesOnly />
+    {view.updates.some(item => !item.project) && (
+      <button type="button" className="pd-btn sm secondary" disabled={installer.pending}
+        onClick={() => view.perProject ? installer.openProject(view) : installer.runInstall(view)}>
+        {t('product.connectors.update')}
+      </button>
+    )}
+  </>;
 }
 
 export function UpgradeBanner({ view, t, local }: {
@@ -159,21 +257,21 @@ export function UpgradeBanner({ view, t, local }: {
   t: T;
   local: boolean;
 }) {
-  const installer = useConnectorInstaller(t);
-  const outcome = installer.outcomes[view.dccType];
+  const installer = useInstaller();
   return (
     <div className="pd-banner pd-upgrade" role="status">
       <span>{t(view.restartRequired ? 'product.connectors.restart' : 'product.connectors.upgradeRequired', { app: view.name })}</span>
-      {local && view.perProject && view.installable ? (
+      {local && <UpdateActions view={view} installer={installer} t={t} />}
+      {local && view.perProject && view.installable && !view.restartRequired && !view.updates.some(item => !item.project) && (
         <button type="button" className="pd-btn sm secondary" disabled={installer.pending}
-          onClick={() => installer.openProject(view)}>{t('product.connectors.update')}</button>
-      ) : local && <UpdateActions view={view} installer={installer} t={t} />}
+          onClick={() => installer.openProject(view)}>{t('product.connectors.recent.other')}</button>
+      )}
       {local && !view.perProject && view.state === 'available' && (
         <button type="button" className="pd-btn sm secondary" disabled={installer.pending}
-          onClick={() => void installer.runInstall(view)}>{t('product.connectors.install')}</button>
+          onClick={() => installer.runInstall(view)}>{t('product.connectors.install')}</button>
       )}
       {local && <ConnectorPathForm view={view} installer={installer} t={t} />}
-      {outcome && <span className={outcome.tone === 'err' ? 'pd-error' : 'pd-note'}>{outcome.text}</span>}
+      <InstallFeedback view={view} installer={installer} t={t} />
     </div>
   );
 }

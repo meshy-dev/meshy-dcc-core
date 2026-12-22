@@ -179,7 +179,7 @@ pub async fn handle_connectors() -> Response {
     let catalog = connectors::catalog_path_from_env();
     match tokio::time::timeout(
         READ_TIMEOUT,
-        connectors::list_dcc_types(catalog.as_deref(), None, offline, None),
+        connectors::list_connectors(catalog.as_deref(), offline),
     )
     .await
     {

@@ -1,8 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import type { HealthPayload, InstanceRow, Panel } from '../../admin-types';
 import { RestartTimeout, errorMessage, useConnectorsQuery, useUpdateCheck, useUpdateNow } from './api';
-import { ConnectorPathForm, UpdateActions, useConnectorInstaller } from './ConnectorUpdates';
+import { ConnectorPathForm, InstallFeedback, UpdateActions, useInstaller } from './ConnectorUpdates';
 import { MESHY_ICON, PRODUCT_NAME, WEBSITE_URL, dccName } from './catalog';
 import {
   appLabel,
@@ -69,13 +69,14 @@ export type HomeData = {
   progressKnown: boolean;
 };
 
-export function HomePanel({ t, data, onNavigate, onRecheck }: {
+export function HomePanel({ focusUpdates, t, data, onNavigate, onRecheck }: {
   t: T;
   data: HomeData;
   onNavigate: (panel: Panel) => void;
   onRecheck: () => void;
+  focusUpdates: boolean;
 }) {
-  const [dismissed, setDismissed] = useState(() => readFlag(START_DISMISSED_KEY));
+  const [dismissed, setDismissed] = useState(() => focusUpdates || readFlag(START_DISMISSED_KEY));
   const [forceStart, setForceStart] = useState(false);
   const showStart = forceStart || (data.progressKnown && !data.progress.done && !dismissed);
 
@@ -93,7 +94,7 @@ export function HomePanel({ t, data, onNavigate, onRecheck }: {
       />
     );
   }
-  return <Overview t={t} data={data} onNavigate={onNavigate} onRecheck={onRecheck} onShowStart={() => setForceStart(true)} />;
+  return <Overview focusUpdates={focusUpdates} t={t} data={data} onNavigate={onNavigate} onRecheck={onRecheck} onShowStart={() => setForceStart(true)} />;
 }
 
 // ── Get started ───────────────────────────────────────────────────────────────
@@ -108,8 +109,8 @@ function GetStarted({ t, data, onNavigate, onClose }: {
   const current = !progress.connectors ? 1 : !progress.agents ? 2 : !progress.call ? 3 : 0;
   const stepClass = (n: number, done: boolean) => `pd-step${done ? ' done' : n === current ? ' current' : ''}`;
   const actionClass = (n: number) => `pd-btn ${n === current ? 'primary' : 'secondary'}`;
-  // Hosts with a released connector version, in display order.
-  const shipped = data.connectors.filter((c) => c.adapter?.version);
+  // Only show connectors that can be installed here.
+  const shipped = data.connectors.filter((c) => c.installable);
   const moreAgents = data.agents.length > 13 ? Math.floor((data.agents.length - 3) / 10) * 10 : 70;
 
   return (
@@ -167,11 +168,12 @@ function GetStarted({ t, data, onNavigate, onClose }: {
 
 // ── Overview ──────────────────────────────────────────────────────────────────
 
-function Overview({ t, data, onNavigate, onRecheck, onShowStart }: {
+function Overview({ focusUpdates, t, data, onNavigate, onRecheck, onShowStart }: {
   t: T;
   data: HomeData;
   onNavigate: (panel: Panel) => void;
   onRecheck: () => void;
+  focusUpdates: boolean;
   onShowStart: () => void;
 }) {
   const { health, instances } = data;
@@ -179,11 +181,21 @@ function Overview({ t, data, onNavigate, onRecheck, onShowStart }: {
   const update = useUpdateCheck(version);
   const updateNow = useUpdateNow();
   const catalog = useConnectorsQuery();
-  const installer = useConnectorInstaller(t);
+  const installer = useInstaller();
+  const footer = useRef<HTMLDivElement>(null);
+  const [requested] = useState(focusUpdates);
+  const { refetch } = update;
+  useEffect(() => {
+    if (requested && version) {
+      footer.current?.focus();
+      footer.current?.scrollIntoView({ block: 'center' });
+      void refetch();
+    }
+  }, [requested, version, refetch]);
   const checking = update.isFetching || catalog.isFetching;
   const allCurrent = !checking && !catalog.isError && !update.isError && catalog.data
     && catalog.data.catalog?.latest_checked !== false
-    && !data.connectors.some((c) => c.updateAvailable || c.upgradeRequired || c.restartRequired);
+    && !data.connectors.some((c) => c.updateAvailable || c.upgradeRequired || c.restartRequired || c.adapter?.unavailable_kind === 'core_upgrade_required');
   const service = health?.service;
   const counts = toneCounts(instances);
   const stuck = instances.find((row) => instanceTone(row) === 'notResponding');
@@ -418,7 +430,7 @@ function Overview({ t, data, onNavigate, onRecheck, onShowStart }: {
             </div>
             {installed.length > 0 ? <div className="pd-hrule" style={{ margin: '2px 8px' }} aria-hidden="true" /> : null}
             {installed.map((c) => {
-              const outcome = installer.outcomes[c.dccType];
+              const inBanner = c.upgradeRequired || c.restartRequired;
               return (
                 <div key={c.dccType}>
                   <div className="pd-installed-row">
@@ -429,12 +441,12 @@ function Overview({ t, data, onNavigate, onRecheck, onShowStart }: {
                   {data.local && c.updateAvailable && (
                     <div className="pd-update-actions"><UpdateActions view={c} installer={installer} t={t} /></div>
                   )}
-                  {data.local && <ConnectorPathForm view={c} installer={installer} t={t} />}
-                  {outcome && <p role="status" className={outcome.tone === 'err' ? 'pd-error' : 'pd-note'}>{outcome.text}</p>}
+                  {data.local && !inBanner && <ConnectorPathForm view={c} installer={installer} t={t} />}
+                  {!inBanner && <InstallFeedback view={c} installer={installer} t={t} />}
                 </div>
               );
             })}
-            <div className="pd-installed-foot">
+            <div className="pd-installed-foot" ref={footer} tabIndex={-1}>
               {/* Only this computer may update it; a remote viewer gets local_only. */}
               {update.data?.update_available && data.local ? (
                 <button type="button" className="pd-btn sm primary" style={{ width: '100%' }} disabled={updateNow.isPending || installer.pending}
