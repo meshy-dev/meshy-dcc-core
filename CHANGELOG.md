@@ -3,7 +3,7 @@
 Meshy DCC Core release notes. Crates, the Python wheel and the product share
 one version line.
 
-## 0.4.2 (unreleased)
+## Unreleased
 
 ### Added
 
@@ -12,6 +12,10 @@ one version line.
 - `meshy-dcc doctor` names the program that holds the gateway port when it is
   not Meshy DCC. A command or link that cannot start the service says whether
   the port is taken or the service did not start.
+- The Windows installer has a download link that always serves the latest
+  release:
+  `https://cdn.meshy.ai/meshy-dcc-core/meshy-dcc-installer-windows-x64.exe`.
+  In mainland China, use `cdn.meshy.cn` in place of `cdn.meshy.ai`.
 
 ### Changed
 

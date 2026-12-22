@@ -2,6 +2,7 @@
 """Copy a release to the Meshy CDN bucket (s3://meshy-cdn/meshy-dcc-core/).
 
   sync_cdn.py --version 0.2.0 --release-dir <dir> [--install-script <file> ...] [--files-only]
+  sync_cdn.py --version 0.2.0 --release-dir <dir> --verify-installer
 
 Uses the AWS CLI with the credentials of the release role (the workflow
 assumes it through GitHub OIDC). cdn.meshy.ai and cdn.meshy.cn both serve
@@ -11,11 +12,16 @@ this bucket.
   a conditional write, so a release file is never overwritten; a rerun that
   finds the same bytes already there moves on.
 - Install scripts go to ``meshy-dcc-core/<name>`` with ``no-cache``.
-- ``latest.txt`` is written last, ``no-cache``, and only for a stable version
-  at least as new as the one it names.
-- ``--files-only`` uploads the release files and stops: install scripts and
-  ``latest.txt`` stay as they are, so the upgrade smoke test can fetch the new
-  manifest while installers still get the previous release.
+- The Windows installer also goes to ``meshy-dcc-core/<name>`` with
+  ``no-cache``: a download link that always serves the latest release.
+- ``latest.txt`` is written last, ``no-cache``. It and the installer link
+  change only for a stable version at least as new as the one it names.
+- ``--files-only`` uploads the release files and stops: install scripts, the
+  installer link and ``latest.txt`` stay as they are, so the upgrade smoke test
+  can fetch the new manifest while installers still get the previous release.
+- ``--verify-installer`` uploads nothing. It downloads the installer link from
+  both hosts and fails unless each serves the bytes in --release-dir. Run it
+  when the upload wrote ``installer_updated=true`` to ``$GITHUB_OUTPUT``.
 
 Every name is checked against the CDN naming rules (lowercase letters,
 digits, hyphens, one extension) before anything is uploaded.
@@ -25,14 +31,23 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.request
 
 BUCKET = "meshy-cdn"
 ROOT = "meshy-dcc-core"
+CDN_HOSTS = ("https://cdn.meshy.ai", "https://cdn.meshy.cn")
+INSTALLER = "meshy-dcc-installer-windows-x64.exe"
+VERIFY_ATTEMPTS = 6
+VERIFY_DELAY = 10
+VERIFY_TIMEOUT = 30
 KEY_NAME = re.compile(r"^[a-z0-9-]+(\.[a-z0-9]+)?$")
 CONTENT_TYPES = {
     ".json": "application/json",
@@ -87,13 +102,49 @@ def current_latest() -> tuple[int, ...] | None:
     return tuple(map(int, match.groups())) if match else None
 
 
+def host_problem(url: str, expected: str) -> str | None:
+    """Return what is wrong with the bytes at ``url``, after a few tries, or None."""
+    problem = None
+    for attempt in range(VERIFY_ATTEMPTS):
+        if attempt:
+            time.sleep(VERIFY_DELAY)
+        try:
+            with urllib.request.urlopen(url, timeout=VERIFY_TIMEOUT) as response:
+                served = hashlib.sha256(response.read()).hexdigest()
+        except (OSError, http.client.HTTPException) as error:
+            problem = f"{url} could not be downloaded: {error}"
+        else:
+            if served == expected:
+                print(f"verified {url} (sha256 {served})", flush=True)
+                return None
+            problem = f"{url} serves sha256 {served}, not this release's {expected}"
+        print(f"attempt {attempt + 1}/{VERIFY_ATTEMPTS}: {problem}", flush=True)
+    return problem
+
+
+def verify_installer(installer: Path) -> None:
+    expected = hashlib.sha256(installer.read_bytes()).hexdigest()
+    problems = [problem for host in CDN_HOSTS if (problem := host_problem(f"{host}/{ROOT}/{INSTALLER}", expected))]
+    if problems:
+        sys.exit("\n".join(problems))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--version", required=True)
     parser.add_argument("--release-dir", type=Path, required=True)
     parser.add_argument("--install-script", type=Path, action="append", default=[])
     parser.add_argument("--files-only", action="store_true")
+    parser.add_argument("--verify-installer", action="store_true")
     args = parser.parse_args()
+
+    installer = args.release_dir / INSTALLER
+    stable = STABLE.match(args.version)
+    if stable and not args.files_only and not installer.is_file():
+        sys.exit(f"{INSTALLER} is missing from {args.release_dir}; a stable release must update its download link")
+    if args.verify_installer:
+        verify_installer(installer)
+        return 0
 
     files = sorted(p for p in args.release_dir.iterdir() if p.is_file())
     for path in files + args.install_script:
@@ -108,15 +159,19 @@ def main() -> int:
     for path in args.install_script:
         put_uncached(path, f"{ROOT}/{path.name}")
 
-    stable = STABLE.match(args.version)
     if not stable:
-        print(f"{args.version} is a prerelease; latest.txt is left as it is")
+        print(f"{args.version} is a prerelease; the installer link and latest.txt are left as they are")
         return 0
     version = tuple(map(int, stable.groups()))
     latest = current_latest()
     if latest is not None and latest > version:
-        print(f"latest.txt names a newer release ({'.'.join(map(str, latest))}); left as it is")
+        newer = ".".join(map(str, latest))
+        print(f"latest.txt names a newer release ({newer}); it and the installer link are left as they are")
         return 0
+    put_uncached(installer, f"{ROOT}/{INSTALLER}")
+    if output := os.environ.get("GITHUB_OUTPUT"):
+        with Path(output).open("a", encoding="utf-8") as stream:
+            stream.write("installer_updated=true\n")
     with tempfile.TemporaryDirectory() as temp:
         latest_file = Path(temp) / "latest.txt"
         latest_file.write_text(args.version + "\n")
