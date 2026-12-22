@@ -69,6 +69,7 @@ pub fn start_registered_service(
 }
 
 impl RegisteredService {
+    #[cfg(any(target_os = "macos", windows, test))]
     fn from_command(command: Vec<String>, plist: PathBuf) -> Option<Self> {
         let mut command = command.into_iter();
         Some(Self {
