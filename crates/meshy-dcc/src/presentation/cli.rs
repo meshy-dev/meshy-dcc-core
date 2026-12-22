@@ -85,9 +85,13 @@ fn command_endpoint(
     base_url: Option<&str>,
     default_endpoint: &str,
 ) -> Endpoint {
-    // Login services run locally even when DCC calls use a remote profile.
+    // Login services run locally even when DCC calls use a remote profile. The
+    // Linux one names its port, so one set in this shell is not its own.
     if matches!(command, Command::Service { .. }) {
-        return Endpoint::new(default_endpoint);
+        return Endpoint::new(match cfg!(target_os = "linux") {
+            true => DEFAULT_BASE_URL,
+            false => default_endpoint,
+        });
     }
     target.endpoint_or_default(
         base_url

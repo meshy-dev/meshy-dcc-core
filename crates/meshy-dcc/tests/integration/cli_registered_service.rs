@@ -205,6 +205,20 @@ impl Service {
         std::fs::read_to_string(self.path("calls")).unwrap_or_default()
     }
 
+    /// The registry of the gateway on `port` and how it was launched, for a
+    /// failure's message.
+    fn records(&self, port: u16) -> String {
+        let files = std::fs::read_dir(self.path(&format!("registry-{port}"))).unwrap();
+        files
+            .map(|file| file.unwrap().path())
+            .filter(|path| path.is_file())
+            .map(|path| {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                format!("\n== {}\n{text}", path.display())
+            })
+            .collect()
+    }
+
     fn stop(&self, port: u16) {
         let port_arg = port.to_string();
         let _ = self
@@ -462,11 +476,16 @@ fn a_restart_keeps_the_options_the_gateway_was_started_with() {
         }
         // Twice: the replacement must record the options too.
         let first = json_output(&restart.output().unwrap());
+        let between = service.records(port);
         let second = json_output(&restart.output().unwrap());
         let status = get(port, "/admin/api/health").unwrap().0;
+        let after = service.records(port);
         service.stop(port);
         assert_ne!(first["started"]["pid"], second["started"]["pid"]);
-        assert_eq!(status, admin, "MESHY_DCC_NO_ADMIN={started_with}");
+        assert_eq!(
+            status, admin,
+            "MESHY_DCC_NO_ADMIN={started_with}\n{first}{between}\n{second}{after}"
+        );
     }
 }
 

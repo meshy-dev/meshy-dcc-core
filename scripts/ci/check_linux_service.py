@@ -131,8 +131,12 @@ def check_service(built: Path) -> None:
     cli("telemetry", "off")
     expect("doctor before the install", service()["state"], "not_installed")
 
-    installed = cli("service", "install")
+    # A port set for something else, here and in systemd, is not the service's.
+    systemctl("set-environment", "MESHY_DCC_GATEWAY_PORT=29765")
+    installed = cli("service", "install", MESHY_DCC_GATEWAY_PORT="29765")
+    systemctl("unset-environment", "MESHY_DCC_GATEWAY_PORT")
     expect("install", installed["status"], "installed")
+    expect("install starts it", installed["gateway_restart"]["status"] in ("started", "not_needed"), True)
     pid = wait_supervised("systemd runs the gateway from a path that needs escaping")
     expect("the program", Path(f"/proc/{pid}/exe").resolve(), exe)
     expect("starts at sign-in", systemctl("is-enabled", UNIT), "enabled")

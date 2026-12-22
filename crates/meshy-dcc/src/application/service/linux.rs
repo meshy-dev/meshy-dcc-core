@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use meshy_dcc_gateway_ensure::registered_service::DEFAULT_GATEWAY_PORT;
 use meshy_dcc_gateway_ensure::systemd;
 use serde::Serialize;
 
@@ -53,9 +54,13 @@ pub fn build_linux_plan(
 /// `on-failure` restarts the gateway after a crash or a kill, not after a clean
 /// exit, like the macOS LaunchAgent. `KillMode=process` leaves alone what the
 /// gateway started: the apps it launched, and the `gateway restart` that
-/// replaces it during an update.
+/// replaces it during an update. The address is spelled out because every
+/// launcher expects the service there, whatever systemd's environment says.
 fn render_unit(program: &str) -> String {
-    let exec_start = systemd::exec_start(program, &["gateway", "--gateway-persist", "--standby"]);
+    let port = DEFAULT_GATEWAY_PORT.to_string();
+    let options = ["--gateway-persist", "--standby"];
+    let address = ["--host", "127.0.0.1", "--port", &port];
+    let exec_start = systemd::exec_start(program, &[&["gateway"], &options[..], &address].concat());
     format!(
         "{MARKER}
 [Unit]
@@ -218,7 +223,6 @@ mod apply {
     use std::io::Write as _;
 
     use anyhow::Context as _;
-    use meshy_dcc_gateway_ensure::registered_service::DEFAULT_GATEWAY_PORT;
     use serde_json::{Value, json};
     use systemd::{UNIT_NAME, systemctl};
 
@@ -440,7 +444,7 @@ mod tests {
         let unit: Vec<&str> = plan.unit.lines().collect();
         assert_eq!(unit[0], MARKER);
         for line in [
-            r#"ExecStart=/bin/sh -c "exec \"$$0\" \"$$@\"" /home/artist/.local/bin/meshy-dcc gateway --gateway-persist --standby"#,
+            r#"ExecStart=/bin/sh -c "exec \"$$0\" \"$$@\"" /home/artist/.local/bin/meshy-dcc gateway --gateway-persist --standby --host 127.0.0.1 --port 19765"#,
             "Restart=on-failure",
             "KillMode=process",
             "WantedBy=default.target",
