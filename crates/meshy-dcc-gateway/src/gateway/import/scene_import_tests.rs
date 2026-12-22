@@ -526,7 +526,7 @@ async fn targets_list_every_instance_with_its_declared_import_support() {
     );
     assert_eq!(
         find(&invalid)["upgrade_command"],
-        "meshy-dcc install --dcc-type zbrush --execute"
+        "meshy-dcc install --dcc-type zbrush --project <project-folder> --execute"
     );
     assert_eq!(find(&unsupported)["upgrade_command"], Value::Null);
     assert_eq!(find(&newer)["upgrade_command"], Value::Null);

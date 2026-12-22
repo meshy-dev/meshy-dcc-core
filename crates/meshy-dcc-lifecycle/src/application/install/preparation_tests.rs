@@ -771,11 +771,7 @@ fn project_adapter_preparation_does_not_select_an_editor_on_any_published_platfo
             checked.insert((entry.dcc[0].clone(), platform.clone()));
         }
     }
-    assert_eq!(
-        checked.len(),
-        14,
-        "seven project adapters on both platforms"
-    );
+    assert_eq!(checked.len(), 18, "nine project adapters on both platforms");
 }
 
 #[test]
