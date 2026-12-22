@@ -206,3 +206,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(all(test, windows))]
+mod windows_tests;
