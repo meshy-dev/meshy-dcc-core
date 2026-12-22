@@ -320,7 +320,7 @@ fn sentinel_pids(snapshot: &RegistrySnapshot, args: &EnsureGatewayArgs) -> Vec<u
 /// gateway reports another version.
 fn cli_gateway_outdated(executable: &Path, running_version: &str) -> bool {
     running_version != env!("CARGO_PKG_VERSION")
-        && std::env::current_exe()
+        && meshy_dcc_updater::current_exe()
             .and_then(|current| Ok(current.canonicalize()? == executable.canonicalize()?))
             .unwrap_or(false)
 }

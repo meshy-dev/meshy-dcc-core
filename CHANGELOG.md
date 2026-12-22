@@ -41,6 +41,9 @@ one version line.
   or `meshy-dcc gateway restart`, so it starts again after a crash.
 - Restarting the gateway keeps options that were turned on or off explicitly,
   such as `MESHY_DCC_NO_ADMIN=1`.
+- On Linux, `meshy-dcc update apply` runs the new version right away and restarts
+  the gateway onto it. Updates are staged in `~/.local/share/meshy-dcc`, and
+  Meshy DCC works on systems without a `kill` program.
 - Another program that answers on the gateway port is no longer taken for
   Meshy DCC.
 

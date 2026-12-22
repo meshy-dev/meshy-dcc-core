@@ -368,7 +368,7 @@ fn replacement_args(args: &GatewayArgs, flags: &LaunchFlags) -> Vec<std::ffi::Os
 
 /// Spawn the new detached gateway process and wait for it to become ready.
 async fn restart_spawn_new(args: &GatewayArgs, flags: LaunchFlags) -> anyhow::Result<()> {
-    let exe = std::env::current_exe()
+    let exe = meshy_dcc_gateway_ensure::current_exe()
         .map_err(|e| anyhow::anyhow!("cannot resolve current executable: {e}"))?;
     let child_args = replacement_args(args, &flags);
 
@@ -634,7 +634,7 @@ fn daemonize_gateway(args: &GatewayArgs) -> anyhow::Result<Option<PidfileGuard>>
         return Ok(guard);
     }
 
-    let exe = std::env::current_exe().map_err(|err| {
+    let exe = meshy_dcc_gateway_ensure::current_exe().map_err(|err| {
         anyhow::anyhow!("cannot resolve current executable for detached respawn: {err}")
     })?;
     let mut cmd = Command::new(exe);

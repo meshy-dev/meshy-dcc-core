@@ -543,7 +543,7 @@ pub fn install_service(opts: &InstallOptions) -> anyhow::Result<serde_json::Valu
     )
     .into());
 
-    let exe = std::env::current_exe().context("resolving current meshy-dcc executable")?;
+    let exe = meshy_dcc_updater::current_exe().context("resolving current meshy-dcc executable")?;
     #[cfg(target_os = "macos")]
     let home = dirs::home_dir().context("could not determine user home directory")?;
 
@@ -668,7 +668,7 @@ pub fn install_service(opts: &InstallOptions) -> anyhow::Result<serde_json::Valu
 
 /// Report installation status of the background service and URL handler for the current OS.
 pub fn service_status() -> anyhow::Result<serde_json::Value> {
-    let exe = std::env::current_exe().context("resolving current meshy-dcc executable")?;
+    let exe = meshy_dcc_updater::current_exe().context("resolving current meshy-dcc executable")?;
     #[cfg(target_os = "macos")]
     let home = dirs::home_dir().context("could not determine user home directory")?;
 
@@ -741,7 +741,7 @@ pub fn service_status() -> anyhow::Result<serde_json::Value> {
 /// On macOS the Meshy DCC app stays where the user put it; only the generated
 /// applet is removed.
 pub fn uninstall_service(dry_run: bool) -> anyhow::Result<serde_json::Value> {
-    let exe = std::env::current_exe().context("resolving current meshy-dcc executable")?;
+    let exe = meshy_dcc_updater::current_exe().context("resolving current meshy-dcc executable")?;
     #[cfg(target_os = "macos")]
     let home = dirs::home_dir().context("could not determine user home directory")?;
 
