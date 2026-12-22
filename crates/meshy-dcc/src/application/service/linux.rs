@@ -86,20 +86,32 @@ MimeType=x-scheme-handler/{URL_SCHEME};
 NoDisplay=true
 Terminal=false
 ",
-        quote_desktop_exec(program)
+        desktop_exec(program)
     )
 }
 
-/// One argument of a desktop entry's `Exec` key: quoted by the key's own rules,
-/// then escaped as a string value. Quoted only when it has to be, because
-/// `xdg-open` outside a desktop environment does not understand quotes.
-fn quote_desktop_exec(argument: &str) -> String {
-    let argument = argument.replace('%', "%%");
-    if !argument.contains(|c: char| c.is_whitespace() || r#""'\><~|&;$*?#()`"#.contains(c)) {
-        return argument;
+/// `program` for a desktop entry's `Exec` key. A plain path stays as it is:
+/// `xdg-open` outside a desktop environment does not understand quotes. Any
+/// other goes through the shell, because GLib looks for the program before it
+/// turns `%%` into `%`.
+fn desktop_exec(program: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "/._-".contains(c);
+    if program.chars().all(plain) {
+        return program.to_string();
     }
+    let words: Vec<String> = systemd::RUN_ARGUMENTS
+        .iter()
+        .chain([&program])
+        .map(|word| quote_desktop_exec(word))
+        .collect();
+    words.join(" ")
+}
+
+/// One quoted argument: escaped by the `Exec` key's own rules, then as a string
+/// value.
+fn quote_desktop_exec(argument: &str) -> String {
     let mut quoted = String::from("\"");
-    for c in argument.chars() {
+    for c in argument.replace('%', "%%").chars() {
         if r#""`$\"#.contains(c) {
             quoted.push('\\');
         }
@@ -451,12 +463,15 @@ mod tests {
 
     #[test]
     fn a_program_path_is_quoted_for_the_desktop_entry() {
+        let shell = r#""/bin/sh" "-c" "exec \\"\\$0\\" \\"\\$@\\"""#;
         for (path, exec) in [
-            ("/opt/美术/meshy-dcc", "/opt/美术/meshy-dcc"),
-            ("/opt/100%/meshy-dcc", "/opt/100%%/meshy-dcc"),
-            ("/a b/meshy-dcc", r#""/a b/meshy-dcc""#),
-            ("/it's/meshy-dcc", r#""/it's/meshy-dcc""#),
-            (r#"/$x/"q"/`c`/b\s"#, r#""/\\$x/\\"q\\"/\\`c\\`/b\\\\s""#),
+            ("/opt/美术/meshy-dcc", "/opt/美术/meshy-dcc".to_string()),
+            ("/a b/meshy-dcc", format!(r#"{shell} "/a b/meshy-dcc""#)),
+            ("/it's/100%/m", format!(r#"{shell} "/it's/100%%/m""#)),
+            (
+                r#"/$x/"q"/`c`/b\s"#,
+                format!(r#"{shell} "/\\$x/\\"q\\"/\\`c\\`/b\\\\s""#),
+            ),
         ] {
             let line = format!("Exec={exec} handle-url -- %u");
             let entry = plan(path).desktop_entry;

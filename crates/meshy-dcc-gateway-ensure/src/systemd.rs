@@ -9,10 +9,10 @@ use std::path::{Path, PathBuf};
 /// The unit's name, and its file name.
 pub const UNIT_NAME: &str = "meshy-dcc-gateway.service";
 
-/// systemd refuses a program path with a quote or a backslash in it, but takes
-/// any argument, so the shell starts the program. It replaces itself with it:
-/// the gateway is the unit's main process.
-const RUN_ARGUMENTS: [&str; 3] = ["/bin/sh", "-c", r#"exec "$0" "$@""#];
+/// Runs its arguments, for launchers that take any argument but not any program
+/// path: systemd refuses one with a quote or a backslash in it. The shell
+/// replaces itself with the program, so that is the unit's main process.
+pub const RUN_ARGUMENTS: [&str; 3] = ["/bin/sh", "-c", r#"exec "$0" "$@""#];
 
 /// Where the unit file can be, the first choice first. systemd reads
 /// `$XDG_CONFIG_HOME/systemd/user` or, when its own environment does not set
