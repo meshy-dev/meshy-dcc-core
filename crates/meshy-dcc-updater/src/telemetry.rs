@@ -26,8 +26,8 @@ pub const SETTING: &str = "telemetry";
 pub const DOCS_URL: &str = "https://docs.meshy.ai/en/webapp/plugins/meshy-dcc/telemetry";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-pub const NOTICE: &str = "Meshy DCC Core sends anonymous, aggregate usage counts once a day \
-(versions, OS, connector types, tool-call counts by skill and outcome) to Meshy's analytics service. \
+pub const NOTICE: &str = "Meshy DCC Core reports its first start and sends anonymous, aggregate usage counts daily \
+(versions, OS, connector types, installation and import outcomes, tool-call counts by skill and outcome) to Meshy's analytics service. \
 It never sends tool arguments, file paths, scene or project names, or prompts. \
 Turn it off with `meshy-dcc telemetry off` or DO_NOT_TRACK=1. Details:";
 
@@ -190,6 +190,35 @@ pub fn reset() -> String {
 /// Count one event locally (`search`, `bug_report`, `window_opened`,
 /// `agent:<id>`). A no-op when telemetry is off. Never blocks on the network.
 pub fn bump(name: &str) {
+    append_counter(name, VERSION);
+}
+
+/// Append a diagnostic sample without changing the last CLI version.
+/// Persist only the UTC day and an optional duration bucket.
+pub fn sample(labels: &str, elapsed_ms: Option<u64>) {
+    sample_at(labels, elapsed_ms, std::time::SystemTime::now());
+}
+
+/// Attribute a delayed observation to the day the action happened.
+pub fn sample_at(labels: &str, elapsed_ms: Option<u64>, at: std::time::SystemTime) {
+    let Ok(since_epoch) = at.duration_since(std::time::UNIX_EPOCH) else {
+        return;
+    };
+    let day = since_epoch.as_secs() / 86_400;
+    let bucket = elapsed_ms.map_or_else(
+        || "-".to_owned(),
+        |ms| {
+            LATENCY_BOUNDS
+                .partition_point(|bound| ms >= *bound)
+                .to_string()
+        },
+    );
+    append_counter(&format!("{labels}|{day}:{bucket}"), "");
+}
+
+pub const LATENCY_BOUNDS: [u64; 6] = [100, 500, 1000, 5000, 30000, 120000];
+
+fn append_counter(name: &str, version: &str) {
     if !enabled() || name.is_empty() || name.contains(['\n', '\t']) {
         return;
     }
@@ -199,7 +228,7 @@ pub fn bump(name: &str) {
         .append(true)
         .open(dir().join(COUNTERS))
     {
-        let _ = writeln!(file, "{name}\t{VERSION}");
+        let _ = file.write_all(format!("{name}\t{version}\n").as_bytes());
     }
 }
 

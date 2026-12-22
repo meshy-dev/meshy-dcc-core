@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::SystemTime;
 
 use parking_lot::Mutex;
 
@@ -33,8 +34,9 @@ use super::staging::spawn_staging_sweeper;
 use super::targets::discover_targets;
 use super::types::{
     AssetSource, CandidateInstance, ConflictPolicy, IMPORT_PROTOCOL_VERSION,
-    ImportAcceptedResponse, ImportErrorResponse, ImportTarget, ImportTicket, JobStatus,
-    JobStatusResponse, NON_INTERACTIVE_CONFLICT_POLICY, TargetsResponse, ValidatedImportRequest,
+    ImportAcceptedResponse, ImportDiagnostics, ImportErrorResponse, ImportTarget, ImportTicket,
+    JobStatus, JobStatusResponse, NON_INTERACTIVE_CONFLICT_POLICY, TargetsResponse,
+    ValidatedImportRequest,
 };
 
 const ALLOWED_IMPORT_KEYS: &[&str] = &[
@@ -201,6 +203,49 @@ impl Drop for Submission {
     }
 }
 
+/// Facts for an entry point observing imports. Treat diagnostics and details
+/// as untrusted. Only allowlisted codes may enter usage counters.
+#[derive(Clone, Copy)]
+pub enum ImportEvent<'a> {
+    Accepted {
+        dcc: &'a str,
+        ticket: bool,
+        received_at: SystemTime,
+    },
+    Refused {
+        received_at: SystemTime,
+        dcc: &'a str,
+        ticket: bool,
+        code: &'a str,
+        diagnostics: Option<&'a super::ImportDiagnostics>,
+        elapsed_ms: u64,
+    },
+    Finished {
+        dcc: &'a str,
+        ticket: bool,
+        stage: &'a str,
+        code: Option<&'a str>,
+        diagnostics: Option<&'a super::ImportDiagnostics>,
+        details: Option<&'a Value>,
+        elapsed_ms: u64,
+    },
+    LinkRefused {
+        dcc: &'a str,
+        reason: &'a str,
+    },
+    Dismissed {
+        dcc: &'a str,
+    },
+}
+
+/// Let registered extensions observe local imports, including links that
+/// were declined before a job could start.
+pub fn notify_local(event: ImportEvent<'_>) {
+    for extension in crate::gateway::extension::registered_loopback_extensions() {
+        extension.local_import(event);
+    }
+}
+
 /// Imports a Meshy CDN asset into one exact live DCC instance, as a tracked
 /// job. Clones share the same jobs.
 ///
@@ -222,6 +267,7 @@ pub struct ImportService {
     /// What a non-interactive import passes as its conflict policy.
     non_interactive_policy: ConflictPolicy,
     handed_out: HandedOut,
+    observer: Option<fn(ImportEvent<'_>)>,
 }
 
 /// The import services of one gateway, for its own pages that show the
@@ -331,6 +377,7 @@ impl ImportService {
             interactive: true,
             non_interactive_policy: NON_INTERACTIVE_CONFLICT_POLICY,
             handed_out: HandedOut::default(),
+            observer: None,
         }
     }
 
@@ -458,6 +505,14 @@ impl ImportService {
         }
     }
 
+    /// Observe new admissions, rejections and one final result per admitted job.
+    /// Observers run outside the job store lock and must return promptly.
+    #[must_use]
+    pub fn with_observer(mut self, observer: fn(ImportEvent<'_>)) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
     /// Validate `raw`, pick its target instance and start the import job.
     /// `surface` is the route prefix the request came through, used only in
     /// error messages. A request ID that already has a job returns that job.
@@ -472,6 +527,40 @@ impl ImportService {
         &self,
         raw: &Value,
         surface: &str,
+    ) -> Result<ImportAcceptedResponse, ImportRejection> {
+        self.submit_at(raw, surface, SystemTime::now()).await
+    }
+
+    /// Submit with the arrival time captured before reading the request body.
+    /// Returns the same validation and admission errors as [Self::submit].
+    pub async fn submit_at(
+        &self,
+        raw: &Value,
+        surface: &str,
+        received_at: SystemTime,
+    ) -> Result<ImportAcceptedResponse, ImportRejection> {
+        let started = std::time::Instant::now();
+        self.submit_inner(raw, surface, received_at)
+            .await
+            .inspect_err(|err| {
+                if let Some(observe) = self.observer {
+                    observe(ImportEvent::Refused {
+                        received_at,
+                        dcc: raw["dcc_type"].as_str().unwrap_or_default(),
+                        ticket: raw.get("ticket").is_some(),
+                        code: &err.body.code,
+                        diagnostics: err.body.diagnostics.as_ref(),
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                    });
+                }
+            })
+    }
+
+    async fn submit_inner(
+        &self,
+        raw: &Value,
+        surface: &str,
+        received_at: SystemTime,
     ) -> Result<ImportAcceptedResponse, ImportRejection> {
         let (validated, client_request_id) = self.validate_import_payload(raw, surface)?;
         // A request handed to the page counts as an import that may start
@@ -517,8 +606,8 @@ impl ImportService {
         }
 
         match matching.len() {
-            0 => self.handle_no_live_instance(validated),
-            1 => self.admit_target_import(matching.remove(0), validated),
+            0 => self.handle_no_live_instance(validated, received_at),
+            1 => self.admit_target_import(matching.remove(0), validated, received_at),
             _ => {
                 let mut err = ImportErrorResponse::new(
                     "ambiguous_instance",
@@ -678,11 +767,21 @@ impl ImportService {
     /// its request ID already has.
     fn admit(
         &self,
-        record: JobRecord,
+        mut record: JobRecord,
+        received_at: SystemTime,
         start: impl FnOnce(JobContext, String),
     ) -> Result<ImportAcceptedResponse, ImportRejection> {
+        record.observer = self.observer;
         match self.jobs.admit(record) {
             Admission::Inserted(record) => {
+                // Both an early replay and a racing duplicate reuse the first admission.
+                if let Some(observe) = self.observer {
+                    observe(ImportEvent::Accepted {
+                        dcc: &record.request.dcc_type,
+                        ticket: matches!(record.request.source, AssetSource::Ticket(_)),
+                        received_at,
+                    });
+                }
                 let accepted = record.accepted();
                 start(self.context(), record.job_id);
                 Ok(accepted)
@@ -695,6 +794,7 @@ impl ImportService {
     fn handle_no_live_instance(
         &self,
         validated: ValidatedImportRequest,
+        received_at: SystemTime,
     ) -> Result<ImportAcceptedResponse, ImportRejection> {
         let installed = self.host.installed_hosts();
         let wanted = dcc_key(&validated.dcc_type);
@@ -726,7 +826,9 @@ impl ImportService {
 
         if info.can_auto_launch && validated.auto_launch_confirmed {
             let record = JobRecord::running(&validated, "launching_host");
-            return self.admit(record, |ctx, job_id| ctx.spawn_auto_launch(job_id));
+            return self.admit(record, received_at, |ctx, job_id| {
+                ctx.spawn_auto_launch(job_id)
+            });
         }
 
         let mut err = ImportErrorResponse::new(
@@ -749,12 +851,17 @@ impl ImportService {
         &self,
         target: ImportTarget,
         validated: ValidatedImportRequest,
+        received_at: SystemTime,
     ) -> Result<ImportAcceptedResponse, ImportRejection> {
         if target.awaiting_declaration {
             // Registered moments ago: wait for its declaration in the job.
             let mut record = JobRecord::running(&validated, "launching_host");
             record.instance_id = Some(target.instance_id.clone());
-            return self.admit(record, move |ctx, job_id| ctx.spawn_import(job_id, target));
+            // Its versions, should it close before it declares.
+            record.diagnostics = ImportDiagnostics::of_target(&target);
+            return self.admit(record, received_at, move |ctx, job_id| {
+                ctx.spawn_import(job_id, target)
+            });
         }
         if let Err(failure) = check_request(self.host.as_ref(), &target, &validated) {
             let status = match failure.code.as_str() {
@@ -766,12 +873,15 @@ impl ImportService {
             let mut err = ImportErrorResponse::new(failure.code, scrub_message(&failure.message));
             err.command = failure.command;
             err.supported_formats = failure.supported_formats;
+            err.diagnostics = failure.diagnostics.map(|diagnostics| *diagnostics);
             return Err(ImportRejection::new(status, err));
         }
         let mut record = JobRecord::running(&validated, "downloading");
         record.instance_id = Some(target.instance_id.clone());
         record.target = Some(target.clone());
-        self.admit(record, move |ctx, job_id| ctx.spawn_import(job_id, target))
+        self.admit(record, received_at, move |ctx, job_id| {
+            ctx.spawn_import(job_id, target)
+        })
     }
 
     /// Check the body of an import request. Also returns whether the client

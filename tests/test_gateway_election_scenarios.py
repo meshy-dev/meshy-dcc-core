@@ -41,7 +41,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
         if self.path == "/health" or self.path.startswith("/health?"):
             self.send_response(200)
             self.end_headers()
-            self.wfile.write(b'{"ok":true}')
+            self.wfile.write(b'{"ok":true,"service":"meshy-dcc-gateway"}')
             return
         self.send_response(404)
         self.end_headers()

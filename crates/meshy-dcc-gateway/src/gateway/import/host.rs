@@ -33,6 +33,11 @@ pub struct HostError {
     pub code: String,
     pub message: String,
     pub retryable: bool,
+    /// The gateway's error kind of a call it refused or that broke.
+    pub service_error: Option<String>,
+    /// The step that failed, a fixed name (see
+    /// [`super::ImportDiagnostics::cause`]).
+    pub cause: Option<&'static str>,
 }
 
 impl HostError {
@@ -42,7 +47,23 @@ impl HostError {
             code: code.into(),
             message: message.into(),
             retryable,
+            service_error: None,
+            cause: None,
         }
+    }
+
+    /// The error, caused by the gateway's error `kind`.
+    #[must_use]
+    pub fn with_service_error(mut self, kind: impl Into<String>) -> Self {
+        self.service_error = Some(kind.into());
+        self
+    }
+
+    /// The error, caused by the step `cause`.
+    #[must_use]
+    pub fn because(mut self, cause: &'static str) -> Self {
+        self.cause = Some(cause);
+        self
     }
 }
 
@@ -271,6 +292,7 @@ impl ImportHost for GatewayImportHost {
             .await
             .map_err(|error| {
                 HostError::new(service_error_code(&error.kind), error.message, false)
+                    .with_service_error(error.kind)
             });
         }
         // Any other call meets the same policy as an indexed call of `tool`.
@@ -293,7 +315,8 @@ impl ImportHost for GatewayImportHost {
             .policy
             .enforce_record(GatewayPolicyOperation::Call, &record)
             .map_err(|denial| {
-                HostError::new("import_failed", policy_denied_error(denial).message, false)
+                let error = policy_denied_error(denial);
+                HostError::new("import_failed", error.message, false).with_service_error(error.kind)
             })?;
         crate::gateway::lease_guard::check_call_owner(entry, None).map_err(|error| {
             HostError::new(
@@ -301,6 +324,7 @@ impl ImportHost for GatewayImportHost {
                 format!("{error}; the instance is in use"),
                 false,
             )
+            .with_service_error("instance-leased")
         })?;
         let url = entry_mcp_url(entry);
         let params = json!({

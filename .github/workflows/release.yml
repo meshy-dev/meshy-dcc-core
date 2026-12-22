@@ -25,9 +25,10 @@ name: release
 #
 # Order: build -> load check on the newest macOS -> publish (sign, GitHub
 # Release, release files on the CDN) -> upgrade smoke test from the previous
-# release on macOS and Windows -> npm -> finish (install scripts, latest.txt).
-# latest.txt stays the last write, so no installer or update check sees a
-# release that has not passed the upgrade smoke test.
+# release on macOS and Windows -> npm -> finish (install scripts, the Windows
+# installer's fixed CDN link, latest.txt). latest.txt stays the last write, so no
+# installer or update check sees a release that has not passed the upgrade smoke
+# test.
 #
 # The same workflow publishes the signed install catalog
 # (meshy-dcc-core/catalog/install-catalog.json): meshy-dcc-catalog.yml from main
@@ -42,7 +43,9 @@ name: release
 #
 # The Windows installer (meshy-dcc-installer-windows-x86_64.exe, windows-x64 on
 # the CDN; not code signed yet) goes to the GitHub Release and the CDN with the
-# binaries; the website links to releases/latest/download/<name>. The macOS
+# binaries; the website links to releases/latest/download/<name>. On the CDN,
+# meshy-dcc-core/meshy-dcc-installer-windows-x64.exe always serves the latest
+# stable release; the finish job updates it and checks both hosts. The macOS
 # installer is published only Developer ID signed and notarized, which this
 # workflow does not do yet, so it is not published
 # (docs/desktop-installer-plan.md). The build job's ad hoc signed disk image is
@@ -267,8 +270,9 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: gh release upload "$TAG" github/* --repo "$GITHUB_REPOSITORY" --clobber
 
-      # Release files only: install scripts and latest.txt wait for the upgrade
-      # smoke test, which reads the new manifest from here.
+      # Release files only: install scripts, the installer's fixed link and
+      # latest.txt wait for the upgrade smoke test, which reads the new manifest
+      # from here.
       - name: Copy the release files to the Meshy CDN
         env:
           TAG: ${{ inputs.tag }}
@@ -364,6 +368,11 @@ jobs:
   finish:
     needs: npm
     runs-on: ubuntu-latest
+    # One at a time: overlapping releases would both read the old latest.txt, and
+    # the older one could then move the installer link and latest.txt back.
+    concurrency:
+      group: release-finish
+      queue: max
     permissions:
       contents: read
       id-token: write
@@ -385,7 +394,8 @@ jobs:
       # The release files are already on the CDN (the same bytes are accepted
       # again); latest.txt is written last, so installers never see a version
       # whose files are not all there yet.
-      - name: Install scripts and latest.txt on the Meshy CDN
+      - name: Install scripts, the installer link and latest.txt on the Meshy CDN
+        id: cdn
         env:
           TAG: ${{ inputs.tag }}
         run: |
@@ -393,6 +403,17 @@ jobs:
             --release-dir artifacts/signed-release/cdn \
             --install-script artifacts/signed-release/github/install.sh \
             --install-script artifacts/signed-release/github/install.ps1
+
+      # Skipped when the link was left alone: a prerelease, or a release older
+      # than the one latest.txt names.
+      - name: The installer link serves this release on both CDN hosts
+        if: steps.cdn.outputs.installer_updated == 'true'
+        timeout-minutes: 15
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          python3 scripts/release/sync_cdn.py --version "${TAG#v}" \
+            --release-dir artifacts/signed-release/cdn --verify-installer
 
   catalog:
     # meshy-dcc trusts the catalog only when signed from main. The daily

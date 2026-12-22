@@ -31,7 +31,7 @@ pub(crate) const PAINTER_ID: &str = "22222222-2222-4222-8222-222222222222";
 pub(crate) const HOUDINI_A_ID: &str = "33330000-0000-4000-8000-000000000001";
 
 /// The keys an error body may have.
-const ERROR_KEYS: [&str; 8] = [
+const ERROR_KEYS: [&str; 10] = [
     "status",
     "code",
     "message",
@@ -40,10 +40,12 @@ const ERROR_KEYS: [&str; 8] = [
     "candidates",
     "can_auto_launch",
     "command",
+    "host_version",
+    "adapter_version",
 ];
 
 /// The keys a job may have.
-const JOB_KEYS: [&str; 17] = [
+const JOB_KEYS: [&str; 19] = [
     "job_id",
     "request_id",
     "status",
@@ -61,6 +63,8 @@ const JOB_KEYS: [&str; 17] = [
     "command",
     "supported_formats",
     "available_formats",
+    "host_version",
+    "adapter_version",
 ];
 
 /// The HTTP status, `retryable` and `legacy_fallback` of each error code a
@@ -497,6 +501,7 @@ async fn the_instance_is_picked_as_the_table_says() {
                     "instance_short",
                     "display_name",
                     "host_version",
+                    "adapter_version",
                     "status"
                 ]),
                 "the shape of /status instances: {candidate}"
@@ -513,6 +518,10 @@ async fn the_instance_is_picked_as_the_table_says() {
     ] {
         let (status, error) = site.import(&import("c4d", Some(id), false)).await;
         assert_error(status, &error, code);
+        // The versions of the instance picked; it registered no connector
+        // version.
+        assert_eq!(error["host_version"], "1.0", "{error}");
+        assert!(error.get("adapter_version").is_none(), "{error}");
         if command {
             let command = error["command"].as_str().unwrap();
             assert!(
@@ -746,10 +755,14 @@ async fn an_instance_that_just_registered_is_waited_for() {
             .starts_with("meshy-dcc install --dcc-type c4d "),
         "{job}"
     );
+    assert_eq!(job["host_version"], "1.0", "{job}");
     let job = site.ended(&jobs[1]).await;
     assert_eq!(job["code"], "instance_offline", "{job}");
     assert_eq!(job["retryable"], true);
     assert_eq!(job["legacy_fallback"], false);
+    // It closed before it declared; the job still names its versions.
+    assert_eq!(job["details"]["raw_error"], "host:closed_before_declare");
+    assert_eq!(job["host_version"], "1.0", "{job}");
     assert!(site.redeemer.redeemed().is_empty());
 }
 
@@ -872,7 +885,11 @@ async fn a_website_import_never_waits_for_a_decision() {
     assert_eq!(job["stage"], "importing");
     assert_eq!(job["retryable"], false);
     assert_eq!(job["legacy_fallback"], false);
-    assert!(job.get("details").is_none(), "{job}");
+    // The question the connector asked, and nothing it said.
+    assert_eq!(
+        job["details"],
+        json!({"raw_error": "needs_action:project_already_open"})
+    );
     let calls = site.fx.adapter_calls();
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert_eq!(calls[0]["arguments"]["extra"]["conflict_policy"], "ask");

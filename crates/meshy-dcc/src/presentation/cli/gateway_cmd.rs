@@ -103,10 +103,6 @@ pub(crate) fn gateway_endpoint_for_command(
         | Command::ReloadSkills { .. }
         | Command::StopInstance { .. }
         | Command::Import { .. } => Some(Endpoint::new(base_url)),
-        // The preview is built by the gateway from its call history.
-        Command::Telemetry {
-            action: crate::presentation::telemetry_cmd::TelemetryAction::Preview,
-        } => Some(Endpoint::new(base_url)),
         Command::Marketplace {
             action: MarketplaceAction::Install { reload: true, .. },
         }
@@ -121,6 +117,8 @@ pub(crate) fn gateway_endpoint_for_command(
         | Command::Lint(_)
         | Command::AgentSkill(_)
         | Command::Components { .. }
+        // Preview may query an existing gateway. Starting one would send
+        // the first-start report or retry queued reports.
         | Command::Telemetry { .. }
         | Command::Gateway { .. }
         | Command::Serve { .. }
@@ -192,10 +190,11 @@ pub(crate) async fn run_gateway_cmd(
                 registry_dir: reg,
                 remote_host: request.remote_host,
                 remote_port: request.remote_port,
-                gateway_idle_timeout_secs: request.gateway_idle_timeout_secs,
+                gateway_idle_timeout_secs: Some(request.gateway_idle_timeout_secs),
                 gateway_bin: request.gateway_bin,
                 wait_timeout_secs: request.wait_timeout_secs,
                 allow_staged_restart: true,
+                launch_flags: Default::default(),
                 pidfile: None,
             };
             let result = gateway_ensure::ensure_gateway_running(&args).await?;

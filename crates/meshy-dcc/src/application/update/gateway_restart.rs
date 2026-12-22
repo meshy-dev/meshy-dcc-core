@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use meshy_dcc_gateway_ensure::registered_service::replacement_idle_timeout;
 use serde_json::{Value, json};
 
 use crate::application::gateway_ctrl::{
@@ -256,7 +257,7 @@ fn verify(
                 "status": "failed",
                 "old_version": before.version,
                 "new_version": null,
-                "message": format!("{message}. No gateway is running; the next command starts one."),
+                "message": format!("{}. No gateway is running; the next command starts one.", message.trim_end_matches('.')),
             }),
             None => json!({
                 "status": "unknown",
@@ -315,7 +316,7 @@ fn start_request(host: &str, port: u16, before: &Running) -> GatewayDaemonStartR
         gateway_idle_timeout_secs: if before.persist {
             0
         } else {
-            before.idle_timeout_secs
+            replacement_idle_timeout(host, port, before.idle_timeout_secs)
         },
         gateway_bin: None,
         wait_timeout_secs: START_TIMEOUT_SECS,
@@ -424,8 +425,12 @@ mod tests {
                 let mut request = [0; 2048];
                 let _ = socket.read(&mut request);
                 let status = if index < 4 { "503 Starting" } else { "200 OK" };
-                let body =
-                    r#"{"version":"1.0.0","service":{"started_by":"gateway","persist":true}}"#;
+                let body = match request.starts_with(b"GET /health ") {
+                    true => r#"{"service":"meshy-dcc-gateway"}"#,
+                    false => {
+                        r#"{"version":"1.0.0","service":{"started_by":"gateway","persist":true}}"#
+                    }
+                };
                 let _ = write!(
                     socket,
                     "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

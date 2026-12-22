@@ -15,11 +15,14 @@ pub use meshy_dcc_lifecycle::application::scene_import::{
 
 use super::host::ImportHost;
 use super::scrub::scrub_message;
-use super::types::{ImportTarget, SceneImportDeclaration, ValidatedImportRequest};
+use super::types::{
+    ImportDiagnostics, ImportTarget, SceneImportDeclaration, ValidatedImportRequest,
+};
 
 /// Call the target's declared import tool with the staged asset, which
 /// carries animation as `animation` says. The instance must still be live;
-/// the call never moves to another instance.
+/// the call never moves to another instance. Returns the outcome and, for
+/// one that did not import, what the service knows of why.
 pub(crate) async fn execute_import(
     host: &dyn ImportHost,
     target: &ImportTarget,
@@ -27,29 +30,38 @@ pub(crate) async fn execute_import(
     staged: &StagedAsset,
     textures: &BTreeMap<String, PathBuf>,
     animation: Option<bool>,
-) -> ImportOutcome {
+) -> (ImportOutcome, ImportDiagnostics) {
+    let because = |cause: &'static str| ImportDiagnostics {
+        cause: Some(cause),
+        ..ImportDiagnostics::default()
+    };
     let Some(declaration) = target.declaration.as_ref() else {
-        return ImportOutcome::error("internal_error", "the target declared no scene import");
+        let outcome = ImportOutcome::error("internal_error", "the target declared no scene import");
+        return (outcome, ImportDiagnostics::default());
     };
     let Ok(instance_uuid) = uuid::Uuid::parse_str(&target.instance_id) else {
-        return ImportOutcome::error("internal_error", "the target has an invalid instance ID");
+        let outcome =
+            ImportOutcome::error("internal_error", "the target has an invalid instance ID");
+        return (outcome, ImportDiagnostics::default());
     };
 
     let live = host.live_instances().await;
     let Some(entry) = live.into_iter().find(|e| e.instance_id == instance_uuid) else {
-        return ImportOutcome::error(
+        let outcome = ImportOutcome::error(
             "instance_offline",
             format!(
                 "{} ({}) closed before the import was sent",
                 target.display_name, target.instance_short
             ),
         );
+        return (outcome, because("instance_closed"));
     };
     if !host.is_safe_target(&entry) {
-        return ImportOutcome::error(
+        let outcome = ImportOutcome::error(
             "internal_error",
             "the gateway's safety policy refused the target instance",
         );
+        return (outcome, because("unsafe_target"));
     }
 
     let started = Instant::now();
@@ -75,13 +87,14 @@ pub(crate) async fn execute_import(
     }
     let budget = IMPORT_CALL_BUDGET.saturating_sub(started.elapsed());
     if budget.is_zero() {
-        return ImportOutcome::error(
+        let outcome = ImportOutcome::error(
             "instance_offline",
             format!(
                 "{} ({}) did not load its import tool in time; the import was not sent",
                 target.display_name, target.instance_short
             ),
         );
+        return (outcome, because("skill_load_timeout"));
     }
 
     let arguments = import_request(declaration, request, staged, textures, animation);
@@ -97,14 +110,28 @@ pub(crate) async fn execute_import(
         .await
     {
         Ok(value) => {
-            parse_import_result(&value, declaration.contract.supports_project_open_options)
+            let outcome =
+                parse_import_result(&value, declaration.contract.supports_project_open_options);
+            let diagnostics = match &outcome {
+                ImportOutcome::Ok { .. } => ImportDiagnostics::default(),
+                _ => ImportDiagnostics {
+                    tool_result: Some(value),
+                    ..ImportDiagnostics::default()
+                },
+            };
+            (outcome, diagnostics)
         }
         Err(error) => {
             let code = match error.code.as_str() {
                 "instance_offline" | "import_failed" | "internal_error" => error.code.as_str(),
                 _ => "outcome_unknown",
             };
-            ImportOutcome::error(code, error.message)
+            let diagnostics = ImportDiagnostics {
+                service_error: error.service_error,
+                cause: error.cause,
+                ..ImportDiagnostics::default()
+            };
+            (ImportOutcome::error(code, error.message), diagnostics)
         }
     }
 }

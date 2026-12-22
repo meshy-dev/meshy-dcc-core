@@ -250,8 +250,11 @@ async fn status_has_the_protocol_3_shape() {
     let dccs = body["dccs"].as_array().unwrap();
     assert_eq!(dccs.len(), 3, "{body}");
     for dcc in dccs {
+        // `adapter_version` is there when the connector's version is known.
+        let mut dcc_keys = keys(dcc);
+        dcc_keys.retain(|key| *key != "adapter_version");
         assert_eq!(
-            keys(dcc),
+            dcc_keys,
             [
                 "accepts_animation",
                 "action",
@@ -267,6 +270,8 @@ async fn status_has_the_protocol_3_shape() {
     }
     let blender = entry_of(&body, "blender").unwrap();
     assert_eq!(blender["display_name"], "Blender");
+    assert!(blender.get("adapter_version").is_none(), "{blender}");
+    assert_eq!(entry_of(&body, "maya").unwrap()["adapter_version"], "0.1.3");
     assert_eq!(
         entry_of(&body, "3dsmax").unwrap()["display_name"],
         "3ds Max"
@@ -1275,4 +1280,72 @@ async fn status_answers_in_time_offline_and_with_the_credentials_locked() {
     locked.unlock().unwrap();
     meshy.abort();
     probe.abort();
+}
+
+/// A live instance of `dcc` whose connector registered `version`.
+fn live_at(dcc: &str, id: &str, version: &str, capabilities: Option<Value>) -> ServiceEntry {
+    let mut entry = live(dcc, id, capabilities);
+    entry.adapter_version = Some(version.to_string());
+    entry
+}
+
+/// A DCC's `adapter_version` is the one its live instances agree on, else
+/// the installed one; each instance has its own. One that is not a version
+/// is left out.
+#[tokio::test]
+async fn adapter_version_is_the_connectors() {
+    let glb = || declares(&["glb"], false);
+    let body = Scenario::on()
+        .live(live_at("blender", ID_A, "0.1.6", glb()))
+        .live(live_at("blender", ID_B, "0.1.6", glb()))
+        .status()
+        .await;
+    let blender = entry_of(&body, "blender").unwrap();
+    assert_eq!(blender["adapter_version"], "0.1.6", "{blender}");
+    for instance in blender["instances"].as_array().unwrap() {
+        assert_eq!(instance["adapter_version"], "0.1.6", "{instance}");
+        assert_eq!(instance["host_version"], "4.5.1", "{instance}");
+    }
+
+    let body = Scenario::on()
+        .live(live_at("blender", ID_A, "0.1.6", glb()))
+        .live(live_at("blender", ID_B, "0.1.5", glb()))
+        .installed("blender", false, true)
+        .status()
+        .await;
+    let blender = entry_of(&body, "blender").unwrap();
+    assert_eq!(blender["adapter_version"], "0.1.3", "{blender}");
+    let versions: Vec<&Value> = blender["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|instance| &instance["adapter_version"])
+        .collect();
+    assert_eq!(versions, [&json!("0.1.6"), &json!("0.1.5")], "{blender}");
+
+    // Not running: the installed connector's.
+    let body = Scenario::on().installed("maya", false, true).status().await;
+    assert_eq!(entry_of(&body, "maya").unwrap()["adapter_version"], "0.1.3");
+
+    // A connector that needs an upgrade still says which version it is.
+    let body = Scenario::on()
+        .live(live_at("blender", ID_A, "0.0.9", None))
+        .status()
+        .await;
+    let blender = entry_of(&body, "blender").unwrap();
+    assert_eq!(blender["action"], "legacy", "{blender}");
+    assert_eq!(blender["adapter_version"], "0.0.9", "{blender}");
+
+    // Not a version.
+    let body = Scenario::on()
+        .live(live_at("blender", ID_A, "dev build /Users/alice", glb()))
+        .status()
+        .await;
+    let blender = entry_of(&body, "blender").unwrap();
+    assert!(blender.get("adapter_version").is_none(), "{blender}");
+    assert!(
+        blender["instances"][0].get("adapter_version").is_none(),
+        "{blender}"
+    );
+    assert!(!body.to_string().contains("alice"), "{body}");
 }

@@ -26,10 +26,12 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use meshy_dcc_gateway_ensure::registered_service::replacement_idle_timeout;
 use meshy_dcc_lifecycle::application::install::InstallExecutionReport;
 use meshy_dcc_lifecycle::domain::install::InstallRequest;
 use meshy_dcc_ops::agent_skill;
 use meshy_dcc_ops::connectors;
+use meshy_dcc_ops::connectors::usage::{self, Attempt};
 use meshy_dcc_ops::report::{self, InProcessGatewayReportContext};
 use meshy_dcc_ops::update::{
     CLI_BINARY_NAME, SERVER_BINARY_NAME, StageTarget, apply_checked_update,
@@ -189,12 +191,14 @@ pub(crate) async fn run_connector_install_with_timeout<F>(
     s: &AdminState,
     lock: &'static Arc<tokio::sync::Mutex<()>>,
     timeout: Duration,
+    usage: Attempt,
     work: F,
 ) -> Response
 where
     F: Future<Output = anyhow::Result<InstallExecutionReport>> + Send + 'static,
 {
     let Ok(lock_guard) = Arc::clone(lock).try_lock_owned() else {
+        usage.failed("install_in_progress");
         return error(
             StatusCode::CONFLICT,
             "install_in_progress",
@@ -210,7 +214,26 @@ where
         let _ = tx.send(result);
     });
 
-    match tokio::time::timeout(timeout, rx).await {
+    // The worker can outlive the page. Record its result even on disconnect,
+    // and only the timeout if the HTTP deadline wins.
+    let result = tokio::spawn(async move {
+        let result = tokio::time::timeout(timeout, rx).await;
+        match &result {
+            Ok(Ok(Ok(report))) => usage.report(report),
+            Err(_) => usage.failed("operation_timeout"),
+            _ => usage.failed("install_failed"),
+        }
+        result
+    })
+    .await;
+    let Ok(result) = result else {
+        return error(
+            StatusCode::BAD_GATEWAY,
+            "install_failed",
+            "connector install task exited unexpectedly",
+        );
+    };
+    match result {
         Ok(Ok(Ok(report))) => Json(report).into_response(),
         Ok(Ok(Err(err))) => error(
             StatusCode::BAD_GATEWAY,
@@ -233,12 +256,33 @@ where
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorActivity {
+    dcc_type: String,
+    outcome: usage::FormAction,
+}
+
+pub async fn handle_connector_activity(Json(body): Json<ConnectorActivity>) -> Response {
+    if crate::gateway::telemetry::host_type(&body.dcc_type) == "other" {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid_dcc_type",
+            "unknown connector",
+        );
+    }
+    usage::form(&body.dcc_type, body.outcome);
+    Json(json!({"ok":true})).into_response()
+}
+
 /// `POST /admin/api/connectors/install`
 pub async fn handle_connector_install(
     State(s): State<AdminState>,
     Json(body): Json<InstallConnectorBody>,
 ) -> Response {
+    let usage = Attempt::submitted(&body.dcc_type, false);
     if !valid_id(&body.dcc_type) {
+        usage.failed("invalid_dcc_type");
         return error(
             StatusCode::BAD_REQUEST,
             "invalid_dcc_type",
@@ -248,6 +292,7 @@ pub async fn handle_connector_install(
     if let Some(project) = &body.project
         && !Path::new(project).is_absolute()
     {
+        usage.failed("invalid_project");
         return error(
             StatusCode::BAD_REQUEST,
             "invalid_project",
@@ -257,6 +302,7 @@ pub async fn handle_connector_install(
     if let Some(dcc_path) = &body.dcc_path
         && !dcc_path.is_absolute()
     {
+        usage.failed("invalid_dcc_path");
         return error(
             StatusCode::BAD_REQUEST,
             "invalid_dcc_path",
@@ -265,7 +311,10 @@ pub async fn handle_connector_install(
     }
     let offline = match connectors::install_offline_from_env() {
         Ok(offline) => offline,
-        Err(message) => return error(StatusCode::BAD_GATEWAY, "install_failed", message),
+        Err(message) => {
+            usage.failed("install_failed");
+            return error(StatusCode::BAD_GATEWAY, "install_failed", message);
+        }
     };
     let request = InstallRequest {
         dcc_type: body.dcc_type,
@@ -281,6 +330,7 @@ pub async fn handle_connector_install(
         &s,
         install_lock(),
         INSTALL_TIMEOUT,
+        usage,
         connectors::execute_connector_install(request, offline, true),
     )
     .await
@@ -747,7 +797,11 @@ fn spawn_gateway_restart(
     let idle = if s.gateway.gateway_persist {
         0
     } else {
-        s.gateway.gateway_idle_timeout_secs
+        replacement_idle_timeout(
+            "127.0.0.1",
+            s.gateway.own_port,
+            s.gateway.gateway_idle_timeout_secs,
+        )
     };
     let (remote_host, remote_port) = s
         .remote_listener

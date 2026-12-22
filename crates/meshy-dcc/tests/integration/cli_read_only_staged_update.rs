@@ -1324,7 +1324,7 @@ async fn an_in_flight_admin_write_keeps_the_gateway_busy_until_it_finishes() {
 #[cfg(unix)]
 #[tokio::test]
 async fn explicit_updates_and_failed_commands_keep_their_json_contracts() {
-    use axum::{Json, Router, http::StatusCode, routing::get};
+    use axum::{Json, Router, routing::get};
     use meshy_dcc_transport::discovery::{
         file_registry::FileRegistry,
         types::{GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry},
@@ -1366,7 +1366,10 @@ async fn explicit_updates_and_failed_commands_keep_their_json_contracts() {
     let idle = Arc::new(AtomicBool::new(false));
     let activity_idle = idle.clone();
     let router = Router::new()
-        .route("/health", get(|| async { StatusCode::OK }))
+        .route(
+            "/health",
+            get(|| async { Json(json!({"service":"meshy-dcc-gateway"})) }),
+        )
         .route(
             "/v1/instances",
             get(|| async { Json(json!({"total":0,"instances":[]})) }),

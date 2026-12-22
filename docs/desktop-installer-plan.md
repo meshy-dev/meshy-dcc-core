@@ -21,7 +21,7 @@ Stage 1 gives artists a download that sets everything up without a terminal. It 
 | Gateway lifetime | `gateway --gateway-persist --standby`, run by launchd itself: keeps running with no DCC app connected, restarts after a crash, stops on `service uninstall`; while a DCC app with an older connector hosts the gateway it waits and takes the port over once that app closes (current connectors never host it) | `gateway --daemon --gateway-persist`: keeps running with no DCC app connected |
 | Signing | Developer ID + hardened runtime + notarization when credentials are given; ad hoc otherwise | not signed yet |
 | Release | not yet: Developer ID signing is not set up (below) | built in the `build` job |
-| Published as | `meshy-dcc-installer-macos-arm64.dmg`, once signed | GitHub: `meshy-dcc-installer-windows-x86_64.exe`; CDN: `meshy-dcc-installer-windows-x64.exe` |
+| Published as | `meshy-dcc-installer-macos-arm64.dmg`, once signed | GitHub: `meshy-dcc-installer-windows-x86_64.exe`; CDN: `meshy-dcc-installer-windows-x64.exe`, in each version's directory and, always the latest stable release, at `https://cdn.meshy.ai/meshy-dcc-core/meshy-dcc-installer-windows-x64.exe` (same path on `cdn.meshy.cn`) |
 
 Decisions:
 

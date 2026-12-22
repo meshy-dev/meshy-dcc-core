@@ -452,6 +452,10 @@ fn mock_adapter(
                                     }).to_string()}],
                                     "isError": true
                                 })
+                            } else if let Some(answer) = failed_import(
+                                args["descriptor"]["asset_id"].as_str().unwrap_or(""),
+                            ) {
+                                text(answer)
                             } else {
                                 imported(json!([args["descriptor"]["asset_id"].clone()]))
                             }
@@ -462,6 +466,62 @@ fn mock_adapter(
                 }
             }),
         )
+}
+
+/// What the mock adapter answers an import of the model `name` that does
+/// not import, as connectors answer: an error code, an exception, a message
+/// naming the user and a local path, or nothing at all.
+fn failed_import(name: &str) -> Option<Value> {
+    const PATH: &str = "/Users/alice/Secret Scene/hero.fbx";
+    let nothing = json!({"success": false, "imported_nodes": [], "error_message": "no objects"});
+    let answer = match name {
+        // A connector that found nothing to import in the file.
+        "Empty" => json!({
+            "success": false,
+            "message": format!("nothing was imported from {PATH}"),
+            "error": "nothing_imported",
+            "context": nothing,
+        }),
+        // Success, with nothing read back.
+        "Blank" => json!({
+            "success": true,
+            "message": "imported",
+            "context": {"success": true, "imported_nodes": [], "warnings": [], "extra": {}},
+        }),
+        // An exception the connector caught as it is (`skill_exception`).
+        "Crash" => json!({
+            "success": false,
+            "message": format!("Error: [Errno 13] Permission denied: '{PATH}' (user alice)"),
+            "error": "PermissionError",
+            "context": {
+                "error_type": "PermissionError",
+                "traceback": format!("Traceback:\n  File \"{PATH}\", line 1\nPermissionError: alice"),
+            },
+            "_meta": {"dcc.error": {
+                "type": "PermissionError",
+                "message": format!("Permission denied: '{PATH}'"),
+            }},
+        }),
+        // A code, with the class of the exception behind it.
+        "Coded" => json!({
+            "success": false,
+            "message": format!("import failed for alice: {PATH}"),
+            "error": "import_failed",
+            "context": nothing,
+            "_meta": {"dcc.error": {"type": "RuntimeError", "message": "alice"}},
+        }),
+        // A sentence where the code belongs.
+        "Prose" => json!({
+            "success": false,
+            "message": "bpy could not be imported",
+            "error": format!("bpy could not be imported for alice at {PATH}"),
+            "context": nothing,
+        }),
+        // No result at all.
+        "Silent" => json!({}),
+        _ => return None,
+    };
+    Some(answer)
 }
 
 /// The scene import tool the mock adapter `label` declares.

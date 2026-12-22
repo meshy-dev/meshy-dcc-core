@@ -32,6 +32,19 @@ pub trait LoopbackExtension: Send + Sync {
     /// Build the routes. Called once each time a gateway builds its loopback
     /// router.
     fn router(&self, context: &ExtensionContext) -> Router;
+
+    /// Optional provider registered with this extension. Return only bounded,
+    /// allowlisted daily rows derived from its own local counters.
+    fn telemetry_rows(
+        &self,
+        _counts: &super::telemetry::Counters,
+    ) -> Vec<(&'static str, serde_json::Value)> {
+        Vec::new()
+    }
+
+    /// Observe a local import independently of the client following its job.
+    #[cfg(feature = "import")]
+    fn local_import(&self, _event: super::import::ImportEvent<'_>) {}
 }
 
 /// Facts about the running gateway an extension may report.

@@ -5,6 +5,7 @@
 //! installation work onto `tokio::task::spawn_blocking`.
 
 mod inventory;
+pub mod usage;
 
 use std::path::{Path, PathBuf};
 
