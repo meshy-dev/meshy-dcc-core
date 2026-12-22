@@ -521,7 +521,10 @@ fn a_port_held_by_another_program_is_named_at_once() {
     let doctor = service.run(&["doctor"]);
     let port_use = &doctor["gateway"]["port_use"];
     assert_eq!(port_use["state"], "other_program");
-    assert_eq!(port_use["holders"][0]["pid"], std::process::id());
+    // A program another test starts right now can hold the port for a moment too.
+    let holders = port_use["holders"].as_array().unwrap();
+    let this = json!(std::process::id());
+    assert!(holders.iter().any(|it| it["pid"] == this), "{port_use}");
     assert_eq!(doctor["status"], "degraded");
 }
 
