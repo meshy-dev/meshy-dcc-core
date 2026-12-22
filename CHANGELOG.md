@@ -17,6 +17,12 @@ one version line.
   `https://cdn.meshy.ai/meshy-dcc-core/meshy-dcc-installer-windows-x64.exe`.
   In mainland China, use `cdn.meshy.cn` in place of `cdn.meshy.ai`.
 
+- `meshy-dcc service install` works on Linux. A systemd user service starts
+  Meshy DCC at sign-in and again after a crash, and `meshy-dcc://` links open
+  it. Where systemd does not run user services, as in a container or in WSL with
+  systemd off, only the links are registered and the command says how to start
+  Meshy DCC yourself. `meshy-dcc doctor` reports how the service is doing.
+
 ### Changed
 
 - With the background service installed, the gateway stays on no matter what
