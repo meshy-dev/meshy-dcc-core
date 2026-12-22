@@ -190,7 +190,7 @@ pub(crate) async fn run_gateway_cmd(
                 registry_dir: reg,
                 remote_host: request.remote_host,
                 remote_port: request.remote_port,
-                gateway_idle_timeout_secs: request.gateway_idle_timeout_secs,
+                gateway_idle_timeout_secs: Some(request.gateway_idle_timeout_secs),
                 gateway_bin: request.gateway_bin,
                 wait_timeout_secs: request.wait_timeout_secs,
                 allow_staged_restart: true,

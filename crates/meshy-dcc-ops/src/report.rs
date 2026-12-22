@@ -657,6 +657,20 @@ mod tests {
     }
 
     #[test]
+    fn a_report_says_the_port_is_taken_but_not_by_what() {
+        let snapshot = json!({"gateway": {"port_use": {
+            "state": "other_program",
+            "holders": [{"pid": 7, "name": "secret-tool"}],
+            "message": "Port 19765 is in use by secret-tool (process 7)",
+        }}});
+        let env = sanitize_environment(snapshot, None);
+        assert_eq!(
+            env["gateway"]["port_use"],
+            json!({"state": "other_program"})
+        );
+    }
+
+    #[test]
     fn dead_connectors_do_not_expose_names_or_short_identifiers_in_reports() {
         use meshy_dcc_transport::discovery::file_registry::FileRegistry;
         use meshy_dcc_transport::discovery::types::ServiceEntry;

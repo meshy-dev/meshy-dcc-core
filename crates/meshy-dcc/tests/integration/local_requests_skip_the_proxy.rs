@@ -186,7 +186,7 @@ fn run_proxy_child() {
                 registry_dir,
                 remote_host: "127.0.0.1".to_string(),
                 remote_port: 0,
-                gateway_idle_timeout_secs: 30,
+                gateway_idle_timeout_secs: Some(30),
                 gateway_bin: Some(not_a_gateway),
                 wait_timeout_secs: 2,
                 allow_staged_restart: false,

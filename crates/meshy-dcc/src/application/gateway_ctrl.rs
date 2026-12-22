@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use meshy_dcc_gateway_ensure::launch_flags::{LAUNCH_FLAGS_METADATA, LaunchFlags};
-use meshy_dcc_gateway_ensure::registered_service::{default_idle_timeout, registered_service};
+use meshy_dcc_gateway_ensure::registered_service::registered_service;
 use meshy_dcc_lifecycle::application::local_instance::transition_snapshot;
 use meshy_dcc_transport::discovery::file_registry::{FileRegistry, RegistrySnapshot};
 use meshy_dcc_transport::discovery::types::{GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry};
@@ -103,7 +103,7 @@ pub async fn gateway_start(args: &GatewayCtrlArgs) -> anyhow::Result<gateway_ens
         registry_dir: args.registry_dir.clone(),
         remote_host: start.remote_host.clone(),
         remote_port: start.remote_port,
-        gateway_idle_timeout_secs: start.gateway_idle_timeout_secs,
+        gateway_idle_timeout_secs: Some(start.gateway_idle_timeout_secs),
         gateway_bin: start.gateway_bin.clone(),
         wait_timeout_secs: start.wait_timeout_secs,
         allow_staged_restart: true,
@@ -447,14 +447,6 @@ pub async fn ensure_local_gateway_for_endpoint(
 
     let registry_dir = gateway_ensure::default_registry_dir()?;
     let pidfile = default_pidfile(&registry_dir);
-    let gateway_idle_timeout_secs =
-        env_u64("MESHY_DCC_GATEWAY_IDLE_TIMEOUT_SECS").unwrap_or_else(|| {
-            default_idle_timeout(
-                &host,
-                port,
-                meshy_dcc_gateway_ensure::idle_timeout::CLI_AUTO_ENSURE_DEFAULT,
-            )
-        });
     let args = gateway_ensure::EnsureGatewayArgs {
         host,
         port,
@@ -464,7 +456,7 @@ pub async fn ensure_local_gateway_for_endpoint(
         remote_host: env_string("MESHY_DCC_GATEWAY_REMOTE_HOST")
             .unwrap_or_else(|| "127.0.0.1".to_string()),
         remote_port: env_u16("MESHY_DCC_GATEWAY_REMOTE_PORT").unwrap_or(0),
-        gateway_idle_timeout_secs,
+        gateway_idle_timeout_secs: env_u64("MESHY_DCC_GATEWAY_IDLE_TIMEOUT_SECS"),
         gateway_bin,
         wait_timeout_secs,
         allow_staged_restart,

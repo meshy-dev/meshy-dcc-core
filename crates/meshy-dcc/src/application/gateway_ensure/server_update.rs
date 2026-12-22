@@ -192,7 +192,7 @@ fn registry_restart_command(
         .unwrap_or(args.remote_port);
     let idle = settings["gateway_idle_timeout_secs"]
         .as_u64()
-        .unwrap_or(args.gateway_idle_timeout_secs);
+        .unwrap_or_else(|| args.idle_timeout_secs());
     // Keep the server link name so a versioned target retains its update slot.
     let discovered = std::path::absolute(&replacement.discovered_path).ok()?;
     // Use the actual client and endpoint even when the CLI has been renamed
@@ -444,7 +444,7 @@ mod tests {
                 registry_dir: dir.path().into(),
                 remote_host: "127.0.0.1".into(),
                 remote_port: 0,
-                gateway_idle_timeout_secs: 0,
+                gateway_idle_timeout_secs: Some(0),
                 gateway_bin: None,
                 wait_timeout_secs: 0,
                 allow_staged_restart: true,
@@ -506,7 +506,7 @@ mod tests {
             registry_dir: dir.path().into(),
             remote_host: "127.0.0.1".into(),
             remote_port: 0,
-            gateway_idle_timeout_secs: 0,
+            gateway_idle_timeout_secs: Some(0),
             gateway_bin: None,
             wait_timeout_secs: 0,
             allow_staged_restart: true,
@@ -576,7 +576,7 @@ mod tests {
             registry_dir: primary.path().into(),
             remote_host: "127.0.0.1".into(),
             remote_port: 0,
-            gateway_idle_timeout_secs: 0,
+            gateway_idle_timeout_secs: Some(0),
             gateway_bin: None,
             wait_timeout_secs: 0,
             allow_staged_restart: true,
@@ -671,7 +671,7 @@ mod tests {
                     registry_dir: home.join(".meshy-dcc").join("registry"),
                     remote_host: "127.0.0.1".into(),
                     remote_port: 0,
-                    gateway_idle_timeout_secs: 0,
+                    gateway_idle_timeout_secs: Some(0),
                     // Nothing could replace the gateway.
                     gateway_bin: Some(std::env::temp_dir().join("missing-meshy-dcc-server")),
                     wait_timeout_secs: 1,

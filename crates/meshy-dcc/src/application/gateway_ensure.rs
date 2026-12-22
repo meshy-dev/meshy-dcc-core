@@ -15,7 +15,9 @@ use anyhow::Context;
 use meshy_dcc_gateway_ensure as ensure;
 use meshy_dcc_gateway_ensure::launch_flags::LaunchFlags;
 use meshy_dcc_gateway_ensure::port_use::{PortState, PortUse, inspect_port};
-use meshy_dcc_gateway_ensure::registered_service::start_registered_service;
+use meshy_dcc_gateway_ensure::registered_service::{
+    default_idle_timeout, start_registered_service,
+};
 use serde::Serialize;
 
 use super::gateway_discovery;
@@ -49,7 +51,8 @@ pub struct EnsureGatewayArgs {
     pub registry_dir: PathBuf,
     pub remote_host: String,
     pub remote_port: u16,
-    pub gateway_idle_timeout_secs: u64,
+    /// `None`, when nobody chose one, is settled when a gateway is launched.
+    pub gateway_idle_timeout_secs: Option<u64>,
     pub gateway_bin: Option<PathBuf>,
     pub wait_timeout_secs: u64,
     pub allow_staged_restart: bool,
@@ -57,6 +60,18 @@ pub struct EnsureGatewayArgs {
     pub launch_flags: LaunchFlags,
     /// Optional path for the PID file written after a successful start.
     pub pidfile: Option<PathBuf>,
+}
+
+impl EnsureGatewayArgs {
+    fn idle_timeout_secs(&self) -> u64 {
+        self.gateway_idle_timeout_secs.unwrap_or_else(|| {
+            default_idle_timeout(
+                &self.host,
+                self.port,
+                ensure::idle_timeout::CLI_AUTO_ENSURE_DEFAULT,
+            )
+        })
+    }
 }
 
 /// Ensure the gateway is reachable at `host:port`, launching it once if needed.
@@ -114,6 +129,7 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
             // the CLI and the server move to a staged release together, with
             // the next command that acts.
             let leave_env = meshy_dcc_updater::leave_staged::helper_env();
+            let idle_timeout_secs = args.idle_timeout_secs();
             let applied_server_update = if leave_env.is_none() {
                 apply_staged_server_update(&exe)
             } else {
@@ -125,7 +141,7 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
                 args.name.as_deref(),
                 &args.remote_host,
                 args.remote_port,
-                args.gateway_idle_timeout_secs,
+                idle_timeout_secs,
             );
             cmd_args.extend(launch_flags.args());
             let mut context = ensure::GatewayLaunchContext::gateway(
@@ -133,7 +149,7 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
                 args.port,
                 &args.remote_host,
                 args.remote_port,
-                args.gateway_idle_timeout_secs,
+                idle_timeout_secs,
             );
             if leave_env.is_some() {
                 context.leaves_staged_update = Some(true);
@@ -178,7 +194,7 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
                     launch_lock: Some(&lock_path),
                     launch: launch.as_ref(),
                     started: Some(started),
-                    gateway_idle_timeout_secs: Some(args.gateway_idle_timeout_secs),
+                    gateway_idle_timeout_secs: Some(idle_timeout_secs),
                     remote_host: Some(&args.remote_host),
                     remote_port: Some(args.remote_port),
                     service: service.as_ref(),
@@ -225,7 +241,7 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
                     launch_lock: Some(&lock_path),
                     launch: None,
                     started: Some(started),
-                    gateway_idle_timeout_secs: Some(args.gateway_idle_timeout_secs),
+                    gateway_idle_timeout_secs: args.gateway_idle_timeout_secs,
                     remote_host: Some(&args.remote_host),
                     remote_port: Some(args.remote_port),
                     service: None,

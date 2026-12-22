@@ -100,6 +100,13 @@ impl Service {
             .env("FAKE_PORT", self.port.to_string())
             .env("MESHY_DCC_TELEMETRY", "0")
             .env("MESHY_DCC_DISABLE_UPDATE_CHECK", "1");
+        if port != self.port {
+            // A registry tracks one gateway.
+            command.env(
+                "MESHY_DCC_REGISTRY_DIR",
+                self.path(&format!("registry-{port}")),
+            );
+        }
         command
     }
 
