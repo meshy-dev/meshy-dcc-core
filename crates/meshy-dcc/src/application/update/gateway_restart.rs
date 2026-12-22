@@ -103,9 +103,9 @@ pub async fn restart_local_gateway_with(
     let restart = gateway_ctrl::run_gateway_daemon(restart_request(start, persist))
         .await
         .map(drop);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let restart = match restart {
-        Ok(()) if persist => restart_launch_agent(&host, port).await,
+        Ok(()) if persist => restart_service(&host, port).await,
         outcome => outcome,
     };
     let after = admin_health(&host, port)
@@ -125,8 +125,9 @@ fn restart_request(
     service_install: bool,
 ) -> GatewayDaemonRequest {
     // Retain the normal ownership checks before stopping the old process.
-    // Only launchd should start the replacement for a registered Mac service.
-    if cfg!(target_os = "macos") && service_install {
+    // Only launchd or systemd should start the replacement for a registered
+    // service.
+    if cfg!(any(target_os = "linux", target_os = "macos")) && service_install {
         return GatewayDaemonRequest::Stop(gateway_ctrl::GatewayDaemonStopRequest {
             host: start.host,
             port: start.port,
@@ -140,9 +141,9 @@ fn restart_request(
     }
 }
 
-#[cfg(target_os = "macos")]
-async fn restart_launch_agent(host: &str, port: u16) -> anyhow::Result<()> {
-    crate::application::service::restart_launch_agent()?;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn restart_service(host: &str, port: u16) -> anyhow::Result<()> {
+    crate::application::service::restart_service()?;
     meshy_dcc_gateway_ensure::wait_gateway_ready(
         host,
         port,
@@ -167,8 +168,9 @@ fn run_service_launcher(command: &mut std::process::Command) -> anyhow::Result<(
     Ok(())
 }
 
-/// Registration starts the macOS LaunchAgent. Windows only records a Run
-/// entry, so run the same command now. Wait for the service on both systems.
+/// Registration starts the macOS LaunchAgent and the Linux service. Windows only
+/// records a Run entry, so run the same command now. Wait for the service on
+/// every system.
 async fn start_service(
     host: &str,
     port: u16,
@@ -229,8 +231,8 @@ fn refuse(before: &Running, target_version: Option<&str>, persist: bool) -> Opti
         }));
     }
     // A manual LAN binding is not permission to expose a port at every
-    // login. Leave that process serving its clients while launchd waits.
-    #[cfg(target_os = "macos")]
+    // login. Leave that process serving its clients while the service waits.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if persist && before.network_listener.is_some() {
         return Some(skipped(
             "network_listener",
@@ -400,9 +402,9 @@ mod tests {
         }))
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn service_upgrade_leaves_the_replacement_to_launchd() {
+    fn service_upgrade_leaves_the_replacement_to_the_service() {
         let start = start_request("127.0.0.1", 19884, &running("0.3.0", "gateway"));
         assert!(matches!(
             restart_request(start.clone(), false),
@@ -413,9 +415,9 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
-    async fn service_install_waits_for_the_launch_agent_but_update_does_not_start_one() {
+    async fn service_install_waits_for_the_service_but_update_does_not_start_one() {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -548,7 +550,7 @@ mod tests {
             ("0.0.0.0", 19766)
         );
         assert!(refuse(&before, Some("0.2.2"), false).is_none());
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let outcome = refuse(&before, Some("0.2.2"), true).unwrap();
             assert_eq!(outcome["status"], "skipped");

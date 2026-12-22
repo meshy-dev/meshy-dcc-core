@@ -30,7 +30,7 @@ from meshy_dcc_core._server._gateway_registry import _write_sentinel_entry
 from meshy_dcc_core._server._gateway_server_bin import _get_core_version
 from meshy_dcc_core._server._gateway_server_bin import _resolve_server_bin
 from meshy_dcc_core._server._gateway_server_bin import resolve_takeover_binary
-from meshy_dcc_core._server._gateway_service import LaunchdService
+from meshy_dcc_core._server._gateway_service import ServiceManager
 from meshy_dcc_core._server._gateway_service import registered_service_command
 from meshy_dcc_core._server._gateway_service import start_registered_service
 from meshy_dcc_core._version_util import parse_semver as _parse_semver
@@ -264,7 +264,7 @@ def _wait_gateway_ready(
     *,
     timeout_secs: float,
     probe_timeout: float = 0.5,
-    service: LaunchdService | None = None,
+    service: ServiceManager | None = None,
 ) -> bool:
     deadline = time.time() + max(timeout_secs, 0.2)
     next_start = time.time() + _SERVICE_START_INTERVAL_SECS
@@ -286,7 +286,7 @@ def _wait_managed_gateway_ready(
     minimum_version: str,
     timeout_secs: float,
     probe_timeout: float = 0.5,
-    service: LaunchdService | None = None,
+    service: ServiceManager | None = None,
 ) -> bool:
     """Wait for a healthy gateway with a formal ownership sentinel.
 
@@ -387,8 +387,8 @@ def build_gateway_daemon_command(
     return cmd, env
 
 
-def _launch(cmd: list[str], env: dict[str, str], registry_path: Path) -> tuple[LaunchdService | None, dict[str, Any]]:
-    """Start the gateway: through launchd when it can, else as a detached process."""
+def _launch(cmd: list[str], env: dict[str, str], registry_path: Path) -> tuple[ServiceManager | None, dict[str, Any]]:
+    """Start the gateway: as the registered service when it can, else as a detached process."""
     service = start_registered_service(cmd, env, registry_path)
     if service is not None:
         return service, {"ok": True}

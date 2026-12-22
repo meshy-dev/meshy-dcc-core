@@ -30,6 +30,7 @@ pub mod launch_flags;
 mod port_holders;
 pub mod port_use;
 pub mod registered_service;
+pub mod systemd;
 
 pub use port_holders::listener_pids_on_port;
 

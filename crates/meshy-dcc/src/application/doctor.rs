@@ -144,7 +144,8 @@ pub async fn run_doctor(request: DoctorRequest) -> anyhow::Result<Value> {
     });
     let local_inventory = meshy_dcc_ops::report::local_inventory_json(&registry_dir, &inventory);
 
-    Ok(json!({
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut snapshot = json!({
         "status": if adapter_import::has_failures(&adapter_imports) || port_problem {
             "degraded"
         } else {
@@ -184,5 +185,15 @@ pub async fn run_doctor(request: DoctorRequest) -> anyhow::Result<Value> {
             "port_use": port_use,
         },
         "server_binary": gateway_discovery::diagnose_gateway_bin(request.server_bin.as_ref()),
-    }))
+    });
+    // systemd is the only service manager here that can say how it is doing.
+    #[cfg(target_os = "linux")]
+    {
+        let service = crate::application::service::service_status()?["service"].take();
+        if matches!(service["state"].as_str(), Some("failed" | "not_loaded")) {
+            snapshot["status"] = json!("degraded");
+        }
+        snapshot["gateway"]["service"] = service;
+    }
+    Ok(snapshot)
 }
