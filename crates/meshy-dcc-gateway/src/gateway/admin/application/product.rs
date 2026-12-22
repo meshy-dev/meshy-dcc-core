@@ -7,6 +7,7 @@
 //! `local_only` and runs the CLI there.
 //!
 //! - `GET  /api/connectors`         — connector catalog + install receipts
+//! - `GET  /api/connectors/{dcc_type}/projects` — local project suggestions
 //! - `POST /api/connectors/install` — execute connector install + record receipt
 //! - `GET  /api/agents`             — agent Skill status for all known agents
 //! - `POST /api/agents/skill`       — install/update/remove agent Skill
@@ -139,6 +140,34 @@ fn valid_id(value: &str) -> bool {
 fn install_lock() -> &'static Arc<tokio::sync::Mutex<()>> {
     static LOCK: OnceLock<Arc<tokio::sync::Mutex<()>>> = OnceLock::new();
     LOCK.get_or_init(|| Arc::new(tokio::sync::Mutex::new(())))
+}
+
+/// Folder names are private to this page. A stalled filesystem lookup may
+/// outlive the request, so keep the permit until the worker actually exits.
+pub async fn handle_connector_projects(
+    axum::extract::Path(dcc_type): axum::extract::Path<String>,
+) -> Response {
+    static LOOKUPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let Ok(permit) = LOOKUPS.try_acquire() else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "projects_busy",
+            "Project lookup busy",
+        );
+    };
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let projects = connectors::projects::discover(&dcc_type);
+        Json(json!({"dcc_type": dcc_type, "projects": projects}))
+    });
+    match tokio::time::timeout(Duration::from_secs(5), task).await {
+        Ok(Ok(body)) => ([(axum::http::header::CACHE_CONTROL, "no-store")], body).into_response(),
+        _ => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "projects_unavailable",
+            "Project lookup unavailable",
+        ),
+    }
 }
 
 /// `GET /admin/api/connectors`

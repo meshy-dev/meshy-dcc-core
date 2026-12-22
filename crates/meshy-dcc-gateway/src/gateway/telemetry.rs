@@ -1396,6 +1396,34 @@ mod tests {
     }
 
     #[test]
+    fn recent_project_paths_stay_out_of_usage_and_bug_reports() {
+        let temp = tempfile::tempdir().unwrap();
+        let _env = meshy_dcc_test_utils::EnvVarsGuard::set(&[(
+            "MESHY_DCC_DATA_DIR",
+            temp.path().to_str(),
+        )]);
+        let installs = temp.path().join("installs");
+        std::fs::create_dir(&installs).unwrap();
+        std::fs::write(
+            installs.join("unity.json"),
+            json!({
+                "dcc_type":"unity", "adapter_version":"0.1.4", "core_version":"0.4.1",
+                "installed_at":1, "project":"/private/SecretIsland"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            installed_connectors(),
+            vec![("unity".into(), "0.1.4".into())]
+        );
+        assert_eq!(
+            meshy_dcc_ops::report::installed_connectors(),
+            json!([{"dcc_type":"unity","version":"0.1.4"}])
+        );
+    }
+
+    #[test]
     fn rollup_carries_counts_but_no_names_paths_or_ids() {
         let props = daily_properties(&seeded());
         let text = props.to_string();

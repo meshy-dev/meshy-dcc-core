@@ -63,6 +63,27 @@ export function useConnectorsQuery(enabled = true, refreshOnMount = false) {
   });
 }
 
+type ConnectorProject = {
+  path: string;
+  name: string;
+  engine_version: string | null;
+  last_modified_unix: number;
+  source: 'unity_hub' | 'godot' | 'unreal' | 'receipt';
+  installed: boolean;
+  installed_version: string | null;
+};
+
+export function useConnectorProjectsQuery(dccType: string, enabled: boolean) {
+  return useQuery({
+    queryKey: [...keys.connectors, dccType, 'projects'],
+    queryFn: () => apiJson<{ projects: ConnectorProject[] }>(`/connectors/${encodeURIComponent(dccType)}/projects`),
+    enabled,
+    retry: false,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+  });
+}
+
 export function useAgentsQuery(enabled = true) {
   return useQuery({
     queryKey: keys.agents,

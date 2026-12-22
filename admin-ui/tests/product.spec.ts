@@ -161,6 +161,29 @@ test.describe('meshy-dcc ui', () => {
     expect(installs).toBe(0);
   });
 
+  test('a connector link offers a recent project and installs only on click', async ({ page }) => {
+    const requests: unknown[] = [];
+    await page.route('**/admin/api/connectors/unity/projects', (route) => route.fulfill({ json: {
+      dcc_type: 'unity', projects: [{
+        path: '/Games/Island', name: 'Island', engine_version: '6000.4.10f1', last_modified_unix: 1,
+        installed: false, installed_version: null, source: 'unity_hub',
+      }],
+    } }));
+    await page.route('**/admin/api/connectors/install', (route) => {
+      requests.push(route.request().postDataJSON());
+      return route.fulfill({ json: { status: 'partial', adapter_version: '0.1.0' } });
+    });
+    await open(page, 'connectors&dcc=unity');
+    const row = page.locator('.pd-recent-row');
+    await expect(row).toContainText('Island');
+    await expect(row).toContainText('6000.4.10f1');
+    expect(requests).toEqual([]);
+    page.on('dialog', (dialog) => dialog.accept());
+    await row.getByRole('button', { name: 'Install' }).click();
+    await expect(row).toHaveCount(0);
+    expect(requests).toEqual([{ dcc_type: 'unity', project: '/Games/Island' }]);
+  });
+
   test('checking again refreshes the connector catalog and updates the selected project', async ({ page }) => {
     let latest = '0.1.0';
     let installed = '0.1.0';
