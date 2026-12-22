@@ -1255,6 +1255,9 @@ class _Launchd:
         self.program = home / "bin" / "meshy-dcc"
         self.calls: list[str] = []
         self.pid = None
+        # What the service starts with, as ``launchctl setenv`` and the plist set it.
+        self.inherited: dict[str, str] = {}
+        self.environment = {"path": "nope", "XPC_SERVICE_NAME": "ai.meshy.dcc.gateway"}
         self._loaded = loaded
         self._plist_path = plist_path or home / "Library" / "LaunchAgents" / "ai.meshy.dcc.gateway.plist"
         monkeypatch.setattr(gws.sys, "platform", "darwin")
@@ -1281,7 +1284,16 @@ class _Launchd:
             self.pid = 4242
             return ""
         pid = f"\tpid = {self.pid}\n" if self.pid else ""
-        return f"job = {{\n\tpath = {self._plist_path}\n{pid}\tenvironment = {{\n\t\tpath = nope\n\t}}\n}}"
+        sections = "".join(
+            f"\t{name} = {{\n" + "".join(f"\t\t{key} => {value}\n" for key, value in values.items()) + "\t}\n\n"
+            for name, values in (
+                ("inherited environment", self.inherited),
+                ("default environment", {"PATH": "/usr/bin:/bin"}),
+                ("environment", self.environment),
+                ("semaphores", {"MESHY_DCC_TELEMETRY": "0"}),
+            )
+        )
+        return f"job = {{\n\tpath = {self._plist_path}\n{pid}\n{sections}}}\n"
 
 
 def _ensure_with_service(monkeypatch, home, launchd, *, port=19765, registry=None):
@@ -1341,6 +1353,59 @@ def test_a_service_launchd_cannot_start_as_asked_still_keeps_the_gateway(tmp_pat
     _result, launched = _ensure_with_service(monkeypatch, tmp_path, launchd, registry=registry)
     assert "kickstart" not in launchd.calls
     assert launched[0][launched[0].index("--gateway-idle-timeout-secs") + 1] == "0"
+
+
+@pytest.mark.parametrize("caller", ["nothing", "MESHY_DCC_TELEMETRY=0", "DO_NOT_TRACK=1"])
+@pytest.mark.parametrize("service", ["nothing", "MESHY_DCC_TELEMETRY=0", "DO_NOT_TRACK=1"])
+@pytest.mark.parametrize("saved", ["on", "off", "unreadable"])
+def test_launchd_is_left_out_only_when_the_service_would_send_what_the_caller_turned_off(
+    tmp_path, monkeypatch, saved, service, caller
+):
+    launchd = _Launchd(monkeypatch, tmp_path)
+    settings = tmp_path / ".meshy-dcc" / "settings.json"
+    settings.parent.mkdir(exist_ok=True)
+    settings.write_text("{" if saved == "unreadable" else json.dumps({"telemetry": saved == "on"}), encoding="utf-8")
+    if service != "nothing":
+        launchd.inherited.update([service.split("=")])
+    if caller != "nothing":
+        monkeypatch.setenv(*caller.split("="))
+    _result, launched = _ensure_with_service(monkeypatch, tmp_path, launchd)
+    would_send = saved != "off" and service == "nothing"
+    assert bool(launched) == (caller != "nothing" and would_send)
+    assert ("kickstart" in launchd.calls) != bool(launched)
+
+
+def test_the_service_environment_is_what_launchd_will_start_it_with(tmp_path, monkeypatch):
+    launchd = _Launchd(monkeypatch, tmp_path)
+    monkeypatch.setenv("MESHY_DCC_TELEMETRY", "0")
+    # The plist's own variables win over the inherited ones.
+    launchd.inherited["MESHY_DCC_TELEMETRY"] = "0"
+    launchd.environment["MESHY_DCC_TELEMETRY"] = "1"
+    _result, launched = _ensure_with_service(monkeypatch, tmp_path, launchd)
+    assert launched
+
+    # The service reads its saved setting from a file this process does not know.
+    launchd = _Launchd(monkeypatch, tmp_path)
+    (tmp_path / ".meshy-dcc" / "settings.json").write_text('{"telemetry": false}', encoding="utf-8")
+    monkeypatch.setenv("MESHY_DCC_TELEMETRY", "0")
+    launchd.environment["MESHY_DCC_SETTINGS_FILE"] = "/elsewhere/settings.json"
+    _result, launched = _ensure_with_service(monkeypatch, tmp_path, launchd)
+    assert launched
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"), [("MESHY_DCC_NO_ADMIN", "1"), ("MESHY_DCC_GATEWAY_RATE_LIMIT_PER_MINUTE", "90")]
+)
+def test_a_setting_the_service_has_too_leaves_the_gateway_to_launchd(tmp_path, monkeypatch, variable, value):
+    launchd = _Launchd(monkeypatch, tmp_path)
+    monkeypatch.setenv(variable, value)
+    launchd.inherited[variable] = "0"
+    _result, launched = _ensure_with_service(monkeypatch, tmp_path, launchd)
+    assert launched
+
+    launchd.inherited[variable] = value
+    _result, launched = _ensure_with_service(monkeypatch, tmp_path, launchd)
+    assert not launched
 
 
 def test_a_registered_service_leaves_other_ports_and_chosen_timeouts_alone(tmp_path, monkeypatch):

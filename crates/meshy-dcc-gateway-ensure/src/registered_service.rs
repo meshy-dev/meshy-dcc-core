@@ -5,7 +5,11 @@
 //! gateway stays up without hosts, and on macOS launchd runs it, so it comes
 //! back after a crash.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+use meshy_dcc_updater::settings::{self, SETTINGS_FILE_ENV};
+use meshy_dcc_updater::telemetry::{self, disabled_reason_from};
 
 use crate::GatewayLaunchContext;
 use crate::launch_flags::LaunchFlags;
@@ -19,9 +23,10 @@ pub const WINDOWS_RUN_VALUE_NAME: &str = "MeshyDccGateway";
 /// The port a gateway serves unless told otherwise.
 pub const DEFAULT_GATEWAY_PORT: u16 = 19765;
 
-/// Gateway settings that come from the environment only. The OS starts the
-/// service without the caller's environment, so a caller that sets one launches
-/// its gateway itself. `python/meshy_dcc_core/constants.py` has the same list.
+/// Gateway settings that come from the environment only. launchd starts the
+/// service without the caller's environment, so a caller that sets one to
+/// something else launches its gateway itself.
+/// `python/meshy_dcc_core/constants.py` has the same list.
 const SERVICE_BLIND_ENV: [&str; 19] = [
     "MESHY_DCC_ADMIN_PATH",
     "MESHY_DCC_DATA_DIR",
@@ -44,13 +49,25 @@ const SERVICE_BLIND_ENV: [&str; 19] = [
     "MESHY_DCC_STALE_TIMEOUT",
 ];
 
-/// Whether this environment changes the gateway in a way the service would not
-/// see: one of the settings above, or telemetry it turns off.
-fn sets_what_the_service_cannot_see(env: impl Fn(&str) -> Option<String>) -> bool {
-    SERVICE_BLIND_ENV
-        .iter()
-        .any(|name| env(name).is_some_and(|value| !value.is_empty()))
-        || meshy_dcc_updater::telemetry::disabled_reason_from(env, true, false).is_some()
+/// Whether the service, which starts with the environment `service`, does what
+/// `caller` asks for: it has the settings above that `caller` sets, and sends
+/// no telemetry that `caller` turned off. `saved_telemetry` is the saved
+/// setting in the caller's settings file.
+fn service_does_as_asked(
+    caller: impl Fn(&str) -> Option<String>,
+    service: impl Fn(&str) -> Option<String>,
+    saved_telemetry: bool,
+) -> bool {
+    let asked = |name: &str| caller(name).filter(|value| !value.is_empty());
+    let has = |name: &str| service(name).filter(|value| !value.is_empty());
+    // Another settings file may say anything, so it counts as on.
+    let saved_telemetry = saved_telemetry || has(SETTINGS_FILE_ENV) != asked(SETTINGS_FILE_ENV);
+    let service_sends = disabled_reason_from(&service, saved_telemetry, false).is_none();
+    let turned_off = disabled_reason_from(&caller, true, false).is_some();
+    !(service_sends && turned_off)
+        && SERVICE_BLIND_ENV
+            .iter()
+            .all(|name| asked(name).is_none() || asked(name) == has(name))
 }
 
 /// The registered service: what it runs, and on macOS the plist saying so.
@@ -98,8 +115,8 @@ pub fn replacement_idle_timeout(host: &str, port: u16, running: u64) -> u64 {
 /// Have launchd start the gateway described by `context` instead of launching
 /// `exe` directly. `None`, so the caller launches it, when launchd does not
 /// have the service loaded or would run something else: another program or
-/// registry, a network listener, an idle timeout, different `flags` or without
-/// a setting of this environment.
+/// registry, a network listener, an idle timeout, different `flags`, without a
+/// setting of this environment or with telemetry this environment turns off.
 #[must_use]
 pub fn start_registered_service(
     exe: &Path,
@@ -111,10 +128,19 @@ pub fn start_registered_service(
     let same = context.gateway_idle_timeout_secs == Some(0)
         && context.remote_port.unwrap_or(0) == 0
         && same_path(exe, &service.program)
-        && same_path(registry_dir, &meshy_dcc_paths::home_registry_dir().ok()?)
-        && flags.match_args(&service.args)
-        && !sets_what_the_service_cannot_see(|name| std::env::var(name).ok());
-    (same && service.is_loaded() && service.start()).then_some(service)
+        && same_path(registry_dir, &meshy_dcc_paths::home_registry_dir().ok()?);
+    if !same {
+        return None;
+    }
+    let environment = job_environment(&service.loaded_job()?);
+    let service_env = |name: &str| environment.get(name).cloned();
+    let as_asked = flags.match_service(&service.args, service_env)
+        && service_does_as_asked(
+            |name| std::env::var(name).ok(),
+            service_env,
+            settings::get_bool(telemetry::SETTING, true),
+        );
+    (as_asked && service.start()).then_some(service)
 }
 
 impl RegisteredService {
@@ -176,12 +202,13 @@ fn program_arguments(plist: &str) -> Vec<String> {
 
 #[cfg(target_os = "macos")]
 impl RegisteredService {
-    /// Whether launchd loaded this plist. launchd knows jobs by user and label
-    /// only, so the path is what tells this home's service from another's.
-    fn is_loaded(&self) -> bool {
-        self.job()
-            .and_then(|job| job_field(&job, "path").map(PathBuf::from))
-            .is_some_and(|path| same_path(&path, &self.plist))
+    /// What launchd says about the service when it loaded this plist. launchd
+    /// knows jobs by user and label only, so the path is what tells this home's
+    /// service from another's.
+    fn loaded_job(&self) -> Option<String> {
+        self.job().filter(|job| {
+            job_field(job, "path").is_some_and(|path| same_path(Path::new(path), &self.plist))
+        })
     }
 
     /// The process launchd runs for the service now.
@@ -201,7 +228,7 @@ impl RegisteredService {
     pub fn stop_standby(&self, gateway_pid: u32) {
         let listeners = crate::listener_pids_on_port(self.port());
         let waits = |pid| listeners.contains(&gateway_pid) && !listeners.contains(&pid);
-        if self.is_loaded() && self.pid().is_some_and(waits) {
+        if self.loaded_job().is_some() && self.pid().is_some_and(waits) {
             let _ = launchctl(&["kill", "SIGTERM", &launch_target()]);
         }
     }
@@ -244,6 +271,24 @@ fn job_field<'a>(job: &'a str, name: &str) -> Option<&'a str> {
     job.lines()
         .filter_map(|line| line.trim().split_once(" = "))
         .find_map(|(key, value)| (key == name).then_some(value))
+}
+
+/// The variables launchd starts the job with next, from its `launchctl print`:
+/// `NAME => value` lines in the sections for the inherited, the default and the
+/// job's own environment, where a later section wins.
+fn job_environment(job: &str) -> HashMap<String, String> {
+    let mut in_environment = false;
+    let mut variables = HashMap::new();
+    for line in job.lines().map(str::trim) {
+        if let Some(section) = line.strip_suffix(" = {") {
+            in_environment = section == "environment" || section.ends_with(" environment");
+        } else if line == "}" {
+            in_environment = false;
+        } else if let Some((name, value)) = line.split_once(" => ").filter(|_| in_environment) {
+            variables.insert(name.to_string(), value.to_string());
+        }
+    }
+    variables
 }
 
 // ── Windows ────────────────────────────────────────────────────────────────
@@ -292,8 +337,8 @@ fn read_registration() -> Option<RegisteredService> {
 /// any other gateway.
 #[cfg(not(target_os = "macos"))]
 impl RegisteredService {
-    fn is_loaded(&self) -> bool {
-        false
+    fn loaded_job(&self) -> Option<String> {
+        None
     }
 
     #[must_use]
@@ -327,17 +372,74 @@ mod tests {
         assert_eq!(service(&["gateway", "--port"]).port(), 19765);
     }
 
-    #[test]
-    fn the_environment_counts_when_it_turns_telemetry_off() {
-        let sees = |name: &str, value: &str| {
-            sets_what_the_service_cannot_see(|asked| (asked == name).then(|| value.to_string()))
+    fn as_asked(caller: &[(&str, &str)], service: &[(&str, &str)], saved_telemetry: bool) -> bool {
+        let lookup = |variables: &[(&str, &str)], name: &str| {
+            let found = variables.iter().find(|(key, _)| *key == name);
+            found.map(|(_, value)| value.to_string())
         };
-        assert!(sees("DO_NOT_TRACK", "1"));
-        assert!(!sees("DO_NOT_TRACK", "0"));
-        assert!(sees("MESHY_DCC_TELEMETRY", "0"));
-        assert!(!sees("MESHY_DCC_TELEMETRY", "1"));
-        assert!(sees("CI", "true"));
-        assert!(sees("MESHY_DCC_GATEWAY_ADMIN_DB", "/tmp/a.db"));
+        service_does_as_asked(
+            |name| lookup(caller, name),
+            |name| lookup(service, name),
+            saved_telemetry,
+        )
+    }
+
+    #[test]
+    fn telemetry_counts_only_when_the_service_would_send_what_the_caller_turned_off() {
+        let off: [&[(&str, &str)]; 4] = [
+            &[("MESHY_DCC_TELEMETRY", "0")],
+            &[("DO_NOT_TRACK", "1")],
+            &[("MESHY_DCC_TELEMETRY", "")],
+            &[("CI", "true")],
+        ];
+        let on: [&[(&str, &str)]; 3] = [
+            &[],
+            &[("MESHY_DCC_TELEMETRY", "1")],
+            &[("DO_NOT_TRACK", "0")],
+        ];
+        let mut all = off.map(|variables| (variables, true)).to_vec();
+        all.extend(on.map(|variables| (variables, false)));
+        for saved in [true, false] {
+            for (service, service_off) in &all {
+                for (caller, caller_off) in &all {
+                    let sends = saved && !service_off;
+                    assert_eq!(
+                        as_asked(caller, service, saved),
+                        !(sends && *caller_off),
+                        "saved {saved}, service {service:?}, caller {caller:?}"
+                    );
+                }
+            }
+        }
+        // The saved setting is the service's only when both read the same file.
+        let elsewhere = [(SETTINGS_FILE_ENV, "/elsewhere.json")];
+        assert!(!as_asked(off[0], &elsewhere, false));
+        assert!(as_asked(&[off[0][0], elsewhere[0]], &elsewhere, false));
+    }
+
+    #[test]
+    fn settings_count_unless_the_service_has_the_same() {
+        let database = [("MESHY_DCC_GATEWAY_ADMIN_DB", "/tmp/a.db")];
+        assert!(!as_asked(&database, &[], true));
+        assert!(!as_asked(&database, &[(database[0].0, "/tmp/b.db")], true));
+        assert!(as_asked(&database, &database, true));
+        assert!(as_asked(&[], &database, true));
+        assert!(as_asked(&[(database[0].0, "")], &[], true));
+    }
+
+    #[test]
+    fn the_job_environment_comes_from_its_environment_sections() {
+        let job = "gui/501/ai.meshy.dcc.gateway = {\n\tpath = /a/b.plist\n\n\targuments = {\n\
+            \t\tDO_NOT_TRACK => 1\n\t}\n\n\tinherited environment = {\n\t\tA => 0\n\
+            \t\tB => x = y => z\n\t}\n\n\tdefault environment = {\n\t\tPATH => /bin\n\t}\n\n\
+            \tenvironment = {\n\t\tA => 1\n\t}\n\n\tpid = 42\n\tsemaphores = {\n\
+            \t\tC => 0\n\t}\n}";
+        let expected = [("A", "1"), ("B", "x = y => z"), ("PATH", "/bin")];
+        assert_eq!(
+            job_environment(job),
+            expected.map(|(k, v)| (k.to_string(), v.to_string())).into()
+        );
+        assert!(job_environment("").is_empty());
     }
 
     #[test]

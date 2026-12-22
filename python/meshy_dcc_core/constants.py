@@ -89,6 +89,7 @@ ENV_REZ_LOCAL_CACHE_ROOT: str = "MESHY_DCC_REZ_LOCAL_CACHE_ROOT"
 ENV_SCRIPT_MATERIALIZATION_ROOT: str = "MESHY_DCC_SCRIPT_MATERIALIZATION_ROOT"
 ENV_SEQUENCE: str = "MESHY_DCC_SEQUENCE"
 ENV_SERVER_BIN: str = "MESHY_DCC_SERVER_BIN"
+ENV_SETTINGS_FILE: str = "MESHY_DCC_SETTINGS_FILE"
 ENV_SHOT: str = "MESHY_DCC_SHOT"
 ENV_SKILL_PATHS: str = "MESHY_DCC_SKILL_PATHS"
 ENV_STRICT_GATEWAY: str = "MESHY_DCC_STRICT_GATEWAY"
@@ -148,8 +149,8 @@ CATEGORY_WORKFLOWS: str = "workflows"
 CATEGORY_DOCS: str = "docs"
 CATEGORY_GENERAL: str = "general"
 
-# Gateway settings that come from the environment only, which the background
-# service does not see (SERVICE_BLIND_ENV in
+# Gateway settings that come from the environment only; the background service
+# does not see this process's (SERVICE_BLIND_ENV in
 # crates/meshy-dcc-gateway-ensure/src/registered_service.rs).
 SERVICE_BLIND_ENV: tuple = (
     "MESHY_DCC_ADMIN_PATH",
@@ -169,7 +170,7 @@ SERVICE_BLIND_ENV: tuple = (
     "MESHY_DCC_GATEWAY_RESPONSE_FORMAT",
     "MESHY_DCC_GATEWAY_XFF_TRUSTED_DEPTH",
     "MESHY_DCC_RELAY_SOURCES",
-    "MESHY_DCC_SETTINGS_FILE",
+    ENV_SETTINGS_FILE,
     "MESHY_DCC_STALE_TIMEOUT",
 )
 
@@ -254,6 +255,7 @@ __all__ = [
     "ENV_SEMANTIC_SEARCH_ENABLED",
     "ENV_SEQUENCE",
     "ENV_SERVER_BIN",
+    "ENV_SETTINGS_FILE",
     "ENV_SHOT",
     "ENV_SKILL_PATHS",
     "ENV_START_OPERATION_ID",

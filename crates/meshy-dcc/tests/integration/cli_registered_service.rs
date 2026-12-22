@@ -20,10 +20,14 @@ case "$1" in
   print)
     printf 'job = {\n\tpath = %s\n' "$(cat "$FAKE_LAUNCHD/loaded")"
     [ -z "$pid" ] || printf '\tpid = %s\n' "$pid"
-    echo '}' ;;
+    printf '\n\tinherited environment = {\n'
+    sed 's/^/\t\t/; s/=/ => /' "$FAKE_LAUNCHD/environment"
+    printf '\t}\n}\n' ;;
   kickstart)
     [ -z "$pid" ] || exit 0
-    "$FAKE_LAUNCHD/meshy-dcc" gateway --gateway-persist --standby --port "$FAKE_PORT" \
+    # launchd passes on its own environment, not the caller's.
+    env -u MESHY_DCC_TELEMETRY -u DO_NOT_TRACK $(cat "$FAKE_LAUNCHD/environment") \
+      "$FAKE_LAUNCHD/meshy-dcc" gateway --gateway-persist --standby --port "$FAKE_PORT" \
       </dev/null >>"$FAKE_LAUNCHD/log" 2>&1 &
     echo $! > "$FAKE_LAUNCHD/pid" ;;
   kill) kill "$pid" ;;
@@ -64,6 +68,7 @@ impl Service {
             ),
         )
         .unwrap();
+        service.set_environment("");
         if loaded {
             std::fs::write(service.path("loaded"), plist.to_str().unwrap()).unwrap();
         }
@@ -71,13 +76,17 @@ impl Service {
         std::fs::create_dir_all(launchctl.parent().unwrap()).unwrap();
         std::fs::write(&launchctl, LAUNCHCTL).unwrap();
         std::fs::set_permissions(&launchctl, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // By setting: launchd is not used when the environment turns it off.
         service.run(&["telemetry", "off"]);
         service
     }
 
     fn path(&self, name: &str) -> PathBuf {
         self.root.path().join(name)
+    }
+
+    /// `launchctl setenv` for the service: a `NAME=value` or nothing.
+    fn set_environment(&self, variable: &str) {
+        std::fs::write(self.path("environment"), format!("{variable}\n")).unwrap();
     }
 
     fn cli(&self, port: u16, args: &[&str]) -> Command {
@@ -92,7 +101,7 @@ impl Service {
                 command.env_remove(name);
             }
         }
-        // CI turns telemetry off, which keeps the gateway out of launchd.
+        // CI turns telemetry off, which can keep the gateway out of launchd.
         for name in meshy_dcc_updater::telemetry::CI_VARS {
             command.env_remove(name);
         }
@@ -250,6 +259,41 @@ fn settings_the_service_cannot_see_keep_the_gateway_out_of_launchd() {
     assert!(service.path("other.db").exists());
 }
 
+/// Turning telemetry off must hold, but costs the gateway launchd only when
+/// the service would send.
+#[test]
+fn telemetry_turned_off_here_keeps_the_gateway_out_of_launchd_only_when_the_service_would_send() {
+    for (saved, inherited, caller, by_launchd) in [
+        ("on", "", ("MESHY_DCC_TELEMETRY", "0"), false),
+        ("off", "", ("DO_NOT_TRACK", "1"), true),
+        (
+            "on",
+            "MESHY_DCC_TELEMETRY=0",
+            ("MESHY_DCC_TELEMETRY", "0"),
+            true,
+        ),
+    ] {
+        let service = Service::registered(true);
+        service.run(&["telemetry", saved]);
+        service.set_environment(inherited);
+        let port = service.port.to_string();
+        for args in [
+            &["ui", "--no-open"][..],
+            &["gateway", "restart", "--port", &port],
+        ] {
+            let mut command = service.cli(service.port, args);
+            json_output(&command.env(caller.0, caller.1).output().unwrap());
+            let (_, health) = get(service.port, "/admin/api/health").unwrap();
+            assert_eq!(
+                health["gateway"]["current"]["pid"] == json!(service.launchd_pid()),
+                by_launchd,
+                "{args:?} with {caller:?}, saved {saved}, launchd has {inherited:?}"
+            );
+            assert_eq!(idle_timeout(service.port), 0);
+        }
+    }
+}
+
 #[test]
 fn an_unloaded_service_still_keeps_the_gateway_and_other_ports_are_not_its_own() {
     let service = Service::registered(false);
@@ -300,6 +344,9 @@ fn serve_release(binary: Vec<u8>) -> String {
 #[test]
 fn update_now_answers_in_full_and_leaves_the_gateway_to_launchd() {
     let service = Service::registered(true);
+    // The gateway inherits it, and so does the restart it asks for.
+    service.run(&["telemetry", "on"]);
+    service.set_environment("MESHY_DCC_TELEMETRY=0");
     let manifest = serve_release(std::fs::read(service.path("meshy-dcc")).unwrap());
     let mut start = service.cli(service.port, &["handle-url", "meshy-dcc://open?quiet=1"]);
     json_output(

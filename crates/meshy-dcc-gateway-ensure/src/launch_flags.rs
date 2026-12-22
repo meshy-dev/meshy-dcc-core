@@ -83,15 +83,22 @@ impl LaunchFlags {
         self
     }
 
-    /// Whether a gateway started with `args` has each of these flags set to the
-    /// same value. Off has to be set as well: left out, the next restart would
-    /// not know that it was chosen.
+    /// Whether a gateway started with `args` and the environment `env` has each
+    /// of these flags set to the same value. Off has to be set as well: left
+    /// out, the next restart would not know that it was chosen.
     /// Persistence is left out: it is compared through the idle timeout.
-    pub(crate) fn match_args(&self, args: &[String]) -> bool {
+    pub(crate) fn match_service(
+        &self,
+        args: &[String],
+        env: impl Fn(&str) -> Option<String>,
+    ) -> bool {
+        let from_args = Self::parse(&args.join(" "));
+        let from_env = FLAGS.map(|(flag, var)| (flag, env(var).and_then(|v| boolish(&v))));
+        let service = from_args.or(Self::new(from_env));
         self.0
             .iter()
             .filter(|(flag, _)| *flag != GATEWAY_PERSIST)
-            .all(|(flag, on)| args.contains(&render(flag, *on)))
+            .all(|set| service.0.contains(set))
     }
 }
 
@@ -135,10 +142,16 @@ mod tests {
     fn a_command_matches_only_with_the_same_flags_set() {
         let command = ["gateway".to_string(), GATEWAY_PERSIST.to_string()];
         let set = |on| LaunchFlags::new([(NO_ADMIN, Some(on))]);
-        assert!(LaunchFlags::default().match_args(&command));
-        assert!(!set(true).match_args(&command));
-        assert!(!set(false).match_args(&command));
-        assert!(set(true).match_args(&[NO_ADMIN.to_string()]));
+        let unset = |_: &str| None;
+        assert!(LaunchFlags::default().match_service(&command, unset));
+        assert!(!set(true).match_service(&command, unset));
+        assert!(!set(false).match_service(&command, unset));
+        assert!(set(true).match_service(&[NO_ADMIN.to_string()], unset));
+        // The service's own environment sets it too; its command wins.
+        let env = |name: &str| (name == "MESHY_DCC_NO_ADMIN").then(|| "1".to_string());
+        assert!(set(true).match_service(&command, env));
+        assert!(!set(false).match_service(&command, env));
+        assert!(set(false).match_service(&[format!("{NO_ADMIN}=false")], env));
     }
 
     #[test]

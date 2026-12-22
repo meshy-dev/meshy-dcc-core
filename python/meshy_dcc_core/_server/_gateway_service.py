@@ -8,6 +8,7 @@ after a crash. The Rust launchers follow the same rules
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -20,6 +21,7 @@ from meshy_dcc_core.constants import ENV_DISCOVER_MDNS
 from meshy_dcc_core.constants import ENV_GATEWAY_REMOTE_PORT
 from meshy_dcc_core.constants import ENV_NO_ADMIN
 from meshy_dcc_core.constants import ENV_SEMANTIC_SEARCH_ENABLED
+from meshy_dcc_core.constants import ENV_SETTINGS_FILE
 from meshy_dcc_core.constants import ENV_TELEMETRY
 from meshy_dcc_core.constants import SERVICE_BLIND_ENV
 
@@ -99,6 +101,24 @@ class LaunchdService:
                 return value
         return None
 
+    def environment(self) -> dict[str, str]:
+        """Return the variables launchd starts the job with next.
+
+        They are ``NAME => value`` lines in the sections for the inherited, the
+        default and the job's own environment, where a later section wins.
+        """
+        variables: dict[str, str] = {}
+        in_environment = False
+        for line in map(str.strip, (_launchctl("print", self._target) or "").splitlines()):
+            name, separator, value = line.partition(" => ")
+            if line.endswith(" = {"):
+                in_environment = line == "environment = {" or line.endswith(" environment = {")
+            elif line == "}":
+                in_environment = False
+            elif separator and in_environment:
+                variables[name] = value
+        return variables
+
     def pid(self) -> int | None:
         """Return the process launchd runs for the service now."""
         value = self.field("pid")
@@ -114,8 +134,8 @@ def start_registered_service(cmd: list[str], env: dict[str, str], registry_path:
 
     Returns ``None``, so the caller launches it, when there is no such service,
     launchd has not loaded it, or it would run something else: another program
-    or registry, a network listener, an idle timeout, different options or
-    without a setting of *env*.
+    or registry, a network listener, an idle timeout, different options,
+    without a setting of *env* or with telemetry *env* turns off.
     """
     if sys.platform != "darwin":
         return None
@@ -129,18 +149,6 @@ def start_registered_service(cmd: list[str], env: dict[str, str], registry_path:
         return None
     if (env.get(ENV_GATEWAY_REMOTE_PORT) or "0").strip() not in ("", "0"):
         return None
-    for variable, flag in _OPTIONS.items():
-        value = (env.get(variable) or "").strip().lower()
-        # Off has to be set as well, or the next restart does not know of it.
-        wanted = flag if value in ("1", "true", "t", "yes", "y", "on") else f"{flag}=false"
-        if value and wanted not in service:
-            return None
-    # Telemetry is off in CI and when a variable opts out; the service would send it.
-    no_telemetry = not _is_on(env.get(ENV_TELEMETRY, "1")) or any(
-        _is_on(env.get(name, "")) for name in ("DO_NOT_TRACK", *_CI_VARS)
-    )
-    if no_telemetry or any(env.get(name) for name in SERVICE_BLIND_ENV):
-        return None
     home_registry = Path.home() / ".meshy-dcc" / "registry"
     if not _same_path(cmd[0], service[0]) or not _same_path(registry_path, home_registry):
         return None
@@ -149,7 +157,49 @@ def start_registered_service(cmd: list[str], env: dict[str, str], registry_path:
     loaded_from = launchd.field("path")
     if loaded_from is None or not _same_path(loaded_from, _launch_agent_path()):
         return None
-    return launchd if launchd.start() else None
+    return launchd if _does_as_asked(service, launchd.environment(), env) and launchd.start() else None
+
+
+def _does_as_asked(service: list[str], service_env: dict[str, str], env: dict[str, str]) -> bool:
+    """Whether the service has the settings of *env* and sends no telemetry *env* turns off."""
+    for variable, flag in _OPTIONS.items():
+        # Off has to be set as well, or the next restart does not know of it.
+        wanted = _switch(env.get(variable))
+        has = _switch(service_env.get(variable))
+        if flag in service or f"{flag}=false" in service:
+            has = flag in service
+        if wanted is not None and wanted != has:
+            return False
+    if any(env.get(name) and env[name] != service_env.get(name) for name in SERVICE_BLIND_ENV):
+        return False
+    return not _turns_telemetry_off(env) or _turns_telemetry_off(service_env) or _saved_telemetry_off(env, service_env)
+
+
+def _turns_telemetry_off(env: dict[str, str]) -> bool:
+    """Whether a variable of *env* opts out, or it is a CI environment."""
+    return not _is_on(env.get(ENV_TELEMETRY, "1")) or any(
+        _is_on(env.get(name, "")) for name in ("DO_NOT_TRACK", *_CI_VARS)
+    )
+
+
+def _saved_telemetry_off(env: dict[str, str], service_env: dict[str, str]) -> bool:
+    """Whether the saved setting the service reads is off; unreadable counts as on."""
+    path = env.get(ENV_SETTINGS_FILE) or ""
+    if path != (service_env.get(ENV_SETTINGS_FILE) or ""):
+        return False
+    try:
+        saved = Path(path) if path else Path.home() / ".meshy-dcc" / "settings.json"
+        return json.loads(saved.read_text(encoding="utf-8")).get("telemetry") is False
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _switch(value: str | None) -> bool | None:
+    """Return the on/off *value* of a gateway option; ``None`` when it is neither."""
+    value = (value or "").strip().lower()
+    if value in ("1", "true", "t", "yes", "y", "on"):
+        return True
+    return False if value in ("0", "false", "f", "no", "n", "off") else None
 
 
 def _is_on(value: str) -> bool:
