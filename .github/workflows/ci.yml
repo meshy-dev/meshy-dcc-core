@@ -437,6 +437,10 @@ jobs:
             target
           key: cargo-clippy-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: cargo-clippy-${{ runner.os }}-
+      - name: Libraries Qt needs
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1
       - name: Test dependencies from uv.lock
         run: |
           uv export --locked --extra test --no-emit-project --no-hashes --python 3.12 -o "$RUNNER_TEMP/test-requirements.txt"
