@@ -92,6 +92,10 @@ impl Service {
                 command.env_remove(name);
             }
         }
+        // CI turns telemetry off, which keeps the gateway out of launchd.
+        for name in meshy_dcc_updater::telemetry::CI_VARS {
+            command.env_remove(name);
+        }
         command
             .args(["--output", "json", "--non-interactive", "--base-url"])
             .arg(format!("http://127.0.0.1:{port}"))

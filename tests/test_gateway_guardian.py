@@ -1267,6 +1267,7 @@ class _Launchd:
             "MESHY_DCC_GATEWAY_REMOTE_PORT",
             *gws._OPTIONS,
             *gws.SERVICE_BLIND_ENV,
+            *gws._CI_VARS,
             "DO_NOT_TRACK",
             "MESHY_DCC_TELEMETRY",
         ):
@@ -1311,7 +1312,17 @@ def test_a_registered_service_is_started_by_launchd(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "case", ["not_loaded", "other_home", "other_registry", "other_option", "option_off", "other_database", "opted_out"]
+    "case",
+    [
+        "not_loaded",
+        "other_home",
+        "other_registry",
+        "other_option",
+        "option_off",
+        "other_database",
+        "opted_out",
+        "in_ci",
+    ],
 )
 def test_a_service_launchd_cannot_start_as_asked_still_keeps_the_gateway(tmp_path, monkeypatch, case):
     launchd = _Launchd(
@@ -1322,8 +1333,8 @@ def test_a_service_launchd_cannot_start_as_asked_still_keeps_the_gateway(tmp_pat
     )
     if case in ("other_option", "option_off"):
         monkeypatch.setenv("MESHY_DCC_NO_ADMIN", "1" if case == "other_option" else "0")
-    if case == "opted_out":
-        monkeypatch.setenv("DO_NOT_TRACK", "1")
+    if case in ("opted_out", "in_ci"):
+        monkeypatch.setenv("DO_NOT_TRACK" if case == "opted_out" else "CI", "1")
     if case == "other_database":
         monkeypatch.setenv("MESHY_DCC_GATEWAY_ADMIN_DB", str(tmp_path / "admin.db"))
     registry = tmp_path / "elsewhere" if case == "other_registry" else None
@@ -1343,9 +1354,15 @@ def test_a_registered_service_leaves_other_ports_and_chosen_timeouts_alone(tmp_p
 
 
 def test_the_launchers_agree_on_what_the_service_cannot_see():
-    source = Path(__file__).parent.parent / "crates/meshy-dcc-gateway-ensure/src/registered_service.rs"
-    listed = source.read_text(encoding="utf-8").split("const SERVICE_BLIND_ENV")[1].split("];")[0]
-    assert re.findall(r'"(\w+)"', listed) == list(gws.SERVICE_BLIND_ENV)
+    crates = Path(__file__).parent.parent / "crates"
+
+    def listed(source, name):
+        block = (crates / source).read_text(encoding="utf-8").split(f"const {name}")[1].split("];")[0]
+        return tuple(re.findall(r'"(\w+)"', block))
+
+    service = "meshy-dcc-gateway-ensure/src/registered_service.rs"
+    assert listed(service, "SERVICE_BLIND_ENV") == gws.SERVICE_BLIND_ENV
+    assert listed("meshy-dcc-updater/src/telemetry.rs", "CI_VARS") == gws._CI_VARS
 
 
 def test_launchd_is_asked_again_while_the_old_process_exits(monkeypatch):

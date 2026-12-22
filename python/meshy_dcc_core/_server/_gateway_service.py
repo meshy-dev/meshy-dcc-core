@@ -32,6 +32,22 @@ _OPTIONS = {
     ENV_SEMANTIC_SEARCH_ENABLED: "--semantic-search-enabled",
 }
 
+# CI_VARS in crates/meshy-dcc-updater/src/telemetry.rs.
+_CI_VARS = (
+    "CI",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
+    "BUILDKITE",
+    "CIRCLECI",
+    "TRAVIS",
+    "JENKINS_URL",
+    "TEAMCITY_VERSION",
+    "TF_BUILD",
+    "BITBUCKET_BUILD_NUMBER",
+    "CODEBUILD_BUILD_ID",
+    "DRONE",
+)
+
 
 def _launch_agent_path() -> Path:
     return Path.home() / "Library" / "LaunchAgents" / _MACOS_LAUNCH_AGENT_PLIST
@@ -119,9 +135,11 @@ def start_registered_service(cmd: list[str], env: dict[str, str], registry_path:
         wanted = flag if value in ("1", "true", "t", "yes", "y", "on") else f"{flag}=false"
         if value and wanted not in service:
             return None
-    # A telemetry variable counts only when it opts out.
-    opted_out = _is_on(env.get("DO_NOT_TRACK", "")) or not _is_on(env.get(ENV_TELEMETRY, "1"))
-    if opted_out or any(env.get(name) for name in SERVICE_BLIND_ENV):
+    # Telemetry is off in CI and when a variable opts out; the service would send it.
+    no_telemetry = not _is_on(env.get(ENV_TELEMETRY, "1")) or any(
+        _is_on(env.get(name, "")) for name in ("DO_NOT_TRACK", *_CI_VARS)
+    )
+    if no_telemetry or any(env.get(name) for name in SERVICE_BLIND_ENV):
         return None
     home_registry = Path.home() / ".meshy-dcc" / "registry"
     if not _same_path(cmd[0], service[0]) or not _same_path(registry_path, home_registry):

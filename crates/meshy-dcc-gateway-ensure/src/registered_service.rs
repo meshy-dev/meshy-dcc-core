@@ -45,20 +45,12 @@ const SERVICE_BLIND_ENV: [&str; 19] = [
 ];
 
 /// Whether this environment changes the gateway in a way the service would not
-/// see: one of the settings above, or a telemetry opt-out. The opt-outs count
-/// only when they are one, read as `meshy_dcc_updater::telemetry` reads them.
+/// see: one of the settings above, or telemetry it turns off.
 fn sets_what_the_service_cannot_see(env: impl Fn(&str) -> Option<String>) -> bool {
-    let on = |value: &str| {
-        !matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "" | "0" | "false" | "no" | "off"
-        )
-    };
     SERVICE_BLIND_ENV
         .iter()
         .any(|name| env(name).is_some_and(|value| !value.is_empty()))
-        || env("DO_NOT_TRACK").is_some_and(|value| on(&value))
-        || env("MESHY_DCC_TELEMETRY").is_some_and(|value| !on(&value))
+        || meshy_dcc_updater::telemetry::disabled_reason_from(env, true, false).is_some()
 }
 
 /// The registered service: what it runs, and on macOS the plist saying so.
@@ -336,7 +328,7 @@ mod tests {
     }
 
     #[test]
-    fn a_telemetry_variable_counts_only_as_an_opt_out() {
+    fn the_environment_counts_when_it_turns_telemetry_off() {
         let sees = |name: &str, value: &str| {
             sets_what_the_service_cannot_see(|asked| (asked == name).then(|| value.to_string()))
         };
@@ -344,6 +336,7 @@ mod tests {
         assert!(!sees("DO_NOT_TRACK", "0"));
         assert!(sees("MESHY_DCC_TELEMETRY", "0"));
         assert!(!sees("MESHY_DCC_TELEMETRY", "1"));
+        assert!(sees("CI", "true"));
         assert!(sees("MESHY_DCC_GATEWAY_ADMIN_DB", "/tmp/a.db"));
     }
 
