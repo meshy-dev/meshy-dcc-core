@@ -18,7 +18,7 @@ fn stamp(path: &Path) -> Option<(u64, SystemTime)> {
     (meta.is_file() && meta.len() <= MAX_BYTES).then_some((meta.len(), meta.modified().ok()?))
 }
 
-fn snapshot(folder: &Path) -> Option<tempfile::TempDir> {
+fn snapshot(folder: &Path, scratch: &Path) -> Option<()> {
     let db = folder.join("hub.db");
     let wal = folder.join("hub.db-wal");
     let main = stamp(&db)?;
@@ -26,17 +26,9 @@ fn snapshot(folder: &Path) -> Option<tempfile::TempDir> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         _ => Some(stamp(&wal)?),
     };
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("meshy-hub-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o700));
-    }
-    let scratch = builder.tempdir().ok()?;
     for (source, (size, _)) in [(&db, main)].into_iter().chain(log.map(|v| (&wal, v))) {
         let mut input = fs::File::open(source).ok()?.take(size + 1);
-        let mut output = fs::File::create_new(scratch.path().join(source.file_name()?)).ok()?;
+        let mut output = fs::File::create_new(scratch.join(source.file_name()?)).ok()?;
         if io::copy(&mut input, &mut output).ok()? != size {
             return None;
         }
@@ -45,7 +37,7 @@ fn snapshot(folder: &Path) -> Option<tempfile::TempDir> {
     if stamp(&db)? != main || stamp(&wal) != log {
         return None;
     }
-    Some(scratch)
+    Some(())
 }
 
 #[derive(Deserialize)]
@@ -56,14 +48,11 @@ struct Details {
     last_modified: Option<u64>,
 }
 
-pub(super) fn projects(folder: &Path) -> Option<Projects> {
+pub(super) fn projects(folder: &Path, scratch: &Path) -> Option<Projects> {
     let deadline = Instant::now() + Duration::from_secs(2);
-    let scratch = snapshot(folder)?;
-    let db = Connection::open_with_flags(
-        scratch.path().join("hub.db"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .ok()?;
+    snapshot(folder, scratch)?;
+    let db = Connection::open_with_flags(scratch.join("hub.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .ok()?;
     db.busy_timeout(Duration::ZERO).ok()?;
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;")
         .ok()?;

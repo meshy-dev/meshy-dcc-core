@@ -157,7 +157,16 @@ pub async fn handle_connector_projects(
     };
     let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let projects = connectors::projects::discover(&dcc_type);
+        let projects = connectors::projects::discover(&dcc_type, || {
+            let mut builder = tempfile::Builder::new();
+            builder.prefix("meshy-hub-");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o700));
+            }
+            builder.tempdir()
+        });
         Json(json!({"dcc_type": dcc_type, "projects": projects}))
     });
     match tokio::time::timeout(Duration::from_secs(5), task).await {

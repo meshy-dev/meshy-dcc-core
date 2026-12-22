@@ -12,7 +12,7 @@ description = "Multi-Meshy DCC gateway: aggregation, routing, capability index, 
 # Keep path overrides where this crate intentionally disables dependency defaults;
 # Cargo does not allow an inherited workspace dependency to override that setting.
 meshy-dcc-lifecycle = { path = "../meshy-dcc-lifecycle", default-features = false }
-meshy-dcc-ops = { workspace = true, optional = true, features = ["unity-hub-db"] }
+meshy-dcc-ops = { workspace = true, optional = true, features = ["rusqlite"] }
 meshy-dcc-paths.workspace = true
 # Internal
 meshy-dcc-attestation = { workspace = true, optional = true }

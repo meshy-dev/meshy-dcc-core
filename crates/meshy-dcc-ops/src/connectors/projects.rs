@@ -11,7 +11,6 @@ use serde_json::Value;
 
 use super::receipt::{self, InstallReceipt};
 
-#[cfg(feature = "unity-hub-db")]
 mod hub_db;
 #[cfg(test)]
 mod tests;
@@ -38,7 +37,11 @@ const EDITOR: &str = "WindowsEditor";
 #[cfg(not(windows))]
 const EDITOR: &str = "MacEditor";
 
-pub fn discover(dcc_type: &str) -> Vec<Project> {
+/// The caller provides a private scratch directory on demand and owns its cleanup.
+pub fn discover<T: AsRef<Path>>(
+    dcc_type: &str,
+    tempdir: impl FnOnce() -> std::io::Result<T>,
+) -> Vec<Project> {
     let config = dirs::config_dir();
     let unreal = if cfg!(windows) {
         vec![dirs::data_local_dir().map(|p| p.join("UnrealEngine"))]
@@ -53,7 +56,7 @@ pub fn discover(dcc_type: &str) -> Vec<Project> {
         unreal: unreal.into_iter().flatten().collect(),
         documents: dirs::document_dir(),
     };
-    collect(dcc_type, &locations, receipt::list())
+    collect_in(dcc_type, &locations, receipt::list(), tempdir)
 }
 
 fn windows_key(path: &str) -> String {
@@ -157,10 +160,26 @@ fn add<'a>(
     Some(row)
 }
 
-fn collect(dcc_type: &str, locations: &Locations, receipts: Vec<InstallReceipt>) -> Vec<Project> {
+fn collect_in<T: AsRef<Path>>(
+    dcc_type: &str,
+    locations: &Locations,
+    receipts: Vec<InstallReceipt>,
+    tempdir: impl FnOnce() -> std::io::Result<T>,
+) -> Vec<Project> {
     let mut rows = Projects::new();
     match (dcc_type, &locations.config) {
-        ("unity", Some(base)) => unity(&mut rows, base),
+        ("unity", Some(base)) => {
+            let folder = base.join("UnityHub");
+            // Even an empty Hub 4 list supersedes the legacy cache.
+            if let Some(current) = tempdir()
+                .ok()
+                .and_then(|scratch| hub_db::projects(&folder, scratch.as_ref()))
+            {
+                rows = current;
+            } else {
+                unity_json(&mut rows, &folder);
+            }
+        }
         ("godot", Some(base)) => godot(&mut rows, base),
         ("unreal", _) => unreal(&mut rows, locations),
         _ => {}
@@ -182,14 +201,7 @@ fn collect(dcc_type: &str, locations: &Locations, receipts: Vec<InstallReceipt>)
     rows
 }
 
-fn unity(rows: &mut Projects, base: &Path) {
-    let folder = base.join("UnityHub");
-    #[cfg(feature = "unity-hub-db")]
-    if let Some(current) = hub_db::projects(&folder) {
-        // Even an empty Hub 4 list supersedes the legacy cache.
-        rows.extend(current);
-        return;
-    }
+fn unity_json(rows: &mut Projects, folder: &Path) {
     let Some(hub) =
         read(&folder.join("projects-v1.json")).and_then(|s| serde_json::from_str::<Value>(&s).ok())
     else {

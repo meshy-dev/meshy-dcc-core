@@ -6,6 +6,10 @@ fn write(file: PathBuf, text: &str) {
     fs::write(file, text).unwrap();
 }
 
+fn collect(dcc_type: &str, locations: &Locations, receipts: Vec<InstallReceipt>) -> Vec<Project> {
+    collect_in(dcc_type, locations, receipts, tempfile::tempdir)
+}
+
 fn fixture() -> (TempDir, PathBuf, Locations) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -182,7 +186,6 @@ fn skips_symlinks_in_configs_project_ancestors_and_markers() {
     assert!(collect("godot", &locations, vec![]).is_empty());
 }
 
-#[cfg(feature = "unity-hub-db")]
 mod hub_db {
     use super::*;
     use rusqlite::Connection;
