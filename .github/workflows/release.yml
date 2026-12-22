@@ -214,7 +214,7 @@ jobs:
         with:
           path: artifacts
 
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           aws-region: us-west-2
           role-to-assume: arn:aws:iam::133081291590:role/meshy-dcc-github-deploy
@@ -386,7 +386,7 @@ jobs:
         with:
           path: artifacts
 
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           aws-region: us-west-2
           role-to-assume: arn:aws:iam::133081291590:role/meshy-dcc-github-deploy
@@ -456,7 +456,7 @@ jobs:
           json.dump({"catalog": catalog, "attestation": bundle}, open("catalog/install-catalog.json", "w", encoding="utf-8"))
           PY
 
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           aws-region: us-west-2
           role-to-assume: arn:aws:iam::133081291590:role/meshy-dcc-github-deploy
