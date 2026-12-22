@@ -247,6 +247,16 @@ pub fn user_registry_dir() -> Result<PathBuf, FilesystemError> {
     registry_dir_under(data_dir_override(), user_home())
 }
 
+/// [`user_registry_dir`] ignoring the environment, which is what a gateway the
+/// OS starts at sign-in uses: `~/.meshy-dcc/registry`.
+///
+/// # Errors
+/// [`FilesystemError::RegistryDirUnresolved`] when the home is relative or
+/// cannot be found.
+pub fn home_registry_dir() -> Result<PathBuf, FilesystemError> {
+    registry_dir_under(None, user_home())
+}
+
 /// The temp-dir registry used before [`user_registry_dir`]. Connectors built
 /// on older releases still register there when started outside
 /// `meshy-dcc start-instance`.
@@ -428,7 +438,9 @@ fn under_user_home(dir: &Path, home: Option<&Path>) -> bool {
     home.is_some_and(|home| comparable_path(dir).starts_with(comparable_path(home)))
 }
 
-fn user_home() -> Option<PathBuf> {
+/// The user's home, from the environment first.
+#[must_use]
+pub fn user_home() -> Option<PathBuf> {
     let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     env_dir(name).or_else(dirs::home_dir)
 }

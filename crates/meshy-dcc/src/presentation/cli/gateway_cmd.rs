@@ -194,6 +194,7 @@ pub(crate) async fn run_gateway_cmd(
                 gateway_bin: request.gateway_bin,
                 wait_timeout_secs: request.wait_timeout_secs,
                 allow_staged_restart: true,
+                launch_flags: Default::default(),
                 pidfile: None,
             };
             let result = gateway_ensure::ensure_gateway_running(&args).await?;

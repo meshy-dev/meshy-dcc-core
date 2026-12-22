@@ -13,9 +13,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use meshy_dcc_gateway_ensure as ensure;
+use meshy_dcc_gateway_ensure::launch_flags::LaunchFlags;
+use meshy_dcc_gateway_ensure::port_use::{PortState, PortUse, inspect_port};
+use meshy_dcc_gateway_ensure::registered_service::start_registered_service;
 use serde::Serialize;
 
 use super::gateway_discovery;
+use crate::domain::refusal::{Refusal, RefusalKind};
 
 mod server_update;
 pub use server_update::pending_server_update_notice;
@@ -49,6 +53,8 @@ pub struct EnsureGatewayArgs {
     pub gateway_bin: Option<PathBuf>,
     pub wait_timeout_secs: u64,
     pub allow_staged_restart: bool,
+    /// On/off options the gateway being replaced was started with.
+    pub launch_flags: LaunchFlags,
     /// Optional path for the PID file written after a successful start.
     pub pidfile: Option<PathBuf>,
 }
@@ -83,20 +89,27 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
     let started = Instant::now();
     match ensure::acquire_launch_lock(&lock_path) {
         Ok(_lock) => {
+            let mut launch_flags = args.launch_flags.clone();
             // Double-check after acquiring the lock (race protection).
-            if ensure::gateway_health_ok(&args.host, args.port).await
-                && !server_update::restart_left_behind_gateway(args, replacement_executable).await?
-            {
-                server_update::note_previous_registry_gateway(args, replacement_executable);
-                return Ok(ensure_result(
-                    args,
-                    true,
-                    ensure::read_pid_from_pidfile(args.pidfile.as_deref()),
-                    args.gateway_bin.clone(),
-                ));
+            if ensure::gateway_health_ok(&args.host, args.port).await {
+                let running = super::gateway_ctrl::recorded_launch_flags(args);
+                if !server_update::restart_left_behind_gateway(args, replacement_executable).await?
+                {
+                    server_update::note_previous_registry_gateway(args, replacement_executable);
+                    return Ok(ensure_result(
+                        args,
+                        true,
+                        ensure::read_pid_from_pidfile(args.pidfile.as_deref()),
+                        args.gateway_bin.clone(),
+                    ));
+                }
+                launch_flags = launch_flags.or(running);
             }
 
             let exe = replacement?;
+            if let Some(refusal) = port_taken(&args.host, args.port).await {
+                return Err(refusal);
+            }
             // A status command (`list`, `health`) starts the gateway as it is:
             // the CLI and the server move to a staged release together, with
             // the next command that acts.
@@ -106,7 +119,7 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
             } else {
                 false
             };
-            let cmd_args = ensure::gateway_command_args(
+            let mut cmd_args = ensure::gateway_command_args(
                 &args.host,
                 args.port,
                 args.name.as_deref(),
@@ -114,6 +127,7 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
                 args.remote_port,
                 args.gateway_idle_timeout_secs,
             );
+            cmd_args.extend(launch_flags.args());
             let mut context = ensure::GatewayLaunchContext::gateway(
                 &args.host,
                 args.port,
@@ -128,39 +142,73 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
             if applied_server_update {
                 spawn_env.push(("MESHY_DCC_UPDATE_JUST_APPLIED", "1"));
             }
-            let launch = ensure::spawn_detached_gateway_with_env(
-                &exe.path,
-                &cmd_args,
-                &args.registry_dir,
-                context,
-                &spawn_env,
-            )?;
+            // The service would apply a staged release that this command leaves
+            // in place, so then the gateway is launched here.
+            let leaves_stage = leave_env.is_some()
+                && exe
+                    .update_binary
+                    .is_some_and(|name| meshy_dcc_updater::staged_update_pending(name, &exe.path));
+            let service = (!leaves_stage)
+                .then(|| {
+                    start_registered_service(
+                        &exe.path,
+                        &args.registry_dir,
+                        &context,
+                        &launch_flags.clone().or(LaunchFlags::from_env()),
+                    )
+                })
+                .flatten();
+            let launch = match service {
+                Some(_) => None,
+                None => Some(ensure::spawn_detached_gateway_with_env(
+                    &exe.path,
+                    &cmd_args,
+                    &args.registry_dir,
+                    context,
+                    &spawn_env,
+                )?),
+            };
 
-            ensure::wait_gateway_ready_with_diagnostics(
+            let ready = ensure::wait_gateway_ready_with_diagnostics(
                 &args.host,
                 args.port,
                 Duration::from_secs(ensure::resolve_ensure_timeout_secs(args.wait_timeout_secs)),
                 ensure::GatewayReadyDiagnostics {
                     registry_dir: Some(&args.registry_dir),
                     launch_lock: Some(&lock_path),
-                    launch: Some(&launch),
+                    launch: launch.as_ref(),
                     started: Some(started),
                     gateway_idle_timeout_secs: Some(args.gateway_idle_timeout_secs),
                     remote_host: Some(&args.remote_host),
                     remote_port: Some(args.remote_port),
+                    service: service.as_ref(),
                 },
             )
-            .await?;
+            .await;
+            if let Err(error) = ready {
+                return Err(start_failure(&args.host, args.port, &error).await);
+            }
 
             // Release lock after gateway is confirmed ready.
             drop(_lock);
 
-            // Write PID file so stop/status commands can find the process.
-            if let Some(ref pidfile) = args.pidfile {
-                ensure::write_pidfile(pidfile, launch.pid)?;
-            }
+            // Write PID file so stop/status commands can find the process. The
+            // service gets a new PID whenever the OS restarts it, so its
+            // registry row is what names it.
+            let pid = match &launch {
+                Some(launch) => {
+                    if let Some(ref pidfile) = args.pidfile {
+                        ensure::write_pidfile(pidfile, launch.pid)?;
+                    }
+                    Some(launch.pid)
+                }
+                None => {
+                    ensure::remove_pidfile(args.pidfile.as_deref());
+                    service.and_then(|service| service.pid())
+                }
+            };
 
-            Ok(ensure_result(args, false, Some(launch.pid), Some(exe.path)))
+            Ok(ensure_result(args, false, pid, Some(exe.path)))
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             // Another process holds the launch lock — wait for its winner to
@@ -168,7 +216,7 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
             // Python `_wait_gateway_ready` on lock-loser path).
             let timeout =
                 Duration::from_secs(ensure::resolve_ensure_timeout_secs(args.wait_timeout_secs));
-            ensure::wait_gateway_ready_with_diagnostics(
+            let ready = ensure::wait_gateway_ready_with_diagnostics(
                 &args.host,
                 args.port,
                 timeout,
@@ -180,9 +228,13 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
                     gateway_idle_timeout_secs: Some(args.gateway_idle_timeout_secs),
                     remote_host: Some(&args.remote_host),
                     remote_port: Some(args.remote_port),
+                    service: None,
                 },
             )
-            .await?;
+            .await;
+            if let Err(error) = ready {
+                return Err(start_failure(&args.host, args.port, &error).await);
+            }
             Ok(ensure_result(
                 args,
                 true,
@@ -194,6 +246,52 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
             Err(err).with_context(|| format!("creating launch lock {}", lock_path.display()))?
         }
     }
+}
+
+/// The refusal when another program holds the port, so nobody waits for a
+/// gateway that cannot get it. Looks twice: an app that serves the gateway
+/// itself may accept connections a moment before it answers.
+async fn port_taken(host: &str, port: u16) -> Option<anyhow::Error> {
+    // Windows takes seconds to refuse a connection to a free port.
+    if ensure::listener_pids_on_port(port).is_empty() {
+        return None;
+    }
+    for wait in [Duration::from_secs(1), Duration::ZERO] {
+        let found = inspect_port(host, port).await;
+        if found.state != PortState::OtherProgram {
+            return None;
+        }
+        if wait.is_zero() {
+            return Some(not_started(port, found, None));
+        }
+        tokio::time::sleep(wait).await;
+    }
+    None
+}
+
+/// The error for a gateway that did not come up.
+async fn start_failure(host: &str, port: u16, error: &anyhow::Error) -> anyhow::Error {
+    not_started(port, inspect_port(host, port).await, Some(error))
+}
+
+/// What a person can act on is the message; the wait's own account of what
+/// happened goes in `details`.
+fn not_started(port: u16, found: PortUse, error: Option<&anyhow::Error>) -> anyhow::Error {
+    let (reason, message) = match (found.state, found.message) {
+        (PortState::OtherProgram, Some(message)) => ("port_in_use", message),
+        (PortState::MeshyDccNotResponding, Some(message)) => ("gateway_not_responding", message),
+        _ => (
+            "gateway_not_started",
+            "The Meshy DCC service did not start. Run `meshy-dcc doctor` to see why.".to_string(),
+        ),
+    };
+    Refusal::new(RefusalKind::Unavailable, reason, message)
+        .with_details(serde_json::json!({
+            "port": port,
+            "holders": found.holders,
+            "diagnostics": error.map(|error| format!("{error:#}")),
+        }))
+        .into()
 }
 
 fn ensure_result(
@@ -272,6 +370,31 @@ pub use ensure::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The launcher shows the message alone, so it has to say which it was.
+    #[test]
+    fn a_failed_start_says_whether_the_port_is_taken() {
+        let refusal = |state, message: Option<&str>| {
+            let found = PortUse {
+                state,
+                holders: Vec::new(),
+                message: message.map(str::to_owned),
+            };
+            not_started(19765, found, Some(&anyhow::anyhow!("timed out")))
+                .downcast::<Refusal>()
+                .unwrap()
+        };
+        let taken = refusal(PortState::OtherProgram, Some("Port 19765 is in use"));
+        assert_eq!(taken.reason, "port_in_use");
+        assert_eq!(taken.message, "Port 19765 is in use");
+        let absent = refusal(PortState::Free, None);
+        assert_eq!(absent.reason, "gateway_not_started");
+        assert!(
+            absent.message.contains("did not start"),
+            "{}",
+            absent.message
+        );
+    }
 
     #[test]
     fn test_gateway_command_args_minimal() {

@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
+use meshy_dcc_gateway_ensure::launch_flags::{LAUNCH_FLAGS_METADATA, LaunchFlags};
+use meshy_dcc_gateway_ensure::registered_service::{default_idle_timeout, registered_service};
 use meshy_dcc_lifecycle::application::local_instance::transition_snapshot;
 use meshy_dcc_transport::discovery::file_registry::{FileRegistry, RegistrySnapshot};
 use meshy_dcc_transport::discovery::types::{GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry};
@@ -34,6 +36,8 @@ pub struct GatewayStartOpts {
     pub gateway_idle_timeout_secs: u64,
     pub gateway_bin: Option<PathBuf>,
     pub wait_timeout_secs: u64,
+    /// On/off options of the gateway a restart replaces.
+    pub launch_flags: LaunchFlags,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -103,6 +107,7 @@ pub async fn gateway_start(args: &GatewayCtrlArgs) -> anyhow::Result<gateway_ens
         gateway_bin: start.gateway_bin.clone(),
         wait_timeout_secs: start.wait_timeout_secs,
         allow_staged_restart: true,
+        launch_flags: start.launch_flags.clone(),
         pidfile: Some(args.pidfile.clone()),
     };
     gateway_ensure::ensure_gateway_running(&ensure_args).await
@@ -185,6 +190,30 @@ fn sentinel_holds_in(args: &GatewayCtrlArgs, transition: Option<&Path>, pid: u32
                 && gateway_sentinel_targets(&entry, &args.host, args.port)
                 && gateway_sentinel_pid(&entry) == Some(pid)
         })
+}
+
+/// The on/off options the gateway at `args`' endpoint was started with, as its
+/// registry row records them.
+pub(crate) fn recorded_launch_flags(args: &gateway_ensure::EnsureGatewayArgs) -> LaunchFlags {
+    recorded_flags(&args.registry_dir, &args.host, args.port)
+}
+
+fn recorded_flags(registry_dir: &Path, host: &str, port: u16) -> LaunchFlags {
+    FileRegistry::read_snapshot(registry_dir)
+        .ok()
+        .into_iter()
+        .flat_map(|snapshot| snapshot.live)
+        .filter(|entry| {
+            entry.dcc_type == GATEWAY_SENTINEL_DCC_TYPE
+                && gateway_sentinel_targets(entry, host, port)
+                && entry.metadata.get("gateway_role").map(String::as_str) != Some("challenger")
+        })
+        .find_map(|entry| {
+            Some(LaunchFlags::parse(
+                entry.metadata.get(LAUNCH_FLAGS_METADATA)?,
+            ))
+        })
+        .unwrap_or_default()
 }
 
 fn prune_stopped_gateway_registry(args: &GatewayCtrlArgs) -> anyhow::Result<usize> {
@@ -376,8 +405,14 @@ pub async fn run_gateway_daemon(request: GatewayDaemonRequest) -> anyhow::Result
                 crate::application::gateway_discovery::resolve_gateway_bin(configured_bin).await?;
             #[cfg(not(feature = "gateway"))]
             verify_gateway_mode(&resolved_bin).await?;
+            // Read while the old gateway still has its registry row.
+            let launch_flags = recorded_flags(&args.registry_dir, &args.host, args.port);
             if let Some(opts) = args.start_opts.as_mut() {
                 opts.gateway_bin = Some(resolved_bin);
+                opts.launch_flags = launch_flags;
+            }
+            if let Some(service) = registered_service(&args.host, args.port) {
+                service.stop_standby(resolve_gateway_pid(&args, true));
             }
             let stopped = gateway_stop(&args, stop_timeout_secs).await?;
             let started = gateway_start(&args).await?;
@@ -412,6 +447,14 @@ pub async fn ensure_local_gateway_for_endpoint(
 
     let registry_dir = gateway_ensure::default_registry_dir()?;
     let pidfile = default_pidfile(&registry_dir);
+    let gateway_idle_timeout_secs =
+        env_u64("MESHY_DCC_GATEWAY_IDLE_TIMEOUT_SECS").unwrap_or_else(|| {
+            default_idle_timeout(
+                &host,
+                port,
+                meshy_dcc_gateway_ensure::idle_timeout::CLI_AUTO_ENSURE_DEFAULT,
+            )
+        });
     let args = gateway_ensure::EnsureGatewayArgs {
         host,
         port,
@@ -421,11 +464,11 @@ pub async fn ensure_local_gateway_for_endpoint(
         remote_host: env_string("MESHY_DCC_GATEWAY_REMOTE_HOST")
             .unwrap_or_else(|| "127.0.0.1".to_string()),
         remote_port: env_u16("MESHY_DCC_GATEWAY_REMOTE_PORT").unwrap_or(0),
-        gateway_idle_timeout_secs: env_u64("MESHY_DCC_GATEWAY_IDLE_TIMEOUT_SECS")
-            .unwrap_or(meshy_dcc_gateway_ensure::idle_timeout::CLI_AUTO_ENSURE_DEFAULT),
+        gateway_idle_timeout_secs,
         gateway_bin,
         wait_timeout_secs,
         allow_staged_restart,
+        launch_flags: LaunchFlags::default(),
         pidfile: Some(pidfile),
     };
 
@@ -625,6 +668,7 @@ impl GatewayDaemonStartRequest {
             gateway_idle_timeout_secs: self.gateway_idle_timeout_secs,
             gateway_bin: self.gateway_bin,
             wait_timeout_secs: self.wait_timeout_secs,
+            launch_flags: LaunchFlags::default(),
         };
         gateway_ctrl_args(self.host, self.port, self.registry_dir, Some(start_opts))
     }
@@ -1102,7 +1146,7 @@ mod tests {
 
         let app = Router::new().route(
             "/health",
-            get(|| async { Json(serde_json::json!({"ok": true})) }),
+            get(|| async { Json(serde_json::json!({"ok": true, "service": "meshy-dcc-gateway"})) }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();

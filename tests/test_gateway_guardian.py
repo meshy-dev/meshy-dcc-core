@@ -17,6 +17,7 @@ import types
 import pytest
 
 import meshy_dcc_core._server._gateway_server_bin as gsb
+import meshy_dcc_core._server._gateway_service as gws
 import meshy_dcc_core._server.gateway_guardian as gg
 
 
@@ -41,6 +42,7 @@ def _no_installed_gateway(request, monkeypatch):
     """Keep binaries installed on the test machine out of resolution."""
     if "real_install_locations" not in request.keywords:
         monkeypatch.setattr(gsb, "_known_location_candidates", lambda registry_dir=None: [])
+        monkeypatch.setattr(gws, "_registered_command", lambda: [])
 
 
 def _wait_until(predicate, *, timeout: float = 10.0, interval: float = 0.01) -> bool:
@@ -99,7 +101,7 @@ class _Resp:
         return False
 
     def read(self):
-        return b'{"ok": true}'
+        return b'{"ok": true, "service": "meshy-dcc-gateway", "checks": [{"name": "gateway"}]}'
 
 
 class _EmptyResp(_Resp):
@@ -150,6 +152,16 @@ def test_application_ready_uses_health_only_for_explicit_legacy_404(monkeypatch)
         "http://127.0.0.1:19765/v1/readyz",
         "http://127.0.0.1:19765/health",
     ]
+
+
+@pytest.mark.parametrize("readyz_status", [200, 404])
+def test_another_program_answering_200_is_not_a_gateway(monkeypatch, readyz_status):
+    def _urlopen(url, **_kwargs):
+        return _JsonResp({"ok": True}, status=readyz_status if url.endswith("/v1/readyz") else 200)
+
+    monkeypatch.setattr(gg, "urlopen_local", _urlopen)
+
+    assert gg._is_application_ready("127.0.0.1", 19765, timeout=0.1) is False
 
 
 def test_application_ready_transport_failure_does_not_fallback_to_health(monkeypatch):
@@ -249,9 +261,7 @@ def test_resolve_server_bin_prefers_explicit_env(monkeypatch, tmp_path):
     assert gg._resolve_server_bin() == str(explicit)
 
 
-def test_resolve_server_bin_skips_client_only_cli_and_falls_back_to_server(
-    monkeypatch, tmp_path, caplog
-):
+def test_resolve_server_bin_skips_client_only_cli_and_falls_back_to_server(monkeypatch, tmp_path, caplog):
     """A client-only ``meshy-dcc`` on PATH must not shadow a working ``meshy-dcc-server``."""
     client_only = tmp_path / "meshy-dcc"
     server = tmp_path / "meshy-dcc-server"
@@ -332,9 +342,7 @@ def test_resolve_server_bin_retries_inconclusive_cli_probe(monkeypatch, tmp_path
     assert ("client-only" in caplog.text) == client_only
 
 
-def test_resolve_server_bin_invalidates_probe_cache_on_in_place_replacement(
-    monkeypatch, tmp_path
-):
+def test_resolve_server_bin_invalidates_probe_cache_on_in_place_replacement(monkeypatch, tmp_path):
     """Replacing a client-only ``meshy-dcc`` in place with a desktop build is picked up immediately."""
     cli_path = tmp_path / "meshy-dcc"
     server_path = tmp_path / "meshy-dcc-server"
@@ -1238,6 +1246,99 @@ def test_build_gateway_daemon_command_uses_adapter_idle_timeout_by_default(monke
     assert str(gg._AUTO_ENSURE_GATEWAY_IDLE_TIMEOUT_DEFAULT) in cmd
     assert "MESHY_DCC_GATEWAY_PERSIST" not in env
     assert env["MESHY_DCC_GATEWAY_IDLE_TIMEOUT_SECS"] == str(gg._AUTO_ENSURE_GATEWAY_IDLE_TIMEOUT_DEFAULT)
+
+
+class _Launchd:
+    """Stands in for ``launchctl``: runs the job when it is told to."""
+
+    def __init__(self, monkeypatch, home, *, plist_path=None, loaded=True):
+        self.program = home / "bin" / "meshy-dcc"
+        self.calls: list[str] = []
+        self.pid = None
+        self._loaded = loaded
+        self._plist_path = plist_path or home / "Library" / "LaunchAgents" / "ai.meshy.dcc.gateway.plist"
+        monkeypatch.setattr(gws.sys, "platform", "darwin")
+        monkeypatch.setattr(gws.os, "getuid", lambda: 501, raising=False)
+        monkeypatch.setattr(gws.Path, "home", classmethod(lambda _cls: home))
+        monkeypatch.setattr(gws, "_registered_command", lambda: [str(self.program), "gateway", "--gateway-persist"])
+        monkeypatch.setattr(gws, "_launchctl", self._launchctl)
+        for variable in ("MESHY_DCC_GATEWAY_IDLE_TIMEOUT_SECS", "MESHY_DCC_GATEWAY_REMOTE_PORT", *gws._OPTIONS):
+            monkeypatch.delenv(variable, raising=False)
+
+    def _launchctl(self, *args):
+        self.calls.append(args[0])
+        if not self._loaded:
+            return None
+        if args[0] == "kickstart":
+            self.pid = 4242
+            return ""
+        pid = f"\tpid = {self.pid}\n" if self.pid else ""
+        return f"job = {{\n\tpath = {self._plist_path}\n{pid}\tenvironment = {{\n\t\tpath = nope\n\t}}\n}}"
+
+
+def _ensure_with_service(monkeypatch, home, launchd, *, port=19765, registry=None):
+    launched = []
+    monkeypatch.setattr(gg, "launch_detached", lambda cmd, **_k: launched.append(cmd) or {"ok": True, "pid": 7})
+    _install_scoped_readiness_probe(monkeypatch, host="127.0.0.1", port=port, healthy_after=3)
+    result = gg.ensure_gateway_daemon(
+        gateway_host="127.0.0.1",
+        gateway_port=port,
+        registry_dir=str(registry or home / ".meshy-dcc" / "registry"),
+        dcc_type="maya",
+        timeout_secs=5.0,
+        server_bin=str(launchd.program),
+    )
+    assert result["ok"] is True
+    return result, launched
+
+
+def test_a_registered_service_is_started_by_launchd(tmp_path, monkeypatch):
+    launchd = _Launchd(monkeypatch, tmp_path)
+    result, launched = _ensure_with_service(monkeypatch, tmp_path, launchd)
+    assert launched == []
+    assert result["pid"] == 4242
+    assert "kickstart" in launchd.calls
+
+
+@pytest.mark.parametrize("case", ["not_loaded", "other_home", "other_registry", "other_option"])
+def test_a_service_launchd_cannot_start_as_asked_still_keeps_the_gateway(tmp_path, monkeypatch, case):
+    launchd = _Launchd(
+        monkeypatch,
+        tmp_path,
+        loaded=case != "not_loaded",
+        plist_path=tmp_path / "other.plist" if case == "other_home" else None,
+    )
+    if case == "other_option":
+        monkeypatch.setenv("MESHY_DCC_NO_ADMIN", "1")
+    registry = tmp_path / "elsewhere" if case == "other_registry" else None
+    _result, launched = _ensure_with_service(monkeypatch, tmp_path, launchd, registry=registry)
+    assert "kickstart" not in launchd.calls
+    assert launched[0][launched[0].index("--gateway-idle-timeout-secs") + 1] == "0"
+
+
+def test_a_registered_service_leaves_other_ports_and_chosen_timeouts_alone(tmp_path, monkeypatch):
+    launchd = _Launchd(monkeypatch, tmp_path)
+    _result, launched = _ensure_with_service(monkeypatch, tmp_path, launchd, port=29765)
+    assert launched[0][-1] == "300"
+    monkeypatch.setenv("MESHY_DCC_GATEWAY_IDLE_TIMEOUT_SECS", "60")
+    _result, launched = _ensure_with_service(monkeypatch, tmp_path, launchd)
+    assert launched[0][-1] == "60"
+    assert "kickstart" not in launchd.calls
+
+
+def test_launchd_is_asked_again_while_the_old_process_exits(monkeypatch):
+    monkeypatch.setattr(gg, "_SERVICE_START_INTERVAL_SECS", 0.0)
+    _install_scoped_readiness_probe(monkeypatch, host="127.0.0.1", port=19765, healthy_after=3)
+
+    class _Service:
+        starts = 0
+
+        def start(self):
+            self.starts += 1
+
+    service = _Service()
+    assert gg._wait_gateway_ready("127.0.0.1", 19765, timeout_secs=5.0, service=service)
+    assert service.starts == 2
 
 
 def test_build_gateway_daemon_command_respects_custom_server_bin(monkeypatch, tmp_path):
@@ -2370,10 +2471,7 @@ def test_ensure_gateway_daemon_handles_version_takeover_health(monkeypatch, tmp_
 
 def test_auto_ensure_idle_timeout_matches_the_rust_default():
     """The guardian starts the gateway with the same idle timeout as the Rust hosts."""
-    source = (
-        Path(__file__).resolve().parents[1]
-        / "crates/meshy-dcc-gateway-ensure/src/idle_timeout.rs"
-    )
+    source = Path(__file__).resolve().parents[1] / "crates/meshy-dcc-gateway-ensure/src/idle_timeout.rs"
     match = re.search(r"pub const AUTO_ENSURE_DEFAULT: u64 = (\d+);", source.read_text(encoding="utf-8"))
     assert match is not None
     assert int(match.group(1)) == 300

@@ -4,6 +4,8 @@ use super::port_recovery::{
 use super::*;
 
 use futures::FutureExt;
+use meshy_dcc_gateway_ensure::identity::{is_gateway_health, is_gateway_ready};
+use meshy_dcc_gateway_ensure::launch_flags::{LAUNCH_FLAGS_METADATA, LaunchFlags};
 
 /// Delay before the challenger's first bind retry.
 const CHALLENGER_FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -521,6 +523,7 @@ impl GatewayRunner {
                     "active",
                     self.config.gateway_persist,
                     self.config.gateway_idle_timeout_secs,
+                    &self.config.launch_flags,
                 );
                 let sentinel_key = sentinel.key();
                 let _ = self.registry.register_async(sentinel).await;
@@ -769,6 +772,7 @@ impl GatewayRunner {
         let update_manifest_url = self.config.update_manifest_url.clone();
         let gateway_persist = self.config.gateway_persist;
         let gateway_idle_timeout_secs = self.config.gateway_idle_timeout_secs;
+        let launch_flags = self.config.launch_flags.clone();
         let semantic_search_enabled = self.config.semantic_search_enabled;
         let registry_dir = self.registry.registry_dir().to_path_buf();
         let pidfile = self.config.pidfile.clone();
@@ -803,6 +807,7 @@ impl GatewayRunner {
                 "challenger",
                 gateway_persist,
                 gateway_idle_timeout_secs,
+                &launch_flags,
             );
             let challenge_sentinel_key = challenge_sentinel.key();
             let _ = registry.register_async(challenge_sentinel).await;
@@ -889,6 +894,7 @@ impl GatewayRunner {
                         "active",
                         gateway_persist,
                         gateway_idle_timeout_secs,
+                        &launch_flags,
                     );
                     let sentinel_key = sentinel.key();
                     let _ = registry.register_async(sentinel).await;
@@ -1054,6 +1060,7 @@ fn stamp_gateway_sentinel(
     role: &str,
     gateway_persist: bool,
     gateway_idle_timeout_secs: u64,
+    launch_flags: &LaunchFlags,
 ) {
     entry.display_name = Some(gateway_name.to_string());
     entry
@@ -1098,6 +1105,12 @@ fn stamp_gateway_sentinel(
         "gateway_idle_timeout_secs".to_string(),
         gateway_idle_timeout_secs.to_string(),
     );
+    let launch_flags = launch_flags.metadata();
+    if !launch_flags.is_empty() {
+        entry
+            .metadata
+            .insert(LAUNCH_FLAGS_METADATA.to_string(), launch_flags);
+    }
     // This release reads the user registry and the previous temp-dir registry
     // together, whichever of the two it was given; the CLI tells it apart from
     // an earlier gateway that reads only the temp-dir registry by this marker.
@@ -1139,7 +1152,7 @@ async fn probe_resident_gateway_health_with_client(
         Ok(resp) if resp.status() == reqwest::StatusCode::OK => {
             let status = resp.status();
             match resp.bytes().await {
-                Ok(body) if readyz_body_is_healthy(&body) => ResidentGatewayHealth::Healthy,
+                Ok(body) if is_gateway_ready(&body) => ResidentGatewayHealth::Healthy,
                 Ok(_) => {
                     tracing::warn!(status = %status, url = %readiness_url, "Resident gateway readiness body is not ready");
                     ResidentGatewayHealth::Unhealthy
@@ -1160,7 +1173,16 @@ async fn probe_resident_gateway_health_with_client(
                 // example 204/206) may be emitted by a proxy or an unrelated
                 // listener and must not suppress challenger recovery.
                 Ok(resp) if resp.status() == reqwest::StatusCode::OK => {
-                    ResidentGatewayHealth::Healthy
+                    if resp
+                        .bytes()
+                        .await
+                        .is_ok_and(|body| is_gateway_health(&body))
+                    {
+                        ResidentGatewayHealth::Healthy
+                    } else {
+                        tracing::warn!(url = %health_url, "Another program answers on the gateway port");
+                        ResidentGatewayHealth::Unhealthy
+                    }
                 }
                 Ok(resp) => {
                     tracing::warn!(status = %resp.status(), url = %health_url, "Resident gateway readiness probe failed");
@@ -1181,13 +1203,6 @@ async fn probe_resident_gateway_health_with_client(
             ResidentGatewayHealth::Unhealthy
         }
     }
-}
-
-fn readyz_body_is_healthy(body: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|payload| payload.get("ok").and_then(serde_json::Value::as_bool))
-        == Some(true)
 }
 
 struct PromotedGatewayGuard {

@@ -190,6 +190,7 @@ fn run_proxy_child() {
                 gateway_bin: Some(not_a_gateway),
                 wait_timeout_secs: 2,
                 allow_staged_restart: false,
+                launch_flags: Default::default(),
                 pidfile: None,
             })
             .await

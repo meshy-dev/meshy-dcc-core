@@ -10,6 +10,7 @@ another machine) uses the proxy settings as before.
 from __future__ import annotations
 
 import ipaddress
+import json
 from typing import Any
 from urllib.parse import urlsplit
 import urllib.request
@@ -34,3 +35,23 @@ def urlopen_local(request: str | urllib.request.Request, timeout: float) -> Any:
     if is_this_computer(url):
         return _OPENER.open(request, timeout=timeout)
     return urllib.request.urlopen(request, timeout=timeout)
+
+
+def is_gateway_health(raw: bytes) -> bool:
+    """Whether *raw* is a Meshy DCC gateway's ``/health`` answer.
+
+    A 200 alone proves only that some HTTP server is there.
+    """
+    payload = json.loads(raw.decode("utf-8")) if raw else None
+    return isinstance(payload, dict) and payload.get("service") == "meshy-dcc-gateway"
+
+
+def is_gateway_ready(raw: bytes) -> bool:
+    """Whether *raw* is the ``/v1/readyz`` answer of a gateway that is ready."""
+    payload = json.loads(raw.decode("utf-8")) if raw else None
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        return False
+    checks = payload.get("checks")
+    return isinstance(checks, list) and any(
+        isinstance(check, dict) and check.get("name") == "gateway" for check in checks
+    )

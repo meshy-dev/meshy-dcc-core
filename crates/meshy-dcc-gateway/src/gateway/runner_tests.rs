@@ -71,13 +71,34 @@ fn healthy_resident_suppresses_version_preemption() {
     assert_eq!(challenger_reason(ResidentGatewayHealth::Healthy), None);
 }
 
-#[test]
-fn readyz_requires_explicit_ok_true() {
-    assert!(readyz_body_is_healthy(br#"{"ok":true}"#));
-    assert!(!readyz_body_is_healthy(br#"{"ok":false}"#));
-    assert!(!readyz_body_is_healthy(br#"{}"#));
-    assert!(!readyz_body_is_healthy(b"not-json"));
-    assert!(!readyz_body_is_healthy(b""));
+/// A gateway releases before `/v1/readyz` answers `/health` as itself. Another
+/// program may answer 200 on either path; it is not a resident to defer to.
+#[tokio::test]
+async fn only_a_meshy_dcc_gateway_is_a_healthy_resident() {
+    const GATEWAY: &str = r#"{"ok":true,"service":"meshy-dcc-gateway"}"#;
+    const READY: &str = r#"{"ok":true,"checks":[{"name":"gateway","ok":true}]}"#;
+    let missing = StatusCode::NOT_FOUND;
+    for (readyz, health, expected) in [
+        ((StatusCode::OK, READY), "", ResidentGatewayHealth::Healthy),
+        ((missing, ""), GATEWAY, ResidentGatewayHealth::Healthy),
+        ((missing, ""), "ok", ResidentGatewayHealth::Unhealthy),
+        (
+            (StatusCode::OK, r#"{"ok":true}"#),
+            r#"{"ok":true}"#,
+            ResidentGatewayHealth::Unhealthy,
+        ),
+    ] {
+        let app = Router::new()
+            .route("/v1/readyz", get(move || async move { readyz }))
+            .route("/health", get(move || async move { health }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let observed =
+            probe_resident_gateway_health("127.0.0.1", port, Duration::from_secs(2)).await;
+        assert_eq!(observed, expected, "{readyz:?} {health}");
+        server.abort();
+    }
 }
 
 #[tokio::test]
@@ -112,23 +133,6 @@ async fn legacy_health_fallback_requires_http_200() {
     let observed =
         probe_resident_gateway_health("127.0.0.1", port, Duration::from_millis(500)).await;
     assert_eq!(observed, ResidentGatewayHealth::Unhealthy);
-    server.abort();
-}
-
-#[tokio::test]
-async fn legacy_health_fallback_accepts_http_200() {
-    let app = Router::new()
-        .route("/v1/readyz", get(|| async { StatusCode::NOT_FOUND }))
-        .route("/health", get(|| async { StatusCode::OK }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-
-    let observed =
-        probe_resident_gateway_health("127.0.0.1", port, Duration::from_millis(500)).await;
-    assert_eq!(observed, ResidentGatewayHealth::Healthy);
     server.abort();
 }
 

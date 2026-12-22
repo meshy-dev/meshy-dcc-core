@@ -448,6 +448,7 @@ mod tests {
                 gateway_bin: None,
                 wait_timeout_secs: 0,
                 allow_staged_restart: true,
+                launch_flags: Default::default(),
                 pidfile: None,
             };
             let activity_details = format!("{activity:?}");
@@ -509,6 +510,7 @@ mod tests {
             gateway_bin: None,
             wait_timeout_secs: 0,
             allow_staged_restart: true,
+            launch_flags: Default::default(),
             pidfile: None,
         };
         let command = |path: Option<&Path>| {
@@ -578,6 +580,7 @@ mod tests {
             gateway_bin: None,
             wait_timeout_secs: 0,
             allow_staged_restart: true,
+            launch_flags: Default::default(),
             pidfile: None,
         };
         let registry = FileRegistry::new(legacy.path()).unwrap();
@@ -624,7 +627,10 @@ mod tests {
                     .unwrap();
                 // An earlier release reports no pending_admin_writes.
                 let router = Router::new()
-                    .route("/health", get(|| async { "ok" }))
+                    .route(
+                        "/health",
+                        get(|| async { Json(json!({"service": "meshy-dcc-gateway"})) }),
+                    )
                     .route(
                         "/v1/instances",
                         get(|| async { Json(json!({"total": 0, "instances": []})) }),
@@ -670,6 +676,7 @@ mod tests {
                     gateway_bin: Some(std::env::temp_dir().join("missing-meshy-dcc-server")),
                     wait_timeout_secs: 1,
                     allow_staged_restart: true,
+                    launch_flags: Default::default(),
                     pidfile: None,
                 };
                 let legacy =

@@ -4,10 +4,6 @@ use std::path::PathBuf;
 use super::SidecarArgs;
 
 #[cfg(feature = "gateway-daemon")]
-pub(crate) const SIDECAR_GATEWAY_IDLE_TIMEOUT_SECS: u64 =
-    crate::gateway_daemon::AUTO_ENSURE_GATEWAY_IDLE_TIMEOUT_SECS;
-
-#[cfg(feature = "gateway-daemon")]
 const MIN_AUTOLAUNCH_GATEWAY_IDLE_TIMEOUT_SECS: u64 =
     meshy_dcc_gateway::gateway::idle_timeout::MIN_AUTOLAUNCH;
 
@@ -39,15 +35,15 @@ pub(crate) fn build_gateway_daemon_options(
 }
 
 #[cfg(feature = "gateway-daemon")]
-fn resolve_sidecar_gateway_idle_timeout_secs() -> u64 {
-    match std::env::var("MESHY_DCC_GATEWAY_IDLE_TIMEOUT_SECS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-    {
-        Some(0) => 0,
-        Some(secs) => secs.max(MIN_AUTOLAUNCH_GATEWAY_IDLE_TIMEOUT_SECS),
-        None => SIDECAR_GATEWAY_IDLE_TIMEOUT_SECS,
-    }
+fn resolve_sidecar_gateway_idle_timeout_secs() -> Option<u64> {
+    let secs = std::env::var("MESHY_DCC_GATEWAY_IDLE_TIMEOUT_SECS")
+        .ok()?
+        .parse::<u64>()
+        .ok()?;
+    Some(match secs {
+        0 => 0,
+        secs => secs.max(MIN_AUTOLAUNCH_GATEWAY_IDLE_TIMEOUT_SECS),
+    })
 }
 
 #[cfg(feature = "gateway-daemon")]

@@ -3,6 +3,31 @@
 Meshy DCC Core release notes. Crates, the Python wheel and the product share
 one version line.
 
+## 0.4.2 (unreleased)
+
+### Added
+
+- `meshy-dcc://open?quiet=1` starts the background service without opening
+  the management page.
+- `meshy-dcc doctor` names the program that holds the gateway port when it is
+  not Meshy DCC. A command or link that cannot start the service says whether
+  the port is taken or the service did not start.
+
+### Changed
+
+- With the background service installed, the gateway stays on no matter what
+  started it: `meshy-dcc ui`, a link or a connector. Without the service it
+  still stops when idle.
+
+### Fixed
+
+- On macOS the background service keeps running under launchd after an update
+  or `meshy-dcc gateway restart`, so it starts again after a crash.
+- Restarting the gateway keeps options that were turned on or off explicitly,
+  such as `MESHY_DCC_NO_ADMIN=1`.
+- Another program that answers on the gateway port is no longer taken for
+  Meshy DCC.
+
 ## 0.4.1 (2026-12-18)
 
 ### Added

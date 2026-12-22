@@ -208,6 +208,12 @@ pub fn sanitize_environment(mut snapshot: Value, registry_dir: Option<PathBuf>) 
                 .collect(),
         );
     }
+    // Which program holds the port is the user's business; that one does is not.
+    if let Some(port_use) = snapshot.pointer_mut("/gateway/port_use")
+        && !port_use.is_null()
+    {
+        *port_use = json!({"state": port_use["state"]});
+    }
     snapshot["connectors"] = installed_connectors();
     snapshot["instances"] = registry_dir.map(live_instances).unwrap_or(Value::Null);
     project_public_doctor(&snapshot)

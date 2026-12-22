@@ -1,0 +1,314 @@
+//! The background service that `meshy-dcc service install` registers.
+//!
+//! Every launcher (the CLI, the sidecar and server guardians) asks here before
+//! it starts a gateway. With a service registered for the endpoint, the
+//! gateway stays up without hosts, and on macOS launchd runs it, so it comes
+//! back after a crash.
+
+use std::path::{Path, PathBuf};
+
+use crate::GatewayLaunchContext;
+use crate::launch_flags::LaunchFlags;
+
+/// macOS LaunchAgent label, and the name of its plist without `.plist`.
+pub const MACOS_LAUNCH_AGENT_LABEL: &str = "ai.meshy.dcc.gateway";
+/// The `HKCU` key of the Windows sign-in entry, and the entry's name.
+pub const WINDOWS_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+pub const WINDOWS_RUN_VALUE_NAME: &str = "MeshyDccGateway";
+
+/// The port a gateway serves unless told otherwise.
+pub const DEFAULT_GATEWAY_PORT: u16 = 19765;
+
+/// The registered service: what it runs, and on macOS the plist saying so.
+#[derive(Debug, Clone)]
+pub struct RegisteredService {
+    program: PathBuf,
+    args: Vec<String>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    plist: PathBuf,
+}
+
+/// The service registered for the gateway at `host:port`, if any. A gateway on
+/// another port is not the service's, even on a computer that has one.
+#[must_use]
+pub fn registered_service(host: &str, port: u16) -> Option<RegisteredService> {
+    if !matches!(host, "127.0.0.1" | "localhost") {
+        return None;
+    }
+    read_registration().filter(|service| service.port() == port)
+}
+
+/// The idle timeout for a gateway nobody chose one for: none (0) for the
+/// registered service's endpoint, else `default`.
+#[must_use]
+pub fn default_idle_timeout(host: &str, port: u16, default: u64) -> u64 {
+    match registered_service(host, port) {
+        Some(_) => 0,
+        None => default,
+    }
+}
+
+/// Have launchd start the gateway described by `context` instead of launching
+/// `exe` directly. `None`, so the caller launches it, when launchd does not
+/// have the service loaded or would run something else: another program or
+/// registry, a network listener, an idle timeout or different `flags`.
+#[must_use]
+pub fn start_registered_service(
+    exe: &Path,
+    registry_dir: &Path,
+    context: &GatewayLaunchContext,
+    flags: &LaunchFlags,
+) -> Option<RegisteredService> {
+    let service = registered_service(context.host.as_deref()?, context.port?)?;
+    let same = context.gateway_idle_timeout_secs == Some(0)
+        && context.remote_port.unwrap_or(0) == 0
+        && same_path(exe, &service.program)
+        && same_path(registry_dir, &meshy_dcc_paths::home_registry_dir().ok()?)
+        && flags.match_args(&service.args);
+    (same && service.is_loaded() && service.start()).then_some(service)
+}
+
+impl RegisteredService {
+    fn from_command(command: Vec<String>, plist: PathBuf) -> Option<Self> {
+        let mut command = command.into_iter();
+        Some(Self {
+            program: PathBuf::from(command.next()?),
+            args: command.collect(),
+            plist,
+        })
+    }
+
+    fn port(&self) -> u16 {
+        let mut args = self.args.iter().skip_while(|arg| *arg != "--port");
+        args.nth(1)
+            .and_then(|port| port.parse().ok())
+            .unwrap_or(DEFAULT_GATEWAY_PORT)
+    }
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    let resolve = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    resolve(a) == resolve(b)
+}
+
+// ── macOS ──────────────────────────────────────────────────────────────────
+
+#[cfg(target_os = "macos")]
+fn read_registration() -> Option<RegisteredService> {
+    let plist = meshy_dcc_paths::user_home()?
+        .join("Library/LaunchAgents")
+        .join(format!("{MACOS_LAUNCH_AGENT_LABEL}.plist"));
+    let xml = std::fs::read_to_string(&plist).ok()?;
+    RegisteredService::from_command(program_arguments(&xml), plist)
+}
+
+/// `ProgramArguments` of the plist `service install` writes.
+#[cfg(any(target_os = "macos", test))]
+fn program_arguments(plist: &str) -> Vec<String> {
+    let array = plist
+        .split_once("<key>ProgramArguments</key>")
+        .and_then(|(_, rest)| rest.split_once("</array>"))
+        .map_or("", |(array, _)| array);
+    array
+        .split("<string>")
+        .skip(1)
+        .filter_map(|item| item.split_once("</string>"))
+        .map(|(value, _)| {
+            value
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&apos;", "'")
+                .replace("&amp;", "&")
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+impl RegisteredService {
+    /// Whether launchd loaded this plist. launchd knows jobs by user and label
+    /// only, so the path is what tells this home's service from another's.
+    fn is_loaded(&self) -> bool {
+        self.job()
+            .and_then(|job| job_field(&job, "path").map(PathBuf::from))
+            .is_some_and(|path| same_path(&path, &self.plist))
+    }
+
+    /// The process launchd runs for the service now.
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        job_field(&self.job()?, "pid")?.parse().ok()
+    }
+
+    /// Ask launchd to start the service. Does nothing while it runs.
+    pub fn start(&self) -> bool {
+        launchctl(&["kickstart", &launch_target()]).is_some()
+    }
+
+    /// End the service's process when it is another than `gateway_pid`: it
+    /// waits for the port, and would take it over with the release it was
+    /// started from. A clean exit is not restarted by launchd.
+    pub fn stop_standby(&self, gateway_pid: Option<u32>) {
+        if self.is_loaded() && self.pid().is_some_and(|pid| Some(pid) != gateway_pid) {
+            let _ = launchctl(&["kill", "SIGTERM", &launch_target()]);
+        }
+    }
+
+    fn job(&self) -> Option<String> {
+        launchctl(&["print", &launch_target()])
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn launch_target() -> String {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    format!("gui/{uid}/{MACOS_LAUNCH_AGENT_LABEL}")
+}
+
+/// Run `launchctl`; its output when it succeeded.
+#[cfg(target_os = "macos")]
+fn launchctl(args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new("launchctl")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        tracing::debug!(
+            ?args,
+            stderr = %String::from_utf8_lossy(&output.stderr).trim(),
+            "launchctl failed"
+        );
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The first `name = value` line of `launchctl print`, which lists the job's
+/// own fields before those of its sections.
+#[cfg(any(target_os = "macos", test))]
+fn job_field<'a>(job: &'a str, name: &str) -> Option<&'a str> {
+    job.lines()
+        .filter_map(|line| line.trim().split_once(" = "))
+        .find_map(|(key, value)| (key == name).then_some(value))
+}
+
+// ── Windows ────────────────────────────────────────────────────────────────
+
+#[cfg(windows)]
+fn read_registration() -> Option<RegisteredService> {
+    let mut command = std::process::Command::new("reg");
+    command.args(["query", WINDOWS_RUN_KEY, "/v", WINDOWS_RUN_VALUE_NAME]);
+    crate::port_holders::hidden_console(&mut command);
+    let output = command.output().ok().filter(|out| out.status.success())?;
+    let line = run_entry(&String::from_utf8_lossy(&output.stdout))?;
+    RegisteredService::from_command(split_command(&line), PathBuf::new())
+}
+
+/// The command of the sign-in entry in `reg query` output
+/// (`    MeshyDccGateway    REG_SZ    "C:\...\meshy-dcc.exe" gateway ...`).
+#[cfg(any(windows, test))]
+fn run_entry(output: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix(WINDOWS_RUN_VALUE_NAME)?;
+        let (_, command) = rest.trim_start().split_once(char::is_whitespace)?;
+        Some(command.trim().to_string())
+    })
+}
+
+/// Split a sign-in command: a program, quoted when `service install` wrote
+/// it, and plain arguments.
+#[cfg(any(windows, test))]
+fn split_command(command: &str) -> Vec<String> {
+    let (program, args) = match command.strip_prefix('"') {
+        Some(rest) => rest.split_once('"').unwrap_or((rest, "")),
+        None => command.split_once(' ').unwrap_or((command, "")),
+    };
+    std::iter::once(program)
+        .chain(args.split_whitespace())
+        .map(str::to_string)
+        .collect()
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn read_registration() -> Option<RegisteredService> {
+    None
+}
+
+/// Only launchd can be asked to run the service; elsewhere it is launched like
+/// any other gateway.
+#[cfg(not(target_os = "macos"))]
+impl RegisteredService {
+    fn is_loaded(&self) -> bool {
+        false
+    }
+
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        None
+    }
+
+    pub fn start(&self) -> bool {
+        false
+    }
+
+    pub fn stop_standby(&self, _gateway_pid: Option<u32>) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn service(args: &[&str]) -> RegisteredService {
+        let command = std::iter::once(&"/opt/meshy-dcc")
+            .chain(args)
+            .map(ToString::to_string)
+            .collect();
+        RegisteredService::from_command(command, PathBuf::new()).unwrap()
+    }
+
+    #[test]
+    fn the_service_owns_the_port_its_command_names_or_the_default() {
+        assert_eq!(service(&["gateway", "--gateway-persist"]).port(), 19765);
+        assert_eq!(service(&["gateway", "--port", "29765"]).port(), 29765);
+        assert_eq!(service(&["gateway", "--port"]).port(), 19765);
+    }
+
+    #[test]
+    fn the_command_is_read_from_the_launch_agent() {
+        let plist = "<dict><key>Label</key><string>x</string>\
+            <key>ProgramArguments</key><array>\n<string>/Users/a &amp; b/meshy-dcc</string>\
+            <string>gateway</string></array><key>K</key><string>z</string></dict>";
+        assert_eq!(
+            program_arguments(plist),
+            ["/Users/a & b/meshy-dcc", "gateway"]
+        );
+        assert!(program_arguments("not a plist").is_empty());
+    }
+
+    #[test]
+    fn the_command_is_read_from_the_windows_sign_in_entry() {
+        let output = "\r\nHKEY_CURRENT_USER\\Software\\...\\Run\r\n    \
+            MeshyDccGateway    REG_SZ    \"C:\\Program Files\\Meshy\\meshy-dcc.exe\" gateway --daemon\r\n\r\n";
+        let command = split_command(&run_entry(output).unwrap());
+        assert_eq!(
+            command,
+            [
+                "C:\\Program Files\\Meshy\\meshy-dcc.exe",
+                "gateway",
+                "--daemon"
+            ]
+        );
+        assert_eq!(run_entry("ERROR: not found"), None);
+    }
+
+    #[test]
+    fn job_fields_come_from_the_job_not_its_sections() {
+        let job = "gui/501/ai.meshy.dcc.gateway = {\n\tpath = /a/b.plist\n\tstate = running\n\
+            \tprogram = /opt/meshy-dcc\n\tpid = 42\n\tenvironment = {\n\t\tpath = nope\n\t}\n}";
+        assert_eq!(job_field(job, "path"), Some("/a/b.plist"));
+        assert_eq!(job_field(job, "pid"), Some("42"));
+        assert_eq!(job_field(job, "exit"), None);
+    }
+}

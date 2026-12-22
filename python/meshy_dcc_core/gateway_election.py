@@ -34,7 +34,6 @@ Usage example::
 from __future__ import annotations
 
 import contextlib
-import json
 
 # Import built-in modules
 import logging
@@ -45,6 +44,8 @@ from typing import Any
 from typing import Callable
 from urllib.error import HTTPError
 
+from meshy_dcc_core._runtime.local_http import is_gateway_health
+from meshy_dcc_core._runtime.local_http import is_gateway_ready
 from meshy_dcc_core._runtime.local_http import urlopen_local
 from meshy_dcc_core.constants import ENV_GATEWAY_PROBE_FAILURES
 from meshy_dcc_core.constants import ENV_GATEWAY_PROBE_INTERVAL
@@ -247,7 +248,7 @@ class DccGatewayElection:
         """Bounded application-level readiness probe against the gateway.
 
         Returns:
-            ``True`` if ``/v1/readyz`` reports ``ok=true``.  Legacy gateways
+            ``True`` if a gateway's ``/v1/readyz`` reports ``ok=true``.  Legacy gateways
             without that route are accepted via ``/health``.
 
         """
@@ -259,11 +260,7 @@ class DccGatewayElection:
             with urlopen_local(req, timeout=self._probe_timeout) as resp:
                 if resp.status != 200:
                     return False
-                raw = resp.read()
-                if not raw:
-                    return False
-                payload = json.loads(raw.decode("utf-8"))
-                return isinstance(payload, dict) and payload.get("ok") is True
+                return is_gateway_ready(resp.read())
         except HTTPError as err:
             if err.code != 404:
                 return False
@@ -275,7 +272,7 @@ class DccGatewayElection:
             url = f"http://{self._gateway_host}:{self._gateway_port}/health"
             req = urllib.request.Request(url, method="GET")
             with urlopen_local(req, timeout=self._probe_timeout) as resp:
-                return resp.status == 200
+                return resp.status == 200 and is_gateway_health(resp.read())
         except Exception:
             return False
 
