@@ -25,6 +25,9 @@ pub struct InstallExecutionReport {
     /// report: it is a local path.
     #[serde(skip)]
     pub package_dir: Option<std::path::PathBuf>,
+    /// The host package sets up no project, for the receipt.
+    #[serde(skip)]
+    pub installs_globally: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -130,6 +133,10 @@ pub(super) fn execution_report_for_plan(plan: &InstallPlan) -> InstallExecutionR
             Some(InstallStepAction::HostPackage { extract_to, .. }) => extract_to.clone(),
             _ => None,
         }),
+        installs_globally: plan.steps.iter().any(|step| {
+            matches!(&step.action, Some(InstallStepAction::HostPackage { project_steps, .. })
+                if project_steps.is_empty())
+        }),
     }
 }
 
@@ -158,6 +165,7 @@ pub(super) fn empty_execution_report(dcc_type: String) -> InstallExecutionReport
         },
         error: None,
         package_dir: None,
+        installs_globally: false,
     }
 }
 
