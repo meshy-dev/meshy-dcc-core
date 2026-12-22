@@ -3,6 +3,15 @@
 Meshy DCC Core release notes. Crates, the Python wheel and the product share
 one version line.
 
+## Unreleased
+
+### Added
+
+- The Windows installer has a download link that always serves the latest
+  release:
+  `https://cdn.meshy.ai/meshy-dcc-core/meshy-dcc-installer-windows-x64.exe`.
+  In mainland China, use `cdn.meshy.cn` in place of `cdn.meshy.ai`.
+
 ## 0.4.1 (2026-12-18)
 
 ### Added
