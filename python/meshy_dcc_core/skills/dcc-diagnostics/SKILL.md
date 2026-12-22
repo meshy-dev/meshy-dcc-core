@@ -59,7 +59,7 @@ Backed by the `meshy_dcc_core.Capturer` class which uses:
 
 - **Windows display**: DXGI Desktop Duplication API
 - **Windows window**: Windows.Graphics.Capture
-- **Linux**: X11 XShmGetImage
+- **Linux**: full-screen capture is not implemented yet and returns an error
 - **Fallback**: Mock synthetic backend (headless/CI)
 
 Successful DCC-window results include `window_handle`, `window_title`,
