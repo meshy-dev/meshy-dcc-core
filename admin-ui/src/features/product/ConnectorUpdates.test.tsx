@@ -77,3 +77,65 @@ it('rejects a relative project folder before sending an install request', async 
   expect(input).toBeInvalid();
   expect(fetch.mock.calls.some(([url]) => url.endsWith('/install'))).toBe(false);
 });
+
+it('keeps typed text on cancel, prevents a second dialog and installs only on submit', async () => {
+  vi.stubGlobal('navigator', { platform: 'MacIntel' });
+  const { ui, fetch } = projectForm([]);
+  const input = await ui.findByRole('textbox');
+  fireEvent.change(input, { target: { value: '/Games/Island' } });
+  const choose = ui.getByText('product.connectors.picker.folder');
+  let cancel!: (res: Response) => void;
+  fetch.mockImplementationOnce(() => new Promise(resolve => { cancel = resolve; }));
+  fireEvent.click(choose);
+  fireEvent.click(choose);
+  await ui.findByText('product.connectors.picker.busy');
+  await waitFor(() => expect(cancel).toBeDefined());
+  expect(fetch.mock.calls.filter(([url]) => url.endsWith('/pick-path'))).toHaveLength(1);
+  cancel(Response.json({ ok: true, cancelled: true }));
+  await waitFor(() => expect(ui.queryByText('product.connectors.picker.busy')).toBeNull());
+  expect(input).toHaveValue('/Games/Island');
+  const path = String.raw`/Games/中国 "Island" \ $(echo hello)`;
+  fetch.mockResolvedValueOnce(Response.json({ ok: true, cancelled: false, path }));
+  fireEvent.click(choose);
+  await waitFor(() => expect(input).toHaveValue(path));
+  expect(fetch.mock.calls.some(([url]) => url.endsWith('/install'))).toBe(false);
+  fireEvent.click(ui.getByText('product.connectors.install'));
+  await waitFor(() => expect(fetch.mock.calls.filter(([url]) => url.endsWith('/install'))).toHaveLength(1));
+  expect(JSON.parse(String(fetch.mock.calls.find(([url]) => url.endsWith('/install'))?.[1]?.body)))
+    .toEqual({ dcc_type: 'unity', project: path });
+});
+
+it('aborts selection when the form closes', async () => {
+  vi.stubGlobal('navigator', { platform: 'Win32' });
+  const { ui, fetch } = projectForm([]);
+  await ui.findByRole('textbox');
+  fetch.mockImplementationOnce(() => new Promise(() => {}));
+  fireEvent.click(ui.getByText('product.connectors.picker.folder'));
+  const signal = () => fetch.mock.calls.find(([url]) => url.endsWith('/pick-path'))?.[1]?.signal;
+  await waitFor(() => expect(signal()?.aborted).toBe(false));
+  fireEvent.click(ui.getByText('product.action.cancel'));
+  expect(signal()?.aborted).toBe(true);
+});
+
+it('leaves manual entry available on Linux', async () => {
+  vi.stubGlobal('navigator', { platform: 'Linux' });
+  const { ui } = projectForm([]);
+  expect(await ui.findByRole('textbox')).toBeVisible();
+  expect(ui.queryByText('product.connectors.picker.folder')).toBeNull();
+});
+
+it('keeps manual input on a busy or unavailable dialog', async () => {
+  vi.stubGlobal('navigator', { platform: 'MacIntel' });
+  const { ui, fetch } = projectForm([]);
+  const input = await ui.findByRole('textbox');
+  fireEvent.change(input, { target: { value: '/Games/Island' } });
+  for (const [status, error, notice] of [
+    [409, 'picker_in_progress', 'busy'], [503, 'picker_unavailable', 'unavailable'],
+  ] as const) {
+    fetch.mockResolvedValueOnce(Response.json({ error }, { status }));
+    fireEvent.click(ui.getByText('product.connectors.picker.folder'));
+    await ui.findByText(`product.connectors.picker.${notice}`);
+    expect(input).toHaveValue('/Games/Island');
+    expect(input).toBeEnabled();
+  }
+});

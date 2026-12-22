@@ -8,7 +8,16 @@ license.workspace = true
 repository.workspace = true
 description = "Shared product operations (connectors, agent skills, bug reports, binary updates) for meshy-dcc CLI and gateway"
 
+[features]
+path-picker = ["dep:tempfile", "dep:windows", "tokio/process"]
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", optional = true, features = [
+    "Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging",
+] }
+
 [dependencies]
+tempfile = { workspace = true, optional = true }
 meshy-dcc-lifecycle.workspace = true
 meshy-dcc-paths.workspace = true
 meshy-dcc-updater.workspace = true

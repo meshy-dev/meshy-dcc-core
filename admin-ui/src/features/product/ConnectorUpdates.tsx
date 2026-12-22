@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useId, useRef, useState } from 'react';
-import { countConnectorActivity, errorCode, errorMessage, useConnectorProjectsQuery, useInstallConnector, useInstallingConnector } from './api';
+import { countConnectorActivity, errorCode, errorMessage, useConnectorProjectsQuery, useInstallConnector, useInstallingConnector, usePickPath } from './api';
 import { absolutePath, appCandidates, failureHint, pathPlatform } from './connectorInstall';
 import { connectorProjects, isNewer, type ConnectorView } from './model';
 import { CopyButton, Tag, type T } from './ui';
@@ -141,7 +141,51 @@ function PathFields({ view, installer, t, form }: ActionProps & { form: PathForm
   const projects = query.isError ? [] : query.data?.projects ?? [];
   const [invalid, setInvalid] = useState(false);
   const [manual, setManual] = useState(false);
+  const [value, setValue] = useState('');
+  const picker = usePickPath();
+  const request = useRef<AbortController | null>(null);
+  const [notice, setNotice] = useState<'waiting' | 'busy' | 'unavailable' | null>(null);
   const expanded = !project || manual || (!query.isPending && !projects.length);
+  useEffect(() => {
+    const abort = () => {
+      request.current?.abort();
+      request.current = null;
+      setNotice(null);
+    };
+    window.addEventListener('pagehide', abort);
+    return () => {
+      window.removeEventListener('pagehide', abort);
+      abort();
+    };
+  }, [expanded]);
+
+  async function choose() {
+    if (request.current) {
+      setNotice('busy');
+      return;
+    }
+    const controller = new AbortController();
+    request.current = controller;
+    setNotice('waiting');
+    try {
+      const result = await picker.mutateAsync({
+        dcc_type: view.dccType, mode: project ? 'folder' : 'app',
+        initial_dir: project && absolutePath(value) ? value : undefined,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      setNotice(null);
+      if (!result.cancelled) {
+        setValue(result.path);
+        setInvalid(false);
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) setNotice(errorCode(err) === 'picker_in_progress' ? 'busy' : 'unavailable');
+    } finally {
+      if (request.current === controller) request.current = null;
+    }
+  }
+
   return (
     <div className="pd-project-form">
       {project && (
@@ -188,7 +232,7 @@ function PathFields({ view, installer, t, form }: ActionProps & { form: PathForm
       {expanded && (
         <form className="pd-path-entry" onSubmit={(e) => {
           e.preventDefault();
-          const path = String(new FormData(e.currentTarget).get('path') ?? '').trim();
+          const path = value.trim();
           if (!absolutePath(path)) {
             setInvalid(true);
             return;
@@ -200,14 +244,26 @@ function PathFields({ view, installer, t, form }: ActionProps & { form: PathForm
           </label>
           <input id={id} className="pd-input pd-mono-text" name="path" autoFocus
             aria-invalid={invalid} aria-describedby={invalid ? id + '-error' : undefined}
-            onChange={() => setInvalid(false)}
+            value={value} onChange={e => {
+              request.current?.abort();
+              request.current = null;
+              setNotice(null);
+              setValue(e.target.value);
+              setInvalid(false);
+            }}
             placeholder={project ? t('product.connectors.project.placeholder')
               : t(pathPlatform() === 'windows' ? 'product.connectors.app.windows'
                 : pathPlatform() === 'mac' ? 'product.connectors.app.placeholder' : 'product.connectors.app.other', { app: view.name })}
             required disabled={pending} />
+          {pathPlatform() !== 'other' && (
+            <button type="button" className="pd-btn secondary" disabled={pending} onClick={choose}>
+              {t(project ? 'product.connectors.picker.folder' : 'product.connectors.picker.app')}
+            </button>
+          )}
           <button type="submit" className="pd-btn primary" disabled={pending}>{t('product.connectors.install')}</button>
         </form>
       )}
+      {expanded && notice && <span role="status" className="pd-result pd-note">{t(`product.connectors.picker.${notice}`)}</span>}
       {invalid && <span id={id + '-error'} role="alert" className="pd-error">{t('product.connectors.absolute')}</span>}
       <button type="button" className="pd-btn tertiary" disabled={pending} onClick={installer.closeForm}>
         {t('product.action.cancel')}

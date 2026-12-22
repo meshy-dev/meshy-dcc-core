@@ -99,6 +99,7 @@ admin = [
     "axum/ws",
     "self-update",
     "dep:meshy-dcc-ops",
+    "meshy-dcc-ops/path-picker",
 ]
 # Attested self-update manifest fetching and verification (`/v1/update/*`) plus
 # signed install-catalog verification. Enabled by `admin` (CLI/server binaries);

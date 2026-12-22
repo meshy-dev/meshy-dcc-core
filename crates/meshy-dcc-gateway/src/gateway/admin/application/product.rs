@@ -142,6 +142,62 @@ fn install_lock() -> &'static Arc<tokio::sync::Mutex<()>> {
     LOCK.get_or_init(|| Arc::new(tokio::sync::Mutex::new(())))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PickPathBody {
+    dcc_type: String,
+    mode: meshy_dcc_ops::path_picker::Mode,
+    initial_dir: Option<PathBuf>,
+}
+
+pub async fn handle_pick_path(
+    headers: axum::http::HeaderMap,
+    body: Result<Json<PickPathBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    use axum::http::header::{CACHE_CONTROL, ORIGIN};
+    use meshy_dcc_ops::path_picker::{Outcome, pick};
+
+    // own_page_only also allows non-browser clients. This is a browser UI action.
+    if !headers.contains_key(ORIGIN) {
+        return crate::gateway::origin_guard::own_page_forbidden();
+    }
+    let Ok(Json(body)) = body else {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_request",
+            "Invalid selection request",
+        );
+    };
+    // Keep the dialog attached to the request. Do not detach it like an install.
+    let selection = pick(body.dcc_type, body.mode, body.initial_dir);
+    let response = match tokio::time::timeout(Duration::from_secs(300), selection).await {
+        Ok(Outcome::Picked(path)) => json!({"ok":true,"cancelled":false,"path":path}),
+        Ok(Outcome::Cancelled) => json!({"ok":true,"cancelled":true}),
+        Ok(Outcome::Busy) => {
+            return error(
+                StatusCode::CONFLICT,
+                "picker_in_progress",
+                "Dialog already open",
+            );
+        }
+        Ok(Outcome::InvalidConnector) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "invalid_dcc_type",
+                "Unknown connector",
+            );
+        }
+        _ => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "picker_unavailable",
+                "Dialog unavailable",
+            );
+        }
+    };
+    ([(CACHE_CONTROL, "no-store")], Json(response)).into_response()
+}
+
 /// Folder names are private to this page. A stalled filesystem lookup may
 /// outlive the request, so keep the permit until the worker actually exits.
 pub async fn handle_connector_projects(

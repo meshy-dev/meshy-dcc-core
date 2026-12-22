@@ -57,7 +57,7 @@ use super::marketplace::{
 use super::memory::{handle_admin_memory, handle_admin_memory_forget};
 use super::product::{
     handle_agent_skill, handle_agents, handle_connector_activity, handle_connector_install,
-    handle_connector_projects, handle_connectors, handle_report, handle_settings,
+    handle_connector_projects, handle_connectors, handle_pick_path, handle_report, handle_settings,
     handle_settings_update, handle_telemetry_preview, handle_update, local_only,
 };
 use super::recordings::{
@@ -124,6 +124,7 @@ pub fn build_admin_router(state: AdminState) -> Router {
     // files, account, and imports): loopback peers and the gateway's own page
     // only. A remote viewer runs the CLI there instead.
     let local_changes = Router::new()
+        .route("/api/pick-path", routing::post(handle_pick_path))
         .route(
             "/api/connectors/{dcc_type}/projects",
             routing::get(handle_connector_projects),

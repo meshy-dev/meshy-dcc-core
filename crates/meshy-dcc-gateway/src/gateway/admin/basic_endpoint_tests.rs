@@ -856,6 +856,70 @@ mod endpoint_contracts {
     }
 
     #[tokio::test]
+    async fn pick_path_requires_our_page_and_a_known_connector() {
+        let app = admin_router();
+        let local = "http://127.0.0.1";
+        for (origin, body, expected) in [
+            (
+                Some("https://example.com"),
+                json!({}),
+                StatusCode::FORBIDDEN,
+            ),
+            (None, json!({}), StatusCode::FORBIDDEN),
+            (
+                Some(local),
+                json!({"dcc_type":"unity","mode":"script"}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                Some(local),
+                json!({"dcc_type":"unity","mode":"folder","command":"run"}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                Some(local),
+                json!({"dcc_type":"unknown","mode":"app"}),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let mut req = post_json("/api/pick-path", body, Some([127, 0, 0, 1]));
+            req.headers_mut()
+                .insert("host", "127.0.0.1".parse().unwrap());
+            if let Some(value) = origin {
+                req.headers_mut().insert("origin", value.parse().unwrap());
+            }
+            assert_eq!(send(app.clone(), req).await.0, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn pick_path_preferences_stay_out_of_previews() {
+        let dir = tempfile::tempdir().unwrap();
+        let _env = meshy_dcc_test_utils::EnvVarsGuard::set(&[(
+            "MESHY_DCC_DATA_DIR",
+            Some(dir.path().to_str().unwrap()),
+        )]);
+        std::fs::write(
+            dir.path().join("ui-prefs.json"),
+            br#"{"last_picked_dirs":{"godot:project":"/PrivateProjectPickerCanary"}}"#,
+        )
+        .unwrap();
+        let app = admin_router();
+        for (uri, body) in [
+            ("/api/report", json!({"summary": "Check connector"})),
+            ("/api/telemetry/preview", json!({})),
+        ] {
+            let mut req = post_json(uri, body, Some([127, 0, 0, 1]));
+            if uri.ends_with("/preview") {
+                *req.method_mut() = axum::http::Method::GET;
+            }
+            let (status, preview) = send(app.clone(), req).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!preview.to_string().contains("PrivateProjectPickerCanary"));
+        }
+    }
+
+    #[tokio::test]
     async fn recent_projects_accept_only_local_requests_from_our_page() {
         let app = admin_router();
         let request = || {
@@ -883,6 +947,7 @@ mod endpoint_contracts {
     async fn installs_and_config_writes_refuse_remote_peers() {
         let app = admin_router();
         for (method, uri) in [
+            ("POST", "/api/pick-path"),
             ("POST", "/api/connectors/activity"),
             ("GET", "/api/connectors/unity/projects"),
             ("POST", "/api/report"),
