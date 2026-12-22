@@ -162,6 +162,7 @@
   "connectors.firstStart": "Open {app} once, close it, then try again.",
   "connectors.closeApp": "{app} is using these files. Save your work, close {app} and retry.",
   "connectors.projectError": "Choose a valid {app} project folder and try again.",
+  "connectors.projectUnreadable": "Couldn’t read the {app} project file. Check that the folder contains it and you have permission to read it, then try again.",
   "connectors.downloadError": "Download failed. Check your connection and try again.",
   "connectors.versionError": "Couldn’t identify the {app} version. Check the app path and version.",
   "connectors.unknown": "Installation may still be running. Check for updates before retrying.",

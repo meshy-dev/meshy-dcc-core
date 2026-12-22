@@ -162,6 +162,7 @@
   "connectors.firstStart": "{app} を一度起動し、終了してから再試行してください。",
   "connectors.closeApp": "{app} がファイルを使用しています。保存して {app} を閉じ、再試行してください。",
   "connectors.projectError": "有効な {app} プロジェクトフォルダーを選び、再試行してください。",
+  "connectors.projectUnreadable": "{app} のプロジェクトファイルを読み込めません。選んだフォルダー内にファイルがあり、読み取り権限があることを確認してから、もう一度お試しください。",
   "connectors.downloadError": "ダウンロードに失敗しました。接続を確認して再試行してください。",
   "connectors.versionError": "{app} のバージョンを判別できません。パスとバージョンを確認してください。",
   "connectors.unknown": "インストール中の可能性があります。再試行の前に更新を確認してください。",
