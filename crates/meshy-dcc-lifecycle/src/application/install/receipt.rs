@@ -49,7 +49,8 @@ fn receipt_path(dir: &Path, dcc_type: &str, project: Option<&Path>) -> PathBuf {
     dir.join(name)
 }
 
-/// Write the receipt for a successful report; returns where it went.
+/// Write the receipt for a successful report; returns where it went. The
+/// receipt names `project` only when the install set it up.
 pub fn record(report: &InstallExecutionReport, project: Option<&Path>) -> Option<PathBuf> {
     record_in(&receipts_dir(), report, project)
 }
@@ -64,6 +65,7 @@ fn record_in(
     if !matches!(report.status.as_str(), "ok" | "partial") {
         return None;
     }
+    let project = project.filter(|_| !report.installs_globally);
     let project = project.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
     let receipt = InstallReceipt {
         dcc_type: report.dcc_type.clone(),
@@ -149,6 +151,50 @@ mod tests {
         assert_eq!(receipts.len(), 2);
         assert!(receipts.iter().any(|r| r.project.is_none()));
         assert!(receipts.iter().all(|r| r.adapter_version == "0.1.0"));
+    }
+
+    /// `--project` may come with a connector that has since become global: a
+    /// command shown before the catalog was refreshed.
+    #[test]
+    fn a_global_install_records_no_project_even_when_one_was_given() {
+        use crate::domain::install::{InstallPlanner, InstallRequest};
+
+        let project = tempfile::tempdir().unwrap();
+        for (steps, per_project) in [("steps", false), ("project_steps", true)] {
+            let entry = serde_json::from_value(serde_json::json!({
+                "name": "meshy-dcc-unity", "description": "Unity adapter",
+                "dcc": ["unity"], "tags": ["adapter"], "version": "1.0.0",
+                "install": {
+                    "type": "host-package",
+                    "url": "https://example.invalid/unity.zip",
+                    "sha256": "a".repeat(64),
+                    "host": {"extract": true, (steps): [["{package_dir}/setup"]]}
+                }
+            }))
+            .unwrap();
+            let request = InstallRequest {
+                dcc_type: "unity".into(),
+                version: None,
+                catalog_path: None,
+                python: None,
+                dcc_path: None,
+                plugin_source: None,
+                adobe_debug_root: None,
+                project: Some(project.path().to_path_buf()),
+            };
+            let plan = InstallPlanner::plan(&[entry], request).unwrap();
+            let mut report = super::super::execution_report_for_plan(&plan);
+            report.status = "ok".into();
+            report.package_dir = None;
+
+            let dir = tempfile::tempdir().unwrap();
+            record_in(dir.path(), &report, Some(project.path())).unwrap();
+            assert_eq!(
+                list_in(dir.path())[0].project.is_some(),
+                per_project,
+                "{steps}"
+            );
+        }
     }
 
     #[test]
