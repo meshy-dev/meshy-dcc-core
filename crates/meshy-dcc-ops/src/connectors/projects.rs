@@ -11,6 +11,8 @@ use serde_json::Value;
 
 use super::receipt::{self, InstallReceipt};
 
+#[cfg(feature = "unity-hub-db")]
+mod hub_db;
 #[cfg(test)]
 mod tests;
 
@@ -181,8 +183,15 @@ fn collect(dcc_type: &str, locations: &Locations, receipts: Vec<InstallReceipt>)
 }
 
 fn unity(rows: &mut Projects, base: &Path) {
-    let Some(hub) = read(&base.join("UnityHub/projects-v1.json"))
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+    let folder = base.join("UnityHub");
+    #[cfg(feature = "unity-hub-db")]
+    if let Some(current) = hub_db::projects(&folder) {
+        // Even an empty Hub 4 list supersedes the legacy cache.
+        rows.extend(current);
+        return;
+    }
+    let Some(hub) =
+        read(&folder.join("projects-v1.json")).and_then(|s| serde_json::from_str::<Value>(&s).ok())
     else {
         return;
     };
@@ -193,21 +202,37 @@ fn unity(rows: &mut Projects, base: &Path) {
         let Some(dir) = item["path"].as_str().map(Path::new) else {
             continue;
         };
-        let Some(marker) =
-            local(&dir.join("ProjectSettings/ProjectVersion.txt")).filter(fs::Metadata::is_file)
-        else {
-            continue;
-        };
-        let timestamp = item["lastModified"].as_u64().map_or_else(
-            || modified(&marker),
-            |n| if n >= 1_000_000_000_000 { n / 1000 } else { n },
+        unity_project(
+            rows,
+            dir,
+            item["title"].as_str(),
+            item["version"].as_str(),
+            item["lastModified"].as_u64(),
         );
-        if let Some(row) = add(rows, dir, "unity_hub", timestamp) {
-            if let Some(name) = item["title"].as_str().filter(|s| !s.trim().is_empty()) {
-                row.name = name.to_owned();
-            }
-            row.engine_version = item["version"].as_str().map(str::to_owned);
+    }
+}
+
+fn unity_project(
+    rows: &mut Projects,
+    dir: &Path,
+    title: Option<&str>,
+    version: Option<&str>,
+    time: Option<u64>,
+) {
+    let Some(marker) =
+        local(&dir.join("ProjectSettings/ProjectVersion.txt")).filter(fs::Metadata::is_file)
+    else {
+        return;
+    };
+    let timestamp = time.map_or_else(
+        || modified(&marker),
+        |n| if n >= 1_000_000_000_000 { n / 1000 } else { n },
+    );
+    if let Some(row) = add(rows, dir, "unity_hub", timestamp) {
+        if let Some(name) = title.filter(|s| !s.trim().is_empty()) {
+            row.name = name.to_owned();
         }
+        row.engine_version = version.map(str::to_owned);
     }
 }
 

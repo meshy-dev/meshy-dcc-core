@@ -181,3 +181,193 @@ fn skips_symlinks_in_configs_project_ancestors_and_markers() {
     .unwrap();
     assert!(collect("godot", &locations, vec![]).is_empty());
 }
+
+#[cfg(feature = "unity-hub-db")]
+mod hub_db {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn database(root: &Path) -> Connection {
+        let hub = root.join("UnityHub");
+        fs::create_dir_all(&hub).unwrap();
+        let db = Connection::open(hub.join("hub.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE projects(path TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL);"
+        ).unwrap();
+        db
+    }
+
+    fn insert(db: &Connection, root: &Path, name: &str, updated: i64) {
+        let folder = root.join(name);
+        write(folder.join("ProjectSettings/ProjectVersion.txt"), "");
+        let path = folder.to_str().unwrap();
+        let data = serde_json::json!({
+            "path": path, "title": format!("{name} Quest"), "lastModified": null,
+            "isCustomEditor": false, "version": "6000.6.10f1", "architecture": "arm64",
+            "isFavorite": false
+        });
+        db.execute(
+            "INSERT INTO projects VALUES (?1,?2,?3)",
+            rusqlite::params![path, data.to_string(), updated],
+        )
+        .unwrap();
+    }
+
+    fn legacy(root: &Path) {
+        write(root.join("Island/ProjectSettings/ProjectVersion.txt"), "");
+        write(
+            root.join("UnityHub/projects-v1.json"),
+            &sample(include_str!("fixtures/projects-v1.json"), root),
+        );
+    }
+
+    #[test]
+    fn database_only_orders_by_time_and_skips_bad_rows() {
+        let (_temp, root, locations) = fixture();
+        let db = database(&root);
+        insert(&db, &root, "Forest", 1796632486078);
+        insert(&db, &root, "Garden", 1796634262769);
+        for (name, bad) in [
+            ("Broken", "{"),
+            ("Missing", "{}"),
+            ("Changed", r#"{"title":42,"version":[]}"#),
+        ] {
+            let dir = root.join(name);
+            write(dir.join("ProjectSettings/ProjectVersion.txt"), "");
+            db.execute(
+                "INSERT INTO projects VALUES (?1,?2,9)",
+                [dir.to_str().unwrap(), bad],
+            )
+            .unwrap();
+        }
+        drop(db);
+        let rows = collect("unity", &locations, vec![]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "Garden Quest");
+        assert_eq!(rows[0].last_modified_unix, 1796634262);
+        assert_eq!(rows[0].engine_version.as_deref(), Some("6000.6.10f1"));
+        assert_eq!(rows[1].name, "Forest Quest");
+        assert_eq!(fs::read_dir(root.join("UnityHub")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_recognized_database_supersedes_stale_json_even_when_empty() {
+        let (_temp, root, locations) = fixture();
+        legacy(&root);
+        let db = database(&root);
+        assert!(collect("unity", &locations, vec![]).is_empty());
+        insert(&db, &root, "Garden", 1796634262769);
+        let rows = collect("unity", &locations, vec![]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "Garden Quest");
+    }
+
+    #[test]
+    fn sees_committed_wal_without_touching_the_live_database() {
+        let (_temp, root, locations) = fixture();
+        let db = database(&root);
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+            .unwrap();
+        insert(&db, &root, "Garden", 1796634262769);
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        insert(&db, &root, "Pending", 1796634263000);
+        let files = || {
+            ["hub.db", "hub.db-wal", "hub.db-shm"].map(|name| {
+                let path = root.join("UnityHub").join(name);
+                (
+                    path.metadata().unwrap().modified().unwrap(),
+                    // Windows can deny reads across SQLite's locked SHM bytes.
+                    if cfg!(windows) && name == "hub.db-shm" {
+                        Vec::new()
+                    } else {
+                        fs::read(path).unwrap()
+                    },
+                )
+            })
+        };
+        let before = files();
+        assert!(!before[1].1.is_empty());
+        let rows = collect("unity", &locations, vec![]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "Garden Quest");
+        assert!(files() == before);
+        db.execute_batch("COMMIT").unwrap();
+        assert_eq!(collect("unity", &locations, vec![]).len(), 2);
+    }
+
+    #[test]
+    fn valid_database_preserves_receipts_and_top_twenty() {
+        let (_temp, root, locations) = fixture();
+        let db = database(&root);
+        for i in 1..=25 {
+            insert(
+                &db,
+                &root,
+                &format!("Project{i}"),
+                1_796_632_000_000 + i * 1000,
+            );
+        }
+        insert(&db, &root, "Gone", 1_796_633_000_000);
+        fs::remove_file(root.join("Gone/ProjectSettings/ProjectVersion.txt")).unwrap();
+        let rows = collect(
+            "unity",
+            &locations,
+            vec![receipt("unity", root.join("Project25"), 1)],
+        );
+        assert_eq!(rows.len(), 20);
+        assert_eq!(rows[0].name, "Project25 Quest");
+        assert!(rows[0].installed);
+        assert_eq!(rows[19].name, "Project6 Quest");
+    }
+
+    #[test]
+    fn ignores_account_files_and_views_in_place_of_projects() {
+        let (_temp, root, locations) = fixture();
+        let db = database(&root);
+        insert(&db, &root, "Garden", 1796634262769);
+        drop(db);
+        let dir = root.join("UnityHub");
+        fs::rename(dir.join("hub.db"), dir.join("accounts.db")).unwrap();
+        assert!(collect("unity", &locations, vec![]).is_empty());
+        legacy(&root);
+        Connection::open(dir.join("hub.db"))
+            .unwrap()
+            .execute_batch(
+                "CREATE VIEW projects AS SELECT 'other' AS path, '{}' AS data, 0 AS updated_at",
+            )
+            .unwrap();
+        assert_eq!(collect("unity", &locations, vec![])[0].name, "Island Quest");
+    }
+
+    #[test]
+    fn changed_column_types_fall_back_to_json() {
+        let (_temp, root, locations) = fixture();
+        legacy(&root);
+        Connection::open(root.join("UnityHub/hub.db"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE projects(path TEXT PRIMARY KEY, data BLOB, updated_at INTEGER)",
+            )
+            .unwrap();
+        assert_eq!(collect("unity", &locations, vec![]).len(), 1);
+    }
+
+    #[test]
+    fn unknown_schema_corruption_and_oversize_fall_back_to_json() {
+        let (_temp, root, locations) = fixture();
+        legacy(&root);
+        let path = root.join("UnityHub/hub.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE projects(path TEXT, payload TEXT)")
+            .unwrap();
+        assert_eq!(collect("unity", &locations, vec![])[0].name, "Island Quest");
+        write(path.clone(), "not sqlite");
+        assert_eq!(collect("unity", &locations, vec![])[0].name, "Island Quest");
+        fs::File::create(path)
+            .unwrap()
+            .set_len(128 * 1024 * 1024)
+            .unwrap();
+        assert_eq!(collect("unity", &locations, vec![])[0].name, "Island Quest");
+    }
+}

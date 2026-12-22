@@ -8,6 +8,9 @@ license.workspace = true
 repository.workspace = true
 description = "Shared product operations (connectors, agent skills, bug reports, binary updates) for meshy-dcc CLI and gateway"
 
+[features]
+unity-hub-db = ["dep:rusqlite", "dep:tempfile"]
+
 [dependencies]
 meshy-dcc-lifecycle.workspace = true
 meshy-dcc-paths.workspace = true
@@ -15,9 +18,11 @@ meshy-dcc-updater.workspace = true
 anyhow.workspace = true
 dirs.workspace = true
 reqwest.workspace = true
+rusqlite = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile = { workspace = true, optional = true }
 time = { workspace = true, features = ["parsing"] }
 tokio.workspace = true
 toml = "1"
