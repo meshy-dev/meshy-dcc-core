@@ -287,6 +287,7 @@
   "telemetry.ok": "好",
   "settings.updateAvailable": "{version} 已发布。用以下命令更新：",
   "settings.releaseNotes": "版本说明",
+  "settings.fontLicense": "Barlow 字体许可证",
   "settings.advanced": "高级",
   "settings.dev": "显示开发者信息",
   "settings.devHint": "在侧栏加入默认收起的“开发者”分组：健康状态、工具调用、追踪、日志和 HTTP API。用于排查问题和技术支持。",

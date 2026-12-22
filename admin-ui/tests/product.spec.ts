@@ -1,6 +1,7 @@
 /// The user-facing pages of `meshy-dcc ui`, against the dev-server mocks.
 /// Set PRODUCT_SHOTS=<dir> to also save a screenshot of every page and locale.
 
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 
 import { expect, test, type Page, type Route } from '@playwright/test';
@@ -119,6 +120,18 @@ test.describe('meshy-dcc ui', () => {
     })));
     expect(weights).toEqual([[['400', 'loaded']], [['500', 'loaded']], [['600', 'loaded']]]);
     expect(external).toEqual([]);
+  });
+
+  test('Settings offers the full Barlow license without an external request', async ({ page }) => {
+    await open(page, 'settings');
+    const link = page.getByRole('link', { name: 'Barlow font license' });
+    await expect(link).toHaveAttribute('href', /^data:text\/plain/);
+    const download = page.waitForEvent('download');
+    await link.click();
+    const file = await download;
+    expect(file.suggestedFilename()).toBe('Barlow-OFL.txt');
+    const license = await readFile(new URL('../src/assets/fonts/OFL.txt', import.meta.url));
+    expect(await readFile(await file.path())).toEqual(license);
   });
 
   test('the sidebar has the three pages, open apps and the links out', async ({ page }) => {

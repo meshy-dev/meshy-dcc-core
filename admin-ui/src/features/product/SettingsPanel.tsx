@@ -1,6 +1,7 @@
 import { useState } from 'react';
 
 import type { HealthPayload } from '../../admin-types';
+import barlowLicense from '../../assets/fonts/OFL.txt?url&inline';
 import { SUPPORTED_LOCALES, type SupportedLocale } from '../../i18n';
 import { LOCALE_LABELS } from '../../locale';
 import type { ThemeMode } from '../../theme';
@@ -192,6 +193,7 @@ export function SettingsPanel(props: {
               <span className="pd-note pd-row-meta">
                 {update.data && !update.data.update_available && <span>{t('product.settings.upToDate')}</span>}
                 <ExternalLink href={t('product.link.releaseNotes')} className="pd-a">{t('product.settings.releaseNotes')}</ExternalLink>
+                <a className="pd-a" href={barlowLicense} download="Barlow-OFL.txt">{t('product.settings.fontLicense')}</a>
               </span>
             </div>
             <button type="button" className="pd-btn secondary" aria-busy={update.isFetching} disabled={update.isFetching || !version}

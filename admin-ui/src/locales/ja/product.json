@@ -287,6 +287,7 @@
   "telemetry.ok": "OK",
   "settings.updateAvailable": "{version} が利用可能です。次のコマンドで更新します：",
   "settings.releaseNotes": "リリースノート",
+  "settings.fontLicense": "Barlow フォントライセンス",
   "settings.advanced": "詳細",
   "settings.dev": "開発者向けの詳細を表示",
   "settings.devHint": "サイドバーに折りたたまれた「開発者」セクションを追加します：ヘルス、ツール呼び出し、トレース、ログ、HTTP API。トラブルシューティングとサポート用です。",
