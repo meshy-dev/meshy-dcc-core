@@ -1267,6 +1267,8 @@ class _Launchd:
             "MESHY_DCC_GATEWAY_REMOTE_PORT",
             *gws._OPTIONS,
             *gws.SERVICE_BLIND_ENV,
+            "DO_NOT_TRACK",
+            "MESHY_DCC_TELEMETRY",
         ):
             monkeypatch.delenv(variable, raising=False)
 
@@ -1299,6 +1301,9 @@ def _ensure_with_service(monkeypatch, home, launchd, *, port=19765, registry=Non
 
 def test_a_registered_service_is_started_by_launchd(tmp_path, monkeypatch):
     launchd = _Launchd(monkeypatch, tmp_path)
+    # Neither opts out, so neither is a difference.
+    monkeypatch.setenv("DO_NOT_TRACK", "0")
+    monkeypatch.setenv("MESHY_DCC_TELEMETRY", "1")
     result, launched = _ensure_with_service(monkeypatch, tmp_path, launchd)
     assert launched == []
     assert result["pid"] == 4242
@@ -1306,7 +1311,7 @@ def test_a_registered_service_is_started_by_launchd(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "case", ["not_loaded", "other_home", "other_registry", "other_option", "option_off", "other_database"]
+    "case", ["not_loaded", "other_home", "other_registry", "other_option", "option_off", "other_database", "opted_out"]
 )
 def test_a_service_launchd_cannot_start_as_asked_still_keeps_the_gateway(tmp_path, monkeypatch, case):
     launchd = _Launchd(
@@ -1317,6 +1322,8 @@ def test_a_service_launchd_cannot_start_as_asked_still_keeps_the_gateway(tmp_pat
     )
     if case in ("other_option", "option_off"):
         monkeypatch.setenv("MESHY_DCC_NO_ADMIN", "1" if case == "other_option" else "0")
+    if case == "opted_out":
+        monkeypatch.setenv("DO_NOT_TRACK", "1")
     if case == "other_database":
         monkeypatch.setenv("MESHY_DCC_GATEWAY_ADMIN_DB", str(tmp_path / "admin.db"))
     registry = tmp_path / "elsewhere" if case == "other_registry" else None

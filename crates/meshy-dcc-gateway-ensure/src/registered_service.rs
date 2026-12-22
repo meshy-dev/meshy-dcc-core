@@ -22,8 +22,7 @@ pub const DEFAULT_GATEWAY_PORT: u16 = 19765;
 /// Gateway settings that come from the environment only. The OS starts the
 /// service without the caller's environment, so a caller that sets one launches
 /// its gateway itself. `python/meshy_dcc_core/constants.py` has the same list.
-const SERVICE_BLIND_ENV: [&str; 21] = [
-    "DO_NOT_TRACK",
+const SERVICE_BLIND_ENV: [&str; 19] = [
     "MESHY_DCC_ADMIN_PATH",
     "MESHY_DCC_DATA_DIR",
     "MESHY_DCC_GATEWAY_ADMIN_DB",
@@ -43,8 +42,24 @@ const SERVICE_BLIND_ENV: [&str; 21] = [
     "MESHY_DCC_RELAY_SOURCES",
     "MESHY_DCC_SETTINGS_FILE",
     "MESHY_DCC_STALE_TIMEOUT",
-    "MESHY_DCC_TELEMETRY",
 ];
+
+/// Whether this environment changes the gateway in a way the service would not
+/// see: one of the settings above, or a telemetry opt-out. The opt-outs count
+/// only when they are one, read as `meshy_dcc_updater::telemetry` reads them.
+fn sets_what_the_service_cannot_see(env: impl Fn(&str) -> Option<String>) -> bool {
+    let on = |value: &str| {
+        !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no" | "off"
+        )
+    };
+    SERVICE_BLIND_ENV
+        .iter()
+        .any(|name| env(name).is_some_and(|value| !value.is_empty()))
+        || env("DO_NOT_TRACK").is_some_and(|value| on(&value))
+        || env("MESHY_DCC_TELEMETRY").is_some_and(|value| !on(&value))
+}
 
 /// The registered service: what it runs, and on macOS the plist saying so.
 #[derive(Debug, Clone)]
@@ -106,9 +121,7 @@ pub fn start_registered_service(
         && same_path(exe, &service.program)
         && same_path(registry_dir, &meshy_dcc_paths::home_registry_dir().ok()?)
         && flags.match_args(&service.args)
-        && !SERVICE_BLIND_ENV
-            .iter()
-            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+        && !sets_what_the_service_cannot_see(|name| std::env::var(name).ok());
     (same && service.is_loaded() && service.start()).then_some(service)
 }
 
@@ -320,6 +333,18 @@ mod tests {
         assert_eq!(service(&["gateway", "--gateway-persist"]).port(), 19765);
         assert_eq!(service(&["gateway", "--port", "29765"]).port(), 29765);
         assert_eq!(service(&["gateway", "--port"]).port(), 19765);
+    }
+
+    #[test]
+    fn a_telemetry_variable_counts_only_as_an_opt_out() {
+        let sees = |name: &str, value: &str| {
+            sets_what_the_service_cannot_see(|asked| (asked == name).then(|| value.to_string()))
+        };
+        assert!(sees("DO_NOT_TRACK", "1"));
+        assert!(!sees("DO_NOT_TRACK", "0"));
+        assert!(sees("MESHY_DCC_TELEMETRY", "0"));
+        assert!(!sees("MESHY_DCC_TELEMETRY", "1"));
+        assert!(sees("MESHY_DCC_GATEWAY_ADMIN_DB", "/tmp/a.db"));
     }
 
     #[test]

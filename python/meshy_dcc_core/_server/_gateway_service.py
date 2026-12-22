@@ -20,6 +20,7 @@ from meshy_dcc_core.constants import ENV_DISCOVER_MDNS
 from meshy_dcc_core.constants import ENV_GATEWAY_REMOTE_PORT
 from meshy_dcc_core.constants import ENV_NO_ADMIN
 from meshy_dcc_core.constants import ENV_SEMANTIC_SEARCH_ENABLED
+from meshy_dcc_core.constants import ENV_TELEMETRY
 from meshy_dcc_core.constants import SERVICE_BLIND_ENV
 
 _DEFAULT_GATEWAY_PORT = 19765
@@ -118,7 +119,9 @@ def start_registered_service(cmd: list[str], env: dict[str, str], registry_path:
         wanted = flag if value in ("1", "true", "t", "yes", "y", "on") else f"{flag}=false"
         if value and wanted not in service:
             return None
-    if any(env.get(name) for name in SERVICE_BLIND_ENV):
+    # A telemetry variable counts only when it opts out.
+    opted_out = _is_on(env.get("DO_NOT_TRACK", "")) or not _is_on(env.get(ENV_TELEMETRY, "1"))
+    if opted_out or any(env.get(name) for name in SERVICE_BLIND_ENV):
         return None
     home_registry = Path.home() / ".meshy-dcc" / "registry"
     if not _same_path(cmd[0], service[0]) or not _same_path(registry_path, home_registry):
@@ -129,6 +132,10 @@ def start_registered_service(cmd: list[str], env: dict[str, str], registry_path:
     if loaded_from is None or not _same_path(loaded_from, _launch_agent_path()):
         return None
     return launchd if launchd.start() else None
+
+
+def _is_on(value: str) -> bool:
+    return value.strip().lower() not in ("", "0", "false", "no", "off")
 
 
 def _same_path(left: str | Path, right: str | Path) -> bool:
