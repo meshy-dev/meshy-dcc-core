@@ -1096,6 +1096,17 @@ mod tests {
         assert!(is_process_alive(std::process::id()));
     }
 
+    /// Minimal containers have no `kill` program.
+    #[cfg(unix)]
+    #[test]
+    fn test_is_process_alive_needs_no_other_program() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::test_is_process_alive_current"])
+            .env("PATH", "/nonexistent")
+            .status();
+        assert!(status.unwrap().success());
+    }
+
     #[test]
     fn test_is_process_alive_invalid() {
         // PIDs are well under 10 million on every OS.

@@ -739,6 +739,19 @@ mod tests {
         let dir = staging_dir("meshy-dcc").unwrap();
         assert!(dir.to_string_lossy().contains("meshy-dcc"));
         assert!(dir.to_string_lossy().contains("update"));
+        #[cfg(target_os = "linux")]
+        assert!(dir.is_absolute() && dir.ends_with("meshy-dcc/update/meshy-dcc"));
+    }
+
+    /// XDG: an empty `XDG_DATA_HOME` counts as unset.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn staging_dir_is_reasonable_with_an_empty_xdg_data_home() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::staging_dir_is_reasonable"])
+            .env("XDG_DATA_HOME", "")
+            .status();
+        assert!(status.unwrap().success());
     }
 
     #[test]

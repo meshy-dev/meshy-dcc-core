@@ -71,14 +71,12 @@ mod tests {
     #[test]
     fn test_best_available_can_capture() {
         let (backend, kind) = best_available();
-        // If the best backend is Mock, capture must succeed.
-        // If it's a GPU backend (DXGI/X11), it may fail in headless CI — that's OK.
-        if kind == crate::types::CaptureBackendKind::Mock {
+        // Only DXGI may fail, on a Windows machine without a desktop.
+        if kind != crate::types::CaptureBackendKind::DxgiDesktopDuplication {
             let cfg = crate::types::CaptureConfig::default();
             let result = backend.capture(&cfg);
-            assert!(result.is_ok(), "Mock capture failed: {:?}", result.err());
+            assert!(result.is_ok(), "{kind:?} failed: {:?}", result.err());
         }
-        // For non-mock backends we only assert is_available was reported correctly.
         assert!(backend.is_available());
     }
 }
