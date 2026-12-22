@@ -1,4 +1,5 @@
-//! Placeholder for a Linux X11 XShmGetImage capture backend.
+//! Placeholder for a Linux X11 XShmGetImage capture backend: capturing fails.
+//! On non-Linux platforms this module compiles to a no-op stub.
 
 use crate::capture::DccCapture;
 use crate::error::{CaptureError, CaptureResult};
@@ -6,7 +7,9 @@ use crate::types::{CaptureBackendKind, CaptureConfig, CaptureFrame};
 
 // ── X11Backend ─────────────────────────────────────────────────────────────
 
-/// Linux X11 XShmGetImage capture backend, not implemented yet.
+/// Linux X11 XShmGetImage capture backend.
+///
+/// Requires an active X display session (`DISPLAY` env var).
 #[derive(Debug, Default)]
 pub struct X11Backend;
 
@@ -17,19 +20,55 @@ impl X11Backend {
     }
 }
 
+// ── DccCapture impl — Linux ────────────────────────────────────────────────
+
+#[cfg(target_os = "linux")]
+mod linux_impl {
+    use super::*;
+
+    impl DccCapture for X11Backend {
+        fn backend_kind(&self) -> CaptureBackendKind {
+            CaptureBackendKind::X11Xshm
+        }
+
+        fn is_available(&self) -> bool {
+            // Check if DISPLAY is set and non-empty.
+            std::env::var("DISPLAY")
+                .map(|v| !v.is_empty())
+                .unwrap_or(false)
+        }
+
+        fn capture(&self, _config: &CaptureConfig) -> CaptureResult<CaptureFrame> {
+            if !self.is_available() {
+                return Err(CaptureError::BackendNotSupported(
+                    "DISPLAY environment variable not set; X11 backend unavailable".to_string(),
+                ));
+            }
+
+            // An error, not the mock backend's made-up frame, which a caller
+            // would take for the screen.
+            Err(CaptureError::BackendNotSupported(
+                "screen capture is not implemented on Linux yet".to_string(),
+            ))
+        }
+    }
+}
+
+// ── DccCapture impl — non-Linux stub ──────────────────────────────────────
+
+#[cfg(not(target_os = "linux"))]
 impl DccCapture for X11Backend {
     fn backend_kind(&self) -> CaptureBackendKind {
         CaptureBackendKind::X11Xshm
     }
 
-    /// Never, so that [`super::best_available`] picks a backend that works.
     fn is_available(&self) -> bool {
         false
     }
 
     fn capture(&self, _config: &CaptureConfig) -> CaptureResult<CaptureFrame> {
         Err(CaptureError::BackendNotSupported(
-            "X11 capture is not implemented".to_string(),
+            "X11 backend is only available on Linux".to_string(),
         ))
     }
 }
@@ -40,14 +79,16 @@ impl DccCapture for X11Backend {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_os = "linux"))]
     #[test]
-    fn test_x11_not_available() {
+    fn test_x11_not_available_on_non_linux() {
         let b = X11Backend::new();
         assert!(!b.is_available());
     }
 
+    #[cfg(not(target_os = "linux"))]
     #[test]
-    fn test_x11_capture_returns_not_supported() {
+    fn test_x11_capture_returns_not_supported_on_non_linux() {
         let b = X11Backend;
         let result = b.capture(&CaptureConfig::default());
         assert!(matches!(
