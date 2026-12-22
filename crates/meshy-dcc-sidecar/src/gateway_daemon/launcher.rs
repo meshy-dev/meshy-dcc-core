@@ -465,8 +465,7 @@ async fn wait_gateway_ready(
 // ── Spawn helper ───────────────────────────────────────────────────────────
 
 fn launch_gateway(opts: &EnsureGatewayOptions) -> anyhow::Result<Launched> {
-    let exe =
-        std::env::current_exe().context("resolving current executable for detached gateway")?;
+    let exe = ensure::current_exe().context("resolving current executable for detached gateway")?;
     let idle_timeout_secs = opts.idle_timeout_secs();
     let cmd_args = ensure::gateway_command_args(
         &opts.host,

@@ -294,7 +294,7 @@ pub(crate) fn acquire_pid_file(
 }
 
 pub(crate) fn spawn_pid_cleanup_watcher(path: &std::path::Path, pid: u32) {
-    let Ok(exe) = std::env::current_exe() else {
+    let Ok(exe) = meshy_dcc_updater::current_exe() else {
         tracing::warn!("failed to resolve current executable for PID cleanup watcher");
         return;
     };

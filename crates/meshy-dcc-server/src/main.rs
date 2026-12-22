@@ -6,6 +6,8 @@ fn main() -> anyhow::Result<()> {
     // SAFETY: this is the first thing the process does, before the runtime
     // below or any other thread exists to read or write the environment.
     unsafe { meshy_dcc_updater::leave_staged::take_from_environment() };
+    // Before an update can replace the file.
+    let _ = meshy_dcc_updater::current_exe();
     // Before any gateway starts in this process.
     #[cfg(feature = "webapp-import")]
     meshy_dcc_webapp_bridge::register();

@@ -28,7 +28,7 @@ pub mod settings;
 pub mod telemetry;
 mod update_set;
 
-pub use relaunch::relaunch_current_exe;
+pub use relaunch::{current_exe, relaunch_current_exe};
 
 const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
 
