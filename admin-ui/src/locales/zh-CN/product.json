@@ -149,6 +149,7 @@
   "connectors.install": "安装",
   "connectors.upgradeRequired": "请更新 {app} 连接器并重启 {app}，然后再使用 Send To。",
   "connectors.restart": "请重启 {app} 以加载更新后的连接器。",
+  "connectors.restartIfOpen": "如果 {app} 已打开，请重启它。",
   "connectors.restartConfirm": "{app} 正在运行，确定更新连接器吗？更新后请重启 {app}。",
   "connectors.update": "更新",
   "connectors.addToProject": "装入项目",

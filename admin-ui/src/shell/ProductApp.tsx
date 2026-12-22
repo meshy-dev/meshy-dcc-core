@@ -17,12 +17,13 @@ import {
   useConnectorsQuery,
 } from '../features/product';
 import { useImportTargets } from '../features/product/api';
-import { InstallerContext, RestartConfirmation, UpgradeBanner, useConnectorInstaller } from '../features/product/ConnectorUpdates';
+import { type Installer, InstallerContext, RestartConfirmation, UpgradeBanner } from '../features/product/ConnectorUpdates';
 import { useStatsQuery } from '../hooks/queries';
 import type { SupportedLocale } from '../i18n';
 import type { ThemeMode } from '../theme';
 
 export type ProductAppProps = {
+  installer: Installer;
   activePanel: Panel;
   settingsVisit: number;
   health: HealthPayload | undefined;
@@ -43,6 +44,7 @@ export type ProductAppProps = {
 };
 
 export function ProductApp({
+  installer,
   activePanel,
   settingsVisit,
   health,
@@ -61,7 +63,6 @@ export function ProductApp({
   onRecheckWorkers,
   t,
 }: ProductAppProps) {
-  const installer = useConnectorInstaller();
   const [focusUpdates, setFocusUpdates] = useState(false);
   useEffect(() => {
     if (activePanel !== 'connectors') setFocusUpdates(false);

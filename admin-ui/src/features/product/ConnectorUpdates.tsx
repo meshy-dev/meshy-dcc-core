@@ -6,7 +6,7 @@ import { CopyButton, Tag, type T } from './ui';
 
 type Outcome =
   | { tone: 'busy' }
-  | { tone: 'ok'; version: string; restart: boolean }
+  | { tone: 'ok'; version: string; restart: 'always' | 'ifOpen' | null }
   | { tone: 'err'; code: string | null; details: string };
 
 type PathForm = { dccType: string; kind: 'project' | 'app'; project?: string; candidates?: string[] };
@@ -29,9 +29,10 @@ export function useConnectorInstaller() {
     record({ tone: 'busy' });
     try {
       const report = await install.mutateAsync({ dcc_type: dccType, ...paths });
-      // A partial install registers when the host starts.
-      if (report.status === 'ok' || report.status === 'partial') {
-        record({ tone: 'ok', version: report.adapter_version, restart: view.running });
+      // A partial report can mean deferred registration or a failed rollback.
+      if (!report.error && (report.status === 'ok' || report.status === 'partial')) {
+        const restart = view.running ? 'always' : report.status === 'partial' ? 'ifOpen' : null;
+        record({ tone: 'ok', version: report.adapter_version, restart });
         setForm(null);
         return;
       }
@@ -68,7 +69,7 @@ export function useConnectorInstaller() {
   return { pending, outcomes, runInstall, form, openProject, closeForm, confirmation, respond };
 }
 
-type Installer = ReturnType<typeof useConnectorInstaller>;
+export type Installer = ReturnType<typeof useConnectorInstaller>;
 type ActionProps = { view: ConnectorView; installer: Installer; t: T };
 
 export const InstallerContext = createContext<Installer | null>(null);
@@ -108,7 +109,7 @@ export function InstallFeedback({ view, installer, t }: ActionProps) {
   if (result.tone === 'ok') return (
     <div role="status" className="pd-result pd-note">
       {t('product.connectors.done', { app, version: result.version })}
-      {result.restart && ' ' + t('product.connectors.restart', { app })}
+      {result.restart && ' ' + t(result.restart === 'always' ? 'product.connectors.restart' : 'product.connectors.restartIfOpen', { app })}
     </div>
   );
   const hint = result.code === 'DCC_PATH_REQUIRED'

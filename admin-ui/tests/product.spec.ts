@@ -185,6 +185,7 @@ test.describe('meshy-dcc ui', () => {
     expect(requests).toEqual([]);
     await row.getByRole('button', { name: 'Install' }).click();
     await expect(row).toHaveCount(0);
+    await expect(page.locator('.pd-list li[aria-current]')).toContainText('Restart Unity if it is open');
     expect(requests).toEqual([{ dcc_type: 'unity', project: '/Games/Island' }]);
   });
 
@@ -1914,6 +1915,44 @@ test('a connector keeps progress and failure details across tabs', async ({ page
   await expect(maya.locator('pre')).toContainText('host_never_started');
   await expect(maya.getByRole('button', { name: 'Copy' })).toBeVisible();
   expect(sent).toEqual([{ dcc_type: 'maya' }, { dcc_type: 'maya', dcc_path: '/apps/B' }]);
+});
+
+test('a connector install can request a path while Developer Logs is open', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('meshy-dcc-ui-developer', '1'));
+  await page.route('**/admin/api/imports/targets', route => route.fulfill({ json: { instances: [] } }));
+  let finish!: () => void;
+  const delay = new Promise<void>(resolve => { finish = resolve; });
+  await page.route('**/admin/api/connectors/install', async route => {
+    await delay;
+    await route.fulfill({ json: { status: 'failed', error: { code: 'DCC_PATH_REQUIRED', message: 'maya was not found' } } });
+  });
+  await open(page, 'connectors&dcc=maya');
+  const maya = page.locator('.pd-list li').filter({ hasText: 'Maya' });
+  await maya.getByRole('button', { name: 'Install', exact: true }).click();
+  await expect(maya.getByRole('status')).toContainText('Installing Maya');
+  const nav = page.locator('.pd-sidebar');
+  await nav.getByRole('button', { name: 'Developer' }).click();
+  await nav.getByRole('button', { name: 'Logs', exact: true }).click();
+  await expect(page).toHaveURL(/panel=logs/);
+  const response = page.waitForResponse('**/admin/api/connectors/install');
+  finish();
+  await response;
+  await nav.getByRole('button', { name: 'Connectors', exact: true }).click();
+  await expect(maya.getByRole('textbox')).toBeVisible();
+  await expect(maya.getByRole('status')).toContainText('Maya was not found');
+});
+
+test('a partial connector report with an error does not claim success', async ({ page }) => {
+  await page.route('**/admin/api/imports/targets', route => route.fulfill({ json: { instances: [] } }));
+  await page.route('**/admin/api/connectors/install', route => route.fulfill({ json: {
+    status: 'partial', error: { code: 'ROLLBACK_FAILED', message: 'Could not restore files' },
+  } }));
+  await open(page, 'connectors&dcc=maya');
+  const maya = page.locator('.pd-list li[aria-current]');
+  await maya.getByRole('button', { name: 'Install', exact: true }).click();
+  await expect(maya.getByRole('status')).toContainText('Installation failed');
+  await maya.locator('summary').click();
+  await expect(maya.locator('pre')).toContainText('Could not restore files');
 });
 
 test('the same connector can be installed on a supported machine', async ({ page }) => {

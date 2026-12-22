@@ -149,6 +149,7 @@
   "connectors.install": "설치",
   "connectors.upgradeRequired": "Send To를 사용하려면 {app} 커넥터를 업데이트한 후 {app}을(를) 다시 시작하세요.",
   "connectors.restart": "업데이트된 커넥터를 로드하려면 {app}을(를) 다시 시작하세요.",
+  "connectors.restartIfOpen": "{app}이(가) 열려 있으면 다시 시작하세요.",
   "connectors.restartConfirm": "{app} 실행 중에 커넥터를 업데이트할까요? 업데이트 후 {app}을(를) 다시 시작하세요.",
   "connectors.update": "업데이트",
   "connectors.addToProject": "프로젝트에 추가",

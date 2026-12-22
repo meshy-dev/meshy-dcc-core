@@ -149,6 +149,7 @@
   "connectors.install": "Install",
   "connectors.upgradeRequired": "Update the {app} connector to use Send To. Restart {app} after updating.",
   "connectors.restart": "Restart {app} to load the updated connector.",
+  "connectors.restartIfOpen": "Restart {app} if it is open.",
   "connectors.restartConfirm": "Update the connector while {app} is open? Restart {app} after updating.",
   "connectors.update": "Update",
   "connectors.addToProject": "Add to a project",

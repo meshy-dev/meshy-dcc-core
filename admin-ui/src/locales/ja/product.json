@@ -149,6 +149,7 @@
   "connectors.install": "インストール",
   "connectors.upgradeRequired": "Send To を使うには、{app} コネクタを更新し、{app} を再起動してください。",
   "connectors.restart": "更新したコネクタを読み込むには、{app} を再起動してください。",
+  "connectors.restartIfOpen": "{app} が開いている場合は再起動してください。",
   "connectors.restartConfirm": "{app} の実行中にコネクタを更新しますか？ 更新後に {app} を再起動してください。",
   "connectors.update": "更新",
   "connectors.addToProject": "プロジェクトに追加",
