@@ -109,14 +109,14 @@ class LaunchdService:
         """
         variables: dict[str, str] = {}
         in_environment = False
-        for line in map(str.strip, (_launchctl("print", self._target) or "").splitlines()):
-            name, separator, value = line.partition(" => ")
-            if line.endswith(" = {"):
+        for line in map(str.lstrip, (_launchctl("print", self._target) or "").splitlines()):
+            name, separator, value = line.partition(" =>")
+            if separator and in_environment:
+                variables[name] = value[1:]
+            elif line.endswith(" = {"):
                 in_environment = line == "environment = {" or line.endswith(" environment = {")
             elif line == "}":
                 in_environment = False
-            elif separator and in_environment:
-                variables[name] = value
         return variables
 
     def pid(self) -> int | None:
@@ -185,7 +185,8 @@ def _turns_telemetry_off(env: dict[str, str]) -> bool:
 def _saved_telemetry_off(env: dict[str, str], service_env: dict[str, str]) -> bool:
     """Whether the saved setting the service reads is off; unreadable counts as on."""
     path = env.get(ENV_SETTINGS_FILE) or ""
-    if path != (service_env.get(ENV_SETTINGS_FILE) or ""):
+    # A relative path is another file in the service's directory.
+    if path != (service_env.get(ENV_SETTINGS_FILE) or "") or (path and not Path(path).is_absolute()):
         return False
     try:
         saved = Path(path) if path else Path.home() / ".meshy-dcc" / "settings.json"

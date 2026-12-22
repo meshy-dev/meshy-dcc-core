@@ -1356,7 +1356,7 @@ def test_a_service_launchd_cannot_start_as_asked_still_keeps_the_gateway(tmp_pat
 
 
 @pytest.mark.parametrize("caller", ["nothing", "MESHY_DCC_TELEMETRY=0", "DO_NOT_TRACK=1"])
-@pytest.mark.parametrize("service", ["nothing", "MESHY_DCC_TELEMETRY=0", "DO_NOT_TRACK=1"])
+@pytest.mark.parametrize("service", ["nothing", "MESHY_DCC_TELEMETRY=0", "MESHY_DCC_TELEMETRY=", "DO_NOT_TRACK=1"])
 @pytest.mark.parametrize("saved", ["on", "off", "unreadable"])
 def test_launchd_is_left_out_only_when_the_service_would_send_what_the_caller_turned_off(
     tmp_path, monkeypatch, saved, service, caller
@@ -1391,6 +1391,16 @@ def test_the_service_environment_is_what_launchd_will_start_it_with(tmp_path, mo
     launchd.environment["MESHY_DCC_SETTINGS_FILE"] = "/elsewhere/settings.json"
     _result, launched = _ensure_with_service(monkeypatch, tmp_path, launchd)
     assert launched
+
+    # A relative path is another file in the service's directory.
+    monkeypatch.chdir(tmp_path / ".meshy-dcc")
+    for path in ("settings.json", str(tmp_path / ".meshy-dcc" / "settings.json")):
+        launchd = _Launchd(monkeypatch, tmp_path)
+        monkeypatch.setenv("MESHY_DCC_TELEMETRY", "0")
+        monkeypatch.setenv("MESHY_DCC_SETTINGS_FILE", path)
+        launchd.environment["MESHY_DCC_SETTINGS_FILE"] = path
+        _result, launched = _ensure_with_service(monkeypatch, tmp_path, launchd)
+        assert bool(launched) == (path == "settings.json")
 
 
 @pytest.mark.parametrize(

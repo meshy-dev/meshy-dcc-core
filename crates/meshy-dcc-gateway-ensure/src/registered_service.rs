@@ -60,8 +60,12 @@ fn service_does_as_asked(
 ) -> bool {
     let asked = |name: &str| caller(name).filter(|value| !value.is_empty());
     let has = |name: &str| service(name).filter(|value| !value.is_empty());
-    // Another settings file may say anything, so it counts as on.
-    let saved_telemetry = saved_telemetry || has(SETTINGS_FILE_ENV) != asked(SETTINGS_FILE_ENV);
+    // Another settings file may say anything, so it counts as on. A relative
+    // path is another file in the service's directory.
+    let file = asked(SETTINGS_FILE_ENV);
+    let same_file =
+        has(SETTINGS_FILE_ENV) == file && file.is_none_or(|file| Path::new(&file).is_absolute());
+    let saved_telemetry = saved_telemetry || !same_file;
     let service_sends = disabled_reason_from(&service, saved_telemetry, false).is_none();
     let turned_off = disabled_reason_from(&caller, true, false).is_some();
     !(service_sends && turned_off)
@@ -279,13 +283,14 @@ fn job_field<'a>(job: &'a str, name: &str) -> Option<&'a str> {
 fn job_environment(job: &str) -> HashMap<String, String> {
     let mut in_environment = false;
     let mut variables = HashMap::new();
-    for line in job.lines().map(str::trim) {
-        if let Some(section) = line.strip_suffix(" = {") {
+    for line in job.lines().map(str::trim_start) {
+        if let Some((name, value)) = line.split_once(" =>").filter(|_| in_environment) {
+            let value = value.strip_prefix(' ').unwrap_or(value);
+            variables.insert(name.to_string(), value.to_string());
+        } else if let Some(section) = line.strip_suffix(" = {") {
             in_environment = section == "environment" || section.ends_with(" environment");
         } else if line == "}" {
             in_environment = false;
-        } else if let Some((name, value)) = line.split_once(" => ").filter(|_| in_environment) {
-            variables.insert(name.to_string(), value.to_string());
         }
     }
     variables
@@ -412,9 +417,12 @@ mod tests {
             }
         }
         // The saved setting is the service's only when both read the same file.
-        let elsewhere = [(SETTINGS_FILE_ENV, "/elsewhere.json")];
-        assert!(!as_asked(off[0], &elsewhere, false));
-        assert!(as_asked(&[off[0][0], elsewhere[0]], &elsewhere, false));
+        let file = std::env::temp_dir().join("settings.json");
+        let file = [(SETTINGS_FILE_ENV, file.to_str().unwrap())];
+        assert!(!as_asked(off[0], &file, false));
+        assert!(as_asked(&[off[0][0], file[0]], &file, false));
+        let relative = [(SETTINGS_FILE_ENV, "settings.json")];
+        assert!(!as_asked(&[off[0][0], relative[0]], &relative, false));
     }
 
     #[test]
@@ -432,9 +440,15 @@ mod tests {
         let job = "gui/501/ai.meshy.dcc.gateway = {\n\tpath = /a/b.plist\n\n\targuments = {\n\
             \t\tDO_NOT_TRACK => 1\n\t}\n\n\tinherited environment = {\n\t\tA => 0\n\
             \t\tB => x = y => z\n\t}\n\n\tdefault environment = {\n\t\tPATH => /bin\n\t}\n\n\
-            \tenvironment = {\n\t\tA => 1\n\t}\n\n\tpid = 42\n\tsemaphores = {\n\
+            \tenvironment = {\n\t\tA => 1\n\t\tD => \n\t\tE =>\n\t}\n\n\tpid = 42\n\tsemaphores = {\n\
             \t\tC => 0\n\t}\n}";
-        let expected = [("A", "1"), ("B", "x = y => z"), ("PATH", "/bin")];
+        let expected = [
+            ("A", "1"),
+            ("B", "x = y => z"),
+            ("PATH", "/bin"),
+            ("D", ""),
+            ("E", ""),
+        ];
         assert_eq!(
             job_environment(job),
             expected.map(|(k, v)| (k.to_string(), v.to_string())).into()
