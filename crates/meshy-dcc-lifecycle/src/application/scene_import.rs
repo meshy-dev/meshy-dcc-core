@@ -4,12 +4,12 @@
 //!
 //! - Path/URL/secret scrubbing for import read-back messages and node names
 //! - `ImportOutcome` and `parse_import_result` for connector `ImportToSceneResult`
-//! - Bundled connector catalog install-command formatting (`connector_install_command`)
+//! - Connector catalog facts and install commands (`ConnectorCatalog`)
 //! - Shared gateway import job timeout budgets
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use meshy_dcc_catalog::CatalogEntry;
@@ -564,11 +564,61 @@ pub fn bundled_entries() -> &'static [CatalogEntry] {
     ENTRIES.get_or_init(|| meshy_dcc_catalog::load_from_str(BUNDLED_CATALOG).unwrap_or_default())
 }
 
-/// The bundled catalog's connector entries, keyed by DCC type as entries
-/// spell it, trimmed and in lower case.
-pub fn bundled_hosts() -> &'static BTreeMap<String, CatalogHost> {
-    static HOSTS: OnceLock<BTreeMap<String, CatalogHost>> = OnceLock::new();
-    HOSTS.get_or_init(|| catalog_hosts(bundled_entries(), current_platform_key()))
+/// One catalog's entries, and what they say about each connector on this
+/// system.
+#[derive(Debug)]
+pub struct ConnectorCatalog {
+    entries: Vec<CatalogEntry>,
+    hosts: BTreeMap<String, CatalogHost>,
+}
+
+impl ConnectorCatalog {
+    #[must_use]
+    pub fn new(entries: Vec<CatalogEntry>) -> Self {
+        let hosts = catalog_hosts(&entries, current_platform_key());
+        Self { entries, hosts }
+    }
+
+    /// The catalog compiled into this binary.
+    pub fn bundled() -> Arc<Self> {
+        static BUNDLED: OnceLock<Arc<ConnectorCatalog>> = OnceLock::new();
+        BUNDLED
+            .get_or_init(|| Arc::new(Self::new(bundled_entries().to_vec())))
+            .clone()
+    }
+
+    #[must_use]
+    pub fn entries(&self) -> &[CatalogEntry] {
+        &self.entries
+    }
+
+    /// The connectors, keyed by DCC type as entries spell it, trimmed and in
+    /// lower case.
+    #[must_use]
+    pub fn hosts(&self) -> &BTreeMap<String, CatalogHost> {
+        &self.hosts
+    }
+
+    /// The connector of `dcc_type`, however it is spelled.
+    #[must_use]
+    pub fn host(&self, dcc_type: &str) -> Option<CatalogHost> {
+        let key = normalized_dcc_key(dcc_type);
+        self.hosts
+            .iter()
+            .find(|(dcc, _)| normalized_dcc_key(dcc) == key)
+            .map(|(_, host)| *host)
+    }
+
+    /// The command that installs or upgrades the `dcc_type` connector, with
+    /// `--project <project-folder>` when this catalog lists it as a
+    /// per-project connector.
+    #[must_use]
+    pub fn install_command(&self, dcc_type: &str) -> String {
+        install_command(
+            dcc_type,
+            self.host(dcc_type).is_some_and(|host| host.per_project),
+        )
+    }
 }
 
 /// Connector facts of `entries` on `platform` (`macos-arm64`, ...).
@@ -608,15 +658,6 @@ pub fn catalog_hosts(entries: &[CatalogEntry], platform: &str) -> BTreeMap<Strin
     hosts
 }
 
-/// The bundled catalog's entry for `dcc_type`, however it is spelled.
-pub fn catalog_host(dcc_type: &str) -> Option<CatalogHost> {
-    let key = normalized_dcc_key(dcc_type);
-    bundled_hosts()
-        .iter()
-        .find(|(dcc, _)| normalized_dcc_key(dcc) == key)
-        .map(|(_, host)| *host)
-}
-
 /// The command a user runs to install or upgrade the `dcc_type` connector.
 /// A per-project connector's command carries the literal `<project-folder>`.
 #[must_use]
@@ -628,15 +669,10 @@ pub fn install_command(dcc_type: &str, per_project: bool) -> String {
     }
 }
 
-/// The command that installs or upgrades the `dcc_type` connector, with
-/// `--project <project-folder>` when the bundled catalog lists it as a
-/// per-project connector.
+/// [`ConnectorCatalog::install_command`] of the catalog in effect.
 #[must_use]
 pub fn connector_install_command(dcc_type: &str) -> String {
-    install_command(
-        dcc_type,
-        catalog_host(dcc_type).is_some_and(|host| host.per_project),
-    )
+    ConnectorCatalog::current().install_command(dcc_type)
 }
 
 /// The catalog's key for the running system.
@@ -677,13 +713,14 @@ mod tests {
     }
 
     #[test]
-    fn connector_install_command_handles_per_project_hosts() {
+    fn install_command_handles_per_project_hosts() {
+        let catalog = ConnectorCatalog::bundled();
         assert_eq!(
-            connector_install_command("blender"),
+            catalog.install_command("blender"),
             "meshy-dcc install --dcc-type blender --execute"
         );
         assert_eq!(
-            connector_install_command("unity"),
+            catalog.install_command("unity"),
             "meshy-dcc install --dcc-type unity --project <project-folder> --execute"
         );
     }

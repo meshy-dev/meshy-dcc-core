@@ -3586,6 +3586,7 @@ dependencies = [
  "meshy-dcc-cloud",
  "meshy-dcc-gateway",
  "meshy-dcc-models",
+ "meshy-dcc-test-utils",
  "meshy-dcc-transport",
  "regex",
  "serde",

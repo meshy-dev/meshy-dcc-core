@@ -145,7 +145,7 @@ impl WebappBridge {
     }
 
     /// Report `connectors` as the connectors this system can install,
-    /// instead of the bundled catalog's for this system.
+    /// instead of the catalog's for this system.
     #[must_use]
     pub fn with_installable_connectors(mut self, connectors: Vec<InstallCommand>) -> Self {
         self.installable = Some(connectors);
@@ -216,13 +216,13 @@ struct StatusState {
     import_enabled: bool,
     service: ImportService,
     account: GatewayAccount,
-    /// Replaces the bundled catalog's connectors for this system.
+    /// Replaces the catalog's connectors for this system.
     installable: Option<Vec<InstallCommand>>,
 }
 
 /// `GET /webapp/v1/status`: always `200`, whether website imports are on or
 /// off. Reads only memory and local files (the instance registry, install
-/// receipts, the bundled catalog, the credential file): no network, no token
+/// receipts, the saved catalog, the credential file): no network, no token
 /// refresh, no credential lock. The only wait is the gateway's loopback
 /// readiness probe of instances that are starting, 2 seconds at most in all.
 async fn handle_status(State(state): State<StatusState>) -> Response {

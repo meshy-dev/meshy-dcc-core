@@ -1,12 +1,12 @@
 //! Installed DCC adapters and how each one can be started.
 //!
-//! Combines the bundled catalog's declarations, install receipts and launch
+//! Combines the catalog's declarations, install receipts and launch
 //! plans. Returns no filesystem paths.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use super::catalog::bundled_entries;
+use super::catalog::ConnectorCatalog;
 use super::types::InstalledDccInfo;
 
 pub(crate) fn normalize_dcc(dcc: &str) -> String {
@@ -20,21 +20,21 @@ pub fn dcc_key(dcc_type: &str) -> String {
     meshy_dcc_lifecycle::application::instance_launch::plan::normalized_dcc_key(dcc_type)
 }
 
-/// Read install receipts + bundled catalog + launch plans to summarize installed DCCs.
+/// Read install receipts + the catalog in effect + launch plans to summarize installed DCCs.
 ///
 /// Strictly omits every absolute path (`project`, `package_dir`, `executable`).
 pub(crate) fn discover_installed_dccs(registry_dir: &Path) -> Vec<InstalledDccInfo> {
     let receipts = meshy_dcc_lifecycle::application::install::receipt::list();
     let transition = meshy_dcc_paths::transition_registry_dir(registry_dir);
     classify_installed_dccs_from_receipts(
-        bundled_entries(),
+        ConnectorCatalog::current().entries(),
         &receipts,
         registry_dir,
         transition.as_deref(),
     )
 }
 
-/// Pure classifier combining bundled catalog declarations, install receipts,
+/// Pure classifier combining catalog declarations, install receipts,
 /// and launch plan files so global vs per-project auto-launch rules stay
 /// deterministic and unit-testable. A host can be started for an import only
 /// with the launch plan its install recorded, looked up in `registry_dir`,
@@ -80,20 +80,24 @@ pub(crate) fn classify_installed_dccs_from_receipts(
     for receipt in receipts {
         let dcc = normalize_dcc(&receipt.dcc_type);
         let lookup_key = dcc_key(&dcc);
-        let per_project = catalog_by_dcc
+        let has_global_receipt = global_receipts.contains(&lookup_key);
+        let declared_per_project = catalog_by_dcc
             .get(&lookup_key)
             .copied()
             .unwrap_or(receipt.project.is_some());
-        let project_receipt_for_global = !per_project && receipt.project.is_some();
-        if project_receipt_for_global && global_receipts.contains(&lookup_key) {
-            continue;
-        }
-        let can_auto_launch = !per_project
+        let can_auto_launch = (!declared_per_project || has_global_receipt)
             && meshy_dcc_lifecycle::application::instance_launch::can_start_host(
                 registry_dir,
                 transition,
                 &dcc,
             );
+        // The catalog may describe another release than the installed one: a
+        // global install that can start is global whatever the catalog says.
+        let per_project = declared_per_project && !can_auto_launch;
+        let project_receipt_for_global = !per_project && receipt.project.is_some();
+        if project_receipt_for_global && has_global_receipt {
+            continue;
+        }
 
         installed.insert(
             dcc.clone(),
@@ -233,7 +237,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let classify = |receipts: &[InstallReceipt]| {
             super::classify_installed_dccs_from_receipts(
-                super::bundled_entries(),
+                super::ConnectorCatalog::bundled().entries(),
                 receipts,
                 dir.path(),
                 None,
@@ -278,6 +282,60 @@ mod tests {
             let hosts = classify(&receipts);
             assert!(hosts[0].installed && hosts[0].can_auto_launch);
         }
+    }
+
+    /// The catalog may still describe a connector's earlier, per-project
+    /// release: a global install that recorded a usable launch plan decides.
+    #[test]
+    fn a_launchable_global_install_outranks_a_per_project_catalog() {
+        use meshy_dcc_lifecycle::application::install::receipt::InstallReceipt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let classify = |receipts: &[InstallReceipt]| {
+            let mut hosts = super::classify_installed_dccs_from_receipts(
+                super::ConnectorCatalog::bundled().entries(),
+                receipts,
+                dir.path(),
+                None,
+            );
+            assert_eq!(hosts.len(), 1);
+            hosts.remove(0)
+        };
+        let global = InstallReceipt {
+            dcc_type: "unity".into(),
+            adapter_version: "2.0.0".into(),
+            core_version: "0.4.0".into(),
+            installed_at: 1,
+            project: None,
+            package_dir: None,
+        };
+        let project = InstallReceipt {
+            adapter_version: "1.0.0".into(),
+            installed_at: 2,
+            project: Some(dir.path().join("project")),
+            ..global.clone()
+        };
+        let mixed = [global.clone(), project.clone()];
+
+        // Without a launch plan the catalog's word stands.
+        assert!(classify(std::slice::from_ref(&global)).per_project);
+        assert!(classify(&mixed).per_project);
+
+        let plans = dir
+            .path()
+            .join(meshy_dcc_lifecycle::domain::start_instance::LAUNCH_PLAN_DIR_NAME);
+        write_plan(&plans, "unity", &["{project}"]);
+        assert!(classify(&mixed).per_project, "the plan opens a project");
+
+        write_plan(&plans, "unity", &[]);
+        for receipts in [std::slice::from_ref(&global), &mixed] {
+            let host = classify(receipts);
+            assert!(!host.per_project && host.can_auto_launch && host.installed);
+            assert_eq!(host.adapter_version.as_deref(), Some("2.0.0"));
+        }
+        // A plan alone does not make a project install global.
+        let host = classify(std::slice::from_ref(&project));
+        assert!(host.per_project && !host.can_auto_launch && host.installed);
     }
 
     /// Without the launch plan its install records, a host is not started

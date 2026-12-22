@@ -24,6 +24,7 @@ workspace-hack = { version = "0.1", path = "../workspace-hack" }
 [dev-dependencies]
 meshy-dcc-cloud = { path = "../meshy-dcc-cloud", default-features = false, features = ["test-support"] }
 meshy-dcc-gateway = { workspace = true, features = ["test-support"] }
+meshy-dcc-test-utils = { workspace = true }
 meshy-dcc-transport = { workspace = true }
 regex = "1"
 tempfile.workspace = true

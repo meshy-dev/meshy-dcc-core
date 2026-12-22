@@ -11,7 +11,7 @@ use meshy_dcc_cloud::import_params::{SceneImportRefusal, parse_scene_import, sce
 use meshy_dcc_gateway_core::capability_naming::instance_short;
 use meshy_dcc_transport::discovery::types::ServiceEntry;
 
-use super::catalog::{catalog_host, install_command};
+use super::catalog::install_command;
 use super::host::ImportHost;
 use super::installed::{dcc_key, normalize_dcc};
 use super::scrub::scrub_message;
@@ -65,17 +65,17 @@ pub(crate) fn in_declaration_grace(entry: &ServiceEntry, now: SystemTime) -> boo
         .map_or(true, |age| age < DECLARATION_GRACE)
 }
 
-/// Whether the `dcc_type` connector installs per project, from the bundled
-/// catalog, else from the installed hosts `host` reports.
+/// Whether the `dcc_type` connector installs per project: how it is
+/// installed, else the catalog's word. A connector the catalog installs
+/// globally is never per-project.
 pub(crate) fn per_project(host: &dyn ImportHost, dcc_type: &str) -> bool {
-    catalog_host(dcc_type).map_or_else(
-        || {
-            host.installed_hosts()
-                .iter()
-                .any(|info| dcc_key(&info.dcc_type) == dcc_key(dcc_type) && info.per_project)
-        },
-        |catalog| catalog.per_project,
-    )
+    let catalog = host.catalog().host(dcc_type).map(|host| host.per_project);
+    catalog != Some(false)
+        && host
+            .installed_hosts()
+            .iter()
+            .find(|info| dcc_key(&info.dcc_type) == dcc_key(dcc_type))
+            .map_or(catalog == Some(true), |info| info.per_project)
 }
 
 /// Every live instance as an import target, sorted by DCC type and instance ID.

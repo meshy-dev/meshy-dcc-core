@@ -22,9 +22,15 @@ one version line.
 - With the background service installed, the gateway stays on no matter what
   started it: `meshy-dcc ui`, a link or a connector. Without the service it
   still stops when idle.
+- Imports from the Meshy website use the same connector catalog as the
+  management page, so a connector that no longer needs a project folder is
+  recognized without updating Meshy DCC.
 
 ### Fixed
 
+- After a connector switches from project installs to one global install, the
+  management page offers the update and the website offers the install until
+  the global one is in place. Existing project installs are kept.
 - On macOS the background service keeps running under launchd after an update
   or `meshy-dcc gateway restart`, so it starts again after a crash.
 - Restarting the gateway keeps options that were turned on or off explicitly,
