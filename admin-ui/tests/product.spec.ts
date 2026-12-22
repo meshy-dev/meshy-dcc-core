@@ -351,6 +351,10 @@ test.describe('meshy-dcc ui', () => {
   });
 
   test('connector actions give distinct feedback on hover and press', async ({ page }) => {
+    await page.route('**/admin/api/connectors', async route => {
+      const catalog = await (await route.fetch()).json();
+      await route.fulfill({ json: { ...catalog, installed: [] } });
+    });
     await open(page, 'connectors');
     const godot = page.locator('.pd-connector').filter({ hasText: 'Godot' });
     for (const name of ['Choose project', 'Cancel']) {
