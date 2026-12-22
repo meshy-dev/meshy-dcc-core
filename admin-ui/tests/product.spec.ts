@@ -9,6 +9,10 @@ import { SUPPORTED_LOCALES } from '../src/i18n';
 
 const SHOTS = process.env.PRODUCT_SHOTS;
 
+async function setPlatform(page: Page, platform: 'MacIntel' | 'Win32') {
+  await page.addInitScript(value => Object.defineProperty(navigator, 'platform', { value }), platform);
+}
+
 async function open(page: Page, panel: string, options: { locale?: string; start?: 'dismissed' | 'shown' } = {}) {
   await page.addInitScript(({ locale, start }) => {
     if (locale) localStorage.setItem('meshy-dcc-admin-locale', locale);
@@ -212,6 +216,7 @@ test.describe('meshy-dcc ui', () => {
   });
 
   test('a connector update on Overview preserves the project when the app path is required', async ({ page }) => {
+    await setPlatform(page, 'MacIntel');
     await page.route('**/admin/api/connectors', (route) => route.fulfill({ json: {
       dcc_types: [{ dcc_type: 'godot', adapters: [{ version: '0.1.5', per_project: true, catalog_install_available: true }] }],
       installed: [{ dcc_type: 'godot', adapter_version: '0.1.4', project: '/game' }],
@@ -233,6 +238,7 @@ test.describe('meshy-dcc ui', () => {
   });
 
   test('the banner updates only the chosen project and preserves it when the app path is missing', async ({ page }) => {
+    await setPlatform(page, 'MacIntel');
     await page.route('**/admin/api/imports/targets', (route) => route.fulfill({ json: {
       instances: [{ dcc_type: 'godot', adapter_version: '0.1.3', unsupported_reason: 'adapter_upgrade_required' }],
     } }));
@@ -280,6 +286,7 @@ test.describe('meshy-dcc ui', () => {
   });
 
   test('connectors are grouped and a per-project connector asks for the folder', async ({ page }) => {
+    await setPlatform(page, 'MacIntel');
     await open(page, 'connectors');
     const list = page.locator('.pd-list');
     await expect(list.locator('li').filter({ hasText: 'Blender' })).toContainText('Installed');
@@ -315,7 +322,7 @@ test.describe('meshy-dcc ui', () => {
         ? { status: 'partial', dcc_type: 'blender', adapter_version: '0.1.0' }
         : { status: 'failed', dcc_type: 'blender', adapter_version: '0.1.0', error: { code: 'DCC_PATH_REQUIRED', message: 'blender was not found' } } });
     });
-    await page.addInitScript(() => Object.defineProperty(navigator, 'platform', { value: 'MacIntel' }));
+    await setPlatform(page, 'MacIntel');
     await open(page, 'connectors');
     const blender = page.locator('.pd-list li').filter({ hasText: 'Blender' });
     await blender.getByRole('button', { name: 'Install', exact: true }).click();
@@ -1877,6 +1884,7 @@ test('a Send To link explains system limits separately from release and Core upd
 });
 
 test('a connector keeps progress and failure details across tabs', async ({ page }) => {
+  await setPlatform(page, 'MacIntel');
   await page.route('**/admin/api/imports/targets', route => route.fulfill({ json: { instances: [] } }));
   const sent: unknown[] = [];
   let finish!: () => void;
@@ -1912,7 +1920,7 @@ test('the same connector can be installed on a supported machine', async ({ page
   await page.route('**/admin/api/connectors', route => route.fulfill({ json: { dcc_types: [
     { dcc_type: '3dsmax', adapters: [{ catalog_install_available: true, supported_platforms: ['windows-x86_64'] }] },
   ] } }));
-  await page.addInitScript(() => Object.defineProperty(navigator, 'platform', { value: 'Win32' }));
+  await setPlatform(page, 'Win32');
   await page.route('**/admin/api/connectors/install', route => route.fulfill({ json: {
     status: 'failed', error: { code: 'DCC_PATH_REQUIRED', message: '3dsmax was not found' },
   } }));

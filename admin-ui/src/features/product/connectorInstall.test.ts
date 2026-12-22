@@ -4,7 +4,8 @@ import { absolutePath, appCandidates, failureHint, pathPlatform } from './connec
 it('validates drive, share and root paths for the current system', () => {
   expect(pathPlatform('Win32', '')).toBe('windows');
   expect(pathPlatform('', 'Windows NT')).toBe('windows');
-  expect(pathPlatform('MacIntel', '')).toBe('mac');
+  expect(pathPlatform('MacIntel', 'Windows NT')).toBe('mac');
+  expect(pathPlatform('Win32', 'Macintosh')).toBe('windows');
   expect(absolutePath('C:\\Program Files\\App.exe', 'windows')).toBe(true);
   expect(absolutePath('\\\\server\\share\\app', 'windows')).toBe(true);
   expect(absolutePath('C:app', 'windows')).toBe(false);

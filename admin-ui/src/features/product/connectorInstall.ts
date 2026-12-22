@@ -1,8 +1,11 @@
 import type { MessageKey } from '../../i18n';
 
 export function pathPlatform(platform = navigator.platform, ua = navigator.userAgent) {
-  if (/^Win/i.test(platform) || /Windows/i.test(ua)) return 'windows';
-  if (/^Mac/i.test(platform) || /Macintosh/i.test(ua)) return 'mac';
+  if (/^Win/i.test(platform)) return 'windows';
+  if (/^Mac/i.test(platform)) return 'mac';
+  if (/^Linux/i.test(platform)) return 'other';
+  if (/Windows/i.test(ua)) return 'windows';
+  if (/Macintosh/i.test(ua)) return 'mac';
   return 'other';
 }
 
