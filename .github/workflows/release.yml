@@ -370,7 +370,9 @@ jobs:
     runs-on: ubuntu-latest
     # One at a time: overlapping releases would both read the old latest.txt, and
     # the older one could then move the installer link and latest.txt back.
-    concurrency: release-finish
+    concurrency:
+      group: release-finish
+      queue: max
     permissions:
       contents: read
       id-token: write
