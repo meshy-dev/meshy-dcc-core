@@ -198,9 +198,11 @@ jobs:
           cargo test -p meshy-dcc --test integration --no-run
           test=$(ls -t target/debug/deps/integration-* | grep -v '\.d$' | head -1)
           cd crates/meshy-dcc
-          for n in $(seq 10); do
-            "../../$test" > "/tmp/r.$n" 2>&1 || mv "/tmp/r.$n" "/tmp/failed.$n"
+          for job in 1 2 3; do
+            (for n in $(seq 6); do "../../$test" cli_ > "/tmp/r.$job.$n" 2>&1 || mv "/tmp/r.$job.$n" "/tmp/failed.$job.$n"; done) &
           done
+          (for n in $(seq 40); do "../../$test" a_restart_keeps > "/tmp/r.0.$n" 2>&1 || mv "/tmp/r.0.$n" "/tmp/failed.0.$n"; done) &
+          wait
           ls /tmp/failed.* | wc -l
           for file in $(ls /tmp/failed.*); do sed -n '/^failures:/,$p' "$file" | cut -c1-600 | head -400; done
 
