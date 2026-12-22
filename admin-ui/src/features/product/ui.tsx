@@ -10,15 +10,17 @@ export type T = (key: MessageKey, values?: InterpolationValues) => string;
 // ── Icons (24px grid, drawn with currentColor) ───────────────────────────────
 
 const PATHS = {
-  overview: <><rect x="3" y="3" width="7" height="7" rx="1.5" /><rect x="14" y="3" width="7" height="7" rx="1.5" /><rect x="3" y="14" width="7" height="7" rx="1.5" /><rect x="14" y="14" width="7" height="7" rx="1.5" /></>,
-  library: <><path d="M6.5 19h11a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.6 9.2 3.8 3.8 0 0 0 6.5 19z" /><path d="M12 12v5m0 0-2-2m2 2 2-2" /></>,
-  connectors: <><path d="M12 2 3 7v10l9 5 9-5V7z" /><path d="m3 7 9 5 9-5M12 12v10" /></>,
-  agents: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="m7 9 3 3-3 3M13 15h4" /></>,
-  docs: <><path d="M4 4.5A1.5 1.5 0 0 1 5.5 3H20v15H5.5A1.5 1.5 0 0 0 4 19.5z" /><path d="M4 19.5A1.5 1.5 0 0 0 5.5 21H20" /></>,
+  overview: <path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z" />,
+  library: <path d="M7 18a4.6 4.4 0 0 1 0-9 5 4.500 0 0 1 11 2h1a3.500 3.500 0 0 1 0 7h-1M9 15l3-3 3 3M12 12v9" />,
+  connectors: <path d="M12 3l8 4.500v9L12 21l-8-4.500v-9zM12 12l8-4.500M12 12v9M12 12L4 7.500" />,
+  agents: <path d="M8 9l3 3-3 3M13 15h3M4 5h16v14H4z" />,
+  docs: <path d="M6 4h11a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM9 8h6M9 12h6" />,
   website: <><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" /></>,
-  settings: <><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12" /><circle cx="16" cy="6" r="2" /><circle cx="10" cy="12" r="2" /><circle cx="18" cy="18" r="2" /></>,
-  skills: <path d="M13 3 5 13.5h6L10 21l8-10.5h-6z" />,
+  folder: <path d="M5 19h14a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-7L9 4H5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2z" />,
+  settings: <><path d="M4 8h10M18 8h2M4 16h2M10 16h10" /><circle cx="16" cy="8" r="2" /><circle cx="8" cy="16" r="2" /></>,
+  skills: <path d="M13 3v7h6l-8 11v-7H5z" />,
   developer: <path d="m8 8-4 4 4 4M16 8l4 4-4 4" />,
+  chevronLeft: <path d="m15 6-6 6 6 6" />,
   chevronRight: <path d="m9 6 6 6-6 6" />,
   chevronDown: <path d="m6 9 6 6 6-6" />,
   external: <path d="M7 17 17 7M8 7h9v9" />,
@@ -70,25 +72,21 @@ export function AgentLogo({ id, name, size = 20 }: { id: string; name: string; s
 
 // ── Controls ──────────────────────────────────────────────────────────────────
 
-export function Tag({ tone, children, dot = false }: { tone: 'ok' | 'warn' | 'info' | 'muted'; children: ReactNode; dot?: boolean }) {
-  return (
-    <span className={`pd-tag ${tone}`}>
-      {dot ? <span className="pd-dot" /> : null}
-      {children}
-    </span>
-  );
+export function Tag({ tone, children }: { tone: 'ok' | 'warn' | 'info' | 'muted'; children: ReactNode }) {
+  return <span className={`pd-tag ${tone}`}>{children}</span>;
 }
 
-export function Switch({ checked, label, disabled, onChange }: {
+export function Switch({ checked, label, disabled, busy, onChange }: {
   checked: boolean;
   label: string;
   disabled?: boolean;
+  busy?: boolean;
   onChange: (next: boolean) => void;
 }) {
   return (
     <button type="button" role="switch" className="pd-switch" aria-checked={checked} aria-label={label}
-      disabled={disabled} onClick={() => onChange(!checked)}>
-      <span />
+      aria-busy={busy} disabled={disabled} onClick={() => onChange(!checked)}>
+      <span className={busy ? 'pd-spinner' : undefined} />
     </button>
   );
 }

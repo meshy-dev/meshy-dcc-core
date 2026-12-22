@@ -53,8 +53,8 @@ export function AgentsPanel({ t, local }: { t: T; local: boolean }) {
         </div>
         <label className="pd-search">
           <Icon name="search" size={14} />
-          <span className="pd-sr-only">{t('product.agents.search', { count: 70 })}</span>
-          <input type="search" placeholder={t('product.agents.search', { count: Math.max(70, Math.floor(entries.length / 5) * 5) })}
+          <span className="pd-sr-only">{t('product.agents.search')}</span>
+          <input type="search" placeholder={t('product.agents.search')}
             value={search} onChange={(e) => setSearch(e.target.value)} />
         </label>
       </div>
@@ -78,14 +78,12 @@ export function AgentsPanel({ t, local }: { t: T; local: boolean }) {
               <div className="pd-list-text">
                 <div className="pd-list-title">
                   <h3>{entry.name}</h3>
-                  {entry.on ? <Tag tone="ok">{t('product.agents.on')}</Tag> : null}
                 </div>
-                <span className="pd-agent-path" title={entry.path}>
-                  {[tildePath(entry.path, home), sharedNote(entry, t)].filter(Boolean).join(' · ')}
-                </span>
+                <span className="pd-agent-path">{tildePath(entry.path, home)}</span>
+                <span className="pd-note">{sharedNote(entry, t)}</span>
                 {entry.foreign ? <span className="pd-note">{t('product.agents.foreign')}</span> : null}
               </div>
-              <Switch checked={entry.on} label={t('product.agents.switch', { agent: entry.name })}
+              <Switch checked={entry.on} busy={pending === entry.id} label={t('product.agents.switch', { agent: entry.name })}
                 disabled={!local || entry.foreign || pending !== null} onChange={(next) => void change(entry, next)} />
             </article>
           ))}
@@ -104,12 +102,15 @@ export function AgentsPanel({ t, local }: { t: T; local: boolean }) {
           </div>
           <ul className="pd-agent-grid">
             {moreShown.map((entry) => (
-              <li key={entry.id} title={tildePath(entry.path, home)}>
+              <li key={entry.id}>
                 <AgentLogo id={entry.id} name={entry.name} size={18} />
-                <span className="pd-agent-name">{entry.name}</span>
+                <details className="pd-agent-name">
+                  <summary>{entry.name}</summary>
+                  <span className="pd-agent-path">{tildePath(entry.path, home)}</span>
+                </details>
                 {entry.on ? <Tag tone="ok">{t('product.agents.on')}</Tag> : null}
                 {local && !entry.foreign ? (
-                  <button type="button" className="pd-btn sm accent" disabled={pending !== null}
+                  <button type="button" className="pd-btn sm secondary" aria-busy={pending === entry.id} disabled={pending !== null}
                     onClick={() => void change(entry, !entry.on)}>
                     {entry.on ? t('product.agents.remove') : t('product.agents.add')}
                   </button>

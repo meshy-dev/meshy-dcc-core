@@ -78,7 +78,6 @@ function App() {
         onNavigate={nav.navigateSidebar}
         reachable={!healthQuery.isError}
         local={localPage}
-        version={healthQuery.data?.version}
         instances={connectedRows}
         devEnabled={nav.devEnabled}
         devOpen={nav.devOpen}

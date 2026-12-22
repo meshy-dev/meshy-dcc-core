@@ -67,7 +67,7 @@ function buildTargetOptions(
       key: `inst:${inst.instance_id}`,
       dccType: inst.dcc_type,
       instanceId: inst.instance_id,
-      label: `${dccName(inst.dcc_type)} · ${inst.display_name} (${inst.instance_short})`,
+      label: `${[...new Set([dccName(inst.dcc_type), inst.display_name])].filter(Boolean).join(' ')} (${inst.instance_short})`,
       online: true,
       canAutoLaunch: false,
       supportsConflictPolicy: inst.import_contract?.supports_project_open_options ?? false,
@@ -81,7 +81,7 @@ function buildTargetOptions(
     options.push({
       key: `dcc:${info.dcc_type}`,
       dccType: info.dcc_type,
-      label: `${dccName(info.dcc_type)}${info.can_auto_launch ? ' (Auto-launch)' : ''}`,
+      label: dccName(info.dcc_type),
       online: false,
       canAutoLaunch: info.can_auto_launch,
       supportsConflictPolicy: info.dcc_type === 'substance3d_painter',
@@ -308,7 +308,7 @@ export function LibraryPanel(props: {
               <div className="pd-library-auth-title">
                 <span>{t('product.cloud.account')}</span>
                 {signedIn ? (
-                  <Tag tone="ok" dot>
+                  <Tag tone="ok">
                     {t('product.cloud.signedIn')}
                   </Tag>
                 ) : (
@@ -332,7 +332,7 @@ export function LibraryPanel(props: {
                 <button
                   type="button"
                   className="pd-btn secondary"
-                  disabled={logoutMutation.isPending}
+                  aria-busy={logoutMutation.isPending} disabled={logoutMutation.isPending}
                   onClick={() => logoutMutation.mutate()}
                 >
                   {t('product.cloud.signOut')}
@@ -350,8 +350,8 @@ export function LibraryPanel(props: {
                   </select>
                   <button
                     type="button"
-                    className="pd-btn primary"
-                    disabled={loginMutation.isPending}
+                    className="pd-btn secondary"
+                    aria-busy={loginMutation.isPending} disabled={loginMutation.isPending}
                     onClick={() => void startLogin()}
                   >
                     {loginMutation.isPending ? t('product.cloud.signingIn') : t('product.cloud.signIn')}
@@ -363,7 +363,7 @@ export function LibraryPanel(props: {
             {pendingAuthorizeUrl ? (
               <div className="pd-banner info" role="status" style={{ width: '100%' }}>
                 <span>{t('product.cloud.awaitingBrowser')}</span>
-                <ExternalLink href={pendingAuthorizeUrl} className="pd-btn sm primary">
+                <ExternalLink href={pendingAuthorizeUrl} className="pd-btn sm secondary">
                   {t('product.cloud.openLoginPage')}
                   <Icon name="external" size={12} stroke={2} />
                 </ExternalLink>
@@ -381,10 +381,10 @@ export function LibraryPanel(props: {
             <>
               <section className="pd-card round pd-library-toolbar">
                 <div className="pd-library-toolbar-group">
-                  <div className="pd-seg" role="group" aria-label={t('product.library.kind')}>
+                  <div className="pd-seg pd-segmented" role="group" aria-label={t('product.library.kind')}>
                     <button
                       type="button"
-                      className={kind === 'models' ? 'active' : undefined}
+                      aria-pressed={kind === 'models'}
                       onClick={() => {
                         setKind('models');
                         setPage(1);
@@ -394,7 +394,7 @@ export function LibraryPanel(props: {
                     </button>
                     <button
                       type="button"
-                      className={kind === 'images' ? 'active' : undefined}
+                      aria-pressed={kind === 'images'}
                       onClick={() => {
                         setKind('images');
                         setPage(1);
@@ -415,6 +415,7 @@ export function LibraryPanel(props: {
                     <input
                       type="search"
                       className="pd-input"
+                      aria-label={t('product.library.searchPlaceholder')}
                       placeholder={t('product.library.searchPlaceholder')}
                       value={filterInput}
                       onChange={(e) => setFilterInput(e.target.value)}
@@ -437,8 +438,8 @@ export function LibraryPanel(props: {
                         >
                           {targetOptions.map((opt) => (
                             <option key={opt.key} value={opt.key} disabled={Boolean(opt.unavailable)}>
-                              {opt.online ? '● ' : '○ '}
                               {opt.label}
+                              {!opt.online && ` (${t(opt.canAutoLaunch ? 'product.library.autoLaunch' : 'product.library.notOpen')})`}
                               {opt.unavailable === 'update'
                                 ? ` (${t('product.library.targetNeedsUpdate')})`
                                 : opt.unavailable === 'starting'
@@ -480,7 +481,7 @@ export function LibraryPanel(props: {
                   <button
                     type="button"
                     className="pd-btn sm secondary"
-                    disabled={libraryQuery.isFetching}
+                    aria-busy={libraryQuery.isFetching} disabled={libraryQuery.isFetching}
                     onClick={() => void libraryQuery.refetch()}
                   >
                     {libraryQuery.isFetching ? t('product.library.loading') : t('product.library.refresh')}
@@ -518,13 +519,11 @@ export function LibraryPanel(props: {
                             )}
                           </div>
                           <div className="pd-library-body">
-                            <div className="pd-library-card-title" title={item.name}>
+                            <div className="pd-library-card-title">
                               {item.name}
                             </div>
                             <div className="pd-library-tags">
-                              <Tag tone={item.status.toUpperCase() === 'SUCCEEDED' ? 'ok' : 'muted'}>
-                                {item.status}
-                              </Tag>
+                              {item.status.toUpperCase() !== 'SUCCEEDED' && <Tag tone="muted">{item.status}</Tag>}
                               {item.formats.slice(0, 3).map((fmt) => (
                                 <Tag key={fmt} tone="muted">
                                   {fmt.toUpperCase()}
@@ -540,7 +539,7 @@ export function LibraryPanel(props: {
                                     <button
                                       key={cand.instance_id}
                                       type="button"
-                                      className="pd-btn sm primary"
+                                      className="pd-btn sm secondary"
                                       onClick={() =>
                                         void sendItemToDcc(item, {
                                           instanceId: cand.instance_id,
@@ -560,7 +559,7 @@ export function LibraryPanel(props: {
                                 <p className="pd-note">{state.message}</p>
                                 <button
                                   type="button"
-                                  className="pd-btn sm primary"
+                                  className="pd-btn sm secondary"
                                   onClick={() =>
                                     void sendItemToDcc(item, {
                                       autoLaunchConfirmed: true,
@@ -582,7 +581,7 @@ export function LibraryPanel(props: {
                                   {state.policies.includes('close_and_new') ? (
                                     <button
                                       type="button"
-                                      className="pd-btn sm primary"
+                                      className="pd-btn sm secondary"
                                       onClick={() => void resolveItemConflict(item.id, state.jobId, 'close_and_new')}
                                     >
                                       {t('product.pendingImport.policy.closeAndNew')}
@@ -614,7 +613,7 @@ export function LibraryPanel(props: {
                             <div className="pd-library-card-foot">
                               <button
                                 type="button"
-                                className="pd-btn sm primary"
+                                className="pd-btn sm secondary"
                                 disabled={!activeTarget || Boolean(activeTarget.unavailable) || busy}
                                 onClick={() => void sendItemToDcc(item)}
                               >

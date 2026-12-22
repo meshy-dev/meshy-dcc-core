@@ -44,6 +44,22 @@ function projectForm(projects: unknown[] | null) {
   return { ui, fetch };
 }
 
+it('makes the full recent project row a single install control with an exact path', async () => {
+  const { ui, fetch } = projectForm([
+    { name: 'Island', path: '/Games/Island', installed: false, source: 'unity_hub' },
+    { name: 'Island', path: '/Work/Island', installed: false, source: 'receipt' },
+  ]);
+  const path = await ui.findByText('/Work/Island');
+  const row = ui.getByRole('button', { name: /Island.*\/Work\/Island.*product.connectors.install/ });
+  expect(row).toContainElement(path);
+  expect(row.querySelector('button')).toBeNull();
+  expect(fetch.mock.calls.some(([url]) => url.endsWith('/install'))).toBe(false);
+  fireEvent.click(path);
+  await waitFor(() => expect(fetch.mock.calls.filter(([url]) => url.endsWith('/install'))).toHaveLength(1));
+  const call = fetch.mock.calls.find(([url]) => url.endsWith('/install'));
+  expect(JSON.parse(String(call?.[1]?.body))).toEqual({ dcc_type: 'unity', project: '/Work/Island' });
+});
+
 it('submits a recent project only to install and keeps manual input available', async () => {
   const { ui, fetch } = projectForm([
     { name: 'Island', path: '/private/Island', engine_version: '6000.4', source: 'unity_hub', installed: false },

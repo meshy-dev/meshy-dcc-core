@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useId, useRef, useSt
 import { countConnectorActivity, errorCode, errorMessage, useConnectorProjectsQuery, useInstallConnector, useInstallingConnector, usePickPath } from './api';
 import { absolutePath, appCandidates, failureHint, pathPlatform } from './connectorInstall';
 import { connectorProjects, isNewer, type ConnectorView } from './model';
-import { CopyButton, Tag, type T } from './ui';
+import { CopyButton, Icon, type T } from './ui';
 
 type Outcome =
   | { tone: 'busy' }
@@ -99,7 +99,19 @@ export function RestartConfirmation({ installer, t }: { installer: Installer; t:
   );
 }
 
-export function InstallFeedback({ view, installer, t }: ActionProps) {
+export function InstallDetails({ details, t }: { details: string; t: T }) {
+  return (
+    <details key={details} className="pd-install-error">
+      <summary>{t('product.connectors.details')}</summary>
+      <div className="pd-code">
+        <pre>{details}</pre>
+        <CopyButton text={details} t={t} />
+      </div>
+    </details>
+  );
+}
+
+export function InstallFeedback({ view, installer, t, inline }: ActionProps & { inline?: boolean }) {
   const result = installer.outcomes[view.dccType];
   if (!result) return null;
   const app = view.name;
@@ -116,21 +128,26 @@ export function InstallFeedback({ view, installer, t }: ActionProps) {
     ? (/Found more than one/i.test(result.details) ? 'product.connectors.app.multiple' : 'product.connectors.app.notFound')
     : failureHint(result.code, result.details);
   return (
-    <div className="pd-result pd-install-error">
+    <div className="pd-result">
       <p role="status" className="pd-error">{t(hint, { app })}</p>
-      <details key={result.details}>
-        <summary>{t('product.connectors.details')}</summary>
-        <pre>{result.details}</pre>
-        <CopyButton text={result.details} t={t} />
-      </details>
+      {!inline && <InstallDetails details={result.details} t={t} />}
     </div>
   );
 }
 
-export function ConnectorPathForm({ view, installer, t }: ActionProps) {
+export function ConnectorPathForm({ view, installer, t, cancelInHeader }: ActionProps & { cancelInHeader?: boolean }) {
   const form = installer.form;
   if (!view.installable || form?.dccType !== view.dccType) return null;
-  return <PathFields key={form.dccType + form.kind} view={view} installer={installer} t={t} form={form} />;
+  return (
+    <div className="pd-project-form">
+      <PathFields key={form.dccType + form.kind} view={view} installer={installer} t={t} form={form} />
+      {!cancelInHeader && (
+        <button type="button" className="pd-btn tertiary" disabled={installer.pending} onClick={installer.closeForm}>
+          {t('product.action.cancel')}
+        </button>
+      )}
+    </div>
+  );
 }
 
 function PathFields({ view, installer, t, form }: ActionProps & { form: PathForm }) {
@@ -189,10 +206,10 @@ function PathFields({ view, installer, t, form }: ActionProps & { form: PathForm
   }
 
   return (
-    <div className="pd-project-form">
-      {project && (
+    <>
+      {project && (projects.length > 0 || query.isPending || query.isError || !value) && (
         <section className="pd-recent" aria-labelledby={id + '-title'}>
-          <strong id={id + '-title'}>{t('product.connectors.recent.title')}</strong>
+          <p id={id + '-title'} className={projects.length ? undefined : 'pd-sr-only'}>{t('product.connectors.recent.title')}</p>
           {!projects.length && <span className="pd-list-desc" aria-live="polite">
             {t(query.isPending ? 'product.connectors.recent.loading'
               : query.isError ? 'product.connectors.recent.failed' : 'product.connectors.recent.empty')}
@@ -200,36 +217,33 @@ function PathFields({ view, installer, t, form }: ActionProps & { form: PathForm
           {projects.map((item) => {
             const update = isNewer(view.adapter?.version, item.installed_version ?? undefined);
             return (
-              <div className="pd-recent-row" key={item.path}>
-                <div className="pd-list-text">
-                  <div className="pd-list-title">
-                    <strong>{item.name}</strong>
-                    {item.engine_version && <Tag tone="muted">{item.engine_version}</Tag>}
-                    {item.installed && <Tag tone={update ? 'warn' : 'ok'}>
-                      {t('product.connectors.recent.installed', { version: item.installed_version ?? '' })}
-                      {update && ' · ' + t('product.connectors.recent.available')}
-                    </Tag>}
-                  </div>
-                  <span className="pd-list-desc pd-recent-path" title={item.path}>
-                    {t(`product.connectors.recent.${item.source}`)} · <bdi>{item.path}</bdi>
-                  </span>
-                </div>
-                <button type="button" className="pd-btn secondary sm" disabled={pending}
-                  onClick={() => void runInstall(view, { project: item.path })}>
+              <button type="button" className="pd-option pd-recent-row" key={item.path} disabled={pending}
+                onClick={() => runInstall(view, { project: item.path })}>
+                <strong>{item.name}</strong>
+                <bdi className="pd-recent-path" title={item.path}>{item.path}</bdi>
+                {item.engine_version && <span>{item.engine_version}</span>}
+                {item.installed && <span>{t('product.connectors.recent.installed', { version: item.installed_version ?? '' })}</span>}
+                <span className="pd-option-action">
                   {t(update ? 'product.connectors.update' : item.installed ? 'product.connectors.recent.reinstall' : 'product.connectors.install')}
-                </button>
-              </div>
+                </span>
+              </button>
             );
           })}
         </section>
       )}
       {project && (projects.length > 0 || query.isPending) && (
-        <button type="button" className="pd-btn tertiary" aria-expanded={expanded}
-          disabled={pending} onClick={() => setManual(!manual)}>{t('product.connectors.recent.other')}</button>
+        <button type="button" className="pd-option" aria-expanded={expanded} disabled={pending} onClick={() => setManual(!manual)}>
+          <Icon name="folder" size={18} stroke={1.5} />
+          <strong>{t('product.connectors.recent.other')}</strong>
+        </button>
       )}
       {form.candidates?.map(path => (
-        <button type="button" key={path} className="pd-btn secondary pd-candidate" disabled={pending}
-          onClick={() => runInstall(view, { dcc_path: path, project: form.project })}><bdi>{path}</bdi></button>
+        <button type="button" key={path} className="pd-option pd-candidate" disabled={pending}
+          onClick={() => runInstall(view, { dcc_path: path, project: form.project })}>
+          <strong>{projectName(path)}</strong>
+          <bdi className="pd-recent-path" title={path}>{path}</bdi>
+          <span className="pd-option-action">{t('product.connectors.install')}</span>
+        </button>
       ))}
       {expanded && (
         <form className="pd-path-entry" onSubmit={(e) => {
@@ -244,7 +258,7 @@ function PathFields({ view, installer, t, form }: ActionProps & { form: PathForm
           <label className="pd-sr-only" htmlFor={id}>
             {project ? t('product.connectors.project.label') : t('product.connectors.app.label', { app: view.name })}
           </label>
-          <input id={id} className="pd-input pd-mono-text" name="path" autoFocus
+          <input id={id} className="pd-input" name="path" autoFocus
             aria-invalid={invalid} aria-describedby={invalid ? id + '-error' : undefined}
             value={value} onChange={e => {
               request.current?.abort();
@@ -258,19 +272,17 @@ function PathFields({ view, installer, t, form }: ActionProps & { form: PathForm
                 : pathPlatform() === 'mac' ? 'product.connectors.app.placeholder' : 'product.connectors.app.other', { app: view.name })}
             required disabled={pending} />
           {pathPlatform() !== 'other' && (
-            <button type="button" className="pd-btn secondary" disabled={pending} onClick={choose}>
+            <button type="button" className="pd-btn secondary" aria-busy={picker.isPending} disabled={pending} onClick={choose}>
               {t(project ? 'product.connectors.picker.folder' : 'product.connectors.picker.app')}
             </button>
           )}
-          <button type="submit" className="pd-btn primary" disabled={pending}>{t('product.connectors.install')}</button>
+          <button type="submit" className={installer.confirmation || pending ? 'pd-btn secondary' : 'pd-btn primary'}
+            disabled={pending}>{t('product.connectors.install')}</button>
         </form>
       )}
       {expanded && notice && <span role="status" className="pd-result pd-note">{t(`product.connectors.picker.${notice}`)}</span>}
       {invalid && <span id={id + '-error'} role="alert" className="pd-error">{t('product.connectors.absolute')}</span>}
-      <button type="button" className="pd-btn tertiary" disabled={pending} onClick={installer.closeForm}>
-        {t('product.action.cancel')}
-      </button>
-    </div>
+    </>
   );
 }
 
@@ -287,12 +299,17 @@ export function ProjectRows({ view, installer, t, local, updatesOnly = false }: 
     const name = projectName(project);
     return (
       <div key={project} className="pd-project-row">
-        <bdi title={project}>{name}</bdi>
+        <details className="pd-project-name">
+          <summary><bdi title={project}>{name}</bdi></summary>
+          <bdi>{project}</bdi>
+        </details>
+        {!updatesOnly && <bdi className="pd-recent-path" title={project}>{project}</bdi>}
         <span>{adapter_version}</span>
         {local && update && <button type="button" className="pd-btn sm secondary"
           aria-label={t('product.connectors.update') + ' ' + name} title={project}
           disabled={installer.pending} onClick={() => installer.runInstall(view, { project })}>
-          {t('product.connectors.update')}
+          {!updatesOnly && view.adapter?.version
+            ? t('product.connectors.updateTo', { version: view.adapter.version }) : t('product.connectors.update')}
         </button>}
       </div>
     );

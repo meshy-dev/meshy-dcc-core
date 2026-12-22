@@ -98,11 +98,35 @@ async function shot(page: Page, name: string) {
 }
 
 test.describe('meshy-dcc ui', () => {
+  test('the product shell loads every Barlow weight without a remote font service', async ({ page, baseURL }) => {
+    const external: string[] = [];
+    await page.route('**/*', route => {
+      const request = route.request();
+      if (['font', 'stylesheet'].includes(request.resourceType()) && new URL(request.url()).origin !== new URL(baseURL!).origin) {
+        external.push(request.url());
+        return route.abort();
+      }
+      return route.continue();
+    });
+    await open(page, 'connectors');
+    const heading = page.getByRole('heading', { name: 'Connectors', exact: true });
+    await expect(heading).toHaveCSS('font-size', '24px');
+    await expect(heading).toHaveCSS('font-weight', '600');
+    await expect(heading).toHaveCSS('font-family', /^Barlow,/);
+    const weights = await page.evaluate(async () => Promise.all([400, 500, 600].map(async weight => {
+      const faces = await document.fonts.load(`${weight} 14px Barlow`);
+      return faces.map(face => [face.weight, face.status]);
+    })));
+    expect(weights).toEqual([[['400', 'loaded']], [['500', 'loaded']], [['600', 'loaded']]]);
+    expect(external).toEqual([]);
+  });
+
   test('the sidebar has the three pages, open apps and the links out', async ({ page }) => {
     await open(page, 'home');
     const nav = page.locator('.pd-sidebar');
     await expect(nav.getByText('DCC Core', { exact: true })).toBeVisible();
-    await expect(nav.getByRole('button', { name: /Running · Local/ })).toBeVisible();
+    await expect(nav.locator('.pd-status-link, .pd-dot')).toHaveCount(0);
+    await expect(nav.getByRole('button', { name: 'Maya shot010.ma' })).toBeVisible();
     for (const label of ['Overview', 'Connectors', 'Skills', 'Agents', 'Settings']) {
       await expect(nav.getByRole('button', { name: label, exact: true })).toBeVisible();
     }
@@ -110,6 +134,11 @@ test.describe('meshy-dcc ui', () => {
     await expect(nav.getByRole('link', { name: /Official Website/ })).toHaveAttribute('href', 'https://www.meshy.ai');
     // Developer pages stay hidden until Settings turns them on.
     await expect(nav.getByRole('button', { name: 'Developer' })).toHaveCount(0);
+    await nav.getByRole('button', { name: 'Settings', exact: true }).click();
+    const service = page.locator('section[aria-labelledby="pd-core"]');
+    await expect(service).toContainText('Running');
+    await expect(service).toContainText('0.17.38-dev');
+    await expect(service).toContainText('Local');
   });
 
   test('overview shows the core service, open apps and what is installed', async ({ page }) => {
@@ -183,7 +212,9 @@ test.describe('meshy-dcc ui', () => {
     await expect(row).toContainText('Island');
     await expect(row).toContainText('6000.4.10f1');
     expect(requests).toEqual([]);
-    await row.getByRole('button', { name: 'Install' }).click();
+    await expect(row).toHaveRole('button');
+    await expect(row).toHaveAccessibleName(/Island.*\/Games\/Island.*Install/);
+    await row.press('Enter');
     await expect(row).toHaveCount(0);
     await expect(page.locator('.pd-list li[aria-current]')).toContainText('Restart Unity if it is open');
     expect(requests).toEqual([{ dcc_type: 'unity', project: '/Games/Island' }]);
@@ -262,7 +293,7 @@ test.describe('meshy-dcc ui', () => {
     await open(page, 'home');
     const banner = page.locator('.pd-upgrade');
     await expect(banner.getByTitle('/other').first()).toContainText('other');
-    await expect(banner.getByRole('button', { name: 'Other folder…' })).toBeVisible();
+    await expect(banner.getByRole('button', { name: 'Choose another folder…' })).toBeVisible();
     await banner.getByRole('button', { name: 'Update other' }).click();
     const dialog = page.getByRole('dialog');
     await expect(dialog).toContainText('/other');
@@ -295,22 +326,94 @@ test.describe('meshy-dcc ui', () => {
     await setPlatform(page, 'MacIntel');
     await open(page, 'connectors');
     const list = page.locator('.pd-list');
-    await expect(list.locator('li').filter({ hasText: 'Blender' })).toContainText('Installed');
-    await expect(list.locator('li').filter({ hasText: 'Unity' })).toContainText('In 1 project');
+    const installed = page.getByRole('region', { name: 'Installed', exact: true });
+    await expect(installed.getByRole('heading', { name: 'Blender' })).toBeVisible();
+    const unity = installed.locator('li').filter({ hasText: 'Unity' });
+    await expect(unity.locator('.pd-project-row')).toHaveCount(1);
+    await expect(unity.locator('.pd-project-row')).toContainText('/Users/demo/Projects/Racer');
     await expect(page.locator('.pd-chips')).toContainText('Cinema 4D');
     await expect(list.locator('li').filter({ hasText: 'Maya' })).toContainText('Experimental');
+    await expect(list.locator('.pd-tag, .pd-btn.primary')).toHaveCount(0);
     await shot(page, 'connectors-en');
 
     const godot = list.locator('li').filter({ hasText: 'Godot' });
-    await godot.getByRole('button', { name: 'Add to a project' }).click();
+    await godot.getByRole('button', { name: 'Choose project' }).click();
+    await expect(godot.locator('.pd-btn.primary')).toHaveCount(1);
     await godot.getByPlaceholder('Full path of the project folder').fill('/Users/demo/Projects/Platformer');
     await godot.getByRole('button', { name: 'Install', exact: true }).click();
     await expect(godot.getByRole('status')).toContainText('Godot connector 0.1.0 installed');
 
-    await page.getByRole('button', { name: /^Coming soon/ }).click();
+    await page.getByRole('searchbox', { name: 'Search connectors' }).fill('cinema');
     await expect(list).toHaveCount(0);
-    await page.getByPlaceholder('Search connectors').fill('cinema');
+    await expect(installed).toHaveCount(0);
     await expect(page.locator('.pd-chips li')).toHaveText(['Cinema 4D']);
+    await expect(page.locator('.pd-chips img, .pd-chips button')).toHaveCount(0);
+  });
+
+  test('connector search filters all groups and only one project form opens', async ({ page }) => {
+    const requests: unknown[] = [];
+    await page.route('**/admin/api/connectors', async route => {
+      const catalog = await (await route.fetch()).json();
+      await route.fulfill({ json: { ...catalog, installed: [{ dcc_type: 'blender', adapter_version: '0.1.0' }] } });
+    });
+    await page.route('**/admin/api/connectors/install', route => {
+      requests.push(route.request().postDataJSON());
+      return route.abort();
+    });
+    await open(page, 'connectors');
+    const search = page.getByRole('searchbox');
+    await search.fill('  ER ');
+    for (const [section, name] of [['Installed', 'Blender'], ['Available', 'Substance 3D Painter'], ['Coming soon', 'Substance 3D Designer']]) {
+      const group = page.getByRole('region', { name: section, exact: true });
+      await expect(group).toContainText(name);
+      await expect(group).not.toContainText(/Unity|Godot|Photoshop/);
+    }
+    await search.fill('Godot');
+    await expect(page.getByRole('region', { name: 'Installed', exact: true })).toHaveCount(0);
+    await expect(page.locator('.pd-list li')).toHaveCount(1);
+    await search.clear();
+    const host = (name: string) => page.locator('.pd-list li').filter({ has: page.getByRole('heading', { name }) });
+    await host('Godot').getByRole('button', { name: 'Choose project' }).click();
+    await expect(host('Godot').getByRole('textbox')).toBeFocused();
+    await host('Unreal Engine').getByRole('button', { name: 'Choose project' }).click();
+    await expect(host('Godot').getByRole('textbox')).toHaveCount(0);
+    await expect(host('Unreal Engine').getByRole('textbox')).toBeFocused();
+    await expect(page.locator('.pd-connectors .pd-btn.primary')).toHaveCount(1);
+    await host('Unreal Engine').getByRole('button', { name: 'Cancel' }).click();
+    await expect(page.locator('.pd-project-form')).toHaveCount(0);
+    expect(requests).toEqual([]);
+  });
+
+  test('installed project paths are available without a hover at phone width', async ({ page }) => {
+    await open(page, 'connectors');
+    await page.setViewportSize({ width: 390, height: 844 });
+    const project = page.locator('.pd-project-row').filter({ hasText: 'Racer' });
+    await project.locator('summary').press('Enter');
+    await expect(project.getByText('/Users/demo/Projects/Racer', { exact: true }).filter({ visible: true })).toBeVisible();
+    await project.locator('summary').press('Enter');
+    await expect(project.locator('details')).not.toHaveAttribute('open');
+    await expect(page.locator('.pd-project-form, dialog[open]')).toHaveCount(0);
+  });
+
+  test('retrying a known failure sends a second install only on request', async ({ page }) => {
+    const requests: unknown[] = [];
+    await page.route('**/admin/api/imports/targets', route => route.fulfill({ json: { instances: [] } }));
+    await page.route('**/admin/api/connectors/install', route => {
+      requests.push(route.request().postDataJSON());
+      return route.fulfill({ json: requests.length === 1
+        ? { status: 'failed', error: { code: 'INSTALL_FAILED', message: 'file in use' } }
+        : { status: 'ok', adapter_version: '0.1.5' } });
+    });
+    await open(page, 'connectors&dcc=maya');
+    const maya = page.locator('.pd-list li[aria-current]');
+    await maya.getByRole('button', { name: 'Install', exact: true }).click();
+    await expect(maya.getByRole('status')).toContainText('close Maya');
+    await maya.locator('summary').click();
+    await expect(maya.locator('pre')).toHaveText('file in use');
+    expect(requests).toEqual([{ dcc_type: 'maya' }]);
+    await maya.getByRole('button', { name: 'Retry', exact: true }).click();
+    await expect(maya.getByRole('status')).toContainText('Maya connector 0.1.5 installed');
+    expect(requests).toEqual([{ dcc_type: 'maya' }, { dcc_type: 'maya' }]);
   });
 
   test('an app the CLI cannot find asks for its location', async ({ page }) => {
@@ -358,7 +461,7 @@ test.describe('meshy-dcc ui', () => {
 
     const card = page.locator('.pd-skill-instance');
     await expect(card).toContainText('shot010.ma');
-    await expect(card).toContainText('2 loaded · 6 available');
+    await expect(card).toContainText('2 loaded, 6 available');
     await expect(card.locator('.pd-chips li')).toHaveText(['maya-scene', 'my-shot-setup']);
 
     const all = page.locator('section', { has: page.getByRole('heading', { name: 'All skills' }) });
@@ -398,7 +501,13 @@ test.describe('meshy-dcc ui', () => {
     const before = await cursor.getAttribute('aria-checked');
     await cursor.click();
     await expect(cursor).toHaveAttribute('aria-checked', before === 'true' ? 'false' : 'true');
-    await expect(page.locator('.pd-agent-grid li').filter({ hasText: 'GitHub Copilot' })).toBeVisible();
+    const copilot = page.locator('.pd-agent-grid li').filter({ hasText: 'GitHub Copilot' });
+    await expect(copilot).toBeVisible();
+    await copilot.locator('summary').press('Enter');
+    await expect(copilot.locator('.pd-agent-path')).toBeVisible();
+    await expect(copilot.locator('.pd-agent-path')).toContainText('skills');
+    await copilot.locator('summary').press('Enter');
+    await expect(copilot.locator('.pd-agent-path')).toBeHidden();
     await expect(page.locator('.pd-code').last()).toContainText('meshy-dcc agent-skill --dir');
     await shot(page, 'agents-en');
   });
@@ -562,7 +671,7 @@ test.describe('meshy-dcc ui', () => {
       { summary: 'Blender import failed again', send: true },
     ]);
 
-    await page.getByRole('button', { name: '← Settings' }).click();
+    await page.locator('main').getByRole('button', { name: 'Settings', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'Settings', level: 1 })).toBeVisible();
 
     // Settings in the sidebar leaves the report view too.
@@ -896,6 +1005,9 @@ test.describe('meshy-dcc ui', () => {
     await page.clock.install();
     await open(page, 'library');
     const card = page.locator('.pd-library-card', { hasText: 'Sci-fi crate' });
+    await expect(page.getByRole('combobox', { name: 'Target DCC' }).locator('option:checked')).toHaveText('Blender (b1e2c3d4)');
+    await expect(page.getByRole('button', { name: 'Models' })).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByRole('button', { name: 'Images' })).toHaveAttribute('aria-pressed', 'false');
     const send = card.locator('.pd-library-card-foot').getByRole('button');
     await expect(send).toHaveText('Send to Blender');
     await send.click();
@@ -1855,10 +1967,11 @@ test.describe('meshy-dcc ui', () => {
       await open(page, 'home', { locale });
       await expect(page.locator('html')).not.toContainText('product.');
       await shot(page, `overview-${locale}`);
-      for (const panel of ['connectors', 'skills', 'agents', 'settings']) {
+      for (const panel of ['connectors', 'skills', 'agents', 'settings', 'library']) {
         await page.goto(`/admin/?panel=${panel}`);
         await expect(page.locator('.pd-page')).toBeVisible();
         await expect(page.locator('.pd-page')).not.toContainText('product.');
+        await expect(page.locator('.pd-page, .pd-sidebar').filter({ hasText: ' · ' })).toHaveCount(0);
         if (locale !== 'en') await shot(page, `${panel}-${locale}`);
       }
     });
@@ -1885,7 +1998,7 @@ test('a Send To link explains system limits separately from release and Core upd
   const previous = reads;
   await page.getByRole('button', { name: 'Check for updates' }).click();
   await expect.poll(() => reads).toBeGreaterThan(previous);
-  await page.getByRole('button', { name: 'Go to updates' }).click();
+  await page.locator('.pd-connector').filter({ hasText: 'Meshy DCC Core 1.2.3' }).getByRole('button', { name: 'Update', exact: true }).click();
   await expect(page.locator('.pd-installed-foot')).toBeInViewport();
 });
 
@@ -1970,8 +2083,9 @@ test('the same connector can be installed on a supported machine', async ({ page
   } }));
   await open(page, 'connectors&dcc=3dsmax');
   const card = page.locator('.pd-list li[aria-current]');
-  await expect(card).toContainText('Open 3ds Max at least once');
+  await expect(card).not.toContainText('Open 3ds Max at least once');
   await card.getByRole('button', { name: 'Install' }).click();
+  await expect(card).toContainText('Open 3ds Max at least once');
   await expect(card.getByRole('textbox')).toHaveAttribute('placeholder', /C:\\Program Files/);
 });
 

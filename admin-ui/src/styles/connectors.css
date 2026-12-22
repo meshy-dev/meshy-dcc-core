@@ -1,0 +1,409 @@
+/* Connector catalog and the install controls shared with Overview. */
+.pd-page.pd-connectors {
+  gap: 0;
+  max-width: 760px;
+  overflow-wrap: anywhere;
+}
+
+.pd-connectors .pd-page-head {
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 28px;
+}
+
+.pd-connectors .pd-h1 {
+  flex: 1 1 160px;
+}
+
+.pd-connectors .pd-page-head .pd-input {
+  width: 200px;
+}
+
+.pd-connectors > :is(.pd-note, .pd-error) {
+  margin-bottom: 16px;
+}
+
+.pd-connectors > section + section {
+  margin-top: 36px;
+}
+
+.pd-connectors .pd-h2 {
+  font-size: 14px;
+  line-height: 1.4;
+  margin-bottom: 4px;
+}
+
+.pd-connectors .pd-list {
+  background: none;
+  border-radius: 0;
+}
+
+.pd-list > .pd-connector {
+  display: block;
+  padding: 0;
+}
+
+.pd-list > .pd-connector:is(.open, .selected) {
+  background: var(--pd-card);
+  border-color: transparent;
+  border-radius: 14px;
+  margin: 4px -16px;
+  padding: 0 16px;
+}
+
+.pd-list > .pd-connector.open {
+  padding-bottom: 12px;
+}
+
+.pd-list > :is(.open, .selected) + li {
+  border-color: transparent;
+}
+
+.pd-connector-line {
+  align-items: center;
+  display: flex;
+  gap: 16px;
+  min-height: 56px;
+  padding: 8px 0;
+}
+
+.pd-connector-line > .pd-btn.tertiary {
+  margin-right: -12px;
+}
+
+.pd-connector-line.unsupported > img {
+  opacity: 0.35;
+}
+
+.pd-connector-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.pd-connector-text h3 {
+  color: var(--pd-title);
+  display: inline;
+  font-size: 15px;
+  font-weight: 500;
+}
+
+.pd-connector-meta, .pd-connector-platform, .pd-connectors .pd-note {
+  color: var(--pd-muted);
+  font-size: 13px;
+}
+
+.pd-connector-meta {
+  margin-left: 12px;
+}
+
+.pd-connector-text p, .pd-connector-text .pd-result {
+  font-size: 13px;
+  margin-top: 2px;
+  padding: 0;
+}
+
+.pd-connector-text p:not(.pd-error), .pd-connector-line.unsupported h3 {
+  color: var(--pd-soft);
+}
+
+.pd-connectors .pd-chips {
+  color: var(--pd-muted);
+  display: block;
+  line-height: 1.8;
+}
+
+.pd-connectors .pd-chips li {
+  background: none;
+  border-radius: 0;
+  color: inherit;
+  display: inline;
+  font-size: inherit;
+  padding: 0;
+  white-space: normal;
+}
+
+.pd-connectors .pd-chips li + li::before {
+  content: ', ';
+}
+
+.pd-connectors .pd-chips:lang(zh) li + li::before {
+  content: '，';
+}
+
+.pd-connectors .pd-chips:lang(ja) li + li::before {
+  content: '、';
+}
+
+.pd-connectors .pd-chips [aria-current] {
+  color: var(--pd-title);
+  font-weight: 600;
+}
+
+.pd-project-row {
+  align-items: center;
+  color: var(--pd-muted);
+  display: flex;
+  flex: 1 1 100%;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  gap: 12px;
+  min-height: 40px;
+  min-width: 0;
+}
+
+.pd-connectors .pd-project-row {
+  margin-left: 42px;
+}
+
+.pd-connector .pd-project-row:last-child {
+  padding-bottom: 6px;
+}
+
+.pd-project-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.pd-project-name[open] + .pd-recent-path {
+  display: none;
+}
+
+.pd-project-name summary {
+  color: var(--pd-text);
+  font-size: 14px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.pd-project-row > span {
+  margin-left: auto;
+}
+
+.pd-project-form {
+  flex-basis: 100%;
+  min-width: 0;
+}
+
+.pd-connectors .pd-project-form {
+  padding-left: 30px;
+}
+
+.pd-recent > p, .pd-recent > .pd-list-desc {
+  color: var(--pd-soft);
+  display: block;
+  font-size: 13px;
+  padding: 0 12px 4px;
+}
+
+.pd-option {
+  align-items: center;
+  border-radius: 10px;
+  color: var(--pd-soft);
+  cursor: pointer;
+  display: flex;
+  font-size: 13px;
+  gap: 12px;
+  min-height: 40px;
+  overflow-wrap: anywhere;
+  padding: 0 12px;
+  text-align: left;
+  width: 100%;
+}
+
+.pd-option > strong {
+  color: var(--pd-title);
+  font-size: 14px;
+  font-weight: 500;
+  max-width: 50%;
+}
+
+.pd-recent-path {
+  color: var(--pd-muted);
+  flex: 1;
+  font-size: 13px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pd-option .pd-recent-path {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.pd-option-action {
+  flex: none;
+}
+
+.pd-option:is(:hover, :focus-visible):enabled {
+  background: var(--pd-sub);
+  color: var(--pd-title);
+}
+
+.pd-option:is(:hover, :focus-visible) .pd-recent-path {
+  color: var(--pd-soft);
+}
+
+.pd-option:disabled {
+  background: transparent;
+  color: var(--pd-muted);
+  cursor: default;
+}
+
+.pd-option:disabled strong {
+  color: inherit;
+}
+
+.pd-path-entry {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 4px 0;
+}
+
+.pd-connectors .pd-path-entry {
+  padding-left: 12px;
+}
+
+.pd-path-entry .pd-input {
+  flex: 1 1 220px;
+}
+
+.pd-project-form :is(.pd-note, .pd-error) {
+  display: block;
+  padding: 4px 12px;
+}
+
+.pd-upgrade {
+  margin: 0 auto 16px;
+  max-width: 1120px;
+  width: 100%;
+}
+
+.pd-installed .pd-result, .pd-upgrade .pd-result {
+  padding-left: 0;
+}
+
+.pd-connectors .pd-code {
+  margin-bottom: 12px;
+}
+
+.pd-install-error {
+  font-size: 13px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.pd-connector > .pd-install-error {
+  margin-left: 42px;
+}
+
+.pd-install-error summary {
+  color: var(--pd-soft);
+  cursor: pointer;
+  padding-bottom: 8px;
+  width: fit-content;
+}
+
+.pd-install-error summary:hover {
+  color: var(--pd-title);
+}
+
+.pd-install-error .pd-code {
+  border-radius: 10px;
+  margin-bottom: 12px;
+  padding: 8px 12px;
+}
+
+.pd-install-error pre {
+  background: none;
+  border: 0;
+  color: var(--pd-text);
+  flex: 1 1 200px;
+  font: 400 13px/1.5 var(--font-mono);
+  margin: 0;
+  word-break: normal;
+  overflow-wrap: anywhere;
+  max-height: 160px;
+  min-width: 0;
+  overflow: auto;
+  padding: 0;
+  white-space: pre-wrap;
+}
+
+.pd-restart {
+  background: linear-gradient(var(--pd-sub), var(--pd-sub)), var(--pd-page);
+  border: 1px solid var(--pd-edge);
+  border-radius: 14px;
+  color: var(--pd-title);
+  font-size: 14px;
+  line-height: 1.5;
+  margin: auto;
+  max-width: min(400px, 90vw);
+  overflow-wrap: anywhere;
+  padding: 20px;
+}
+
+.pd-restart::backdrop {
+  background: var(--pd-scrim);
+}
+
+.pd-restart .pd-update-actions {
+  margin-top: 16px;
+}
+
+@media (max-width: 760px) {
+  .pd-connector > .pd-install-error {
+    margin-left: 0;
+  }
+
+  .pd-connectors .pd-page-head .pd-input {
+    flex: 1 1 120px;
+    width: auto;
+  }
+
+  .pd-connector-meta {
+    display: block;
+    margin-left: 0;
+  }
+
+  .pd-connectors .pd-project-form, .pd-connectors .pd-path-entry {
+    padding-left: 0;
+  }
+
+  .pd-connector-line > :is(.pd-btn, .pd-connector-platform) {
+    max-width: 46%;
+  }
+
+  .pd-option {
+    column-gap: 8px;
+    flex-wrap: wrap;
+    padding-block: 4px;
+  }
+
+  .pd-path-entry .pd-input {
+    flex-basis: 100%;
+  }
+
+  .pd-path-entry {
+    justify-content: flex-end;
+  }
+
+  .pd-option-action {
+    margin-left: auto;
+  }
+
+  .pd-connectors .pd-project-row {
+    margin-left: 40px;
+  }
+
+  .pd-connector .pd-project-row .pd-recent-path {
+    display: none;
+  }
+
+  .pd-project-name {
+    flex: 1;
+    min-width: 0;
+  }
+}
