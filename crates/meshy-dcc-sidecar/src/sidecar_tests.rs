@@ -327,7 +327,8 @@ fn gateway_daemon_options_clamp_tiny_nonzero_idle_timeout() {
     let opts = build_gateway_daemon_options(&guardian_test_args(), PathBuf::from("registry"));
 
     assert_eq!(
-        opts.gateway_idle_timeout_secs, 30,
+        opts.gateway_idle_timeout_secs,
+        Some(30),
         "sidecar autolaunch must not let a tiny idle timeout race the first backend registration"
     );
 }
@@ -340,7 +341,8 @@ fn gateway_daemon_options_preserve_zero_idle_timeout_as_persist() {
     let opts = build_gateway_daemon_options(&guardian_test_args(), PathBuf::from("registry"));
 
     assert_eq!(
-        opts.gateway_idle_timeout_secs, 0,
+        opts.gateway_idle_timeout_secs,
+        Some(0),
         "0 remains the explicit persist/no-idle-timeout mode"
     );
 }
@@ -375,8 +377,8 @@ fn gateway_daemon_options_default_idle_timeout_covers_startup_race() {
     let opts = build_gateway_daemon_options(&guardian_test_args(), PathBuf::from("registry"));
 
     assert_eq!(
-        opts.gateway_idle_timeout_secs, SIDECAR_GATEWAY_IDLE_TIMEOUT_SECS,
-        "sidecar-launched gateways need a grace window long enough for slow DCC startup registration"
+        opts.gateway_idle_timeout_secs, None,
+        "the default is settled when a gateway is launched"
     );
 }
 
@@ -387,7 +389,7 @@ fn gateway_daemon_options_honour_idle_timeout_env_override() {
 
     let opts = build_gateway_daemon_options(&guardian_test_args(), PathBuf::from("registry"));
 
-    assert_eq!(opts.gateway_idle_timeout_secs, 45);
+    assert_eq!(opts.gateway_idle_timeout_secs, Some(45));
 }
 
 #[cfg(feature = "gateway-daemon")]

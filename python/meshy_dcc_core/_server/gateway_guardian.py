@@ -15,6 +15,8 @@ from urllib.error import HTTPError
 from urllib.error import URLError
 from urllib.request import Request
 
+from meshy_dcc_core._runtime.local_http import is_gateway_health
+from meshy_dcc_core._runtime.local_http import is_gateway_ready
 from meshy_dcc_core._runtime.local_http import urlopen_local
 from meshy_dcc_core._server._gateway_guardian_patrol import _ENSURE_TIMEOUT_DEFAULT
 
@@ -28,6 +30,9 @@ from meshy_dcc_core._server._gateway_registry import _write_sentinel_entry
 from meshy_dcc_core._server._gateway_server_bin import _get_core_version
 from meshy_dcc_core._server._gateway_server_bin import _resolve_server_bin
 from meshy_dcc_core._server._gateway_server_bin import resolve_takeover_binary
+from meshy_dcc_core._server._gateway_service import LaunchdService
+from meshy_dcc_core._server._gateway_service import registered_service_command
+from meshy_dcc_core._server._gateway_service import start_registered_service
 from meshy_dcc_core._version_util import parse_semver as _parse_semver
 from meshy_dcc_core.constants import ENV_DCC_TYPE
 from meshy_dcc_core.constants import ENV_GATEWAY_ENSURE_TIMEOUT_SECS
@@ -53,6 +58,9 @@ _AUTO_ENSURE_GATEWAY_IDLE_TIMEOUT_DEFAULT = 300
 # gateway that predates the fix). Waiting less would make the guardian give up
 # and start a second gateway while the first is still coming up.
 _TAKEOVER_READY_TIMEOUT_FLOOR_SECS = 35.0
+# launchd ignores a start while the previous process is still exiting, so ask
+# again until the gateway answers.
+_SERVICE_START_INTERVAL_SECS = 2.0
 
 # Reported once per (running version, reason) so the patrol does not repeat it.
 _TAKEOVER_SKIP_REPORTED: set[tuple[str, str]] = set()
@@ -80,9 +88,7 @@ def _is_healthy(host: str, port: int, timeout: float) -> bool:
     url = f"http://{host}:{port}/health"
     try:
         with urlopen_local(url, timeout=timeout) as resp:
-            return int(getattr(resp, "status", 0)) == 200
-    except HTTPError as err:
-        return int(getattr(err, "code", 0)) == 200
+            return int(getattr(resp, "status", 0)) == 200 and is_gateway_health(resp.read())
     except (HTTPException, URLError, OSError, ValueError):
         return False
 
@@ -98,14 +104,7 @@ def _is_application_ready(host: str, port: int, timeout: float) -> bool:
                 return _is_healthy(host, port, timeout)
             if status != 200:
                 return False
-            reader = getattr(resp, "read", None)
-            if not callable(reader):
-                return False
-            raw = reader()
-            if not raw:
-                return False
-            payload = json.loads(raw.decode("utf-8"))
-            return isinstance(payload, dict) and payload.get("ok") is True
+            return is_gateway_ready(resp.read())
     except HTTPError as err:
         if int(getattr(err, "code", 0)) == 404:
             # Pre-readiness gateways expose only /health.
@@ -259,11 +258,22 @@ def _remove_stale_launch_lock(path: Path, stale_after_secs: float) -> bool:
     return True
 
 
-def _wait_gateway_ready(host: str, port: int, *, timeout_secs: float, probe_timeout: float = 0.5) -> bool:
+def _wait_gateway_ready(
+    host: str,
+    port: int,
+    *,
+    timeout_secs: float,
+    probe_timeout: float = 0.5,
+    service: LaunchdService | None = None,
+) -> bool:
     deadline = time.time() + max(timeout_secs, 0.2)
+    next_start = time.time() + _SERVICE_START_INTERVAL_SECS
     while time.time() < deadline:
         if _is_application_ready(host, port, timeout=probe_timeout):
             return True
+        if service is not None and time.time() >= next_start:
+            service.start()
+            next_start = time.time() + _SERVICE_START_INTERVAL_SECS
         time.sleep(0.1)
     return False
 
@@ -276,6 +286,7 @@ def _wait_managed_gateway_ready(
     minimum_version: str,
     timeout_secs: float,
     probe_timeout: float = 0.5,
+    service: LaunchdService | None = None,
 ) -> bool:
     """Wait for a healthy gateway with a formal ownership sentinel.
 
@@ -285,6 +296,7 @@ def _wait_managed_gateway_ready(
     challenger row deliberately lacks.
     """
     deadline = time.time() + max(timeout_secs, 0.2)
+    next_start = time.time() + _SERVICE_START_INTERVAL_SECS
     while time.time() < deadline:
         managed_version = _read_managed_gateway_version_from_registry(
             registry_dir,
@@ -297,6 +309,9 @@ def _wait_managed_gateway_ready(
         )
         if version_is_acceptable and _is_application_ready(host, port, timeout=probe_timeout):
             return True
+        if service is not None and time.time() >= next_start:
+            service.start()
+            next_start = time.time() + _SERVICE_START_INTERVAL_SECS
         time.sleep(0.1)
     return False
 
@@ -345,6 +360,10 @@ def build_gateway_daemon_command(
         str(gateway_port),
     ]
     persist = _resolve_gateway_persist(gateway_persist)
+    chosen = gateway_idle_timeout_secs is not None or (os.environ.get(ENV_GATEWAY_IDLE_TIMEOUT_SECS) or "").strip()
+    if not chosen and registered_service_command(gateway_host, gateway_port):
+        # The registered service's gateway does not stop when idle.
+        gateway_idle_timeout_secs = 0
     idle_timeout = _resolve_gateway_idle_timeout_secs(gateway_idle_timeout_secs)
     if persist:
         cmd.append("--gateway-persist")
@@ -366,6 +385,14 @@ def build_gateway_daemon_command(
     if idle_timeout is not None:
         env[ENV_GATEWAY_IDLE_TIMEOUT_SECS] = str(idle_timeout)
     return cmd, env
+
+
+def _launch(cmd: list[str], env: dict[str, str], registry_path: Path) -> tuple[LaunchdService | None, dict[str, Any]]:
+    """Start the gateway: through launchd when it can, else as a detached process."""
+    service = start_registered_service(cmd, env, registry_path)
+    if service is not None:
+        return service, {"ok": True}
+    return None, launch_detached(cmd, env=env, cwd=Path.cwd())
 
 
 def _try_version_takeover(
@@ -494,7 +521,7 @@ def _try_version_takeover(
             server_bin=takeover_bin,
         )
         try:
-            spawn = launch_detached(cmd, env=env, cwd=Path.cwd())
+            service, spawn = _launch(cmd, env, registry_path)
             if not spawn.get("ok"):
                 return {
                     "ok": False,
@@ -511,13 +538,14 @@ def _try_version_takeover(
             registry_dir=str(registry_path),
             minimum_version=our_version,
             timeout_secs=ready_timeout,
+            service=service,
         ):
             return {
                 "ok": True,
                 "reason": "version_takeover_spawned",
                 "command": cmd,
                 "registry_dir": str(registry_path),
-                "pid": spawn.get("pid"),
+                "pid": service.pid() if service else spawn.get("pid"),
                 "old_version": gateway_version,
                 "new_version": our_version,
             }
@@ -611,7 +639,7 @@ def ensure_gateway_daemon(
         try:
             if _is_application_ready(gateway_host, gateway_port, timeout=0.5):
                 return {"ok": True, "reason": "already_healthy", "registry_dir": str(registry_path)}
-            spawn = launch_detached(cmd, env=env, cwd=Path.cwd())
+            service, spawn = _launch(cmd, env, registry_path)
             if not spawn.get("ok"):
                 return {
                     "ok": False,
@@ -623,13 +651,13 @@ def ensure_gateway_daemon(
         except Exception as exc:
             return {"ok": False, "reason": "spawn_failed", "error": str(exc), "command": cmd}
 
-        if _wait_gateway_ready(gateway_host, gateway_port, timeout_secs=timeout_secs):
+        if _wait_gateway_ready(gateway_host, gateway_port, timeout_secs=timeout_secs, service=service):
             return {
                 "ok": True,
                 "reason": "spawned",
                 "command": cmd,
                 "registry_dir": str(registry_path),
-                "pid": spawn.get("pid"),
+                "pid": service.pid() if service else spawn.get("pid"),
             }
 
         return {"ok": False, "reason": "spawn_timeout", "command": cmd, "registry_dir": str(registry_path)}

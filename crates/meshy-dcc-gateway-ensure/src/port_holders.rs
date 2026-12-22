@@ -115,7 +115,7 @@ fn port_holder_table() -> String {
     String::new()
 }
 
-fn hidden_console(cmd: &mut Command) {
+pub(crate) fn hidden_console(cmd: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

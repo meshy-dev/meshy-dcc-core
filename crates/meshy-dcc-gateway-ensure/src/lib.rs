@@ -24,8 +24,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::Context;
 use serde::Serialize;
 
+pub mod identity;
 pub mod idle_timeout;
+pub mod launch_flags;
 mod port_holders;
+pub mod port_use;
+pub mod registered_service;
 
 pub use port_holders::listener_pids_on_port;
 
@@ -46,6 +50,9 @@ pub const ENV_GATEWAY_ENSURE_TIMEOUT_SECS: &str = "MESHY_DCC_GATEWAY_ENSURE_TIME
 /// Default ensure-wait timeout (15 s) when neither the caller nor the env var
 /// provide a value.
 pub const DEFAULT_ENSURE_TIMEOUT_SECS: u64 = 15;
+
+/// How often a wait asks the OS again to start the registered service.
+const SERVICE_START_INTERVAL: Duration = Duration::from_secs(2);
 
 /// UI target selectors belong to one host process, never a child gateway or host.
 pub const HOST_UI_TARGET_ENV: &[&str] = &[
@@ -139,6 +146,9 @@ pub struct GatewayReadyDiagnostics<'a> {
     pub gateway_idle_timeout_secs: Option<u64>,
     pub remote_host: Option<&'a str>,
     pub remote_port: Option<u16>,
+    /// The registered service the OS was asked to start, when it runs the
+    /// gateway instead of `launch`.
+    pub service: Option<&'a registered_service::RegisteredService>,
 }
 
 // ── Clients for this computer ──────────────────────────────────────────────
@@ -220,24 +230,26 @@ pub fn local_client() -> reqwest::Client {
 
 // ── Health check ───────────────────────────────────────────────────────────
 
-/// Check whether the gateway `/health` endpoint responds successfully.
+/// Check whether a Meshy DCC gateway answers `/health`.
 pub async fn gateway_health_ok(host: &str, port: u16) -> bool {
     gateway_health_ok_with_timeout(host, port, HEALTH_TIMEOUT).await
 }
 
-/// Check whether the gateway `/health` endpoint responds successfully,
-/// with a caller-specified timeout.
+/// Check whether a Meshy DCC gateway answers `/health`, with a
+/// caller-specified timeout. Another program's 200 does not count.
 pub async fn gateway_health_ok_with_timeout(host: &str, port: u16, timeout: Duration) -> bool {
     let url = format!("http://{host}:{port}/health");
     let client = match local_client_builder().timeout(timeout).build() {
         Ok(c) => c,
         Err(_) => return false,
     };
-    client
-        .get(url)
-        .send()
-        .await
-        .is_ok_and(|resp| resp.status().is_success())
+    match client.get(url).send().await {
+        Ok(resp) if resp.status().is_success() => resp
+            .bytes()
+            .await
+            .is_ok_and(|body| identity::is_gateway_health(&body)),
+        _ => false,
+    }
 }
 
 /// Build the gateway `/health` URL used by diagnostics and probes.
@@ -370,9 +382,18 @@ pub async fn wait_gateway_ready_with_diagnostics(
     diagnostics: GatewayReadyDiagnostics<'_>,
 ) -> anyhow::Result<()> {
     let deadline = Instant::now() + timeout;
+    let mut asked = Instant::now();
     while Instant::now() < deadline {
         if gateway_health_ok(host, port).await {
             return Ok(());
+        }
+        // The first request does nothing while the service's previous process
+        // is still exiting.
+        if let Some(service) = diagnostics.service
+            && asked.elapsed() >= SERVICE_START_INTERVAL
+        {
+            service.start();
+            asked = Instant::now();
         }
         // A gateway that already exited will never answer; stop waiting.
         if let Some(status) = diagnostics.launch.and_then(launched_process_exit) {
@@ -1237,6 +1258,7 @@ mod tests {
                 gateway_idle_timeout_secs: Some(30),
                 remote_host: Some("0.0.0.0"),
                 remote_port: Some(59765),
+                service: None,
             },
         );
 

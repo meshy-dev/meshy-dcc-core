@@ -7,6 +7,8 @@
 //! the elected gateway crashes or becomes service-dead without restarting Maya.
 
 use meshy_dcc_gateway::{ElectionOutcome, GatewayConfig, GatewayHandle, GatewayRunner};
+use meshy_dcc_gateway_ensure::gateway_health_ok_with_timeout;
+use meshy_dcc_gateway_ensure::identity::is_gateway_ready;
 use meshy_dcc_transport::discovery::file_registry::FileRegistry;
 use meshy_dcc_transport::discovery::types::{ServiceEntry, ServiceKey};
 use std::sync::Arc;
@@ -255,29 +257,15 @@ async fn probe_gateway_health(host: &str, port: u16, timeout: Duration) -> bool 
     };
     let readiness_url = format!("http://{host}:{port}/v1/readyz");
     match client.get(&readiness_url).send().await {
-        Ok(resp) if resp.status() == reqwest::StatusCode::OK => resp
-            .bytes()
-            .await
-            .is_ok_and(|body| readyz_body_is_healthy(&body)),
+        Ok(resp) if resp.status() == reqwest::StatusCode::OK => {
+            resp.bytes().await.is_ok_and(|body| is_gateway_ready(&body))
+        }
         Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
-            // Legacy gateways predating /v1/readyz are accepted only when
-            // their explicit /health probe returns HTTP 200.
-            let health_url = format!("http://{host}:{port}/health");
-            client
-                .get(health_url)
-                .send()
-                .await
-                .is_ok_and(|response| response.status() == reqwest::StatusCode::OK)
+            // Gateways predating /v1/readyz answer only /health.
+            gateway_health_ok_with_timeout(host, port, timeout).await
         }
         Ok(_) | Err(_) => false,
     }
-}
-
-fn readyz_body_is_healthy(body: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|payload| payload.get("ok").and_then(serde_json::Value::as_bool))
-        == Some(true)
 }
 
 fn apply_election_outcome(state: &mut FailoverHandles, outcome: ElectionOutcome) {
@@ -427,13 +415,18 @@ mod tests {
         Ok(())
     }
 
+    const GATEWAY_HEALTH: &str = r#"{"ok":true,"service":"meshy-dcc-gateway"}"#;
+
     async fn probe_with_routes(health_status: StatusCode) -> bool {
         let app = Router::new()
             .route(
                 "/v1/readyz",
                 get(|| async { (StatusCode::OK, r#"{"ok":false}"#) }),
             )
-            .route("/health", get(move || async move { health_status }));
+            .route(
+                "/health",
+                get(move || async move { (health_status, GATEWAY_HEALTH) }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
@@ -453,7 +446,7 @@ mod tests {
     async fn readiness_requires_explicit_ok_true() {
         let app = Router::new().route(
             "/v1/readyz",
-            get(|| async { (StatusCode::OK, r#"{"ok":true}"#) }),
+            get(|| async { r#"{"ok":true,"checks":[{"name":"gateway","ok":true}]}"# }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -479,16 +472,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_404_fallback_accepts_http_200_health() {
+    async fn legacy_404_fallback_accepts_gateway_health() {
         let app = Router::new()
             .route("/v1/readyz", get(|| async { StatusCode::NOT_FOUND }))
-            .route("/health", get(|| async { StatusCode::OK }));
+            .route("/health", get(|| async { GATEWAY_HEALTH }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
         assert!(probe_gateway_health("127.0.0.1", port, Duration::from_secs(1)).await);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn another_program_answering_200_is_not_a_gateway() {
+        let app = Router::new()
+            .route("/v1/readyz", get(|| async { r#"{"ok":true}"# }))
+            .route("/health", get(|| async { r#"{"ok":true}"# }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        assert!(!probe_gateway_health("127.0.0.1", port, Duration::from_secs(1)).await);
         server.abort();
     }
 
@@ -526,7 +533,7 @@ mod tests {
                     }
                 }),
             )
-            .route("/health", get(|| async { StatusCode::OK }));
+            .route("/health", get(|| async { GATEWAY_HEALTH }));
         let (stale_stop, stale_server) = spawn_gateway_fixture(stale_listener, stale_app, true);
 
         let runner = Arc::new(

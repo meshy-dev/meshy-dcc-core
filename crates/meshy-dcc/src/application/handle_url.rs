@@ -104,6 +104,9 @@ pub struct OpenUriPayload {
     pub tab: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dcc: Option<String>,
+    /// `quiet=1`: start the service and open nothing.
+    #[serde(default)]
+    pub quiet: bool,
 }
 
 /// Parse and strictly validate a `meshy-dcc://` URI.
@@ -284,7 +287,11 @@ fn parse_open_params(params: &BTreeMap<String, String>) -> anyhow::Result<OpenUr
         validate_slug("dcc", dcc)?;
     }
 
-    Ok(OpenUriPayload { tab, dcc })
+    let quiet = params
+        .get("quiet")
+        .is_some_and(|value| matches!(value.trim(), "1" | "true"));
+
+    Ok(OpenUriPayload { tab, dcc, quiet })
 }
 
 fn validate_slug(field: &str, value: &str) -> anyhow::Result<()> {
@@ -418,9 +425,9 @@ async fn gateway_answers_health(base_url: &str) -> bool {
     if !resp.status().is_success() {
         return false;
     }
-    resp.json::<serde_json::Value>()
+    resp.bytes()
         .await
-        .is_ok_and(|body| body["service"] == "meshy-dcc-gateway")
+        .is_ok_and(|body| meshy_dcc_gateway_ensure::identity::is_gateway_health(&body))
 }
 
 /// Build the local Admin UI URL for `meshy-dcc://open?tab=...&dcc=...`.
@@ -595,8 +602,19 @@ mod tests {
             HandledUrl::Open(OpenUriPayload {
                 tab: Some("connectors".to_string()),
                 dcc: Some("blender".to_string()),
+                quiet: false,
             })
         );
+        for (link, quiet) in [
+            ("meshy-dcc://open", false),
+            ("meshy-dcc://open?quiet=1", true),
+            ("meshy-dcc://open?quiet=0", false),
+        ] {
+            let HandledUrl::Open(open) = parse_meshy_dcc_url(link).unwrap() else {
+                panic!("{link}");
+            };
+            assert_eq!(open.quiet, quiet, "{link}");
+        }
     }
 
     #[test]

@@ -4,6 +4,10 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use meshy_dcc_gateway::{ElectionInfo, has_newer_sentinel, is_newer_election, is_newer_version};
 use meshy_dcc_gateway_ensure as ensure;
+use meshy_dcc_gateway_ensure::launch_flags::LaunchFlags;
+use meshy_dcc_gateway_ensure::registered_service::{
+    RegisteredService, default_idle_timeout, start_registered_service,
+};
 use meshy_dcc_transport::discovery::file_registry::FileRegistry;
 use meshy_dcc_transport::discovery::types::{GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry};
 use serde_json::Value;
@@ -35,7 +39,25 @@ pub struct EnsureGatewayOptions {
     /// Adapter DCC type (e.g. "maya", "blender").
     pub adapter_dcc: Option<String>,
     /// Gateway idle timeout after last backend exits (0 = persist mode).
-    pub gateway_idle_timeout_secs: u64,
+    /// `None`, when nobody chose one, is settled at each launch: the user may
+    /// register the background service while this host runs.
+    pub gateway_idle_timeout_secs: Option<u64>,
+}
+
+impl EnsureGatewayOptions {
+    fn idle_timeout_secs(&self) -> u64 {
+        self.gateway_idle_timeout_secs.unwrap_or_else(|| {
+            default_idle_timeout(&self.host, self.port, AUTO_ENSURE_GATEWAY_IDLE_TIMEOUT_SECS)
+        })
+    }
+}
+
+/// How this process got a gateway started.
+enum Launched {
+    /// It runs detached from this process.
+    Detached(Box<ensure::GatewayLaunchArtifacts>),
+    /// The OS runs it as the registered service.
+    Service(Box<RegisteredService>),
 }
 
 /// Ensure the machine-wide gateway is reachable, launching it once if needed.
@@ -68,7 +90,7 @@ pub async fn ensure_gateway_running(opts: &EnsureGatewayOptions) -> anyhow::Resu
                 try_version_takeover(opts).await?;
                 return Ok(());
             }
-            launch = Some(spawn_detached_gateway_now(opts)?);
+            launch = Some(launch_gateway(opts)?);
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             tracing::info!(
@@ -382,7 +404,7 @@ async fn spawn_gateway_with_lock(opts: &EnsureGatewayOptions) -> anyhow::Result<
             if ensure::gateway_health_ok(&opts.host, opts.port).await {
                 return Ok(());
             }
-            launch = Some(spawn_detached_gateway_now(opts)?);
+            launch = Some(launch_gateway(opts)?);
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             tracing::info!(
@@ -413,10 +435,15 @@ fn takeover_ready_timeout() -> Duration {
 async fn wait_gateway_ready(
     opts: &EnsureGatewayOptions,
     lock_path: &Path,
-    launch: Option<&ensure::GatewayLaunchArtifacts>,
+    launch: Option<&Launched>,
     started: Instant,
     timeout: Duration,
 ) -> anyhow::Result<()> {
+    let (launch, service) = match launch {
+        Some(Launched::Detached(launch)) => (Some(&**launch), None),
+        Some(Launched::Service(service)) => (None, Some(&**service)),
+        None => (None, None),
+    };
     ensure::wait_gateway_ready_with_diagnostics(
         &opts.host,
         opts.port,
@@ -426,9 +453,10 @@ async fn wait_gateway_ready(
             launch_lock: Some(lock_path),
             launch,
             started: Some(started),
-            gateway_idle_timeout_secs: Some(opts.gateway_idle_timeout_secs),
+            gateway_idle_timeout_secs: Some(opts.idle_timeout_secs()),
             remote_host: Some(&opts.remote_host),
             remote_port: Some(opts.remote_port),
+            service,
         },
     )
     .await
@@ -436,26 +464,31 @@ async fn wait_gateway_ready(
 
 // ── Spawn helper ───────────────────────────────────────────────────────────
 
-fn spawn_detached_gateway_now(
-    opts: &EnsureGatewayOptions,
-) -> anyhow::Result<ensure::GatewayLaunchArtifacts> {
+fn launch_gateway(opts: &EnsureGatewayOptions) -> anyhow::Result<Launched> {
     let exe =
         std::env::current_exe().context("resolving current executable for detached gateway")?;
+    let idle_timeout_secs = opts.idle_timeout_secs();
     let cmd_args = ensure::gateway_command_args(
         &opts.host,
         opts.port,
         opts.name.as_deref(),
         &opts.remote_host,
         opts.remote_port,
-        opts.gateway_idle_timeout_secs,
+        idle_timeout_secs,
     );
     let mut context = ensure::GatewayLaunchContext::gateway(
         &opts.host,
         opts.port,
         &opts.remote_host,
         opts.remote_port,
-        opts.gateway_idle_timeout_secs,
+        idle_timeout_secs,
     );
+    if let Some(service) =
+        start_registered_service(&exe, &opts.registry_dir, &context, &LaunchFlags::from_env())
+    {
+        tracing::info!(port = opts.port, "started the registered gateway service");
+        return Ok(Launched::Service(Box::new(service)));
+    }
     context.adapter_dcc = opts.adapter_dcc.clone();
     context.adapter_version = opts.adapter_version.clone();
     context.crate_version = opts.crate_version.clone();
@@ -470,7 +503,7 @@ fn spawn_detached_gateway_now(
         manifest = %artifacts.manifest_path.display(),
         "spawned standalone gateway process"
     );
-    Ok(artifacts)
+    Ok(Launched::Detached(Box::new(artifacts)))
 }
 
 // ── Re-exports ─────────────────────────────────────────────────────────────
@@ -599,7 +632,7 @@ mod tests {
         let app = axum::Router::new()
             .route(
                 "/health",
-                get(|| async { Json(serde_json::json!({"ok": true})) }),
+                get(|| async { Json(serde_json::json!({"service": "meshy-dcc-gateway"})) }),
             )
             .route(
                 "/admin/api/health",
@@ -673,7 +706,7 @@ mod tests {
             crate_version: Some("999.0.0".to_string()),
             adapter_version: None,
             adapter_dcc: None,
-            gateway_idle_timeout_secs: 30,
+            gateway_idle_timeout_secs: Some(30),
         }
     }
 

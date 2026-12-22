@@ -54,6 +54,7 @@ Or with npm:
 
 ```sh
 npm install -g meshy-dcc
+meshy-dcc service install
 meshy-dcc agent-skill --execute
 ```
 
@@ -68,8 +69,8 @@ desktop updates for the desktop installation.
 
 In mainland China, use `cdn.meshy.cn` in place of `cdn.meshy.ai`.
 
-Both install scripts also run `meshy-dcc service install`, which registers two
-things for your user account:
+Both install scripts also run `meshy-dcc service install`; with npm, run it
+yourself. It registers two things for your user account:
 
 - the gateway as a sign-in item. It starts immediately and at each sign-in
   (a LaunchAgent, `ai.meshy.dcc.gateway`, on macOS; a `Run` entry,

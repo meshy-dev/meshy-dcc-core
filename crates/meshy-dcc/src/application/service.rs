@@ -20,7 +20,7 @@ use serde::Serialize;
 /// gateway (current connectors never do), the service waits and takes the
 /// port over once that app closes, instead of exiting cleanly, which
 /// launchd's `KeepAlive` would not restart.
-pub const MACOS_LAUNCH_AGENT_LABEL: &str = "ai.meshy.dcc.gateway";
+pub use meshy_dcc_gateway_ensure::registered_service::MACOS_LAUNCH_AGENT_LABEL;
 /// macOS LaunchAgent plist filename.
 pub const MACOS_LAUNCH_AGENT_PLIST: &str = "ai.meshy.dcc.gateway.plist";
 /// macOS lightweight URL handler app bundle name.
@@ -38,7 +38,7 @@ pub const MACOS_CODESIGN_PATH: &str = "/usr/bin/codesign";
 /// Custom URL scheme registered on macOS and Windows.
 pub const URL_SCHEME: &str = "meshy-dcc";
 /// Windows Run key value name for gateway autostart.
-pub const WINDOWS_RUN_VALUE_NAME: &str = "MeshyDccGateway";
+pub use meshy_dcc_gateway_ensure::registered_service::WINDOWS_RUN_VALUE_NAME;
 const WINDOWS_START_ARGS: [&str; 3] = ["gateway", "--daemon", "--gateway-persist"];
 /// Bundle identifier of the downloadable Meshy DCC app (`packaging/macos`).
 pub const MACOS_DESKTOP_BUNDLE_ID: &str = "ai.meshy.dcc.desktop";
