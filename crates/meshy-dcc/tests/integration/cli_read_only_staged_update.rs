@@ -43,7 +43,7 @@ impl Fixture {
         #[cfg(target_os = "windows")]
         let update_root = root.path().join("appdata/update");
         #[cfg(target_os = "linux")]
-        let update_root = root.path().join("xdg-data/update");
+        let update_root = root.path().join("xdg-data/meshy-dcc/update");
         #[cfg(target_os = "macos")]
         let update_root = root.path().join("home/Library/Application Support/update");
         let catalog = root.path().join("catalog.json");

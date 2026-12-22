@@ -1715,7 +1715,7 @@ fn legacy_unsigned_update_is_quarantined_before_version_short_circuit() {
     #[cfg(target_os = "windows")]
     let data_root = appdata.clone();
     #[cfg(target_os = "linux")]
-    let data_root = xdg_data.clone();
+    let data_root = xdg_data.join("meshy-dcc");
     #[cfg(target_os = "macos")]
     let data_root = home.join("Library").join("Application Support");
 
