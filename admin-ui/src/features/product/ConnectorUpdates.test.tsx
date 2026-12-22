@@ -94,7 +94,7 @@ it('keeps typed text on cancel, prevents a second dialog and installs only on su
   cancel(Response.json({ ok: true, cancelled: true }));
   await waitFor(() => expect(ui.queryByText('product.connectors.picker.busy')).toBeNull());
   expect(input).toHaveValue('/Games/Island');
-  const path = String.raw`/Games/中国 "Island" \ $(echo hello)`;
+  const path = String.raw`/Games/中国 "Island" \ $(echo hello) `;
   fetch.mockResolvedValueOnce(Response.json({ ok: true, cancelled: false, path }));
   fireEvent.click(choose);
   await waitFor(() => expect(input).toHaveValue(path));
@@ -105,7 +105,8 @@ it('keeps typed text on cancel, prevents a second dialog and installs only on su
     .toEqual({ dcc_type: 'unity', project: path });
 });
 
-it('aborts selection when the form closes', async () => {
+it('aborts selection when the form closes without requiring AbortSignal.any', async () => {
+  vi.stubGlobal('AbortSignal', { timeout: AbortSignal.timeout.bind(AbortSignal) });
   vi.stubGlobal('navigator', { platform: 'Win32' });
   const { ui, fetch } = projectForm([]);
   await ui.findByRole('textbox');

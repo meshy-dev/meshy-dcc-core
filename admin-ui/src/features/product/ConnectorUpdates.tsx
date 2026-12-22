@@ -141,7 +141,7 @@ function PathFields({ view, installer, t, form }: ActionProps & { form: PathForm
   const projects = query.isError ? [] : query.data?.projects ?? [];
   const [invalid, setInvalid] = useState(false);
   const [manual, setManual] = useState(false);
-  const [value, setValue] = useState('');
+  const [{ value, picked }, setField] = useState({ value: '', picked: false });
   const picker = usePickPath();
   const request = useRef<AbortController | null>(null);
   const [notice, setNotice] = useState<'waiting' | 'busy' | 'unavailable' | null>(null);
@@ -166,6 +166,7 @@ function PathFields({ view, installer, t, form }: ActionProps & { form: PathForm
     }
     const controller = new AbortController();
     request.current = controller;
+    const timeout = window.setTimeout(() => controller.abort(), 310_000);
     setNotice('waiting');
     try {
       const result = await picker.mutateAsync({
@@ -176,12 +177,13 @@ function PathFields({ view, installer, t, form }: ActionProps & { form: PathForm
       if (controller.signal.aborted) return;
       setNotice(null);
       if (!result.cancelled) {
-        setValue(result.path);
+        setField({ value: result.path, picked: true });
         setInvalid(false);
       }
     } catch (err) {
-      if (!controller.signal.aborted) setNotice(errorCode(err) === 'picker_in_progress' ? 'busy' : 'unavailable');
+      if (request.current === controller) setNotice(errorCode(err) === 'picker_in_progress' ? 'busy' : 'unavailable');
     } finally {
+      window.clearTimeout(timeout);
       if (request.current === controller) request.current = null;
     }
   }
@@ -232,7 +234,7 @@ function PathFields({ view, installer, t, form }: ActionProps & { form: PathForm
       {expanded && (
         <form className="pd-path-entry" onSubmit={(e) => {
           e.preventDefault();
-          const path = value.trim();
+          const path = picked ? value : value.trim();
           if (!absolutePath(path)) {
             setInvalid(true);
             return;
@@ -248,7 +250,7 @@ function PathFields({ view, installer, t, form }: ActionProps & { form: PathForm
               request.current?.abort();
               request.current = null;
               setNotice(null);
-              setValue(e.target.value);
+              setField({ value: e.target.value, picked: false });
               setInvalid(false);
             }}
             placeholder={project ? t('product.connectors.project.placeholder')

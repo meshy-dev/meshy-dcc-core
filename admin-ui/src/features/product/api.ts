@@ -26,12 +26,12 @@ const REPORT_TIMEOUT_MS = 30_000;
 // Every open app re-scans its folders; a slow host can take a while.
 const RELOAD_TIMEOUT_MS = 120_000;
 
-async function postJson<T>(path: string, body: unknown, timeoutMs: number, method = 'POST', signal?: AbortSignal): Promise<T> {
+async function postJson<T>(path: string, body: unknown, timeout: number | AbortSignal, method = 'POST'): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     method,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
-    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
+    signal: typeof timeout === 'number' ? AbortSignal.timeout(timeout) : timeout,
   });
   return adminJsonResponse<T>(res, path);
 }
@@ -105,7 +105,7 @@ export function usePickPath() {
     retry: false,
     mutationFn: ({ signal, ...body }: {
       dcc_type: string; mode: 'folder' | 'app'; initial_dir?: string; signal: AbortSignal;
-    }) => postJson<PickResult>('/pick-path', body, 310_000, 'POST', signal),
+    }) => postJson<PickResult>('/pick-path', body, signal),
   });
 }
 
