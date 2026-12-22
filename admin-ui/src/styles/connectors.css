@@ -380,6 +380,13 @@
     column-gap: 8px;
     flex-wrap: wrap;
     padding-block: 4px;
+    row-gap: 4px;
+  }
+
+  .pd-option .pd-recent-path:has(+ span:not(.pd-option-action)),
+  .pd-candidate .pd-recent-path {
+    flex-basis: 100%;
+    order: 1;
   }
 
   .pd-path-entry .pd-input {

@@ -395,6 +395,22 @@ test.describe('meshy-dcc ui', () => {
     await expect(page.locator('.pd-project-form, dialog[open]')).toHaveCount(0);
   });
 
+  test('a project path stays readable beside version and reinstall controls on a phone', async ({ page }) => {
+    const project = '/Games/Environment studies/Work in progress/Island Quest';
+    await page.route('**/admin/api/connectors/godot/projects', route => route.fulfill({ json: {
+      projects: [{ name: 'Island Quest', path: project, engine_version: '4.4', installed: true, installed_version: '0.1.5' }],
+    } }));
+    await open(page, 'connectors&dcc=godot');
+    await page.setViewportSize({ width: 390, height: 844 });
+    const row = page.locator('.pd-recent-row');
+    await expect(row).toHaveAccessibleName(/Island Quest.*4\.4.*Installed v0\.1\.5.*Reinstall/);
+    const label = row.getByText(project, { exact: true });
+    await expect(label).toBeVisible();
+    const [line, button] = await Promise.all([label.boundingBox(), row.boundingBox()]);
+    expect(line!.width).toBeGreaterThan(button!.width / 2);
+    expect(line!.x + line!.width).toBeLessThanOrEqual(button!.x + button!.width);
+  });
+
   test('retrying a known failure sends a second install only on request', async ({ page }) => {
     const requests: unknown[] = [];
     await page.route('**/admin/api/imports/targets', route => route.fulfill({ json: { instances: [] } }));
