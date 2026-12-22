@@ -492,11 +492,11 @@ body {
   color: var(--pd-title);
 }
 
-.pd-btn.secondary:hover:not(:disabled) {
+.pd-btn.secondary:hover:not(:active, :disabled) {
   background: var(--pd-secondary-hover);
 }
 
-.pd-btn.tertiary:hover:not(:disabled) {
+.pd-btn.tertiary:hover:not(:active, :disabled) {
   background: var(--pd-card);
   color: var(--pd-title);
 }

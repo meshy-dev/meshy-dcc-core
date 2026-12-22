@@ -350,6 +350,26 @@ test.describe('meshy-dcc ui', () => {
     await expect(page.locator('.pd-chips img, .pd-chips button')).toHaveCount(0);
   });
 
+  test('connector actions give distinct feedback on hover and press', async ({ page }) => {
+    await open(page, 'connectors');
+    const godot = page.locator('.pd-connector').filter({ hasText: 'Godot' });
+    for (const name of ['Choose project', 'Cancel']) {
+      const button = godot.getByRole('button', { name, exact: true });
+      await page.mouse.move(0, 0);
+      await expect(button).toBeEnabled();
+      const background = () => button.evaluate(el => getComputedStyle(el).backgroundColor);
+      const initial = await background();
+      await button.hover();
+      const hovered = await background();
+      expect(hovered).not.toEqual(initial);
+      await page.mouse.down();
+      const pressed = await background();
+      await page.mouse.up();
+      expect([initial, hovered]).not.toContain(pressed);
+    }
+    await expect(godot.locator('.pd-project-form')).toHaveCount(0);
+  });
+
   test('connector search filters all groups and only one project form opens', async ({ page }) => {
     const requests: unknown[] = [];
     await page.route('**/admin/api/connectors', async route => {
