@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 
 import type { Panel } from '../../admin-types';
 import {
+  cloudErrorKey,
   cloudSessionUsable,
   errorCode,
   errorMessage,
@@ -16,6 +17,7 @@ import {
   useCloudLogin,
   useCloudLogout,
   useImportTargets,
+  useRefreshCloudAuth,
   type CloudLibraryItem,
   type CloudRegion,
   type LibraryFilter,
@@ -118,19 +120,31 @@ export function LibraryPanel(props: {
   const logoutMutation = useCloudLogout();
   const targetsQuery = useImportTargets(local && cloudQueriesEnabled);
 
+  const refreshAuth = useRefreshCloudAuth();
+
   const sessionUsable = cloudEnabled && cloudSessionUsable(authQuery.data);
+  const session = authQuery.data?.session ?? null;
+  // Another account starts at its first page, without the last one's sends.
+  const [listSession, setListSession] = useState(session);
+  if (session !== listSession) {
+    setListSession(session);
+    setPage(1);
+    setSendStates({});
+  }
   const libraryQuery = useCloudLibraryQuery(
-    { kind, filter, page, pageSize: 20, generation: authQuery.data?.generation },
+    { kind, filter, page, pageSize: 20, session },
     local && cloudQueriesEnabled && sessionUsable,
   );
   // A filter or page still loading, or one that failed, leaves the last list
   // of the same kind and sign-in in place.
-  const listScope = `${kind}:${authQuery.data?.generation ?? ''}`;
+  const listScope = `${session ?? ''}:${kind}`;
   const lastList = useRef<{ scope: string; data: unknown } | null>(null);
   useEffect(() => {
-    if (!sessionUsable) lastList.current = null;
-    else if (libraryQuery.data) lastList.current = { scope: listScope, data: libraryQuery.data.data };
-  }, [sessionUsable, libraryQuery.data, listScope]);
+    lastList.current = null;
+  }, [sessionUsable, session]);
+  useEffect(() => {
+    if (libraryQuery.data) lastList.current = { scope: listScope, data: libraryQuery.data.data };
+  }, [libraryQuery.data, listScope]);
   const listData = libraryQuery.data?.data
     ?? (lastList.current?.scope === listScope ? lastList.current.data : undefined);
   // The gateway renews an expired session on the library call; only a
@@ -186,13 +200,21 @@ export function LibraryPanel(props: {
     const format = overrides?.format ?? pickFormatForItem(item, activeTarget);
     setItemState(item.id, { kind: 'sending', stage: t('product.library.stage.resolving') });
 
+    let resolved;
     try {
-      const resolved = await resolveCloudDownload({
+      resolved = await resolveCloudDownload({
         task_id: item.id,
         format,
         dcc_type: activeTarget.dccType,
+        session: session ?? undefined,
       });
+    } catch (err) {
+      setItemState(item.id, { kind: 'error', message: t(cloudErrorKey(err)) });
+      if (['account_changed', 'not_signed_in'].includes(errorCode(err) ?? '')) void refreshAuth();
+      return;
+    }
 
+    try {
       setItemState(item.id, { kind: 'sending', stage: t('product.library.stage.sending') });
       const submission = await submitImport({
         dcc_type: activeTarget.dccType,
@@ -468,7 +490,7 @@ export function LibraryPanel(props: {
               {libraryQuery.isError ? (
                 <div className="pd-card round" style={{ padding: 16 }}>
                   <p className="pd-error">
-                    {t('product.library.loadFailed', { reason: errorMessage(libraryQuery.error) })}
+                    {t('product.library.loadFailed', { reason: t(cloudErrorKey(libraryQuery.error)) })}
                     {items.length > 0 ? ` ${t('product.library.keptList')}` : null}
                   </p>
                 </div>

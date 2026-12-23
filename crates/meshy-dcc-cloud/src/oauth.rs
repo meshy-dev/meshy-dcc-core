@@ -857,6 +857,7 @@ impl AuthManager {
                     expires_at: None,
                     region: self.profile.region,
                     issuer: None,
+                    session: crate::token_store::session_of_api_key(trimmed),
                 });
             }
         }
@@ -1135,6 +1136,11 @@ impl AuthManager {
             .flatten();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
+            let secrets = pairs
+                .iter()
+                .filter(|(name, _)| !matches!(*name, "grant_type" | "client_id" | "resource"))
+                .map(|(_, value)| *value);
+            let text = crate::without_secrets(&text, secrets);
             // OAuth errors are 4xx answers (RFC 6749 §5.2). A 5xx is a server
             // fault whatever its body says, so it never reads as a refusal
             // that would sign the user out. A 429 keeps its status too: rate

@@ -66,6 +66,11 @@ one version line.
 - The Library page no longer shows an error when you filter it. Its text box,
   which Meshy could not search with, is now a menu that shows all, untextured,
   textured or animated models, and the list stays when a filter fails to load.
+- When the Library cannot load or send a model, it says what to do next, such
+  as signing in again, checking your connection or updating Meshy DCC Core,
+  instead of showing the server's error.
+- After you switch Meshy accounts, also in a terminal or another tab, the
+  Library never shows the previous account's models as the new account's.
 
 ## 0.4.1 (2026-12-18)
 

@@ -2321,7 +2321,7 @@ test.describe('the library toolbar', () => {
     let failing = false;
     await mockLibrary(page, { library: (route) => {
       const query = new URL(route.request().url()).searchParams;
-      if (failing) return route.fulfill({ status: 502, json: { ok: false, error: 'cloud_mcp_error', message: 'Meshy did not answer.' } });
+      if (failing) return route.fulfill({ status: 502, json: { ok: false, error: 'cloud_unavailable', message: 'x' } });
       if (query.get('kind') === 'images' || query.get('filter')) return answerLibrary(route);
       const start = (Number(query.get('page')) - 1) * 20;
       return route.fulfill({ json: { ok: true, data: { tasks: many.slice(start, start + 20), total: 21 } } });
@@ -2338,12 +2338,12 @@ test.describe('the library toolbar', () => {
 
     failing = true;
     await filter.selectOption({ label: 'Untextured' });
-    await expect(page.locator('.pd-error')).toContainText('Meshy did not answer.');
+    await expect(page.locator('.pd-error')).toContainText('Meshy had a problem.');
     await expect(page.locator('.pd-error')).toContainText('Still showing the previous list.');
     await expect(names).toHaveText(['Crate', 'Workbench']);
     // Models never stand in for images that did not load.
     await page.getByRole('button', { name: 'Images' }).click();
-    await expect(page.locator('.pd-error')).toContainText('Meshy did not answer.');
+    await expect(page.locator('.pd-error')).toContainText('Meshy had a problem.');
     await expect(page.locator('.pd-error')).not.toContainText('previous list');
     await expect(names).toHaveCount(0);
 
@@ -2357,15 +2357,16 @@ test.describe('the library toolbar', () => {
   test('signing out drops the list, so the next account never sees it', async ({ page }) => {
     // Sign-ins count from one again after a sign-out, so both share a generation.
     let signedIn = true;
+    let signIns = 1;
     let answer: 'list' | 'wait' | 'fail' = 'list';
     let release = () => {};
     await mockLibrary(page, { library: async (route) => {
       if (answer === 'list') return answerLibrary(route);
       if (answer === 'wait') await new Promise<void>((resolve) => { release = resolve; });
-      return route.fulfill({ status: 502, json: { ok: false, error: 'cloud_mcp_error', message: 'Meshy did not answer.' } });
+      return route.fulfill({ status: 502, json: { ok: false, error: 'cloud_unavailable', message: 'x' } });
     } });
     await page.route('**/admin/api/cloud/auth/status', route => route.fulfill({ json: signedIn
-      ? { ok: true, signed_in: true, source: 'o_auth_store', region: 'global', expired: false, has_refresh_token: true, generation: 1 }
+      ? { ok: true, signed_in: true, source: 'o_auth_store', region: 'global', expired: false, has_refresh_token: true, generation: 1, session: `session-${signIns}` }
       : { ok: true, signed_in: false, source: 'none', expired: false, has_refresh_token: false } }));
     await page.route('**/admin/api/cloud/auth/logout', (route) => {
       signedIn = false;
@@ -2373,6 +2374,7 @@ test.describe('the library toolbar', () => {
     });
     await page.route('**/admin/api/cloud/auth/login', (route) => {
       signedIn = true;
+      signIns += 1;
       return route.fulfill({ status: 202, json: { ok: true, status: 'awaiting_browser', authorize_url: 'about:blank', region: 'global' } });
     });
     await page.addInitScript(() => { window.open = () => null; });
@@ -2388,9 +2390,148 @@ test.describe('the library toolbar', () => {
     await expect(page.locator('.pd-library-toolbar')).toBeVisible();
     expect(await cards.count()).toBe(0);
     release();
-    await expect(page.locator('.pd-error')).toContainText('Meshy did not answer.');
+    await expect(page.locator('.pd-error')).toContainText('Meshy had a problem.');
     await expect(cards).toHaveCount(0);
   });
+
+  /// A gateway whose account changes outside the page. Every sign-in has
+  /// generation 1; `session` tells them apart, and a request for another
+  /// session is refused as the gateway does.
+  async function mockAccounts(page: Page) {
+    const state = {
+      account: 'a',
+      source: 'o_auth_store',
+      fails: '' as string,
+      held: null as null | { filter: string; release: Promise<void> },
+      sent: [] as Array<Record<string, unknown>>,
+    };
+    const accountOf = (session: unknown) => (session && session !== `session-${state.account}` ? null : state.account);
+    const changed = { status: 409, json: { ok: false, error: 'account_changed', message: 'x' } };
+    await mockLibrary(page, { library: async (route) => {
+      const query = new URL(route.request().url()).searchParams;
+      const filter = query.get('filter') ?? 'all';
+      const owner = accountOf(query.get('session'));
+      if (!owner) return route.fulfill(changed);
+      if (state.held?.filter === filter) await state.held.release;
+      if (state.fails === owner) return route.fulfill({ status: 502, json: { ok: false, error: 'cloud_unavailable', message: 'x' } });
+      return route.fulfill({ json: { ok: true, data: { tasks: [{ id: `${owner}-${filter}`, name: `Model of ${owner} ${filter}`, formats: ['glb'] }] } } });
+    } });
+    await page.route('**/admin/api/cloud/auth/status', route => route.fulfill({ json: {
+      ok: true, signed_in: true, source: state.source, region: 'global', expired: false, has_refresh_token: true,
+      generation: state.source === 'env_api_key' ? null : 1, session: `session-${state.account}`,
+    } }));
+    await page.route('**/admin/api/cloud/library/resolve-download', (route) => {
+      const body = route.request().postDataJSON();
+      state.sent.push(body);
+      return accountOf(body.session)
+        ? route.fulfill({ json: { ok: true, url: 'https://assets.meshy.ai/models/1/a.glb', format: 'glb', task_id: body.task_id } })
+        : route.fulfill(changed);
+    });
+    return state;
+  }
+
+  test('an account switched in a terminal or another tab never mixes two lists', async ({ page }) => {
+    const gateway = await mockAccounts(page);
+    await open(page, 'library');
+    const names = page.locator('.pd-library-card-title');
+    const filter = page.getByRole('combobox', { name: 'Filter' });
+    await expect(names).toHaveText(['Model of a all']);
+    await filter.selectOption('textured');
+    await expect(names).toHaveText(['Model of a textured']);
+    let release = () => {};
+    gateway.held = { filter: 'untextured', release: new Promise<void>((resolve) => { release = resolve; }) };
+    await filter.selectOption('untextured');
+
+    // The next account's first list fails: nothing of the last one stands in.
+    gateway.account = 'b';
+    gateway.fails = 'b';
+    await filter.selectOption('animation');
+    await expect(page.locator('.pd-error')).toContainText('Meshy had a problem.');
+    await expect(page.locator('.pd-error')).not.toContainText('previous list');
+    await expect(names).toHaveCount(0);
+    // The last account's answer that was still on its way changes nothing.
+    gateway.fails = '';
+    gateway.held = null;
+    release();
+    await filter.selectOption('all');
+    await expect(names).toHaveText(['Model of b all']);
+    await filter.selectOption('untextured');
+    await expect(names).toHaveText(['Model of b untextured']);
+
+    // Left alone, the page notices by itself.
+    gateway.account = 'c';
+    await expect(names).toHaveText(['Model of c untextured'], { timeout: 8_000 });
+  });
+
+  test('a send goes out only for the account whose list it is', async ({ page }) => {
+    const gateway = await mockAccounts(page);
+    const imports: unknown[] = [];
+    await page.route('**/admin/api/imports/import', (route) => { imports.push(1); return route.abort(); });
+    await open(page, 'library');
+    const card = page.locator('.pd-library-card');
+    await expect(card).toContainText('Model of a all');
+    gateway.account = 'b';
+    await card.getByRole('button', { name: /Send to/ }).click();
+    await expect(card).toContainText('Model of b all');
+    expect(gateway.sent).toEqual([expect.objectContaining({ task_id: 'a-all', session: 'session-a' })]);
+    expect(imports).toEqual([]);
+  });
+
+  test('signing out onto an API key drops the list of the sign-in', async ({ page }) => {
+    const gateway = await mockAccounts(page);
+    await page.route('**/admin/api/cloud/auth/logout', (route) => {
+      gateway.account = 'key';
+      gateway.source = 'env_api_key';
+      return route.fulfill({ json: { ok: true, signed_in: false } });
+    });
+    await open(page, 'library');
+    const names = page.locator('.pd-library-card-title');
+    await expect(names).toHaveText(['Model of a all']);
+    await page.getByRole('button', { name: 'Sign out' }).click();
+    await expect(names).toHaveText(['Model of key all']);
+    gateway.account = 'b';
+    gateway.source = 'o_auth_store';
+    gateway.fails = 'b';
+    await expect(page.locator('.pd-error')).toContainText('Meshy had a problem.', { timeout: 8_000 });
+    await expect(names).toHaveCount(0);
+    gateway.fails = '';
+    await page.getByRole('button', { name: 'Refresh' }).click();
+    await expect(names).toHaveText(['Model of b all']);
+  });
+
+  for (const locale of SUPPORTED_LOCALES) {
+    test(`says what to do when Meshy fails, never what the server said, in ${locale}`, async ({ page }) => {
+      const text = JSON.parse(await readFile(path.join(import.meta.dirname, `../src/locales/${locale}/product.json`), 'utf8'));
+      const canary = 'HTTP status 500 from http://127.0.0.1/mcp: TRACE_CANARY panic at tasks.go:42';
+      let code = '';
+      await mockLibrary(page, { library: (route) => code
+        ? route.fulfill({ status: 502, json: { ok: false, error: code, message: canary } }) : answerLibrary(route) });
+      let sendCode = 'download_refused';
+      await page.route('**/admin/api/cloud/library/resolve-download', route =>
+        route.fulfill({ status: 502, json: { ok: false, error: sendCode, message: canary } }));
+      await open(page, 'library', { locale });
+      const card = page.locator('.pd-library-card').first();
+      for (const [sent, key] of [
+        ['download_refused', 'download'], ['task_not_found', 'notFound'], ['not_signed_in', 'signIn'], ['anything_else', 'unavailable'],
+      ]) {
+        sendCode = sent;
+        await card.locator('.pd-library-card-foot button').click();
+        await expect(card.locator('.pd-error')).toHaveText(text[`cloud.error.${key}`]);
+      }
+      const error = page.locator('.pd-library > .pd-card .pd-error');
+      const refresh = page.locator('.pd-library-toolbar > .pd-btn').last();
+      for (const [sent, key] of [
+        ['cloud_unreachable', 'unreachable'], ['cloud_unavailable', 'unavailable'], ['cloud_request_refused', 'update'],
+        ['cloud_rate_limited', 'rateLimited'], ['api_key_permissions', 'permissions'], ['account_blocked', 'blocked'],
+        ['sign_in_unreadable', 'signIn'], ['cloud_mcp_error', 'unavailable'],
+      ]) {
+        code = sent;
+        await refresh.click();
+        await expect(error).toContainText(text[`cloud.error.${key}`]);
+        await expect(page.locator('body')).not.toContainText(/CANARY|tasks\.go|127\.0\.0\.1/);
+      }
+    });
+  }
 
   for (const locale of SUPPORTED_LOCALES) {
     test(`fits long names and every state in ${locale}`, async ({ page }) => {

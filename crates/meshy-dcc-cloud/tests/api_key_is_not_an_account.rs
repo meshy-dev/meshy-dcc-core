@@ -2,9 +2,11 @@
 //! redeems import tickets, and a caller preferring the Meshy sign-in uses the
 //! key only without one. A test binary of its own, as it sets the variable.
 
+use std::sync::Arc;
+
 use meshy_dcc_cloud::{
-    AuthManager, CloudProfile, CredentialSource, ENV_MESHY_API_KEY, LocalAccount, Region,
-    StoredCredentials, TokenStore,
+    AuthManager, CloudError, CloudProfile, CredentialSource, ENV_MESHY_API_KEY, HostedMcpClient,
+    LocalAccount, Region, StoredCredentials, TokenStore,
 };
 
 const KEY: &str = "msy_0123456789abcdefghij";
@@ -72,4 +74,25 @@ async fn an_api_key_is_not_the_local_account_and_yields_to_a_sign_in_when_asked(
         (used.source, used.bearer_token.as_str()),
         (CredentialSource::OAuthStore, "access-of-the-sign-in")
     );
+
+    // The key and each sign-in are sessions of their own, also when signing
+    // out falls back to the key and the next sign-in counts from one again.
+    let of_key = store.status(true).unwrap().session.unwrap();
+    let first = store.status(false).unwrap().session.unwrap();
+    assert!(store.clear().await.unwrap());
+    let asked_as_first = HostedMcpClient::new(Arc::new(auth().preferring_sign_in()))
+        .for_session(Some(first.clone()));
+    let refused = asked_as_first.get_balance().await.unwrap_err();
+    assert!(matches!(refused, CloudError::AccountChanged), "{refused:?}");
+    let mut other = signed_in(&profile);
+    other.access_token = "access-of-another-account".to_string();
+    store.save(&other).unwrap();
+    let second = store.status(false).unwrap().session.unwrap();
+    assert_ne!(first, second);
+    assert_ne!(of_key, first);
+    assert_ne!(of_key, second);
+    assert_eq!(store.status(true).unwrap().session.unwrap(), of_key);
+    for session in [&of_key, &first, &second] {
+        assert!(!session.contains(KEY) && !session.contains("access-of"));
+    }
 }

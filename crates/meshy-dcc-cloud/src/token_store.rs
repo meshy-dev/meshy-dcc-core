@@ -17,6 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use fs4::FileExt;
 use parking_lot::Mutex as SyncMutex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use crate::profile::Region;
@@ -311,6 +312,37 @@ impl fmt::Debug for StoredCredentials {
     }
 }
 
+/// Names a sign-in or API key without telling anything about it: a hash with
+/// a salt only this process has. The same credential keeps its name while the
+/// process runs, and no two share one.
+fn session_of(kind: &str, secret: &str) -> String {
+    static SALT: OnceLock<[u8; 16]> = OnceLock::new();
+    let salt = SALT.get_or_init(|| uuid::Uuid::new_v4().into_bytes());
+    let digest = Sha256::new()
+        .chain_update(salt)
+        .chain_update(kind)
+        .chain_update([0])
+        .chain_update(secret)
+        .finalize();
+    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub(crate) fn session_of_api_key(key: &str) -> String {
+    session_of("api-key", key.trim())
+}
+
+impl StoredCredentials {
+    /// Which sign-in this is, for [`AuthStatus::session`]. A token refresh
+    /// keeps it. Credentials stored without a `sign_in_id` go by their token
+    /// until the refresh that names them.
+    fn session(&self) -> String {
+        match &self.sign_in_id {
+            Some(id) => session_of("sign-in", id),
+            None => session_of("token", &self.access_token),
+        }
+    }
+}
+
 /// Active bearer credential ready for an outbound request.
 ///
 /// The custom [`fmt::Debug`] implementation redacts the bearer token.
@@ -323,6 +355,8 @@ pub struct ResolvedCredential {
     pub region: Region,
     /// The issuer the stored credentials came from (`None` for an API key).
     pub issuer: Option<String>,
+    /// The sign-in or key this is, as [`AuthStatus::session`] names it.
+    pub session: String,
 }
 
 impl ResolvedCredential {
@@ -330,6 +364,7 @@ impl ResolvedCredential {
     #[must_use]
     pub fn from_stored(creds: StoredCredentials) -> Self {
         Self {
+            session: creds.session(),
             bearer_token: creds.access_token,
             source: CredentialSource::OAuthStore,
             generation: creds.generation,
@@ -383,6 +418,12 @@ pub struct AuthStatus {
     /// user signs in again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refresh_failed: bool,
+    /// Names the sign-in or API key calls are made with, and changes with it,
+    /// also when signing out and in again starts the generations over. Says
+    /// nothing about the account or its tokens, and means nothing outside
+    /// this process, so it is not serialized.
+    #[serde(skip)]
+    pub session: Option<String>,
 }
 
 /// Guard holding both the in-process async mutex and the cross-process `fs4` file lock.
@@ -613,6 +654,7 @@ impl TokenStore {
                 store_path,
                 reauth_required: false,
                 refresh_failed: false,
+                session: Some(session_of_api_key(&key)),
             });
         }
 
@@ -621,6 +663,7 @@ impl TokenStore {
                 let now = now_unix_secs();
                 let expires_in_secs = (creds.expires_at as i64) - (now as i64);
                 let has_refresh_token = creds.has_refresh_token();
+                let session = Some(creds.session());
                 Ok(AuthStatus {
                     signed_in: true,
                     source: Some(CredentialSource::OAuthStore),
@@ -635,6 +678,7 @@ impl TokenStore {
                     store_path,
                     reauth_required: false,
                     refresh_failed: creds.refresh_failed_at.is_some(),
+                    session,
                 })
             }
             Some(StoredAuth::ReauthRequired(marker)) => Ok(AuthStatus {
@@ -651,6 +695,7 @@ impl TokenStore {
                 store_path,
                 reauth_required: true,
                 refresh_failed: false,
+                session: None,
             }),
             None => Ok(AuthStatus {
                 signed_in: false,
@@ -666,6 +711,7 @@ impl TokenStore {
                 store_path,
                 reauth_required: false,
                 refresh_failed: false,
+                session: None,
             }),
         }
     }
@@ -774,6 +820,7 @@ mod tests {
             expires_at: Some(creds.expires_at),
             region: Region::Global,
             issuer: Some("https://api.meshy.ai".to_string()),
+            session: String::new(),
         };
         let debug_resolved = format!("{resolved:?}");
         assert!(!debug_resolved.contains("msy_live_bearer_secret_xyz"));
