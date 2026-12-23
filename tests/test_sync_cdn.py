@@ -70,6 +70,7 @@ def release(tmp_path: Path) -> Path:
     (tmp_path / "release").mkdir()
     (tmp_path / "release" / "meshy-dcc-macos-arm64").write_bytes(b"cli")
     (tmp_path / "release" / "meshy-dcc-update-manifest-macos-arm64.json").write_text("{}")
+    (tmp_path / "release" / "meshy-dcc-linux-x64").write_bytes(b"cli")
     (tmp_path / "release" / INSTALLER).write_bytes(b"new installer")
     (tmp_path / "install.sh").write_text("#!/bin/sh\n")
     return tmp_path
@@ -87,7 +88,7 @@ def test_release_files_are_written_once_and_latest_moves_forward(release: Path) 
     result, calls = _run(release, "0.2.0", current_latest="0.1.0")
     assert result.returncode == 0, result.stderr
     puts = [call for call in calls if call.startswith("s3api put-object")]
-    assert len(puts) == 3
+    assert len(puts) == 4
     assert all("--if-none-match *" in call and "--key meshy-dcc-core/v0-2-0/" in call for call in puts)
     assert any("s3://meshy-cdn/meshy-dcc-core/install.sh" in call and "no-cache" in call for call in calls)
     assert "s3://meshy-cdn/meshy-dcc-core/latest.txt --content-type text/plain --cache-control no-cache" in calls[-1]

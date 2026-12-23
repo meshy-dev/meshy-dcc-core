@@ -22,6 +22,9 @@ one version line.
   it. Where systemd does not run user services, as in a container or in WSL with
   systemd off, only the links are registered and the command says how to start
   Meshy DCC yourself. `meshy-dcc doctor` reports how the service is doing.
+- Meshy DCC Core is published for Linux x86_64 with glibc 2.28 or newer: through
+  `install.sh`, npm, and a `manylinux_2_28` wheel. No app has a Linux connector
+  yet.
 
 ### Changed
 

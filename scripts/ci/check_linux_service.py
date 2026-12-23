@@ -4,7 +4,10 @@
 CI only: it installs the service for the current user, on the gateway's default
 port, and changes the user's systemd environment.
 
-    check_linux_service.py path/to/meshy-dcc
+    check_linux_service.py path/to/meshy-dcc [--service-only]
+
+``--service-only`` leaves out ``xdg-open`` and the container without systemd,
+for when this runs in a container itself.
 """
 
 from __future__ import annotations
@@ -256,5 +259,6 @@ def check_container(built: Path) -> None:
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     check_service(binary)
-    check_xdg_open(binary)
-    check_container(binary)
+    if "--service-only" not in sys.argv[2:]:
+        check_xdg_open(binary)
+        check_container(binary)

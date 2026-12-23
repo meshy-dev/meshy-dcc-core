@@ -28,14 +28,16 @@ Documentation: [docs.meshy.ai](https://docs.meshy.ai/en/webapp/plugins/meshy-dcc
 | OpenSCAD | 2021.01; 2026.09 – 2026.10 snapshots |
 | Material Maker | 1.7 |
 
-On macOS (Apple Silicon) and Windows x64; 3ds Max on Windows only.
+On macOS (Apple Silicon) and Windows x64; 3ds Max on Windows only. Meshy DCC
+Core also installs on Linux x86_64 (glibc 2.28 or newer, as in RHEL 8, Debian 10
+and Ubuntu 20.04), where no app has a connector yet.
 
 OpenUSD, TouchDesigner (2025+) and SketchUp (2021+) are registered in this release and
 become installable with their first connector release.
 
 ## Install
 
-macOS:
+macOS and Linux:
 
 ```sh
 curl -fsSL https://cdn.meshy.ai/meshy-dcc-core/install.sh | bash
@@ -86,7 +88,7 @@ registers only the links; start the gateway with
 without a sign-in, as on a server, run `loginctl enable-linger`.
 
 To skip both, pipe to `MESHY_DCC_NO_SERVICE=1 bash` (or `bash -s -- --no-service`)
-on macOS, or set `$env:MESHY_DCC_NO_SERVICE = "1"` before running the
+on macOS and Linux, or set `$env:MESHY_DCC_NO_SERVICE = "1"` before running the
 PowerShell command. To remove them later, run `meshy-dcc service uninstall`;
 `meshy-dcc service status` shows what is registered.
 
@@ -132,7 +134,9 @@ in a temporary environment and initializes its native extension. With the
 pinned Rust 1.95 toolchain, macOS wheel builds avoid its defective Mach-O
 stripping pass; Apple's strip tool removes local/debug paths and the native
 member is re-signed before its wheel checksum is updated. CLI and server
-executable profiles retain their usual stripping.
+executable profiles retain their usual stripping. On Linux it builds in the
+`manylinux_2_28` container, so it needs Docker and Node, and checks that nothing
+asks for a glibc newer than 2.28.
 
 ## License
 

@@ -22,7 +22,8 @@ meshy-dcc ui                     # opens the Meshy DCC Core window
 the Meshy website can reach it. npm does not run it for you. Undo it with
 `meshy-dcc service uninstall`.
 
-Published for macOS on Apple Silicon and Windows x64. Upgrade with
-`npm install -g meshy-dcc@latest`; the agent Skill follows the CLI version.
+Published for macOS on Apple Silicon, Windows x64, and Linux x64 with glibc 2.28
+or newer. Upgrade with `npm install -g meshy-dcc@latest`; the agent Skill follows
+the CLI version.
 
 MIT licensed; see `LICENSE` and `NOTICE`.
