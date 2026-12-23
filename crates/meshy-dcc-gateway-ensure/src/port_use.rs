@@ -170,6 +170,26 @@ mod tests {
         );
     }
 
+    /// Whatever is on the port must not send this request anywhere else.
+    #[tokio::test]
+    async fn a_redirect_to_a_gateway_is_another_program() {
+        let gateway = serve(r#"{"ok":true,"service":"meshy-dcc-gateway"}"#);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let _ = stream.read(&mut [0; 1024]);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{gateway}/health\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+        let found = inspect_port("127.0.0.1", port).await;
+        assert_eq!(found.state, PortState::OtherProgram);
+    }
+
     #[tokio::test]
     async fn a_gateway_and_a_free_port_are_no_problem() {
         let port = serve(r#"{"ok":true,"service":"meshy-dcc-gateway"}"#);

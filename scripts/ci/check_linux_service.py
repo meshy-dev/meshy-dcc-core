@@ -144,9 +144,11 @@ def check_restart_lock(what: str, exe: Path, pid: int, restart) -> int:
     for _attempt in range(5):
         process = restart()
         deadline = time.monotonic() + 60
-        while port_is_open():
+        # Not by asking the port: that many connections keep a gateway from stopping.
+        while Path(f"/proc/{pid}").exists():
             if time.monotonic() > deadline:
                 raise SystemExit(f"{what}: the old gateway did not stop")
+            time.sleep(0.001)
         os.kill(process, signal.SIGSTOP)
         held = main_pid() == 0
         other = subprocess.Popen(
@@ -166,6 +168,7 @@ def check_restart_lock(what: str, exe: Path, pid: int, restart) -> int:
             f"{what}: the other command gets the gateway", (other.returncode, said if other.returncode else ""), (0, "")
         )
         pid = wait_supervised(f"{what} with another command looking for the gateway", not_pid=pid)
+        wait_for("the restart ends", lambda: restarting_process() is None)
         if held:
             return pid
         print(f"{what}: systemd had started the new gateway already; once more", flush=True)
@@ -211,7 +214,7 @@ def check_service(built: Path) -> None:
 
     def begin(*args: str) -> int:
         command = [exe, "--output", "json", "--non-interactive", *args]
-        started.append(subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL))
+        started.append(subprocess.Popen(command, stdin=subprocess.DEVNULL))
         return started[-1].pid
 
     pid = check_restart_lock("gateway restart", exe, pid, lambda: begin("gateway", "restart"))
@@ -253,8 +256,11 @@ def check_service(built: Path) -> None:
         request = urllib.request.Request(f"http://127.0.0.1:{PORT}/admin/api/update", method="POST")
         with urllib.request.urlopen(request, timeout=120) as response:
             expect("Update now", json.load(response)["status"], "restarting")
-        wait_for("the restart begins", restarting_process, timeout=10)
-        return restarting_process()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if process := restarting_process():
+                return process
+        raise SystemExit("Update now did not restart the gateway")
 
     update_now()
     pid = wait_supervised("Update now", not_pid=pid)
