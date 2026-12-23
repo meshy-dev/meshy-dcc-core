@@ -1436,7 +1436,7 @@ impl JobContext {
                 }
                 Err(error) => {
                     let code = match error.code.as_str() {
-                        code @ ("launch_timeout" | HOST_RESTART_REQUIRED) => code,
+                        code @ ("launch_timeout" | "ambiguous_instance" | HOST_RESTART_REQUIRED) => code,
                         _ => "launch_failed",
                     };
                     // The open host may have connected since it was looked at.

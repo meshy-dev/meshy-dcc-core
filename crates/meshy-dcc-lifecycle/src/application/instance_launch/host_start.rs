@@ -53,8 +53,9 @@ pub struct StartHostRequest {
 /// success `instance_id`; `pid` once a process was started.
 ///
 /// With a copy of the host already open nothing is started: one that is
-/// still loading is waited for and its instance reported, and one that runs
-/// without its connector is `restart_required`.
+/// still loading is waited for and its instance reported, several that
+/// registered are `ambiguous_reuse`, and one that runs without its connector
+/// is `restart_required`.
 ///
 /// # Errors
 ///
@@ -100,7 +101,8 @@ pub async fn start_host(request: StartHostRequest) -> anyhow::Result<Value> {
         local_instance::select_entries(&request.registry_dir, None, None).map(|entries| {
             entries
                 .into_iter()
-                .find(|entry| normalized_dcc_key(&entry.dcc_type) == key && is_host(entry))
+                .filter(|entry| normalized_dcc_key(&entry.dcc_type) == key && is_host(entry))
+                .collect::<Vec<_>>()
         })
     };
 
@@ -117,12 +119,19 @@ pub async fn start_host(request: StartHostRequest) -> anyhow::Result<Value> {
             break None;
         }
         // One that registered has its connector, however long it runs.
-        let instance = registered(&|entry| {
+        let mut instances = registered(&|entry| {
             open.iter()
                 .any(|host| entry.pid == Some(host.pid) || entry.host_pid == Some(host.pid))
         })?;
-        if instance.is_some() {
-            break instance;
+        if instances.len() > 1 {
+            return failure(
+                BlockingState::AmbiguousReuse,
+                format!("several {dcc_type} instances are open; send the model again and pick one"),
+                json!({}),
+            );
+        }
+        if let Some(instance) = instances.pop() {
+            break Some(instance);
         }
         if state == HostRunState::RestartRequired {
             return failure(
@@ -174,12 +183,12 @@ pub async fn start_host(request: StartHostRequest) -> anyhow::Result<Value> {
         let pid = child.id();
         drop(child);
         let entry = loop {
-            let entry = registered(&|entry| {
+            let entries = registered(&|entry| {
                 entry_metadata(entry, OPERATION_METADATA_KEYS) == Some(operation_id.as_str())
                     || entry.pid == Some(pid)
                     || entry.host_pid == Some(pid)
             })?;
-            if let Some(entry) = entry {
+            if let Some(entry) = entries.into_iter().next() {
                 break entry;
             }
             if started.elapsed() >= request.timeout {

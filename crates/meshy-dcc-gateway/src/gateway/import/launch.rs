@@ -62,6 +62,9 @@ pub(crate) async fn launch_host(
         Some(state @ BlockingState::RestartRequired) => {
             HostError::new(HOST_RESTART_REQUIRED, message, false).because(state.as_str())
         }
+        Some(state @ BlockingState::AmbiguousReuse) => {
+            HostError::new("ambiguous_instance", message, false).because(state.as_str())
+        }
         // Why the start stopped, as the lifecycle names it.
         Some(state) if state != BlockingState::None => {
             HostError::new("launch_failed", message, false).because(state.as_str())

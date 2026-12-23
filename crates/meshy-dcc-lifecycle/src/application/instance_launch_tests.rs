@@ -2174,6 +2174,37 @@ async fn a_host_that_is_still_loading_is_waited_for() {
     assert!(!host.started().await, "a second copy was started");
 }
 
+/// Two copies the user opened have both registered: neither is picked for
+/// them.
+#[cfg(unix)]
+#[tokio::test]
+async fn one_of_several_open_hosts_is_never_picked() {
+    let host = OpenHost::new(&[]);
+    host.open(Duration::from_secs(5));
+    let mut second = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    {
+        let mut running = host.running.lock().unwrap();
+        let running = running.as_mut().unwrap();
+        running.push(HostProcess {
+            pid: second.id(),
+            ..running[0].clone()
+        });
+    }
+    let port = spawn_host_fixture().await;
+    for pid in [std::process::id(), second.id()] {
+        register_with_process(&host.registry, "blender", port, &[], Some(pid));
+    }
+    let value = start_host(host.request(2_000)).await.unwrap();
+    let _ = second.kill();
+    let _ = second.wait();
+    assert_eq!(value["blocking_state"], "ambiguous_reuse", "{value}");
+    assert_eq!(value["instance_id"], Value::Null, "{value}");
+    assert!(!host.started().await, "another copy was started");
+}
+
 /// The user closes the host while it is waited for: it is started then.
 #[cfg(unix)]
 #[tokio::test]

@@ -110,6 +110,16 @@ impl Installed {
         id
     }
 
+    /// The connected instances cannot take calls yet.
+    fn still_loading(&self) {
+        for mut entry in self.gs.registry.list_all() {
+            entry.status = ServiceStatus::Booting;
+            entry.port = 0;
+            entry.metadata.remove("mcp_url");
+            self.gs.registry.register(entry).unwrap();
+        }
+    }
+
     /// Send a model, confirming the start; returns the job ID.
     async fn send(&self, source: Value) -> String {
         let mut body = json!({"dcc_type": "blender", "auto_launch_confirmed": true});
@@ -197,16 +207,26 @@ async fn a_host_that_is_connecting_needs_no_restart() {
     }
     l.open(70);
     assert_eq!(l.run_state().await, HostRunState::Starting);
-    let instance = l.connect();
+    l.connect();
     assert_eq!(settle(&l.app, &job_id).await["status"], "ok");
 
     // It registered, but cannot take calls yet.
-    let registry = &l.gs.registry;
-    let mut entry = registry.list_all().remove(0);
-    assert_eq!(entry.instance_id.to_string(), instance);
-    entry.status = ServiceStatus::Booting;
-    entry.port = 0;
-    entry.metadata.remove("mcp_url");
-    registry.register(entry).unwrap();
+    l.still_loading();
     assert_eq!(l.run_state().await, HostRunState::Starting);
+}
+
+/// Two open copies that are both still loading: the import asks to be sent
+/// again instead of going into either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_of_several_loading_hosts_is_never_picked() {
+    let l = Installed::new().await;
+    l.open(5);
+    l.connect();
+    l.connect();
+    l.still_loading();
+    let job = settle(&l.app, &l.send(l.by_url()).await).await;
+    assert_eq!(job["code"], "ambiguous_instance", "{job}");
+    assert_eq!(job["stage"], "launching_host", "{job}");
+    assert!(l.adapter.import_calls().is_empty());
+    assert!(!l.started());
 }
