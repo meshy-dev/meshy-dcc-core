@@ -174,6 +174,11 @@ def _assert_installed() -> None:
     assert _gateway_stays_on(), "the background service does not run"
 
 
+def _processes() -> str:
+    command = "Get-CimInstance Win32_Process -Filter \"Name like 'meshy%'\" | Format-List ProcessId, CommandLine"
+    return subprocess.run(["powershell", "-NoProfile", "-Command", command], capture_output=True, text=True).stdout
+
+
 def _uninstall(copy_to: Path) -> None:
     """Uninstall silently and wait until it is done.
 
@@ -182,16 +187,26 @@ def _uninstall(copy_to: Path) -> None:
     """
     uninstaller = shutil.copy(INSTALL_DIR / "uninstall.exe", copy_to / "uninstall.exe")
     subprocess.run(f'"{uninstaller}" /S _?={INSTALL_DIR}', timeout=120, check=True)
+    assert not (INSTALL_DIR / "meshy-dcc.exe").exists()
+    # A gateway still closing keeps the last name of its program in place;
+    # one that goes on running fails here.
+    deadline = time.monotonic() + 30
+    while INSTALL_DIR.exists():
+        left = sorted(path.name for path in INSTALL_DIR.glob("*"))
+        assert time.monotonic() < deadline, f"in use after uninstalling: {left}\n{_processes()}"
+        print(f"{deadline - time.monotonic():.1f} s left: {left} {_processes()}")
+        shutil.rmtree(INSTALL_DIR, ignore_errors=True)
+        time.sleep(0.5)
 
 
 @pytest.fixture(autouse=True)
 def _clean_machine(tmp_path):
-    assert not INSTALL_DIR.exists(), "Meshy DCC is already installed"
+    # An install from the command line lives elsewhere but registers the same.
+    registered = _value(RUN_KEY, "MeshyDccGateway") or _value(LINK_KEY)
+    assert not INSTALL_DIR.exists() and not registered, "Meshy DCC is already installed"
     yield
     if INSTALL_DIR.exists():
         _uninstall(tmp_path)
-        left = sorted(path.name for path in INSTALL_DIR.glob("*"))
-        assert not INSTALL_DIR.exists(), f"left behind: {left}"
 
 
 @pytest.fixture(scope="module", params=list(LANGUAGES))
@@ -240,7 +255,6 @@ def test_silent_install_upgrade_and_uninstall(localized, tmp_path):
         subprocess.run([str(path), "/S"], timeout=180, check=True)
         _assert_installed()
     _uninstall(tmp_path)
-    assert not INSTALL_DIR.exists(), sorted(path.name for path in INSTALL_DIR.glob("*"))
     assert not SHORTCUT.exists()
     assert not _on_path()
     assert _value(RUN_KEY, "MeshyDccGateway") is None
