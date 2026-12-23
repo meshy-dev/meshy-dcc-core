@@ -1,5 +1,7 @@
 //! Refresh a signed catalog independently of the CLI release lifecycle.
 
+mod current;
+
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::Path;

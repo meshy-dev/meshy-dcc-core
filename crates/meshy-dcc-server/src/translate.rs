@@ -167,8 +167,7 @@ fn build_translate_gateway_daemon_options(
         adapter_dcc: None,
         gateway_idle_timeout_secs: std::env::var("MESHY_DCC_GATEWAY_IDLE_TIMEOUT_SECS")
             .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(meshy_dcc_sidecar::gateway_daemon::AUTO_ENSURE_GATEWAY_IDLE_TIMEOUT_SECS),
+            .and_then(|v| v.parse().ok()),
     })
 }
 

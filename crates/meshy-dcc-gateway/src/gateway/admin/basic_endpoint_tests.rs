@@ -1148,6 +1148,7 @@ mod endpoint_contracts {
             },
             error: None,
             package_dir: None,
+            installs_globally: false,
         };
 
         let first =

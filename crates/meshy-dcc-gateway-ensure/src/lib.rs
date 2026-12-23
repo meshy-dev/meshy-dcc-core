@@ -24,8 +24,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::Context;
 use serde::Serialize;
 
+pub mod identity;
 pub mod idle_timeout;
+pub mod launch_flags;
 mod port_holders;
+pub mod port_use;
+pub mod registered_service;
 
 pub use port_holders::listener_pids_on_port;
 
@@ -46,6 +50,9 @@ pub const ENV_GATEWAY_ENSURE_TIMEOUT_SECS: &str = "MESHY_DCC_GATEWAY_ENSURE_TIME
 /// Default ensure-wait timeout (15 s) when neither the caller nor the env var
 /// provide a value.
 pub const DEFAULT_ENSURE_TIMEOUT_SECS: u64 = 15;
+
+/// How often a wait asks the OS again to start the registered service.
+const SERVICE_START_INTERVAL: Duration = Duration::from_secs(2);
 
 /// UI target selectors belong to one host process, never a child gateway or host.
 pub const HOST_UI_TARGET_ENV: &[&str] = &[
@@ -139,6 +146,9 @@ pub struct GatewayReadyDiagnostics<'a> {
     pub gateway_idle_timeout_secs: Option<u64>,
     pub remote_host: Option<&'a str>,
     pub remote_port: Option<u16>,
+    /// The registered service the OS was asked to start, when it runs the
+    /// gateway instead of `launch`.
+    pub service: Option<&'a registered_service::RegisteredService>,
 }
 
 // ── Clients for this computer ──────────────────────────────────────────────
@@ -220,24 +230,26 @@ pub fn local_client() -> reqwest::Client {
 
 // ── Health check ───────────────────────────────────────────────────────────
 
-/// Check whether the gateway `/health` endpoint responds successfully.
+/// Check whether a Meshy DCC gateway answers `/health`.
 pub async fn gateway_health_ok(host: &str, port: u16) -> bool {
     gateway_health_ok_with_timeout(host, port, HEALTH_TIMEOUT).await
 }
 
-/// Check whether the gateway `/health` endpoint responds successfully,
-/// with a caller-specified timeout.
+/// Check whether a Meshy DCC gateway answers `/health`, with a
+/// caller-specified timeout. Another program's 200 does not count.
 pub async fn gateway_health_ok_with_timeout(host: &str, port: u16, timeout: Duration) -> bool {
     let url = format!("http://{host}:{port}/health");
     let client = match local_client_builder().timeout(timeout).build() {
         Ok(c) => c,
         Err(_) => return false,
     };
-    client
-        .get(url)
-        .send()
-        .await
-        .is_ok_and(|resp| resp.status().is_success())
+    match client.get(url).send().await {
+        Ok(resp) if resp.status().is_success() => resp
+            .bytes()
+            .await
+            .is_ok_and(|body| identity::is_gateway_health(&body)),
+        _ => false,
+    }
 }
 
 /// Build the gateway `/health` URL used by diagnostics and probes.
@@ -252,11 +264,57 @@ pub fn gateway_health_url(host: &str, port: u16) -> String {
 pub struct LaunchLock {
     _file: File,
     path: PathBuf,
+    /// Keeps the lock of a restart from looking stale while it is held.
+    refresh: Option<tokio::task::AbortHandle>,
 }
 
 impl Drop for LaunchLock {
     fn drop(&mut self) {
+        if let Some(refresh) = &self.refresh {
+            refresh.abort();
+        }
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// The launch lock of `registry_dir` for a restart. Hold it from before the
+/// old gateway stops until the new one answers: any command or connector that
+/// finds no gateway starts one, without the options of the old gateway.
+/// Waits for a launch that is under way; a lock left by a crash goes stale,
+/// this one does not while it is held.
+pub async fn lock_launches_for_restart(registry_dir: &Path) -> anyhow::Result<LaunchLock> {
+    std::fs::create_dir_all(registry_dir)
+        .with_context(|| format!("creating registry dir {}", registry_dir.display()))?;
+    let path = registry_dir.join("gateway-launch.lock");
+    let stale_after = gateway_launch_lock_stale_after();
+    let deadline = Instant::now() + stale_after + Duration::from_secs(5);
+    loop {
+        match acquire_launch_lock(&path) {
+            Ok(mut lock) => {
+                let file = lock._file.try_clone().context("sharing the launch lock")?;
+                let refresh = async move {
+                    loop {
+                        tokio::time::sleep(stale_after / 4).await;
+                        let _ = file.set_modified(SystemTime::now());
+                    }
+                };
+                lock.refresh = Some(tokio::spawn(refresh).abort_handle());
+                return Ok(lock);
+            }
+            Err(err)
+                if err.kind() == std::io::ErrorKind::AlreadyExists && Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "the gateway was not restarted: taking the launch lock {}",
+                        path.display()
+                    )
+                });
+            }
+        }
     }
 }
 
@@ -292,6 +350,7 @@ pub fn create_launch_lock(path: &Path) -> std::io::Result<LaunchLock> {
         .map(|file| LaunchLock {
             _file: file,
             path: path.to_path_buf(),
+            refresh: None,
         })
 }
 
@@ -370,9 +429,18 @@ pub async fn wait_gateway_ready_with_diagnostics(
     diagnostics: GatewayReadyDiagnostics<'_>,
 ) -> anyhow::Result<()> {
     let deadline = Instant::now() + timeout;
+    let mut asked = Instant::now();
     while Instant::now() < deadline {
         if gateway_health_ok(host, port).await {
             return Ok(());
+        }
+        // The first request does nothing while the service's previous process
+        // is still exiting.
+        if let Some(service) = diagnostics.service
+            && asked.elapsed() >= SERVICE_START_INTERVAL
+        {
+            service.start();
+            asked = Instant::now();
         }
         // A gateway that already exited will never answer; stop waiting.
         if let Some(status) = diagnostics.launch.and_then(launched_process_exit) {
@@ -1123,6 +1191,19 @@ mod tests {
         assert!(!path.exists());
     }
 
+    #[tokio::test]
+    async fn the_lock_of_a_restart_does_not_go_stale_while_held() {
+        let _env = EnvVarGuard::set(ENV_GATEWAY_LAUNCH_LOCK_STALE_SECS, Some("1"));
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("gateway-launch.lock");
+        let lock = lock_launches_for_restart(tmp.path()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let err = acquire_launch_lock(&path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        drop(lock);
+        assert!(!path.exists());
+    }
+
     #[test]
     fn test_launch_lock_stale_removed_correctly() {
         let tmp = TempDir::new().unwrap();
@@ -1237,6 +1318,7 @@ mod tests {
                 gateway_idle_timeout_secs: Some(30),
                 remote_host: Some("0.0.0.0"),
                 remote_port: Some(59765),
+                service: None,
             },
         );
 

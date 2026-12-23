@@ -161,7 +161,7 @@ fn facts_of<'m, 'a>(
 /// What the targets say about one DCC.
 #[derive(Default)]
 struct Facts<'a> {
-    /// The bundled catalog publishes its connector for this system.
+    /// The catalog publishes its connector for this system.
     published: Option<&'a InstallCommand>,
     installed: Option<&'a InstalledDccInfo>,
     instances: Vec<&'a ImportTarget>,
@@ -184,12 +184,12 @@ impl Facts<'_> {
             .to_ascii_lowercase()
     }
 
-    /// Whether the connector installs into a project: the catalog's word,
-    /// else the install's.
+    /// Whether the connector installs into a project: how it is installed,
+    /// else the catalog's word.
     fn per_project(&self) -> bool {
-        self.published.map_or_else(
-            || self.installed.is_some_and(|dcc| dcc.per_project),
-            |connector| connector.per_project,
+        self.installed.map_or_else(
+            || self.published.is_some_and(|dcc| dcc.per_project),
+            |dcc| dcc.per_project,
         )
     }
 
