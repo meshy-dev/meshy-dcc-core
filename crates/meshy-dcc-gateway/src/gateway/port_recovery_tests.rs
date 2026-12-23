@@ -286,8 +286,9 @@ async fn service_dead_holder_is_reaped_and_the_port_is_released() {
     assert!(released, "reaping the holder must release the port");
     // Collect the child. Until its parent waits, an exited child keeps its
     // process-table slot on Unix, so the assertion below would be checking
-    // zombie bookkeeping instead of whether the holder is gone.
-    let _ = holder.try_wait();
+    // zombie bookkeeping instead of whether the holder is gone. Its port is
+    // free a moment before it has exited, so wait for that.
+    let _ = holder.wait();
     assert!(
         !meshy_dcc_gateway_ensure::is_process_alive(holder.id()),
         "the stale holder must no longer be alive"
