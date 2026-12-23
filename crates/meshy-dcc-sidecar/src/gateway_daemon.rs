@@ -239,6 +239,9 @@ pub async fn restart_gateway(args: &GatewayArgs) -> anyhow::Result<()> {
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("--restart requires --pidfile <PATH>"))?;
 
+    // Before reading the PID: another restart may be replacing that gateway.
+    let _lock = meshy_dcc_gateway_ensure::lock_launches_for_restart(&registry_dir(args)?).await?;
+
     // ── 1. Read old PID ──────────────────────────────────────────────
     let old_pid = match meshy_dcc_gateway_ensure::read_pid_from_pidfile(Some(pidfile)) {
         Some(pid) => pid,
@@ -263,8 +266,6 @@ pub async fn restart_gateway(args: &GatewayArgs) -> anyhow::Result<()> {
         return restart_spawn_new(args, args.launch_flags()).await;
     }
 
-    let lock = meshy_dcc_gateway_ensure::lock_launches_for_restart(&registry_dir(args)?).await?;
-
     // What this restart sets, then what the old gateway was started with.
     // Read before it stops and its registry row goes.
     let flags = args.launch_flags().or(recorded_launch_flags(args, old_pid));
@@ -286,7 +287,6 @@ pub async fn restart_gateway(args: &GatewayArgs) -> anyhow::Result<()> {
     }
 
     // ── 3. Spawn new detached gateway ───────────────────────────────
-    lock.refresh();
     restart_spawn_new(args, flags).await
 }
 

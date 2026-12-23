@@ -418,7 +418,7 @@ fn a_restart_keeps_the_options_the_gateway_was_started_with() {
 
 /// Any command or connector may start the gateway as soon as the old one is
 /// gone. It knows nothing of the options, so it has to leave that to the
-/// restart.
+/// restart. A second restart waits for the first and restarts its gateway.
 #[test]
 fn a_command_during_a_restart_does_not_start_a_gateway_without_the_options() {
     let service = Service::registered(false);
@@ -428,19 +428,22 @@ fn a_command_during_a_restart_does_not_start_a_gateway_without_the_options() {
     std::fs::write(&slow, script).unwrap();
     std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    for by_flag in [false, true] {
+    for (by_flag, queued) in [(false, false), (true, false), (true, true)] {
         let port = unused_port();
         let port_arg = port.to_string();
         let mut start = service.cli(port, &["gateway", "start", "--port", &port_arg]);
         json_output(&start.env("MESHY_DCC_NO_ADMIN", "1").output().unwrap());
 
-        let mut restart = if by_flag {
-            let pidfile = service.path(&format!("registry-{port}/gateway.pid"));
+        let pidfile = service.path(&format!("registry-{port}/gateway.pid"));
+        let restart_by_flag = || {
             let mut restart = service.cli(port, &["gateway", "--restart", "--daemon"]);
             restart
                 .args(["--port", &port_arg, "--pidfile"])
-                .arg(pidfile);
+                .arg(&pidfile);
             restart
+        };
+        let mut restart = if by_flag {
+            restart_by_flag()
         } else {
             service.cli(port, &["gateway", "restart", "--port", &port_arg])
         };
@@ -454,10 +457,15 @@ fn a_command_during_a_restart_does_not_start_a_gateway_without_the_options() {
         }
         let signal = |signal| assert_eq!(unsafe { libc::kill(restart.id() as i32, signal) }, 0);
         signal(libc::SIGSTOP);
-        let mut other = service.cli(port, &["--auto-gateway-bin"]);
-        // One restart loses to a launch under way, the other to a finished one.
-        other.arg(if by_flag { &program } else { &slow });
-        other.args(["ui", "--no-open"]);
+        let mut other = if queued {
+            restart_by_flag()
+        } else {
+            // One restart loses to a launch under way, the other to a finished one.
+            let mut ui = service.cli(port, &["--auto-gateway-bin"]);
+            ui.arg(if by_flag { &program } else { &slow });
+            ui.args(["ui", "--no-open"]);
+            ui
+        };
         let other = other.stdout(Stdio::piped()).stderr(Stdio::piped());
         let other = other.spawn().unwrap();
         std::thread::sleep(Duration::from_secs(2));
@@ -466,7 +474,9 @@ fn a_command_during_a_restart_does_not_start_a_gateway_without_the_options() {
         let restart = restart.wait_with_output().unwrap();
         let other = other.wait_with_output().unwrap();
         let status = get(port, "/admin/api/health").unwrap().0;
+        let pid = std::fs::read_to_string(&pidfile);
         service.stop(port);
+        assert!(pid.is_ok(), "{restart:?}\n{other:?}");
         assert!(restart.status.success(), "{restart:?}");
         assert!(other.status.success(), "{other:?}");
         assert_eq!(status, 404, "{restart:?}\n{other:?}");

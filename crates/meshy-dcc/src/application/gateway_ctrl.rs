@@ -435,7 +435,6 @@ pub async fn run_gateway_daemon(request: GatewayDaemonRequest) -> anyhow::Result
                 service.stop_standby(pid);
             }
             let stopped = gateway_stop(&args, stop_timeout_secs).await?;
-            lock.refresh();
             let started = gateway_start_with_lock(&args, Some(lock)).await?;
             Ok(serde_json::json!({
                 "restarted": true,
