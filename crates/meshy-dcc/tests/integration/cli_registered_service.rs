@@ -6,7 +6,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
@@ -540,14 +540,7 @@ fn a_command_during_a_restart_does_not_start_a_gateway_without_the_options() {
         };
         let restart = restart.stdout(Stdio::piped()).stderr(Stdio::piped());
         let restart = restart.spawn().unwrap();
-        // Hold the restart where the old gateway is gone and no new one is up.
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            assert!(Instant::now() < deadline, "the old gateway did not stop");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let signal = |signal| assert_eq!(unsafe { libc::kill(restart.id() as i32, signal) }, 0);
-        signal(libc::SIGSTOP);
+        signal_between_gateways(&restart, port, libc::SIGSTOP);
         let mut other = if queued {
             restart_by_flag()
         } else {
@@ -560,7 +553,7 @@ fn a_command_during_a_restart_does_not_start_a_gateway_without_the_options() {
         let other = other.stdout(Stdio::piped()).stderr(Stdio::piped());
         let other = other.spawn().unwrap();
         std::thread::sleep(Duration::from_secs(2));
-        signal(libc::SIGCONT);
+        assert_eq!(unsafe { libc::kill(restart.id() as i32, libc::SIGCONT) }, 0);
 
         let restart = restart.wait_with_output().unwrap();
         let other = other.wait_with_output().unwrap();
@@ -571,6 +564,137 @@ fn a_command_during_a_restart_does_not_start_a_gateway_without_the_options() {
         assert!(restart.status.success(), "{restart:?}");
         assert!(other.status.success(), "{other:?}");
         assert_eq!(status, 404, "{restart:?}\n{other:?}");
+    }
+}
+
+/// Send `restart` a signal where the old gateway is gone and no new one is up.
+fn signal_between_gateways(restart: &Child, port: u16, signal: i32) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+        assert!(Instant::now() < deadline, "the old gateway did not stop");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(unsafe { libc::kill(restart.id() as i32, signal) }, 0);
+}
+
+/// A gateway that does not know the launch lock, here for its registry, can
+/// take the port during a restart. The restart says so and what to do.
+#[test]
+fn a_restart_that_another_gateway_answers_is_not_reported_as_done() {
+    let service = Service::registered(false);
+    for by_flag in [false, true] {
+        let port = unused_port();
+        let port_arg = port.to_string();
+        let mut start = service.cli(port, &["gateway", "start", "--port", &port_arg]);
+        json_output(&start.env("MESHY_DCC_NO_ADMIN", "1").output().unwrap());
+
+        let mut restart = if by_flag {
+            let mut restart = service.cli(port, &["gateway", "--restart", "--daemon"]);
+            restart
+                .args(["--port", &port_arg, "--pidfile"])
+                .arg(service.path(&format!("registry-{port}/gateway.pid")));
+            restart
+        } else {
+            service.cli(port, &["gateway", "restart", "--port", &port_arg])
+        };
+        let restart = restart.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let restart = restart.spawn().unwrap();
+        signal_between_gateways(&restart, port, libc::SIGSTOP);
+        let elsewhere = service.path(&format!("elsewhere-{port}"));
+        let in_elsewhere = |args: &[&str]| {
+            let mut command = service.cli(port, args);
+            command.env("MESHY_DCC_REGISTRY_DIR", &elsewhere);
+            command.output().unwrap()
+        };
+        let other = json_output(&in_elsewhere(&["gateway", "start", "--port", &port_arg]));
+        assert_eq!(unsafe { libc::kill(restart.id() as i32, libc::SIGCONT) }, 0);
+        let restart = restart.wait_with_output().unwrap();
+        in_elsewhere(&["gateway", "stop", "--port", &port_arg]);
+
+        assert!(!restart.status.success(), "{restart:?}");
+        let said = String::from_utf8_lossy(&restart.stderr);
+        assert!(
+            said.contains("another one that this command did not start"),
+            "{said}"
+        );
+        if !by_flag {
+            let error: Value = serde_json::from_slice(&restart.stderr).unwrap();
+            let error = &error["error"];
+            assert_eq!(
+                error["details"]["reason"], "another_gateway_answers",
+                "{error}"
+            );
+            assert_eq!(error["details"]["restarted"], false, "{error}");
+            let message = error["message"].as_str().unwrap();
+            assert!(
+                message.contains(&format!("process {}", other["pid"])),
+                "{message}"
+            );
+            let next = format!("`meshy-dcc gateway --daemon --port {port} --no-admin`");
+            assert!(message.contains(&next), "{message}");
+        }
+    }
+}
+
+/// The next gateway has the options even when the restart that stopped the old
+/// one is killed before it starts a new one; but not long after, and only once.
+#[test]
+fn a_killed_restart_leaves_the_options_to_the_next_gateway() {
+    let service = Service::registered(false);
+    for (by_flag, minutes_ago, admin) in [(false, 0, 404), (true, 0, 404), (false, 11, 200)] {
+        let port = unused_port();
+        let port_arg = port.to_string();
+        let mut start = service.cli(port, &["gateway", "start", "--port", &port_arg]);
+        json_output(&start.env("MESHY_DCC_NO_ADMIN", "1").output().unwrap());
+
+        let mut restart = if by_flag {
+            let mut restart = service.cli(port, &["gateway", "--restart", "--daemon"]);
+            restart
+                .args(["--port", &port_arg, "--pidfile"])
+                .arg(service.path(&format!("registry-{port}/gateway.pid")));
+            restart
+        } else {
+            service.cli(port, &["gateway", "restart", "--port", &port_arg])
+        };
+        let restart = restart.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut restart = restart.spawn().unwrap();
+        signal_between_gateways(&restart, port, libc::SIGKILL);
+        restart.wait().unwrap();
+
+        let kept = service.path(&format!("registry-{port}/gateway-restart-{port}.options"));
+        let age = Duration::from_secs(minutes_ago * 60);
+        let file = std::fs::File::options().write(true).open(&kept).unwrap();
+        file.set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+
+        // The killed restart left its lock too.
+        let mut next = service.cli(port, &["ui", "--no-open"]);
+        next.env("MESHY_DCC_GATEWAY_LAUNCH_LOCK_STALE_SECS", "1");
+        std::thread::sleep(Duration::from_secs(1));
+        json_output(&next.output().unwrap());
+        let status = get(port, "/admin/api/health").unwrap().0;
+        let left = kept.exists();
+        // Recorded like options that were set, so another restart has them.
+        json_output(
+            &service
+                .cli(port, &["gateway", "restart", "--port", &port_arg])
+                .output()
+                .unwrap(),
+        );
+        let restarted = get(port, "/admin/api/health").unwrap().0;
+        service.stop(port);
+        assert_eq!(
+            (status, restarted),
+            (admin, admin),
+            "{minutes_ago} minutes ago"
+        );
+        assert!(!left, "the options are used once");
+
+        // Stopped by the user: the next one starts afresh.
+        json_output(&service.cli(port, &["ui", "--no-open"]).output().unwrap());
+        let afresh = get(port, "/admin/api/health").unwrap().0;
+        service.stop(port);
+        assert_eq!(afresh, 200);
     }
 }
 

@@ -19,7 +19,9 @@ Windows user and 3ds Max version, with the app closed.
 and tested without the host itself. Tell the user that before installing it, and read
 back every change you make with it.
 
-- A connector whose `dcc-types` entry has `catalog_install_available: false` is registered but
+- `required_core_version` on a `dcc-types` entry or in an install's `error`: Meshy DCC Core is
+  too old for this connector. Offer to update it first (`meshy-dcc update apply`), then install.
+- Any other connector whose `dcc-types` entry has `catalog_install_available: false` is registered but
   not published yet. Tell the user it cannot be installed yet instead of trying.
 - `status` `ok` or `partial` is a normal install: the host registers when it starts.
 - `error.code` `DCC_PATH_REQUIRED`: the host was not found in its usual places, or more
@@ -59,7 +61,16 @@ Then delete the install record so the Meshy DCC Core window stops listing it: th
 in the `installs` folder of the data directory (`MESHY_DCC_DATA_DIR`, otherwise
 `~/Library/Application Support/meshy-dcc` on macOS and `%APPDATA%\meshy-dcc` on
 Windows) named `<host>.json`, or for a project `<host>-<hash>.json` whose `project` field
-is that project. Delete only the paths listed here, and list them to the user first.
+is that project.
+
+Blender, Maya, 3ds Max, Houdini, Substance 3D Painter and SketchUp also have a launch
+plan, which Meshy DCC Core uses to start the app: delete `blender.json`, `maya.json`,
+`3dsmax.json`, `houdini.json`, `substance3d_painter.json` or `sketchup.json` from
+`~/.meshy-dcc/registry/launch-plans` (`launch-plans` in `MESHY_DCC_REGISTRY_DIR` when that
+is set, otherwise `registry/launch-plans` in `MESHY_DCC_DATA_DIR` when that is set). The
+other connectors have none.
+
+Delete only the paths listed here, and list them to the user first.
 
 To remove Meshy DCC Core itself: `meshy-dcc agent-skill --remove --execute`, then
 delete `meshy-dcc` and `meshy-dcc-server` from `~/.local/bin` (or

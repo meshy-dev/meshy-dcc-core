@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::{InstallError, InstallService};
-use crate::domain::install::normalized_dcc_key;
+use crate::domain::install::{InstallPlanError, normalized_dcc_key};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DccTypesCatalog {
@@ -29,6 +29,10 @@ pub struct DccAdapterSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     pub catalog_install_available: bool,
+    /// Set when Meshy DCC Core is too old to install this connector: the
+    /// version to update to first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_core_version: Option<String>,
     /// Installed into each project (`install --project`) rather than once per computer.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub per_project: bool,
@@ -161,12 +165,20 @@ impl InstallService {
                 .iter()
                 .any(|tag| tag.eq_ignore_ascii_case("adapter"))
         }) {
+            let policy = crate::domain::install::policy::validate(entry);
             let adapter = DccAdapterSummary {
                 name: entry.name.clone(),
                 version: entry.version.clone(),
                 url: entry.url.clone(),
-                catalog_install_available: entry.install.is_some()
-                    && crate::domain::install::policy::validate(entry).is_ok(),
+                catalog_install_available: entry.install.is_some() && policy.is_ok(),
+                required_core_version: match policy {
+                    Err(InstallPlanError::IncompatibleCoreVersion { required, .. })
+                        if entry.install.is_some() =>
+                    {
+                        Some(required)
+                    }
+                    _ => None,
+                },
                 per_project: entry.install.as_ref().is_some_and(|install| {
                     install
                         .host

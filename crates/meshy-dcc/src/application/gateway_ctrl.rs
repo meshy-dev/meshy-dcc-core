@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use anyhow::Context;
 use meshy_dcc_gateway_ensure::launch_flags::{LAUNCH_FLAGS_METADATA, LaunchFlags};
+use meshy_dcc_gateway_ensure::port_use::inspect_port;
 use meshy_dcc_gateway_ensure::registered_service::registered_service;
-use meshy_dcc_gateway_ensure::{LaunchLock, lock_launches_for_restart};
+use meshy_dcc_gateway_ensure::{LaunchLock, lock_launches_for_restart, restart_options};
 use meshy_dcc_lifecycle::application::local_instance::transition_snapshot;
 use meshy_dcc_transport::discovery::file_registry::{FileRegistry, RegistrySnapshot};
 use meshy_dcc_transport::discovery::types::{GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry};
@@ -154,13 +155,15 @@ pub async fn gateway_stop(
     gateway_ensure::stop_process(pid)?;
     // Wait for the health endpoint to go dark and the sentinel to go away. A
     // gateway still shutting down keeps its sentinel, and a successor that
-    // sees it waits as a challenger instead of starting. (Not process exit:
-    // a child of this CLI stays a zombie, which still looks alive on macOS.)
+    // sees it waits as a challenger instead of starting. (Not process exit
+    // alone: a child of this CLI stays a zombie, which still looks alive on
+    // macOS.) Once the process is gone, whatever answers is another gateway.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_timeout_secs);
     loop {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        if !gateway_ensure::gateway_health_ok(&args.host, args.port).await
-            && (!sentinel_holds(args, pid) || !gateway_ensure::is_process_alive(pid))
+        if !gateway_ensure::is_process_alive(pid)
+            || (!gateway_ensure::gateway_health_ok(&args.host, args.port).await
+                && !sentinel_holds(args, pid))
         {
             break;
         }
@@ -188,15 +191,23 @@ fn sentinel_holds(args: &GatewayCtrlArgs, pid: u32) -> bool {
 /// Read only: a gateway an older CLI started keeps its sentinel in the
 /// `transition` registry until it exits.
 fn sentinel_holds_in(args: &GatewayCtrlArgs, transition: Option<&Path>, pid: u32) -> bool {
+    sentinels_in(args, transition, pid).next().is_some()
+}
+
+fn sentinels_in(
+    args: &GatewayCtrlArgs,
+    transition: Option<&Path>,
+    pid: u32,
+) -> impl Iterator<Item = ServiceEntry> {
     FileRegistry::read_snapshot(&args.registry_dir)
         .ok()
         .into_iter()
         .chain(transition.and_then(transition_snapshot))
         .flat_map(|snapshot| snapshot.live.into_iter().chain(snapshot.dead))
-        .any(|entry| {
+        .filter(move |entry| {
             entry.dcc_type == GATEWAY_SENTINEL_DCC_TYPE
-                && gateway_sentinel_targets(&entry, &args.host, args.port)
-                && gateway_sentinel_pid(&entry) == Some(pid)
+                && gateway_sentinel_targets(entry, &args.host, args.port)
+                && gateway_sentinel_pid(entry) == Some(pid)
         })
 }
 
@@ -425,7 +436,7 @@ pub async fn run_gateway_daemon(request: GatewayDaemonRequest) -> anyhow::Result
                 .unwrap_or_default();
             if let Some(opts) = args.start_opts.as_mut() {
                 opts.gateway_bin = Some(resolved_bin);
-                opts.launch_flags = launch_flags;
+                opts.launch_flags = launch_flags.clone();
             }
             // Only for a gateway the stop below will accept.
             if let Some(pid) = running_pid
@@ -434,25 +445,90 @@ pub async fn run_gateway_daemon(request: GatewayDaemonRequest) -> anyhow::Result
             {
                 service.stop_standby(pid);
             }
-            let stopped = gateway_stop(&args, stop_timeout_secs).await?;
+            // For the next gateway, should this process be killed before it is up.
+            restart_options::keep(&args.registry_dir, args.port, &launch_flags);
+            let stopped = gateway_stop(&args, stop_timeout_secs)
+                .await
+                .inspect_err(|_| restart_options::forget(&args.registry_dir, args.port))?;
             let started = gateway_start_with_lock(&args, Some(lock)).await?;
-            Ok(serde_json::json!({
+            let mut result = serde_json::json!({
                 "restarted": true,
                 "stopped": stopped,
                 "started": started,
-            }))
+            });
+            if runs_here(&args, &started).await {
+                restart_options::forget(&args.registry_dir, args.port);
+            } else {
+                result["restarted"] = false.into();
+                result["reason"] = ANOTHER_GATEWAY.into();
+                result["message"] = another_gateway(&args, &launch_flags).await.into();
+            }
+            Ok(result)
         }
         GatewayDaemonRequest::Stop(stop) => {
             let args = gateway_ctrl_args(stop.host, stop.port, stop.registry_dir, None)?;
-            Ok(serde_json::to_value(
-                gateway_stop(&args, stop.wait_timeout_secs).await?,
-            )?)
+            let stopped = gateway_stop(&args, stop.wait_timeout_secs).await?;
+            // Stopped for good, so the next one starts afresh.
+            restart_options::forget(&args.registry_dir, args.port);
+            Ok(serde_json::to_value(stopped)?)
         }
         GatewayDaemonRequest::Status(status) => {
             let args = gateway_ctrl_args(status.host, status.port, status.registry_dir, None)?;
             Ok(serde_json::to_value(gateway_status(&args).await)?)
         }
     }
+}
+
+/// `reason` of a restart after which some other gateway has the port.
+pub const ANOTHER_GATEWAY: &str = "another_gateway_answers";
+
+/// Whether the gateway that answers now is the one `started` launched. One an
+/// app hosts, or one with another registry, does not wait for the launch lock
+/// and can take the port while the old gateway is gone.
+async fn runs_here(args: &GatewayCtrlArgs, started: &gateway_ensure::EnsureResult) -> bool {
+    if started.already_running {
+        return false;
+    }
+    let Some(pid) = started.pid else {
+        return true;
+    };
+    // A gateway records itself before it answers, but a read can fail while
+    // another process replaces the file.
+    let transition = meshy_dcc_paths::transition_registry_dir(&args.registry_dir);
+    let serves = |entry: ServiceEntry| {
+        // One that only waits for the port has a row too.
+        entry.metadata.get("gateway_role").map(String::as_str) != Some("challenger")
+    };
+    for _ in 0..3 {
+        if sentinels_in(args, transition.as_deref(), pid).any(serves) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    gateway_ensure::listener_pids_on_port(args.port).contains(&pid)
+}
+
+/// What to tell the user when [`runs_here`] says no.
+async fn another_gateway(args: &GatewayCtrlArgs, flags: &LaunchFlags) -> String {
+    let port = args.port;
+    let holder = inspect_port(&args.host, port).await.holders.pop();
+    let who = holder.map_or_else(String::new, |holder| {
+        let name = holder.name.unwrap_or_else(|| "a program".to_string());
+        format!(" ({name}, process {})", holder.pid)
+    });
+    let options = flags.metadata();
+    let (lost, start) = match options.is_empty() {
+        true => (String::new(), String::new()),
+        false => (
+            format!(" It does not have the options of the old one: {options}."),
+            format!(" {options}"),
+        ),
+    };
+    format!(
+        "The gateway stopped, but another one that this command did not start{who} now answers \
+         on port {port}.{lost} Quit that program, then run \
+         `meshy-dcc gateway --daemon --port {port}{start}`."
+    )
 }
 
 pub async fn ensure_local_gateway_for_endpoint(

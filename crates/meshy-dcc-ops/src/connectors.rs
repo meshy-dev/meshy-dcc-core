@@ -22,15 +22,11 @@ use serde_json::Value;
 pub const INSTALL_OFFLINE_ENV: &str = "MESHY_DCC_INSTALL_OFFLINE";
 
 /// Parse `MESHY_DCC_INSTALL_OFFLINE` using the same boolean semantics as the
-/// `meshy-dcc` CLI (`clap`'s `BoolValueParser`: exact `"true"` or `"false"`).
+/// `meshy-dcc` CLI (`clap`'s `BoolishValueParser`: `true`, `1`, `off`, ...).
 pub fn parse_install_offline(raw: &str) -> Result<bool, String> {
-    match raw {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        other => Err(format!(
-            "invalid value '{other}' for {INSTALL_OFFLINE_ENV} (expected 'true' or 'false')"
-        )),
-    }
+    gateway_ensure::boolish(raw).ok_or_else(|| {
+        format!("invalid value '{raw}' for {INSTALL_OFFLINE_ENV} (expected 'true' or 'false')")
+    })
 }
 
 /// Read `MESHY_DCC_INSTALL_OFFLINE` from the process environment using the
@@ -230,6 +226,11 @@ mod tests {
         let _true = meshy_dcc_test_utils::EnvVarGuard::set(INSTALL_OFFLINE_ENV, Some("true"));
         assert_eq!(install_offline_from_env(), Ok(true));
         drop(_true);
+
+        for (value, offline) in [("1", true), ("0", false)] {
+            let _guard = meshy_dcc_test_utils::EnvVarGuard::set(INSTALL_OFFLINE_ENV, Some(value));
+            assert_eq!(install_offline_from_env(), Ok(offline), "{value}");
+        }
 
         let _false = meshy_dcc_test_utils::EnvVarGuard::set(INSTALL_OFFLINE_ENV, Some("false"));
         assert_eq!(install_offline_from_env(), Ok(false));

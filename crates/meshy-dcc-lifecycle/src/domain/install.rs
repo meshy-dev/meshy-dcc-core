@@ -223,7 +223,8 @@ pub enum InstallPlanError {
     #[error("catalog entry '{name}' has invalid min_core_version '{required}'")]
     InvalidMinCoreVersion { name: String, required: String },
     #[error(
-        "catalog entry '{name}' requires meshy-dcc-core >= {required}; current version is {current}"
+        "update Meshy DCC Core first (`meshy-dcc update apply`), then install again: \
+         catalog entry '{name}' requires meshy-dcc-core >= {required}; current version is {current}"
     )]
     IncompatibleCoreVersion {
         name: String,

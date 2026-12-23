@@ -30,6 +30,7 @@ pub mod launch_flags;
 mod port_holders;
 pub mod port_use;
 pub mod registered_service;
+pub mod restart_options;
 pub mod systemd;
 pub use meshy_dcc_updater::current_exe;
 
@@ -310,6 +311,13 @@ pub async fn lock_launches_for_restart(registry_dir: &Path) -> anyhow::Result<La
             {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            // In our words: the system's are in its own language, which a
+            // reader that takes the JSON for another encoding garbles.
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => anyhow::bail!(
+                "the gateway was not restarted: another start of it has not finished; \
+                 it still holds the launch lock {}",
+                path.display()
+            ),
             Err(err) => {
                 return Err(err).with_context(|| {
                     format!(
@@ -1212,6 +1220,23 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         drop(lock);
         assert!(!path.exists());
+    }
+
+    /// The system says it in its own language, and other encodings garble that.
+    #[tokio::test]
+    async fn a_restart_names_a_launch_under_way_in_our_words() {
+        let _env = EnvVarGuard::set(ENV_GATEWAY_LAUNCH_LOCK_STALE_SECS, Some("1"));
+        let tmp = TempDir::new().unwrap();
+        let held = lock_launches_for_restart(tmp.path()).await.unwrap();
+        let error = lock_launches_for_restart(tmp.path()).await.unwrap_err();
+        drop(held);
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("another start of it has not finished"),
+            "{text}"
+        );
+        assert!(text.contains("gateway-launch.lock"), "{text}");
+        assert!(!text.contains("os error"), "{text}");
     }
 
     #[test]

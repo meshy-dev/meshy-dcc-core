@@ -77,6 +77,11 @@ fn incompatible_or_malformed_minimum_core_version_rejects_plans() {
             "invalid min_core_version"
         };
         assert!(stderr.contains(expected), "stderr: {stderr}");
+        assert_eq!(
+            stderr.contains("update Meshy DCC Core first"),
+            required == "999.0.0",
+            "stderr: {stderr}"
+        );
     }
 }
 
@@ -109,6 +114,18 @@ fn rejected_catalog_entries_stop_execution_in_preflight() {
         assert!(report["receipt_path"].is_null());
         assert_eq!(report["verify"]["directly_usable"], false);
         assert_eq!(String::from_utf8_lossy(&output.stdout).lines().count(), 1);
+
+        // Only a Core that is too old is told to update first.
+        let too_old = policy_fields["min_core_version"] == "999.0.0";
+        assert_eq!(
+            report["error"]["required_core_version"],
+            if too_old {
+                json!("999.0.0")
+            } else {
+                Value::Null
+            }
+        );
+        assert_eq!(report["next_steps"][0]["id"] == "update-core", too_old);
     }
 }
 
@@ -158,6 +175,14 @@ fn discovery_does_not_advertise_revoked_or_incompatible_installations() {
     assert_eq!(listing["total"], 3);
     for dcc in listing["dcc_types"].as_array().unwrap() {
         assert_eq!(dcc["adapters"][0]["catalog_install_available"], false);
+        assert_eq!(
+            dcc["adapters"][0]["required_core_version"],
+            if dcc["dcc_type"] == "blender" {
+                json!("999.0.0")
+            } else {
+                Value::Null
+            }
+        );
     }
 }
 
