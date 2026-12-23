@@ -2354,6 +2354,44 @@ test.describe('the library toolbar', () => {
     await expect(page.locator('.pd-error')).toHaveCount(0);
   });
 
+  test('signing out drops the list, so the next account never sees it', async ({ page }) => {
+    // Sign-ins count from one again after a sign-out, so both share a generation.
+    let signedIn = true;
+    let answer: 'list' | 'wait' | 'fail' = 'list';
+    let release = () => {};
+    await mockLibrary(page, { library: async (route) => {
+      if (answer === 'list') return answerLibrary(route);
+      if (answer === 'wait') await new Promise<void>((resolve) => { release = resolve; });
+      return route.fulfill({ status: 502, json: { ok: false, error: 'cloud_mcp_error', message: 'Meshy did not answer.' } });
+    } });
+    await page.route('**/admin/api/cloud/auth/status', route => route.fulfill({ json: signedIn
+      ? { ok: true, signed_in: true, source: 'o_auth_store', region: 'global', expired: false, has_refresh_token: true, generation: 1 }
+      : { ok: true, signed_in: false, source: 'none', expired: false, has_refresh_token: false } }));
+    await page.route('**/admin/api/cloud/auth/logout', (route) => {
+      signedIn = false;
+      return route.fulfill({ json: { ok: true, signed_in: false } });
+    });
+    await page.route('**/admin/api/cloud/auth/login', (route) => {
+      signedIn = true;
+      return route.fulfill({ status: 202, json: { ok: true, status: 'awaiting_browser', authorize_url: 'about:blank', region: 'global' } });
+    });
+    await page.addInitScript(() => { window.open = () => null; });
+    await open(page, 'library');
+    const cards = page.locator('.pd-library-card');
+    await expect(cards).toHaveCount(4);
+    await page.getByRole('button', { name: 'Sign out' }).click();
+    const signIn = page.getByRole('button', { name: 'Sign in with Meshy' });
+    await expect(signIn).toBeVisible();
+    answer = 'wait';
+    await signIn.click();
+    await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
+    await expect(page.locator('.pd-library-toolbar')).toBeVisible();
+    expect(await cards.count()).toBe(0);
+    release();
+    await expect(page.locator('.pd-error')).toContainText('Meshy did not answer.');
+    await expect(cards).toHaveCount(0);
+  });
+
   for (const locale of SUPPORTED_LOCALES) {
     test(`fits long names and every state in ${locale}`, async ({ page }) => {
       let mode: 'items' | 'empty' | 'failed' | 'loading' = 'items';

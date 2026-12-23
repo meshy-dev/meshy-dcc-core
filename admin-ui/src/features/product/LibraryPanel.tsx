@@ -128,8 +128,9 @@ export function LibraryPanel(props: {
   const listScope = `${kind}:${authQuery.data?.generation ?? ''}`;
   const lastList = useRef<{ scope: string; data: unknown } | null>(null);
   useEffect(() => {
-    if (libraryQuery.data) lastList.current = { scope: listScope, data: libraryQuery.data.data };
-  }, [libraryQuery.data, listScope]);
+    if (!sessionUsable) lastList.current = null;
+    else if (libraryQuery.data) lastList.current = { scope: listScope, data: libraryQuery.data.data };
+  }, [sessionUsable, libraryQuery.data, listScope]);
   const listData = libraryQuery.data?.data
     ?? (lastList.current?.scope === listScope ? lastList.current.data : undefined);
   // The gateway renews an expired session on the library call; only a

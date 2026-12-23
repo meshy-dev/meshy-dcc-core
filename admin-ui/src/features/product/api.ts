@@ -533,9 +533,16 @@ export function extractLibraryItems(payload: unknown): CloudLibraryItem[] {
 }
 
 export function useCloudAuthStatus(enabled = true, polling = false) {
+  const client = useQueryClient();
   return useQuery({
     queryKey: keys.cloudAuth,
-    queryFn: () => apiJson<CloudAuthStatus>('/cloud/auth/status'),
+    queryFn: async () => {
+      const status = await apiJson<CloudAuthStatus>('/cloud/auth/status');
+      // The next sign-in may be another account with the same generation, so
+      // lists cached for this one go with it.
+      if (!status.signed_in) client.removeQueries({ queryKey: ['product', 'cloud', 'library'] });
+      return status;
+    },
     enabled,
     staleTime: 15_000,
     refetchInterval: polling ? 2_000 : false,
@@ -557,10 +564,8 @@ export function useCloudLogout() {
   const client = useQueryClient();
   return useMutation({
     mutationFn: () => postJson<{ ok: boolean; signed_in: boolean }>('/cloud/auth/logout', {}, 15_000),
-    onSuccess: () => {
-      void client.invalidateQueries({ queryKey: keys.cloudAuth });
-      void client.invalidateQueries({ queryKey: ['product', 'cloud', 'library'] });
-    },
+    // The signed-out status it reads drops the cached library lists.
+    onSuccess: () => void client.invalidateQueries({ queryKey: keys.cloudAuth }),
   });
 }
 
