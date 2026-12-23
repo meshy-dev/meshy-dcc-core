@@ -103,10 +103,15 @@ case "$OS/$ARCH" in
     *) fail "meshy-dcc is published for macOS (Apple Silicon), Linux (x86_64) and Windows; not for $OS/$ARCH" ;;
 esac
 if [ "$OS" = Linux ]; then
-    # "glibc 2.35"; nothing on musl.
+    # "glibc 2.35"; nothing, or some other text, on musl.
     LIBC="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
-    printf '%s\n' "$LIBC" | awk -F '[ .]' '{ exit !($2 > 2 || ($2 == 2 && $3 >= 28)) }' \
-        || fail "meshy-dcc needs glibc 2.28 or newer (this system has ${LIBC:-another C library})"
+    case "$(printf '%s\n' "$LIBC" | awk -F '[ .]' '
+        $1 != "glibc" || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ { print "unknown"; exit }
+        { print ($2 > 2 || ($2 == 2 && $3 >= 28)) ? "ok" : "old"; exit }')" in
+        ok) ;;
+        old) fail "meshy-dcc needs glibc 2.28 or newer (this system has $LIBC)" ;;
+        *) fail "could not read this system's glibc version (getconf reported: ${LIBC:-nothing}); meshy-dcc needs glibc 2.28 or newer and does not run on musl systems such as Alpine Linux" ;;
+    esac
 fi
 
 # The latest version: latest.txt on either CDN host (served uncached), else the

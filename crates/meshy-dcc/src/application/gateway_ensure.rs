@@ -16,7 +16,7 @@ use meshy_dcc_gateway_ensure as ensure;
 use meshy_dcc_gateway_ensure::launch_flags::LaunchFlags;
 use meshy_dcc_gateway_ensure::port_use::{PortState, PortUse, inspect_port};
 use meshy_dcc_gateway_ensure::registered_service::{
-    default_idle_timeout, start_registered_service,
+    default_idle_timeout, only_telemetry_keeps_service_out, start_registered_service,
 };
 use serde::Serialize;
 
@@ -61,6 +61,10 @@ pub struct EnsureGatewayArgs {
     /// Optional path for the PID file written after a successful start.
     pub pidfile: Option<PathBuf>,
 }
+
+const TELEMETRY_HINT: &str = "info: Meshy DCC runs without the background service, so it does not \
+     come back after a crash: telemetry is turned off in this terminal only. To turn it off for \
+     good and keep the service, run `meshy-dcc telemetry off`, then `meshy-dcc gateway restart`.";
 
 impl EnsureGatewayArgs {
     fn idle_timeout_secs(&self) -> u64 {
@@ -174,16 +178,18 @@ pub(crate) async fn ensure_gateway_running_with_lock(
                 && exe
                     .update_binary
                     .is_some_and(|name| meshy_dcc_updater::staged_update_pending(name, &exe.path));
+            let flags = launch_flags.clone().or(LaunchFlags::from_env());
             let service = (!leaves_stage)
-                .then(|| {
-                    start_registered_service(
-                        &exe.path,
-                        &args.registry_dir,
-                        &context,
-                        &launch_flags.clone().or(LaunchFlags::from_env()),
-                    )
-                })
+                .then(|| start_registered_service(&exe.path, &args.registry_dir, &context, &flags))
                 .flatten();
+            let explain_telemetry = service.is_none()
+                && !leaves_stage
+                && only_telemetry_keeps_service_out(
+                    &exe.path,
+                    &args.registry_dir,
+                    &context,
+                    &flags,
+                );
             let launch = match service {
                 Some(_) => None,
                 None => Some(ensure::spawn_detached_gateway_with_env(
@@ -217,6 +223,10 @@ pub(crate) async fn ensure_gateway_running_with_lock(
 
             // Release lock after gateway is confirmed ready.
             drop(_lock);
+            if explain_telemetry {
+                // stdout may be JSON.
+                eprintln!("{TELEMETRY_HINT}");
+            }
 
             // Write PID file so stop/status commands can find the process. The
             // service gets a new PID whenever the OS restarts it, so its

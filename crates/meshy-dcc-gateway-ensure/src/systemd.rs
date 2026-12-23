@@ -76,7 +76,8 @@ pub(crate) fn unit_command(unit: &str) -> Vec<String> {
 /// Split what systemd writes as a list of words: `plain "quoted" $'quoted'`,
 /// with backslash escapes. A quote inside a word is part of it: systemd 239
 /// (RHEL 8) does not quote the words of `Environment=` at all, and prints
-/// `[unprintable]` for one with a space.
+/// `[unprintable]` for one with a space. `_words` in the Python launcher's
+/// `_gateway_service.py` reads the same way.
 #[cfg(any(target_os = "linux", test))]
 fn split_words(text: &str) -> Vec<String> {
     let mut words = Vec::new();
@@ -104,7 +105,7 @@ fn split_words(text: &str) -> Vec<String> {
                 quote = chars.next();
                 word.get_or_insert_default();
             }
-            _ if quote.is_none() && c.is_whitespace() => words.extend(word.take()),
+            _ if quote.is_none() && c.is_ascii_whitespace() => words.extend(word.take()),
             _ => word.get_or_insert_default().push(c),
         }
     }
@@ -250,6 +251,17 @@ mod tests {
             split_words(r#"A=1 "B=x \"y\"" $'C=it\'s\n' D=  E="#),
             ["A=1", r#"B=x "y""#, "C=it's\n", "D=", "E="]
         );
+    }
+
+    /// The Python launcher reads the same samples.
+    #[test]
+    fn the_words_systemd_writes_are_read_as_in_python() {
+        let samples = include_str!("../../../tests/fixtures/systemd-words.json");
+        let samples: Vec<serde_json::Value> = serde_json::from_str(samples).unwrap();
+        for sample in samples {
+            let words = split_words(sample["text"].as_str().unwrap());
+            assert_eq!(serde_json::json!(words), sample["words"], "{sample}");
+        }
     }
 
     #[test]

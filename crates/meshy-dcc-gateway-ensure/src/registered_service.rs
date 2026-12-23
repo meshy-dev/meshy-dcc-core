@@ -131,6 +131,32 @@ pub fn start_registered_service(
     context: &GatewayLaunchContext,
     flags: &LaunchFlags,
 ) -> Option<RegisteredService> {
+    let saved_telemetry = settings::get_bool(telemetry::SETTING, true);
+    matching_service(exe, registry_dir, context, flags, saved_telemetry)
+        .filter(RegisteredService::start)
+}
+
+/// Whether the service would run the gateway described by `context` if telemetry
+/// were off in the saved settings too, and not only in this environment.
+#[must_use]
+pub fn only_telemetry_keeps_service_out(
+    exe: &Path,
+    registry_dir: &Path,
+    context: &GatewayLaunchContext,
+    flags: &LaunchFlags,
+) -> bool {
+    let matches = |saved| matching_service(exe, registry_dir, context, flags, saved).is_some();
+    settings::get_bool(telemetry::SETTING, true) && !matches(true) && matches(false)
+}
+
+/// The loaded service, when it runs the gateway described by `context`.
+fn matching_service(
+    exe: &Path,
+    registry_dir: &Path,
+    context: &GatewayLaunchContext,
+    flags: &LaunchFlags,
+    saved_telemetry: bool,
+) -> Option<RegisteredService> {
     let service = registered_service(context.host.as_deref()?, context.port?)?;
     let same = context.gateway_idle_timeout_secs == Some(0)
         && context.remote_port.unwrap_or(0) == 0
@@ -145,9 +171,9 @@ pub fn start_registered_service(
         && service_does_as_asked(
             |name| std::env::var(name).ok(),
             service_env,
-            settings::get_bool(telemetry::SETTING, true),
+            saved_telemetry,
         );
-    (as_asked && service.start()).then_some(service)
+    as_asked.then_some(service)
 }
 
 impl RegisteredService {

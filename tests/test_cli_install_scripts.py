@@ -96,7 +96,7 @@ esac
     getconf = bin_dir / "getconf"
     with getconf.open("w", encoding="utf-8", newline="\n") as stream:
         # As musl's getconf when the system has no glibc.
-        stream.write('#!/bin/sh\n[ -n "$GLIBC" ] && echo "glibc $GLIBC"\n')
+        stream.write('#!/bin/sh\n[ -n "$LIBC_VERSION" ] && echo "$LIBC_VERSION"\n')
     getconf.chmod(0o755)
     uname = bin_dir / "uname"
     with uname.open("w", encoding="utf-8", newline="\n") as stream:
@@ -152,7 +152,7 @@ def _run_sh_installer(
             "ARG_LOG": _shell_path(tmp_path / "args.log"),
             "UNREACHABLE": unreachable,
             "LATEST_REDIRECT": f"{GITHUB_RELEASES}/tag/v0.2.0",
-            "GLIBC": "2.28",
+            "LIBC_VERSION": "glibc 2.28",
             "SHELL": shell,
         }
     )
@@ -978,21 +978,25 @@ def test_sh_usage_and_readme_document_no_modify_path(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("os_name", "arch", "glibc", "message"),
+    ("os_name", "arch", "libc", "message"),
     [
         ("Darwin", "x86_64", "", "Apple Silicon Macs only (this Mac is x86_64)"),
-        ("Linux", "aarch64", "2.39", "Linux on x86_64 only (this machine is aarch64)"),
-        ("Linux", "x86_64", "2.17", "needs glibc 2.28 or newer (this system has glibc 2.17)"),
-        ("Linux", "x86_64", "", "needs glibc 2.28 or newer (this system has another C library)"),
+        ("Linux", "aarch64", "glibc 2.39", "Linux on x86_64 only (this machine is aarch64)"),
+        ("Linux", "x86_64", "glibc 2.17", "needs glibc 2.28 or newer (this system has glibc 2.17)"),
+        ("Linux", "x86_64", "glibc 1.99", "needs glibc 2.28 or newer (this system has glibc 1.99)"),
+        *[
+            ("Linux", "x86_64", libc, "could not read this system's glibc version")
+            for libc in ("", "undefined", "musl 3.0", "unknown variable 9.9", "glibc", "glibc x.y", "glibc 3.x")
+        ],
         ("FreeBSD", "amd64", "", "not for FreeBSD/amd64"),
     ],
 )
 def test_sh_refuses_unpublished_platforms_before_download(
-    tmp_path: Path, os_name: str, arch: str, glibc: str, message: str
+    tmp_path: Path, os_name: str, arch: str, libc: str, message: str
 ) -> None:
     binary = b"never downloaded"
     result = _run_sh_installer(
-        tmp_path, _manifest(platform="macos-arm64", binary=binary), binary, os_name, arch, env={"GLIBC": glibc}
+        tmp_path, _manifest(platform="macos-arm64", binary=binary), binary, os_name, arch, env={"LIBC_VERSION": libc}
     )
 
     assert result.returncode != 0
@@ -1011,7 +1015,7 @@ def test_sh_installs_the_linux_build_under_each_sources_name(tmp_path: Path, sou
         "Linux",
         "x86_64",
         unreachable="https://cdn.meshy.ai/ https://cdn.meshy.cn/" if source == "github" else "",
-        env={"GLIBC": glibc},
+        env={"LIBC_VERSION": f"glibc {glibc}"},
     )
 
     assert result.returncode == 0, result.stderr

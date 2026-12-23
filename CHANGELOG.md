@@ -21,7 +21,8 @@ one version line.
   Meshy DCC at sign-in and again after a crash, and `meshy-dcc://` links open
   it. Where systemd does not run user services, as in a container or in WSL with
   systemd off, only the links are registered and the command says how to start
-  Meshy DCC yourself. `meshy-dcc doctor` reports how the service is doing.
+  Meshy DCC yourself. `meshy-dcc doctor` and `meshy-dcc service status` report
+  how the service is doing, and name the program that holds its port.
 - Meshy DCC Core is published for Linux x86_64 with glibc 2.28 or newer: through
   `install.sh`, npm, and a `manylinux_2_28` wheel. No app has a Linux connector
   yet.
@@ -31,6 +32,9 @@ one version line.
 - With the background service installed, the gateway stays on no matter what
   started it: `meshy-dcc ui`, a link or a connector. Without the service it
   still stops when idle.
+- When telemetry is turned off only in the current terminal, a gateway started
+  there runs without the background service on macOS and Linux. The command now
+  says so, and how to turn telemetry off for good and keep the service.
 - Imports from the Meshy website use the same connector catalog as the
   management page, so a connector that no longer needs a project folder is
   recognized without updating Meshy DCC.
