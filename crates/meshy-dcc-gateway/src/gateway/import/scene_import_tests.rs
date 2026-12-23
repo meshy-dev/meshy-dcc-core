@@ -28,6 +28,9 @@ use super::{
 };
 use crate::gateway::state::GatewayState;
 
+#[path = "launch_account_tests.rs"]
+mod launch_account_tests;
+
 const PREFIX: &str = "/imports";
 
 // ── Fixtures ────────────────────────────────────────────────────────────────

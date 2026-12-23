@@ -22,6 +22,9 @@ one version line.
 - With the background service installed, the gateway stays on no matter what
   started it: `meshy-dcc ui`, a link or a connector. Without the service it
   still stops when idle.
+- Sending a model to an app that is not running asks for your Meshy account
+  first when none is connected or it has to be connected again. The app
+  starts by itself once you have connected, and stays closed if you cancel.
 - Imports from the Meshy website use the same connector catalog as the
   management page, so a connector that no longer needs a project folder is
   recognized without updating Meshy DCC.

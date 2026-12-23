@@ -1408,3 +1408,53 @@ fn a_sign_out_during_the_refresh_is_not_linked() {
         RedeemFailure::ReauthRequired
     );
 }
+
+/// Checking the sign-in sends no ticket: a token that is not due answers
+/// without the network, one that is due is renewed, and only what the user
+/// has to fix by signing in is an account issue.
+#[tokio::test]
+async fn checking_the_sign_in_asks_for_no_ticket() {
+    let meshy = MockMeshy::start().await;
+    let check = async || {
+        MeshyTicketRedeemer::new(meshy.store.clone())
+            .check_sign_in()
+            .await
+    };
+    assert_eq!(check().await, Err(RedeemFailure::NotLinked));
+
+    meshy.sign_in(3600);
+    assert_eq!(check().await, Ok(()));
+    meshy.sign_in_at(&meshy.base, 3600, None);
+    assert_eq!(check().await, Ok(()), "not due: no refresh token needed");
+    assert_eq!(meshy.token_calls(), 0);
+
+    meshy.sign_in_at(&meshy.base, 10, None);
+    assert_eq!(check().await, Err(RedeemFailure::ReauthRequired));
+    assert_eq!(meshy.token_calls(), 0);
+
+    // Not known: the network, or a file that cannot be read.
+    meshy.sign_in(10);
+    meshy.token_answers([json_answer(503, json!({}))]);
+    let failure = check().await.unwrap_err();
+    assert!(!failure.is_account_issue(), "{failure:?}");
+    assert_eq!(meshy.token_calls(), 1);
+
+    meshy.token_answers([json_answer(
+        200,
+        json!({"access_token": "access-2", "refresh_token": "refresh-2", "expires_in": 3600}),
+    )]);
+    assert_eq!(check().await, Ok(()));
+    assert_eq!(check().await, Ok(()), "renewed once");
+    assert_eq!(meshy.token_calls(), 2);
+
+    meshy.sign_in(10);
+    meshy.token_answers([json_answer(400, json!({"error": "invalid_grant"}))]);
+    assert_eq!(check().await, Err(RedeemFailure::ReauthRequired));
+    assert_eq!(check().await, Err(RedeemFailure::ReauthRequired));
+    assert_eq!(meshy.token_calls(), 3);
+
+    std::fs::write(meshy.store.auth_path(), "{").unwrap();
+    let failure = check().await.unwrap_err();
+    assert!(!failure.is_account_issue(), "{failure:?}");
+    assert!(meshy.redeem_calls().is_empty());
+}
