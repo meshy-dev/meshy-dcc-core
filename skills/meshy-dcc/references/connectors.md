@@ -17,7 +17,8 @@ TouchDesigner and SketchUp install once per computer, 3ds Max once per Windows u
 
 Roblox Studio and ZBrush install once per computer, without `--project`, from Meshy DCC
 Core 0.4.2 (`meshy-dcc --version`). On an earlier Core, or if `install` asks for
-`--project`, pass the project folder.
+`--project`, pass the project folder. If it says the connector requires a newer
+`meshy-dcc-core`, `--project` does not help: update Core.
 
 `meshy-dcc dcc-types --json` marks a connector `"experimental": true` when it was built
 and tested without the host itself. Tell the user that before installing it, and read
