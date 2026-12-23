@@ -51,6 +51,8 @@ LANGUAGES = {
     ),
 }
 
+FINISH = {"English": "&Finish", "SimpChinese": "完成(&F)"}
+
 BM_GETCHECK = 0x00F0
 BM_CLICK = 0x00F5
 WM_GETTEXT = 0x000D
@@ -172,20 +174,24 @@ def _assert_installed() -> None:
     assert _gateway_stays_on(), "the background service does not run"
 
 
-def _uninstall() -> None:
-    uninstaller = INSTALL_DIR / "uninstall.exe"
-    if not uninstaller.is_file():
-        return
-    # _?= keeps the uninstaller in place, so its end can be waited for.
+def _uninstall(copy_to: Path) -> None:
+    """Uninstall silently and wait until it is done.
+
+    An uninstaller run in place hands over to a copy of itself and returns at
+    once; a copy told its folder (``_?=``) does the work itself.
+    """
+    uninstaller = shutil.copy(INSTALL_DIR / "uninstall.exe", copy_to / "uninstall.exe")
     subprocess.run(f'"{uninstaller}" /S _?={INSTALL_DIR}', timeout=120, check=True)
 
 
 @pytest.fixture(autouse=True)
-def _clean_machine():
+def _clean_machine(tmp_path):
     assert not INSTALL_DIR.exists(), "Meshy DCC is already installed"
     yield
-    _uninstall()
-    shutil.rmtree(INSTALL_DIR, ignore_errors=True)
+    if INSTALL_DIR.exists():
+        _uninstall(tmp_path)
+        left = sorted(path.name for path in INSTALL_DIR.glob("*"))
+        assert not INSTALL_DIR.exists(), f"left behind: {left}"
 
 
 @pytest.fixture(scope="module", params=list(LANGUAGES))
@@ -203,8 +209,7 @@ def test_opening_it_installs_and_the_finish_page_opens_nothing(localized):
         checkbox = _wait_for(installer, open_app)
         _screenshot(f"finish-{language}")
         assert user32.SendMessageW(checkbox, BM_GETCHECK, 0, None) == 0
-        finish = "完成(&F)" if language == "SimpChinese" else "&Finish"
-        user32.PostMessageW(_wait_for(installer, finish), BM_CLICK, 0, None)
+        user32.PostMessageW(_wait_for(installer, FINISH[language]), BM_CLICK, 0, None)
         assert installer.wait(timeout=60) == 0
     _assert_installed()
 
@@ -226,16 +231,16 @@ def test_a_failed_service_is_not_called_complete(language, tmp_path):
         texts = _visible(installer.pid).values()
         assert any(failed in text for text in texts)
         assert finished not in texts
-        installer.kill()
+        user32.PostMessageW(_wait_for(installer, FINISH[language]), BM_CLICK, 0, None)
 
 
-def test_silent_install_upgrade_and_uninstall(localized):
+def test_silent_install_upgrade_and_uninstall(localized, tmp_path):
     _, path = localized
     for _ in range(2):  # The second one upgrades while the gateway runs.
         subprocess.run([str(path), "/S"], timeout=180, check=True)
         _assert_installed()
-    _uninstall()
-    assert not (INSTALL_DIR / "meshy-dcc.exe").exists()
+    _uninstall(tmp_path)
+    assert not INSTALL_DIR.exists(), sorted(path.name for path in INSTALL_DIR.glob("*"))
     assert not SHORTCUT.exists()
     assert not _on_path()
     assert _value(RUN_KEY, "MeshyDccGateway") is None
