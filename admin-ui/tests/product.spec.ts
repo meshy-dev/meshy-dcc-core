@@ -229,13 +229,18 @@ test.describe('meshy-dcc ui', () => {
       return route.fulfill({ json: body.dcc_path ? { status: 'partial', adapter_version: '0.1.5' }
         : { status: 'failed', error: { code: 'DCC_PATH_REQUIRED' } } });
     });
+    await page.route('**/admin/api/pick-path', (route) => {
+      expect(route.request().postDataJSON()).toEqual({ dcc_type: 'godot', mode: 'app' });
+      return route.fulfill({ json: { ok: true, cancelled: false, path: '/apps/Godot.app' } });
+    });
     await open(page, 'home');
     const panel = page.locator('.pd-installed');
     await panel.getByRole('button', { name: /Update .*game/ }).click();
-    await panel.getByRole('textbox').fill('/apps/Godot');
+    await panel.getByRole('button', { name: 'Choose app…' }).click();
+    await expect(panel.getByRole('textbox')).toHaveValue('/apps/Godot.app');
     await panel.getByRole('button', { name: 'Install', exact: true }).click();
     await expect(panel).toContainText('Godot connector 0.1.5 installed');
-    expect(sent).toEqual([{ dcc_type: 'godot', project: '/game' }, { dcc_type: 'godot', project: '/game', dcc_path: '/apps/Godot' }]);
+    expect(sent).toEqual([{ dcc_type: 'godot', project: '/game' }, { dcc_type: 'godot', project: '/game', dcc_path: '/apps/Godot.app' }]);
   });
 
   test('the banner updates only the chosen project and preserves it when the app path is missing', async ({ page }) => {

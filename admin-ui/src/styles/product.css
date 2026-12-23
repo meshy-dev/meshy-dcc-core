@@ -1222,6 +1222,7 @@ span.pd-stat-label {
 
 .pd-path-entry {
   display: flex;
+  flex-wrap: wrap;
   flex: 1 1 360px;
   gap: 8px;
 }

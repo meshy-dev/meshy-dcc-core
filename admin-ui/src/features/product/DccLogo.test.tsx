@@ -6,7 +6,7 @@ import { DCC_LOGOS, DCC_REQUIREMENTS } from './catalog';
 import { DccLogo } from './ui';
 
 describe('DccLogo', () => {
-  it.each([...Object.keys(DCC_REQUIREMENTS), 'roblox', 'omniverse'])(
+  it.each([...Object.keys(DCC_REQUIREMENTS), 'openusd', 'roblox', 'omniverse'])(
     'uses the same dedicated icon for %s across views', (dccType) => {
       const { container } = render(<DccLogo dccType={dccType} name={dccType} size={24} />);
       const image = container.querySelector('img');

@@ -76,7 +76,6 @@ export const DCC_REQUIREMENTS: Record<string, string> = {
   openscad: 'OpenSCAD 2021.01, 2026.09–10 snapshots',
   c4d: 'Cinema 4D 2023+',
   '3dsmax': '3ds Max 2023+',
-  openusd: 'No host app needed',
   touchdesigner: 'TouchDesigner 2025+',
   sketchup: 'SketchUp 2021+',
 };

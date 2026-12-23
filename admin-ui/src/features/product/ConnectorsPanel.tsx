@@ -73,6 +73,7 @@ export function ConnectorsPanel({ t, local, views, onUpdates }: { t: T; local: b
     return <>
       {DESCRIPTIONS[dccType] && <span className="pd-list-desc">{t(DESCRIPTIONS[dccType])}</span>}
       <div className="pd-connector-meta">
+        {dccType === 'openusd' && <Tag tone="muted">{t('product.connectors.noHost')}</Tag>}
         {DCC_REQUIREMENTS[dccType] && <Tag tone="muted">{DCC_REQUIREMENTS[dccType]}</Tag>}
         {version && <Tag tone="muted">{t('product.connectors.version', { version })}</Tag>}
         {view.perProject && <Tag tone="muted">{t('product.connectors.perProject')}</Tag>}
