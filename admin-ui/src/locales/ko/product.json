@@ -378,6 +378,7 @@
   "pendingImport.stage.awaitingAccount": "Meshy 계정을 기다리는 중…",
   "pendingImport.imported": "“{asset}”을(를) {app}(으)로 가져왔습니다",
   "pendingImport.failed": "가져오기를 완료하지 못했습니다.",
+  "pendingImport.restartRequired": "{app}이(가) 열려 있지만 커넥터를 로드하지 않았습니다. 작업을 저장하고 {app}을(를) 다시 시작한 후 다시 가져오세요.",
   "pendingImport.checkScene": "애셋이 이미 {app}에 들어갔을 수 있습니다. 다시 가져오기 전에 장면을 확인하세요.",
   "pendingImport.importAgain": "{app}에 없나요? 다시 가져오기",
   "pendingImport.localConfirmHint": "meshy-dcc://import로 시작되었습니다. 확인하기 전에는 아무 작업도 실행되지 않습니다.",

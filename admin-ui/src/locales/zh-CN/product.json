@@ -378,6 +378,7 @@
   "pendingImport.stage.awaitingAccount": "正在等待 Meshy 账号…",
   "pendingImport.imported": "已将“{asset}”导入到 {app}",
   "pendingImport.failed": "导入未完成。",
+  "pendingImport.restartRequired": "{app} 已经打开，但还没加载连接器。请保存后重启 {app}，再导入一次。",
   "pendingImport.checkScene": "资产可能已经导入了 {app}。再次导入前请先检查场景。",
   "pendingImport.importAgain": "{app} 里没有？重新导入",
   "pendingImport.localConfirmHint": "由 meshy-dcc://import 触发。在你确认之前不会执行导入。",

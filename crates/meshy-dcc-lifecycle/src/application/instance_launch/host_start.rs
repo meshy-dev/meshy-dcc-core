@@ -7,13 +7,17 @@
 //! by this launch's operation ID or process ID: another instance of the same
 //! host that registers meanwhile is never taken for it.
 //!
+//! A host the user already opened is not started again: one that is still
+//! loading is waited for, and one without its connector has to be restarted.
+//!
 //! The DCC type matches however it is spelled (`substance3d-painter`,
 //! `substance3d_painter`): the plan, the lock and the started instance are
 //! all found by its normalized key.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use meshy_dcc_transport::discovery::types::ServiceEntry;
 use serde_json::{Value, json};
 
 use crate::application::local_control;
@@ -25,21 +29,32 @@ use crate::domain::start_instance::{
 };
 
 use super::plan::{StatePlan, normalized_dcc_key, state_plan};
+use super::running::{
+    HostProcesses, HostRunState, connects_when_opened_by_hand, open_hosts, run_state,
+};
 use super::{entry_metadata, spawn_host};
 
 /// A request to start the host of `dcc_type` without a project.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StartHostRequest {
     pub dcc_type: String,
     pub registry_dir: PathBuf,
     /// Start, registration and readiness together.
     pub timeout: Duration,
     pub interval: Duration,
+    /// When the host's connector was installed, if known.
+    pub installed_at: Option<SystemTime>,
+    /// Where to look for a copy the user already opened.
+    pub processes: HostProcesses,
 }
 
 /// Start the host of `request.dcc_type` and wait until the instance it
 /// started is ready. The report has `ok`, `blocking_state`, `message`, and on
 /// success `instance_id`; `pid` once a process was started.
+///
+/// With a copy of the host already open nothing is started: one that is
+/// still loading is waited for and its instance reported, and one that runs
+/// without its connector is `restart_required`.
 ///
 /// # Errors
 ///
@@ -74,58 +89,112 @@ pub async fn start_host(request: StartHostRequest) -> anyhow::Result<Value> {
         );
     };
     let _lock = lock?;
-    // Starting a host past the deadline would start one nobody waits for.
-    if started.elapsed() >= request.timeout {
-        return failure(
-            BlockingState::Timeout,
-            format!("the deadline passed before {dcc_type} could be started"),
-            json!({}),
-        );
-    }
-
     let plan = match host_plan(&request.registry_dir, &dcc_type) {
         Ok(plan) => plan,
         Err((blocking, message)) => return failure(blocking, message, json!({})),
     };
 
-    // The host is told the type as its install recorded it in the plan.
-    let plan_dcc = plan.dcc_type.trim().to_ascii_lowercase();
-    let child = match spawn_host(&plan, &plan_dcc, None, &operation_id, &request.registry_dir) {
-        Ok(child) => child,
-        Err(error) => {
-            return failure(
-                BlockingState::LaunchFailed,
-                format!("starting {dcc_type} failed: {error}"),
-                json!({}),
-            );
-        }
-    };
-    let pid = child.id();
-    drop(child);
-
     let interval = request.interval.max(Duration::from_millis(50));
     let key = normalized_dcc_key(&dcc_type);
-    let entry = loop {
-        let entries = local_instance::select_entries(&request.registry_dir, None, None)?;
-        if let Some(entry) = entries.into_iter().find(|entry| {
-            normalized_dcc_key(&entry.dcc_type) == key
-                && (entry_metadata(entry, OPERATION_METADATA_KEYS) == Some(operation_id.as_str())
-                    || entry.pid == Some(pid)
-                    || entry.host_pid == Some(pid))
-        }) {
-            break entry;
+    let registered = |is_host: &dyn Fn(&ServiceEntry) -> bool| {
+        local_instance::select_entries(&request.registry_dir, None, None).map(|entries| {
+            entries
+                .into_iter()
+                .find(|entry| normalized_dcc_key(&entry.dcc_type) == key && is_host(entry))
+        })
+    };
+
+    let opened = loop {
+        if !connects_when_opened_by_hand(&plan) {
+            break None;
+        }
+        let Some(processes) = request.processes.current().await else {
+            break None;
+        };
+        let open = open_hosts(&plan, &processes);
+        let state = run_state(&open, request.installed_at, SystemTime::now());
+        if state == HostRunState::NotRunning {
+            break None;
+        }
+        // One that registered has its connector, however long it runs.
+        let instance = registered(&|entry| {
+            open.iter()
+                .any(|host| entry.pid == Some(host.pid) || entry.host_pid == Some(host.pid))
+        })?;
+        if instance.is_some() {
+            break instance;
+        }
+        if state == HostRunState::RestartRequired {
+            return failure(
+                BlockingState::RestartRequired,
+                format!(
+                    "{} is already open but has not loaded its connector; \
+                     save your work and restart it",
+                    meshy_dcc_models::DccName::parse(&dcc_type).display_name()
+                ),
+                json!({}),
+            );
         }
         if started.elapsed() >= request.timeout {
             return failure(
                 BlockingState::Timeout,
                 format!(
-                    "{dcc_type} was started (pid {pid}) but did not register within {:?}",
+                    "{dcc_type} is open but did not register within {:?}",
                     request.timeout
                 ),
-                json!({ "pid": pid }),
+                json!({}),
             );
         }
         tokio::time::sleep(interval).await;
+    };
+
+    let (entry, pid) = if let Some(entry) = opened {
+        (entry, None)
+    } else {
+        // Starting a host past the deadline would start one nobody waits for.
+        if started.elapsed() >= request.timeout {
+            return failure(
+                BlockingState::Timeout,
+                format!("the deadline passed before {dcc_type} could be started"),
+                json!({}),
+            );
+        }
+        // The host is told the type as its install recorded it in the plan.
+        let plan_dcc = plan.dcc_type.trim().to_ascii_lowercase();
+        let child = match spawn_host(&plan, &plan_dcc, None, &operation_id, &request.registry_dir) {
+            Ok(child) => child,
+            Err(error) => {
+                return failure(
+                    BlockingState::LaunchFailed,
+                    format!("starting {dcc_type} failed: {error}"),
+                    json!({}),
+                );
+            }
+        };
+        let pid = child.id();
+        drop(child);
+        let entry = loop {
+            let entry = registered(&|entry| {
+                entry_metadata(entry, OPERATION_METADATA_KEYS) == Some(operation_id.as_str())
+                    || entry.pid == Some(pid)
+                    || entry.host_pid == Some(pid)
+            })?;
+            if let Some(entry) = entry {
+                break entry;
+            }
+            if started.elapsed() >= request.timeout {
+                return failure(
+                    BlockingState::Timeout,
+                    format!(
+                        "{dcc_type} was started (pid {pid}) but did not register within {:?}",
+                        request.timeout
+                    ),
+                    json!({ "pid": pid }),
+                );
+            }
+            tokio::time::sleep(interval).await;
+        };
+        (entry, Some(pid))
     };
     let instance_id = entry.instance_id.to_string();
 
@@ -171,7 +240,10 @@ pub fn can_start_host(registry_dir: &Path, transition: Option<&Path>, dcc_type: 
 
 /// The registry's launch plan for `dcc_type`, when it starts the host
 /// without a project.
-fn host_plan(registry_dir: &Path, dcc_type: &str) -> Result<LaunchPlan, (BlockingState, String)> {
+pub(super) fn host_plan(
+    registry_dir: &Path,
+    dcc_type: &str,
+) -> Result<LaunchPlan, (BlockingState, String)> {
     let transition = meshy_dcc_paths::transition_registry_dir(registry_dir);
     host_plan_in(registry_dir, transition.as_deref(), dcc_type)
 }

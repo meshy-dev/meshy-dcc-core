@@ -6,6 +6,7 @@ import {
   connectedInstances,
   connectorViews,
   guessHome,
+  importFailureText,
   importStageLabel,
   instanceTone,
   isNewer,
@@ -230,6 +231,16 @@ describe('importStageLabel', () => {
     expect(importStageLabel('awaiting_account', t)).toBe('<product.pendingImport.stage.awaitingAccount>');
     expect(importStageLabel('downloading', t)).toBe('downloading');
     expect(importStageLabel('importing', t)).toBe('importing');
+  });
+});
+
+describe('importFailureText', () => {
+  it('names the app to restart, and shows the message of other failures', () => {
+    const t = (key: string, vars?: Record<string, string>) => `<${key} ${vars?.app ?? ''}>`;
+    const text = (job: { code?: string; message?: string }) => importFailureText(job, '3dsmax', t);
+    expect(text({ code: 'host_restart_required', message: 'x' })).toBe('<product.pendingImport.restartRequired 3ds Max>');
+    expect(text({ code: 'launch_failed', message: 'x' })).toBe('x');
+    expect(text({})).toBe('<product.pendingImport.failed >');
   });
 });
 

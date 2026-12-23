@@ -11,6 +11,13 @@ one version line.
   first when none is connected or it has to be connected again. The app
   starts by itself once you have connected, and stays closed if you cancel.
 
+### Fixed
+
+- Sending a model no longer opens a second, empty copy of an app that was
+  already open when its connector was installed. The website and the Meshy
+  Library ask you to save and restart the app instead, and an app that is
+  still loading is waited for.
+
 ## 0.4.2 (unreleased)
 
 ### Added

@@ -51,6 +51,7 @@ pub use http::{
 };
 pub use installed::dcc_key;
 pub use jobs::AwaitingImport;
+pub use launch::HOST_RESTART_REQUIRED;
 #[cfg(test)]
 pub(crate) use service::SUBMIT_HOLD;
 pub use service::{

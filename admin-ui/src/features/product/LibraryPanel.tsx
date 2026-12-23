@@ -23,7 +23,7 @@ import {
   allowedResolvePolicies,
 } from './api';
 import { dccName } from './catalog';
-import { importStageLabel } from './model';
+import { importFailureText, importStageLabel } from './model';
 import { Command, DccLogo, ExternalLink, Icon, Tag, regionName, type T } from './ui';
 
 type SendState =
@@ -244,7 +244,7 @@ export function LibraryPanel(props: {
       }
       setItemState(item.id, {
         kind: 'error',
-        message: finalJob.message || t('product.pendingImport.failed'),
+        message: importFailureText(finalJob, activeTarget.dccType, t),
       });
     } catch (err) {
       setItemState(item.id, { kind: 'error', message: errorMessage(err) });
