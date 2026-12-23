@@ -1754,7 +1754,7 @@ button.pd-linkbtn {
 }
 
 .pd-library-head, .pd-library-account, .pd-library-signin,
-.pd-library-toolbar, .pd-library-search, .pd-library-target {
+.pd-library-toolbar, .pd-library-target {
   align-items: center;
   display: flex;
   gap: 8px;
@@ -1799,10 +1799,6 @@ button.pd-linkbtn {
   padding: 2px;
 }
 
-.pd-library-search .pd-input {
-  flex: 0 1 200px;
-}
-
 .pd-library-target {
   flex: 0 1 auto;
   margin-left: auto;
@@ -1822,15 +1818,12 @@ button.pd-linkbtn {
 @container (max-width: 859px) {
   .pd-library-toolbar {
     display: grid;
-    grid-template: 'kind search refresh' 'target target target' / auto 1fr auto;
+    grid-template: 'kind filter refresh' 'target target target' / auto 1fr auto;
   }
 
-  .pd-library-search {
-    grid-area: search;
-  }
-
-  .pd-library-search .pd-input {
-    flex: 1;
+  .pd-library-filter {
+    grid-area: filter;
+    justify-self: start;
   }
 
   .pd-library-target {
@@ -1851,7 +1844,15 @@ button.pd-linkbtn {
 
 @container (max-width: 519px) {
   .pd-library-toolbar {
-    grid-template: 'kind refresh' 'search search' 'target target' / 1fr auto;
+    grid-template: 'kind refresh' 'target target' / 1fr auto;
+  }
+
+  .pd-library-toolbar:has(> .pd-library-filter) {
+    grid-template: 'kind refresh' 'filter filter' 'target target' / 1fr auto;
+  }
+
+  .pd-library-filter {
+    justify-self: stretch;
   }
 
   .pd-library-toolbar .pd-segmented {

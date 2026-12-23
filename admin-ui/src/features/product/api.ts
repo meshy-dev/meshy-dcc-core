@@ -564,21 +564,27 @@ export function useCloudLogout() {
   });
 }
 
+/// The filters Meshy lists models by. It has no text search, and images take
+/// no filter.
+export const LIBRARY_FILTERS = ['all', 'untextured', 'textured', 'animation'] as const;
+export type LibraryFilter = (typeof LIBRARY_FILTERS)[number];
+
 export function useCloudLibraryQuery(
-  params: { kind: 'models' | 'images'; filter: string; page: number; pageSize?: number; generation?: number | null },
+  params: { kind: 'models' | 'images'; filter: LibraryFilter; page: number; pageSize?: number; generation?: number | null },
   enabled: boolean,
 ) {
   const client = useQueryClient();
+  const filter = params.kind === 'models' ? params.filter : 'all';
   return useQuery({
     // The sign-in generation is part of the key, so a new sign-in after a
     // refused renewal starts a fresh query instead of keeping its error.
-    queryKey: [...keys.cloudLibrary(params.kind, params.filter, params.page), params.generation ?? null],
+    queryKey: [...keys.cloudLibrary(params.kind, filter, params.page), params.generation ?? null],
     queryFn: async () => {
       const qs = new URLSearchParams();
       qs.set('kind', params.kind);
       qs.set('page', String(params.page));
       qs.set('page_size', String(params.pageSize ?? 20));
-      if (params.filter.trim()) qs.set('filter', params.filter.trim());
+      if (filter !== 'all') qs.set('filter', filter);
       try {
         return await apiJson<{ ok: boolean; data: unknown }>(`/cloud/library?${qs.toString()}`);
       } catch (err) {

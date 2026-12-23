@@ -63,6 +63,9 @@ one version line.
   looks for the gateway during the restart.
 - Another program that answers on the gateway port is no longer taken for
   Meshy DCC.
+- The Library page no longer shows an error when you filter it. Its text box,
+  which Meshy could not search with, is now a menu that shows all, untextured,
+  textured or animated models, and the list stays when a filter fails to load.
 
 ## 0.4.1 (2026-12-18)
 

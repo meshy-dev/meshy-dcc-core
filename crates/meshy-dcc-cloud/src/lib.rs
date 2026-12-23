@@ -82,6 +82,9 @@ pub enum CloudError {
     #[error("invalid URL '{url}': {reason}")]
     InvalidUrl { url: String, reason: String },
 
+    #[error("{0}")]
+    InvalidAssetFilter(String),
+
     #[error("URL host is not in the Meshy CDN allowlist: {0}")]
     DisallowedCdnUrl(String),
 

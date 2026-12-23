@@ -500,6 +500,20 @@ fn map_cloud_error(err: CloudError) -> Response {
         CloudError::InvalidRegion(_) | CloudError::InvalidUrl { .. } => {
             error_response(StatusCode::BAD_REQUEST, "invalid_request", err.to_string())
         }
+        CloudError::InvalidAssetFilter(_) => {
+            error_response(StatusCode::BAD_REQUEST, "invalid_filter", err.to_string())
+        }
+        // The tool's input schema refused the arguments: Hosted MCP's
+        // definition has moved on from this build, and the schema's own words
+        // tell the user nothing.
+        CloudError::McpRpc { ref message, .. } if message.starts_with("validating ") => {
+            tracing::warn!("Hosted MCP refused a request: {err}");
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                "cloud_request_refused",
+                "Meshy did not accept this request. Update Meshy DCC Core and try again.",
+            )
+        }
         CloudError::DisallowedCdnUrl(_) => {
             error_response(StatusCode::BAD_GATEWAY, "disallowed_url", err.to_string())
         }

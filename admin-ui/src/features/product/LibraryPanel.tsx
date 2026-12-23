@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 import type { Panel } from '../../admin-types';
 import {
@@ -6,6 +6,7 @@ import {
   errorCode,
   errorMessage,
   extractLibraryItems,
+  LIBRARY_FILTERS,
   pollImportJobUntilSettled,
   resolveCloudDownload,
   resolveImportJob,
@@ -17,6 +18,7 @@ import {
   useImportTargets,
   type CloudLibraryItem,
   type CloudRegion,
+  type LibraryFilter,
   type ImportCandidateInstance,
   type ImportTarget,
   type ResolvePolicy,
@@ -105,8 +107,7 @@ export function LibraryPanel(props: {
   const [loginRegion, setLoginRegion] = useState<CloudRegion>('global');
   const [pendingAuthorizeUrl, setPendingAuthorizeUrl] = useState<string | null>(null);
   const [kind, setKind] = useState<'models' | 'images'>('models');
-  const [filterInput, setFilterInput] = useState('');
-  const [filterQuery, setFilterQuery] = useState('');
+  const [filter, setFilter] = useState<LibraryFilter>('all');
   const [page, setPage] = useState(1);
   const [selectedTargetKey, setSelectedTargetKey] = useState('');
   const [conflictPolicy, setConflictPolicy] = useState<'ask' | 'close_and_new' | 'import_resource'>('ask');
@@ -119,9 +120,18 @@ export function LibraryPanel(props: {
 
   const sessionUsable = cloudEnabled && cloudSessionUsable(authQuery.data);
   const libraryQuery = useCloudLibraryQuery(
-    { kind, filter: filterQuery, page, pageSize: 20, generation: authQuery.data?.generation },
+    { kind, filter, page, pageSize: 20, generation: authQuery.data?.generation },
     local && cloudQueriesEnabled && sessionUsable,
   );
+  // A filter or page still loading, or one that failed, leaves the last list
+  // of the same kind and sign-in in place.
+  const listScope = `${kind}:${authQuery.data?.generation ?? ''}`;
+  const lastList = useRef<{ scope: string; data: unknown } | null>(null);
+  useEffect(() => {
+    if (libraryQuery.data) lastList.current = { scope: listScope, data: libraryQuery.data.data };
+  }, [libraryQuery.data, listScope]);
+  const listData = libraryQuery.data?.data
+    ?? (lastList.current?.scope === listScope ? lastList.current.data : undefined);
   // The gateway renews an expired session on the library call; only a
   // renewal it could not make sends the user back to sign-in.
   const signedIn = sessionUsable && errorCode(libraryQuery.error) !== 'not_signed_in';
@@ -146,7 +156,7 @@ export function LibraryPanel(props: {
   }, [targetOptions, selectedTargetKey]);
 
   const activeTarget = targetOptions.find((opt) => opt.key === selectedTargetKey) ?? targetOptions[0];
-  const items = useMemo(() => extractLibraryItems(libraryQuery.data?.data), [libraryQuery.data?.data]);
+  const items = useMemo(() => extractLibraryItems(listData), [listData]);
 
   function setItemState(taskId: string, next: SendState) {
     setSendStates((prev) => ({ ...prev, [taskId]: next }));
@@ -378,26 +388,21 @@ export function LibraryPanel(props: {
                   </button>
                 </div>
 
-                <form
-                  className="pd-library-search"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    setFilterQuery(filterInput.trim());
-                    setPage(1);
-                  }}
-                >
-                  <input
-                    type="search"
-                    className="pd-input"
-                    aria-label={t('product.library.searchPlaceholder')}
-                    placeholder={t('product.library.searchPlaceholder')}
-                    value={filterInput}
-                    onChange={(e) => setFilterInput(e.target.value)}
-                  />
-                  <button type="submit" className="pd-btn secondary">
-                    {t('product.library.filter')}
-                  </button>
-                </form>
+                {kind === 'models' ? (
+                  <select
+                    className="pd-select pd-library-filter"
+                    aria-label={t('product.library.filter')}
+                    value={filter}
+                    onChange={(e) => {
+                      setFilter(e.target.value as LibraryFilter);
+                      setPage(1);
+                    }}
+                  >
+                    {LIBRARY_FILTERS.map((value) => (
+                      <option key={value} value={value}>{t(`product.library.filter.${value}`)}</option>
+                    ))}
+                  </select>
+                ) : null}
 
                 {targetOptions.length > 0 ? (
                   <div className="pd-library-target">
@@ -463,14 +468,20 @@ export function LibraryPanel(props: {
                 <div className="pd-card round" style={{ padding: 16 }}>
                   <p className="pd-error">
                     {t('product.library.loadFailed', { reason: errorMessage(libraryQuery.error) })}
+                    {items.length > 0 ? ` ${t('product.library.keptList')}` : null}
                   </p>
                 </div>
-              ) : libraryQuery.isLoading ? (
-                <p className="pd-note">{t('product.library.loading')}</p>
+              ) : null}
+              {listData === undefined ? (
+                libraryQuery.isError ? null : <p className="pd-note">{t('product.library.loading')}</p>
               ) : items.length === 0 ? (
-                <div className="pd-card round" style={{ padding: 24, textAlign: 'center' }}>
-                  <p className="pd-note">{t('product.library.empty')}</p>
-                </div>
+                libraryQuery.isError ? null : (
+                  <div className="pd-card round" style={{ padding: 24, textAlign: 'center' }}>
+                    <p className="pd-note">
+                      {t(kind === 'models' && filter !== 'all' ? 'product.library.empty' : 'product.library.emptyAll')}
+                    </p>
+                  </div>
+                )
               ) : (
                 <>
                   <div className="pd-library-grid">

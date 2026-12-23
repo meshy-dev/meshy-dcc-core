@@ -11,6 +11,10 @@ use crate::CloudError;
 use crate::oauth::{AuthManager, redirect_refused};
 use crate::token_store::CredentialSource;
 
+/// The values Hosted MCP `list_tasks` takes as `filter`. They group models;
+/// pictures take only `all`, and there is no text search.
+const ASSET_FILTERS: [&str; 4] = ["all", "untextured", "textured", "animation"];
+
 /// Result of Hosted MCP `download_model`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadModelResult {
@@ -52,6 +56,8 @@ impl HostedMcpClient {
     }
 
     /// List tasks on the user's Meshy account via Hosted MCP `list_tasks`.
+    /// A `filter` the tool would refuse fails here with
+    /// [`CloudError::InvalidAssetFilter`], before any request.
     pub async fn list_tasks(
         &self,
         kind: Option<&str>,
@@ -64,6 +70,17 @@ impl HostedMcpClient {
             args.insert("kind".to_string(), Value::String(kind.to_string()));
         }
         if let Some(filter) = filter.filter(|v| !v.trim().is_empty()) {
+            if !ASSET_FILTERS.contains(&filter) {
+                return Err(CloudError::InvalidAssetFilter(format!(
+                    "unknown filter '{filter}'; use one of: {}",
+                    ASSET_FILTERS.join(", ")
+                )));
+            }
+            if kind == Some("images") && filter != "all" {
+                return Err(CloudError::InvalidAssetFilter(format!(
+                    "only models can be filtered by '{filter}', not images"
+                )));
+            }
             args.insert("filter".to_string(), Value::String(filter.to_string()));
         }
         if let Some(page) = page {

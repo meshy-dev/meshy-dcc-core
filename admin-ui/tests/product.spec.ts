@@ -2172,12 +2172,34 @@ function importTarget(dcc: string, id: string, name: string, extra: Record<strin
   };
 }
 
+const FILTERS = ['all', 'untextured', 'textured', 'animation'];
+const LIBRARY = {
+  models: LIBRARY_ITEMS.map((item, i) => ({ ...item, group: ['textured', 'untextured', 'textured', 'animation'][i] })),
+  images: [{ id: 'picture-0', name: 'Harbor sketch', status: 'SUCCEEDED', group: 'picture' }],
+};
+
+/// The library as Meshy's `list_tasks` definition has it: a value outside an
+/// enum is refused, and pictures take no filter.
+function answerLibrary(route: Route) {
+  const query = new URL(route.request().url()).searchParams;
+  const kind = query.get('kind') || 'models';
+  const filter = query.get('filter') || 'all';
+  const refuse = (property: string, value: string, allowed: string[]) => route.fulfill({ status: 400, json: {
+    ok: false, error: 'cloud_mcp_error', message: `validating /properties/${property}: enum: ${value} does not equal any of: [${allowed.join(' ')}]`,
+  } });
+  if (kind !== 'models' && kind !== 'images') return refuse('kind', kind, ['models', 'images']);
+  if (!FILTERS.includes(filter)) return refuse('filter', filter, FILTERS);
+  if (kind === 'images' && filter !== 'all') return refuse('filter', filter, ['all']);
+  const tasks = LIBRARY[kind].filter(({ group }) => filter === 'all' || filter === group);
+  const [page, size] = [Number(query.get('page') ?? 1), Number(query.get('page_size') ?? 10)];
+  return route.fulfill({ json: { ok: true, data: { tasks: tasks.slice((page - 1) * size, page * size), total: tasks.length, page, page_size: size } } });
+}
+
 async function mockLibrary(page: Page, options: { signedIn?: boolean; targets?: unknown[]; library?: (route: Route) => unknown } = {}) {
   await page.route('**/admin/api/cloud/auth/status', route => route.fulfill({ json: options.signedIn === false
     ? { ok: true, signed_in: false, source: 'none', expired: false, has_refresh_token: false }
     : { ok: true, signed_in: true, source: 'o_auth_store', region: 'global', expired: false, has_refresh_token: true, generation: 1 } }));
-  await page.route('**/admin/api/cloud/library?**', options.library
-    ?? (route => route.fulfill({ json: { ok: true, data: { items: LIBRARY_ITEMS } } })));
+  await page.route('**/admin/api/cloud/library?**', options.library ?? answerLibrary);
   await page.route('**/admin/api/imports/targets', route => route.fulfill({ json: {
     protocol_version: 2, instances: options.targets ?? [importTarget('unity', '1a2b3c4d', 'Unity')], installed_dccs: [], install_commands: [],
   } }));
@@ -2235,7 +2257,7 @@ test.describe('the library toolbar', () => {
     expect(layout.problems).toEqual([]);
     expect(layout.rows).toHaveLength(1);
     const heights = await toolbar.locator('.pd-segmented, input, select, .pd-btn').evaluateAll((els) => els.map((el) => el.getBoundingClientRect().height));
-    expect(heights).toEqual([32, 32, 32, 32, 32]);
+    expect(heights).toEqual([32, 32, 32, 32]);
     expect(await firstCardTop(page)).toBeLessThanOrEqual(160);
   });
 
@@ -2244,21 +2266,92 @@ test.describe('the library toolbar', () => {
     await open(page, 'library');
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(page.getByText('Crate')).toBeVisible();
-    const box = async (name: string, role: 'button' | 'searchbox' | 'combobox') => (await page.getByRole(role, { name }).boundingBox())!;
+    const box = async (name: string, role: 'button' | 'combobox') => (await page.getByRole(role, { name }).boundingBox())!;
     const middle = (b: { y: number; height: number }) => Math.round(b.y + b.height / 2);
-    const [images, refresh, search, filter, target] = [
-      await box('Images', 'button'), await box('Refresh', 'button'), await box('Name or prompt', 'searchbox'),
-      await box('Filter', 'button'), await box('Target DCC', 'combobox'),
+    const [images, refresh, filter, target] = [
+      await box('Images', 'button'), await box('Refresh', 'button'), await box('Filter', 'combobox'), await box('Target DCC', 'combobox'),
     ];
     expect(middle(images)).toBe(middle(refresh));
-    expect(middle(search)).toBe(middle(filter));
-    expect(middle(search)).toBeGreaterThan(middle(refresh));
-    expect(middle(target)).toBeGreaterThan(middle(search));
-    expect(search.x).toBeCloseTo(16, 0);
-    expect(filter.x - (search.x + search.width)).toBeLessThanOrEqual(12);
+    expect(middle(filter)).toBeGreaterThan(middle(refresh));
+    expect(middle(target)).toBeGreaterThan(middle(filter));
+    expect(filter.x).toBeCloseTo(16, 0);
     for (const b of [refresh, filter, target]) expect(b.x + b.width).toBeCloseTo(374, 0);
     expect((await controlLayout(page, '.pd-library-toolbar')).problems).toEqual([]);
-    expect(await firstCardTop(page)).toBeLessThanOrEqual(300);
+    const withFilter = await firstCardTop(page);
+    expect(withFilter).toBeLessThanOrEqual(300);
+    // Pictures have no filter, and its row goes with it.
+    await page.getByRole('button', { name: 'Images' }).click();
+    await expect(page.getByText('Harbor sketch')).toBeVisible();
+    expect(await firstCardTop(page)).toBeCloseTo(withFilter - filter.height - 8, 0);
+  });
+
+  test('filters models the way Meshy does and offers no filter for images', async ({ page }) => {
+    const asked: Array<string | null> = [];
+    await mockLibrary(page, { library: (route) => {
+      asked.push(new URL(route.request().url()).searchParams.get('filter'));
+      return answerLibrary(route);
+    } });
+    await open(page, 'library');
+    const names = page.locator('.pd-library-card-title');
+    const filter = page.getByRole('combobox', { name: 'Filter' });
+    await expect(names).toHaveText(['Crate', 'Lighthouse', 'Workbench', 'Cedar']);
+    await expect(page.getByRole('searchbox')).toHaveCount(0);
+    await expect(filter.locator('option')).toHaveText(['All', 'Untextured', 'Textured', 'Animation']);
+    for (const [label, expected] of [
+      ['Untextured', ['Lighthouse']], ['Textured', ['Crate', 'Workbench']], ['Animation', ['Cedar']],
+      ['All', ['Crate', 'Lighthouse', 'Workbench', 'Cedar']],
+    ] as const) {
+      await filter.selectOption({ label });
+      await expect(names).toHaveText([...expected]);
+      await expect(page.locator('.pd-error')).toHaveCount(0);
+    }
+    await filter.selectOption({ label: 'Animation' });
+    await expect(names).toHaveText(['Cedar']);
+    await page.getByRole('button', { name: 'Images' }).click();
+    await expect(names).toHaveText(['Harbor sketch']);
+    await expect(filter).toHaveCount(0);
+    await page.getByRole('button', { name: 'Models' }).click();
+    await expect(filter).toHaveValue('animation');
+    await expect(names).toHaveText(['Cedar']);
+    expect(new Set(asked)).toEqual(new Set([null, 'untextured', 'textured', 'animation']));
+  });
+
+  test('a new filter starts at page one, and a failed one keeps the list', async ({ page }) => {
+    const many = Array.from({ length: 21 }, (_, i) => ({ id: `many-${i}`, name: `Model ${i + 1}`, status: 'SUCCEEDED', formats: ['glb'] }));
+    let failing = false;
+    await mockLibrary(page, { library: (route) => {
+      const query = new URL(route.request().url()).searchParams;
+      if (failing) return route.fulfill({ status: 502, json: { ok: false, error: 'cloud_mcp_error', message: 'Meshy did not answer.' } });
+      if (query.get('kind') === 'images' || query.get('filter')) return answerLibrary(route);
+      const start = (Number(query.get('page')) - 1) * 20;
+      return route.fulfill({ json: { ok: true, data: { tasks: many.slice(start, start + 20), total: 21 } } });
+    } });
+    await open(page, 'library');
+    const names = page.locator('.pd-library-card-title');
+    const filter = page.getByRole('combobox', { name: 'Filter' });
+    await expect(names).toHaveCount(20);
+    await page.getByRole('button', { name: 'Next' }).click();
+    await expect(names).toHaveText(['Model 21']);
+    await filter.selectOption({ label: 'Textured' });
+    await expect(names).toHaveText(['Crate', 'Workbench']);
+    await expect(page.getByText('Page 1', { exact: true })).toBeVisible();
+
+    failing = true;
+    await filter.selectOption({ label: 'Untextured' });
+    await expect(page.locator('.pd-error')).toContainText('Meshy did not answer.');
+    await expect(page.locator('.pd-error')).toContainText('Still showing the previous list.');
+    await expect(names).toHaveText(['Crate', 'Workbench']);
+    // Models never stand in for images that did not load.
+    await page.getByRole('button', { name: 'Images' }).click();
+    await expect(page.locator('.pd-error')).toContainText('Meshy did not answer.');
+    await expect(page.locator('.pd-error')).not.toContainText('previous list');
+    await expect(names).toHaveCount(0);
+
+    failing = false;
+    await page.getByRole('button', { name: 'Models' }).click();
+    await page.getByRole('button', { name: 'Refresh' }).click();
+    await expect(names).toHaveText(['Lighthouse']);
+    await expect(page.locator('.pd-error')).toHaveCount(0);
   });
 
   for (const locale of SUPPORTED_LOCALES) {
@@ -2276,7 +2369,7 @@ test.describe('the library toolbar', () => {
         targets = state === 'no-target' ? [] : LONG_TARGETS;
         await open(page, 'library', { locale });
         await expect(page.locator('.pd-library-toolbar')).toBeVisible();
-        await expect(page.locator('.pd-library-toolbar select')).toHaveCount(targets.length ? 2 : 0);
+        await expect(page.locator('.pd-library-toolbar select')).toHaveCount(targets.length ? 3 : 1);
         if (state === 'items') await expect(page.locator('.pd-library-card')).toHaveCount(4);
         if (state === 'failed') await expect(page.locator('.pd-error')).toBeVisible();
         for (const width of [1280, 1024, 800, 600, 390, 320]) {
