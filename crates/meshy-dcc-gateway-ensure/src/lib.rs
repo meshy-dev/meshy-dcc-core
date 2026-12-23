@@ -266,11 +266,57 @@ pub fn gateway_health_url(host: &str, port: u16) -> String {
 pub struct LaunchLock {
     _file: File,
     path: PathBuf,
+    /// Keeps the lock of a restart from looking stale while it is held.
+    refresh: Option<tokio::task::AbortHandle>,
 }
 
 impl Drop for LaunchLock {
     fn drop(&mut self) {
+        if let Some(refresh) = &self.refresh {
+            refresh.abort();
+        }
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// The launch lock of `registry_dir` for a restart. Hold it from before the
+/// old gateway stops until the new one answers: any command or connector that
+/// finds no gateway starts one, without the options of the old gateway.
+/// Waits for a launch that is under way; a lock left by a crash goes stale,
+/// this one does not while it is held.
+pub async fn lock_launches_for_restart(registry_dir: &Path) -> anyhow::Result<LaunchLock> {
+    std::fs::create_dir_all(registry_dir)
+        .with_context(|| format!("creating registry dir {}", registry_dir.display()))?;
+    let path = registry_dir.join("gateway-launch.lock");
+    let stale_after = gateway_launch_lock_stale_after();
+    let deadline = Instant::now() + stale_after + Duration::from_secs(5);
+    loop {
+        match acquire_launch_lock(&path) {
+            Ok(mut lock) => {
+                let file = lock._file.try_clone().context("sharing the launch lock")?;
+                let refresh = async move {
+                    loop {
+                        tokio::time::sleep(stale_after / 4).await;
+                        let _ = file.set_modified(SystemTime::now());
+                    }
+                };
+                lock.refresh = Some(tokio::spawn(refresh).abort_handle());
+                return Ok(lock);
+            }
+            Err(err)
+                if err.kind() == std::io::ErrorKind::AlreadyExists && Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "the gateway was not restarted: taking the launch lock {}",
+                        path.display()
+                    )
+                });
+            }
+        }
     }
 }
 
@@ -306,6 +352,7 @@ pub fn create_launch_lock(path: &Path) -> std::io::Result<LaunchLock> {
         .map(|file| LaunchLock {
             _file: file,
             path: path.to_path_buf(),
+            refresh: None,
         })
 }
 
@@ -1149,6 +1196,19 @@ mod tests {
             drop(lock);
         }
         // After drop, lock file should be removed.
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn the_lock_of_a_restart_does_not_go_stale_while_held() {
+        let _env = EnvVarGuard::set(ENV_GATEWAY_LAUNCH_LOCK_STALE_SECS, Some("1"));
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("gateway-launch.lock");
+        let lock = lock_launches_for_restart(tmp.path()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let err = acquire_launch_lock(&path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        drop(lock);
         assert!(!path.exists());
     }
 

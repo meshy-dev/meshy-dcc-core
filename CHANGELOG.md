@@ -40,7 +40,8 @@ one version line.
 - On macOS the background service keeps running under launchd after an update
   or `meshy-dcc gateway restart`, so it starts again after a crash.
 - Restarting the gateway keeps options that were turned on or off explicitly,
-  such as `MESHY_DCC_NO_ADMIN=1`.
+  such as `MESHY_DCC_NO_ADMIN=1`, also when another command or a connector
+  looks for the gateway during the restart.
 - On Linux, `meshy-dcc update apply` runs the new version right away and restarts
   the gateway onto it. Updates are staged in `~/.local/share/meshy-dcc`, and
   Meshy DCC works on systems without a `kill` program.

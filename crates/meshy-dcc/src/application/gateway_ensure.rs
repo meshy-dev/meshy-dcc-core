@@ -76,6 +76,15 @@ impl EnsureGatewayArgs {
 
 /// Ensure the gateway is reachable at `host:port`, launching it once if needed.
 pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<EnsureResult> {
+    ensure_gateway_running_with_lock(args, None).await
+}
+
+/// As [`ensure_gateway_running`], for a restart that holds the launch lock of
+/// `args.registry_dir` already.
+pub(crate) async fn ensure_gateway_running_with_lock(
+    args: &EnsureGatewayArgs,
+    held: Option<ensure::LaunchLock>,
+) -> anyhow::Result<EnsureResult> {
     if args.port == 0 {
         anyhow::bail!("gateway port must be non-zero");
     }
@@ -102,7 +111,7 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
         .with_context(|| format!("creating registry dir {}", args.registry_dir.display()))?;
     let lock_path = args.registry_dir.join("gateway-launch.lock");
     let started = Instant::now();
-    match ensure::acquire_launch_lock(&lock_path) {
+    match held.map_or_else(|| ensure::acquire_launch_lock(&lock_path), Ok) {
         Ok(_lock) => {
             let mut launch_flags = args.launch_flags.clone();
             // Double-check after acquiring the lock (race protection).
