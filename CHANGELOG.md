@@ -5,8 +5,27 @@ one version line.
 
 ## Unreleased
 
+### Changed
+
+- Sending a model to an app that is not running asks for your Meshy account
+  first when none is connected or it has to be connected again. The app
+  starts by itself once you have connected, and stays closed if you cancel.
+
+## 0.4.2 (unreleased)
+
 ### Added
 
+- Installing a Unity, Godot or Unreal Engine connector lists your recent
+  projects, so you can install or update it with one click. You can still
+  enter a folder yourself.
+- On macOS and Windows, the Connectors page can pick a project folder or an
+  app in the system dialog, and remembers the last folder for each connector.
+- The Connectors page shows which projects have a connector and at which
+  version, and offers the apps it finds on this computer. A failed install
+  says what to do next and has error details you can copy.
+- When an import from the Meshy website fails, the website now receives the
+  reason as a fixed code, with the app and connector versions. The code carries
+  no connector messages, file names or paths.
 - `meshy-dcc://open?quiet=1` starts the background service without opening
   the management page.
 - `meshy-dcc doctor` names the program that holds the gateway port when it is
@@ -16,15 +35,26 @@ one version line.
   release:
   `https://cdn.meshy.ai/meshy-dcc-core/meshy-dcc-installer-windows-x64.exe`.
   In mainland China, use `cdn.meshy.cn` in place of `cdn.meshy.ai`.
+- Anonymous usage statistics now count website imports and connector
+  installs, and report the first start on its own. They still hold no paths,
+  scene names or prompts, and the same settings turn them off.
 
 ### Changed
 
-- With the background service installed, the gateway stays on no matter what
-  started it: `meshy-dcc ui`, a link or a connector. Without the service it
-  still stops when idle.
-- Sending a model to an app that is not running asks for your Meshy account
-  first when none is connected or it has to be connected again. The app
-  starts by itself once you have connected, and stays closed if you cancel.
+- The Connectors page lists installed, available and upcoming connectors
+  separately, searches all of them and shows the app versions each supports.
+  It also says when a connector needs another system, such as 3ds Max on a
+  Mac, or a newer Meshy DCC Core.
+- Install progress and results stay when you switch pages. While Meshy DCC
+  Core does not answer, connector installs are paused with a note on how to
+  start it.
+- The management page has refreshed navigation and controls, and the Library
+  shows models closer to the top. Its fonts are built in, so it no longer
+  loads fonts from the internet.
+- With the background service installed, the gateway stays on when
+  `meshy-dcc ui`, a link or a connector built on 0.4.2 or later started it;
+  update your connectors to get this. Without the service it still stops
+  when idle.
 - Imports from the Meshy website use the same connector catalog as the
   management page, so a connector that no longer needs a project folder is
   recognized without updating Meshy DCC.
