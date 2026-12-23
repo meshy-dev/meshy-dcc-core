@@ -82,18 +82,7 @@ systemctl --version | head -1
 cli=~/.local/bin/meshy-dcc
 "$cli" service status
 "$cli" --output json service status | grep '"state": *"running"'
-# temporary: what systemd 239 prints
-systemctl --user set-environment 'PROBE=a b "c" $d \e' "QUOTE=it's" 'UNICODE=美术 x'
-systemctl --user show-environment | cat -A
-mkdir -p ~/.config/systemd/user/meshy-dcc-gateway.service.d
-printf '[Service]\nEnvironment=A=1 "B=x y" "C=it'"'"'s" "D=q\\"q" "E=美术"\n' > ~/.config/systemd/user/meshy-dcc-gateway.service.d/x.conf
-systemctl --user daemon-reload
-systemctl --user show --property=LoadState,ActiveState,UnitFileState,FragmentPath,MainPID,Environment meshy-dcc-gateway.service | cat -A
-rm -r ~/.config/systemd/user/meshy-dcc-gateway.service.d
-systemctl --user unset-environment PROBE QUOTE UNICODE
-systemctl --user daemon-reload
 "$cli" service uninstall
-systemctl --user show --property=LoadState,ActiveState,UnitFileState,FragmentPath,MainPID,Environment meshy-dcc-gateway.service | cat -A
 "$PYTHON" /repo/scripts/ci/check_linux_service.py ~/meshy-dcc --service-only
 SH
 
@@ -110,7 +99,7 @@ check_ubuntu() {
 check_rocky() {
     docker run --detach --name "$rocky" --privileged --tmpfs /run --tmpfs /tmp "${mounts[@]}" \
         rockylinux/rockylinux:8 /usr/sbin/init
-    docker exec "$rocky" sh -c 'dnf install -qy python39 sudo glib2 desktop-file-utils systemd-pam &&
+    docker exec "$rocky" sh -c 'dnf install -qy python39 sudo glib2 desktop-file-utils iproute systemd-pam &&
         useradd --create-home --shell /bin/bash artist &&
         echo "artist ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/artist &&
         systemctl unmask systemd-logind && systemctl start systemd-logind &&
