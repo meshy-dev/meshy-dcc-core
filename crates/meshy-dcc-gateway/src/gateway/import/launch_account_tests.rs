@@ -241,6 +241,35 @@ async fn an_application_opened_during_the_wait_is_not_started_again() {
     assert!(redeemer.redeems().is_empty());
 }
 
+/// The application the user opened is still starting when the account is
+/// connected: the job waits for that one instead of starting another.
+#[tokio::test]
+async fn an_application_still_starting_after_the_wait_is_waited_for() {
+    let (l, redeemer) = launch_signed(SignIn::SignedOut).await;
+    let job_id = l.send_ticket(1).await;
+    l.in_stage(&job_id, "awaiting_account").await;
+    let opened = l.open_blender();
+    let registry = &l.host.gs.registry;
+    let ready = registry.list_all().pop().unwrap();
+    // A connector registers without a port until it can take calls.
+    let mut booting = ready.clone();
+    booting.status = ServiceStatus::Booting;
+    booting.port = 0;
+    booting.metadata.remove("mcp_url");
+    registry.register(booting).unwrap();
+    redeemer.set_sign_in(signed_in("new"));
+    l.in_stage(&job_id, "launching_host").await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(l.starts(), 0, "a second Blender was started");
+    assert!(redeemer.redeems().is_empty());
+
+    registry.register(ready).unwrap();
+    let job = settle(&l.app, &job_id).await;
+    assert_eq!(job["status"], "ok", "{job}");
+    assert_eq!(job["instance_id"], opened.as_str());
+    assert_eq!(l.starts(), 0);
+}
+
 /// Two models waiting for the same account start the host once: the second
 /// joins the start under way, or finds the host the first one started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

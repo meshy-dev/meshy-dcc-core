@@ -1337,7 +1337,7 @@ impl JobContext {
                     // The start joined at admission may be long over.
                     launch = ctx.launches.join(&request.dcc_type);
                     match ctx.opened_meanwhile(&request).await {
-                        Ok(instance_id) => opened = instance_id,
+                        Ok(instance) => opened = instance,
                         Err(failure) => {
                             ctx.jobs.fail(&id, failure.at("launching_host"));
                             return;
@@ -1359,9 +1359,9 @@ impl JobContext {
             if !going {
                 return;
             }
-            if let Some(instance_id) = opened {
+            if let Some((instance_id, live)) = opened {
                 if let Some(target) = ctx
-                    .await_declaration(&id, &request, &instance_id, true)
+                    .await_declaration(&id, &request, &instance_id, live)
                     .await
                 {
                     ctx.download_and_import(&id, request, target, account).await;
@@ -1482,28 +1482,36 @@ impl JobContext {
         }
     }
 
-    /// The live instance of `request`'s host, picked as a new request would
-    /// be: `None` when there is none, and a failure when there are several.
+    /// The instance of `request`'s host that is open by now, and whether it
+    /// is live already: one that is still starting counts when none is live.
+    /// `None` when there is none, and a failure when there are several.
     async fn opened_meanwhile(
         &self,
         request: &ValidatedImportRequest,
-    ) -> Result<Option<String>, JobFailure> {
+    ) -> Result<Option<(String, bool)>, JobFailure> {
         let wanted = dcc_key(&request.dcc_type);
-        let live = self.host.live_instances().await;
-        let mut matching = live
-            .iter()
-            .filter(|entry| dcc_key(&entry.dcc_type) == wanted);
-        let first = matching.next();
-        if matching.next().is_some() {
-            return Err(JobFailure::new(
-                "ambiguous_instance",
-                format!(
-                    "several {} instances are open; send the model again and pick one",
-                    request.dcc_type
-                ),
-            ));
+        for live in [true, false] {
+            let mut open = if live {
+                self.host.live_instances().await
+            } else {
+                self.host.booting_instances().await
+            };
+            open.retain(|entry| dcc_key(&entry.dcc_type) == wanted);
+            match open.as_slice() {
+                [] => {}
+                [entry] => return Ok(Some((entry.instance_id.to_string(), live))),
+                _ => {
+                    return Err(JobFailure::new(
+                        "ambiguous_instance",
+                        format!(
+                            "several {} instances are open; send the model again and pick one",
+                            request.dcc_type
+                        ),
+                    ));
+                }
+            }
         }
-        Ok(first.map(|entry| entry.instance_id.to_string()))
+        Ok(None)
     }
 
     /// Wait (in the `launching_host` stage) until the instance `instance_id`

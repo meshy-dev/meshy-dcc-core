@@ -2240,6 +2240,9 @@ impl ImportHost for LaunchHost {
     async fn live_instances(&self) -> Vec<ServiceEntry> {
         self.gateway.live_instances().await
     }
+    async fn booting_instances(&self) -> Vec<ServiceEntry> {
+        self.gateway.booting_instances().await
+    }
     fn instance_status(&self, entry: &ServiceEntry) -> String {
         self.gateway.instance_status(entry)
     }
