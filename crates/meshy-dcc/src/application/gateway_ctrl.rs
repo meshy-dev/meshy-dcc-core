@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::Context;
 use meshy_dcc_gateway_ensure::launch_flags::{LAUNCH_FLAGS_METADATA, LaunchFlags};
 use meshy_dcc_gateway_ensure::registered_service::registered_service;
+use meshy_dcc_gateway_ensure::{LaunchLock, lock_launches_for_restart};
 use meshy_dcc_lifecycle::application::local_instance::transition_snapshot;
 use meshy_dcc_transport::discovery::file_registry::{FileRegistry, RegistrySnapshot};
 use meshy_dcc_transport::discovery::types::{GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry};
@@ -95,6 +96,13 @@ pub enum GatewayDaemonRequest {
 
 /// Start the gateway (ensure it's running; alias for `ensure`).
 pub async fn gateway_start(args: &GatewayCtrlArgs) -> anyhow::Result<gateway_ensure::EnsureResult> {
+    gateway_start_with_lock(args, None).await
+}
+
+async fn gateway_start_with_lock(
+    args: &GatewayCtrlArgs,
+    held: Option<LaunchLock>,
+) -> anyhow::Result<gateway_ensure::EnsureResult> {
     let start = args.start_opts.as_ref().context("start options required")?;
     let ensure_args = gateway_ensure::EnsureGatewayArgs {
         host: args.host.clone(),
@@ -110,7 +118,7 @@ pub async fn gateway_start(args: &GatewayCtrlArgs) -> anyhow::Result<gateway_ens
         launch_flags: start.launch_flags.clone(),
         pidfile: Some(args.pidfile.clone()),
     };
-    gateway_ensure::ensure_gateway_running(&ensure_args).await
+    gateway_ensure::ensure_gateway_running_with_lock(&ensure_args, held).await
 }
 
 /// Stop the gateway by sending a termination signal to the PID recorded
@@ -409,6 +417,7 @@ pub async fn run_gateway_daemon(request: GatewayDaemonRequest) -> anyhow::Result
                 crate::application::gateway_discovery::resolve_gateway_bin(configured_bin).await?;
             #[cfg(not(feature = "gateway"))]
             verify_gateway_mode(&resolved_bin).await?;
+            let lock = lock_launches_for_restart(&args.registry_dir).await?;
             // Read while the old gateway still has its registry row.
             let running_pid = resolve_gateway_pid(&args, true);
             let launch_flags = running_pid
@@ -426,7 +435,8 @@ pub async fn run_gateway_daemon(request: GatewayDaemonRequest) -> anyhow::Result
                 service.stop_standby(pid);
             }
             let stopped = gateway_stop(&args, stop_timeout_secs).await?;
-            let started = gateway_start(&args).await?;
+            lock.refresh();
+            let started = gateway_start_with_lock(&args, Some(lock)).await?;
             Ok(serde_json::json!({
                 "restarted": true,
                 "stopped": stopped,

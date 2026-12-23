@@ -272,6 +272,42 @@ impl Drop for LaunchLock {
     }
 }
 
+impl LaunchLock {
+    /// Start the lock's age over, so a long hold does not make it look stale.
+    pub fn refresh(&self) {
+        let _ = self._file.set_modified(SystemTime::now());
+    }
+}
+
+/// The launch lock of `registry_dir` for a restart. Hold it from before the
+/// old gateway stops until the new one answers: any command or connector that
+/// finds no gateway starts one, without the options of the old gateway.
+/// Waits for a launch that is under way; a lock left by a crash goes stale.
+pub async fn lock_launches_for_restart(registry_dir: &Path) -> anyhow::Result<LaunchLock> {
+    std::fs::create_dir_all(registry_dir)
+        .with_context(|| format!("creating registry dir {}", registry_dir.display()))?;
+    let path = registry_dir.join("gateway-launch.lock");
+    let deadline = Instant::now() + gateway_launch_lock_stale_after() + Duration::from_secs(5);
+    loop {
+        match acquire_launch_lock(&path) {
+            Ok(lock) => return Ok(lock),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::AlreadyExists && Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "the gateway was not restarted: taking the launch lock {}",
+                        path.display()
+                    )
+                });
+            }
+        }
+    }
+}
+
 /// Acquire the launch lock at `path`, using the default staleness threshold.
 pub fn acquire_launch_lock(path: &Path) -> std::io::Result<LaunchLock> {
     acquire_launch_lock_with_stale(path, gateway_launch_lock_stale_after())
