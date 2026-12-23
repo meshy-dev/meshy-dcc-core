@@ -22,7 +22,7 @@ use crate::gateway::account::GatewayAccount;
 use crate::gateway::extension::ActivityProbe;
 use crate::gateway::state::GatewayState;
 
-use super::catalog::{catalog_host, install_command, install_commands};
+use super::catalog::{commands_of, install_command};
 use super::host::{GatewayImportHost, ImportHost};
 use super::installed::{dcc_key, normalize_dcc};
 use super::jobs::{
@@ -500,7 +500,7 @@ impl ImportService {
             protocol_version: IMPORT_PROTOCOL_VERSION,
             instances: discover_targets(self.host.as_ref()).await,
             installed_dccs: self.host.installed_hosts(),
-            install_commands: install_commands(),
+            install_commands: commands_of(self.host.catalog().hosts()),
             ui_url: self.ui_url(),
         }
     }
@@ -806,7 +806,10 @@ impl ImportService {
                 "adapter_not_installed",
                 format!("no {} connector is installed", validated.dcc_type),
             );
-            err.command = catalog_host(&validated.dcc_type)
+            err.command = self
+                .host
+                .catalog()
+                .host(&validated.dcc_type)
                 .filter(|host| host.available_here)
                 .map(|host| install_command(&validated.dcc_type, host.per_project));
             return Err(ImportRejection::new(StatusCode::NOT_FOUND, err));

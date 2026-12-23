@@ -12,10 +12,15 @@ Documentation and supported versions:
 
 ```sh
 npm install -g meshy-dcc
+meshy-dcc service install        # keeps Meshy DCC running and opens its links
 meshy-dcc agent-skill            # shows where the agent Skill would go
 meshy-dcc agent-skill --execute  # installs it for the agents on this computer
 meshy-dcc ui                     # opens the Meshy DCC Core window
 ```
+
+`service install` starts Meshy DCC in the background now and at each sign-in, so
+the Meshy website can reach it. npm does not run it for you. Undo it with
+`meshy-dcc service uninstall`.
 
 Published for macOS on Apple Silicon and Windows x64. Upgrade with
 `npm install -g meshy-dcc@latest`; the agent Skill follows the CLI version.

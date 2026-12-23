@@ -1,25 +1,19 @@
-//! What the bundled connector catalog says about each DCC: whether its
-//! connector installs per project, and whether it is published for this
-//! system. The commands the import routes show users come from here.
+//! What the connector catalog says about each DCC: whether its connector
+//! installs per project, and whether it is published for this system. The
+//! commands the import routes show users come from here.
 
 use std::collections::BTreeMap;
 
+pub(crate) use meshy_dcc_lifecycle::application::scene_import::CatalogHost;
 #[cfg(test)]
 pub(crate) use meshy_dcc_lifecycle::application::scene_import::{BUNDLED_CATALOG, catalog_hosts};
-pub(crate) use meshy_dcc_lifecycle::application::scene_import::{
-    CatalogHost, bundled_entries, bundled_hosts, catalog_host,
-};
 pub use meshy_dcc_lifecycle::application::scene_import::{
-    connector_install_command, install_command,
+    ConnectorCatalog, connector_install_command, install_command,
 };
 
 use super::types::InstallCommand;
 
 /// Every connector published for this system, with its install command.
-pub(crate) fn install_commands() -> Vec<InstallCommand> {
-    commands_of(bundled_hosts())
-}
-
 pub(crate) fn commands_of(hosts: &BTreeMap<String, CatalogHost>) -> Vec<InstallCommand> {
     hosts
         .iter()

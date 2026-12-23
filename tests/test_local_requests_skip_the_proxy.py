@@ -40,7 +40,7 @@ class _Proxy(BaseHTTPRequestHandler):
 class _Gateway(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         self.server.seen.append(self.path)  # type: ignore[attr-defined]
-        body = b'{"ok":true}'
+        body = b'{"ok":true,"service":"meshy-dcc-gateway","checks":[{"name":"gateway"}]}'
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))

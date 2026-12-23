@@ -247,6 +247,10 @@ pub struct GatewayConfig {
     /// Default: `30`. Override with `MESHY_DCC_GATEWAY_IDLE_TIMEOUT_SECS`.
     pub gateway_idle_timeout_secs: u64,
 
+    /// The on/off options someone set for this gateway, recorded in its
+    /// registry row so that a restart keeps them. Changes nothing by itself.
+    pub launch_flags: meshy_dcc_gateway_ensure::launch_flags::LaunchFlags,
+
     /// Enable semantic search boosting for `mode=hybrid` queries.
     ///
     /// Requires `meshy-dcc-core[semantic]` or equivalent ONNX runtime
@@ -299,6 +303,7 @@ impl Default for GatewayConfig {
                 .or_else(official_update_manifest_url),
             gateway_persist: false,
             gateway_idle_timeout_secs: super::idle_timeout::SERVER_DEFAULT,
+            launch_flags: Default::default(),
             semantic_search_enabled: false,
         }
     }

@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use meshy_dcc_gateway_ensure::port_use::inspect_port;
 use serde_json::{Value, json};
 
 use crate::application::adapter_import::{self, AdapterImportRequest, probe_adapters};
@@ -127,6 +128,14 @@ pub async fn run_doctor(request: DoctorRequest) -> anyhow::Result<Value> {
         start_opts: None,
     })
     .await;
+    // Only this computer's programs can be looked up.
+    let port_use = match request.gateway_host.as_str() {
+        host @ ("127.0.0.1" | "localhost") => Some(inspect_port(host, request.gateway_port).await),
+        _ => None,
+    };
+    let port_problem = port_use
+        .as_ref()
+        .is_some_and(|found| found.message.is_some());
     let inventory = local_registry::inspect_local_instances(registry_dir.clone());
     let adapter_imports = probe_adapters(&AdapterImportRequest {
         inventory: inventory.as_ref().ok().cloned(),
@@ -136,7 +145,7 @@ pub async fn run_doctor(request: DoctorRequest) -> anyhow::Result<Value> {
     let local_inventory = meshy_dcc_ops::report::local_inventory_json(&registry_dir, &inventory);
 
     Ok(json!({
-        "status": if adapter_import::has_failures(&adapter_imports) {
+        "status": if adapter_import::has_failures(&adapter_imports) || port_problem {
             "degraded"
         } else {
             "ok"
@@ -172,6 +181,7 @@ pub async fn run_doctor(request: DoctorRequest) -> anyhow::Result<Value> {
                 request.gateway_port,
             ),
             "status": gateway_status,
+            "port_use": port_use,
         },
         "server_binary": gateway_discovery::diagnose_gateway_bin(request.server_bin.as_ref()),
     }))

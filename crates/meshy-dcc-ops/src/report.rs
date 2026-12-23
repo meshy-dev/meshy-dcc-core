@@ -208,6 +208,12 @@ pub fn sanitize_environment(mut snapshot: Value, registry_dir: Option<PathBuf>) 
                 .collect(),
         );
     }
+    // Which program holds the port is the user's business; that one does is not.
+    if let Some(port_use) = snapshot.pointer_mut("/gateway/port_use")
+        && !port_use.is_null()
+    {
+        *port_use = json!({"state": port_use["state"]});
+    }
     snapshot["connectors"] = installed_connectors();
     snapshot["instances"] = registry_dir.map(live_instances).unwrap_or(Value::Null);
     project_public_doctor(&snapshot)
@@ -648,6 +654,20 @@ mod tests {
         assert_eq!(env["gateway"]["status"]["pid"], "[id-redacted]");
         assert!(env["connectors"].is_array());
         assert!(env["instances"].is_array());
+    }
+
+    #[test]
+    fn a_report_says_the_port_is_taken_but_not_by_what() {
+        let snapshot = json!({"gateway": {"port_use": {
+            "state": "other_program",
+            "holders": [{"pid": 7, "name": "secret-tool"}],
+            "message": "Port 19765 is in use by secret-tool (process 7)",
+        }}});
+        let env = sanitize_environment(snapshot, None);
+        assert_eq!(
+            env["gateway"]["port_use"],
+            json!({"state": "other_program"})
+        );
     }
 
     #[test]

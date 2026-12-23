@@ -333,7 +333,7 @@ mod tests {
             crate_version: Some("0.1.0-test".to_string()),
             adapter_version: None,
             adapter_dcc: None,
-            gateway_idle_timeout_secs: 30,
+            gateway_idle_timeout_secs: Some(30),
         };
 
         let settings = GatewayGuardianSettings {
@@ -379,7 +379,7 @@ mod tests {
 
         // Build a minimal axum server that only responds to /health.
         async fn health() -> impl IntoResponse {
-            "OK"
+            r#"{"service":"meshy-dcc-gateway"}"#
         }
         let app = Router::new().route("/health", get(health));
         let server_handle = tokio::spawn(async move {
@@ -399,7 +399,7 @@ mod tests {
             crate_version: Some("0.1.0-test".to_string()),
             adapter_version: None,
             adapter_dcc: None,
-            gateway_idle_timeout_secs: 30,
+            gateway_idle_timeout_secs: Some(30),
         };
 
         let settings = GatewayGuardianSettings {

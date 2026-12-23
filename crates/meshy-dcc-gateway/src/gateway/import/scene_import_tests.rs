@@ -1155,7 +1155,10 @@ async fn sync_errors_say_whether_retrying_can_help() {
     let (status, error) = post_import(&app, body("maya", json!({}))).await;
     assert_eq!(status, 404, "{error}");
     assert_eq!(error["code"], "adapter_not_installed");
-    if super::catalog::catalog_host("maya").is_some_and(|host| host.available_here) {
+    if super::catalog::ConnectorCatalog::bundled()
+        .host("maya")
+        .is_some_and(|host| host.available_here)
+    {
         assert_eq!(
             error["command"],
             "meshy-dcc install --dcc-type maya --execute"

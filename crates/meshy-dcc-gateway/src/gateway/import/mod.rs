@@ -42,7 +42,7 @@ mod tests;
 mod ticket_tests;
 pub mod types;
 
-pub use catalog::{connector_install_command, install_command};
+pub use catalog::{ConnectorCatalog, connector_install_command, install_command};
 pub use executor::{ImportOutcome, parse_import_result};
 pub use host::{GatewayImportHost, HostError, ImportHost, IndexedTool, InstalledHostsProvider};
 pub use http::{

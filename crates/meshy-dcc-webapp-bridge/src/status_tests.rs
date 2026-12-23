@@ -340,6 +340,11 @@ async fn each_step_of_the_conclusion() {
         .published("3dsmax", false)
         .published("houdini", false);
     let not_enabled = expect("legacy", Some("import_not_enabled"), None, &[]);
+    let global = "meshy-dcc install --dcc-type unity --execute";
+    let mut legacy_project = Scenario::on()
+        .installed("maya", false, false)
+        .published("maya", false);
+    legacy_project.installed[0].installed = false;
     let rows: Vec<(&str, Scenario, &str, Option<Expected>)> = vec![
         // 1. Website imports are off: every DCC, whatever its state.
         ("1/off-live", off.clone(), "blender", Some(not_enabled)),
@@ -476,7 +481,42 @@ async fn each_step_of_the_conclusion() {
             "zbrush",
             Some(expect("open", Some("host_not_running"), None, &[])),
         ),
+        // A launchable global install outranks a catalog that still lists
+        // the connector as per-project.
+        (
+            "4/global-install-of-per-project-catalog",
+            Scenario::on()
+                .installed("unity", false, true)
+                .published("unity", true),
+            "unity",
+            Some(expect("launch", Some("host_not_running"), None, &[])),
+        ),
+        (
+            "3/upgrade-of-global-install-of-per-project-catalog",
+            Scenario::on()
+                .live(live("unity", ID_A, None))
+                .installed("unity", false, true)
+                .published("unity", true),
+            "unity",
+            Some(expect(
+                "legacy",
+                Some("adapter_upgrade_required"),
+                Some(global),
+                &[],
+            )),
+        ),
         // 5. Not installed.
+        (
+            "5/project-receipt-before-global-install",
+            legacy_project,
+            "maya",
+            Some(expect(
+                "legacy",
+                Some("adapter_not_installed"),
+                Some("meshy-dcc install --dcc-type maya --execute"),
+                &[],
+            )),
+        ),
         (
             "5/not-installed",
             Scenario::on().published("3dsmax", false),
@@ -1333,4 +1373,132 @@ async fn adapter_version_is_the_connectors() {
         "{blender}"
     );
     assert!(!body.to_string().contains("alice"), "{body}");
+}
+
+/// `/status` and `/import` follow the catalog installs use, as it changes on
+/// disk, and a launchable global install whatever the catalog says.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn the_installation_catalog_in_effect_decides_without_a_restart() {
+    const PER_PROJECT: &str =
+        "meshy-dcc install --dcc-type unity --project <project-folder> --execute";
+    const GLOBAL: &str = "meshy-dcc install --dcc-type unity --execute";
+    let root = tempfile::tempdir().unwrap();
+    let path = |name: &str| root.path().join(name).to_str().unwrap().to_string();
+    let (catalog, cache, data) = (path("catalog.yml"), path("cache.json"), path("data"));
+    let env = |catalog: Option<&str>| {
+        meshy_dcc_test_utils::EnvVarsGuard::set(&[
+            ("MESHY_DCC_CATALOG_PATH", catalog),
+            ("MESHY_DCC_INSTALL_CACHE", Some(&cache)),
+            ("MESHY_DCC_DATA_DIR", Some(&data)),
+        ])
+    };
+    let publish = |steps: &str| {
+        let yaml = format!(
+            r#"entries:
+  - name: "meshy-dcc-unity"
+    description: "Meshy DCC adapter for Unity"
+    dcc: ["unity"]
+    tags: ["adapter"]
+    version: "9.0.0"
+    install:
+      type: host-package
+      url: "https://cdn.meshy.ai/unity.zip"
+      sha256: "{}"
+      host:
+        extract: true
+        {steps}
+"#,
+            "a".repeat(64)
+        );
+        std::fs::write(&catalog, yaml).unwrap();
+    };
+    let receipt = |name: &str, project: Option<&str>| {
+        let installs = root.path().join("data/installs");
+        std::fs::create_dir_all(&installs).unwrap();
+        let receipt = json!({
+            "dcc_type": "unity", "adapter_version": "9.0.0", "core_version": "0.4.0",
+            "installed_at": 1, "project": project,
+        });
+        std::fs::write(installs.join(name), receipt.to_string()).unwrap();
+    };
+
+    let gs = gateway_state(&root.path().join("registry"));
+    let service = ImportService::new(
+        Arc::new(GatewayImportHost::new(gs.clone())),
+        offline_fetcher(&root.path().join("staging")),
+    );
+    let app = loopback_router(
+        &gs,
+        WebappBridge::new(true)
+            .with_import_service(service)
+            .with_account(account_at(&root.path().join("creds"))),
+    );
+    let conclusion = || async {
+        let (_, body) = send(&app, Method::GET, "/webapp/v1/status", None).await;
+        let unity = entry_of(&body, "unity").unwrap().clone();
+        let (_, error) = send(
+            &app,
+            Method::POST,
+            "/webapp/v1/import",
+            Some(&json!({
+                "dcc_type": "unity",
+                "ticket": "mdt_BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSY",
+            })),
+        )
+        .await;
+        (unity, error)
+    };
+
+    let _env = env(Some(&catalog));
+    for (steps, command) in [
+        (
+            r#"project_steps: [["{package_dir}/setup", "{project}"]]"#,
+            PER_PROJECT,
+        ),
+        (r#"steps: [["{package_dir}/setup"]]"#, GLOBAL),
+    ] {
+        publish(steps);
+        let (unity, error) = conclusion().await;
+        assert_eq!(unity["reason"], "adapter_not_installed", "{unity}");
+        assert_eq!(unity["command"], command, "{unity}");
+        assert_eq!(error["code"], "adapter_not_installed", "{error}");
+        assert_eq!(error["command"], command, "{error}");
+    }
+
+    // Only an install from before the switch: offer the global one.
+    receipt("unity-project.json", Some("/project"));
+    let (unity, error) = conclusion().await;
+    assert_eq!(unity["reason"], "adapter_not_installed", "{unity}");
+    assert_eq!(unity["command"], GLOBAL, "{unity}");
+    assert_eq!(error["code"], "adapter_not_installed", "{error}");
+
+    receipt("unity.json", None);
+    let plans = gs.registry.registry_dir().join("launch-plans");
+    std::fs::create_dir_all(&plans).unwrap();
+    std::fs::write(
+        plans.join("unity.json"),
+        json!({"dcc_type": "unity", "executable": catalog, "argv": ["{executable}"]}).to_string(),
+    )
+    .unwrap();
+    let (unity, error) = conclusion().await;
+    assert_eq!(unity["action"], "launch", "{unity}");
+    assert_eq!(error["can_auto_launch"], true, "{error}");
+    drop(_env);
+
+    // No cache, then one that does not verify: the bundled catalog, which
+    // installs Unity per project, and the global install still starts.
+    let _env = env(None);
+    for cached in [None, Some(r#"{"catalog":"{}","attestation":{}}"#)] {
+        if let Some(bytes) = cached {
+            std::fs::write(&cache, bytes).unwrap();
+        }
+        let (unity, error) = conclusion().await;
+        assert_eq!(unity["action"], "launch", "{unity}");
+        assert_eq!(error["can_auto_launch"], true, "{error}");
+    }
+    std::fs::remove_file(root.path().join("data/installs/unity.json")).unwrap();
+    let (unity, error) = conclusion().await;
+    assert_eq!(unity["reason"], "project_host_not_running", "{unity}");
+    assert_eq!(error["code"], "project_host_not_running", "{error}");
 }
