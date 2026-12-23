@@ -2,6 +2,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use meshy_dcc_lifecycle::application::install::{InstallService, receipt};
 use meshy_dcc_lifecycle::domain::install::meshy_dcc_data_dir;
@@ -31,18 +32,16 @@ pub enum Outcome {
 
 static PICKER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-pub async fn pick(dcc_type: String, mode: Mode, initial_dir: Option<PathBuf>) -> Outcome {
-    single_flight(choose(dcc_type, mode, initial_dir)).await
+type Permit = Arc<tokio::sync::MutexGuard<'static, ()>>;
+
+fn reserve() -> Option<Permit> {
+    PICKER.try_lock().ok().map(Arc::new)
 }
 
-async fn single_flight(work: impl Future<Output = Outcome>) -> Outcome {
-    let Ok(_guard) = PICKER.try_lock() else {
+pub async fn pick(dcc_type: String, mode: Mode, initial_dir: Option<PathBuf>) -> Outcome {
+    let Some(_permit) = reserve() else {
         return Outcome::Busy;
     };
-    work.await
-}
-
-async fn choose(dcc_type: String, mode: Mode, initial_dir: Option<PathBuf>) -> Outcome {
     let prepared = tokio::task::spawn_blocking(move || {
         if !InstallService::bundled()
             .catalog_entries(None)
@@ -65,7 +64,9 @@ async fn choose(dcc_type: String, mode: Mode, initial_dir: Option<PathBuf>) -> O
         Err(_) => return Outcome::Unavailable,
     };
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(windows)]
+    let result = native::show(mode, initial, _permit.clone()).await;
+    #[cfg(target_os = "macos")]
     let result = native::show(mode, initial).await;
     #[cfg(not(any(windows, target_os = "macos")))]
     let result = {
@@ -192,17 +193,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_one_picker_until_request_is_dropped() {
-        tokio::select! {
-            biased;
-            _ = single_flight(std::future::pending()) => unreachable!(),
-            outcome = pick("unity".to_owned(), Mode::Folder, None) => {
-                assert!(matches!(outcome, Outcome::Busy));
-            }
-        }
+    async fn a_live_window_keeps_the_reservation_after_the_request_ends() {
+        let request = reserve().unwrap();
+        let window = request.clone();
+        drop(request);
         assert!(matches!(
-            single_flight(async { Outcome::Cancelled }).await,
-            Outcome::Cancelled
+            pick("unity".to_owned(), Mode::Folder, None).await,
+            Outcome::Busy
         ));
+        drop(window);
+        assert!(reserve().is_some());
     }
 }
+
+#[cfg(all(test, windows))]
+mod windows_tests;

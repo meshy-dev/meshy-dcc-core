@@ -893,6 +893,25 @@ mod endpoint_contracts {
     }
 
     #[tokio::test]
+    async fn pick_path_stops_when_the_gateway_is_yielding() {
+        let state = make_admin_state();
+        state.gateway.yield_tx.send_replace(true);
+        let mut req = post_json(
+            "/api/pick-path",
+            json!({"dcc_type":"unknown","mode":"folder"}),
+            Some([127, 0, 0, 1]),
+        );
+        req.headers_mut()
+            .insert("host", "127.0.0.1".parse().unwrap());
+        req.headers_mut()
+            .insert("origin", "http://127.0.0.1".parse().unwrap());
+        assert_eq!(
+            send(build_admin_router(state), req).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[tokio::test]
     async fn pick_path_preferences_stay_out_of_previews() {
         let dir = tempfile::tempdir().unwrap();
         let _env = meshy_dcc_test_utils::EnvVarsGuard::set(&[(

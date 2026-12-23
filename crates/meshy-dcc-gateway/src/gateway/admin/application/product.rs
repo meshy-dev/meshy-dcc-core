@@ -32,6 +32,7 @@ use meshy_dcc_lifecycle::domain::install::InstallRequest;
 use meshy_dcc_ops::agent_skill;
 use meshy_dcc_ops::connectors;
 use meshy_dcc_ops::connectors::usage::{self, Attempt};
+use meshy_dcc_ops::path_picker::{Outcome, pick};
 use meshy_dcc_ops::report::{self, InProcessGatewayReportContext};
 use meshy_dcc_ops::update::{
     CLI_BINARY_NAME, SERVER_BINARY_NAME, StageTarget, apply_checked_update,
@@ -150,12 +151,27 @@ pub struct PickPathBody {
     initial_dir: Option<PathBuf>,
 }
 
+// Dropping the selection cancels the native dialog. Give a simultaneous
+// shutdown or deadline priority over a late selection, including during drain.
+async fn wait_for_picker(
+    mut stopping: tokio::sync::watch::Receiver<bool>,
+    limit: Duration,
+    selection: impl Future<Output = Outcome>,
+) -> Outcome {
+    tokio::select! {
+        biased;
+        _ = stopping.wait_for(|stop| *stop) => Outcome::Unavailable,
+        _ = tokio::time::sleep(limit) => Outcome::Unavailable,
+        outcome = selection => outcome,
+    }
+}
+
 pub async fn handle_pick_path(
+    State(state): State<AdminState>,
     headers: axum::http::HeaderMap,
     body: Result<Json<PickPathBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     use axum::http::header::{CACHE_CONTROL, ORIGIN};
-    use meshy_dcc_ops::path_picker::{Outcome, pick};
 
     // own_page_only also allows non-browser clients. This is a browser UI action.
     if !headers.contains_key(ORIGIN) {
@@ -170,24 +186,25 @@ pub async fn handle_pick_path(
     };
     // Keep the dialog attached to the request. Do not detach it like an install.
     let selection = pick(body.dcc_type, body.mode, body.initial_dir);
-    let response = match tokio::time::timeout(Duration::from_secs(300), selection).await {
-        Ok(Outcome::Picked(path)) => json!({"ok":true,"cancelled":false,"path":path}),
-        Ok(Outcome::Cancelled) => json!({"ok":true,"cancelled":true}),
-        Ok(Outcome::Busy) => {
+    let stopping = state.gateway.yield_tx.subscribe();
+    let response = match wait_for_picker(stopping, Duration::from_secs(300), selection).await {
+        Outcome::Picked(path) => json!({"ok":true,"cancelled":false,"path":path}),
+        Outcome::Cancelled => json!({"ok":true,"cancelled":true}),
+        Outcome::Busy => {
             return error(
                 StatusCode::CONFLICT,
                 "picker_in_progress",
                 "Dialog already open",
             );
         }
-        Ok(Outcome::InvalidConnector) => {
+        Outcome::InvalidConnector => {
             return error(
                 StatusCode::BAD_REQUEST,
                 "invalid_dcc_type",
                 "Unknown connector",
             );
         }
-        _ => {
+        Outcome::Unavailable => {
             return error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "picker_unavailable",
@@ -1024,6 +1041,32 @@ pub async fn handle_telemetry_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn picker_deadline_and_shutdown_discard_pending_selections() {
+        let (stop, stopping) = tokio::sync::watch::channel(false);
+        let (result, receiver) = tokio::sync::oneshot::channel();
+        let outcome = wait_for_picker(stopping.clone(), Duration::from_millis(5), async {
+            receiver.await.unwrap()
+        })
+        .await;
+        assert!(matches!(outcome, Outcome::Unavailable));
+        assert!(result.send(Outcome::Picked("late".into())).is_err());
+
+        let (result, receiver) = tokio::sync::oneshot::channel();
+        let waiting = wait_for_picker(stopping, Duration::from_secs(10), async {
+            receiver.await.unwrap()
+        });
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("returned before shutdown"),
+            _ = std::future::ready(()) => {}
+        }
+        stop.send_replace(true);
+        assert!(result.send(Outcome::Picked("late".into())).is_ok());
+        assert!(matches!(waiting.await, Outcome::Unavailable));
+    }
 
     #[test]
     fn ids_are_plain_names() {

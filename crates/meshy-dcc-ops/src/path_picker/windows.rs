@@ -1,7 +1,8 @@
-use super::{Mode, Outcome, PathBuf};
-use std::cell::RefCell;
-use std::sync::{Arc, Weak};
-use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
+use super::{Mode, Outcome, PathBuf, Permit};
+use std::sync::mpsc;
+use std::time::Duration;
+use tokio::sync::oneshot;
+use windows::Win32::Foundation::{ERROR_CANCELLED, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree, CoUninitialize,
@@ -12,48 +13,54 @@ use windows::Win32::UI::Shell::{
     IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, KillTimer, SetForegroundWindow, SetTimer, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    CreateWindowExW, DestroyWindow, EnumWindows, GA_ROOTOWNER, GWL_STYLE, GetAncestor,
+    GetWindowLongW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SetForegroundWindow,
+    WM_CLOSE, WS_DISABLED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
-use windows::core::{HRESULT, HSTRING, Result, w};
+use windows::core::{BOOL, HRESULT, HSTRING, Result, w};
 
-thread_local! {
-    static ACTIVE: RefCell<Option<(IFileOpenDialog, Weak<()>)>> = const { RefCell::new(None) };
-}
-
-// The modal message loop runs this callback on the owning STA. Never send
-// a COM interface across threads or close an unrelated foreground window.
-unsafe extern "system" fn check_request(_: HWND, _: u32, _: usize, _: u32) {
-    ACTIVE.with_borrow(|active| {
-        if let Some((dialog, request)) = active
-            && request.strong_count() == 0
+// Close the enabled leaf first. The next pass reaches its parent once the
+// nested modal loop unwinds. Never target the owner itself or another app.
+unsafe extern "system" fn close_popup(hwnd: HWND, owner: LPARAM) -> BOOL {
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == std::process::id()
+            && hwnd.0 as isize != owner.0
+            && IsWindowVisible(hwnd).as_bool()
+            && GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_DISABLED.0 == 0
+            && GetAncestor(hwnd, GA_ROOTOWNER).0 as isize == owner.0
         {
-            let _ = unsafe { dialog.Close(HRESULT::from_win32(ERROR_CANCELLED.0)) };
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
-    });
+    }
+    BOOL(1)
 }
 
-pub(super) async fn show(mode: Mode, initial: Option<PathBuf>) -> Outcome {
-    let request = Arc::new(());
-    let weak = Arc::downgrade(&request);
-    let (tx, rx) = tokio::sync::oneshot::channel();
+pub(super) async fn show(mode: Mode, initial: Option<PathBuf>, permit: Permit) -> Outcome {
+    let (tx, rx) = oneshot::channel();
     let _ = std::thread::Builder::new().spawn(move || {
-        // This fresh thread owns all COM objects until before CoUninitialize.
+        // Keep the reservation through Show and COM teardown even if the
+        // receiver disappears. A hung window stays busy until closed or the
+        // gateway is restarted. Never terminate a thread inside the shell.
         unsafe {
             if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
                 return;
             }
-            let result = show_dialog(mode, initial, weak);
+            let result = show_dialog(mode, initial, &tx);
             CoUninitialize();
+            drop(permit);
             let _ = tx.send(result.unwrap_or(Outcome::Unavailable));
         }
     });
-    let result = rx.await;
-    drop(request);
-    result.unwrap_or(Outcome::Unavailable)
+    rx.await.unwrap_or(Outcome::Unavailable)
 }
 
-fn show_dialog(mode: Mode, initial: Option<PathBuf>, request: Weak<()>) -> Result<Outcome> {
+fn show_dialog(
+    mode: Mode,
+    initial: Option<PathBuf>,
+    request: &oneshot::Sender<Outcome>,
+) -> Result<Outcome> {
     // All handles are local to this STA. The zero-size topmost tool window
     // owns the dialog even when the service was started without a console.
     unsafe {
@@ -79,7 +86,7 @@ fn show_dialog(mode: Mode, initial: Option<PathBuf>, request: Weak<()>) -> Resul
         {
             let _ = dialog.SetFolder(&item);
         }
-        if request.strong_count() == 0 {
+        if request.is_closed() {
             return Ok(Outcome::Cancelled);
         }
         let owner = CreateWindowExW(
@@ -96,17 +103,35 @@ fn show_dialog(mode: Mode, initial: Option<PathBuf>, request: Weak<()>) -> Resul
             None,
             None,
         )?;
-        let timer = SetTimer(None, 0, 200, Some(check_request));
-        if timer == 0 {
-            let _ = DestroyWindow(owner);
-            return Ok(Outcome::Unavailable);
-        }
-        ACTIVE.set(Some((dialog.clone(), request)));
-        let _ = SetForegroundWindow(owner);
-        let result = dialog.Show(Some(owner));
-        ACTIVE.set(None);
-        let _ = KillTimer(None, timer);
+        // A modal shell loop need not dispatch thread timers. Watch the
+        // request independently, without sharing COM objects or depending
+        // on the gateway runtime. Join before destroying the owner HWND.
+        let result = std::thread::scope(|scope| {
+            let root = LPARAM(owner.0 as isize);
+            let (done, stopped) = mpsc::channel::<()>();
+            std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    while let Err(mpsc::RecvTimeoutError::Timeout) =
+                        stopped.recv_timeout(Duration::from_millis(75))
+                    {
+                        if request.is_closed() {
+                            let _ = EnumWindows(Some(close_popup), root);
+                        }
+                    }
+                })
+                .ok()?;
+            let _ = SetForegroundWindow(owner);
+            let result = dialog.Show(Some(owner));
+            drop(done);
+            Some(result)
+        });
         let _ = DestroyWindow(owner);
+        let Some(result) = result else {
+            return Ok(Outcome::Unavailable);
+        };
+        if request.is_closed() {
+            return Ok(Outcome::Cancelled);
+        }
         if let Err(error) = result {
             return if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
                 Ok(Outcome::Cancelled)
