@@ -19,7 +19,7 @@ import {
 } from './api';
 import { PRODUCT_NAME, WEBSITE_URL } from './catalog';
 import { ReportPanel } from './ReportPanel';
-import { Command, ExternalLink, Icon, Switch, Tag, type T } from './ui';
+import { Command, ExternalLink, Icon, Switch, Tag, regionName, type T } from './ui';
 
 export function SettingsPanel(props: {
   t: T;
@@ -90,7 +90,7 @@ export function SettingsPanel(props: {
               <span>
                 {t(!cloudEnabled ? 'product.cloud.unavailable' : cloudSignedIn ? 'product.cloud.signedIn' : 'product.cloud.signedOut')}
                 {cloudSignedIn && cloudAuth.data?.region
-                  ? <Tag tone="info">{String(cloudAuth.data.region).toUpperCase()}</Tag>
+                  ? <Tag tone="info">{regionName(cloudAuth.data.region, t)}</Tag>
                   : null}
               </span>
               <span className="pd-note">
@@ -122,8 +122,8 @@ export function SettingsPanel(props: {
                     value={cloudRegion}
                     onChange={(e) => setCloudRegion(e.target.value as CloudRegion)}
                   >
-                    <option value="global">{t('product.cloud.regionGlobal')}</option>
-                    <option value="cn">{t('product.cloud.regionCn')}</option>
+                    <option value="global">{regionName('global', t)} (meshy.ai)</option>
+                    <option value="cn">{regionName('cn', t)} (meshy.cn)</option>
                   </select>
                   <button
                     type="button"

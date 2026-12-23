@@ -31,7 +31,7 @@ function platformHint(view: ConnectorView, t: T) {
 function ConnectorAction({ view, installer, onUpdates, t }: {
   view: ConnectorView; installer: Installer; onUpdates: () => void; t: T;
 }) {
-  const { pending, outcomes, openProject, runInstall, form, closeForm } = installer;
+  const { pending, blocked, outcomes, openProject, runInstall, form, closeForm } = installer;
   const result = outcomes[view.dccType];
   if (result?.tone === 'busy') return (
     <div role="status">
@@ -52,7 +52,7 @@ function ConnectorAction({ view, installer, onUpdates, t }: {
   if (!update && view.perProject) {
     const installed = view.state === 'installed';
     return (
-      <button type="button" className={installed ? 'pd-btn tertiary' : 'pd-btn secondary'} disabled={pending}
+      <button type="button" className={installed ? 'pd-btn tertiary' : 'pd-btn secondary'} disabled={blocked}
         onClick={() => openProject(view)}>
         {t(installed ? 'product.connectors.addToProject' : 'product.connectors.chooseProject')}
       </button>
@@ -60,7 +60,7 @@ function ConnectorAction({ view, installer, onUpdates, t }: {
   }
   if (!update && view.state === 'installed') return null;
   return (
-    <button type="button" className="pd-btn secondary" disabled={pending}
+    <button type="button" className="pd-btn secondary" disabled={blocked}
       onClick={() => view.perProject ? openProject(view) : runInstall(view)}>
       {update && view.adapter?.version ? t('product.connectors.updateTo', { version: view.adapter.version })
         : t(update ? 'product.connectors.update' : result?.tone === 'err' ? 'product.connectors.retry' : 'product.connectors.install')}
@@ -73,7 +73,7 @@ export function ConnectorsPanel({ t, local, views, onUpdates }: { t: T; local: b
   const [search, setSearch] = useState('');
   const [requested] = useState(() => new URL(window.location.href).searchParams.get('dcc')?.trim());
   const installer = useInstaller();
-  const { pending, outcomes, openProject } = installer;
+  const { reachable, pending, outcomes, openProject } = installer;
   const busy = views.find(v => outcomes[v.dccType]?.tone === 'busy');
   const unsupported = views.some(v => v.adapter?.unavailable_kind === 'unsupported_platform')
     && !views.some(v => v.installable || v.adapter?.unavailable_kind === 'core_upgrade_required');
@@ -87,6 +87,12 @@ export function ConnectorsPanel({ t, local, views, onUpdates }: { t: T; local: b
     if (local && target.perProject && target.installable && !installer.form && !pending && !outcomes[target.dccType]) openProject(target);
     focusedCard.current.scrollIntoView({ block: 'center' });
   }, [target, local, openProject, installer.form, pending, outcomes]);
+
+  const { isError: listFailed, refetch } = query;
+  useEffect(() => {
+    if (reachable && listFailed) void refetch();
+    // Only when Core answers again: a list that fails by itself waits for the user.
+  }, [reachable]);
 
   const needle = search.trim().toLowerCase();
   const matches = views.filter(v => !needle || v.name.toLowerCase().includes(needle) || v.dccType.toLowerCase().includes(needle));
@@ -148,7 +154,9 @@ export function ConnectorsPanel({ t, local, views, onUpdates }: { t: T; local: b
           {t(query.isFetching ? 'product.installed.checking' : 'product.installed.check')}
         </button>
       </div>
-      {query.isError && <p role="alert" className="pd-error">{t('product.connectors.loadFailed', { reason: errorMessage(query.error) })}</p>}
+      {!reachable
+        ? <p role="alert" className="pd-error">{t('product.connectors.unreachable')}</p>
+        : query.isError && <p role="alert" className="pd-error">{t('product.connectors.loadFailed', { reason: errorMessage(query.error) })}</p>}
       {unsupported && <p className="pd-note">{t('product.connectors.system')}</p>}
       {busy && !matches.includes(busy) && <p role="status" className="pd-note">{t('product.connectors.installing', { app: busy.name })}</p>}
       {!local && matches.some(v => v.installable) && <p className="pd-note">{t('product.connectors.localOnly')}</p>}

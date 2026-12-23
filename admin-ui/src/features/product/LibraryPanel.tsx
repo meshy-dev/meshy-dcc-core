@@ -24,7 +24,7 @@ import {
 } from './api';
 import { dccName } from './catalog';
 import { importStageLabel } from './model';
-import { Command, DccLogo, ExternalLink, Icon, Tag, type T } from './ui';
+import { Command, DccLogo, ExternalLink, Icon, Tag, regionName, type T } from './ui';
 
 type SendState =
   | { kind: 'idle' }
@@ -125,6 +125,7 @@ export function LibraryPanel(props: {
   // The gateway renews an expired session on the library call; only a
   // renewal it could not make sends the user back to sign-in.
   const signedIn = sessionUsable && errorCode(libraryQuery.error) !== 'not_signed_in';
+  const region = authQuery.data?.region;
 
   useEffect(() => {
     if (signedIn && pendingAuthorizeUrl) {
@@ -280,12 +281,23 @@ export function LibraryPanel(props: {
   }
 
   return (
-    <div className="pd-page">
-      <div className="pd-head">
-        <div>
-          <h1 className="pd-h1">{t('product.library.title')}</h1>
-          <p className="pd-lead">{t('product.library.lead')}</p>
-        </div>
+    <div className="pd-page pd-library">
+      <div className="pd-library-head">
+        <h1 className="pd-h1">{t('product.library.title')}</h1>
+        {local && signedIn ? (
+          <div className="pd-library-account">
+            <span className="pd-note">{t('product.cloud.signedIn')}</span>
+            {region ? <span className="pd-note">{regionName(region, t)}</span> : null}
+            <button
+              type="button"
+              className="pd-btn secondary"
+              aria-busy={logoutMutation.isPending} disabled={logoutMutation.isPending}
+              onClick={() => logoutMutation.mutate()}
+            >
+              {t('product.cloud.signOut')}
+            </button>
+          </div>
+        ) : null}
       </div>
 
       {!cloudEnabled ? (
@@ -303,190 +315,148 @@ export function LibraryPanel(props: {
         </div>
       ) : (
         <>
-          <section className="pd-card round pd-library-auth">
-            <div className="pd-library-auth-info">
-              <div className="pd-library-auth-title">
-                <span>{t('product.cloud.account')}</span>
-                {signedIn ? (
-                  <Tag tone="ok">
-                    {t('product.cloud.signedIn')}
-                  </Tag>
-                ) : (
-                  <Tag tone="muted">{t('product.cloud.signedOut')}</Tag>
-                )}
-                {signedIn && authQuery.data?.region ? (
-                  <Tag tone="info">{String(authQuery.data.region).toUpperCase()}</Tag>
-                ) : null}
-              </div>
-              <p className="pd-note">
-                {signedIn
-                  ? t('product.cloud.signedInHint', {
-                      mcp: authQuery.data?.mcp_resource ?? 'mcp.meshy.ai',
-                    })
-                  : t('product.cloud.signedOutHint')}
-              </p>
+          {signedIn ? null : authQuery.isPending ? (
+            <p className="pd-note" role="status">{t('product.library.loading')}</p>
+          ) : (
+            <section className="pd-library-signin" aria-label={t('product.cloud.account')}>
+              <p className="pd-note"><strong>{t('product.cloud.signedOut')}</strong> {t('product.cloud.signedOutHint')}</p>
+              <select
+                className="pd-select"
+                aria-label={t('product.cloud.region')}
+                value={loginRegion}
+                onChange={(e) => setLoginRegion(e.target.value as CloudRegion)}
+              >
+                <option value="global">{regionName('global', t)} (meshy.ai)</option>
+                <option value="cn">{regionName('cn', t)} (meshy.cn)</option>
+              </select>
+              <button
+                type="button"
+                className="pd-btn primary"
+                aria-busy={loginMutation.isPending} disabled={loginMutation.isPending}
+                onClick={() => void startLogin()}
+              >
+                {loginMutation.isPending ? t('product.cloud.signingIn') : t('product.cloud.signIn')}
+              </button>
+            </section>
+          )}
+
+          {pendingAuthorizeUrl ? (
+            <div className="pd-banner info" role="status">
+              <span>{t('product.cloud.awaitingBrowser')}</span>
+              <ExternalLink href={pendingAuthorizeUrl} className="pd-btn sm secondary">
+                {t('product.cloud.openLoginPage')}
+                <Icon name="external" size={12} stroke={2} />
+              </ExternalLink>
             </div>
+          ) : null}
 
-            <div className="pd-library-auth-actions">
-              {signedIn ? (
-                <button
-                  type="button"
-                  className="pd-btn secondary"
-                  aria-busy={logoutMutation.isPending} disabled={logoutMutation.isPending}
-                  onClick={() => logoutMutation.mutate()}
-                >
-                  {t('product.cloud.signOut')}
-                </button>
-              ) : (
-                <>
-                  <select
-                    className="pd-select"
-                    aria-label={t('product.cloud.region')}
-                    value={loginRegion}
-                    onChange={(e) => setLoginRegion(e.target.value as CloudRegion)}
-                  >
-                    <option value="global">{t('product.cloud.regionGlobal')}</option>
-                    <option value="cn">{t('product.cloud.regionCn')}</option>
-                  </select>
-                  <button
-                    type="button"
-                    className="pd-btn secondary"
-                    aria-busy={loginMutation.isPending} disabled={loginMutation.isPending}
-                    onClick={() => void startLogin()}
-                  >
-                    {loginMutation.isPending ? t('product.cloud.signingIn') : t('product.cloud.signIn')}
-                  </button>
-                </>
-              )}
-            </div>
-
-            {pendingAuthorizeUrl ? (
-              <div className="pd-banner info" role="status" style={{ width: '100%' }}>
-                <span>{t('product.cloud.awaitingBrowser')}</span>
-                <ExternalLink href={pendingAuthorizeUrl} className="pd-btn sm secondary">
-                  {t('product.cloud.openLoginPage')}
-                  <Icon name="external" size={12} stroke={2} />
-                </ExternalLink>
-              </div>
-            ) : null}
-
-            {loginMutation.isError ? (
-              <p className="pd-error" style={{ width: '100%' }}>
-                {errorMessage(loginMutation.error)}
-              </p>
-            ) : null}
-          </section>
+          {loginMutation.isError ? <p role="alert" className="pd-error">{errorMessage(loginMutation.error)}</p> : null}
 
           {signedIn ? (
             <>
-              <section className="pd-card round pd-library-toolbar">
-                <div className="pd-library-toolbar-group">
-                  <div className="pd-seg pd-segmented" role="group" aria-label={t('product.library.kind')}>
-                    <button
-                      type="button"
-                      aria-pressed={kind === 'models'}
-                      onClick={() => {
-                        setKind('models');
-                        setPage(1);
-                      }}
-                    >
-                      {t('product.library.kind.models')}
-                    </button>
-                    <button
-                      type="button"
-                      aria-pressed={kind === 'images'}
-                      onClick={() => {
-                        setKind('images');
-                        setPage(1);
-                      }}
-                    >
-                      {t('product.library.kind.images')}
-                    </button>
-                  </div>
-
-                  <form
-                    className="pd-library-search"
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      setFilterQuery(filterInput.trim());
+              <section className="pd-library-toolbar">
+                <div className="pd-seg pd-segmented" role="group" aria-label={t('product.library.kind')}>
+                  <button
+                    type="button"
+                    aria-pressed={kind === 'models'}
+                    onClick={() => {
+                      setKind('models');
                       setPage(1);
                     }}
                   >
-                    <input
-                      type="search"
-                      className="pd-input"
-                      aria-label={t('product.library.searchPlaceholder')}
-                      placeholder={t('product.library.searchPlaceholder')}
-                      value={filterInput}
-                      onChange={(e) => setFilterInput(e.target.value)}
-                    />
-                    <button type="submit" className="pd-btn sm secondary">
-                      {t('product.library.filter')}
-                    </button>
-                  </form>
-                </div>
-
-                <div className="pd-library-toolbar-group">
-                  {targetOptions.length > 0 ? (
-                    <>
-                      <label className="pd-pending-field">
-                        <span className="pd-note">{t('product.library.targetDcc')}</span>
-                        <select
-                          className="pd-select"
-                          value={selectedTargetKey}
-                          onChange={(e) => setSelectedTargetKey(e.target.value)}
-                        >
-                          {targetOptions.map((opt) => (
-                            <option key={opt.key} value={opt.key} disabled={Boolean(opt.unavailable)}>
-                              {opt.label}
-                              {!opt.online && ` (${t(opt.canAutoLaunch ? 'product.library.autoLaunch' : 'product.library.notOpen')})`}
-                              {opt.unavailable === 'update'
-                                ? ` (${t('product.library.targetNeedsUpdate')})`
-                                : opt.unavailable === 'starting'
-                                  ? ` (${t('product.library.targetStarting')})`
-                                  : opt.unavailable
-                                    ? ` (${t('product.library.targetCannotImport')})`
-                                    : ''}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                      {activeTarget?.supportsConflictPolicy ? (
-                        <label className="pd-pending-field">
-                          <span className="pd-note">{t('product.pendingImport.conflictPolicyLabel')}</span>
-                          <select
-                            className="pd-select"
-                            value={conflictPolicy}
-                            onChange={(e) =>
-                              setConflictPolicy(e.target.value as 'ask' | 'close_and_new' | 'import_resource')
-                            }
-                          >
-                            <option value="ask">{t('product.pendingImport.policy.ask')}</option>
-                            <option value="close_and_new">{t('product.pendingImport.policy.closeAndNew')}</option>
-                            <option value="import_resource">{t('product.pendingImport.policy.importResource')}</option>
-                          </select>
-                        </label>
-                      ) : null}
-                    </>
-                  ) : (
-                    <button
-                      type="button"
-                      className="pd-btn sm secondary"
-                      onClick={() => props.onNavigate('connectors')}
-                    >
-                      {t('product.library.noConnectedDcc')}
-                    </button>
-                  )}
-
+                    {t('product.library.kind.models')}
+                  </button>
                   <button
                     type="button"
-                    className="pd-btn sm secondary"
-                    aria-busy={libraryQuery.isFetching} disabled={libraryQuery.isFetching}
-                    onClick={() => void libraryQuery.refetch()}
+                    aria-pressed={kind === 'images'}
+                    onClick={() => {
+                      setKind('images');
+                      setPage(1);
+                    }}
                   >
-                    {libraryQuery.isFetching ? t('product.library.loading') : t('product.library.refresh')}
+                    {t('product.library.kind.images')}
                   </button>
                 </div>
+
+                <form
+                  className="pd-library-search"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    setFilterQuery(filterInput.trim());
+                    setPage(1);
+                  }}
+                >
+                  <input
+                    type="search"
+                    className="pd-input"
+                    aria-label={t('product.library.searchPlaceholder')}
+                    placeholder={t('product.library.searchPlaceholder')}
+                    value={filterInput}
+                    onChange={(e) => setFilterInput(e.target.value)}
+                  />
+                  <button type="submit" className="pd-btn secondary">
+                    {t('product.library.filter')}
+                  </button>
+                </form>
+
+                {targetOptions.length > 0 ? (
+                  <div className="pd-library-target">
+                    <label className="pd-note" htmlFor="pd-library-target">{t('product.library.targetDcc')}</label>
+                    <select
+                      id="pd-library-target"
+                      className="pd-select"
+                      title={activeTarget?.label}
+                      value={selectedTargetKey}
+                      onChange={(e) => setSelectedTargetKey(e.target.value)}
+                    >
+                      {targetOptions.map((opt) => (
+                        <option key={opt.key} value={opt.key} disabled={Boolean(opt.unavailable)}>
+                          {opt.label}
+                          {!opt.online && ` (${t(opt.canAutoLaunch ? 'product.library.autoLaunch' : 'product.library.notOpen')})`}
+                          {opt.unavailable === 'update'
+                            ? ` (${t('product.library.targetNeedsUpdate')})`
+                            : opt.unavailable === 'starting'
+                              ? ` (${t('product.library.targetStarting')})`
+                              : opt.unavailable
+                                ? ` (${t('product.library.targetCannotImport')})`
+                                : ''}
+                        </option>
+                      ))}
+                    </select>
+                    {activeTarget?.supportsConflictPolicy ? (
+                      <select
+                        className="pd-select"
+                        aria-label={t('product.pendingImport.conflictPolicyLabel')}
+                        title={t('product.pendingImport.conflictPolicyLabel')}
+                        value={conflictPolicy}
+                        onChange={(e) =>
+                          setConflictPolicy(e.target.value as 'ask' | 'close_and_new' | 'import_resource')
+                        }
+                      >
+                        <option value="ask">{t('product.pendingImport.policy.ask')}</option>
+                        <option value="close_and_new">{t('product.pendingImport.policy.closeAndNew')}</option>
+                        <option value="import_resource">{t('product.pendingImport.policy.importResource')}</option>
+                      </select>
+                    ) : null}
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="pd-btn secondary pd-library-target"
+                    onClick={() => props.onNavigate('connectors')}
+                  >
+                    {t('product.library.noConnectedDcc')}
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  className="pd-btn secondary"
+                  aria-busy={libraryQuery.isFetching} disabled={libraryQuery.isFetching}
+                  onClick={() => void libraryQuery.refetch()}
+                >
+                  {libraryQuery.isFetching ? t('product.library.loading') : t('product.library.refresh')}
+                </button>
               </section>
 
               {libraryQuery.isError ? (

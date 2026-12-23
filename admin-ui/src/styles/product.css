@@ -534,6 +534,10 @@ body {
   cursor: default;
 }
 
+.pd-btn.tertiary:disabled {
+  background: none;
+}
+
 .pd-btn.icon {
   color: var(--pd-soft);
   min-height: 28px;
@@ -1701,6 +1705,8 @@ button.pd-linkbtn {
   display: inline-flex;
   flex-wrap: wrap;
   gap: 8px;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .pd-pending-meta {
@@ -1742,22 +1748,39 @@ button.pd-linkbtn {
 
 /* ── Meshy Library ──────────────────────────────────────────────────── */
 
-.pd-library-auth {
-  align-items: center;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px;
-  justify-content: space-between;
-  margin-bottom: 16px;
-  padding: 16px;
+.pd-library {
+  container-type: inline-size;
+  gap: 16px;
 }
 
-.pd-library-auth-info {
+.pd-library-head, .pd-library-account, .pd-library-signin,
+.pd-library-toolbar, .pd-library-search, .pd-library-target {
+  align-items: center;
   display: flex;
-  flex: 1 1 280px;
-  flex-direction: column;
-  gap: 4px;
+  gap: 8px;
   min-width: 0;
+}
+
+.pd-library :is(.pd-library-account, .pd-library-signin, .pd-library-toolbar) .pd-btn {
+  white-space: nowrap;
+}
+
+.pd-library-head {
+  flex-wrap: wrap;
+  min-height: 32px;
+}
+
+.pd-library-head .pd-h1, .pd-library-signin p {
+  flex: 1;
+}
+
+.pd-library-signin strong {
+  color: var(--pd-title);
+  margin-right: 4px;
+}
+
+.pd-library-account .pd-btn {
+  margin-left: 4px;
 }
 
 .pd-library-auth-title {
@@ -1770,39 +1793,99 @@ button.pd-linkbtn {
   gap: 8px;
 }
 
-.pd-library-auth-actions {
-  align-items: center;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
+.pd-library-toolbar .pd-segmented {
+  flex: none;
+  flex-wrap: nowrap;
+  padding: 2px;
 }
 
-.pd-library-toolbar {
-  align-items: center;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px;
-  justify-content: space-between;
-  margin-bottom: 16px;
-  padding: 12px 16px;
+.pd-library-search .pd-input {
+  flex: 0 1 200px;
 }
 
-.pd-pending-field, .pd-library-toolbar-group, .pd-library-search {
-  max-width: 100%;
-  min-width: 0;
+.pd-library-target {
+  flex: 0 1 auto;
+  margin-left: auto;
 }
 
-.pd-library-toolbar-group {
-  align-items: center;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px;
+.pd-library-target .pd-note {
+  flex: none;
 }
 
-.pd-library-search {
-  align-items: center;
-  display: inline-flex;
-  gap: 8px;
+.pd-library-target .pd-select {
+  flex: 0 1 auto;
+  max-width: 240px;
+  min-width: 96px;
+  text-overflow: ellipsis;
+}
+
+@container (max-width: 859px) {
+  .pd-library-toolbar {
+    display: grid;
+    grid-template: 'kind search refresh' 'target target target' / auto 1fr auto;
+  }
+
+  .pd-library-search {
+    grid-area: search;
+  }
+
+  .pd-library-search .pd-input {
+    flex: 1;
+  }
+
+  .pd-library-target {
+    grid-area: target;
+    margin-left: 0;
+  }
+
+  .pd-library-target .pd-select {
+    flex: 1 1 0;
+    max-width: none;
+  }
+
+  .pd-library-toolbar > .pd-btn:last-child {
+    grid-area: refresh;
+    justify-self: end;
+  }
+}
+
+@container (max-width: 519px) {
+  .pd-library-toolbar {
+    grid-template: 'kind refresh' 'search search' 'target target' / 1fr auto;
+  }
+
+  .pd-library-toolbar .pd-segmented {
+    justify-self: start;
+  }
+
+  .pd-library-target {
+    flex-wrap: wrap;
+  }
+
+  .pd-library-target .pd-select + .pd-select {
+    flex-basis: 100%;
+  }
+
+  .pd-library-account {
+    flex-basis: 100%;
+  }
+
+  .pd-library-account .pd-btn {
+    margin-left: auto;
+  }
+
+  .pd-library-signin {
+    flex-wrap: wrap;
+  }
+
+  .pd-library-signin p {
+    flex-basis: 100%;
+  }
+
+  .pd-library-signin .pd-select {
+    flex: 1 1 0;
+    min-width: 0;
+  }
 }
 
 .pd-library-grid {

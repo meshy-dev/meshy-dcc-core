@@ -12,9 +12,11 @@ type Outcome =
 type PathForm = { dccType: string; kind: 'project' | 'app'; project?: string; candidates?: string[] };
 type Paths = { project?: string; dcc_path?: string };
 
-export function useConnectorInstaller() {
+/// `reachable`: whether Core answers. Installs wait while it does not.
+export function useConnectorInstaller(reachable = true) {
   const install = useInstallConnector();
   const pending = useInstallingConnector();
+  const blocked = pending || !reachable;
   const [form, setForm] = useState<PathForm | null>(null);
   const openProject = useCallback((view: ConnectorView) => {
     countConnectorActivity(view.dccType, 'form_opened');
@@ -50,7 +52,7 @@ export function useConnectorInstaller() {
   };
 
   const runInstall = (view: ConnectorView, paths: Paths = {}) => {
-    if (pending) return;
+    if (blocked) return;
     if (view.running) setConfirmation({ view, paths });
     else void execute(view, paths);
   };
@@ -66,7 +68,7 @@ export function useConnectorInstaller() {
     if (form) countConnectorActivity(form.dccType, 'form_cancelled');
     setForm(null);
   };
-  return { pending, outcomes, runInstall, form, openProject, closeForm, confirmation, respond };
+  return { reachable, pending, blocked, outcomes, runInstall, form, openProject, closeForm, confirmation, respond };
 }
 
 export type Installer = ReturnType<typeof useConnectorInstaller>;
@@ -93,7 +95,7 @@ export function RestartConfirmation({ installer, t }: { installer: Installer; t:
       {confirmation.paths.project && <bdi>{confirmation.paths.project}</bdi>}
       <div className="pd-update-actions">
         <button type="button" className="pd-btn secondary" onClick={() => respond(false)}>{t('product.action.cancel')}</button>
-        <button type="button" className="pd-btn primary" onClick={() => respond(true)}>{t('product.connectors.proceed')}</button>
+        <button type="button" className="pd-btn primary" disabled={installer.blocked} onClick={() => respond(true)}>{t('product.connectors.proceed')}</button>
       </div>
     </dialog>
   );
@@ -152,7 +154,7 @@ export function ConnectorPathForm({ view, installer, t, cancelInHeader }: Action
 
 function PathFields({ view, installer, t, form }: ActionProps & { form: PathForm }) {
   const id = useId();
-  const { pending, runInstall } = installer;
+  const { pending, blocked, runInstall } = installer;
   const project = form.kind === 'project';
   const query = useConnectorProjectsQuery(view.dccType, project);
   const projects = query.isError ? [] : query.data?.projects ?? [];
@@ -217,7 +219,7 @@ function PathFields({ view, installer, t, form }: ActionProps & { form: PathForm
           {projects.map((item) => {
             const update = isNewer(view.adapter?.version, item.installed_version ?? undefined);
             return (
-              <button type="button" className="pd-option pd-recent-row" key={item.path} disabled={pending}
+              <button type="button" className="pd-option pd-recent-row" key={item.path} disabled={blocked}
                 onClick={() => runInstall(view, { project: item.path })}>
                 <strong>{item.name}</strong>
                 <bdi className="pd-recent-path" title={item.path}>{item.path}</bdi>
@@ -238,7 +240,7 @@ function PathFields({ view, installer, t, form }: ActionProps & { form: PathForm
         </button>
       )}
       {form.candidates?.map(path => (
-        <button type="button" key={path} className="pd-option pd-candidate" disabled={pending}
+        <button type="button" key={path} className="pd-option pd-candidate" disabled={blocked}
           onClick={() => runInstall(view, { dcc_path: path, project: form.project })}>
           <strong>{projectName(path)}</strong>
           <bdi className="pd-recent-path" title={path}>{path}</bdi>
@@ -272,12 +274,12 @@ function PathFields({ view, installer, t, form }: ActionProps & { form: PathForm
                 : pathPlatform() === 'mac' ? 'product.connectors.app.placeholder' : 'product.connectors.app.other', { app: view.name })}
             required disabled={pending} />
           {pathPlatform() !== 'other' && (
-            <button type="button" className="pd-btn secondary" aria-busy={picker.isPending} disabled={pending} onClick={choose}>
+            <button type="button" className="pd-btn secondary" aria-busy={picker.isPending} disabled={blocked} onClick={choose}>
               {t(project ? 'product.connectors.picker.folder' : 'product.connectors.picker.app')}
             </button>
           )}
           <button type="submit" className={installer.confirmation || pending ? 'pd-btn secondary' : 'pd-btn primary'}
-            disabled={pending}>{t('product.connectors.install')}</button>
+            disabled={blocked}>{t('product.connectors.install')}</button>
         </form>
       )}
       {expanded && notice && <span role="status" className="pd-result pd-note">{t(`product.connectors.picker.${notice}`)}</span>}
@@ -307,7 +309,7 @@ export function ProjectRows({ view, installer, t, local, updatesOnly = false }: 
         <span>{adapter_version}</span>
         {local && update && <button type="button" className="pd-btn sm secondary"
           aria-label={t('product.connectors.update') + ' ' + name} title={project}
-          disabled={installer.pending} onClick={() => installer.runInstall(view, { project })}>
+          disabled={installer.blocked} onClick={() => installer.runInstall(view, { project })}>
           {!updatesOnly && view.adapter?.version
             ? t('product.connectors.updateTo', { version: view.adapter.version }) : t('product.connectors.update')}
         </button>}
@@ -320,7 +322,7 @@ export function UpdateActions({ view, installer, t }: ActionProps) {
   return <>
     <ProjectRows view={view} installer={installer} t={t} local updatesOnly />
     {view.updates.some(item => !item.project) && (
-      <button type="button" className="pd-btn sm secondary" disabled={installer.pending}
+      <button type="button" className="pd-btn sm secondary" disabled={installer.blocked}
         onClick={() => view.perProject ? installer.openProject(view) : installer.runInstall(view)}>
         {t('product.connectors.update')}
       </button>
@@ -339,11 +341,11 @@ export function UpgradeBanner({ view, t, local }: {
       <span>{t(view.restartRequired ? 'product.connectors.restart' : 'product.connectors.upgradeRequired', { app: view.name })}</span>
       {local && <UpdateActions view={view} installer={installer} t={t} />}
       {local && view.perProject && view.installable && !view.restartRequired && !view.updates.some(item => !item.project) && (
-        <button type="button" className="pd-btn sm secondary" disabled={installer.pending}
+        <button type="button" className="pd-btn sm secondary" disabled={installer.blocked}
           onClick={() => installer.openProject(view)}>{t('product.connectors.recent.other')}</button>
       )}
       {local && !view.perProject && view.state === 'available' && (
-        <button type="button" className="pd-btn sm secondary" disabled={installer.pending}
+        <button type="button" className="pd-btn sm secondary" disabled={installer.blocked}
           onClick={() => installer.runInstall(view)}>{t('product.connectors.install')}</button>
       )}
       {local && <ConnectorPathForm view={view} installer={installer} t={t} />}

@@ -21,11 +21,10 @@ function App() {
 
   const nav = useAdminNavigation(t);
   const opsUi = useOpsUiState();
-  // A connector install can finish while a developer panel is open.
-  const installer = useConnectorInstaller();
-
   // The sidebar shows service status and open apps on every page.
   const healthQuery = useHealthQuery(true);
+  // A connector install can finish while a developer panel is open.
+  const installer = useConnectorInstaller(!healthQuery.isError);
   const workersQuery = useWorkersQuery(true);
   const localPage = useMemo(() => isLocalPage(), []);
   const gatewayAddress = window.location.host;

@@ -2156,3 +2156,217 @@ test('a system with no compatible connectors gets one page notice and no availab
   await expect(tile).toContainText('installed');
   await expect(tile).not.toContainText('more available');
 });
+
+const LIBRARY_ITEMS = ['Crate', 'Lighthouse', 'Workbench', 'Cedar'].map((name, i) =>
+  ({ id: `task-${i}`, name, status: 'SUCCEEDED', model_urls: { glb: 'https://assets.meshy.ai/models/1/crate.glb' } }));
+
+function importTarget(dcc: string, id: string, name: string, extra: Record<string, unknown> = {}) {
+  return {
+    instance_id: `${id}-0000-4000-8000-000000000001`, instance_short: id, dcc_type: dcc, display_name: name,
+    status: 'available', import_supported: true, unsupported_reason: null, upgrade_command: null,
+    import_contract: {
+      formats: ['glb'], accepts_animation: true, max_file_size_mb: 1024,
+      supports_project_open_options: dcc === 'substance3d_painter',
+    },
+    ...extra,
+  };
+}
+
+async function mockLibrary(page: Page, options: { signedIn?: boolean; targets?: unknown[]; library?: (route: Route) => unknown } = {}) {
+  await page.route('**/admin/api/cloud/auth/status', route => route.fulfill({ json: options.signedIn === false
+    ? { ok: true, signed_in: false, source: 'none', expired: false, has_refresh_token: false }
+    : { ok: true, signed_in: true, source: 'o_auth_store', region: 'global', expired: false, has_refresh_token: true, generation: 1 } }));
+  await page.route('**/admin/api/cloud/library?**', options.library
+    ?? (route => route.fulfill({ json: { ok: true, data: { items: LIBRARY_ITEMS } } })));
+  await page.route('**/admin/api/imports/targets', route => route.fulfill({ json: {
+    protocol_version: 2, instances: options.targets ?? [importTarget('unity', '1a2b3c4d', 'Unity')], installed_dccs: [], install_commands: [],
+  } }));
+}
+
+/// Visible controls in `scope`, by position: their rows, and any that overlap,
+/// break their text over two lines or leave the page.
+async function controlLayout(page: Page, scope: string) {
+  return page.locator(scope).first().evaluate((root) => {
+    const boxes = [...root.querySelectorAll('button, input, select')].map((el) => ({ el, box: el.getBoundingClientRect() }));
+    const problems: string[] = [];
+    for (const [i, { el, box }] of boxes.entries()) {
+      const name = el.textContent || el.getAttribute('aria-label') || el.tagName;
+      if (box.left < 0 || box.right > document.documentElement.clientWidth) problems.push(`outside: ${name}`);
+      if (box.height > 32) problems.push(`tall: ${name}`);
+      if (el.tagName === 'BUTTON') {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        if (new Set([...range.getClientRects()].map((r) => Math.round(r.bottom))).size > 1) problems.push(`wrapped: ${name}`);
+      }
+      for (const other of boxes.slice(i + 1)) {
+        const b = other.box;
+        if (box.left < b.right - 0.5 && b.left < box.right - 0.5 && box.top < b.bottom - 0.5 && b.top < box.bottom - 0.5) problems.push(`overlap: ${name}`);
+      }
+    }
+    if (document.documentElement.scrollWidth > document.documentElement.clientWidth) problems.push('page scrolls sideways');
+    const rows = [...new Set(boxes.map(({ box }) => Math.round(box.top + box.height / 2)))].sort((a, b) => a - b);
+    return { rows, problems };
+  });
+}
+
+const firstCardTop = (page: Page) => page.locator('.pd-library-card').first().evaluate((el) => el.getBoundingClientRect().top + window.scrollY);
+
+const LONG_TARGETS = [
+  importTarget('substance3d_painter', '9f8e7d6c', 'Moonlit harbor lighthouse keeper cottage final final v12'),
+  importTarget('unity', '1a2b3c4d', 'Unity'),
+  importTarget('blender', '5e6f7a8b', 'Blender', { import_supported: false, unsupported_reason: 'adapter_upgrade_required', upgrade_command: 'x' }),
+];
+
+test.describe('the library toolbar', () => {
+  test('keeps the account in the title row and every control on one plain row at 1280px', async ({ page }) => {
+    await mockLibrary(page);
+    await open(page, 'library');
+    await expect(page.getByText('Crate')).toBeVisible();
+    const heading = await page.getByRole('heading', { level: 1 }).boundingBox();
+    const signOut = await page.getByRole('button', { name: 'Sign out' }).boundingBox();
+    expect(signOut!.y).toBeLessThan(heading!.y + heading!.height);
+    expect(signOut!.x + signOut!.width).toBeCloseTo(1248, 0);
+    await expect(page.locator('.pd-page')).toContainText('Signed in');
+    await expect(page.locator('.pd-page')).toContainText('Global');
+    await expect(page.locator('.pd-page')).not.toContainText(/OAuth|mcp\.meshy|GLOBAL|[Tt]oken/);
+    const toolbar = page.locator('.pd-library-toolbar');
+    await expect(toolbar).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+    const layout = await controlLayout(page, '.pd-library-toolbar');
+    expect(layout.problems).toEqual([]);
+    expect(layout.rows).toHaveLength(1);
+    const heights = await toolbar.locator('.pd-segmented, input, select, .pd-btn').evaluateAll((els) => els.map((el) => el.getBoundingClientRect().height));
+    expect(heights).toEqual([32, 32, 32, 32, 32]);
+    expect(await firstCardTop(page)).toBeLessThanOrEqual(160);
+  });
+
+  test('stacks into four rows on a phone with the first model near the top', async ({ page }) => {
+    await mockLibrary(page);
+    await open(page, 'library');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.getByText('Crate')).toBeVisible();
+    const box = async (name: string, role: 'button' | 'searchbox' | 'combobox') => (await page.getByRole(role, { name }).boundingBox())!;
+    const middle = (b: { y: number; height: number }) => Math.round(b.y + b.height / 2);
+    const [images, refresh, search, filter, target] = [
+      await box('Images', 'button'), await box('Refresh', 'button'), await box('Name or prompt', 'searchbox'),
+      await box('Filter', 'button'), await box('Target DCC', 'combobox'),
+    ];
+    expect(middle(images)).toBe(middle(refresh));
+    expect(middle(search)).toBe(middle(filter));
+    expect(middle(search)).toBeGreaterThan(middle(refresh));
+    expect(middle(target)).toBeGreaterThan(middle(search));
+    expect(search.x).toBeCloseTo(16, 0);
+    expect(filter.x - (search.x + search.width)).toBeLessThanOrEqual(12);
+    for (const b of [refresh, filter, target]) expect(b.x + b.width).toBeCloseTo(374, 0);
+    expect((await controlLayout(page, '.pd-library-toolbar')).problems).toEqual([]);
+    expect(await firstCardTop(page)).toBeLessThanOrEqual(300);
+  });
+
+  for (const locale of SUPPORTED_LOCALES) {
+    test(`fits long names and every state in ${locale}`, async ({ page }) => {
+      let mode: 'items' | 'empty' | 'failed' | 'loading' = 'items';
+      let targets: unknown[] = LONG_TARGETS;
+      await mockLibrary(page, { library: (route) => {
+        if (mode === 'loading') return undefined;
+        return mode === 'failed' ? route.fulfill({ status: 502, json: { error: 'upstream', message: 'Meshy did not answer.' } })
+          : route.fulfill({ json: { ok: true, data: { items: mode === 'items' ? LIBRARY_ITEMS : [] } } });
+      } });
+      await page.route('**/admin/api/imports/targets', route => route.fulfill({ json: { instances: targets, installed_dccs: [] } }));
+      for (const state of ['items', 'empty', 'failed', 'loading', 'no-target'] as const) {
+        mode = state === 'no-target' ? 'items' : state;
+        targets = state === 'no-target' ? [] : LONG_TARGETS;
+        await open(page, 'library', { locale });
+        await expect(page.locator('.pd-library-toolbar')).toBeVisible();
+        await expect(page.locator('.pd-library-toolbar select')).toHaveCount(targets.length ? 2 : 0);
+        if (state === 'items') await expect(page.locator('.pd-library-card')).toHaveCount(4);
+        if (state === 'failed') await expect(page.locator('.pd-error')).toBeVisible();
+        for (const width of [1280, 1024, 800, 600, 390, 320]) {
+          await page.setViewportSize({ width, height: 900 });
+          for (const scope of ['.pd-library-toolbar', '.pd-library-head']) {
+            const layout = await controlLayout(page, scope);
+            expect(layout.problems, `${state} ${width} ${scope}`).toEqual([]);
+            if (width === 1280) expect(layout.rows, `${state} ${scope}`).toHaveLength(1);
+          }
+        }
+      }
+    });
+
+    test(`signs in from one row in ${locale}`, async ({ page }) => {
+      await page.addInitScript(() => { window.open = () => null; });
+      await mockLibrary(page, { signedIn: false });
+      let answer: 'fail' | 'start' = 'fail';
+      await page.route('**/admin/api/cloud/auth/login', route => answer === 'fail'
+        ? route.fulfill({ status: 502, json: { error: 'upstream', message: 'Meshy did not answer.' } })
+        : route.fulfill({ status: 202, json: { ok: true, status: 'awaiting_browser', authorize_url: 'https://www.meshy.ai/oauth/authorize?x=1', region: 'global' } }));
+      await open(page, 'library', { locale });
+      const row = page.locator('.pd-library-signin');
+      const signIn = row.locator('.pd-btn.primary');
+      await expect(signIn).toBeVisible();
+      await expect(row).not.toContainText('OAuth');
+      const text = (await row.locator('p').boundingBox())!;
+      const [region, button] = [(await row.getByRole('combobox').boundingBox())!, (await signIn.boundingBox())!];
+      expect([region.height, button.height]).toEqual([32, 32]);
+      expect(region.y).toBe(button.y);
+      expect(Math.abs(text.y + text.height / 2 - (button.y + 16))).toBeLessThan(2);
+      expect(text.height).toBeLessThan(24);
+      expect(button.x + button.width).toBeCloseTo(1248, 0);
+      await signIn.click();
+      await expect(page.getByRole('alert')).toContainText('Meshy did not answer.');
+      answer = 'start';
+      await signIn.click();
+      await expect(page.locator('.pd-banner a')).toBeVisible();
+      for (const width of [1280, 390, 320]) {
+        await page.setViewportSize({ width, height: 900 });
+        expect((await controlLayout(page, '.pd-library-signin')).problems, `${width}`).toEqual([]);
+      }
+    });
+  }
+});
+
+test('connector installs wait while Core does not answer and resume by themselves', async ({ page }) => {
+  await page.route('**/admin/api/imports/targets', route => route.fulfill({ json: { instances: [] } }));
+  let down = false;
+  let installs = 0;
+  await page.route('**/admin/api/health', route => down ? route.abort() : route.fallback());
+  await page.route('**/admin/api/connectors', route => down ? route.abort() : route.fulfill({ json: {
+    catalog: { latest_checked: true },
+    installed: [{ dcc_type: 'godot', project: '/Games/Island', adapter_version: '0.1.0', installed_at: 1 }],
+    dcc_types: ['blender', 'unity', 'godot'].map(dcc_type => ({ dcc_type, adapters: [
+      { version: '0.2.0', catalog_install_available: true, per_project: dcc_type !== 'blender' },
+    ] })),
+  } }));
+  await page.route('**/admin/api/connectors/install', route => { installs++; return route.abort(); });
+  await page.route('**/admin/api/connectors/unity/projects', route => route.fulfill({ json: {
+    projects: [{ path: '/Games/Sky', name: 'Sky', last_modified_unix: 1, source: 'unity_hub', installed: false }],
+  } }));
+  await open(page, 'connectors');
+  const row = (name: string) => page.locator('.pd-connector').filter({ has: page.getByRole('heading', { name, exact: true }) });
+  await row('Unity').getByRole('button', { name: 'Choose project' }).click();
+  const actions = [
+    row('Blender').getByRole('button', { name: 'Install' }),
+    row('Unity').getByRole('button', { name: /Sky/ }),
+    row('Godot').getByRole('button', { name: /Update/ }),
+    row('Godot').getByRole('button', { name: 'Add to another project' }),
+  ];
+  for (const action of actions) await expect(action).toBeEnabled();
+  const notice = page.getByRole('alert').filter({ hasText: 'meshy-dcc ui' });
+  await expect(notice).toHaveCount(0);
+
+  down = true;
+  await expect(notice).toBeVisible({ timeout: 15_000 });
+  await expect(notice).toContainText('Meshy DCC Core');
+  for (const action of actions) await expect(action).toBeDisabled();
+  await expect(row('Unity').getByRole('button', { name: 'Cancel' })).toBeEnabled();
+  // A text button sits past the column edge, so it stays plain when it waits.
+  await expect(actions[3]).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+  expect((await notice.boundingBox())!.y).toBeLessThan((await page.locator('.pd-connector').first().boundingBox())!.y);
+  // A failed list read says nothing the notice does not, and clears with it.
+  await page.getByRole('button', { name: 'Check for updates' }).click();
+  await expect(page.getByRole('button', { name: 'Check for updates' })).toBeEnabled({ timeout: 10_000 });
+  await expect(page.getByRole('alert')).toHaveCount(1);
+
+  down = false;
+  await expect(notice).toHaveCount(0, { timeout: 15_000 });
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  for (const action of actions) await expect(action).toBeEnabled();
+  expect(installs).toBe(0);
+});

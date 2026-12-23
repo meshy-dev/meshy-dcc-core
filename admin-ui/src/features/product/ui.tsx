@@ -143,6 +143,11 @@ export function ExternalLink({ href, className, children }: { href: string; clas
   );
 }
 
+/// A Meshy service region as the sign-in menu names it.
+export function regionName(region: string, t: T): string {
+  return region === 'global' ? t('product.cloud.regionGlobal') : region === 'cn' ? t('product.cloud.regionCn') : region;
+}
+
 /// "2 h 14 min", "5 min", "40 s".
 export function formatDuration(secs: number, t: T): string {
   const s = Math.max(0, Math.floor(secs));
