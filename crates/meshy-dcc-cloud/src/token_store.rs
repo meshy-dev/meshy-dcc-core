@@ -332,14 +332,20 @@ pub(crate) fn session_of_api_key(key: &str) -> String {
 }
 
 impl StoredCredentials {
+    /// The name of this sign-in: `sign_in_id`, or for credentials stored
+    /// without one a hash of their token, which the refresh that replaces the
+    /// token stores as their `sign_in_id`.
+    pub(crate) fn sign_in_name(&self) -> String {
+        self.sign_in_id.clone().unwrap_or_else(|| {
+            let digest = Sha256::digest(&self.access_token);
+            digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+        })
+    }
+
     /// Which sign-in this is, for [`AuthStatus::session`]. A token refresh
-    /// keeps it. Credentials stored without a `sign_in_id` go by their token
-    /// until the refresh that names them.
+    /// keeps it.
     fn session(&self) -> String {
-        match &self.sign_in_id {
-            Some(id) => session_of("sign-in", id),
-            None => session_of("token", &self.access_token),
-        }
+        session_of("sign-in", &self.sign_in_name())
     }
 }
 

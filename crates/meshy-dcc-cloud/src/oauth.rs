@@ -974,6 +974,7 @@ impl AuthManager {
         };
 
         let refreshed_at = now_unix_secs();
+        let sign_in_name = current.sign_in_name();
         let updated = StoredCredentials {
             region: current.region,
             issuer: current.issuer,
@@ -991,9 +992,7 @@ impl AuthManager {
             // A refresh is the same sign-in. Credentials stored without a
             // name (by an earlier release) get one now: later refreshes are
             // then not taken for new sign-ins.
-            sign_in_id: current
-                .sign_in_id
-                .or_else(|| Some(uuid::Uuid::new_v4().simple().to_string())),
+            sign_in_id: Some(sign_in_name),
             refresh_failed_at: None,
         };
         self.store.save(&updated)?;

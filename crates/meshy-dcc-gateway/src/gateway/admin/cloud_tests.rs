@@ -1621,12 +1621,28 @@ mod tests {
         assert_eq!(auth["signed_in"], true);
         assert_eq!(auth["expired"], true);
         assert_eq!(auth["has_refresh_token"], true);
-        let (status, _) = send_json(router.clone(), local_peer(), Method::GET, library, None).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            store.load_credentials().unwrap().unwrap().access_token,
-            "renewed-token"
-        );
+        // Stored without a name for the sign-in, which the renewal gives it:
+        // still the same session, so the call the page tied to it goes on.
+        let session = auth["session"].as_str().unwrap();
+        let of_session = format!("{library}&session={session}");
+        let get = |uri: String| {
+            let router = router.clone();
+            async move { send_json(router, local_peer(), Method::GET, &uri, None).await }
+        };
+        let (status, body) = get(of_session.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let renewed = store.load_credentials().unwrap().unwrap();
+        assert_eq!(renewed.access_token, "renewed-token");
+        assert!(!renewed.sign_in_id.unwrap().contains("expired-token"));
+        let (_, auth) = get("/api/cloud/auth/status".to_string()).await;
+        assert_eq!(auth["session"], session);
+
+        // Another account's sign-in that needs renewing too is refused.
+        let mut other = expired(1);
+        other.access_token = "expired-token-of-another".to_string();
+        store.save(&other).unwrap();
+        let (status, body) = get(of_session).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
 
         // A renewal the server refuses reads as signed out, so the page
         // offers sign-in instead of a generic error.
