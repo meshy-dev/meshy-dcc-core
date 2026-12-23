@@ -404,6 +404,7 @@ jobs:
       # The installer from this checkout around the binaries of a release, so
       # the service it sets up is real and no Rust is built.
       - name: Install, upgrade and uninstall with the Windows installer
+        timeout-minutes: 8
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}

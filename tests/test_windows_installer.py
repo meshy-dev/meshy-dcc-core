@@ -9,6 +9,7 @@ MESHY_DCC_TEST_INSTALLER_SHOTS names a folder for screenshots of the pages.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import json
 import os
@@ -93,6 +94,19 @@ def _build(out: Path, bin_dir: Path, language: str) -> Path:
     return installer
 
 
+@contextlib.contextmanager
+def _running(installer: Path):
+    """Run ``installer``; a failed test takes a screenshot and ends it."""
+    with subprocess.Popen([str(installer)]) as process:
+        try:
+            yield process
+        except BaseException:
+            _screenshot(f"failed-{installer.stem}")
+            raise
+        finally:
+            process.kill()
+
+
 def _text(window: int) -> str:
     buffer = ctypes.create_unicode_buffer(2048)
     user32.SendMessageW(window, WM_GETTEXT, len(buffer), buffer)
@@ -125,7 +139,7 @@ def _visible(pid: int) -> dict[int, str]:
 def _wait_for(installer: subprocess.Popen[bytes], wanted: str) -> int:
     """Return the window of ``installer`` whose text contains ``wanted``."""
     windows: dict[int, str] = {}
-    deadline = time.monotonic() + 120
+    deadline = time.monotonic() + 60
     while time.monotonic() < deadline and installer.poll() is None:
         windows = _visible(installer.pid)
         for window, text in windows.items():
@@ -218,7 +232,7 @@ def localized(request, tmp_path_factory):
 def test_opening_it_installs_and_the_finish_page_opens_nothing(localized):
     language, path = localized
     finished, open_app, _ = LANGUAGES[language]
-    with subprocess.Popen([str(path)]) as installer:
+    with _running(path) as installer:
         # Nothing is clicked before the finish page: no page comes first.
         _wait_for(installer, finished)
         checkbox = _wait_for(installer, open_app)
@@ -237,7 +251,7 @@ def test_a_failed_service_is_not_called_complete(language, tmp_path):
     for name in ("meshy-dcc.exe", "meshy-dcc-launcher.exe"):
         shutil.copy(Path(os.environ["SYSTEMROOT"]) / "System32/where.exe", broken / name)
     finished, open_app, failed = LANGUAGES[language]
-    with subprocess.Popen([str(_build(tmp_path, broken, language))]) as installer:
+    with _running(_build(tmp_path, broken, language)) as installer:
         _wait_for(installer, failed)
         ok = _wait_for(installer, "OK")
         user32.PostMessageW(ok, BM_CLICK, 0, None)
@@ -247,6 +261,7 @@ def test_a_failed_service_is_not_called_complete(language, tmp_path):
         assert any(failed in text for text in texts)
         assert finished not in texts
         user32.PostMessageW(_wait_for(installer, FINISH[language]), BM_CLICK, 0, None)
+        assert installer.wait(timeout=60) == 0
 
 
 def test_silent_install_upgrade_and_uninstall(localized, tmp_path):
