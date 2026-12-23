@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use super::receipt::{self, InstallReceipt};
 
+mod hub_db;
 #[cfg(test)]
 mod tests;
 
@@ -36,7 +37,11 @@ const EDITOR: &str = "WindowsEditor";
 #[cfg(not(windows))]
 const EDITOR: &str = "MacEditor";
 
-pub fn discover(dcc_type: &str) -> Vec<Project> {
+/// The caller provides a private scratch directory on demand and owns its cleanup.
+pub fn discover<T: AsRef<Path>>(
+    dcc_type: &str,
+    tempdir: impl FnOnce() -> std::io::Result<T>,
+) -> Vec<Project> {
     let config = dirs::config_dir();
     let unreal = if cfg!(windows) {
         vec![dirs::data_local_dir().map(|p| p.join("UnrealEngine"))]
@@ -51,7 +56,7 @@ pub fn discover(dcc_type: &str) -> Vec<Project> {
         unreal: unreal.into_iter().flatten().collect(),
         documents: dirs::document_dir(),
     };
-    collect(dcc_type, &locations, receipt::list())
+    collect_in(dcc_type, &locations, receipt::list(), tempdir)
 }
 
 fn windows_key(path: &str) -> String {
@@ -155,10 +160,26 @@ fn add<'a>(
     Some(row)
 }
 
-fn collect(dcc_type: &str, locations: &Locations, receipts: Vec<InstallReceipt>) -> Vec<Project> {
+fn collect_in<T: AsRef<Path>>(
+    dcc_type: &str,
+    locations: &Locations,
+    receipts: Vec<InstallReceipt>,
+    tempdir: impl FnOnce() -> std::io::Result<T>,
+) -> Vec<Project> {
     let mut rows = Projects::new();
     match (dcc_type, &locations.config) {
-        ("unity", Some(base)) => unity(&mut rows, base),
+        ("unity", Some(base)) => {
+            let folder = base.join("UnityHub");
+            // Even an empty Hub 4 list supersedes the legacy cache.
+            if let Some(current) = tempdir()
+                .ok()
+                .and_then(|scratch| hub_db::projects(&folder, scratch.as_ref()))
+            {
+                rows = current;
+            } else {
+                unity_json(&mut rows, &folder);
+            }
+        }
         ("godot", Some(base)) => godot(&mut rows, base),
         ("unreal", _) => unreal(&mut rows, locations),
         _ => {}
@@ -180,9 +201,9 @@ fn collect(dcc_type: &str, locations: &Locations, receipts: Vec<InstallReceipt>)
     rows
 }
 
-fn unity(rows: &mut Projects, base: &Path) {
-    let Some(hub) = read(&base.join("UnityHub/projects-v1.json"))
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+fn unity_json(rows: &mut Projects, folder: &Path) {
+    let Some(hub) =
+        read(&folder.join("projects-v1.json")).and_then(|s| serde_json::from_str::<Value>(&s).ok())
     else {
         return;
     };
@@ -193,21 +214,37 @@ fn unity(rows: &mut Projects, base: &Path) {
         let Some(dir) = item["path"].as_str().map(Path::new) else {
             continue;
         };
-        let Some(marker) =
-            local(&dir.join("ProjectSettings/ProjectVersion.txt")).filter(fs::Metadata::is_file)
-        else {
-            continue;
-        };
-        let timestamp = item["lastModified"].as_u64().map_or_else(
-            || modified(&marker),
-            |n| if n >= 1_000_000_000_000 { n / 1000 } else { n },
+        unity_project(
+            rows,
+            dir,
+            item["title"].as_str(),
+            item["version"].as_str(),
+            item["lastModified"].as_u64(),
         );
-        if let Some(row) = add(rows, dir, "unity_hub", timestamp) {
-            if let Some(name) = item["title"].as_str().filter(|s| !s.trim().is_empty()) {
-                row.name = name.to_owned();
-            }
-            row.engine_version = item["version"].as_str().map(str::to_owned);
+    }
+}
+
+fn unity_project(
+    rows: &mut Projects,
+    dir: &Path,
+    title: Option<&str>,
+    version: Option<&str>,
+    time: Option<u64>,
+) {
+    let Some(marker) =
+        local(&dir.join("ProjectSettings/ProjectVersion.txt")).filter(fs::Metadata::is_file)
+    else {
+        return;
+    };
+    let timestamp = time.map_or_else(
+        || modified(&marker),
+        |n| if n >= 1_000_000_000_000 { n / 1000 } else { n },
+    );
+    if let Some(row) = add(rows, dir, "unity_hub", timestamp) {
+        if let Some(name) = title.filter(|s| !s.trim().is_empty()) {
+            row.name = name.to_owned();
         }
+        row.engine_version = version.map(str::to_owned);
     }
 }
 

@@ -24,6 +24,7 @@ use crate::gateway::http_registration::entry_mcp_url;
 use crate::gateway::state::GatewayState;
 use crate::gateway::tools::tool_load_skill;
 
+use super::catalog::ConnectorCatalog;
 use super::installed::discover_installed_dccs;
 use super::types::InstalledDccInfo;
 
@@ -95,6 +96,11 @@ pub trait ImportHost: Send + Sync {
 
     /// Installed DCC adapters, without any filesystem path.
     fn installed_hosts(&self) -> Vec<InstalledDccInfo>;
+
+    /// The connector catalog; the bundled one unless the host has another.
+    fn catalog(&self) -> Arc<ConnectorCatalog> {
+        ConnectorCatalog::bundled()
+    }
 
     /// Start an installed host that runs without a project, through the
     /// standard lifecycle start, and wait until it is ready. Returns the ID
@@ -176,22 +182,24 @@ pub type InstalledHostsProvider = Arc<dyn Fn() -> Vec<InstalledDccInfo> + Send +
 #[derive(Clone)]
 pub struct GatewayImportHost {
     gateway: GatewayState,
-    installed: InstalledHostsProvider,
+    /// Replaces this machine's install records.
+    installed: Option<InstalledHostsProvider>,
 }
 
 impl GatewayImportHost {
     #[must_use]
     pub fn new(gateway: GatewayState) -> Self {
-        let registry_dir = gateway.registry.registry_dir().to_path_buf();
-        let installed: InstalledHostsProvider =
-            Arc::new(move || discover_installed_dccs(&registry_dir));
-        Self { gateway, installed }
+        Self {
+            gateway,
+            installed: None,
+        }
     }
 
-    /// Answer [`ImportHost::installed_hosts`] from `provider`.
+    /// Answer [`ImportHost::installed_hosts`] from `provider`, and use the
+    /// bundled catalog: nothing installed or saved on this machine counts.
     #[must_use]
     pub fn with_installed_hosts(mut self, provider: InstalledHostsProvider) -> Self {
-        self.installed = provider;
+        self.installed = Some(provider);
         self
     }
 }
@@ -232,7 +240,17 @@ impl ImportHost for GatewayImportHost {
     }
 
     fn installed_hosts(&self) -> Vec<InstalledDccInfo> {
-        (self.installed)()
+        match &self.installed {
+            Some(provider) => provider(),
+            None => discover_installed_dccs(self.gateway.registry.registry_dir()),
+        }
+    }
+
+    fn catalog(&self) -> Arc<ConnectorCatalog> {
+        match &self.installed {
+            Some(_) => ConnectorCatalog::bundled(),
+            None => ConnectorCatalog::current(),
+        }
     }
 
     async fn launch_host(&self, dcc_type: &str) -> Result<Option<String>, HostError> {

@@ -1597,8 +1597,8 @@ async fn run_handle_url(
     match parsed {
         HandledUrl::Open(open) => {
             let url = build_open_admin_url(resolved_base_url, &open);
-            let opened = !non_interactive && open_url(&url);
-            if !opened {
+            let opened = !open.quiet && !non_interactive && open_url(&url);
+            if !opened && !open.quiet {
                 let _ = writer.diagnostic(&format!("Meshy DCC Core: {url}"));
             }
             Ok(serde_json::json!({

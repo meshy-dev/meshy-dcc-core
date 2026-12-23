@@ -9,7 +9,9 @@ use clap::Args;
 use meshy_dcc_gateway::{
     AdminPersistConfig, GatewayConfig, GatewayRunner, RelaySourceConfig, STANDALONE_GATEWAY_DCC,
 };
-use meshy_dcc_transport::discovery::types::ServiceStatus;
+use meshy_dcc_gateway_ensure::launch_flags::{self, LAUNCH_FLAGS_METADATA, LaunchFlags};
+use meshy_dcc_transport::discovery::file_registry::FileRegistry;
+use meshy_dcc_transport::discovery::types::{GATEWAY_SENTINEL_DCC_TYPE, ServiceStatus};
 
 const DAEMONIZED_ENV: &str = "MESHY_DCC__DAEMONIZED";
 
@@ -93,15 +95,16 @@ pub struct GatewayArgs {
     pub registry_dir: Option<PathBuf>,
 
     /// Disable the Admin UI.
+    // The on/off options are `None` when neither the flag nor the variable is
+    // set: a restart passes on what was set, `false` included.
     #[arg(
         long,
         env = "MESHY_DCC_NO_ADMIN",
-        default_value = "false",
         num_args = 0..=1,
         default_missing_value = "true",
         value_parser = clap::builder::BoolishValueParser::new()
     )]
-    pub no_admin: bool,
+    pub no_admin: Option<bool>,
 
     /// URL prefix for the Admin UI.
     #[arg(long, env = "MESHY_DCC_ADMIN_PATH", default_value = "/admin")]
@@ -116,12 +119,11 @@ pub struct GatewayArgs {
     #[arg(
         long,
         env = "MESHY_DCC_DISCOVER_MDNS",
-        default_value = "false",
         num_args = 0..=1,
         default_missing_value = "true",
         value_parser = clap::builder::BoolishValueParser::new()
     )]
-    pub discover_mdns: bool,
+    pub discover_mdns: Option<bool>,
 
     /// Tunnel relay discovery source, as `ADMIN_URL=PUBLIC_BASE_URL`.
     ///
@@ -139,12 +141,11 @@ pub struct GatewayArgs {
     #[arg(
         long,
         env = "MESHY_DCC_GATEWAY_PERSIST",
-        default_value = "false",
         num_args = 0..=1,
         default_missing_value = "true",
         value_parser = clap::builder::BoolishValueParser::new()
     )]
-    pub gateway_persist: bool,
+    pub gateway_persist: Option<bool>,
 
     /// Wait instead of exiting when another gateway already serves the port,
     /// and take the port over once it is free. The macOS login service runs
@@ -167,12 +168,11 @@ pub struct GatewayArgs {
     #[arg(
         long,
         env = "MESHY_DCC_SEMANTIC_SEARCH_ENABLED",
-        default_value = "false",
         num_args = 0..=1,
         default_missing_value = "true",
         value_parser = clap::builder::BoolishValueParser::new()
     )]
-    pub semantic_search_enabled: bool,
+    pub semantic_search_enabled: Option<bool>,
 
     /// Detach from the terminal and run as a background daemon.
     /// On Unix this respawns a fresh child in a new session; on Windows
@@ -206,6 +206,17 @@ impl GatewayArgs {
         self.gateway_idle_timeout_secs
             .unwrap_or(meshy_dcc_gateway::gateway::idle_timeout::SERVER_DEFAULT)
     }
+
+    /// The on/off options that were set, for the next gateway of a restart.
+    fn launch_flags(&self) -> LaunchFlags {
+        LaunchFlags::new([
+            (launch_flags::NO_ADMIN, self.no_admin),
+            #[cfg(feature = "mdns")]
+            (launch_flags::DISCOVER_MDNS, self.discover_mdns),
+            (launch_flags::GATEWAY_PERSIST, self.gateway_persist),
+            (launch_flags::SEMANTIC_SEARCH, self.semantic_search_enabled),
+        ])
+    }
 }
 
 /// Restart the gateway daemon by gracefully stopping the old process
@@ -228,6 +239,9 @@ pub async fn restart_gateway(args: &GatewayArgs) -> anyhow::Result<()> {
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("--restart requires --pidfile <PATH>"))?;
 
+    // Before reading the PID: another restart may be replacing that gateway.
+    let _lock = meshy_dcc_gateway_ensure::lock_launches_for_restart(&registry_dir(args)?).await?;
+
     // ── 1. Read old PID ──────────────────────────────────────────────
     let old_pid = match meshy_dcc_gateway_ensure::read_pid_from_pidfile(Some(pidfile)) {
         Some(pid) => pid,
@@ -249,8 +263,12 @@ pub async fn restart_gateway(args: &GatewayArgs) -> anyhow::Result<()> {
         );
         let _ = std::fs::remove_file(pidfile);
         // Fall through to fresh start.
-        return restart_spawn_new(args).await;
+        return restart_spawn_new(args, args.launch_flags()).await;
     }
+
+    // What this restart sets, then what the old gateway was started with.
+    // Read before it stops and its registry row goes.
+    let flags = args.launch_flags().or(recorded_launch_flags(args, old_pid));
 
     eprintln!("Stopping gateway daemon (pid {old_pid})...");
     meshy_dcc_gateway_ensure::stop_process(old_pid)
@@ -269,14 +287,36 @@ pub async fn restart_gateway(args: &GatewayArgs) -> anyhow::Result<()> {
     }
 
     // ── 3. Spawn new detached gateway ───────────────────────────────
-    restart_spawn_new(args).await
+    restart_spawn_new(args, flags).await
 }
 
-/// Spawn the new detached gateway process and wait for it to become ready.
-async fn restart_spawn_new(args: &GatewayArgs) -> anyhow::Result<()> {
-    let exe = std::env::current_exe()
-        .map_err(|e| anyhow::anyhow!("cannot resolve current executable: {e}"))?;
+fn registry_dir(args: &GatewayArgs) -> anyhow::Result<PathBuf> {
+    match &args.registry_dir {
+        Some(dir) => Ok(dir.clone()),
+        None => meshy_dcc_gateway_ensure::default_registry_dir(),
+    }
+}
 
+/// The on/off options the gateway `pid` recorded in its registry row.
+fn recorded_launch_flags(args: &GatewayArgs, pid: u32) -> LaunchFlags {
+    let Some(snapshot) = registry_dir(args)
+        .ok()
+        .and_then(|dir| FileRegistry::read_snapshot(&dir).ok())
+    else {
+        return LaunchFlags::default();
+    };
+    snapshot
+        .live
+        .iter()
+        .filter(|entry| entry.dcc_type == GATEWAY_SENTINEL_DCC_TYPE)
+        .find(|entry| entry.metadata.get("gateway_process_pid") == Some(&pid.to_string()))
+        .and_then(|entry| entry.metadata.get(LAUNCH_FLAGS_METADATA))
+        .map(|flags| LaunchFlags::parse(flags))
+        .unwrap_or_default()
+}
+
+/// The command line of the gateway that replaces the one `args` restarts.
+fn replacement_args(args: &GatewayArgs, flags: &LaunchFlags) -> Vec<std::ffi::OsString> {
     // Build the CLI args for the child: `gateway --host ... --daemon --pidfile ...`
     // The child will daemonize itself (MESHY_DCC__DAEMONIZED=1).
     let mut child_args: Vec<std::ffi::OsString> = Vec::new();
@@ -293,9 +333,12 @@ async fn restart_spawn_new(args: &GatewayArgs) -> anyhow::Result<()> {
         "--remote-port",
         &args.remote_port.to_string(),
     );
-    if args.no_admin {
-        child_args.push(std::ffi::OsString::from("--no-admin"));
-    }
+    push_arg(
+        &mut child_args,
+        "--stale-timeout-secs",
+        &args.stale_timeout_secs.to_string(),
+    );
+    child_args.extend(flags.args());
     if args.admin_path != "/admin" {
         child_args.push(std::ffi::OsString::from("--admin-path"));
         child_args.push(std::ffi::OsString::from(&args.admin_path));
@@ -303,9 +346,6 @@ async fn restart_spawn_new(args: &GatewayArgs) -> anyhow::Result<()> {
     if let Some(ref dir) = args.registry_dir {
         child_args.push(std::ffi::OsString::from("--registry-dir"));
         child_args.push(std::ffi::OsString::from(dir.as_os_str()));
-    }
-    if args.gateway_persist {
-        child_args.push(std::ffi::OsString::from("--gateway-persist"));
     }
     if args.standby {
         child_args.push(std::ffi::OsString::from("--standby"));
@@ -322,12 +362,6 @@ async fn restart_spawn_new(args: &GatewayArgs) -> anyhow::Result<()> {
         child_args.push(std::ffi::OsString::from("--pidfile"));
         child_args.push(std::ffi::OsString::from(pidfile.as_os_str()));
     }
-    #[cfg(feature = "mdns")]
-    {
-        if args.discover_mdns {
-            child_args.push(std::ffi::OsString::from("--discover-mdns"));
-        }
-    }
     for rs in &args.relay_sources {
         child_args.push(std::ffi::OsString::from("--relay-source"));
         child_args.push(std::ffi::OsString::from(format!(
@@ -335,6 +369,14 @@ async fn restart_spawn_new(args: &GatewayArgs) -> anyhow::Result<()> {
             rs.0.admin_url, rs.0.public_base_url
         )));
     }
+    child_args
+}
+
+/// Spawn the new detached gateway process and wait for it to become ready.
+async fn restart_spawn_new(args: &GatewayArgs, flags: LaunchFlags) -> anyhow::Result<()> {
+    let exe = std::env::current_exe()
+        .map_err(|e| anyhow::anyhow!("cannot resolve current executable: {e}"))?;
+    let child_args = replacement_args(args, &flags);
 
     // Re-read pidfile after child daemonizes (child writes its new PID).
     let pidfile_path = args.pidfile.as_deref().unwrap(); // guaranteed Some by caller
@@ -361,10 +403,7 @@ async fn restart_spawn_new(args: &GatewayArgs) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("could not read new PID from pidfile"))?;
 
     let version = env!("CARGO_PKG_VERSION");
-    let log_dir = match args.registry_dir.clone() {
-        Some(dir) => dir,
-        None => meshy_dcc_gateway_ensure::default_registry_dir()?,
-    };
+    let log_dir = registry_dir(args)?;
 
     eprintln!("Gateway daemon started (pid {new_pid}, version {version})");
     eprintln!("Logs: {}", log_dir.display());
@@ -400,30 +439,24 @@ pub fn build_gateway_config(args: &GatewayArgs, gateway_name: &str) -> GatewayCo
         registry_dir: args.registry_dir.clone(),
         adapter_dcc: Some(STANDALONE_GATEWAY_DCC.to_string()),
         #[cfg(feature = "mdns")]
-        discover_mdns: args.discover_mdns,
+        discover_mdns: args.discover_mdns.unwrap_or(false),
         relay_sources: args
             .relay_sources
             .iter()
             .map(|source| source.0.clone())
             .collect(),
-        admin_enabled: !args.no_admin,
+        admin_enabled: !args.no_admin.unwrap_or(false),
         admin_path: args.admin_path.clone(),
         admin_persist: AdminPersistConfig {
             sqlite_path: std::env::var_os("MESHY_DCC_GATEWAY_ADMIN_DB").map(PathBuf::from),
             sqlite_retention_days: admin_retention,
             ..AdminPersistConfig::default()
         },
-        gateway_persist: args.gateway_persist
-            || std::env::var("MESHY_DCC_GATEWAY_PERSIST")
-                .ok()
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false),
+        // The variables are read by the parser, where a flag overrides them.
+        gateway_persist: args.gateway_persist.unwrap_or(false),
         gateway_idle_timeout_secs: args.gateway_idle_timeout_secs(),
-        semantic_search_enabled: args.semantic_search_enabled
-            || std::env::var("MESHY_DCC_SEMANTIC_SEARCH_ENABLED")
-                .ok()
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false),
+        launch_flags: args.launch_flags(),
+        semantic_search_enabled: args.semantic_search_enabled.unwrap_or(false),
         ..GatewayConfig::default()
     }
 }
@@ -519,11 +552,7 @@ pub async fn run(args: GatewayArgs) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let gateway_persist = args.gateway_persist
-        || std::env::var("MESHY_DCC_GATEWAY_PERSIST")
-            .ok()
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+    let gateway_persist = args.gateway_persist.unwrap_or(false);
     let gateway_idle_timeout_secs = args.gateway_idle_timeout_secs();
 
     tracing::info!(
@@ -735,9 +764,33 @@ mod tests {
         use clap::Parser;
         let cli = Cli::try_parse_from(["gw", "--gateway-persist=1", "--daemon=no", "--no-admin"])
             .expect("boolish flag values must parse");
-        assert!(cli.args.gateway_persist);
+        assert_eq!(cli.args.gateway_persist, Some(true));
         assert!(!cli.args.daemon);
-        assert!(cli.args.no_admin);
+        assert_eq!(cli.args.no_admin, Some(true));
+    }
+
+    /// The replacement gets what was set, `false` included, and what the old
+    /// gateway recorded; an option nobody set is left to its default.
+    #[test]
+    fn a_restart_passes_on_the_options_that_were_set() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: GatewayArgs,
+        }
+        let cli = Cli::try_parse_from(["gw", "--gateway-persist=false"]).unwrap();
+        let recorded = LaunchFlags::parse("--no-admin --gateway-persist");
+        let args = replacement_args(&cli.args, &cli.args.launch_flags().or(recorded));
+        assert!(args.contains(&"--no-admin".into()), "{args:?}");
+        assert!(args.contains(&"--gateway-persist=false".into()), "{args:?}");
+        assert!(!args.contains(&"--gateway-persist".into()), "{args:?}");
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.to_string_lossy().contains("semantic")),
+            "{args:?}"
+        );
     }
 
     /// An explicit idle timeout equal to the default stays explicit, so a
@@ -788,16 +841,16 @@ mod tests {
             remote_host: "127.0.0.1".to_string(),
             remote_port: 0,
             registry_dir: None,
-            no_admin: true,
+            no_admin: Some(true),
             admin_path: "/admin".to_string(),
             stale_timeout_secs: 30,
             #[cfg(feature = "mdns")]
-            discover_mdns: false,
+            discover_mdns: Some(false),
             relay_sources: vec![source],
-            gateway_persist: false,
+            gateway_persist: Some(false),
             standby: false,
             gateway_idle_timeout_secs: Some(30),
-            semantic_search_enabled: false,
+            semantic_search_enabled: Some(false),
             daemon: false,
             pidfile: None,
             restart: false,
@@ -931,16 +984,16 @@ mod tests {
             remote_host: "127.0.0.1".to_string(),
             remote_port: 0,
             registry_dir: Some(registry.to_path_buf()),
-            no_admin: true,
+            no_admin: Some(true),
             admin_path: "/admin".to_string(),
             stale_timeout_secs: 30,
             #[cfg(feature = "mdns")]
-            discover_mdns: false,
+            discover_mdns: Some(false),
             relay_sources: Vec::new(),
-            gateway_persist: true,
+            gateway_persist: Some(true),
             standby,
             gateway_idle_timeout_secs: Some(0),
-            semantic_search_enabled: false,
+            semantic_search_enabled: Some(false),
             daemon: false,
             pidfile: None,
             restart: false,
@@ -1065,16 +1118,16 @@ mod tests {
             remote_host: "127.0.0.1".to_string(),
             remote_port: 0,
             registry_dir: Some(dir.path().to_path_buf()),
-            no_admin: true,
+            no_admin: Some(true),
             admin_path: "/admin".to_string(),
             stale_timeout_secs: 30,
             #[cfg(feature = "mdns")]
-            discover_mdns: false,
+            discover_mdns: Some(false),
             relay_sources: Vec::new(),
-            gateway_persist: false,
+            gateway_persist: Some(false),
             standby: false,
             gateway_idle_timeout_secs: Some(30),
-            semantic_search_enabled: false,
+            semantic_search_enabled: Some(false),
             daemon: false,
             pidfile: None,
             restart: false,
@@ -1126,16 +1179,16 @@ mod tests {
             remote_host: "127.0.0.1".to_string(),
             remote_port: 0,
             registry_dir: Some(dir.path().to_path_buf()),
-            no_admin: true,
+            no_admin: Some(true),
             admin_path: "/admin".to_string(),
             stale_timeout_secs: 30,
             #[cfg(feature = "mdns")]
-            discover_mdns: false,
+            discover_mdns: Some(false),
             relay_sources: Vec::new(),
-            gateway_persist: false,
+            gateway_persist: Some(false),
             standby: false,
             gateway_idle_timeout_secs: Some(1),
-            semantic_search_enabled: false,
+            semantic_search_enabled: Some(false),
             daemon: false,
             pidfile: None,
             restart: false,
@@ -1207,16 +1260,16 @@ mod tests {
             remote_host: "0.0.0.0".to_string(),
             remote_port: 59765,
             registry_dir: None,
-            no_admin: false,
+            no_admin: Some(false),
             admin_path: "/admin".to_string(),
             stale_timeout_secs: 30,
             #[cfg(feature = "mdns")]
-            discover_mdns: false,
+            discover_mdns: Some(false),
             relay_sources: Vec::new(),
-            gateway_persist: false,
+            gateway_persist: Some(false),
             standby: false,
             gateway_idle_timeout_secs: Some(30),
-            semantic_search_enabled: false,
+            semantic_search_enabled: Some(false),
             daemon: false,
             pidfile: None,
             restart: false,
@@ -1233,16 +1286,16 @@ mod tests {
             remote_host: "0.0.0.0".to_string(),
             remote_port: 59765,
             registry_dir: None,
-            no_admin: false,
+            no_admin: Some(false),
             admin_path: "/admin".to_string(),
             stale_timeout_secs: 30,
             #[cfg(feature = "mdns")]
-            discover_mdns: false,
+            discover_mdns: Some(false),
             relay_sources: Vec::new(),
-            gateway_persist: false,
+            gateway_persist: Some(false),
             standby: false,
             gateway_idle_timeout_secs: Some(30),
-            semantic_search_enabled: false,
+            semantic_search_enabled: Some(false),
             daemon: false,
             pidfile: Some(std::path::PathBuf::from("/tmp/gw.pid")),
             restart: false,
@@ -1261,16 +1314,16 @@ mod tests {
             remote_host: "0.0.0.0".to_string(),
             remote_port: 0,
             registry_dir: None,
-            no_admin: true,
+            no_admin: Some(true),
             admin_path: "/admin".to_string(),
             stale_timeout_secs: 30,
             #[cfg(feature = "mdns")]
-            discover_mdns: false,
+            discover_mdns: Some(false),
             relay_sources: Vec::new(),
-            gateway_persist: false,
+            gateway_persist: Some(false),
             standby: false,
             gateway_idle_timeout_secs: Some(30),
-            semantic_search_enabled: false,
+            semantic_search_enabled: Some(false),
             daemon: true,
             pidfile: None, // no pidfile → restart must fail
             restart: true,
@@ -1341,16 +1394,16 @@ mod tests {
             remote_host: "127.0.0.1".to_string(),
             remote_port: 0,
             registry_dir: Some(registry_dir.to_path_buf()),
-            no_admin: true,
+            no_admin: Some(true),
             admin_path: "/admin".to_string(),
             stale_timeout_secs: 30,
             #[cfg(feature = "mdns")]
-            discover_mdns: false,
+            discover_mdns: Some(false),
             relay_sources: Vec::new(),
-            gateway_persist: false,
+            gateway_persist: Some(false),
             standby: false,
             gateway_idle_timeout_secs: Some(30),
-            semantic_search_enabled: false,
+            semantic_search_enabled: Some(false),
             daemon: false,
             pidfile: None,
             restart: false,

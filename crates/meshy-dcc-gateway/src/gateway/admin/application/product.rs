@@ -27,6 +27,7 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use meshy_dcc_gateway_ensure::registered_service::replacement_idle_timeout;
 use meshy_dcc_lifecycle::application::install::InstallExecutionReport;
 use meshy_dcc_lifecycle::domain::install::InstallRequest;
 use meshy_dcc_ops::agent_skill;
@@ -230,7 +231,16 @@ pub async fn handle_connector_projects(
     };
     let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let projects = connectors::projects::discover(&dcc_type);
+        let projects = connectors::projects::discover(&dcc_type, || {
+            let mut builder = tempfile::Builder::new();
+            builder.prefix("meshy-hub-");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o700));
+            }
+            builder.tempdir()
+        });
         Json(json!({"dcc_type": dcc_type, "projects": projects}))
     });
     match tokio::time::timeout(Duration::from_secs(5), task).await {
@@ -898,7 +908,11 @@ fn spawn_gateway_restart(
     let idle = if s.gateway.gateway_persist {
         0
     } else {
-        s.gateway.gateway_idle_timeout_secs
+        replacement_idle_timeout(
+            "127.0.0.1",
+            s.gateway.own_port,
+            s.gateway.gateway_idle_timeout_secs,
+        )
     };
     let (remote_host, remote_port) = s
         .remote_listener

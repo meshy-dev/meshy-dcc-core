@@ -99,6 +99,18 @@ describe('connectorViews', () => {
     expect(view).toMatchObject({ installedVersion: '0.1.5', running: true, updateAvailable: false });
   });
 
+  it('offers one global update for old projects and prefers the resulting global receipt', () => {
+    const project = { ...payload.installed[0], project: '/project' };
+    const global = { ...payload.installed[0], adapter_version: '0.1.5' };
+    const before = connectorViews({ ...payload, installed: [project] })[0];
+    expect(before.perProject).toBe(false);
+    expect(before.updates).toEqual([{ version: '0.1.0' }]);
+    for (const installed of [[project, global], [global, project]]) {
+      expect(connectorViews({ ...payload, installed })[0])
+        .toMatchObject({ installedVersion: '0.1.5', updateAvailable: false });
+    }
+  });
+
   it('does not hide an outdated project behind a newer install in another project', () => {
     const view = connectorViews({
       dcc_types: [{ dcc_type: 'unity', adapters: [{ name: 'u', version: '0.1.5', catalog_install_available: true, per_project: true }] }],
