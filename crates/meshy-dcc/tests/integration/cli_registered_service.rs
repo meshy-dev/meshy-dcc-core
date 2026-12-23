@@ -683,6 +683,11 @@ fn a_killed_restart_leaves_the_options_to_the_next_gateway() {
         std::thread::sleep(Duration::from_secs(1));
         json_output(&next.output().unwrap());
         let status = get(port, "/admin/api/health").unwrap().0;
+        // It answers a moment before it removes them.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while kept.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let left = kept.exists();
         // Recorded like options that were set, so another restart has them.
         json_output(
