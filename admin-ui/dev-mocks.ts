@@ -1478,6 +1478,8 @@ export function adminApiMockPlugin(): Plugin {
         const url = req.url ?? '';
         const requestUrl = new URL(url, 'http://admin.local');
         const pathname = requestUrl.pathname;
+        const projects = pathname.match(/^\/connectors\/([^/]+)\/projects$/);
+        if (projects) return send(res, 200, { dcc_type: projects[1], projects: [] });
         if (pathname === '/connectors/install' && req.method === 'POST') {
           const body = await readJsonBody(req);
           const dccType = String(body.dcc_type ?? '');

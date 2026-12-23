@@ -856,10 +856,35 @@ mod endpoint_contracts {
     }
 
     #[tokio::test]
+    async fn recent_projects_accept_only_local_requests_from_our_page() {
+        let app = admin_router();
+        let request = || {
+            let mut req = post_json(
+                "/api/connectors/custom/projects",
+                json!({}),
+                Some([127, 0, 0, 1]),
+            );
+            *req.method_mut() = axum::http::Method::GET;
+            req.headers_mut()
+                .insert("host", "localhost".parse().unwrap());
+            req
+        };
+        let mut foreign = request();
+        foreign
+            .headers_mut()
+            .insert("origin", "https://example.com".parse().unwrap());
+        assert_eq!(send(app.clone(), foreign).await.0, StatusCode::FORBIDDEN);
+        let (status, body) = send(app, request()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"dcc_type": "custom", "projects": []}));
+    }
+
+    #[tokio::test]
     async fn installs_and_config_writes_refuse_remote_peers() {
         let app = admin_router();
         for (method, uri) in [
             ("POST", "/api/connectors/activity"),
+            ("GET", "/api/connectors/unity/projects"),
             ("POST", "/api/report"),
             ("POST", "/api/update"),
             ("POST", "/api/skill-library/reload"),

@@ -1215,7 +1215,50 @@ span.pd-stat-label {
   padding: 8px 0;
 }
 
+.pd-project-form,
+.pd-path-entry {
+  min-width: 0;
+}
+
+.pd-path-entry {
+  display: flex;
+  flex: 1 1 360px;
+  gap: 8px;
+}
+
+.pd-recent {
+  background: var(--pd-card);
+  border: 1px solid var(--pd-line);
+  border-radius: 10px;
+  display: grid;
+  flex: 1 0 100%;
+  font-size: 13px;
+  gap: 10px;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  padding: 12px 14px;
+}
+
+.pd-recent-row {
+  align-items: center;
+  border-top: 1px solid var(--pd-line);
+  display: flex;
+  gap: 10px;
+  padding-top: 10px;
+}
+
+.pd-recent-row strong {
+  overflow-wrap: anywhere;
+}
+
+.pd-recent-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .pd-project-form .pd-input {
+  min-width: 0;
   flex: 1 1 320px;
 }
 

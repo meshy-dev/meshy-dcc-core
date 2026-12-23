@@ -1,7 +1,7 @@
 import { useCallback, useId, useState } from 'react';
-import { countConnectorActivity, errorCode, errorMessage, useInstallConnector, useInstallingConnector } from './api';
-import type { ConnectorView, InstallReport } from './model';
-import type { T } from './ui';
+import { countConnectorActivity, errorCode, errorMessage, useConnectorProjectsQuery, useInstallConnector, useInstallingConnector } from './api';
+import { isNewer, type ConnectorView, type InstallReport } from './model';
+import { Tag, type T } from './ui';
 
 /// Why an install report failed, in the words the CLI used.
 function reportReason(report: InstallReport): string {
@@ -70,28 +70,77 @@ type Installer = ReturnType<typeof useConnectorInstaller>;
 type ActionProps = { view: ConnectorView; installer: Installer; t: T };
 
 export function ConnectorPathForm({ view, installer, t }: ActionProps) {
-  const id = useId();
-  const { form, pending, runInstall } = installer;
+  const form = installer.form;
   if (form?.dccType !== view.dccType) return null;
+  return <PathFields key={form.dccType + form.kind} view={view} installer={installer} t={t} form={form} />;
+}
+
+function PathFields({ view, installer, t, form }: ActionProps & { form: PathForm }) {
+  const id = useId();
+  const { pending, runInstall } = installer;
+  const project = form.kind === 'project';
+  const query = useConnectorProjectsQuery(view.dccType, project);
+  const projects = query.isError ? [] : query.data?.projects ?? [];
+  const [manual, setManual] = useState(false);
+  const expanded = !project || manual || (!query.isPending && !projects.length);
   return (
-    <form className="pd-project-form" onSubmit={(e) => {
-      e.preventDefault();
-      const path = String(new FormData(e.currentTarget).get('path') ?? '').trim();
-      if (path) void runInstall(view, form.kind === 'app' ? { dcc_path: path, project: form.project } : { project: path });
-    }}>
-      <label className="pd-sr-only" htmlFor={id}>
-        {form.kind === 'app' ? t('product.connectors.app.label', { app: view.name }) : t('product.connectors.project.label')}
-      </label>
-      <input id={id} key={form.kind} className="pd-input pd-mono-text" name="path" autoFocus
-        placeholder={form.kind === 'app' ? t('product.connectors.app.placeholder', { app: view.name }) : t('product.connectors.project.placeholder')}
-        required disabled={pending} />
-      <button type="submit" className="pd-btn primary" disabled={pending}>
-        {t('product.connectors.install')}
-      </button>
+    <div className="pd-project-form">
+      {project && (
+        <section className="pd-recent" aria-labelledby={id + '-title'}>
+          <strong id={id + '-title'}>{t('product.connectors.recent.title')}</strong>
+          {!projects.length && <span className="pd-list-desc" aria-live="polite">
+            {t(query.isPending ? 'product.connectors.recent.loading'
+              : query.isError ? 'product.connectors.recent.failed' : 'product.connectors.recent.empty')}
+          </span>}
+          {projects.map((item) => {
+            const update = isNewer(view.adapter?.version, item.installed_version ?? undefined);
+            return (
+              <div className="pd-recent-row" key={item.path}>
+                <div className="pd-list-text">
+                  <div className="pd-list-title">
+                    <strong>{item.name}</strong>
+                    {item.engine_version && <Tag tone="muted">{item.engine_version}</Tag>}
+                    {item.installed && <Tag tone={update ? 'warn' : 'ok'}>
+                      {t('product.connectors.recent.installed', { version: item.installed_version ?? '' })}
+                      {update && ' · ' + t('product.connectors.recent.available')}
+                    </Tag>}
+                  </div>
+                  <span className="pd-list-desc pd-recent-path" title={item.path}>
+                    {t(`product.connectors.recent.${item.source}`)} · <bdi>{item.path}</bdi>
+                  </span>
+                </div>
+                <button type="button" className="pd-btn secondary sm" disabled={pending}
+                  onClick={() => void runInstall(view, { project: item.path })}>
+                  {t(update ? 'product.connectors.update' : item.installed ? 'product.connectors.recent.reinstall' : 'product.connectors.install')}
+                </button>
+              </div>
+            );
+          })}
+        </section>
+      )}
+      {project && (projects.length > 0 || query.isPending) && (
+        <button type="button" className="pd-btn tertiary" aria-expanded={expanded}
+          disabled={pending} onClick={() => setManual(!manual)}>{t('product.connectors.recent.other')}</button>
+      )}
+      {expanded && (
+        <form className="pd-path-entry" onSubmit={(e) => {
+          e.preventDefault();
+          const path = String(new FormData(e.currentTarget).get('path') ?? '').trim();
+          if (path) void runInstall(view, project ? { project: path } : { dcc_path: path, project: form.project });
+        }}>
+          <label className="pd-sr-only" htmlFor={id}>
+            {project ? t('product.connectors.project.label') : t('product.connectors.app.label', { app: view.name })}
+          </label>
+          <input id={id} className="pd-input pd-mono-text" name="path" autoFocus
+            placeholder={project ? t('product.connectors.project.placeholder') : t('product.connectors.app.placeholder', { app: view.name })}
+            required disabled={pending} />
+          <button type="submit" className="pd-btn primary" disabled={pending}>{t('product.connectors.install')}</button>
+        </form>
+      )}
       <button type="button" className="pd-btn tertiary" disabled={pending} onClick={installer.closeForm}>
         {t('product.action.cancel')}
       </button>
-    </form>
+    </div>
   );
 }
 

@@ -15,9 +15,11 @@ meshy-dcc-updater.workspace = true
 anyhow.workspace = true
 dirs.workspace = true
 reqwest.workspace = true
+rusqlite = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+time = { workspace = true, features = ["parsing"] }
 tokio.workspace = true
 toml = "1"
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
@@ -26,4 +28,5 @@ workspace-hack = { version = "0.1", path = "../workspace-hack" }
 axum = { workspace = true, features = ["http1", "tokio"] }
 meshy-dcc-test-utils.workspace = true
 meshy-dcc-transport.workspace = true
+rusqlite.workspace = true
 tempfile.workspace = true

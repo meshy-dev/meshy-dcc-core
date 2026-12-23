@@ -5,6 +5,9 @@
 //! installation work onto `tokio::task::spawn_blocking`.
 
 mod inventory;
+// Project discovery is used only by the local admin page.
+#[cfg(any(test, feature = "rusqlite"))]
+pub mod projects;
 pub mod usage;
 
 use std::path::{Path, PathBuf};
