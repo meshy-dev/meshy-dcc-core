@@ -103,7 +103,10 @@ export function SkillsPanel({ t, local, rows }: { t: T; local: boolean; rows: In
                   <DccLogo dccType={instance.dcc_type} name={dccName(instance.dcc_type)} size={24} />
                   <div className="pd-list-text">
                     <div className="pd-list-title"><h3>{row ? appLabel(row) : dccName(instance.dcc_type)}</h3></div>
-                    <span className="pd-list-desc">{[scene, shortId(instance.instance_id)].filter(Boolean).join(' · ')}</span>
+                    <span className="pd-list-desc pd-facts">
+                      {scene && <span>{scene}</span>}
+                      <span>{shortId(instance.instance_id)}</span>
+                    </span>
                   </div>
                   <span className="pd-skill-count">
                     {t('product.skills.instanceCount', { loaded: instance.loaded.length, total: instance.skill_count })}
@@ -113,7 +116,7 @@ export function SkillsPanel({ t, local, rows }: { t: T; local: boolean; rows: In
                 {!instance.error && instance.loaded.length === 0 ? <p className="pd-note">{t('product.skills.noneLoaded')}</p> : null}
                 {instance.loaded.length > 0 ? (
                   <ul className="pd-chips">
-                    {instance.loaded.map((name) => <li key={name}><span className="pd-dot" />{name}</li>)}
+                    {instance.loaded.map((name) => <li key={name}>{name}</li>)}
                   </ul>
                 ) : null}
               </article>
@@ -147,16 +150,16 @@ export function SkillsPanel({ t, local, rows }: { t: T; local: boolean; rows: In
                 <DccLogo dccType={skill.dcc_type} name={dccName(skill.dcc_type)} size={20} />
                 <div className="pd-list-text">
                   <div className="pd-list-title">
-                    <h3 className="pd-mono-text">{skill.name}</h3>
+                    <h3>{skill.name}</h3>
                     {skill.source !== 'builtin' ? <Tag tone={SOURCE_TONE[skill.source]}>{t(`product.skills.source.${skill.source}` as MessageKey)}</Tag> : null}
                     {skill.loaded_on.length > 0 ? (
-                      <Tag tone="ok" dot>{loadedTag(skill)}</Tag>
+                      <Tag tone="ok">{loadedTag(skill)}</Tag>
                     ) : null}
                   </div>
-                  <span className="pd-list-desc pd-clamp" title={skill.description}>
-                    {[skill.description, stage(skill.stage), skill.tool_count != null ? t('product.skills.tools', { count: skill.tool_count }) : null]
-                      .filter(Boolean)
-                      .join(' · ')}
+                  <span className="pd-list-desc pd-facts">
+                    <span>{skill.description}</span>
+                    <span>{stage(skill.stage)}</span>
+                    {skill.tool_count != null && <span>{t('product.skills.tools', { count: skill.tool_count })}</span>}
                   </span>
                 </div>
               </li>
@@ -173,7 +176,7 @@ export function SkillsPanel({ t, local, rows }: { t: T; local: boolean; rows: In
             <span className="pd-lead" style={{ fontSize: 13 }}>{t('product.skills.mine.lead')}</span>
           </div>
           {local ? (
-            <button type="button" className="pd-btn secondary" disabled={busy || !library?.instances.length} onClick={() => void runReload()}>
+            <button type="button" className="pd-btn secondary" aria-busy={reload.isPending} disabled={busy || !library?.instances.length} onClick={() => void runReload()}>
               {reload.isPending ? t('product.skills.mine.reloading') : t('product.skills.mine.reload')}
             </button>
           ) : null}
@@ -192,12 +195,13 @@ export function SkillsPanel({ t, local, rows }: { t: T; local: boolean; rows: In
                 <div className="pd-list-title">
                   <h3>{entry.dcc_type ? t('product.skills.mine.default', { app: dccName(entry.dcc_type) }) : t('product.skills.mine.custom')}</h3>
                 </div>
-                <span className="pd-list-desc pd-mono-text" title={entry.path}>{entry.path}</span>
+                <span className="pd-list-desc">{entry.path}</span>
               </div>
               <div className="pd-list-actions">
                 <CopyButton text={entry.path} t={t} label={t('product.skills.mine.copyPath')} />
                 {local && entry.custom_id != null ? (
                   <button type="button" className="pd-btn sm tertiary" disabled={busy}
+                    aria-busy={folder.isPending && 'remove' in folder.variables && folder.variables.remove === entry.custom_id}
                     onClick={() => void changeFolder({ remove: entry.custom_id! })}>
                     {t('product.skills.mine.remove')}
                   </button>
@@ -208,14 +212,15 @@ export function SkillsPanel({ t, local, rows }: { t: T; local: boolean; rows: In
           ))}
         </ul>
         {local ? (
-          <form className="pd-project-form pd-skill-add" onSubmit={(e) => {
+          <form className="pd-skill-add" onSubmit={(e) => {
             e.preventDefault();
             if (newFolder.trim()) void changeFolder({ add: newFolder.trim() });
           }}>
             <label className="pd-sr-only" htmlFor="pd-skill-folder">{t('product.skills.mine.addLabel')}</label>
-            <input id="pd-skill-folder" className="pd-input pd-mono-text" value={newFolder}
+            <input id="pd-skill-folder" className="pd-input" value={newFolder}
               placeholder={t('product.skills.mine.addPlaceholder')} onChange={(e) => setNewFolder(e.target.value)} />
-            <button type="submit" className="pd-btn secondary" disabled={!newFolder.trim() || busy}>
+            <button type="submit" className="pd-btn secondary" disabled={!newFolder.trim() || busy}
+              aria-busy={folder.isPending && 'add' in folder.variables}>
               {t('product.skills.mine.add')}
             </button>
           </form>
@@ -242,7 +247,7 @@ function FolderSkills({ t, skills }: { t: T; skills: SkillLibrary['folders'][num
     <ul className="pd-result pd-skill-folder-skills">
       {skills.map((skill) => (
         <li key={skill.name}>
-          <span className="pd-mono-text">{skill.name}</span>
+          <span>{skill.name}</span>
           <Tag tone={STATE_TONE[skill.state]}>{t(`product.skills.state.${skill.state}` as MessageKey)}</Tag>
           <span className="pd-list-desc">{skill.description}</span>
         </li>
@@ -290,14 +295,18 @@ function MarketplaceMore({ t, local, library }: { t: T; local: boolean; library:
             <li key={entry.name}>
               <div className="pd-list-text">
                 <div className="pd-list-title">
-                  <h3 className="pd-mono-text">{entry.name}</h3>
+                  <h3>{entry.name}</h3>
                   {isInstalled(entry.name) ? <Tag tone="ok">{t('product.skills.more.installed')}</Tag> : null}
                 </div>
-                <span className="pd-list-desc">{[entry.description, entry.version].filter(Boolean).join(' · ')}</span>
+                <span className="pd-list-desc pd-facts">
+                  <span>{entry.description}</span>
+                  {entry.version && <span>{entry.version}</span>}
+                </span>
               </div>
               {local && !isInstalled(entry.name) ? (
                 <div className="pd-list-actions">
-                  <button type="button" className="pd-btn primary" disabled={install.isPending} onClick={() => void run(entry.name, dcc)}>
+                  <button type="button" className="pd-btn secondary" disabled={install.isPending}
+                    aria-busy={install.isPending && install.variables.name === entry.name} onClick={() => void run(entry.name, dcc)}>
                     {t('product.skills.more.install')}
                   </button>
                 </div>

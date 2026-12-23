@@ -110,7 +110,7 @@ export type ConnectorView = {
 };
 
 const DISPLAY_ORDER = Object.keys(DCC_NAMES);
-const STATE_ORDER: ConnectorState[] = ['installed', 'available', 'blocked', 'soon'];
+const STATE_ORDER: Record<ConnectorState, number> = { installed: 0, available: 1, blocked: 1, soon: 2 };
 
 function displayRank(dccType: string): number {
   const index = DISPLAY_ORDER.indexOf(dccType);
@@ -204,7 +204,7 @@ export function connectorViews(payload: ConnectorsPayload | undefined, live: Liv
         updateAvailable: updates.length > 0,
       };
     })
-    .sort((a, b) => STATE_ORDER.indexOf(a.state) - STATE_ORDER.indexOf(b.state)
+    .sort((a, b) => STATE_ORDER[a.state] - STATE_ORDER[b.state]
       || displayRank(a.dccType) - displayRank(b.dccType));
 }
 

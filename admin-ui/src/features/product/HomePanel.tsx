@@ -158,7 +158,6 @@ function GetStarted({ t, data, onNavigate, onClose }: {
         <p className="pd-note" style={{ textAlign: 'center' }}>
           {t('product.start.footer')}{' '}
           <ExternalLink href={t('product.link.docs')} className="pd-a">{t('product.start.guide')}</ExternalLink>
-          {' · '}
           <button type="button" className="pd-btn sm tertiary" onClick={onClose}>{t('product.start.toOverview')}</button>
         </p>
       </div>
@@ -236,17 +235,14 @@ function Overview({ focusUpdates, t, data, onNavigate, onRecheck, onShowStart }:
             : null;
   const breakdown = (Object.keys(counts) as InstanceTone[])
     .filter((tone) => counts[tone] > 0)
-    .map((tone) => t(TONE_COUNT_KEY[tone], { count: counts[tone] }))
-    .join(' · ');
+    .map(tone => <span key={tone}>{t(TONE_COUNT_KEY[tone], { count: counts[tone] })}</span>);
 
   return (
     <div className="pd-page">
       <div className="pd-page-head">
         <div>
           <h1 className="pd-h1">{PRODUCT_NAME}</h1>
-          <span className="pd-lead">
-            {data.local ? t('product.overview.subtitle') : t('product.overview.subtitleRemote', { address: data.address })}
-          </span>
+          {!data.local && <span className="pd-lead">{t('product.overview.subtitleRemote', { address: data.address })}</span>}
         </div>
         <button type="button" className="pd-btn icon" aria-label={t('product.action.showStart')} title={t('product.action.showStart')}
           onClick={onShowStart}>
@@ -269,7 +265,6 @@ function Overview({ focusUpdates, t, data, onNavigate, onRecheck, onShowStart }:
       <section className="pd-section" aria-labelledby="pd-status-title">
         <div className="pd-section-head">
           <h2 id="pd-status-title" className="pd-h2">{t('product.overview.status')}</h2>
-          <span className="pd-note">{t('product.overview.live')}</span>
         </div>
         <div className="pd-card pd-status">
           <div className="pd-status-core">
@@ -278,7 +273,7 @@ function Overview({ focusUpdates, t, data, onNavigate, onRecheck, onShowStart }:
                 {t('product.overview.core')}<Icon name="chevronRight" size={14} stroke={1.5} />
               </button>
               {data.reachable
-                ? <Tag tone="ok" dot>{t('product.status.running')}</Tag>
+                ? <Tag tone="ok">{t('product.status.running')}</Tag>
                 : <Tag tone="muted">{t('product.status.unreachable')}</Tag>}
             </div>
             <div className="pd-tiles">
@@ -291,7 +286,7 @@ function Overview({ focusUpdates, t, data, onNavigate, onRecheck, onShowStart }:
                 <p>{t('product.overview.address')}</p>
                 <p className="pd-tile-value code">{data.address}</p>
                 <p className="pd-tile-sub">
-                  {service?.network_listener ? `${t('product.overview.network.on')} · ${service.network_listener}` : t('product.overview.network.off')}
+                  {service?.network_listener ? `${t('product.overview.network.on')} (${service.network_listener})` : t('product.overview.network.off')}
                 </p>
               </div>
               <div className="pd-tile">
@@ -314,7 +309,7 @@ function Overview({ focusUpdates, t, data, onNavigate, onRecheck, onShowStart }:
                 <div className="pd-stat-foot">
                   <div>
                     <p className="pd-stat-value">{instances.length}</p>
-                    <p className="pd-stat-sub">{breakdown || t('product.overview.connected.none')}</p>
+                    <p className="pd-stat-sub">{breakdown.length ? breakdown : t('product.overview.connected.none')}</p>
                   </div>
                 </div>
               </div>
@@ -346,10 +341,9 @@ function Overview({ focusUpdates, t, data, onNavigate, onRecheck, onShowStart }:
                   <p className="pd-stat-value">{onAgents.length}</p>
                   <p className="pd-stat-sub">
                     {onAgents.slice(0, 3).map((a) => <AgentLogo key={a.id} id={a.id} name={a.name} size={14} />)}
-                    {[
-                      onAgents.slice(0, 3).map((a) => a.name).join(', '),
-                      foundOff.length > 0 ? t('product.overview.agents.found', { count: foundOff.length }) : '',
-                    ].filter(Boolean).join(' · ') || t('product.overview.agents.none')}
+                    {onAgents.slice(0, 3).map((a) => a.name).join(', ')}
+                    {foundOff.length > 0 && <span>{t('product.overview.agents.found', { count: foundOff.length })}</span>}
+                    {!onAgents.length && !foundOff.length && t('product.overview.agents.none')}
                   </p>
                 </div>
                 {foundOff.length > 0 ? (
@@ -449,13 +443,13 @@ function Overview({ focusUpdates, t, data, onNavigate, onRecheck, onShowStart }:
             <div className="pd-installed-foot" ref={footer} tabIndex={-1}>
               {/* Only this computer may update it; a remote viewer gets local_only. */}
               {update.data?.update_available && data.local ? (
-                <button type="button" className="pd-btn sm primary" style={{ width: '100%' }} disabled={updateNow.isPending || installer.pending}
+                <button type="button" className="pd-btn sm secondary" style={{ width: '100%' }} aria-busy={updateNow.isPending} disabled={updateNow.isPending || installer.pending}
                   onClick={() => updateNow.mutate()}>
                   {updateNow.isPending ? t('product.installed.updating') : t('product.installed.updateNow')}
                 </button>
               ) : null}
               <button type="button" className="pd-btn sm secondary" style={{ width: '100%' }}
-                disabled={checking || updateNow.isPending || installer.pending} onClick={() => {
+                aria-busy={checking} disabled={checking || updateNow.isPending || installer.pending} onClick={() => {
                   void update.refetch();
                   void catalog.refetch();
                 }}>

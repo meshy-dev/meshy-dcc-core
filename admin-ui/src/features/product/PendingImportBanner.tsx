@@ -487,7 +487,7 @@ function PendingImportCard(props: {
           <div className="pd-pending-actions">
             <button
               type="button"
-              className="pd-btn sm primary"
+              className="pd-btn sm secondary"
               disabled={(busy && !waiting) || loginMutation.isPending}
               onClick={() => void connectAccount()}
             >
@@ -551,7 +551,7 @@ function PendingImportCard(props: {
           </label>
         ) : matchingInstances.length === 1 ? (
           <div className="pd-pending-meta">
-            <Tag tone={matchingInstances[0].import_supported ? 'ok' : 'warn'} dot>
+            <Tag tone={matchingInstances[0].import_supported ? 'ok' : 'warn'}>
               {matchingInstances[0].display_name} ({matchingInstances[0].instance_short})
               {matchingInstances[0].import_supported ? '' : ` (${t('product.library.targetCannotImport')})`}
             </Tag>
@@ -606,7 +606,7 @@ function PendingImportCard(props: {
               <button
                 key={cand.instance_id}
                 type="button"
-                className="pd-btn sm primary"
+                className="pd-btn sm secondary"
                 disabled={busy}
                 onClick={() => {
                   setSelectedInstance(cand.instance_id);
@@ -626,7 +626,7 @@ function PendingImportCard(props: {
           <div className="pd-pending-actions">
             <button
               type="button"
-              className="pd-btn sm primary"
+              className="pd-btn sm secondary"
               disabled={busy}
               onClick={() => {
                 setAutoLaunch(true);
@@ -646,7 +646,7 @@ function PendingImportCard(props: {
             {phase.policies.includes('close_and_new') ? (
               <button
                 type="button"
-                className="pd-btn sm primary"
+                className="pd-btn sm secondary"
                 disabled={busy}
                 onClick={() => void resolvePainterConflict('close_and_new')}
               >
@@ -708,7 +708,7 @@ function PendingImportCard(props: {
         )}
         <button
           type="button"
-          className="pd-btn primary"
+          className="pd-btn secondary"
           disabled={locked || uncertain || blocked || (matchingInstances.length > 1 && !selectedInstance)}
           onClick={() => void runImport()}
         >

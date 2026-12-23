@@ -25,6 +25,7 @@ it.each([
   ['dcc_version_unknown', 'versionError'],
   ['exit status: 50', 'closeApp'],
   ['invalid_project', 'projectError'],
+  ['Install preflight failed: project_file_unreadable', 'projectUnreadable'],
   ['download timed out', 'downloadError'],
   ['other', 'failed'],
 ])('explains %s', (message, key) => {

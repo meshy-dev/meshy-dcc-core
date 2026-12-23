@@ -1,6 +1,7 @@
 /// The user-facing pages of `meshy-dcc ui`, against the dev-server mocks.
 /// Set PRODUCT_SHOTS=<dir> to also save a screenshot of every page and locale.
 
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 
 import { expect, test, type Page, type Route } from '@playwright/test';
@@ -98,11 +99,47 @@ async function shot(page: Page, name: string) {
 }
 
 test.describe('meshy-dcc ui', () => {
+  test('the product shell loads every Barlow weight without a remote font service', async ({ page, baseURL }) => {
+    const external: string[] = [];
+    await page.route('**/*', route => {
+      const request = route.request();
+      if (['font', 'stylesheet'].includes(request.resourceType()) && new URL(request.url()).origin !== new URL(baseURL!).origin) {
+        external.push(request.url());
+        return route.abort();
+      }
+      return route.continue();
+    });
+    await open(page, 'connectors');
+    const heading = page.getByRole('heading', { name: 'Connectors', exact: true });
+    await expect(heading).toHaveCSS('font-size', '24px');
+    await expect(heading).toHaveCSS('font-weight', '600');
+    await expect(heading).toHaveCSS('font-family', /^Barlow,/);
+    const weights = await page.evaluate(async () => Promise.all([400, 500, 600].map(async weight => {
+      const faces = await document.fonts.load(`${weight} 14px Barlow`);
+      return faces.map(face => [face.weight, face.status]);
+    })));
+    expect(weights).toEqual([[['400', 'loaded']], [['500', 'loaded']], [['600', 'loaded']]]);
+    expect(external).toEqual([]);
+  });
+
+  test('Settings offers the full Barlow license without an external request', async ({ page }) => {
+    await open(page, 'settings');
+    const link = page.getByRole('link', { name: 'Barlow font license' });
+    await expect(link).toHaveAttribute('href', /^data:text\/plain/);
+    const download = page.waitForEvent('download');
+    await link.click();
+    const file = await download;
+    expect(file.suggestedFilename()).toBe('Barlow-OFL.txt');
+    const license = await readFile(new URL('../src/assets/fonts/OFL.txt', import.meta.url));
+    expect(await readFile(await file.path())).toEqual(license);
+  });
+
   test('the sidebar has the three pages, open apps and the links out', async ({ page }) => {
     await open(page, 'home');
     const nav = page.locator('.pd-sidebar');
     await expect(nav.getByText('DCC Core', { exact: true })).toBeVisible();
-    await expect(nav.getByRole('button', { name: /Running · Local/ })).toBeVisible();
+    await expect(nav.locator('.pd-status-link, .pd-dot')).toHaveCount(0);
+    await expect(nav.getByRole('button', { name: 'Maya shot010.ma' })).toBeVisible();
     for (const label of ['Overview', 'Connectors', 'Skills', 'Agents', 'Settings']) {
       await expect(nav.getByRole('button', { name: label, exact: true })).toBeVisible();
     }
@@ -110,6 +147,11 @@ test.describe('meshy-dcc ui', () => {
     await expect(nav.getByRole('link', { name: /Official Website/ })).toHaveAttribute('href', 'https://www.meshy.ai');
     // Developer pages stay hidden until Settings turns them on.
     await expect(nav.getByRole('button', { name: 'Developer' })).toHaveCount(0);
+    await nav.getByRole('button', { name: 'Settings', exact: true }).click();
+    const service = page.locator('section[aria-labelledby="pd-core"]');
+    await expect(service).toContainText('Running');
+    await expect(service).toContainText('0.17.38-dev');
+    await expect(service).toContainText('Local');
   });
 
   test('overview shows the core service, open apps and what is installed', async ({ page }) => {
@@ -183,7 +225,9 @@ test.describe('meshy-dcc ui', () => {
     await expect(row).toContainText('Island');
     await expect(row).toContainText('6000.4.10f1');
     expect(requests).toEqual([]);
-    await row.getByRole('button', { name: 'Install' }).click();
+    await expect(row).toHaveRole('button');
+    await expect(row).toHaveAccessibleName(/Island.*\/Games\/Island.*Install/);
+    await row.press('Enter');
     await expect(row).toHaveCount(0);
     await expect(page.locator('.pd-list li[aria-current]')).toContainText('Restart Unity if it is open');
     expect(requests).toEqual([{ dcc_type: 'unity', project: '/Games/Island' }]);
@@ -262,7 +306,7 @@ test.describe('meshy-dcc ui', () => {
     await open(page, 'home');
     const banner = page.locator('.pd-upgrade');
     await expect(banner.getByTitle('/other').first()).toContainText('other');
-    await expect(banner.getByRole('button', { name: 'Other folder…' })).toBeVisible();
+    await expect(banner.getByRole('button', { name: 'Choose another folder…' })).toBeVisible();
     await banner.getByRole('button', { name: 'Update other' }).click();
     const dialog = page.getByRole('dialog');
     await expect(dialog).toContainText('/other');
@@ -295,22 +339,134 @@ test.describe('meshy-dcc ui', () => {
     await setPlatform(page, 'MacIntel');
     await open(page, 'connectors');
     const list = page.locator('.pd-list');
-    await expect(list.locator('li').filter({ hasText: 'Blender' })).toContainText('Installed');
-    await expect(list.locator('li').filter({ hasText: 'Unity' })).toContainText('In 1 project');
+    const installed = page.getByRole('region', { name: 'Installed', exact: true });
+    await expect(installed.getByRole('heading', { name: 'Blender' })).toBeVisible();
+    const unity = installed.locator('li').filter({ hasText: 'Unity' });
+    await expect(unity.locator('.pd-project-row')).toHaveCount(1);
+    await expect(unity.locator('.pd-project-row')).toContainText('/Users/demo/Projects/Racer');
     await expect(page.locator('.pd-chips')).toContainText('Cinema 4D');
     await expect(list.locator('li').filter({ hasText: 'Maya' })).toContainText('Experimental');
+    await expect(list.locator('.pd-tag, .pd-btn.primary')).toHaveCount(0);
     await shot(page, 'connectors-en');
 
     const godot = list.locator('li').filter({ hasText: 'Godot' });
-    await godot.getByRole('button', { name: 'Add to a project' }).click();
+    await godot.getByRole('button', { name: 'Choose project' }).click();
+    await expect(godot.locator('.pd-btn.primary')).toHaveCount(1);
     await godot.getByPlaceholder('Full path of the project folder').fill('/Users/demo/Projects/Platformer');
     await godot.getByRole('button', { name: 'Install', exact: true }).click();
     await expect(godot.getByRole('status')).toContainText('Godot connector 0.1.0 installed');
 
-    await page.getByRole('button', { name: /^Coming soon/ }).click();
+    await page.getByRole('searchbox', { name: 'Search connectors' }).fill('cinema');
     await expect(list).toHaveCount(0);
-    await page.getByPlaceholder('Search connectors').fill('cinema');
+    await expect(installed).toHaveCount(0);
     await expect(page.locator('.pd-chips li')).toHaveText(['Cinema 4D']);
+    await expect(page.locator('.pd-chips img, .pd-chips button')).toHaveCount(0);
+  });
+
+  test('connector actions give distinct feedback on hover and press', async ({ page }) => {
+    await page.route('**/admin/api/connectors', async route => {
+      const catalog = await (await route.fetch()).json();
+      await route.fulfill({ json: { ...catalog, installed: [] } });
+    });
+    await open(page, 'connectors');
+    const godot = page.locator('.pd-connector').filter({ hasText: 'Godot' });
+    for (const name of ['Choose project', 'Cancel']) {
+      const button = godot.getByRole('button', { name, exact: true });
+      await page.mouse.move(0, 0);
+      await expect(button).toBeEnabled();
+      const background = () => button.evaluate(el => getComputedStyle(el).backgroundColor);
+      const initial = await background();
+      await button.hover();
+      const hovered = await background();
+      expect(hovered).not.toEqual(initial);
+      await page.mouse.down();
+      const pressed = await background();
+      await page.mouse.up();
+      expect([initial, hovered]).not.toContain(pressed);
+    }
+    await expect(godot.locator('.pd-project-form')).toHaveCount(0);
+  });
+
+  test('connector search filters all groups and only one project form opens', async ({ page }) => {
+    const requests: unknown[] = [];
+    await page.route('**/admin/api/connectors', async route => {
+      const catalog = await (await route.fetch()).json();
+      await route.fulfill({ json: { ...catalog, installed: [{ dcc_type: 'blender', adapter_version: '0.1.0' }] } });
+    });
+    await page.route('**/admin/api/connectors/install', route => {
+      requests.push(route.request().postDataJSON());
+      return route.abort();
+    });
+    await open(page, 'connectors');
+    const search = page.getByRole('searchbox');
+    await search.fill('  ER ');
+    for (const [section, name] of [['Installed', 'Blender'], ['Available', 'Substance 3D Painter'], ['Coming soon', 'Substance 3D Designer']]) {
+      const group = page.getByRole('region', { name: section, exact: true });
+      await expect(group).toContainText(name);
+      await expect(group).not.toContainText(/Unity|Godot|Photoshop/);
+    }
+    await search.fill('Godot');
+    await expect(page.getByRole('region', { name: 'Installed', exact: true })).toHaveCount(0);
+    await expect(page.locator('.pd-list li')).toHaveCount(1);
+    await search.clear();
+    const host = (name: string) => page.locator('.pd-list li').filter({ has: page.getByRole('heading', { name }) });
+    await host('Godot').getByRole('button', { name: 'Choose project' }).click();
+    await expect(host('Godot').getByRole('textbox')).toBeFocused();
+    await host('Unreal Engine').getByRole('button', { name: 'Choose project' }).click();
+    await expect(host('Godot').getByRole('textbox')).toHaveCount(0);
+    await expect(host('Unreal Engine').getByRole('textbox')).toBeFocused();
+    await expect(page.locator('.pd-connectors .pd-btn.primary')).toHaveCount(1);
+    await host('Unreal Engine').getByRole('button', { name: 'Cancel' }).click();
+    await expect(page.locator('.pd-project-form')).toHaveCount(0);
+    expect(requests).toEqual([]);
+  });
+
+  test('installed project paths are available without a hover at phone width', async ({ page }) => {
+    await open(page, 'connectors');
+    await page.setViewportSize({ width: 390, height: 844 });
+    const project = page.locator('.pd-project-row').filter({ hasText: 'Racer' });
+    await project.locator('summary').press('Enter');
+    await expect(project.getByText('/Users/demo/Projects/Racer', { exact: true }).filter({ visible: true })).toBeVisible();
+    await project.locator('summary').press('Enter');
+    await expect(project.locator('details')).not.toHaveAttribute('open');
+    await expect(page.locator('.pd-project-form, dialog[open]')).toHaveCount(0);
+  });
+
+  test('a project path stays readable beside version and reinstall controls on a phone', async ({ page }) => {
+    const project = '/Games/Environment studies/Work in progress/Island Quest';
+    await page.route('**/admin/api/connectors/godot/projects', route => route.fulfill({ json: {
+      projects: [{ name: 'Island Quest', path: project, engine_version: '4.4', installed: true, installed_version: '0.1.5' }],
+    } }));
+    await open(page, 'connectors&dcc=godot');
+    await page.setViewportSize({ width: 390, height: 844 });
+    const row = page.locator('.pd-recent-row');
+    await expect(row).toHaveAccessibleName(/Island Quest.*4\.4.*Installed v0\.1\.5.*Reinstall/);
+    const label = row.getByText(project, { exact: true });
+    await expect(label).toBeVisible();
+    const [line, button] = await Promise.all([label.boundingBox(), row.boundingBox()]);
+    expect(line!.width).toBeGreaterThan(button!.width / 2);
+    expect(line!.x + line!.width).toBeLessThanOrEqual(button!.x + button!.width);
+  });
+
+  test('retrying a known failure sends a second install only on request', async ({ page }) => {
+    const requests: unknown[] = [];
+    await page.route('**/admin/api/imports/targets', route => route.fulfill({ json: { instances: [] } }));
+    await page.route('**/admin/api/connectors/install', route => {
+      requests.push(route.request().postDataJSON());
+      return route.fulfill({ json: requests.length === 1
+        ? { status: 'failed', error: { code: 'INSTALL_FAILED', message: 'file in use' } }
+        : { status: 'ok', adapter_version: '0.1.5' } });
+    });
+    await open(page, 'connectors&dcc=maya');
+    const maya = page.locator('.pd-list li[aria-current]');
+    await maya.getByRole('button', { name: 'Install', exact: true }).click();
+    await expect(maya.getByRole('status')).toContainText('close Maya');
+    await maya.locator('summary').click();
+    await expect(maya.locator('pre')).toHaveText('file in use');
+    expect(requests).toEqual([{ dcc_type: 'maya' }]);
+    await maya.getByRole('button', { name: 'Retry', exact: true }).click();
+    await expect(maya.getByRole('status')).toContainText('Maya connector 0.1.5 installed');
+    expect(requests).toEqual([{ dcc_type: 'maya' }, { dcc_type: 'maya' }]);
   });
 
   test('an app the CLI cannot find asks for its location', async ({ page }) => {
@@ -358,7 +514,7 @@ test.describe('meshy-dcc ui', () => {
 
     const card = page.locator('.pd-skill-instance');
     await expect(card).toContainText('shot010.ma');
-    await expect(card).toContainText('2 loaded · 6 available');
+    await expect(card).toContainText('2 loaded, 6 available');
     await expect(card.locator('.pd-chips li')).toHaveText(['maya-scene', 'my-shot-setup']);
 
     const all = page.locator('section', { has: page.getByRole('heading', { name: 'All skills' }) });
@@ -398,7 +554,13 @@ test.describe('meshy-dcc ui', () => {
     const before = await cursor.getAttribute('aria-checked');
     await cursor.click();
     await expect(cursor).toHaveAttribute('aria-checked', before === 'true' ? 'false' : 'true');
-    await expect(page.locator('.pd-agent-grid li').filter({ hasText: 'GitHub Copilot' })).toBeVisible();
+    const copilot = page.locator('.pd-agent-grid li').filter({ hasText: 'GitHub Copilot' });
+    await expect(copilot).toBeVisible();
+    await copilot.locator('summary').press('Enter');
+    await expect(copilot.locator('.pd-agent-path')).toBeVisible();
+    await expect(copilot.locator('.pd-agent-path')).toContainText('skills');
+    await copilot.locator('summary').press('Enter');
+    await expect(copilot.locator('.pd-agent-path')).toBeHidden();
     await expect(page.locator('.pd-code').last()).toContainText('meshy-dcc agent-skill --dir');
     await shot(page, 'agents-en');
   });
@@ -562,7 +724,7 @@ test.describe('meshy-dcc ui', () => {
       { summary: 'Blender import failed again', send: true },
     ]);
 
-    await page.getByRole('button', { name: '← Settings' }).click();
+    await page.locator('main').getByRole('button', { name: 'Settings', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'Settings', level: 1 })).toBeVisible();
 
     // Settings in the sidebar leaves the report view too.
@@ -896,6 +1058,9 @@ test.describe('meshy-dcc ui', () => {
     await page.clock.install();
     await open(page, 'library');
     const card = page.locator('.pd-library-card', { hasText: 'Sci-fi crate' });
+    await expect(page.getByRole('combobox', { name: 'Target DCC' }).locator('option:checked')).toHaveText('Blender (b1e2c3d4)');
+    await expect(page.getByRole('button', { name: 'Models' })).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByRole('button', { name: 'Images' })).toHaveAttribute('aria-pressed', 'false');
     const send = card.locator('.pd-library-card-foot').getByRole('button');
     await expect(send).toHaveText('Send to Blender');
     await send.click();
@@ -1855,10 +2020,11 @@ test.describe('meshy-dcc ui', () => {
       await open(page, 'home', { locale });
       await expect(page.locator('html')).not.toContainText('product.');
       await shot(page, `overview-${locale}`);
-      for (const panel of ['connectors', 'skills', 'agents', 'settings']) {
+      for (const panel of ['connectors', 'skills', 'agents', 'settings', 'library']) {
         await page.goto(`/admin/?panel=${panel}`);
         await expect(page.locator('.pd-page')).toBeVisible();
         await expect(page.locator('.pd-page')).not.toContainText('product.');
+        await expect(page.locator('.pd-page, .pd-sidebar').filter({ hasText: ' · ' })).toHaveCount(0);
         if (locale !== 'en') await shot(page, `${panel}-${locale}`);
       }
     });
@@ -1885,7 +2051,7 @@ test('a Send To link explains system limits separately from release and Core upd
   const previous = reads;
   await page.getByRole('button', { name: 'Check for updates' }).click();
   await expect.poll(() => reads).toBeGreaterThan(previous);
-  await page.getByRole('button', { name: 'Go to updates' }).click();
+  await page.locator('.pd-connector').filter({ hasText: 'Meshy DCC Core 1.2.3' }).getByRole('button', { name: 'Update', exact: true }).click();
   await expect(page.locator('.pd-installed-foot')).toBeInViewport();
 });
 
@@ -1970,8 +2136,9 @@ test('the same connector can be installed on a supported machine', async ({ page
   } }));
   await open(page, 'connectors&dcc=3dsmax');
   const card = page.locator('.pd-list li[aria-current]');
-  await expect(card).toContainText('Open 3ds Max at least once');
+  await expect(card).not.toContainText('Open 3ds Max at least once');
   await card.getByRole('button', { name: 'Install' }).click();
+  await expect(card).toContainText('Open 3ds Max at least once');
   await expect(card.getByRole('textbox')).toHaveAttribute('placeholder', /C:\\Program Files/);
 });
 
@@ -1988,4 +2155,218 @@ test('a system with no compatible connectors gets one page notice and no availab
   const tile = page.locator('.pd-stat').filter({ hasText: 'Connectors' });
   await expect(tile).toContainText('installed');
   await expect(tile).not.toContainText('more available');
+});
+
+const LIBRARY_ITEMS = ['Crate', 'Lighthouse', 'Workbench', 'Cedar'].map((name, i) =>
+  ({ id: `task-${i}`, name, status: 'SUCCEEDED', model_urls: { glb: 'https://assets.meshy.ai/models/1/crate.glb' } }));
+
+function importTarget(dcc: string, id: string, name: string, extra: Record<string, unknown> = {}) {
+  return {
+    instance_id: `${id}-0000-4000-8000-000000000001`, instance_short: id, dcc_type: dcc, display_name: name,
+    status: 'available', import_supported: true, unsupported_reason: null, upgrade_command: null,
+    import_contract: {
+      formats: ['glb'], accepts_animation: true, max_file_size_mb: 1024,
+      supports_project_open_options: dcc === 'substance3d_painter',
+    },
+    ...extra,
+  };
+}
+
+async function mockLibrary(page: Page, options: { signedIn?: boolean; targets?: unknown[]; library?: (route: Route) => unknown } = {}) {
+  await page.route('**/admin/api/cloud/auth/status', route => route.fulfill({ json: options.signedIn === false
+    ? { ok: true, signed_in: false, source: 'none', expired: false, has_refresh_token: false }
+    : { ok: true, signed_in: true, source: 'o_auth_store', region: 'global', expired: false, has_refresh_token: true, generation: 1 } }));
+  await page.route('**/admin/api/cloud/library?**', options.library
+    ?? (route => route.fulfill({ json: { ok: true, data: { items: LIBRARY_ITEMS } } })));
+  await page.route('**/admin/api/imports/targets', route => route.fulfill({ json: {
+    protocol_version: 2, instances: options.targets ?? [importTarget('unity', '1a2b3c4d', 'Unity')], installed_dccs: [], install_commands: [],
+  } }));
+}
+
+/// Visible controls in `scope`, by position: their rows, and any that overlap,
+/// break their text over two lines or leave the page.
+async function controlLayout(page: Page, scope: string) {
+  return page.locator(scope).first().evaluate((root) => {
+    const boxes = [...root.querySelectorAll('button, input, select')].map((el) => ({ el, box: el.getBoundingClientRect() }));
+    const problems: string[] = [];
+    for (const [i, { el, box }] of boxes.entries()) {
+      const name = el.textContent || el.getAttribute('aria-label') || el.tagName;
+      if (box.left < 0 || box.right > document.documentElement.clientWidth) problems.push(`outside: ${name}`);
+      if (box.height > 32) problems.push(`tall: ${name}`);
+      if (el.tagName === 'BUTTON') {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        if (new Set([...range.getClientRects()].map((r) => Math.round(r.bottom))).size > 1) problems.push(`wrapped: ${name}`);
+      }
+      for (const other of boxes.slice(i + 1)) {
+        const b = other.box;
+        if (box.left < b.right - 0.5 && b.left < box.right - 0.5 && box.top < b.bottom - 0.5 && b.top < box.bottom - 0.5) problems.push(`overlap: ${name}`);
+      }
+    }
+    if (document.documentElement.scrollWidth > document.documentElement.clientWidth) problems.push('page scrolls sideways');
+    const rows = [...new Set(boxes.map(({ box }) => Math.round(box.top + box.height / 2)))].sort((a, b) => a - b);
+    return { rows, problems };
+  });
+}
+
+const firstCardTop = (page: Page) => page.locator('.pd-library-card').first().evaluate((el) => el.getBoundingClientRect().top + window.scrollY);
+
+const LONG_TARGETS = [
+  importTarget('substance3d_painter', '9f8e7d6c', 'Moonlit harbor lighthouse keeper cottage final final v12'),
+  importTarget('unity', '1a2b3c4d', 'Unity'),
+  importTarget('blender', '5e6f7a8b', 'Blender', { import_supported: false, unsupported_reason: 'adapter_upgrade_required', upgrade_command: 'x' }),
+];
+
+test.describe('the library toolbar', () => {
+  test('keeps the account in the title row and every control on one plain row at 1280px', async ({ page }) => {
+    await mockLibrary(page);
+    await open(page, 'library');
+    await expect(page.getByText('Crate')).toBeVisible();
+    const heading = await page.getByRole('heading', { level: 1 }).boundingBox();
+    const signOut = await page.getByRole('button', { name: 'Sign out' }).boundingBox();
+    expect(signOut!.y).toBeLessThan(heading!.y + heading!.height);
+    expect(signOut!.x + signOut!.width).toBeCloseTo(1248, 0);
+    await expect(page.locator('.pd-page')).toContainText('Signed in');
+    await expect(page.locator('.pd-page')).toContainText('Global');
+    await expect(page.locator('.pd-page')).not.toContainText(/OAuth|mcp\.meshy|GLOBAL|[Tt]oken/);
+    const toolbar = page.locator('.pd-library-toolbar');
+    await expect(toolbar).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+    const layout = await controlLayout(page, '.pd-library-toolbar');
+    expect(layout.problems).toEqual([]);
+    expect(layout.rows).toHaveLength(1);
+    const heights = await toolbar.locator('.pd-segmented, input, select, .pd-btn').evaluateAll((els) => els.map((el) => el.getBoundingClientRect().height));
+    expect(heights).toEqual([32, 32, 32, 32, 32]);
+    expect(await firstCardTop(page)).toBeLessThanOrEqual(160);
+  });
+
+  test('stacks into four rows on a phone with the first model near the top', async ({ page }) => {
+    await mockLibrary(page);
+    await open(page, 'library');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.getByText('Crate')).toBeVisible();
+    const box = async (name: string, role: 'button' | 'searchbox' | 'combobox') => (await page.getByRole(role, { name }).boundingBox())!;
+    const middle = (b: { y: number; height: number }) => Math.round(b.y + b.height / 2);
+    const [images, refresh, search, filter, target] = [
+      await box('Images', 'button'), await box('Refresh', 'button'), await box('Name or prompt', 'searchbox'),
+      await box('Filter', 'button'), await box('Target DCC', 'combobox'),
+    ];
+    expect(middle(images)).toBe(middle(refresh));
+    expect(middle(search)).toBe(middle(filter));
+    expect(middle(search)).toBeGreaterThan(middle(refresh));
+    expect(middle(target)).toBeGreaterThan(middle(search));
+    expect(search.x).toBeCloseTo(16, 0);
+    expect(filter.x - (search.x + search.width)).toBeLessThanOrEqual(12);
+    for (const b of [refresh, filter, target]) expect(b.x + b.width).toBeCloseTo(374, 0);
+    expect((await controlLayout(page, '.pd-library-toolbar')).problems).toEqual([]);
+    expect(await firstCardTop(page)).toBeLessThanOrEqual(300);
+  });
+
+  for (const locale of SUPPORTED_LOCALES) {
+    test(`fits long names and every state in ${locale}`, async ({ page }) => {
+      let mode: 'items' | 'empty' | 'failed' | 'loading' = 'items';
+      let targets: unknown[] = LONG_TARGETS;
+      await mockLibrary(page, { library: (route) => {
+        if (mode === 'loading') return undefined;
+        return mode === 'failed' ? route.fulfill({ status: 502, json: { error: 'upstream', message: 'Meshy did not answer.' } })
+          : route.fulfill({ json: { ok: true, data: { items: mode === 'items' ? LIBRARY_ITEMS : [] } } });
+      } });
+      await page.route('**/admin/api/imports/targets', route => route.fulfill({ json: { instances: targets, installed_dccs: [] } }));
+      for (const state of ['items', 'empty', 'failed', 'loading', 'no-target'] as const) {
+        mode = state === 'no-target' ? 'items' : state;
+        targets = state === 'no-target' ? [] : LONG_TARGETS;
+        await open(page, 'library', { locale });
+        await expect(page.locator('.pd-library-toolbar')).toBeVisible();
+        await expect(page.locator('.pd-library-toolbar select')).toHaveCount(targets.length ? 2 : 0);
+        if (state === 'items') await expect(page.locator('.pd-library-card')).toHaveCount(4);
+        if (state === 'failed') await expect(page.locator('.pd-error')).toBeVisible();
+        for (const width of [1280, 1024, 800, 600, 390, 320]) {
+          await page.setViewportSize({ width, height: 900 });
+          for (const scope of ['.pd-library-toolbar', '.pd-library-head']) {
+            const layout = await controlLayout(page, scope);
+            expect(layout.problems, `${state} ${width} ${scope}`).toEqual([]);
+            if (width === 1280) expect(layout.rows, `${state} ${scope}`).toHaveLength(1);
+          }
+        }
+      }
+    });
+
+    test(`signs in from one row in ${locale}`, async ({ page }) => {
+      await page.addInitScript(() => { window.open = () => null; });
+      await mockLibrary(page, { signedIn: false });
+      let answer: 'fail' | 'start' = 'fail';
+      await page.route('**/admin/api/cloud/auth/login', route => answer === 'fail'
+        ? route.fulfill({ status: 502, json: { error: 'upstream', message: 'Meshy did not answer.' } })
+        : route.fulfill({ status: 202, json: { ok: true, status: 'awaiting_browser', authorize_url: 'https://www.meshy.ai/oauth/authorize?x=1', region: 'global' } }));
+      await open(page, 'library', { locale });
+      const row = page.locator('.pd-library-signin');
+      const signIn = row.locator('.pd-btn.primary');
+      await expect(signIn).toBeVisible();
+      await expect(row).not.toContainText('OAuth');
+      const text = (await row.locator('p').boundingBox())!;
+      const [region, button] = [(await row.getByRole('combobox').boundingBox())!, (await signIn.boundingBox())!];
+      expect([region.height, button.height]).toEqual([32, 32]);
+      expect(region.y).toBe(button.y);
+      expect(Math.abs(text.y + text.height / 2 - (button.y + 16))).toBeLessThan(2);
+      expect(text.height).toBeLessThan(24);
+      expect(button.x + button.width).toBeCloseTo(1248, 0);
+      await signIn.click();
+      await expect(page.getByRole('alert')).toContainText('Meshy did not answer.');
+      answer = 'start';
+      await signIn.click();
+      await expect(page.locator('.pd-banner a')).toBeVisible();
+      for (const width of [1280, 390, 320]) {
+        await page.setViewportSize({ width, height: 900 });
+        expect((await controlLayout(page, '.pd-library-signin')).problems, `${width}`).toEqual([]);
+      }
+    });
+  }
+});
+
+test('connector installs wait while Core does not answer and resume by themselves', async ({ page }) => {
+  await page.route('**/admin/api/imports/targets', route => route.fulfill({ json: { instances: [] } }));
+  let down = false;
+  let installs = 0;
+  await page.route('**/admin/api/health', route => down ? route.abort() : route.fallback());
+  await page.route('**/admin/api/connectors', route => down ? route.abort() : route.fulfill({ json: {
+    catalog: { latest_checked: true },
+    installed: [{ dcc_type: 'godot', project: '/Games/Island', adapter_version: '0.1.0', installed_at: 1 }],
+    dcc_types: ['blender', 'unity', 'godot'].map(dcc_type => ({ dcc_type, adapters: [
+      { version: '0.2.0', catalog_install_available: true, per_project: dcc_type !== 'blender' },
+    ] })),
+  } }));
+  await page.route('**/admin/api/connectors/install', route => { installs++; return route.abort(); });
+  await page.route('**/admin/api/connectors/unity/projects', route => route.fulfill({ json: {
+    projects: [{ path: '/Games/Sky', name: 'Sky', last_modified_unix: 1, source: 'unity_hub', installed: false }],
+  } }));
+  await open(page, 'connectors');
+  const row = (name: string) => page.locator('.pd-connector').filter({ has: page.getByRole('heading', { name, exact: true }) });
+  await row('Unity').getByRole('button', { name: 'Choose project' }).click();
+  const actions = [
+    row('Blender').getByRole('button', { name: 'Install' }),
+    row('Unity').getByRole('button', { name: /Sky/ }),
+    row('Godot').getByRole('button', { name: /Update/ }),
+    row('Godot').getByRole('button', { name: 'Add to another project' }),
+  ];
+  for (const action of actions) await expect(action).toBeEnabled();
+  const notice = page.getByRole('alert').filter({ hasText: 'meshy-dcc ui' });
+  await expect(notice).toHaveCount(0);
+
+  down = true;
+  await expect(notice).toBeVisible({ timeout: 15_000 });
+  await expect(notice).toContainText('Meshy DCC Core');
+  for (const action of actions) await expect(action).toBeDisabled();
+  await expect(row('Unity').getByRole('button', { name: 'Cancel' })).toBeEnabled();
+  // A text button sits past the column edge, so it stays plain when it waits.
+  await expect(actions[3]).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+  expect((await notice.boundingBox())!.y).toBeLessThan((await page.locator('.pd-connector').first().boundingBox())!.y);
+  // A failed list read says nothing the notice does not, and clears with it.
+  await page.getByRole('button', { name: 'Check for updates' }).click();
+  await expect(page.getByRole('button', { name: 'Check for updates' })).toBeEnabled({ timeout: 10_000 });
+  await expect(page.getByRole('alert')).toHaveCount(1);
+
+  down = false;
+  await expect(notice).toHaveCount(0, { timeout: 15_000 });
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  for (const action of actions) await expect(action).toBeEnabled();
+  expect(installs).toBe(0);
 });

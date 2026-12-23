@@ -32,6 +32,7 @@ export function failureHint(code: string | null, details: string): MessageKey {
   if (/dcc_version_unknown/i.test(reason)) return 'product.connectors.versionError';
   if (/host_running|file.in.use|sharing violation|exit (status|code):? 50\b|being used by another process|close .* before/i.test(reason))
     return 'product.connectors.closeApp';
+  if (/project_file_unreadable/i.test(reason)) return 'product.connectors.projectUnreadable';
   if (/invalid_project|not a (?:valid )?.*project|project.godot|ProjectSettings|\.uproject|project (?:directory|folder) .*not/i.test(reason))
     return 'product.connectors.projectError';
   if (/download|timed out|network|connection refused|install_catalog_unavailable/i.test(reason))

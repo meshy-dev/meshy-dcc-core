@@ -1,11 +1,9 @@
 import type { InstanceRow, Panel } from '../../admin-types';
 import { MESHY_LOGO, PRODUCT_SHORT_NAME, WEBSITE_URL, dccName } from './catalog';
-import { instanceTone, sceneLabel, type InstanceTone } from './model';
+import { instanceTone, sceneLabel } from './model';
 import { DccLogo, ExternalLink, Icon, type T } from './ui';
 
 export type DevLink = { id: string; label: string; active: boolean; onSelect: () => void };
-
-const TONE_DOT: Record<InstanceTone, string> = { ready: '', busy: '', starting: 'info', notResponding: 'warn' };
 
 export function ProductSidebar(props: {
   t: T;
@@ -13,7 +11,6 @@ export function ProductSidebar(props: {
   onNavigate: (panel: Panel) => void;
   reachable: boolean;
   local: boolean;
-  version: string | undefined;
   instances: InstanceRow[];
   devEnabled: boolean;
   devOpen: boolean;
@@ -24,27 +21,22 @@ export function ProductSidebar(props: {
   const nav = (id: Panel, icon: 'overview' | 'library' | 'connectors' | 'skills' | 'agents', label: string) => (
     <button type="button" className="pd-nav-item" aria-current={panel === id ? 'page' : undefined}
       onClick={() => onNavigate(id)}>
-      <Icon name={icon} />
+      <Icon name={icon} size={18} stroke={1.5} />
       {label}
     </button>
   );
-  const statusText = props.reachable
-    ? [t('product.status.running'), t(props.local ? 'product.status.local' : 'product.status.remote'), props.version]
-      .filter(Boolean)
-      .join(' · ')
-    : t('product.status.unreachable');
+  const statusText = !props.reachable ? t('product.status.unreachable') : !props.local ? t('product.status.remote') : null;
 
   return (
     <nav className="pd-sidebar" aria-label={t('common.aria.adminNavigation')}>
-      <div className="pd-brand">
+      <ExternalLink href={WEBSITE_URL} className="pd-brand">
         <img src={MESHY_LOGO} alt="Meshy" />
-        <span className="pd-brand-rule" aria-hidden="true" />
         <span className="pd-brand-name">{PRODUCT_SHORT_NAME}</span>
-      </div>
-      <button type="button" className="pd-status-link" onClick={() => onNavigate('settings')}>
-        <span className={props.reachable ? 'pd-dot' : 'pd-dot off'} />
-        {statusText}
-      </button>
+        <span className="pd-sr-only">{t('product.nav.website')}</span>
+      </ExternalLink>
+      {statusText && (
+        <button type="button" className="pd-status-link" onClick={() => onNavigate('settings')}>{statusText}</button>
+      )}
 
       {nav('home', 'overview', t('product.nav.overview'))}
       {nav('library', 'library', t('product.nav.library'))}
@@ -52,32 +44,20 @@ export function ProductSidebar(props: {
       {nav('skills', 'skills', t('product.nav.skills'))}
       {nav('agents', 'agents', t('product.nav.agents'))}
 
-      <div className="pd-nav-heading">
-        <span>{t('product.nav.connectedNow')}</span>
-        <span>{props.instances.length}</span>
-      </div>
-      {props.instances.length === 0 ? (
-        <p className="pd-nav-empty">{t('product.nav.connectedEmpty')}</p>
-      ) : (
-        props.instances.map((row) => {
-          const tone = instanceTone(row);
-          const detail = tone === 'notResponding'
-            ? t('product.instance.notResponding')
-            : tone === 'starting'
-              ? t('product.instance.starting')
-              : sceneLabel(row) ?? t('product.overview.table.untitled');
-          return (
-            <button type="button" key={row.instance_id} className="pd-nav-instance pd-nav-item" onClick={() => onNavigate('home')}>
-              <DccLogo dccType={row.dcc_type} name={dccName(row.dcc_type)} size={16} />
-              <span className="pd-nav-instance-text">
-                <span className="pd-nav-instance-name">{dccName(row.dcc_type)}</span>
-                <span className={tone === 'notResponding' ? 'pd-nav-instance-scene warn' : 'pd-nav-instance-scene'}>{detail}</span>
-              </span>
-              <span className={`pd-dot ${TONE_DOT[tone]}`} />
-            </button>
-          );
-        })
-      )}
+      {props.instances.length > 0 && <h2 className="pd-nav-heading">{t('product.nav.connectedNow')}</h2>}
+      {props.instances.map((row) => {
+        const offline = instanceTone(row) === 'notResponding';
+        const detail = offline ? t('product.instance.notResponding') : sceneLabel(row) ?? t('product.overview.table.untitled');
+        return (
+          <button type="button" key={row.instance_id} className="pd-nav-instance pd-nav-item" onClick={() => onNavigate('home')}>
+            <DccLogo dccType={row.dcc_type} name={dccName(row.dcc_type)} size={18} />
+            <span className="pd-nav-instance-text">
+              <span className="pd-nav-instance-name">{dccName(row.dcc_type)}</span>
+              <span className={offline ? 'pd-nav-instance-scene warn' : 'pd-nav-instance-scene'}>{detail}</span>
+            </span>
+          </button>
+        );
+      })}
 
       {props.devEnabled ? (
         <>
@@ -100,19 +80,13 @@ export function ProductSidebar(props: {
       ) : null}
 
       <div className="pd-sidebar-foot">
-        <ExternalLink href={t('product.link.docs')} className="pd-nav-item small">
-          <Icon name="docs" />
-          <span className="pd-grow">{t('product.nav.docs')}</span>
-          <Icon name="external" size={12} stroke={2} />
+        <ExternalLink href={t('product.link.docs')} className="pd-nav-item">
+          <Icon name="docs" size={18} stroke={1.5} />
+          {t('product.nav.docs')}
         </ExternalLink>
-        <ExternalLink href={WEBSITE_URL} className="pd-nav-item small">
-          <Icon name="website" />
-          <span className="pd-grow">{t('product.nav.website')}</span>
-          <Icon name="external" size={12} stroke={2} />
-        </ExternalLink>
-        <button type="button" className="pd-nav-item small" aria-current={panel === 'settings' ? 'page' : undefined}
+        <button type="button" className="pd-nav-item" aria-current={panel === 'settings' ? 'page' : undefined}
           onClick={() => onNavigate('settings')}>
-          <Icon name="settings" />
+          <Icon name="settings" size={18} stroke={1.5} />
           {t('product.nav.settings')}
         </button>
       </div>

@@ -21,6 +21,7 @@ for (const win of WINDOWS) {
     const sidebar = page.locator('.pd-sidebar');
     const stage = page.locator('.main-stage');
     await expect(sidebar).toBeVisible();
+    await expect(stage.getByRole('heading', { name: 'Coming soon' })).toBeVisible();
 
     // Connectors must be taller than the window, or this proves nothing.
     const overflow = await stage.evaluate((el) => el.scrollHeight - el.clientHeight);
