@@ -80,7 +80,6 @@ cat > "$scratch/rocky.sh" <<'SH'
 . /scratch/load.sh
 systemctl --version | head -1
 cli=~/.local/bin/meshy-dcc
-"$cli" service status
 "$cli" --output json service status | grep '"state": *"running"'
 "$cli" service uninstall
 "$PYTHON" /repo/scripts/ci/check_linux_service.py ~/meshy-dcc --service-only
