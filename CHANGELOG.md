@@ -54,6 +54,8 @@ one version line.
   Meshy DCC works on systems without a `kill` program.
 - Another program that answers on the gateway port is no longer taken for
   Meshy DCC.
+- `meshy-dcc service install` no longer asks for a gateway restart when the
+  service it started comes up while it is being checked.
 
 ## 0.4.1 (2026-12-18)
 

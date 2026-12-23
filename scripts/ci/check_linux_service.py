@@ -199,7 +199,8 @@ def check_service(built: Path) -> None:
     installed = cli("service", "install", MESHY_DCC_GATEWAY_PORT="29765")
     systemctl("unset-environment", "MESHY_DCC_GATEWAY_PORT")
     expect("install", installed["status"], "installed")
-    expect("install starts it", installed["gateway_restart"]["status"] in ("started", "not_needed"), True)
+    started = installed["gateway_restart"]
+    expect("install starts it", started if started["status"] not in ("started", "not_needed") else None, None)
     pid = wait_supervised("systemd runs the gateway from a path that needs escaping")
     expect("the program", Path(f"/proc/{pid}/exe").resolve(), exe)
     expect("starts at sign-in", systemctl("is-enabled", UNIT), "enabled")
@@ -210,12 +211,12 @@ def check_service(built: Path) -> None:
     pid = wait_supervised("comes back after kill -9", not_pid=pid)
     cli("gateway", "restart")
     pid = wait_supervised("gateway restart", not_pid=pid)
-    started = []
+    restarts = []
 
     def begin(*args: str) -> int:
         command = [exe, "--output", "json", "--non-interactive", *args]
-        started.append(subprocess.Popen(command, stdin=subprocess.DEVNULL))
-        return started[-1].pid
+        restarts.append(subprocess.Popen(command, stdin=subprocess.DEVNULL))
+        return restarts[-1].pid
 
     pid = check_restart_lock("gateway restart", exe, pid, lambda: begin("gateway", "restart"))
 

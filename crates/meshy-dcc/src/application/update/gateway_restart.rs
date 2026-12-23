@@ -71,14 +71,20 @@ pub async fn restart_local_gateway_with(
             "The gateway is not on this computer; restart it where it runs.",
         );
     };
-    let before = match admin_health(&host, port).await {
-        Some(health) => Running::from_health(&health),
-        None if crate::application::gateway_ensure::gateway_health_ok(&host, port).await => {
+    let mut health = admin_health(&host, port).await;
+    if health.is_none() && crate::application::gateway_ensure::gateway_health_ok(&host, port).await
+    {
+        // It may have come up between the two questions.
+        health = admin_health(&host, port).await;
+        if health.is_none() {
             return skipped(
                 "version_unknown",
                 "The gateway did not report its version; run `meshy-dcc gateway restart`.",
             );
         }
+    }
+    let before = match health {
+        Some(health) => Running::from_health(&health),
         None if persist => {
             return match start_service(&host, port, target_version).await {
                 Ok(version) => json!({"status":"started","new_version":version}),
@@ -450,6 +456,34 @@ mod tests {
         let outcome = restart_local_gateway_with(&url, Some("1.0.0"), None, true).await;
         assert_eq!(outcome["status"], "started", "{outcome}");
         server.join().unwrap();
+    }
+
+    /// `service install` asks while the service it started is coming up.
+    #[tokio::test]
+    async fn a_gateway_that_comes_up_between_two_questions_is_recognized() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for (index, mut socket) in listener.incoming().flatten().enumerate() {
+                let _ = socket.read(&mut [0; 2048]);
+                let status = if index == 0 { "503 Starting" } else { "200 OK" };
+                let body =
+                    r#"{"version":"1.0.0","service":{"started_by":"gateway","persist":true}}"#;
+                // `/health` names the service where the admin API describes it.
+                let body = match index {
+                    1 => r#"{"service":"meshy-dcc-gateway"}"#,
+                    _ => body,
+                };
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let outcome = restart_local_gateway_with(&url, Some("1.0.0"), None, true).await;
+        assert_eq!(outcome["status"], "not_needed", "{outcome}");
     }
 
     #[test]
