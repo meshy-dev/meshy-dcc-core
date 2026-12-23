@@ -22,6 +22,9 @@ one version line.
 - With the background service installed, the gateway stays on no matter what
   started it: `meshy-dcc ui`, a link or a connector. Without the service it
   still stops when idle.
+- The Windows installer starts installing when opened, without a welcome
+  page. When done it sends you back to the web page to continue sending, and
+  no longer opens the management page unless you tick "Open Meshy DCC".
 - Imports from the Meshy website use the same connector catalog as the
   management page, so a connector that no longer needs a project folder is
   recognized without updating Meshy DCC.

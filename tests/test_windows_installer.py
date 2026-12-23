@@ -1,0 +1,243 @@
+"""The Windows installer, run for real: its pages, and silent installs.
+
+It changes the current user's registry, PATH and Start menu and starts the
+gateway, so it runs only where MESHY_DCC_TEST_INSTALLER_BIN names a folder with
+a release's meshy-dcc.exe and meshy-dcc-launcher.exe (the CI job does). Run it
+with --noconftest: conftest.py points this process at a test gateway.
+MESHY_DCC_TEST_INSTALLER_SHOTS names a folder for screenshots of the pages.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN_DIR = os.environ.get("MESHY_DCC_TEST_INSTALLER_BIN", "")
+
+if sys.platform != "win32" or not BIN_DIR:
+    pytest.skip("installs Meshy DCC for the current Windows user", allow_module_level=True)
+
+import winreg  # noqa: E402
+
+from PIL import ImageGrab  # noqa: E402
+
+INSTALL_DIR = Path(os.environ["LOCALAPPDATA"]) / "Programs" / "Meshy DCC"
+SHORTCUT = Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Meshy DCC.lnk"
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+LINK_KEY = r"Software\Classes\meshy-dcc\shell\open\command"
+UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\MeshyDCC"
+
+LANGUAGES = {
+    "English": (
+        "Installation complete. Return to the web page to continue sending.\r\n\r\n"
+        "You can also open Meshy DCC from the Start menu at any time.",
+        "Open Meshy DCC",
+        "Open a new terminal and run: meshy-dcc service install",
+    ),
+    "SimpChinese": (
+        "安装完成。回到网页即可继续发送。\r\n\r\n也可以随时从开始菜单打开 Meshy DCC。",
+        "打开 Meshy DCC",
+        "请打开新的终端运行：meshy-dcc service install",  # noqa: RUF001
+    ),
+}
+
+BM_GETCHECK = 0x00F0
+BM_CLICK = 0x00F5
+WM_GETTEXT = 0x000D
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_void_p]
+user32.SendMessageW.restype = ctypes.c_ssize_t
+user32.PostMessageW.argtypes = user32.SendMessageW.argtypes
+WindowProc = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+
+
+def _build(out: Path, bin_dir: Path, language: str) -> Path:
+    """Build the installer with only ``language``, so any Windows shows it."""
+    other = next(name for name in LANGUAGES if name != language)
+    source = (ROOT / "packaging/windows/meshy-dcc.nsi").read_text(encoding="utf-8")
+    dropped = (f'MUI_LANGUAGE "{other}"', f"${{LANG_{other.upper()}}}")
+    script = out / f"{language}.nsi"
+    script.write_text(
+        "\n".join(line for line in source.splitlines() if not any(text in line for text in dropped)),
+        encoding="utf-8",
+    )
+    installer = out / f"{language}.exe"
+    subprocess.run(
+        [
+            "makensis",
+            "-V2",
+            "-INPUTCHARSET",
+            "UTF8",
+            "-DVERSION=0.0.1",
+            "-DVI_VERSION=0.0.1.0",
+            f"-DBIN_DIR={bin_dir}",
+            f"-DICON={ROOT / 'packaging/windows/meshy-dcc.ico'}",
+            f"-DOUT_FILE={installer}",
+            str(script),
+        ],
+        check=True,
+    )
+    return installer
+
+
+def _text(window: int) -> str:
+    buffer = ctypes.create_unicode_buffer(2048)
+    user32.SendMessageW(window, WM_GETTEXT, len(buffer), buffer)
+    return buffer.value
+
+
+def _visible(pid: int) -> dict[int, str]:
+    """List the visible windows of ``pid``, controls included, with their text."""
+    found: dict[int, str] = {}
+
+    @WindowProc
+    def control(window: int, _: int) -> int:
+        if user32.IsWindowVisible(ctypes.c_void_p(window)):
+            found[window] = _text(window)
+        return 1
+
+    @WindowProc
+    def top(window: int, _: int) -> int:
+        owner = ctypes.c_ulong()
+        user32.GetWindowThreadProcessId(ctypes.c_void_p(window), ctypes.byref(owner))
+        if owner.value == pid and user32.IsWindowVisible(ctypes.c_void_p(window)):
+            found[window] = _text(window)
+            user32.EnumChildWindows(ctypes.c_void_p(window), control, None)
+        return 1
+
+    user32.EnumWindows(top, None)
+    return found
+
+
+def _wait_for(installer: subprocess.Popen[bytes], wanted: str) -> int:
+    """Return the window of ``installer`` whose text contains ``wanted``."""
+    windows: dict[int, str] = {}
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline and installer.poll() is None:
+        windows = _visible(installer.pid)
+        for window, text in windows.items():
+            if wanted in text:
+                return window
+        time.sleep(0.2)
+    pytest.fail(f"{wanted!r} never showed (exit {installer.poll()}): {sorted(windows.values())}")
+
+
+def _screenshot(name: str) -> None:
+    folder = os.environ.get("MESHY_DCC_TEST_INSTALLER_SHOTS")
+    if folder:
+        time.sleep(1)
+        Path(folder).mkdir(parents=True, exist_ok=True)
+        ImageGrab.grab().save(Path(folder) / f"{name}.png")
+
+
+def _value(key: str, name: str = "") -> str | None:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as handle:
+            return str(winreg.QueryValueEx(handle, name)[0])
+    except FileNotFoundError:
+        return None
+
+
+def _on_path() -> bool:
+    return str(INSTALL_DIR) in (_value("Environment", "Path") or "").split(";")
+
+
+def _gateway_stays_on() -> bool:
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:19765/v1/readyz", timeout=10) as answer:
+            return json.load(answer)["gateway_lifecycle"]["persist"] is True
+    except OSError:
+        return False
+
+
+def _assert_installed() -> None:
+    assert (INSTALL_DIR / "meshy-dcc.exe").is_file()
+    assert (INSTALL_DIR / "meshy-dcc-server.exe").is_file()
+    assert "meshy-dcc-launcher.exe" in (_value(RUN_KEY, "MeshyDccGateway") or "")
+    assert "meshy-dcc-launcher.exe" in (_value(LINK_KEY) or "")
+    assert _value(UNINSTALL_KEY, "DisplayVersion") == "0.0.1"
+    assert SHORTCUT.is_file()
+    assert _on_path()
+    assert _gateway_stays_on(), "the background service does not run"
+
+
+def _uninstall() -> None:
+    uninstaller = INSTALL_DIR / "uninstall.exe"
+    if not uninstaller.is_file():
+        return
+    # _?= keeps the uninstaller in place, so its end can be waited for.
+    subprocess.run(f'"{uninstaller}" /S _?={INSTALL_DIR}', timeout=120, check=True)
+
+
+@pytest.fixture(autouse=True)
+def _clean_machine():
+    assert not INSTALL_DIR.exists(), "Meshy DCC is already installed"
+    yield
+    _uninstall()
+    shutil.rmtree(INSTALL_DIR, ignore_errors=True)
+
+
+@pytest.fixture(scope="module", params=list(LANGUAGES))
+def localized(request, tmp_path_factory):
+    out = tmp_path_factory.mktemp(request.param)
+    return request.param, _build(out, Path(BIN_DIR), request.param)
+
+
+def test_opening_it_installs_and_the_finish_page_opens_nothing(localized):
+    language, path = localized
+    finished, open_app, _ = LANGUAGES[language]
+    with subprocess.Popen([str(path)]) as installer:
+        # Nothing is clicked before the finish page: no page comes first.
+        _wait_for(installer, finished)
+        checkbox = _wait_for(installer, open_app)
+        _screenshot(f"finish-{language}")
+        assert user32.SendMessageW(checkbox, BM_GETCHECK, 0, None) == 0
+        finish = "完成(&F)" if language == "SimpChinese" else "&Finish"
+        user32.PostMessageW(_wait_for(installer, finish), BM_CLICK, 0, None)
+        assert installer.wait(timeout=60) == 0
+    _assert_installed()
+
+
+@pytest.mark.parametrize("language", list(LANGUAGES))
+def test_a_failed_service_is_not_called_complete(language, tmp_path):
+    # Any program that refuses the installer's arguments.
+    broken = tmp_path / "bin"
+    broken.mkdir()
+    for name in ("meshy-dcc.exe", "meshy-dcc-launcher.exe"):
+        shutil.copy(Path(os.environ["SYSTEMROOT"]) / "System32/where.exe", broken / name)
+    finished, open_app, failed = LANGUAGES[language]
+    with subprocess.Popen([str(_build(tmp_path, broken, language))]) as installer:
+        _wait_for(installer, failed)
+        ok = _wait_for(installer, "OK")
+        user32.PostMessageW(ok, BM_CLICK, 0, None)
+        _wait_for(installer, open_app)
+        _screenshot(f"finish-service-failed-{language}")
+        texts = _visible(installer.pid).values()
+        assert any(failed in text for text in texts)
+        assert finished not in texts
+        installer.kill()
+
+
+def test_silent_install_upgrade_and_uninstall(localized):
+    _, path = localized
+    for _ in range(2):  # The second one upgrades while the gateway runs.
+        subprocess.run([str(path), "/S"], timeout=180, check=True)
+        _assert_installed()
+    _uninstall()
+    assert not (INSTALL_DIR / "meshy-dcc.exe").exists()
+    assert not SHORTCUT.exists()
+    assert not _on_path()
+    assert _value(RUN_KEY, "MeshyDccGateway") is None
+    assert _value(LINK_KEY) is None
+    assert _value(UNINSTALL_KEY, "DisplayVersion") is None

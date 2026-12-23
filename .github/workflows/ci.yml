@@ -325,8 +325,8 @@ jobs:
 
   installer-windows:
     # install-cli.sh under Git Bash and install-cli.ps1 under PowerShell. These
-    # tests don't load the extension, so no Rust is built; the installer step
-    # packs placeholder binaries.
+    # tests don't load the extension, so no Rust is built; the installer steps
+    # pack placeholder binaries and those of a release.
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -400,3 +400,27 @@ jobs:
           fi
           scripts/release/build_windows_installer.sh --bin-dir out --out-dir installer
           test -s installer/meshy-dcc-installer-windows-x86_64.exe
+          echo "${nsis:-$(dirname "$(command -v makensis)")}" > "$RUNNER_TEMP/nsis-dir"
+      # The installer from this checkout around the binaries of a release, so
+      # the service it sets up is real and no Rust is built.
+      - name: Install, upgrade and uninstall with the Windows installer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MESHY_DCC_TEST_INSTALLER_BIN: ${{ runner.temp }}\release-bin
+          MESHY_DCC_TEST_INSTALLER_SHOTS: ${{ runner.temp }}\installer-pages
+          PYTHONUTF8: "1"
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-bin"
+          for bin in meshy-dcc meshy-dcc-launcher; do
+            gh release download v0.4.1 --repo "$GITHUB_REPOSITORY" \
+              --pattern "$bin-windows-x86_64.exe" --output "$RUNNER_TEMP/release-bin/$bin.exe"
+          done
+          export PATH="$(cat "$RUNNER_TEMP/nsis-dir"):$PATH"
+          uv pip install --python .venv/Scripts/python.exe pillow==13.0.0
+          ./.venv/Scripts/python.exe -m pytest --noconftest tests/test_windows_installer.py -v --tb=short -rs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: windows-installer-pages
+          path: ${{ runner.temp }}/installer-pages
