@@ -223,8 +223,7 @@ def check_service(built: Path) -> None:
     # Neither program that can say who serves the port.
     tools = HOME / "tools"
     tools.mkdir()
-    for tool in ("systemctl", "ps"):
-        (tools / tool).symlink_to(shutil.which(tool))
+    (tools / "systemctl").symlink_to(shutil.which("systemctl"))
     status = cli("service", "status", PATH=str(tools))["service"]
     expect("status without ss and lsof", (status["state"], status["pid"]), ("port_unknown", pid))
     expect("it says what is missing", "`ss`" in status["message"], True)
