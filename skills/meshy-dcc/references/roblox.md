@@ -2,11 +2,20 @@
 
 Adapter `meshy-dcc-roblox`, for Roblox Studio on macOS and Windows.
 
-- The adapter is a Studio plugin plus a sidecar. `meshy-dcc install --dcc-type roblox
-  --project <dir>` needs a directory holding exactly one place file (`.rbxl` or
-  `.rbxlx`); it also writes the plugin into Studio's local plugins folder.
-- `start-instance` opens that place in Studio. Each instance is one place; the instance
-  only talks to the Studio window of its own place, never to another one.
+- The adapter is a Studio plugin plus a sidecar. Install writes the plugin into Studio's
+  local plugins folder; the user restarts an open Studio and allows local connections if
+  asked. Each instance is one place.
+- From Meshy DCC Core 0.4.2 it installs once per computer:
+  `meshy-dcc install --dcc-type roblox --execute --json`. Then
+  `meshy-dcc start-instance --dcc-type roblox --project <folder> --wait-ready --yes`
+  connects to an open place, or starts Studio when none connects. The user opens a place
+  in edit mode. The first place to connect owns the instance, so check its name with
+  `session` before changing anything.
+- On an earlier Core, or for one particular place, use a project install:
+  `meshy-dcc install --dcc-type roblox --project <dir> --execute --json`, where `<dir>`
+  holds exactly one place file (`.rbxl` or `.rbxlx`). `start-instance --project <dir>` opens
+  that place, and the instance only talks to the Studio window of that place. Existing
+  project installs keep working.
 - `session` reports the place name, PlaceId, Studio version and whether Luau is allowed. For
   a local file the place name is the file name with its extension (`MyPlace.rbxlx`).
 - Studio may update itself when `start-instance` launches it; the first start after an
