@@ -2471,7 +2471,7 @@ checksum = "6b947ae49db0d222b1dbc6b113ce7248a3fc3a6ca21b696717bfc000ba4484d8"
 
 [[package]]
 name = "meshy-dcc"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -2523,7 +2523,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-actions"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "dashmap",
  "meshy-dcc-models",
@@ -2542,7 +2542,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-artefact"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "chrono",
  "hex",
@@ -2562,7 +2562,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-attestation"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "sha2 0.11.0",
  "sigstore-verify",
@@ -2572,7 +2572,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-capture"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "image",
  "libc",
@@ -2590,7 +2590,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-catalog"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "jsonschema",
  "meshy-dcc-gateway-search",
@@ -2606,7 +2606,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-cloud"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "axum",
  "base64",
@@ -2636,7 +2636,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-core"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "lz4_flex",
  "meshy-dcc-actions",
@@ -2672,7 +2672,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-db"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "meshy-dcc-models",
  "meshy-dcc-paths",
@@ -2687,7 +2687,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-gateway"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2754,7 +2754,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-gateway-admin"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "axum",
  "chrono",
@@ -2777,7 +2777,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-gateway-core"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "chrono",
  "http",
@@ -2793,7 +2793,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-gateway-ensure"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "libc",
@@ -2812,7 +2812,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-gateway-search"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "nucleo-matcher",
  "serde",
@@ -2823,7 +2823,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-host"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "parking_lot",
  "pyo3",
@@ -2837,7 +2837,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-host-rpc"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -2853,7 +2853,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-http"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "axum",
  "axum-test",
@@ -2909,7 +2909,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-http-py"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "meshy-dcc-actions",
  "meshy-dcc-artefact",
@@ -2933,7 +2933,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-http-server"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "async-trait",
  "base64",
@@ -2967,7 +2967,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-http-types"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "base64",
  "meshy-dcc-gateway-core",
@@ -2982,7 +2982,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-job"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "chrono",
  "dashmap",
@@ -3003,7 +3003,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-jsonrpc"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "base64",
  "meshy-dcc-protocols",
@@ -3015,7 +3015,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-launcher"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "serde_json",
  "windows-sys 0.61.2",
@@ -3024,7 +3024,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-lifecycle"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -3060,7 +3060,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-logging"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "meshy-dcc-paths",
  "parking_lot",
@@ -3078,7 +3078,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-marketplace"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "flate2",
  "meshy-dcc-attestation",
@@ -3099,7 +3099,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-models"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "dirs",
  "dunce",
@@ -3122,7 +3122,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-naming"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "pyo3",
  "pyo3-stub-gen",
@@ -3133,7 +3133,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-ops"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -3158,7 +3158,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-paths"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "dirs",
  "libc",
@@ -3172,7 +3172,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-process"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "ipckit",
  "meshy-dcc-models",
@@ -3193,7 +3193,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-protocols"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "meshy-dcc-models",
  "parking_lot",
@@ -3208,7 +3208,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-pybridge"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "meshy-dcc-pybridge-derive",
  "pyo3",
@@ -3223,7 +3223,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-pybridge-derive"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3233,7 +3233,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-sandbox"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "meshy-dcc-pybridge",
  "parking_lot",
@@ -3250,7 +3250,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-scheduler"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "axum",
  "bytes",
@@ -3281,7 +3281,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-server"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -3323,7 +3323,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-shm"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "bytemuck",
  "ipckit",
@@ -3343,7 +3343,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-sidecar"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -3370,7 +3370,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-skill-rest"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -3397,7 +3397,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-skills"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "criterion",
  "dashmap",
@@ -3430,7 +3430,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-telemetry"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
@@ -3455,7 +3455,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-test-utils"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "meshy-dcc-skill-rest",
  "serde_json",
@@ -3465,7 +3465,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-transport"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "criterion",
  "dashmap",
@@ -3494,7 +3494,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-tunnel-agent"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -3510,7 +3510,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-tunnel-protocol"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "jsonwebtoken",
  "rmp-serde",
@@ -3523,7 +3523,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-tunnel-relay"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -3546,7 +3546,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-updater"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "dirs",
@@ -3567,7 +3567,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-usd"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "meshy-dcc-protocols",
  "pyo3",
@@ -3583,7 +3583,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-webapp-bridge"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "axum",
  "meshy-dcc-cloud",
@@ -3605,7 +3605,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-wire"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "meshy-dcc-protocols",
  "meshy-dcc-pybridge",
@@ -3620,7 +3620,7 @@ dependencies = [
 
 [[package]]
 name = "meshy-dcc-workflow"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "base64",
  "chrono",
