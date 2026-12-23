@@ -46,6 +46,8 @@ export CI=true SHELL=/bin/bash
 . /etc/os-release
 echo "$PRETTY_NAME, $(getconf GNU_LIBC_VERSION)"
 "$PYTHON" -m venv ~/venv
+# Rocky's pip 20.2 does not know manylinux_2_28; 20.3 and newer do.
+~/venv/bin/pip install --quiet --disable-pip-version-check --upgrade pip
 ~/venv/bin/pip install --quiet --disable-pip-version-check --no-deps /files/out/*.whl
 ~/venv/bin/python -c 'import meshy_dcc_core._core as core; print(core.__file__)'
 install -m 755 /files/out/meshy-dcc ~/meshy-dcc
@@ -111,6 +113,7 @@ check_rocky() {
     docker exec "$rocky" sh -c 'dnf install -qy python39 sudo glib2 desktop-file-utils systemd-pam &&
         useradd --create-home --shell /bin/bash artist &&
         echo "artist ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/artist &&
+        systemctl unmask systemd-logind && systemctl start systemd-logind &&
         loginctl enable-linger artist' > "$scratch/rocky-setup.log" 2>&1 ||
         { cat "$scratch/rocky-setup.log"; return 1; }
     docker exec --user artist --env HOME=/home/artist --env XDG_RUNTIME_DIR=/run/user/1000 \
