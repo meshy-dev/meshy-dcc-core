@@ -129,6 +129,47 @@ fn rejected_catalog_entries_stop_execution_in_preflight() {
     }
 }
 
+/// `update apply` leaves an npm install alone, so npm's command is named.
+#[test]
+fn an_npm_install_is_told_to_update_core_with_npm() {
+    let root = TempDir::new().unwrap();
+    let binary = root
+        .path()
+        .join(format!("meshy-dcc{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(env!("CARGO_BIN_EXE_meshy-dcc"), &binary).unwrap();
+    std::fs::write(
+        root.path().join("meshy-dcc.package-manager.json"),
+        json!({"schema_version": 1, "distribution": "meshy-dcc", "manager": "npm", "version": "1"})
+            .to_string(),
+    )
+    .unwrap();
+    let mut entry = catalog_entry("blender");
+    entry["min_core_version"] = json!("999.0.0");
+    let catalog = write_catalog(&root, vec![entry]);
+    let output = Command::new(&binary)
+        .args(["install", "--dcc-type", "blender", "--execute", "--json"])
+        .arg("--catalog")
+        .arg(&catalog)
+        .env("HOME", root.path())
+        .env("USERPROFILE", root.path())
+        .env("MESHY_DCC_DATA_DIR", root.path().join("data"))
+        .env("MESHY_DCC_DISABLE_UPDATE_CHECK", "1")
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["next_steps"][0]["command"],
+        json!(["npm", "install", "-g", "meshy-dcc@latest"]),
+        "{report}"
+    );
+    let message = report["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("npm install -g meshy-dcc@latest")
+            && !message.contains("meshy-dcc update apply"),
+        "{message}"
+    );
+}
+
 #[test]
 fn available_entries_accept_the_running_core_version() {
     let root = TempDir::new().unwrap();

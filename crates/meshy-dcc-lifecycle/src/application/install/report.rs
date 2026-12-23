@@ -219,13 +219,18 @@ pub(super) fn plan_failure_report(
         error.message = Some(plan_error.to_string());
         if let InstallPlanError::IncompatibleCoreVersion { required, .. } = plan_error {
             error.required_core_version = Some(required.clone());
+            // Where a package manager without one command owns it, `update
+            // apply` says how.
+            let command = meshy_dcc_updater::package_manager::detect()
+                .and_then(|marker| marker.upgrade_command())
+                .unwrap_or(&["meshy-dcc", "update", "apply"]);
             report.next_steps.insert(
                 0,
                 InstallReportNextStep {
                     id: "update-core".into(),
                     description: format!("Update Meshy DCC Core to {required} or newer."),
                     why: "This connector does not work with the installed version.".into(),
-                    command: vec!["meshy-dcc".into(), "update".into(), "apply".into()],
+                    command: command.iter().copied().map(Into::into).collect(),
                 },
             );
         }

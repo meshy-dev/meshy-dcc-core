@@ -517,18 +517,33 @@ async fn another_gateway(args: &GatewayCtrlArgs, flags: &LaunchFlags) -> String 
         format!(" ({name}, process {})", holder.pid)
     });
     let options = flags.metadata();
-    let (lost, start) = match options.is_empty() {
-        true => (String::new(), String::new()),
-        false => (
-            format!(" It does not have the options of the old one: {options}."),
-            format!(" {options}"),
-        ),
+    let lost = match options.is_empty() {
+        true => String::new(),
+        false => format!(" It does not have the options of the old one: {options}."),
     };
+    let start = start_command(args, &options);
     format!(
         "The gateway stopped, but another one that this command did not start{who} now answers \
-         on port {port}.{lost} Quit that program, then run \
-         `meshy-dcc gateway --daemon --port {port}{start}`."
+         on port {port}.{lost} Quit that program, then run `{start}`."
     )
+}
+
+/// The command that starts the gateway of `args` with `options`.
+fn start_command(args: &GatewayCtrlArgs, options: &str) -> String {
+    let mut command = format!("meshy-dcc gateway --daemon --port {}", args.port);
+    if args.host != "127.0.0.1" {
+        command.push_str(&format!(" --host {}", args.host));
+    }
+    if gateway_ensure::default_registry_dir().ok().as_ref() != Some(&args.registry_dir) {
+        command.push_str(&format!(
+            " --registry-dir \"{}\"",
+            args.registry_dir.display()
+        ));
+    }
+    if !options.is_empty() {
+        command.push_str(&format!(" {options}"));
+    }
+    command
 }
 
 pub async fn ensure_local_gateway_for_endpoint(
@@ -781,6 +796,23 @@ fn env_u64(name: &str) -> Option<u64> {
 mod tests {
     use super::*;
     use meshy_dcc_transport::discovery::file_registry::FileRegistry;
+
+    #[test]
+    fn the_suggested_start_keeps_the_address_and_registry() {
+        let registry = PathBuf::from("/srv/my studio/registry");
+        let mut args = gateway_ctrl_args("127.0.0.1".into(), 19884, Some(registry), None).unwrap();
+        assert_eq!(
+            start_command(&args, "--no-admin"),
+            "meshy-dcc gateway --daemon --port 19884 \
+             --registry-dir \"/srv/my studio/registry\" --no-admin"
+        );
+        args.registry_dir = gateway_ensure::default_registry_dir().unwrap();
+        args.host = "0.0.0.0".into();
+        assert_eq!(
+            start_command(&args, ""),
+            "meshy-dcc gateway --daemon --port 19884 --host 0.0.0.0"
+        );
+    }
 
     #[test]
     fn local_auto_gateway_target_accepts_loopback_http() {

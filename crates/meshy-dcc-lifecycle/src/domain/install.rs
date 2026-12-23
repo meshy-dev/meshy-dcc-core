@@ -204,6 +204,14 @@ pub enum InstallStepAction {
     Verify,
 }
 
+/// How this installation of Meshy DCC Core is updated.
+fn update_core_hint() -> String {
+    match meshy_dcc_updater::package_manager::detect() {
+        Some(marker) => marker.upgrade_hint(),
+        None => "`meshy-dcc update apply`".into(),
+    }
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum InstallPlanError {
     #[error("no catalog entry targets dcc type '{0}'")]
@@ -223,8 +231,9 @@ pub enum InstallPlanError {
     #[error("catalog entry '{name}' has invalid min_core_version '{required}'")]
     InvalidMinCoreVersion { name: String, required: String },
     #[error(
-        "update Meshy DCC Core first (`meshy-dcc update apply`), then install again: \
-         catalog entry '{name}' requires meshy-dcc-core >= {required}; current version is {current}"
+        "update Meshy DCC Core first ({}), then install again: \
+         catalog entry '{name}' requires meshy-dcc-core >= {required}; current version is {current}",
+        update_core_hint()
     )]
     IncompatibleCoreVersion {
         name: String,

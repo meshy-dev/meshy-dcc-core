@@ -640,9 +640,15 @@ fn a_restart_that_another_gateway_answers_is_not_reported_as_done() {
 /// one is killed before it starts a new one; but not long after, and only once.
 #[test]
 fn a_killed_restart_leaves_the_options_to_the_next_gateway() {
-    let service = Service::registered(false);
-    for (by_flag, minutes_ago, admin) in [(false, 0, 404), (true, 0, 404), (false, 11, 200)] {
-        let port = unused_port();
+    let service = Service::registered(true);
+    // The service has the option set the other way, so it cannot take over.
+    service.set_environment("MESHY_DCC_NO_ADMIN=0");
+    for (by_flag, minutes_ago, admin, port) in [
+        (false, 0, 404, unused_port()),
+        (true, 0, 404, unused_port()),
+        (false, 11, 200, unused_port()),
+        (false, 0, 404, service.port),
+    ] {
         let port_arg = port.to_string();
         let mut start = service.cli(port, &["gateway", "start", "--port", &port_arg]);
         json_output(&start.env("MESHY_DCC_NO_ADMIN", "1").output().unwrap());
@@ -661,7 +667,11 @@ fn a_killed_restart_leaves_the_options_to_the_next_gateway() {
         signal_between_gateways(&restart, port, libc::SIGKILL);
         restart.wait().unwrap();
 
-        let kept = service.path(&format!("registry-{port}/gateway-restart-{port}.options"));
+        let registry = match port == service.port {
+            true => ".meshy-dcc/registry".to_string(),
+            false => format!("registry-{port}"),
+        };
+        let kept = service.path(&format!("{registry}/gateway-restart-{port}.options"));
         let age = Duration::from_secs(minutes_ago * 60);
         let file = std::fs::File::options().write(true).open(&kept).unwrap();
         file.set_modified(std::time::SystemTime::now() - age)

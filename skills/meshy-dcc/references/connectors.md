@@ -20,7 +20,8 @@ and tested without the host itself. Tell the user that before installing it, and
 back every change you make with it.
 
 - `required_core_version` on a `dcc-types` entry or in an install's `error`: Meshy DCC Core is
-  too old for this connector. Offer to update it first (`meshy-dcc update apply`), then install.
+  too old for this connector. Offer to update it first, then install. `next_steps` of the failed install has
+  the command: `meshy-dcc update apply`, or npm's when Meshy DCC Core came from npm.
 - Any other connector whose `dcc-types` entry has `catalog_install_available: false` is registered but
   not published yet. Tell the user it cannot be installed yet instead of trying.
 - `status` `ok` or `partial` is a normal install: the host registers when it starts.
