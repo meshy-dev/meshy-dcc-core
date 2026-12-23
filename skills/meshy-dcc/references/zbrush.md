@@ -9,8 +9,9 @@ again.
   installs per project folder, the folder that holds the work (models to import, saved
   `.zpr` and `.ztl` files); existing project installs keep working. Nothing goes into the
   ZBrush installation or its settings.
-- Only a ZBrush started by `meshy-dcc start-instance` has the adapter. A ZBrush the user
-  opened by hand is not listed; ask before starting a new one.
+- Only a ZBrush started by Meshy DCC (`start-instance`, or Send To with the once-per-computer
+  install) has the adapter. A ZBrush the user opened by hand is not listed; ask before
+  starting a new one.
 - Each ZBrush process is one `zbrush` instance. ZBrush runs one request at a time; a second
   call waits briefly and is retried for you.
 

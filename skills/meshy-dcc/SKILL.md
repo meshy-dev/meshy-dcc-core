@@ -24,7 +24,7 @@ native MCP entry instead.
 - [Maya](references/maya.md) 2023+
 - [3ds Max](references/3dsmax.md) 2023+, Windows only.
 - [Substance 3D Painter](references/substance3d-painter.md) 10.0+
-- [ZBrush](references/zbrush.md) 2026.1+, only when started with `start-instance`.
+- [ZBrush](references/zbrush.md) 2026.1+, only when Meshy DCC started it.
 - [OpenUSD](references/openusd.md): headless, no application needed.
 - [TouchDesigner](references/touchdesigner.md) 2025+
 - [SketchUp](references/sketchup.md) 2021+
