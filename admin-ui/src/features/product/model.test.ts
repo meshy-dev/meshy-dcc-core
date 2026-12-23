@@ -232,3 +232,12 @@ describe('importStageLabel', () => {
     expect(importStageLabel('importing', t)).toBe('importing');
   });
 });
+
+it('keeps published but blocked connectors out of coming soon and accepts older responses', () => {
+  const states = ['unsupported_platform', 'core_upgrade_required', 'revoked', 'planned', undefined] as const;
+  const views = connectorViews({ dcc_types: states.map((unavailable_kind, index) => ({
+    dcc_type: String(index), adapters: [{ name: 'a', catalog_install_available: false, unavailable_kind }],
+  })) });
+  expect(views.filter(v => v.state === 'soon').map(v => v.dccType)).toEqual(['3', '4']);
+  expect(views.every(v => !v.installable)).toBe(true);
+});

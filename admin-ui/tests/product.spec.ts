@@ -9,6 +9,10 @@ import { SUPPORTED_LOCALES } from '../src/i18n';
 
 const SHOTS = process.env.PRODUCT_SHOTS;
 
+async function setPlatform(page: Page, platform: 'MacIntel' | 'Win32') {
+  await page.addInitScript(value => Object.defineProperty(navigator, 'platform', { value }), platform);
+}
+
 async function open(page: Page, panel: string, options: { locale?: string; start?: 'dismissed' | 'shown' } = {}) {
   await page.addInitScript(({ locale, start }) => {
     if (locale) localStorage.setItem('meshy-dcc-admin-locale', locale);
@@ -162,6 +166,7 @@ test.describe('meshy-dcc ui', () => {
   });
 
   test('a connector link offers a recent project and installs only on click', async ({ page }) => {
+    await page.route('**/admin/api/imports/targets', route => route.fulfill({ json: { instances: [] } }));
     const requests: unknown[] = [];
     await page.route('**/admin/api/connectors/unity/projects', (route) => route.fulfill({ json: {
       dcc_type: 'unity', projects: [{
@@ -178,13 +183,14 @@ test.describe('meshy-dcc ui', () => {
     await expect(row).toContainText('Island');
     await expect(row).toContainText('6000.4.10f1');
     expect(requests).toEqual([]);
-    page.on('dialog', (dialog) => dialog.accept());
     await row.getByRole('button', { name: 'Install' }).click();
     await expect(row).toHaveCount(0);
+    await expect(page.locator('.pd-list li[aria-current]')).toContainText('Restart Unity if it is open');
     expect(requests).toEqual([{ dcc_type: 'unity', project: '/Games/Island' }]);
   });
 
   test('checking again refreshes the connector catalog and updates the selected project', async ({ page }) => {
+    await page.route('**/admin/api/imports/targets', route => route.fulfill({ json: { instances: [] } }));
     let latest = '0.1.0';
     let installed = '0.1.0';
     await page.route('**/v1/update/check**', (route) => route.fulfill({ json: { update_available: false } }));
@@ -205,13 +211,13 @@ test.describe('meshy-dcc ui', () => {
     const panel = page.locator('.pd-installed');
     await expect(panel).toContainText('0.1.0 → 0.1.1');
     await expect(panel).not.toContainText('Everything is up to date');
-    page.on('dialog', (dialog) => dialog.accept());
     await panel.getByRole('button', { name: /Update .*demo/ }).click();
     await expect(panel).toContainText('Unity connector 0.1.1 installed');
     expect(requests).toEqual([{ dcc_type: 'unity', project: '/demo' }]);
   });
 
   test('a connector update on Overview preserves the project when the app path is required', async ({ page }) => {
+    await setPlatform(page, 'MacIntel');
     await page.route('**/admin/api/connectors', (route) => route.fulfill({ json: {
       dcc_types: [{ dcc_type: 'godot', adapters: [{ version: '0.1.5', per_project: true, catalog_install_available: true }] }],
       installed: [{ dcc_type: 'godot', adapter_version: '0.1.4', project: '/game' }],
@@ -232,7 +238,8 @@ test.describe('meshy-dcc ui', () => {
     expect(sent).toEqual([{ dcc_type: 'godot', project: '/game' }, { dcc_type: 'godot', project: '/game', dcc_path: '/apps/Godot' }]);
   });
 
-  test('the connector banner asks for the open project even with another outdated receipt', async ({ page }) => {
+  test('the banner updates only the chosen project and preserves it when the app path is missing', async ({ page }) => {
+    await setPlatform(page, 'MacIntel');
     await page.route('**/admin/api/imports/targets', (route) => route.fulfill({ json: {
       instances: [{ dcc_type: 'godot', adapter_version: '0.1.3', unsupported_reason: 'adapter_upgrade_required' }],
     } }));
@@ -248,17 +255,18 @@ test.describe('meshy-dcc ui', () => {
         : { status: 'failed', error: { code: 'DCC_PATH_REQUIRED' } } });
     });
     await open(page, 'home');
-    page.on('dialog', (dialog) => dialog.accept());
     const banner = page.locator('.pd-upgrade');
-    await expect(page.locator('.pd-installed')).toContainText('/other');
-    await expect(banner).not.toContainText('/other');
-    await banner.getByRole('button', { name: 'Update', exact: true }).click();
-    await banner.getByPlaceholder('Full path of the project folder').fill('/current');
-    await banner.getByRole('button', { name: 'Install', exact: true }).click();
+    await expect(banner.getByTitle('/other').first()).toContainText('other');
+    await expect(banner.getByRole('button', { name: 'Other folder…' })).toBeVisible();
+    await banner.getByRole('button', { name: 'Update other' }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toContainText('/other');
+    await dialog.getByRole('button', { name: 'Continue' }).click();
     await banner.getByRole('textbox', { name: 'Where Godot is installed' }).fill('/apps/Godot');
     await banner.getByRole('button', { name: 'Install', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Continue' }).click();
     await expect(banner).toContainText('Godot connector 0.1.5 installed');
-    expect(sent).toEqual([{ dcc_type: 'godot', project: '/current' }, { dcc_type: 'godot', project: '/current', dcc_path: '/apps/Godot' }]);
+    expect(sent).toEqual([{ dcc_type: 'godot', project: '/other' }, { dcc_type: 'godot', project: '/other', dcc_path: '/apps/Godot' }]);
   });
 
   test('an old running connector prompts before updating and can be declined', async ({ page }) => {
@@ -270,21 +278,21 @@ test.describe('meshy-dcc ui', () => {
     await open(page, 'home', { start: 'shown' });
     const banner = page.locator('.pd-banner').filter({ hasText: 'Blender' });
     await expect(banner).toContainText('Restart Blender');
-    const dialog = page.waitForEvent('dialog');
-    const click = banner.getByRole('button', { name: 'Update', exact: true }).click();
-    const prompt = await dialog;
-    expect(prompt.message()).toContain('Restart Blender');
-    await prompt.dismiss();
-    await click;
+    await banner.getByRole('button', { name: 'Update', exact: true }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toContainText('Restart Blender');
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await expect(dialog).toHaveCount(0);
     expect(installs).toBe(0);
   });
 
   test('connectors are grouped and a per-project connector asks for the folder', async ({ page }) => {
+    await setPlatform(page, 'MacIntel');
     await open(page, 'connectors');
     const list = page.locator('.pd-list');
     await expect(list.locator('li').filter({ hasText: 'Blender' })).toContainText('Installed');
     await expect(list.locator('li').filter({ hasText: 'Unity' })).toContainText('In 1 project');
-    await expect(page.locator('.pd-chips')).toContainText('Roblox Studio');
+    await expect(page.locator('.pd-chips')).toContainText('Cinema 4D');
     await expect(list.locator('li').filter({ hasText: 'Maya' })).toContainText('Experimental');
     await shot(page, 'connectors-en');
 
@@ -296,11 +304,12 @@ test.describe('meshy-dcc ui', () => {
 
     await page.getByRole('button', { name: /^Coming soon/ }).click();
     await expect(list).toHaveCount(0);
-    await page.getByPlaceholder('Search connectors').fill('houdini');
-    await expect(page.locator('.pd-chips li')).toHaveText(['Houdini']);
+    await page.getByPlaceholder('Search connectors').fill('cinema');
+    await expect(page.locator('.pd-chips li')).toHaveText(['Cinema 4D']);
   });
 
   test('an app the CLI cannot find asks for its location', async ({ page }) => {
+    await page.route('**/admin/api/imports/targets', route => route.fulfill({ json: { instances: [] } }));
     await page.route('**/admin/api/connectors', async (route) => {
       const body = await (await route.fetch()).json();
       body.installed = body.installed.filter((r: { dcc_type: string }) => r.dcc_type !== 'blender');
@@ -314,6 +323,7 @@ test.describe('meshy-dcc ui', () => {
         ? { status: 'partial', dcc_type: 'blender', adapter_version: '0.1.0' }
         : { status: 'failed', dcc_type: 'blender', adapter_version: '0.1.0', error: { code: 'DCC_PATH_REQUIRED', message: 'blender was not found' } } });
     });
+    await setPlatform(page, 'MacIntel');
     await open(page, 'connectors');
     const blender = page.locator('.pd-list li').filter({ hasText: 'Blender' });
     await blender.getByRole('button', { name: 'Install', exact: true }).click();
@@ -1848,4 +1858,129 @@ test.describe('meshy-dcc ui', () => {
       }
     });
   }
+});
+
+test('a Send To link explains system limits separately from release and Core updates', async ({ page }) => {
+  let reads = 0;
+  await page.route('**/admin/api/connectors', route => {
+    reads++;
+    return route.fulfill({ json: { catalog: { latest_checked: false }, dcc_types: [
+      { dcc_type: '3dsmax', adapters: [{ catalog_install_available: false, unavailable_kind: 'unsupported_platform', supported_platforms: ['windows-x86_64'] }] },
+      { dcc_type: 'maya', adapters: [{ catalog_install_available: false, unavailable_kind: 'core_upgrade_required', min_core_version: '1.2.3' }] },
+      { dcc_type: 'c4d', adapters: [{ catalog_install_available: false, unavailable_kind: 'planned', version: '0.1.0' }] },
+    ] } });
+  });
+  await open(page, 'connectors&dcc=3dsmax');
+  const target = page.locator('.pd-list li[aria-current]');
+  await expect(target).toContainText('Windows only');
+  await expect(target.getByRole('button')).toHaveCount(0);
+  await expect(page.locator('.pd-chips li')).toHaveText(['Cinema 4D']);
+  await expect(page.getByText(/Meshy DCC Core 1.2.3/)).toBeVisible();
+  await expect(page.getByText(/saved list/)).toBeVisible();
+  const previous = reads;
+  await page.getByRole('button', { name: 'Check for updates' }).click();
+  await expect.poll(() => reads).toBeGreaterThan(previous);
+  await page.getByRole('button', { name: 'Go to updates' }).click();
+  await expect(page.locator('.pd-installed-foot')).toBeInViewport();
+});
+
+test('a connector keeps progress and failure details across tabs', async ({ page }) => {
+  await setPlatform(page, 'MacIntel');
+  await page.route('**/admin/api/imports/targets', route => route.fulfill({ json: { instances: [] } }));
+  const sent: unknown[] = [];
+  let finish!: () => void;
+  const delay = new Promise<void>(resolve => { finish = resolve; });
+  await page.route('**/admin/api/connectors/install', async route => {
+    sent.push(route.request().postDataJSON());
+    if (sent.length === 1) return route.fulfill({ json: { status: 'failed', error: {
+      code: 'DCC_PATH_REQUIRED', message: 'Found more than one maya: /apps/A, /apps/B. Pass --dcc-path with the one to use.',
+    } } });
+    await delay;
+    return route.fulfill({ json: { status: 'failed', error: { code: 'INSTALL_FAILED', message: 'host_never_started' } } });
+  });
+  await open(page, 'connectors&dcc=maya');
+  const card = page.locator('.pd-list li[aria-current]');
+  await card.getByRole('button', { name: 'Install', exact: true }).click();
+  await card.getByRole('button', { name: '/apps/B' }).click();
+  await expect(card.getByRole('status')).toContainText('Installing Maya');
+  const nav = page.locator('.pd-sidebar');
+  await nav.getByRole('button', { name: 'Agents', exact: true }).click();
+  await nav.getByRole('button', { name: 'Connectors', exact: true }).click();
+  const maya = page.locator('.pd-list li').filter({ hasText: 'Maya' });
+  await expect(maya.getByRole('status')).toContainText('Installing Maya');
+  finish();
+  await expect(maya.getByRole('status')).toContainText('Open Maya once');
+  await expect(maya.locator('pre')).toBeHidden();
+  await maya.locator('summary').click();
+  await expect(maya.locator('pre')).toContainText('host_never_started');
+  await expect(maya.getByRole('button', { name: 'Copy' })).toBeVisible();
+  expect(sent).toEqual([{ dcc_type: 'maya' }, { dcc_type: 'maya', dcc_path: '/apps/B' }]);
+});
+
+test('a connector install can request a path while Developer Logs is open', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('meshy-dcc-ui-developer', '1'));
+  await page.route('**/admin/api/imports/targets', route => route.fulfill({ json: { instances: [] } }));
+  let finish!: () => void;
+  const delay = new Promise<void>(resolve => { finish = resolve; });
+  await page.route('**/admin/api/connectors/install', async route => {
+    await delay;
+    await route.fulfill({ json: { status: 'failed', error: { code: 'DCC_PATH_REQUIRED', message: 'maya was not found' } } });
+  });
+  await open(page, 'connectors&dcc=maya');
+  const maya = page.locator('.pd-list li').filter({ hasText: 'Maya' });
+  await maya.getByRole('button', { name: 'Install', exact: true }).click();
+  await expect(maya.getByRole('status')).toContainText('Installing Maya');
+  const nav = page.locator('.pd-sidebar');
+  await nav.getByRole('button', { name: 'Developer' }).click();
+  await nav.getByRole('button', { name: 'Logs', exact: true }).click();
+  await expect(page).toHaveURL(/panel=logs/);
+  const response = page.waitForResponse('**/admin/api/connectors/install');
+  finish();
+  await response;
+  await nav.getByRole('button', { name: 'Connectors', exact: true }).click();
+  await expect(maya.getByRole('textbox')).toBeVisible();
+  await expect(maya.getByRole('status')).toContainText('Maya was not found');
+});
+
+test('a partial connector report with an error does not claim success', async ({ page }) => {
+  await page.route('**/admin/api/imports/targets', route => route.fulfill({ json: { instances: [] } }));
+  await page.route('**/admin/api/connectors/install', route => route.fulfill({ json: {
+    status: 'partial', error: { code: 'ROLLBACK_FAILED', message: 'Could not restore files' },
+  } }));
+  await open(page, 'connectors&dcc=maya');
+  const maya = page.locator('.pd-list li[aria-current]');
+  await maya.getByRole('button', { name: 'Install', exact: true }).click();
+  await expect(maya.getByRole('status')).toContainText('Installation failed');
+  await maya.locator('summary').click();
+  await expect(maya.locator('pre')).toContainText('Could not restore files');
+});
+
+test('the same connector can be installed on a supported machine', async ({ page }) => {
+  await page.route('**/admin/api/connectors', route => route.fulfill({ json: { dcc_types: [
+    { dcc_type: '3dsmax', adapters: [{ catalog_install_available: true, supported_platforms: ['windows-x86_64'] }] },
+  ] } }));
+  await setPlatform(page, 'Win32');
+  await page.route('**/admin/api/connectors/install', route => route.fulfill({ json: {
+    status: 'failed', error: { code: 'DCC_PATH_REQUIRED', message: '3dsmax was not found' },
+  } }));
+  await open(page, 'connectors&dcc=3dsmax');
+  const card = page.locator('.pd-list li[aria-current]');
+  await expect(card).toContainText('Open 3ds Max at least once');
+  await card.getByRole('button', { name: 'Install' }).click();
+  await expect(card.getByRole('textbox')).toHaveAttribute('placeholder', /C:\\Program Files/);
+});
+
+test('a system with no compatible connectors gets one page notice and no available count', async ({ page }) => {
+  await page.route('**/admin/api/connectors', route => route.fulfill({ json: { dcc_types:
+    ['3dsmax', 'maya'].map(dcc_type => ({ dcc_type, adapters: [{
+      catalog_install_available: false, unavailable_kind: 'unsupported_platform', version: '1.0.0',
+    }] })),
+  } }));
+  await open(page, 'connectors');
+  await expect(page.getByText(/No connectors are available for this system/)).toHaveCount(1);
+  await expect(page.locator('.pd-chips')).toHaveCount(0);
+  await page.locator('.pd-sidebar').getByRole('button', { name: 'Overview', exact: true }).click();
+  const tile = page.locator('.pd-stat').filter({ hasText: 'Connectors' });
+  await expect(tile).toContainText('installed');
+  await expect(tile).not.toContainText('more available');
 });

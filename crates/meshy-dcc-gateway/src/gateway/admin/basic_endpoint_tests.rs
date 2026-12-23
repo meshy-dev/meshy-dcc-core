@@ -938,6 +938,16 @@ mod endpoint_contracts {
                 .is_some_and(|rows| !rows.is_empty()),
             "{body}"
         );
+        let rows = body["dcc_types"].as_array().unwrap();
+        let max = &rows.iter().find(|row| row["dcc_type"] == "3dsmax").unwrap()["adapters"][0];
+        assert_eq!(max["supported_platforms"], json!(["windows-x86_64"]));
+        if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            assert_eq!(max["catalog_install_available"], true);
+            assert!(max.get("unavailable_kind").is_none());
+        } else {
+            assert_eq!(max["catalog_install_available"], false);
+            assert_eq!(max["unavailable_kind"], "unsupported_platform");
+        }
         assert!(body["installed"].is_array(), "{body}");
         assert!(body["catalog"].is_object(), "{body}");
 

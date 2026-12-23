@@ -97,6 +97,21 @@ pub async fn list_dcc_types(
     offline: bool,
     project: Option<&Path>,
 ) -> anyhow::Result<Value> {
+    list(catalog, dcc_type, offline, project, false).await
+}
+
+/// Same inventory and receipts as the CLI, with read-only availability details.
+pub async fn list_connectors(catalog: Option<&Path>, offline: bool) -> anyhow::Result<Value> {
+    list(catalog, None, offline, None, true).await
+}
+
+async fn list(
+    catalog: Option<&Path>,
+    dcc_type: Option<&str>,
+    offline: bool,
+    project: Option<&Path>,
+    availability: bool,
+) -> anyhow::Result<Value> {
     let service = if catalog.is_some() {
         InstallService::bundled()
     } else {
@@ -120,8 +135,13 @@ pub async fn list_dcc_types(
             ))
             .context("failed to serialize connector discovery decision")?
         } else {
-            let mut output = serde_json::to_value(service.dcc_types(catalog_ref)?)
-                .context("failed to serialize dcc-types output")?;
+            let types = if availability {
+                service.connector_types(catalog_ref)?
+            } else {
+                service.dcc_types(catalog_ref)?
+            };
+            let mut output =
+                serde_json::to_value(types).context("failed to serialize dcc-types output")?;
             output["disk_versions"] = inventory::disk_versions();
             output["installed"] =
                 serde_json::to_value(inventory::present_receipts(receipt::list()))

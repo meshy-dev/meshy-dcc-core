@@ -4,6 +4,7 @@ import {
   connectedInstances,
   isLocalPage,
 } from './features/product';
+import { useConnectorInstaller } from './features/product/ConnectorUpdates';
 import { useHealthQuery, useWorkersQuery } from './hooks/queries';
 import { createTranslator, detectBrowserLocale, type SupportedLocale } from './i18n';
 import { readLocaleOverride, storeLocaleOverride } from './locale';
@@ -20,6 +21,8 @@ function App() {
 
   const nav = useAdminNavigation(t);
   const opsUi = useOpsUiState();
+  // A connector install can finish while a developer panel is open.
+  const installer = useConnectorInstaller();
 
   // The sidebar shows service status and open apps on every page.
   const healthQuery = useHealthQuery(true);
@@ -85,6 +88,7 @@ function App() {
       <main className={onProduct ? 'main-stage pd-stage' : 'main-stage'}>
         {onProduct ? (
           <ProductApp
+            installer={installer}
             activePanel={nav.activePanel}
             settingsVisit={nav.settingsVisit}
             health={healthQuery.data}
