@@ -239,6 +239,9 @@ pub async fn restart_gateway(args: &GatewayArgs) -> anyhow::Result<()> {
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("--restart requires --pidfile <PATH>"))?;
 
+    // Before reading the PID: another restart may be replacing that gateway.
+    let _lock = meshy_dcc_gateway_ensure::lock_launches_for_restart(&registry_dir(args)?).await?;
+
     // ── 1. Read old PID ──────────────────────────────────────────────
     let old_pid = match meshy_dcc_gateway_ensure::read_pid_from_pidfile(Some(pidfile)) {
         Some(pid) => pid,
@@ -287,13 +290,16 @@ pub async fn restart_gateway(args: &GatewayArgs) -> anyhow::Result<()> {
     restart_spawn_new(args, flags).await
 }
 
-/// The on/off options the gateway `pid` recorded in its registry row.
-fn recorded_launch_flags(args: &GatewayArgs, pid: u32) -> LaunchFlags {
-    let registry_dir = match &args.registry_dir {
+fn registry_dir(args: &GatewayArgs) -> anyhow::Result<PathBuf> {
+    match &args.registry_dir {
         Some(dir) => Ok(dir.clone()),
         None => meshy_dcc_gateway_ensure::default_registry_dir(),
-    };
-    let Some(snapshot) = registry_dir
+    }
+}
+
+/// The on/off options the gateway `pid` recorded in its registry row.
+fn recorded_launch_flags(args: &GatewayArgs, pid: u32) -> LaunchFlags {
+    let Some(snapshot) = registry_dir(args)
         .ok()
         .and_then(|dir| FileRegistry::read_snapshot(&dir).ok())
     else {
@@ -397,10 +403,7 @@ async fn restart_spawn_new(args: &GatewayArgs, flags: LaunchFlags) -> anyhow::Re
         .ok_or_else(|| anyhow::anyhow!("could not read new PID from pidfile"))?;
 
     let version = env!("CARGO_PKG_VERSION");
-    let log_dir = match args.registry_dir.clone() {
-        Some(dir) => dir,
-        None => meshy_dcc_gateway_ensure::default_registry_dir()?,
-    };
+    let log_dir = registry_dir(args)?;
 
     eprintln!("Gateway daemon started (pid {new_pid}, version {version})");
     eprintln!("Logs: {}", log_dir.display());

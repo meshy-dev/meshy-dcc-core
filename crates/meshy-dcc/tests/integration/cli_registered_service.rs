@@ -6,7 +6,8 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -249,9 +250,17 @@ fn json_output(output: &Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+/// Below the range the system hands out: a restart frees its port for a moment,
+/// and a test that asked for any port could get it and start a gateway there.
 fn unused_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let first = 20_000 + (std::process::id() % 10_000) as u16;
+    loop {
+        let port = first + NEXT.fetch_add(1, Ordering::Relaxed);
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 fn get(port: u16, path: &str) -> Option<(u16, Value)> {
@@ -486,6 +495,73 @@ fn a_restart_keeps_the_options_the_gateway_was_started_with() {
             status, admin,
             "MESHY_DCC_NO_ADMIN={started_with}\n{first}{between}\n{second}{after}"
         );
+    }
+}
+
+/// Any command or connector may start the gateway as soon as the old one is
+/// gone. It knows nothing of the options, so it has to leave that to the
+/// restart. A second restart waits for the first and restarts its gateway.
+#[test]
+fn a_command_during_a_restart_does_not_start_a_gateway_without_the_options() {
+    let service = Service::registered(false);
+    let slow = service.path("slow-gateway");
+    let program = service.path("meshy-dcc");
+    let script = format!("#!/bin/sh\nsleep 3\nexec '{}' \"$@\"\n", program.display());
+    std::fs::write(&slow, script).unwrap();
+    std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    for (by_flag, queued) in [(false, false), (true, false), (true, true)] {
+        let port = unused_port();
+        let port_arg = port.to_string();
+        let mut start = service.cli(port, &["gateway", "start", "--port", &port_arg]);
+        json_output(&start.env("MESHY_DCC_NO_ADMIN", "1").output().unwrap());
+
+        let pidfile = service.path(&format!("registry-{port}/gateway.pid"));
+        let restart_by_flag = || {
+            let mut restart = service.cli(port, &["gateway", "--restart", "--daemon"]);
+            restart
+                .args(["--port", &port_arg, "--pidfile"])
+                .arg(&pidfile);
+            restart
+        };
+        let mut restart = if by_flag {
+            restart_by_flag()
+        } else {
+            service.cli(port, &["gateway", "restart", "--port", &port_arg])
+        };
+        let restart = restart.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let restart = restart.spawn().unwrap();
+        // Hold the restart where the old gateway is gone and no new one is up.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            assert!(Instant::now() < deadline, "the old gateway did not stop");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let signal = |signal| assert_eq!(unsafe { libc::kill(restart.id() as i32, signal) }, 0);
+        signal(libc::SIGSTOP);
+        let mut other = if queued {
+            restart_by_flag()
+        } else {
+            // One restart loses to a launch under way, the other to a finished one.
+            let mut ui = service.cli(port, &["--auto-gateway-bin"]);
+            ui.arg(if by_flag { &program } else { &slow });
+            ui.args(["ui", "--no-open"]);
+            ui
+        };
+        let other = other.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let other = other.spawn().unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        signal(libc::SIGCONT);
+
+        let restart = restart.wait_with_output().unwrap();
+        let other = other.wait_with_output().unwrap();
+        let status = get(port, "/admin/api/health").unwrap().0;
+        let pid = std::fs::read_to_string(&pidfile);
+        service.stop(port);
+        assert!(pid.is_ok(), "{restart:?}\n{other:?}");
+        assert!(restart.status.success(), "{restart:?}");
+        assert!(other.status.success(), "{other:?}");
+        assert_eq!(status, 404, "{restart:?}\n{other:?}");
     }
 }
 
