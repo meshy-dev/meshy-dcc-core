@@ -1490,12 +1490,11 @@ impl JobContext {
         request: &ValidatedImportRequest,
     ) -> Result<Option<(String, bool)>, JobFailure> {
         let wanted = dcc_key(&request.dcc_type);
-        for live in [true, false] {
-            let mut open = if live {
-                self.host.live_instances().await
-            } else {
-                self.host.booting_instances().await
-            };
+        // The starting ones first: one that gets ready between the two reads
+        // is then among the live ones, not missed by both.
+        let booting = self.host.booting_instances().await;
+        let live = self.host.live_instances().await;
+        for (mut open, live) in [(live, true), (booting, false)] {
             open.retain(|entry| dcc_key(&entry.dcc_type) == wanted);
             match open.as_slice() {
                 [] => {}

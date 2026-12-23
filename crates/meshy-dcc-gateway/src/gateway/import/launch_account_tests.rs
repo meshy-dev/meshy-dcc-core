@@ -78,6 +78,23 @@ impl Launch {
     fn open_blender(&self) -> String {
         register(&self.host.gs, "blender", self.other.port, glb(), OLD)
     }
+
+    /// Make `instance_id` one that is still starting: a connector registers
+    /// without a port until it can take calls. Returns it as it was, ready.
+    fn still_starting(&self, instance_id: &str) -> ServiceEntry {
+        let registry = &self.host.gs.registry;
+        let ready = registry
+            .list_all()
+            .into_iter()
+            .find(|entry| entry.instance_id.to_string() == instance_id)
+            .unwrap();
+        let mut booting = ready.clone();
+        booting.status = ServiceStatus::Booting;
+        booting.port = 0;
+        booting.metadata.remove("mcp_url");
+        registry.register(booting).unwrap();
+        ready
+    }
 }
 
 /// Without a sign-in, or with one that has to be made again, the job waits
@@ -249,25 +266,37 @@ async fn an_application_still_starting_after_the_wait_is_waited_for() {
     let job_id = l.send_ticket(1).await;
     l.in_stage(&job_id, "awaiting_account").await;
     let opened = l.open_blender();
-    let registry = &l.host.gs.registry;
-    let ready = registry.list_all().pop().unwrap();
-    // A connector registers without a port until it can take calls.
-    let mut booting = ready.clone();
-    booting.status = ServiceStatus::Booting;
-    booting.port = 0;
-    booting.metadata.remove("mcp_url");
-    registry.register(booting).unwrap();
+    let ready = l.still_starting(&opened);
     redeemer.set_sign_in(signed_in("new"));
     l.in_stage(&job_id, "launching_host").await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(l.starts(), 0, "a second Blender was started");
     assert!(redeemer.redeems().is_empty());
 
-    registry.register(ready).unwrap();
+    l.host.gs.registry.register(ready).unwrap();
     let job = settle(&l.app, &job_id).await;
     assert_eq!(job["status"], "ok", "{job}");
     assert_eq!(job["instance_id"], opened.as_str());
     assert_eq!(l.starts(), 0);
+}
+
+/// Of two applications still starting, one gets ready while the job looks:
+/// the import goes to the one that is ready.
+#[tokio::test]
+async fn an_application_that_gets_ready_during_the_look_is_the_target() {
+    let (l, redeemer) = launch_signed(SignIn::SignedOut).await;
+    let job_id = l.send_ticket(1).await;
+    l.in_stage(&job_id, "awaiting_account").await;
+    let slow = register(&l.host.gs, "blender", l.fresh.port, glb(), OLD);
+    let quick = l.open_blender();
+    l.still_starting(&slow);
+    *l.host.ready_next.lock() = Some(l.still_starting(&quick));
+    redeemer.set_sign_in(signed_in("new"));
+    let job = settle(&l.app, &job_id).await;
+    assert_eq!(job["status"], "ok", "{job}");
+    assert_eq!(job["instance_id"], quick.as_str());
+    assert_eq!(l.starts(), 0);
+    assert!(l.fresh.import_calls().is_empty());
 }
 
 /// Two models waiting for the same account start the host once: the second

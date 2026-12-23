@@ -2233,6 +2233,8 @@ struct LaunchHost {
     register_after: Mutex<Duration>,
     launches: AtomicUsize,
     report_id: bool,
+    /// An instance that gets ready right after the starting ones were read.
+    ready_next: Mutex<Option<ServiceEntry>>,
 }
 
 #[async_trait::async_trait]
@@ -2241,7 +2243,11 @@ impl ImportHost for LaunchHost {
         self.gateway.live_instances().await
     }
     async fn booting_instances(&self) -> Vec<ServiceEntry> {
-        self.gateway.booting_instances().await
+        let booting = self.gateway.booting_instances().await;
+        if let Some(entry) = self.ready_next.lock().take() {
+            self.gs.registry.register(entry).unwrap();
+        }
+        booting
     }
     fn instance_status(&self, entry: &ServiceEntry) -> String {
         self.gateway.instance_status(entry)
@@ -2350,6 +2356,7 @@ async fn launch_setup_for(
         register_after: Mutex::new(Duration::from_millis(600)),
         launches: AtomicUsize::new(0),
         report_id,
+        ready_next: Mutex::default(),
     });
     let service = ImportService::new(host.clone(), fetcher(&cdn, staging.path()));
     let app = routes(&service);
