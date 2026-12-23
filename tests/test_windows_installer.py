@@ -245,11 +245,11 @@ def test_opening_it_installs_and_the_finish_page_opens_nothing(localized):
 
 @pytest.mark.parametrize("language", list(LANGUAGES))
 def test_a_failed_service_is_not_called_complete(language, tmp_path):
-    # Any program that refuses the installer's arguments.
+    # findstr takes the installer's arguments for files, finds none and fails.
     broken = tmp_path / "bin"
     broken.mkdir()
     for name in ("meshy-dcc.exe", "meshy-dcc-launcher.exe"):
-        shutil.copy(Path(os.environ["SYSTEMROOT"]) / "System32/where.exe", broken / name)
+        shutil.copy(Path(os.environ["SYSTEMROOT"]) / "System32/findstr.exe", broken / name)
     finished, open_app, failed = LANGUAGES[language]
     with _running(_build(tmp_path, broken, language)) as installer:
         _wait_for(installer, failed)
