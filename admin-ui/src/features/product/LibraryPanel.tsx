@@ -364,7 +364,7 @@ export function LibraryPanel(props: {
           ) : (
             <section className="pd-library-signin" aria-label={t('product.cloud.account')}>
               <p className="pd-note"><strong>{t('product.cloud.signedOut')}</strong> {t('product.cloud.signedOutHint')}</p>
-              <RegionSelect value={loginRegion} onChange={setLoginRegion} t={t} />
+              <RegionSelect value={loginRegion} disabled={loginMutation.isPending} onChange={setLoginRegion} t={t} />
               <button
                 type="button"
                 className="pd-btn primary"

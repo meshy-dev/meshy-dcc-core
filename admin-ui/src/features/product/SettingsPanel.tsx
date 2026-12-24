@@ -111,7 +111,7 @@ export function SettingsPanel(props: {
                 </button>
               ) : (
                 <div className="pd-account-controls">
-                  <RegionSelect value={cloudRegion} onChange={setCloudRegion} t={t} />
+                  <RegionSelect value={cloudRegion} disabled={cloudLogin.isPending} onChange={setCloudRegion} t={t} />
                   <button
                     type="button"
                     className="pd-btn secondary"

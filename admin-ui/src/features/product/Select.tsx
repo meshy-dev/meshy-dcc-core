@@ -67,10 +67,15 @@ export function Select<V extends string>(props: {
   );
 }
 
-export function RegionSelect(props: { value: CloudRegion; onChange: (region: CloudRegion) => void; t: T }) {
+export function RegionSelect(props: {
+  value: CloudRegion;
+  onChange: (region: CloudRegion) => void;
+  disabled?: boolean;
+  t: T;
+}) {
   const { t } = props;
   return (
-    <Select label={t('product.cloud.region')} value={props.value} onChange={props.onChange} options={[
+    <Select label={t('product.cloud.region')} value={props.value} disabled={props.disabled} onChange={props.onChange} options={[
       { value: 'global', label: `${regionName('global', t)} (meshy.ai)` },
       { value: 'cn', label: `${regionName('cn', t)} (meshy.cn)` },
     ]} />

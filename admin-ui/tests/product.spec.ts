@@ -2850,6 +2850,57 @@ test.describe('dropdowns', () => {
     }
   });
 
+  for (const panel of ['library', 'settings']) {
+    test(`the region on ${panel} is fixed while a sign-in is requested, and free again after`, async ({ page }) => {
+      const opened: string[] = [];
+      await page.exposeFunction('noteOpened', (url: string) => { opened.push(url); });
+      await page.addInitScript(() => {
+        window.open = (url) => { void (window as unknown as { noteOpened: (url: string) => void }).noteOpened(String(url)); return null; };
+      });
+      await mockLibrary(page, { signedIn: false });
+      const asked: string[] = [];
+      let answer = (_ok: boolean) => {};
+      await page.route('**/admin/api/cloud/auth/login', async (route) => {
+        const { region } = route.request().postDataJSON();
+        asked.push(region);
+        const ok = await new Promise<boolean>((resolve) => { answer = resolve; });
+        return ok
+          ? route.fulfill({ status: 202, json: { ok: true, status: 'awaiting_browser', authorize_url: `https://example.com/authorize?region=${region}`, region } })
+          : route.fulfill({ status: 500, json: { ok: false, error: 'oauth_start_failed', message: 'could not start the Meshy sign-in' } });
+      });
+      await open(page, panel);
+      const region = page.getByRole('combobox', { name: 'Meshy region' });
+      const signIn = page.locator('.pd-stage').getByRole('button', { name: 'Sign in with Meshy' });
+
+      const request = async (count: number, value: string) => {
+        await signIn.click();
+        await expect.poll(() => asked.length).toBe(count);
+        await expect(region).toBeDisabled();
+        await expect(region).toHaveAttribute('value', value);
+      };
+      await choose(region, 'cn');
+      await request(1, 'cn');
+      answer(false);
+      await expect(page.getByText('could not start the Meshy sign-in')).toBeVisible();
+      await expect(region).toBeEnabled();
+      await choose(region, 'global');
+      await request(2, 'global');
+      answer(true);
+
+      // The browser is open on the wrong site: pick the other and start over.
+      const link = page.locator('.pd-stage a[href^="https://example.com/authorize"]');
+      await expect(link).toHaveAttribute('href', /region=global$/);
+      await expect(region).toBeEnabled();
+      await choose(region, 'cn');
+      await request(3, 'cn');
+      answer(true);
+      await expect(link).toHaveAttribute('href', /region=cn$/);
+      await expect(region).toBeEnabled();
+      expect(asked).toEqual(['cn', 'global', 'cn']);
+      expect(opened.map((url) => url.split('=').pop())).toEqual(['global', 'cn']);
+    });
+  }
+
   test('a waiting import names its whole target, also while the choice is locked', async ({ page }) => {
     const ids = ['a1a1a1a1', 'b2b2b2b2'];
     const jobs = await mockLinkImport(page, {
