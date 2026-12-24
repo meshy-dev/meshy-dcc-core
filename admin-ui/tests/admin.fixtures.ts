@@ -1,4 +1,4 @@
-import { type Page, expect } from '@playwright/test';
+import { type Locator, type Page, expect } from '@playwright/test';
 
 export const analyticsSeriesFixture = [
   { date: '2025-06-02', calls: 1, failures: 0, tokens_input: 120, tokens_output: 90, avg_duration_ms: '36' },
@@ -38,6 +38,16 @@ export const now = '2026-05-18T08:00:00.000Z';
 export async function chooseSidebarSelectOption(page: Page, triggerId: string, optionName: RegExp | string) {
   await page.locator(`#${triggerId}`).click();
   await page.getByRole('option', { name: optionName }).click();
+}
+
+/// Picks an option of a user-facing dropdown, by its value or its label.
+export async function choose(select: Locator, option: string | { label: string }) {
+  await select.click();
+  const menu = select.page().getByRole('listbox');
+  await (typeof option === 'string'
+    ? menu.locator(`[role="option"][data-value="${option}"]`)
+    : menu.getByRole('option', { name: option.label, exact: true })).click();
+  await expect(menu).toHaveCount(0);
 }
 
 export async function openIntegrationEditor(page: Page, kind: string) {

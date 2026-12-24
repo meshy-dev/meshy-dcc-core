@@ -43,6 +43,8 @@ one version line.
 - The management page has refreshed navigation and controls, and the Library
   shows models closer to the top. Its fonts are built in, so it no longer
   loads fonts from the internet.
+- The dropdowns on the management page share one look, with the arrow evenly
+  spaced inside the box. Opened, they show long app and project names in full.
 - With the background service installed, the gateway stays on when
   `meshy-dcc ui`, a link or a connector built on 0.4.2 or later started it;
   update your connectors to get this. Without the service it still stops

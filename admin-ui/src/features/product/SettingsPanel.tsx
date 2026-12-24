@@ -19,6 +19,7 @@ import {
 } from './api';
 import { PRODUCT_NAME, WEBSITE_URL } from './catalog';
 import { ReportPanel } from './ReportPanel';
+import { RegionSelect, Select } from './Select';
 import { Command, ExternalLink, Icon, Switch, Tag, regionName, type T } from './ui';
 
 export function SettingsPanel(props: {
@@ -65,19 +66,13 @@ export function SettingsPanel(props: {
         <div className="pd-card round pd-rows">
           <div className="pd-row">
             <label htmlFor="pd-lang">{t('product.settings.language')}</label>
-            <select id="pd-lang" className="pd-select" value={props.locale}
-              onChange={(e) => props.onLocale(e.target.value as SupportedLocale)}>
-              {SUPPORTED_LOCALES.map((locale) => <option key={locale} value={locale}>{LOCALE_LABELS[locale]}</option>)}
-            </select>
+            <Select id="pd-lang" label={t('product.settings.language')} value={props.locale} onChange={props.onLocale}
+              options={SUPPORTED_LOCALES.map((locale) => ({ value: locale, label: LOCALE_LABELS[locale] }))} />
           </div>
           <div className="pd-row">
             <label htmlFor="pd-theme">{t('product.settings.appearance')}</label>
-            <select id="pd-theme" className="pd-select" value={props.theme}
-              onChange={(e) => props.onTheme(e.target.value as ThemeMode)}>
-              <option value="dark">{t('product.settings.theme.dark')}</option>
-              <option value="light">{t('product.settings.theme.light')}</option>
-              <option value="system">{t('product.settings.theme.system')}</option>
-            </select>
+            <Select id="pd-theme" label={t('product.settings.appearance')} value={props.theme} onChange={props.onTheme}
+              options={(['dark', 'light', 'system'] as const).map((value) => ({ value, label: t(`product.settings.theme.${value}`) }))} />
           </div>
         </div>
       </section>
@@ -116,15 +111,7 @@ export function SettingsPanel(props: {
                 </button>
               ) : (
                 <div className="pd-account-controls">
-                  <select
-                    className="pd-select"
-                    aria-label={t('product.cloud.region')}
-                    value={cloudRegion}
-                    onChange={(e) => setCloudRegion(e.target.value as CloudRegion)}
-                  >
-                    <option value="global">{regionName('global', t)} (meshy.ai)</option>
-                    <option value="cn">{regionName('cn', t)} (meshy.cn)</option>
-                  </select>
+                  <RegionSelect value={cloudRegion} onChange={setCloudRegion} t={t} />
                   <button
                     type="button"
                     className="pd-btn secondary"

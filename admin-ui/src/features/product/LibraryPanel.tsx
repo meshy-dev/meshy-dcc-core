@@ -28,6 +28,7 @@ import {
 } from './api';
 import { dccName } from './catalog';
 import { importStageLabel } from './model';
+import { ConflictPolicySelect, RegionSelect, Select, type ConflictPolicy } from './Select';
 import { Command, DccLogo, ExternalLink, Icon, Tag, regionName, type T } from './ui';
 
 type SendState =
@@ -96,6 +97,16 @@ function buildTargetOptions(
   return options;
 }
 
+/// The target's name, and in brackets what keeps it from importing right away.
+function targetLabel(opt: TargetOption, t: T): string {
+  const notes: string[] = [];
+  if (!opt.online) notes.push(t(opt.canAutoLaunch ? 'product.library.autoLaunch' : 'product.library.notOpen'));
+  if (opt.unavailable === 'update') notes.push(t('product.library.targetNeedsUpdate'));
+  else if (opt.unavailable === 'starting') notes.push(t('product.library.targetStarting'));
+  else if (opt.unavailable) notes.push(t('product.library.targetCannotImport'));
+  return [opt.label, ...notes.map((note) => `(${note})`)].join(' ');
+}
+
 export function LibraryPanel(props: {
   t: T;
   local: boolean;
@@ -112,7 +123,7 @@ export function LibraryPanel(props: {
   const [filter, setFilter] = useState<LibraryFilter>('all');
   const [page, setPage] = useState(1);
   const [selectedTargetKey, setSelectedTargetKey] = useState('');
-  const [conflictPolicy, setConflictPolicy] = useState<'ask' | 'close_and_new' | 'import_resource'>('ask');
+  const [conflictPolicy, setConflictPolicy] = useState<ConflictPolicy>('ask');
   const [sendStates, setSendStates] = useState<Record<string, SendState>>({});
 
   const authQuery = useCloudAuthStatus(local && cloudQueriesEnabled, Boolean(pendingAuthorizeUrl));
@@ -353,15 +364,7 @@ export function LibraryPanel(props: {
           ) : (
             <section className="pd-library-signin" aria-label={t('product.cloud.account')}>
               <p className="pd-note"><strong>{t('product.cloud.signedOut')}</strong> {t('product.cloud.signedOutHint')}</p>
-              <select
-                className="pd-select"
-                aria-label={t('product.cloud.region')}
-                value={loginRegion}
-                onChange={(e) => setLoginRegion(e.target.value as CloudRegion)}
-              >
-                <option value="global">{regionName('global', t)} (meshy.ai)</option>
-                <option value="cn">{regionName('cn', t)} (meshy.cn)</option>
-              </select>
+              <RegionSelect value={loginRegion} onChange={setLoginRegion} t={t} />
               <button
                 type="button"
                 className="pd-btn primary"
@@ -412,59 +415,37 @@ export function LibraryPanel(props: {
                 </div>
 
                 {kind === 'models' ? (
-                  <select
-                    className="pd-select pd-library-filter"
-                    aria-label={t('product.library.filter')}
+                  <Select
+                    className="pd-library-filter"
+                    label={t('product.library.filter')}
+                    busy={libraryQuery.isPending && libraryQuery.isFetching}
                     value={filter}
-                    onChange={(e) => {
-                      setFilter(e.target.value as LibraryFilter);
+                    onChange={(value) => {
+                      setFilter(value);
                       setPage(1);
                     }}
-                  >
-                    {LIBRARY_FILTERS.map((value) => (
-                      <option key={value} value={value}>{t(`product.library.filter.${value}`)}</option>
-                    ))}
-                  </select>
+                    options={LIBRARY_FILTERS.map((value) => ({ value, label: t(`product.library.filter.${value}`) }))}
+                  />
                 ) : null}
 
                 {targetOptions.length > 0 ? (
                   <div className="pd-library-target">
                     <label className="pd-note" htmlFor="pd-library-target">{t('product.library.targetDcc')}</label>
-                    <select
+                    <Select
                       id="pd-library-target"
-                      className="pd-select"
+                      label={t('product.library.targetDcc')}
+                      align="end"
                       title={activeTarget?.label}
                       value={selectedTargetKey}
-                      onChange={(e) => setSelectedTargetKey(e.target.value)}
-                    >
-                      {targetOptions.map((opt) => (
-                        <option key={opt.key} value={opt.key} disabled={Boolean(opt.unavailable)}>
-                          {opt.label}
-                          {!opt.online && ` (${t(opt.canAutoLaunch ? 'product.library.autoLaunch' : 'product.library.notOpen')})`}
-                          {opt.unavailable === 'update'
-                            ? ` (${t('product.library.targetNeedsUpdate')})`
-                            : opt.unavailable === 'starting'
-                              ? ` (${t('product.library.targetStarting')})`
-                              : opt.unavailable
-                                ? ` (${t('product.library.targetCannotImport')})`
-                                : ''}
-                        </option>
-                      ))}
-                    </select>
+                      onChange={setSelectedTargetKey}
+                      options={targetOptions.map((opt) => ({
+                        value: opt.key,
+                        label: targetLabel(opt, t),
+                        disabled: Boolean(opt.unavailable),
+                      }))}
+                    />
                     {activeTarget?.supportsConflictPolicy ? (
-                      <select
-                        className="pd-select"
-                        aria-label={t('product.pendingImport.conflictPolicyLabel')}
-                        title={t('product.pendingImport.conflictPolicyLabel')}
-                        value={conflictPolicy}
-                        onChange={(e) =>
-                          setConflictPolicy(e.target.value as 'ask' | 'close_and_new' | 'import_resource')
-                        }
-                      >
-                        <option value="ask">{t('product.pendingImport.policy.ask')}</option>
-                        <option value="close_and_new">{t('product.pendingImport.policy.closeAndNew')}</option>
-                        <option value="import_resource">{t('product.pendingImport.policy.importResource')}</option>
-                      </select>
+                      <ConflictPolicySelect value={conflictPolicy} onChange={setConflictPolicy} t={t} />
                     ) : null}
                   </div>
                 ) : (
