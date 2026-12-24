@@ -2850,6 +2850,41 @@ test.describe('dropdowns', () => {
     }
   });
 
+  test('a waiting import names its whole target, also while the choice is locked', async ({ page }) => {
+    const ids = ['a1a1a1a1', 'b2b2b2b2'];
+    const jobs = await mockLinkImport(page, {
+      dcc: 'substance3d_painter', instances: ids.map((id) => `${id}-0000-4000-8000-000000000001`),
+    });
+    const name = 'Moonlit harbor lighthouse keeper cottage final final v12';
+    await page.route('**/admin/api/imports/targets', (route) => route.fulfill({ json: {
+      protocol_version: 2, instances: ids.map((id) => importTarget('substance3d_painter', id, name)), installed_dccs: [], install_commands: [],
+    } }));
+    await page.route('**/admin/api/imports/import', (route) => {
+      const { request_id } = route.request().postDataJSON();
+      jobs.set(request_id, 'job-1');
+      return route.fulfill({ status: 202, json: { job_id: 'job-1', request_id, status: 'running', stage: 'downloading' } });
+    });
+    await page.route('**/admin/api/imports/jobs/job-1', (route) => route.fulfill({ json: {
+      job_id: 'job-1', request_id: 'attempt-1', status: 'needs_action', stage: 'awaiting_resolution', duration_ms: 5,
+      instance_id: `${ids[1]}-0000-4000-8000-000000000001`, code: 'project_open', message: 'A saved project is open.',
+      details: { allowed_policies: ['close_and_new', 'import_resource'] },
+    } }));
+    await open(page, 'home');
+    const target = page.getByRole('combobox', { name: 'Target instance' });
+    await choose(target, { label: `${name} (${ids[1]})` });
+    await page.getByRole('button', { name: 'Confirm & Import' }).click();
+    await expect(page.getByRole('button', { name: 'Close & New Project' })).toBeVisible();
+    await expect(target).toBeDisabled();
+    await expect(target).toHaveText(`${name} (${ids[1]})`);
+    for (const width of [1280, 390, 320]) {
+      await page.setViewportSize({ width, height: 900 });
+      const cut = await target.locator('span').first().evaluate((el) => [el.scrollWidth - el.clientWidth, el.scrollHeight - el.clientHeight]);
+      expect(cut, `${width}`).toEqual([0, 0]);
+      expect((await controlLayout(page, '.pd-pending-controls')).problems.filter((p) => !/^(tall|wrapped)/.test(p)), `${width}`).toEqual([]);
+      if (width === 1280) expect((await target.boundingBox())!.height).toBe(32);
+    }
+  });
+
   test('the filter shows that its list is loading and can still be changed', async ({ page }) => {
     let release = () => {};
     const held = new Promise<void>((resolve) => { release = resolve; });

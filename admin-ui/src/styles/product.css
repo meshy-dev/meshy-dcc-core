@@ -1804,6 +1804,23 @@ button.pd-linkbtn {
   min-width: 0;
 }
 
+.pd-pending-field .pd-select {
+  max-width: 100%;
+}
+
+/* Locked, the box cannot open to show a name in full, so it wraps instead. */
+.pd-pending-field .pd-select:disabled {
+  height: auto;
+  min-height: 32px;
+  padding-block: 4px;
+  text-align: left;
+}
+
+.pd-pending-field .pd-select:disabled > span {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
 .pd-pending-meta {
   align-items: center;
   display: flex;
