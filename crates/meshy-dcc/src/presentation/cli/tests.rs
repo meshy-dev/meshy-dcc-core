@@ -115,6 +115,12 @@ fn auth_assets_import_service_and_handle_url_cli_surface_parses() {
         } if kind == "models"
     ));
 
+    // `--filter` takes the filters Meshy lists models by, never free text.
+    for (filter, accepted) in [("all", true), ("animation", true), ("ladder", false)] {
+        let parsed = Args::try_parse_from(["meshy-dcc", "assets", "list", "--filter", filter]);
+        assert_eq!(parsed.is_ok(), accepted, "{filter}");
+    }
+
     let import_task = Args::try_parse_from([
         "meshy-dcc",
         "import",

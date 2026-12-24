@@ -51,6 +51,7 @@ pub use http::{
 };
 pub use installed::dcc_key;
 pub use jobs::AwaitingImport;
+pub(crate) use scrub::scrub_message;
 #[cfg(test)]
 pub(crate) use service::SUBMIT_HOLD;
 pub use service::{

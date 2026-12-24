@@ -857,6 +857,7 @@ impl AuthManager {
                     expires_at: None,
                     region: self.profile.region,
                     issuer: None,
+                    session: crate::token_store::session_of_api_key(trimmed),
                 });
             }
         }
@@ -973,6 +974,7 @@ impl AuthManager {
         };
 
         let refreshed_at = now_unix_secs();
+        let sign_in_name = current.sign_in_name();
         let updated = StoredCredentials {
             region: current.region,
             issuer: current.issuer,
@@ -990,9 +992,7 @@ impl AuthManager {
             // A refresh is the same sign-in. Credentials stored without a
             // name (by an earlier release) get one now: later refreshes are
             // then not taken for new sign-ins.
-            sign_in_id: current
-                .sign_in_id
-                .or_else(|| Some(uuid::Uuid::new_v4().simple().to_string())),
+            sign_in_id: Some(sign_in_name),
             refresh_failed_at: None,
         };
         self.store.save(&updated)?;
@@ -1135,6 +1135,11 @@ impl AuthManager {
             .flatten();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
+            let secrets = pairs
+                .iter()
+                .filter(|(name, _)| !matches!(*name, "grant_type" | "client_id" | "resource"))
+                .map(|(_, value)| *value);
+            let text = crate::without_secrets(&text, secrets);
             // OAuth errors are 4xx answers (RFC 6749 §5.2). A 5xx is a server
             // fault whatever its body says, so it never reads as a refusal
             // that would sign the user out. A 429 keeps its status too: rate

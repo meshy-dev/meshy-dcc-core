@@ -43,6 +43,8 @@ one version line.
 - The management page has refreshed navigation and controls, and the Library
   shows models closer to the top. Its fonts are built in, so it no longer
   loads fonts from the internet.
+- The dropdowns on the management page share one look, with the arrow evenly
+  spaced inside the box. Opened, they show long app and project names in full.
 - With the background service installed, the gateway stays on when
   `meshy-dcc ui`, a link or a connector built on 0.4.2 or later started it;
   update your connectors to get this. Without the service it still stops
@@ -63,6 +65,14 @@ one version line.
   looks for the gateway during the restart.
 - Another program that answers on the gateway port is no longer taken for
   Meshy DCC.
+- The Library page no longer shows an error when you filter it. Its text box,
+  which Meshy could not search with, is now a menu that shows all, untextured,
+  textured or animated models, and the list stays when a filter fails to load.
+- When the Library cannot load or send a model, it says what to do next, such
+  as signing in again, checking your connection or updating Meshy DCC Core,
+  instead of showing the server's error.
+- After you switch Meshy accounts, also in a terminal or another tab, the
+  Library never shows the previous account's models as the new account's.
 
 ## 0.4.1 (2026-12-18)
 
