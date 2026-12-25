@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use meshy_dcc_gateway_ensure::registered_service::DEFAULT_GATEWAY_PORT;
 use serde::Serialize;
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -394,6 +395,8 @@ fn inject_applet_info_plist_xml(existing_xml: &str) -> anyhow::Result<String> {
     Ok(patched)
 }
 
+/// The address is spelled out because every launcher expects the service there,
+/// whatever launchd's environment says.
 fn render_launch_agent_plist(cli_bin: &str, stdout_log: &Path, stderr_log: &Path) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -408,6 +411,10 @@ fn render_launch_agent_plist(cli_bin: &str, stdout_log: &Path, stderr_log: &Path
         <string>gateway</string>
         <string>--gateway-persist</string>
         <string>--standby</string>
+        <string>--host</string>
+        <string>127.0.0.1</string>
+        <string>--port</string>
+        <string>{port}</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -425,6 +432,7 @@ fn render_launch_agent_plist(cli_bin: &str, stdout_log: &Path, stderr_log: &Path
 "#,
         label = MACOS_LAUNCH_AGENT_LABEL,
         bin = xml_escape(cli_bin),
+        port = DEFAULT_GATEWAY_PORT,
         stdout = xml_escape(&stdout_log.display().to_string()),
         stderr = xml_escape(&stderr_log.display().to_string()),
     )
@@ -1365,6 +1373,12 @@ mod tests {
         // A clean exit is not restarted, so the service waits for the port
         // instead of exiting when a DCC app hosts the gateway.
         assert!(plan.plist_xml.contains("<string>--standby</string>"));
+        // `MESHY_DCC_GATEWAY_PORT` in launchd's environment does not move it.
+        let arguments: String = plan.plist_xml.split_whitespace().collect();
+        assert!(arguments.contains(
+            "<string>--host</string><string>127.0.0.1</string>\
+             <string>--port</string><string>19765</string></array>"
+        ));
         assert!(plan.plist_xml.contains("<key>RunAtLoad</key>"));
 
         let app = home.join("Applications").join("Meshy DCC.app");

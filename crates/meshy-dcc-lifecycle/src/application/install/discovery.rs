@@ -29,6 +29,10 @@ pub struct DccAdapterSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     pub catalog_install_available: bool,
+    /// Set when Meshy DCC Core is too old to install this connector: the
+    /// version to update to first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_core_version: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub supported_platforms: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -208,6 +212,14 @@ impl InstallService {
                 version: entry.version.clone(),
                 url: entry.url.clone(),
                 catalog_install_available: available,
+                required_core_version: match &validation {
+                    Err(InstallPlanError::IncompatibleCoreVersion { required, .. })
+                        if entry.install.is_some() =>
+                    {
+                        Some(required.clone())
+                    }
+                    _ => None,
+                },
                 supported_platforms: entry
                     .install
                     .as_ref()

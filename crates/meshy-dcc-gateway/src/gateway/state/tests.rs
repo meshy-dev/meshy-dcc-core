@@ -969,6 +969,16 @@ fn test_entry_to_json_status_stale_for_marked_row() {
     assert_eq!(json["pool"]["available"].as_bool(), Some(false));
 }
 
+/// When the row was registered, in Unix seconds: an importer tells a connector
+/// that is still starting from an old one by it.
+#[test]
+fn test_entry_to_json_reports_when_the_row_was_registered() {
+    let mut e = ServiceEntry::new("maya", "127.0.0.1", 18812);
+    e.registered_at = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_712_345_600);
+    let json = entry_to_json(&e, Duration::from_secs(30), None);
+    assert_eq!(json["registered_at"].as_u64(), Some(1_712_345_600));
+}
+
 /// An envelope-stamped row exposes launch_id / parent_pid / role /
 /// started_at through `entry_to_json`, which backs `/v1/instances`,
 /// `/admin/api/instances` and `gateway://instances`.

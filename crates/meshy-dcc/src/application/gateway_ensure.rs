@@ -178,7 +178,12 @@ pub(crate) async fn ensure_gateway_running_with_lock(
                 && exe
                     .update_binary
                     .is_some_and(|name| meshy_dcc_updater::staged_update_pending(name, &exe.path));
-            let flags = launch_flags.clone().or(LaunchFlags::from_env());
+            // The gateway reads what a killed restart left behind by itself, but
+            // a service that sets it otherwise must not run it.
+            let flags = launch_flags
+                .clone()
+                .or(LaunchFlags::from_env())
+                .or(ensure::restart_options::kept(&args.registry_dir, args.port));
             let service = (!leaves_stage)
                 .then(|| start_registered_service(&exe.path, &args.registry_dir, &context, &flags))
                 .flatten();

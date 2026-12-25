@@ -85,10 +85,11 @@ fn command_endpoint(
     base_url: Option<&str>,
     default_endpoint: &str,
 ) -> Endpoint {
-    // Login services run locally even when DCC calls use a remote profile. The
-    // Linux one names its port, so one set in this shell is not its own.
+    // Login services run locally even when DCC calls use a remote profile. On
+    // Linux and macOS they name their port, so one set in this shell is not
+    // their own.
     if matches!(command, Command::Service { .. }) {
-        return Endpoint::new(match cfg!(target_os = "linux") {
+        return Endpoint::new(match cfg!(any(target_os = "linux", target_os = "macos")) {
             true => DEFAULT_BASE_URL,
             false => default_endpoint,
         });
@@ -123,7 +124,12 @@ pub struct Args {
     #[arg(long, global = true, env = "MESHY_DCC_GATEWAY_PROFILE")]
     gateway: Option<String>,
     /// Disable the default local gateway auto-start before agent control commands.
-    #[arg(long, env = "MESHY_DCC_CLI_NO_AUTO_GATEWAY", default_value = "false")]
+    #[arg(
+        long,
+        env = "MESHY_DCC_CLI_NO_AUTO_GATEWAY",
+        default_value = "false",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
     no_auto_gateway: bool,
     /// Agent-control calls already go through the gateway unless `--gateway local`
     /// is given; this flag is kept so existing invocations keep working.
@@ -131,7 +137,8 @@ pub struct Args {
         long,
         global = true,
         env = "MESHY_DCC_CLI_REQUIRE_GATEWAY",
-        default_value = "false"
+        default_value = "false",
+        value_parser = clap::builder::BoolishValueParser::new()
     )]
     require_gateway: bool,
     /// Task-scoped stats identifier written to _meta.agent_context.session_id on calls.
@@ -158,7 +165,12 @@ pub struct Args {
     )]
     output: Option<OutputFormat>,
     /// Non-interactive mode: zero prompts, missing input fails immediately (exit code 2).
-    #[arg(long, global = true, env = "MESHY_DCC_NON_INTERACTIVE")]
+    #[arg(
+        long,
+        global = true,
+        env = "MESHY_DCC_NON_INTERACTIVE",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
     non_interactive: bool,
     /// Global timeout in seconds for all operations.
     #[arg(long, global = true, env = "MESHY_DCC_TIMEOUT_SECS")]

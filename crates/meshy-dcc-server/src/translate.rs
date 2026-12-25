@@ -238,7 +238,12 @@ pub struct TranslateArgs {
     pub gateway_remote_port: u16,
 
     /// Disable the Admin UI on the elected gateway.
-    #[arg(long, env = "MESHY_DCC_NO_ADMIN", default_value = "false")]
+    #[arg(
+        long,
+        env = "MESHY_DCC_NO_ADMIN",
+        default_value = "false",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
     pub no_admin: bool,
 
     /// URL prefix for the Admin UI.
