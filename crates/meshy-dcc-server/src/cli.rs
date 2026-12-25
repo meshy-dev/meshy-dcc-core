@@ -297,7 +297,9 @@ pub enum CatalogAction {
 
 #[cfg(test)]
 mod tests {
-    use clap::{Parser as _, error::ErrorKind};
+    use std::ffi::OsStr;
+
+    use clap::{CommandFactory as _, Parser as _, error::ErrorKind};
 
     use super::{Args, SubCmd, UpdateAction};
 
@@ -313,18 +315,32 @@ mod tests {
     }
 
     /// Every on/off variable takes the values `meshy-dcc` takes: `1`, `off`.
+    /// The arguments read a variable of this test's own instead, because the
+    /// other tests of this binary parse them from the same environment.
     #[test]
     fn on_off_variables_take_the_usual_spellings() {
+        const TEST_VARIABLE: &str = "MESHY_DCC_TEST_ON_OFF";
+        let variables = [
+            ("no_admin", "MESHY_DCC_NO_ADMIN"),
+            ("no_log_file", "MESHY_DCC_NO_LOG_FILE"),
+            (
+                "legacy_gateway_election",
+                "MESHY_DCC_LEGACY_GATEWAY_ELECTION",
+            ),
+        ];
         for (value, on) in [("1", true), ("yes", true), ("0", false), ("off", false)] {
-            let _guard = meshy_dcc_test_utils::EnvVarsGuard::set(&[
-                ("MESHY_DCC_NO_ADMIN", Some(value)),
-                ("MESHY_DCC_NO_LOG_FILE", Some(value)),
-                ("MESHY_DCC_LEGACY_GATEWAY_ELECTION", Some(value)),
-            ]);
-            let server = Args::try_parse_from(["meshy-dcc-server"]).unwrap().server;
-            assert_eq!(server.no_admin, on, "{value}");
-            assert_eq!(server.no_log_file, on, "{value}");
-            assert_eq!(server.legacy_gateway_election, on, "{value}");
+            let _guard = meshy_dcc_test_utils::EnvVarGuard::set(TEST_VARIABLE, Some(value));
+            let mut command = Args::command();
+            for (id, variable) in variables {
+                command = command.mut_arg(id, |arg| {
+                    assert_eq!(arg.get_env(), Some(OsStr::new(variable)));
+                    arg.env(TEST_VARIABLE)
+                });
+            }
+            let matches = command.try_get_matches_from(["meshy-dcc-server"]).unwrap();
+            for (id, variable) in variables {
+                assert_eq!(matches.get_flag(id), on, "{variable}={value}");
+            }
         }
     }
 
