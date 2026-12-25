@@ -417,7 +417,8 @@ jobs:
             gh release download v0.4.1 --repo "$GITHUB_REPOSITORY" \
               --pattern "$bin-windows-x86_64.exe" --output "$RUNNER_TEMP/release-bin/$bin.exe"
           done
-          export PATH="$(cat "$RUNNER_TEMP/nsis-dir"):$PATH"
+          nsis="$(cat "$RUNNER_TEMP/nsis-dir")"
+          export PATH="$nsis:$PATH"
           uv pip install --python .venv/Scripts/python.exe pillow==13.0.0
           ./.venv/Scripts/python.exe -m pytest --noconftest tests/test_windows_installer.py -v --tb=short -rA
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
