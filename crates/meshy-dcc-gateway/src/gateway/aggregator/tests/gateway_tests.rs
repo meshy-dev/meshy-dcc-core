@@ -298,7 +298,14 @@ async fn gateway_mcp_executes_search_load_call_before_optional_describe() {
         .collect();
     assert_eq!(
         names,
-        ["search", "describe", "load_skill", "call", "lifecycle"]
+        [
+            "search",
+            "describe",
+            "load_skill",
+            "call",
+            "lifecycle",
+            "lifecycle_read"
+        ]
     );
 
     let search = post_mcp_json(

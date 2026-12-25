@@ -3,6 +3,15 @@
 Meshy DCC Core release notes. Crates, the Python wheel and the product share
 one version line.
 
+## Unreleased
+
+### Added
+
+- The gateway has a read-only MCP tool, `lifecycle_read`, to list software,
+  check or wait for a lifecycle operation and see active work. Clients that
+  grant permission by tool name can allow it without a prompt. `lifecycle`
+  keeps all its actions, and still needs permission to change anything.
+
 ## 0.4.2 (unreleased)
 
 ### Added

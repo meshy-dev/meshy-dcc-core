@@ -106,14 +106,21 @@ fn gateway_tool_defs_advertise_canonical_workflow_tools_only() {
 
     assert_eq!(
         names,
-        ["search", "describe", "load_skill", "call", "lifecycle"]
+        [
+            "search",
+            "describe",
+            "load_skill",
+            "call",
+            "lifecycle",
+            "lifecycle_read"
+        ]
     );
 }
 
 #[test]
 fn gateway_tool_defs_all_have_annotations() {
     let annotations = annotations_by_tool();
-    assert_eq!(annotations.len(), 5);
+    assert_eq!(annotations.len(), 6);
 
     for (name, value) in annotations {
         let hints = value
@@ -181,6 +188,43 @@ fn gateway_tool_defs_use_expected_annotations() {
     assert_eq!(
         annotations.get("describe"),
         Some(&json!({"readOnlyHint": true, "openWorldHint": true}))
+    );
+}
+
+#[test]
+fn only_the_observing_lifecycle_tool_is_advertised_as_read_only() {
+    let annotations = annotations_by_tool();
+    assert_eq!(annotations["lifecycle_read"]["readOnlyHint"], true);
+    assert_eq!(annotations["lifecycle_read"]["destructiveHint"], false);
+    for name in ["lifecycle", "load_skill", "call"] {
+        assert_eq!(annotations[name]["readOnlyHint"], false, "{name}");
+    }
+
+    let defs = gateway_tool_defs();
+    let schema = |name: &str| {
+        defs.as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap()["inputSchema"]
+            .clone()
+    };
+    assert_eq!(
+        schema("lifecycle_read")["properties"]["action"]["enum"],
+        json!(["software", "operation", "wait", "active_work"])
+    );
+    // Existing clients keep every action on `lifecycle`.
+    assert_eq!(
+        schema("lifecycle")["properties"]["action"]["enum"],
+        json!([
+            "software",
+            "configure_project",
+            "start",
+            "operation",
+            "wait",
+            "stop",
+            "active_work"
+        ])
     );
 }
 

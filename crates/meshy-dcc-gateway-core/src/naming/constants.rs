@@ -26,6 +26,7 @@ use super::primitives::ID_PREFIX_LEN;
 /// uses [`load_skill`] / [`unload_skill`]; multi-instance pooling uses [`lease`].
 pub const GATEWAY_LOCAL_TOOLS: &[&str] = &[
     "lifecycle",
+    "lifecycle_read",
     "lease",
     "search",
     "describe",

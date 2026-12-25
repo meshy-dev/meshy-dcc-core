@@ -8,7 +8,7 @@
 
 ## Use MCP the way the gateway expects
 
-1. **`tools/list`** — Small, stable set: four host verbs **`search`**, **`describe`**, **`load_skill`**, and **`call`**, plus the bounded **`lifecycle`** management tool. Treat it as an **index of gateway verbs**, not the full catalog of every backend action.
+1. **`tools/list`** — Small, stable set: four host verbs **`search`**, **`describe`**, **`load_skill`**, and **`call`**, plus the bounded **`lifecycle`** management tool and its read-only twin **`lifecycle_read`**. Treat it as an **index of gateway verbs**, not the full catalog of every backend action.
 2. **Discover backend work** — `search(kind="tool")` returns compact hits with an executable `next_step`. Follow it: no-schema hits go straight to **`call`** with `{}` only when compact safety hints are already present; otherwise use **`describe`** to read schema, safety hints, **`affinity`**, **`execution`**, and timeouts before **`call`**. On REST, use `/v1/search`, `/v1/describe`, `/v1/call` (or the path-style `POST /v1/dcc/{dcc}/instances/{id}/call` from **REST clients** below). Preserve the returned `next_step.arguments.meta.search_id` (or the same object as MCP `_meta`) on `describe`, `load_skill`, and `call`; this lets the gateway measure selected rank and hit rate without storing full prompts.
 3. **Chaining** — **`call({calls:[...]})`** / **`POST /v1/call_batch`** runs up to **25** ordered calls when you have several **different** validated steps. Prefer fewer, well-formed calls over chatty micro-steps.
 4. **Skills vs tools** — `search(kind="skill")` / `load_skill` load packaged workflows on a host; `search(kind="tool")` resolves a **`tool_slug`** for the dynamic surface. Keep names straight; use `describe` before calling an unfamiliar schema-bearing slug. Unloaded hits carry `load_state`, `available_groups` when known, and `next_step` with both MCP and REST call shapes.
@@ -31,7 +31,7 @@ code-only request may omit host launch.
 
 For project-bound work call `lifecycle` with `action="configure_project"`, the
 existing absolute `project`, `dcc_type` and a stable `request_id`. Query its
-`operation_id` until configuration finishes, then use `action="start"` with the
+`operation_id` with `lifecycle_read` until configuration finishes, then use `action="start"` with the
 same exact project and a new stable request ID. Start opens or reuses the
 project and returns registration/readiness evidence. Query the original handle
 after a lost reply; do not create another process by replaying the work under a
@@ -40,8 +40,13 @@ instance for discovery, execution and native readback.
 
 `lifecycle.stop` requires the original caller-owned launch and never discards
 unsaved work. Explicitly confirmed discard stays on the operator CLI stop path.
-`lifecycle.operation`, bounded `wait`, and `active_work` observe existing Core
-records; clients do not create a second job or binding registry.
+
+Use `lifecycle_read` for every observation: `software`, `operation`, bounded
+`wait` and `active_work`. It reads existing Core records and refuses every other
+action, so a client can allow it without a prompt while `lifecycle` and
+`load_skill`, which change state, still ask. The same observations stay
+available on `lifecycle` for existing clients. Clients do not create a second
+job or binding registry.
 
 ### Capability tag taxonomy for pipeline and docs connectors
 

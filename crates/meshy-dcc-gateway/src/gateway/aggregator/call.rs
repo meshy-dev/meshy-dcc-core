@@ -6,7 +6,8 @@ use super::*;
 /// `CallToolResult`.
 ///
 /// The advertised gateway MCP surface is intentionally minimal: `tools/list`
-/// only exposes `search`, `describe`, `load_skill`, and `call`. This router
+/// only exposes `search`, `describe`, `load_skill`, and `call`, plus the
+/// `lifecycle` and read-only `lifecycle_read` management tools. This router
 /// keeps legacy wrapper names and lease tools callable as hidden compatibility
 /// routes, while steering new clients toward the canonical four-tool workflow.
 pub async fn route_tools_call(
@@ -19,9 +20,10 @@ pub async fn route_tools_call(
     agent_context: Option<&crate::gateway::admin::trace::AgentContext>,
 ) -> (String, bool) {
     // ── Advertised gateway surface (read-only) ───────────────────────
-    if tool == "lifecycle" {
+    if matches!(tool, "lifecycle" | "lifecycle_read") {
         return crate::gateway::lifecycle::dispatch(
             gs,
+            tool,
             args,
             meta,
             _client_session_id.unwrap_or("legacy"),
