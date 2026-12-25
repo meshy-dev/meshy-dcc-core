@@ -157,3 +157,16 @@ pub enum CloudError {
     #[error("credential serialization error: {0}")]
     Json(#[from] serde_json::Error),
 }
+
+impl CloudError {
+    /// Whether Hosted MCP answered that the caller has no such task. Another
+    /// account's task, and one only the API can read, get the same answer.
+    #[must_use]
+    pub fn is_task_not_found(&self) -> bool {
+        matches!(
+            self,
+            Self::McpRpc { code, message }
+                if *code == TOOL_ERROR_CODE && message.starts_with("Task not found")
+        )
+    }
+}
