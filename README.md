@@ -104,8 +104,19 @@ Then add a connector for each app, from `meshy-dcc ui` or with
 | `meshy_dcc_core` | The Python runtime the connectors are built on |
 
 Connectors live in [meshy-dcc-adapters](https://github.com/meshy-dev/meshy-dcc-adapters).
-Meshy generation and your Meshy account stay with
-[`meshy-cli`](https://www.npmjs.com/package/meshy-cli).
+
+A model can come from any Meshy surface: Meshy's hosted tools
+(`https://mcp.meshy.ai/mcp`), the
+[`meshy` CLI](https://www.npmjs.com/package/meshy-cli) or the Meshy website.
+`meshy-dcc` does not generate models. It brings one into the running application
+by task ID when the account signed in with `meshy-dcc auth login` can see the
+task, and by file path otherwise:
+
+```sh
+meshy-dcc auth status            # the signed-in account and its plan
+meshy-dcc import --instance-id <id> --task-id <task-id> --format glb
+meshy-dcc import --instance-id <id> --path /absolute/model.glb
+```
 
 Gateway and adapter integrations use the [request metadata and deadline
 contract](docs/request-metadata.md).
