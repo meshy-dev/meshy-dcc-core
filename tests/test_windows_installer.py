@@ -42,8 +42,7 @@ UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\MeshyDCC"
 LANGUAGES = {
     "English": (
         "Meshy DCC is installed",
-        "Return to the web page to continue sending.\r\n\r\n"
-        "You can also open Meshy DCC from the Start menu.",
+        "Return to the web page to continue sending.\r\n\r\nYou can also open Meshy DCC from the Start menu.",
         "Open Meshy DCC",
         "One step left to finish setup",
         "\r\n\r\nOpen a new terminal and run:\r\nmeshy-dcc service install",
