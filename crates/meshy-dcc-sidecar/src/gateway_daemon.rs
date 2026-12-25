@@ -10,8 +10,11 @@ use meshy_dcc_gateway::{
     AdminPersistConfig, GatewayConfig, GatewayRunner, RelaySourceConfig, STANDALONE_GATEWAY_DCC,
 };
 use meshy_dcc_gateway_ensure::launch_flags::{self, LAUNCH_FLAGS_METADATA, LaunchFlags};
+use meshy_dcc_gateway_ensure::restart_options;
 use meshy_dcc_transport::discovery::file_registry::FileRegistry;
-use meshy_dcc_transport::discovery::types::{GATEWAY_SENTINEL_DCC_TYPE, ServiceStatus};
+use meshy_dcc_transport::discovery::types::{
+    GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry, ServiceStatus,
+};
 
 const DAEMONIZED_ENV: &str = "MESHY_DCC__DAEMONIZED";
 
@@ -217,6 +220,19 @@ impl GatewayArgs {
             (launch_flags::SEMANTIC_SEARCH, self.semantic_search_enabled),
         ])
     }
+
+    /// Set the options in `flags` that are not set.
+    fn fill(&mut self, flags: &LaunchFlags) {
+        let fill = |option: &mut Option<bool>, flag| *option = option.or(flags.get(flag));
+        fill(&mut self.no_admin, launch_flags::NO_ADMIN);
+        #[cfg(feature = "mdns")]
+        fill(&mut self.discover_mdns, launch_flags::DISCOVER_MDNS);
+        fill(&mut self.gateway_persist, launch_flags::GATEWAY_PERSIST);
+        fill(
+            &mut self.semantic_search_enabled,
+            launch_flags::SEMANTIC_SEARCH,
+        );
+    }
 }
 
 /// Restart the gateway daemon by gracefully stopping the old process
@@ -270,8 +286,13 @@ pub async fn restart_gateway(args: &GatewayArgs) -> anyhow::Result<()> {
     // Read before it stops and its registry row goes.
     let flags = args.launch_flags().or(recorded_launch_flags(args, old_pid));
 
+    // For the next gateway, should this process be killed before it is up.
+    let registry = registry_dir(args)?;
+    restart_options::keep(&registry, args.port, &flags);
+
     eprintln!("Stopping gateway daemon (pid {old_pid})...");
     meshy_dcc_gateway_ensure::stop_process(old_pid)
+        .inspect_err(|_| restart_options::forget(&registry, args.port))
         .map_err(|e| anyhow::anyhow!("failed to stop old gateway (pid {old_pid}): {e}"))?;
 
     // Wait for the old process to exit (poll every 150 ms, up to 15 s).
@@ -297,21 +318,24 @@ fn registry_dir(args: &GatewayArgs) -> anyhow::Result<PathBuf> {
     }
 }
 
-/// The on/off options the gateway `pid` recorded in its registry row.
-fn recorded_launch_flags(args: &GatewayArgs, pid: u32) -> LaunchFlags {
-    let Some(snapshot) = registry_dir(args)
-        .ok()
-        .and_then(|dir| FileRegistry::read_snapshot(&dir).ok())
-    else {
-        return LaunchFlags::default();
-    };
+/// The registry row of the gateway `pid`.
+fn gateway_row(args: &GatewayArgs, pid: u32) -> Option<ServiceEntry> {
+    let snapshot = FileRegistry::read_snapshot(&registry_dir(args).ok()?).ok()?;
     snapshot
         .live
-        .iter()
+        .into_iter()
         .filter(|entry| entry.dcc_type == GATEWAY_SENTINEL_DCC_TYPE)
         .find(|entry| entry.metadata.get("gateway_process_pid") == Some(&pid.to_string()))
-        .and_then(|entry| entry.metadata.get(LAUNCH_FLAGS_METADATA))
-        .map(|flags| LaunchFlags::parse(flags))
+}
+
+/// The on/off options the gateway `pid` recorded in its registry row.
+fn recorded_launch_flags(args: &GatewayArgs, pid: u32) -> LaunchFlags {
+    gateway_row(args, pid)
+        .and_then(|entry| {
+            Some(LaunchFlags::parse(
+                entry.metadata.get(LAUNCH_FLAGS_METADATA)?,
+            ))
+        })
         .unwrap_or_default()
 }
 
@@ -402,6 +426,19 @@ async fn restart_spawn_new(args: &GatewayArgs, flags: LaunchFlags) -> anyhow::Re
     let new_pid = meshy_dcc_gateway_ensure::read_pid_from_pidfile(Some(pidfile_path))
         .ok_or_else(|| anyhow::anyhow!("could not read new PID from pidfile"))?;
 
+    // A gateway an app hosts, or one with another registry, can take the port
+    // while the old gateway is gone.
+    if gateway_row(args, new_pid).is_none()
+        && !meshy_dcc_gateway_ensure::listener_pids_on_port(args.port).contains(&new_pid)
+    {
+        anyhow::bail!(
+            "the gateway stopped, but another one that this command did not start now answers on \
+             port {}; run `meshy-dcc doctor` to see which program it is, quit that program and \
+             start the gateway again",
+            args.port
+        );
+    }
+
     let version = env!("CARGO_PKG_VERSION");
     let log_dir = registry_dir(args)?;
 
@@ -463,13 +500,17 @@ pub fn build_gateway_config(args: &GatewayArgs, gateway_name: &str) -> GatewayCo
 
 /// Run the standalone gateway until a shutdown signal arrives (or the
 /// idle-timeout fires when no backends remain).
-pub async fn run(args: GatewayArgs) -> anyhow::Result<()> {
+pub async fn run(mut args: GatewayArgs) -> anyhow::Result<()> {
     // ── Daemonize if requested ────────────────────────────────────────────
     let _pidfile = if args.daemon || args.pidfile.is_some() {
         daemonize_gateway(&args)?
     } else {
         None
     };
+
+    // A restart that was killed left the options of the gateway it stopped.
+    let registry = registry_dir(&args)?;
+    args.fill(&restart_options::kept(&registry, args.port));
 
     let gateway_name = args.name.clone().unwrap_or_else(default_gateway_name);
     let cfg = build_gateway_config(&args, &gateway_name);
@@ -551,6 +592,8 @@ pub async fn run(args: GatewayArgs) -> anyhow::Result<()> {
         );
         return Ok(());
     }
+
+    restart_options::forget(&registry, args.port);
 
     let gateway_persist = args.gateway_persist.unwrap_or(false);
     let gateway_idle_timeout_secs = args.gateway_idle_timeout_secs();

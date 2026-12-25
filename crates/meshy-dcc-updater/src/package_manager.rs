@@ -66,6 +66,12 @@ impl PackageManagerMarker {
         }
     }
 
+    /// The command of [`Self::upgrade_hint`], where there is just one.
+    #[must_use]
+    pub fn upgrade_command(&self) -> Option<&'static [&'static str]> {
+        (self.manager == "npm").then_some(&["npm", "install", "-g", "meshy-dcc@latest"])
+    }
+
     /// Message returned by `meshy-dcc update apply`.
     pub fn blocked_message(&self) -> String {
         format!(

@@ -24,9 +24,11 @@ Core 0.4.2 (`meshy-dcc --version`). On an earlier Core, or if `install` asks for
 and tested without the host itself. Tell the user that before installing it, and read
 back every change you make with it.
 
-- A connector whose `dcc-types` entry has `catalog_install_available: false` is not published
-  yet, or needs a newer Core. Tell the user it cannot be installed now instead of trying.
-  If an entry or error says it requires a newer `meshy-dcc-core`, they can update Core first.
+- `required_core_version` on a `dcc-types` entry or in an install's `error`: Meshy DCC Core is
+  too old for this connector. Offer to update it first, then install. `next_steps` of the failed install has
+  the command: `meshy-dcc update apply`, or npm's when Meshy DCC Core came from npm.
+- Any other connector whose `dcc-types` entry has `catalog_install_available: false` is not
+  published yet, or not for this system. Tell the user it cannot be installed now instead of trying.
 - `status` `ok` or `partial` is a normal install: the host registers when it starts.
 - `error.code` `DCC_PATH_REQUIRED`: the host was not found in its usual places, or more
   than one copy was. `error.message` lists any copies found. Ask the user which app to
@@ -65,7 +67,17 @@ Then delete the install record so the Meshy DCC Core window stops listing it: th
 in the `installs` folder of the data directory (`MESHY_DCC_DATA_DIR`, otherwise
 `~/Library/Application Support/meshy-dcc` on macOS and `%APPDATA%\meshy-dcc` on
 Windows) named `<host>.json`, or for a project `<host>-<hash>.json` whose `project` field
-is that project. Delete only the paths listed here, and list them to the user first.
+is that project.
+
+Blender, Maya, 3ds Max, Houdini, Substance 3D Painter and SketchUp also have a launch
+plan, which Meshy DCC Core uses to start the app: delete `blender.json`, `maya.json`,
+`3dsmax.json`, `houdini.json`, `substance3d_painter.json` or `sketchup.json` from
+`~/.meshy-dcc/registry/launch-plans` (`launch-plans` in `MESHY_DCC_REGISTRY_DIR` when that
+is set, otherwise `registry/launch-plans` in `MESHY_DCC_DATA_DIR` when that is set).
+Installed once per computer, ZBrush and Roblox Studio have one too, which their uninstall
+commands above remove. The other connectors have none.
+
+Delete only the paths listed here, and list them to the user first.
 
 To remove Meshy DCC Core itself: `meshy-dcc agent-skill --remove --execute`, then
 delete `meshy-dcc` and `meshy-dcc-server` from `~/.local/bin` (or

@@ -18,8 +18,8 @@ fn service_install_targets_this_computer_even_with_a_remote_profile_or_url() {
     store.register_remote("studio", remote).unwrap();
     store.current = "studio".into();
     let local = default_base_url(Some("19884"));
-    // The Linux service has a port of its own.
-    let service = match cfg!(target_os = "linux") {
+    // On Linux and macOS the service has a port of its own.
+    let service = match cfg!(any(target_os = "linux", target_os = "macos")) {
         true => DEFAULT_BASE_URL,
         false => &local,
     };
