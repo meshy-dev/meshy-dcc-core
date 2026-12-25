@@ -334,6 +334,24 @@ pub(crate) fn failure_envelope(value: &Value, exit_code: ExitCode) -> ErrorEnvel
         }
     }
 
+    // Errors go to stderr on their own, so a failed start repeats there what
+    // tells refused input from a host that may still be starting.
+    if value.get("source").and_then(Value::as_str) == Some("local_start_instance") {
+        for name in [
+            "category",
+            "input",
+            "blocking_state",
+            "launched",
+            "operation_id",
+            "instance_id",
+            "pid",
+        ] {
+            if let Some(value) = value.get(name).filter(|value| !value.is_null()) {
+                details.insert(name.to_string(), value.clone());
+            }
+        }
+    }
+
     ErrorEnvelope::new(exit_code_to_error_code(exit_code), message, exit_code)
         .with_retryable(not_applied)
         .with_details(Value::Object(details))

@@ -1,6 +1,7 @@
 //! Bounded native lifecycle surface; backend execution retains its four tools.
 
 use meshy_dcc_lifecycle::application::lifecycle::{self, CallerContext, LifecycleRequest};
+use meshy_dcc_lifecycle::domain::refusal::Refusal;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -10,7 +11,7 @@ use super::state::GatewayState;
 pub fn tool_definition() -> Value {
     json!({
         "name":"lifecycle",
-        "description":"Configure native projects and open, reuse or safely stop Blender, Godot, Unity and other DCC applications through Core. Use configure_project for an existing native project after its adapter has been prepared, then start with the same project. Each mutation requires a stable request_id and promptly returns an operation_id; query operation (also by original request_id after a lost reply) or wait. Keep the original handle; a timeout never authorizes replay. software and active_work are observations. stop requires the original owned launch operation_id and a new request_id; it never discards unsaved work. Use search/describe/load_skill/call for actual host work and readback.",
+        "description":"Configure native projects and open, reuse or safely stop Blender, Godot, Unity and other DCC applications through Core. Use configure_project for an existing native project after its adapter has been prepared, then start with the same project. Each mutation requires a stable request_id and promptly returns an operation_id; query operation (also by original request_id after a lost reply) or wait. Keep the original handle; a timeout never authorizes replay. A refused project path returns category invalid_input with a reason and the input to change, and starts nothing; a start result with category outcome_unknown means the app may still be loading: follow its next_action instead of starting again. software and active_work are observations. stop requires the original owned launch operation_id and a new request_id; it never discards unsaved work. Use search/describe/load_skill/call for actual host work and readback.",
         "inputSchema":{
             "type":"object","additionalProperties":false,"required":["action"],
             "properties":{
@@ -153,11 +154,26 @@ pub async fn dispatch_value(
     .await;
     match result {
         Ok(value) => (value, false),
-        Err(error) => (
-            json!({"schema_version":1,"error":error.to_string(),"not_admitted":true}),
-            true,
-        ),
+        Err(error) => (refused(&error), true),
     }
+}
+
+/// The answer for a request that was not admitted. A known refusal adds its
+/// stable `reason` and details, such as the `category` and the `input` to change.
+fn refused(error: &anyhow::Error) -> Value {
+    let mut answer = json!({"schema_version":1,"error":error.to_string(),"not_admitted":true});
+    if let Some(refusal) = error.downcast_ref::<Refusal>() {
+        answer["reason"] = json!(refusal.reason);
+        for (key, value) in refusal
+            .details
+            .iter()
+            .filter_map(Value::as_object)
+            .flatten()
+        {
+            answer[key] = value.clone();
+        }
+    }
+    answer
 }
 
 async fn scoped_activity(gs: &GatewayState, scope: &meshy_dcc_models::CallerFilter) -> Value {

@@ -90,7 +90,11 @@ meshy-dcc dcc-types --dcc-type blender --project /absolute/project
 - If `next_action.id` is `start_instance`, the adapter is installed and left a
   launch plan. With the user's go-ahead to open the application, run
   `meshy-dcc start-instance --dcc-type blender --project /absolute/project --wait-ready --yes`.
-  Then use the instance it reports.
+  Then use the instance it reports. `--project` takes a folder, not a scene file. If it
+  fails, read `details.category`: `invalid_input` means nothing was started, so correct
+  the path that `details.reason` describes (`project_not_found`,
+  `project_not_directory`); `outcome_unknown` means the app may still be loading, so
+  follow `next_action` and do not start it again unless the user confirms it is closed.
 - If `next_action.id` is `report_unavailable`, there is nothing to run. Tell the user
   `next_action.reason`, for example that the adapter for that host is not published yet.
 - Unity, Godot and Unreal install into each project. If such a project has no

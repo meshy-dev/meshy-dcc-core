@@ -31,10 +31,11 @@ use crate::application::local_control;
 use crate::application::local_instance;
 use crate::domain::rest::WaitReadyRequest;
 use crate::domain::start_instance::{
-    BlockingState, DCC_TYPE_ENV, Invocation, LIFECYCLE_OPERATION_SCHEMA_VERSION, LaunchPlan,
-    LaunchStage, LifecycleOperation, OPERATION_ID_ENV, OPERATION_METADATA_KEYS, PROJECT_ENV,
-    PROJECT_METADATA_KEYS, START_INSTANCE_REPORT_SCHEMA_VERSION, StartInstanceRequest,
-    classify_blocking_state,
+    BlockingState, CATEGORY_INVALID_INPUT, CATEGORY_OUTCOME_UNKNOWN, DCC_TYPE_ENV, Invocation,
+    LIFECYCLE_OPERATION_SCHEMA_VERSION, LaunchPlan, LaunchStage, LifecycleOperation,
+    OPERATION_ID_ENV, OPERATION_METADATA_KEYS, PROJECT_ENV, PROJECT_METADATA_KEYS,
+    ProjectPathError, START_INSTANCE_REPORT_SCHEMA_VERSION, StartInstanceRequest,
+    check_project_dir, classify_blocking_state, observe_launch_action,
 };
 
 mod host_start;
@@ -164,16 +165,9 @@ async fn run_start_instance(
     };
 
     // ── Stage: project binding ──────────────────────────────────────────────
-    let Some(project) = canonical_dir(&request.project) else {
-        return Ok(report.failure(
-            LaunchStage::ProjectBinding,
-            BlockingState::ProjectNotFound,
-            format!(
-                "project path does not exist or is not a directory: {}",
-                request.project.display()
-            ),
-            json!({}),
-        ));
+    let project = match canonical_dir(&request.project) {
+        Ok(project) => project,
+        Err(error) => return Ok(report.rejected_project(error)),
     };
     let report = report.with_project(&project);
 
@@ -316,6 +310,7 @@ async fn run_start_instance(
                 }),
             );
             value["converged_on_operation_id"] = Value::String(pending.operation_id);
+            report.mark_outcome_unknown(&mut value, None);
             return Ok(value);
         }
         Reuse::Instance {
@@ -418,6 +413,7 @@ async fn run_start_instance(
                 value["pid"] = Value::from(pid);
                 value["launched"] = Value::Bool(true);
                 value["owned"] = Value::Bool(true);
+                report.mark_outcome_unknown(&mut value, None);
                 return Ok(value);
             };
             (entry, false, registration.attempts, None, true)
@@ -493,6 +489,14 @@ async fn run_start_instance(
         attempts,
         readiness.as_ref(),
     );
+    if blocking == BlockingState::Timeout {
+        value["message"] = Value::String(format!(
+            "{dcc_type} instance {} is running but was not ready within {:?}",
+            local_instance::instance_short(&entry),
+            request.timeout
+        ));
+        report.mark_outcome_unknown(&mut value, Some(&entry.instance_id.to_string()));
+    }
     if let Some(converged) = converged {
         value["converged_on_operation_id"] = converged.map(Value::String).unwrap_or(Value::Null);
     }
@@ -1021,6 +1025,30 @@ impl<'a> ReportContext<'a> {
         value
     }
 
+    /// The project path was refused, so nothing was started. `blocking_state`
+    /// stays `project_not_found` for every cause; `reason` tells them apart.
+    fn rejected_project(&self, error: ProjectPathError) -> Value {
+        let mut value = self.failure(
+            LaunchStage::ProjectBinding,
+            BlockingState::ProjectNotFound,
+            error.message(self.requested_project),
+            json!({}),
+        );
+        value["category"] = Value::from(CATEGORY_INVALID_INPUT);
+        value["reason"] = Value::from(error.reason());
+        value["input"] = error.input();
+        value
+    }
+
+    /// The host runs, or may: another start could open a second one, so the
+    /// report is not retryable and its next action only observes.
+    fn mark_outcome_unknown(&self, value: &mut Value, instance_id: Option<&str>) {
+        value["category"] = Value::from(CATEGORY_OUTCOME_UNKNOWN);
+        value["reason"] = Value::from(CATEGORY_OUTCOME_UNKNOWN);
+        value["retryable"] = Value::Bool(false);
+        value["next_action"] = observe_launch_action(self.dcc_type, instance_id, self.invocation);
+    }
+
     fn dry_run(&self, plan: &LaunchPlan) -> Value {
         let mut value = self.base();
         value["ok"] = Value::Bool(true);
@@ -1154,11 +1182,11 @@ impl<'a> ReportContext<'a> {
 
 // ── Shared path / metadata helpers ─────────────────────────────────────────
 
-fn canonical_dir(path: &Path) -> Option<PathBuf> {
-    path.is_dir()
-        .then(|| std::fs::canonicalize(path).ok())
-        .flatten()
+fn canonical_dir(path: &Path) -> Result<PathBuf, ProjectPathError> {
+    check_project_dir(path)?;
+    std::fs::canonicalize(path)
         .map(|canonical| readable_path(&canonical))
+        .map_err(|_| ProjectPathError::Inaccessible)
 }
 
 /// `std::fs::canonicalize` returns `\\?\`-prefixed paths on Windows. Reports

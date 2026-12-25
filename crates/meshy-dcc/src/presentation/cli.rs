@@ -27,7 +27,7 @@ use crate::domain::rest::{
     Endpoint, ReloadSkillsRequest, SearchRequest, StatsRequest, StopInstanceRequest,
     WaitReadyRequest,
 };
-use crate::domain::start_instance::{Invocation, StartInstanceRequest};
+use crate::domain::start_instance::{CATEGORY_INVALID_INPUT, Invocation, StartInstanceRequest};
 use crate::infra::http::HttpGateway;
 
 mod cli_args;
@@ -1022,7 +1022,11 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 Box::pin(crate::application::instance_launch::start_instance(request)).await?;
             if !result.get("ok").and_then(Value::as_bool).unwrap_or(false) {
                 failed = true;
-                exit_code = ExitCode::Unavailable;
+                exit_code = if result["category"] == CATEGORY_INVALID_INPUT {
+                    ExitCode::InvalidInput
+                } else {
+                    ExitCode::Unavailable
+                };
             } else if wait_ready
                 && !dry_run
                 && !result

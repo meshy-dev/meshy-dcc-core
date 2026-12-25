@@ -108,6 +108,15 @@ project evidence. A completed stop means its callback returned; inspect the
 instance/process again to establish exit. Host readback still establishes
 scene changes. Configuration success is not registration or readiness.
 
+A project path that is missing, relative or not a folder is refused before
+admission, for `start` and `configure_project` alike. The answer is an error with
+`not_admitted: true`, `category: "invalid_input"`, a `reason` and the `input` to
+change. Nothing was started or recorded, so the corrected request may use the
+same `request_id`. A `failed` start whose `result.category` is `outcome_unknown`
+did start or find the app: follow `result.next_action` and do not start again
+under a new `request_id`. Both match the CLI; see
+[Refused input and unknown outcomes](instance-lifecycle.md#refused-input-and-unknown-outcomes).
+
 `dcc_path` is a `configure_project` selector, never a `start` override. Project
 commands must declare that they consume it; otherwise Core refuses the selector
 before admission. A global adapter with no project commands can retain the

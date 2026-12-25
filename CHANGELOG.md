@@ -3,6 +3,19 @@
 Meshy DCC Core release notes. Crates, the Python wheel and the product share
 one version line.
 
+## Unreleased
+
+### Fixed
+
+- `meshy-dcc start-instance` and the MCP `lifecycle` tool say what is wrong with
+  a refused project path. `category` is `invalid_input`, and `reason` tells a
+  missing path (`project_not_found`) from a file given in place of a folder
+  (`project_not_directory`). The command now exits 2 with `INVALID_INPUT`
+  instead of 3 with `UNAVAILABLE`, and starts neither the app nor the gateway.
+- When an app was started but was not ready in time, `category` and `reason` are
+  `outcome_unknown`, `retryable` is false, and the next action checks on the
+  running app instead of starting it again. The exit status stays 3.
+
 ## 0.4.2 (2026-12-25)
 
 ### Added

@@ -22,6 +22,8 @@ mod cli_read_only_staged_update;
 mod cli_registered_service;
 mod cli_registry_dir_e2e;
 mod cli_report_e2e;
+#[cfg(unix)]
+mod cli_start_instance_outcomes;
 mod cli_telemetry_e2e;
 mod cli_transport_e2e;
 mod cli_update_e2e;
