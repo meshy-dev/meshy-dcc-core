@@ -27,7 +27,7 @@ import {
   allowedResolvePolicies,
 } from './api';
 import { dccName } from './catalog';
-import { importFailureMessage, importStageLabel } from './model';
+import { importedNotice, importFailureMessage, importStageLabel } from './model';
 import { ConflictPolicySelect, RegionSelect, Select, type ConflictPolicy } from './Select';
 import { Command, DccLogo, ExternalLink, Icon, Tag, regionName, type T } from './ui';
 
@@ -37,7 +37,7 @@ type SendState =
   | { kind: 'ambiguous'; message: string; candidates: ImportCandidateInstance[]; format: string }
   | { kind: 'confirm_launch'; message: string; format: string }
   | { kind: 'needs_action'; jobId: string; message: string; policies: ResolvePolicy[] }
-  | { kind: 'ok'; message: string }
+  | { kind: 'ok'; tone: 'ok' | 'warn'; message: string }
   | { kind: 'error'; message: string };
 
 type TargetOption = {
@@ -280,9 +280,10 @@ export function LibraryPanel(props: {
         return;
       }
       if (finalJob.status === 'ok') {
+        const app = dccName(activeTarget.dccType);
         setItemState(item.id, {
           kind: 'ok',
-          message: t('product.library.sentOk', { app: dccName(activeTarget.dccType) }),
+          ...importedNotice(finalJob, app, t('product.library.sentOk', { app }), t),
         });
         return;
       }
@@ -312,9 +313,10 @@ export function LibraryPanel(props: {
         if (job.stage) setItemState(taskId, { kind: 'sending', stage: importStageLabel(job.stage, t) });
       });
       if (finalJob.status === 'ok') {
+        const app = activeTarget ? dccName(activeTarget.dccType) : 'DCC';
         setItemState(taskId, {
           kind: 'ok',
-          message: t('product.library.sentOk', { app: activeTarget ? dccName(activeTarget.dccType) : 'DCC' }),
+          ...importedNotice(finalJob, app, t('product.library.sentOk', { app }), t),
         });
         return;
       }
@@ -592,7 +594,7 @@ export function LibraryPanel(props: {
                               </div>
                             ) : null}
 
-                            {state.kind === 'ok' ? <Tag tone="ok">{state.message}</Tag> : null}
+                            {state.kind === 'ok' ? <Tag tone={state.tone}>{state.message}</Tag> : null}
                             {state.kind === 'error' ? <p className="pd-error">{state.message}</p> : null}
 
                             <div className="pd-library-card-foot">

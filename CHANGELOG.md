@@ -21,8 +21,9 @@ one version line.
   `install.sh`, npm, and a `manylinux_2_28` wheel. No app has a Linux connector
   yet.
 - Models sent from the Meshy website can bring several animations. Meshy DCC
-  tells the connector which ones the file holds and whether it has a skeleton,
-  and the website learns how many arrived when some did not.
+  tells the connector which ones the file holds and whether it has a skeleton.
+  When some of them do not arrive, the Meshy DCC window says so instead of
+  showing a plain success, and the website learns how many did.
 - Connectors can declare `accepts_multiple_animations`, which `/webapp/v1/status`
   reports, and check what they imported with
   `meshy_dcc_core.asset_import.check_imported_animations`.

@@ -2,6 +2,7 @@
 
 import type { InstanceRow } from '../../admin-types';
 import type { MessageKey } from '../../i18n';
+import type { ImportJobStatus } from './api';
 import { DCC_NAMES, dccName } from './catalog';
 
 // ── API payloads (CLI JSON passed through the admin endpoints) ────────────────
@@ -405,6 +406,25 @@ export function importFailureMessage(
 ): string {
   if (failure.code === 'multiple_animations_not_supported') return t('product.pendingImport.multipleAnimations', { app });
   return failure.message || t('product.pendingImport.failed');
+}
+
+/// What an import into `app` that went through says: `success`, unless its
+/// connector warns that some animations of the file were not imported.
+export function importedNotice(
+  job: Pick<ImportJobStatus, 'readback'>,
+  app: string,
+  success: string,
+  t: (key: MessageKey, values?: Record<string, string | number>) => string,
+): { tone: 'ok' | 'warn'; message: string } {
+  const { warnings, imported_animation_count: imported, expected_animation_count: expected } = job.readback ?? {};
+  if (!warnings?.some((warning) => warning.code === 'missing_animations')) return { tone: 'ok', message: success };
+  const counted = imported !== undefined && expected !== undefined && imported < expected;
+  return {
+    tone: 'warn',
+    message: counted
+      ? t('product.pendingImport.missingAnimations', { app, imported, expected })
+      : t('product.pendingImport.someAnimationsMissing', { app }),
+  };
 }
 
 /// How the import banners show a job's stage: Meshy preparing the file and

@@ -25,7 +25,7 @@ import {
   allowedResolvePolicies,
 } from './api';
 import { dccName } from './catalog';
-import { importFailureMessage, importStageLabel } from './model';
+import { importedNotice, importFailureMessage, importStageLabel } from './model';
 import { ConflictPolicySelect, Select, type ConflictPolicy } from './Select';
 import { DccLogo, Tag, type T } from './ui';
 
@@ -37,7 +37,7 @@ type ImportPhase =
   | { kind: 'needs_action'; jobId: string; message: string; policies: ResolvePolicy[] }
   /** The job waits for a Meshy account; it continues on its own once one is connected. */
   | { kind: 'awaiting_account'; jobId: string; issue: string }
-  | { kind: 'ok'; message: string }
+  | { kind: 'ok'; tone: 'ok' | 'warn'; message: string }
   /** Connect (again) or connect another account, then confirm again. */
   | { kind: 'relink'; message: string; reconnect: boolean }
   /** The ticket is gone: only the website can send the model again. */
@@ -300,11 +300,15 @@ function PendingImportCard(props: {
     }
   }
 
-  /** Clear the link once its import is in the scene. A newer attempt from
-   * another window keeps the link (the gateway refuses): the card then
-   * follows that attempt. */
-  async function clearImportedLink() {
-    await dismissMutation.mutateAsync(item.id).catch(() => undefined);
+  /** Show that the import is in the scene and clear its link. A newer attempt
+   * from another window keeps the link (the gateway refuses): the card then
+   * follows that attempt. The card goes with its link, so one that says what
+   * is missing stays until the user closes it. */
+  async function showImported(job: ImportJobStatus) {
+    const success = t('product.pendingImport.imported', { asset: assetLabel, app: dccLabel });
+    const notice = importedNotice(job, dccLabel, success, t);
+    if (notice.tone === 'ok') await dismissMutation.mutateAsync(item.id).catch(() => undefined);
+    setPhase({ kind: 'ok', ...notice });
   }
 
   /** Show job `jobId` until it ends or waits for a decision. */
@@ -326,11 +330,7 @@ function PendingImportCard(props: {
       return;
     }
     if (finalJob.status === 'ok') {
-      await clearImportedLink();
-      setPhase({
-        kind: 'ok',
-        message: t('product.pendingImport.imported', { asset: assetLabel, app: dccLabel }),
-      });
+      await showImported(finalJob);
       return;
     }
     endAttempt(finalJob);
@@ -427,11 +427,7 @@ function PendingImportCard(props: {
       const finalJob = await pollFollowed(jobId);
       if (!finalJob) return;
       if (finalJob.status === 'ok') {
-        await clearImportedLink();
-        setPhase({
-          kind: 'ok',
-          message: t('product.pendingImport.imported', { asset: assetLabel, app: dccLabel }),
-        });
+        await showImported(finalJob);
         return;
       }
       endAttempt(finalJob);
@@ -450,8 +446,9 @@ function PendingImportCard(props: {
   const prompt = waiting ? awaitingPrompt(phase.issue) : phase.kind === 'relink' ? phase : accountPrompt();
   // A ticket that is gone makes confirming pointless. Without an account
   // that can redeem it the job waits for one: the user can connect before
-  // or after confirming.
-  const blocked = phase.kind === 'expired';
+  // or after confirming. An import that lost animations is over: confirming
+  // would only find it again.
+  const blocked = phase.kind === 'expired' || (phase.kind === 'ok' && phase.tone === 'warn');
 
   return (
     <div
@@ -685,7 +682,7 @@ function PendingImportCard(props: {
           </div>
         </div>
       ) : null}
-      {phase.kind === 'ok' ? <Tag tone="ok">{phase.message}</Tag> : null}
+      {phase.kind === 'ok' ? <Tag tone={phase.tone}>{phase.message}</Tag> : null}
 
       <div className="pd-pending-foot">
         {phase.kind === 'running' ? (

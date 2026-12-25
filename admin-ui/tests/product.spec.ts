@@ -1110,6 +1110,135 @@ test.describe('meshy-dcc ui', () => {
     }
   });
 
+  /// The link card and the library card of a page where both imports into Maya
+  /// end with `readback`. As in the gateway, a dismissed link leaves the list
+  /// and a link names the job it started.
+  async function mockImported(page: Page, readback: Record<string, unknown>) {
+    const jobs = await mockLinkImport(page, { dcc: 'maya' });
+    await mockLibrarySend(page, 'maya', 'Maya');
+    let dismissed = false;
+    await page.route('**/admin/api/pending-imports', async (route) => {
+      const item = {
+        id: 'link-item', request_id: 'link-req', dcc_type: 'maya', name: 'Hero', region: 'global',
+        created_at_unix: 1, expires_at_unix: 4_000_000_000, status: 'pending', job_id: jobs.get('attempt-1'),
+      };
+      await route.fulfill({ json: { ok: true, items: dismissed ? [] : [item] } });
+    });
+    await page.route('**/admin/api/pending-imports/link-item/dismiss', (route) => {
+      dismissed = true;
+      return route.fulfill({ json: { ok: true } });
+    });
+    await page.route('**/admin/api/imports/import', (route) => {
+      const body = route.request().postDataJSON();
+      if (body.ticket) jobs.set(body.request_id, 'job-link');
+      return route.fulfill({
+        status: 202,
+        json: { job_id: body.ticket ? 'job-link' : 'job-lib', request_id: body.request_id ?? 'req-lib', status: 'running', stage: 'downloading' },
+      });
+    });
+    await page.route('**/admin/api/imports/jobs/*', (route) =>
+      route.fulfill({
+        json: {
+          job_id: route.request().url().split('/').pop(), request_id: 'r', status: 'ok', stage: 'completed', duration_ms: 5,
+          readback: { imported_nodes: ['Hero'], imported_count: 1, warnings: [], ...readback },
+        },
+      }));
+    const library = page.locator('.pd-library-card');
+    const link = page.locator('.pd-pending-card');
+    return {
+      library,
+      link,
+      dismissed: () => dismissed,
+      sendBoth: async () => {
+        await library.locator('.pd-library-card-foot').getByRole('button').click();
+        await link.locator('.pd-pending-foot .pd-btn').click();
+      },
+    };
+  }
+
+  const MISSING = { code: 'missing_animations', message: 'raw warning: secret dance' };
+
+  for (const locale of SUPPORTED_LOCALES) {
+    test(`an import that lost animations says how many and stays until it is closed (${locale})`, async ({ page }) => {
+      const cards = await mockImported(page, {
+        warnings: [MISSING], imported_animations: ['secret dance'], imported_animation_count: 1, expected_animation_count: 8,
+      });
+      await open(page, 'library', { locale });
+      const expected = JSON.parse(await readFile(path.join(import.meta.dirname, `../src/locales/${locale}/product.json`), 'utf8'))['pendingImport.missingAnimations']
+        .replaceAll('{app}', 'Maya').replaceAll('{imported}', '1').replaceAll('{expected}', '8');
+      await cards.sendBoth();
+      await expect(cards.library.locator('.pd-tag.warn')).toHaveText(expected);
+      await expect(cards.link.locator('.pd-tag.warn')).toHaveText(expected);
+      await expect(page.getByText('secret dance')).toHaveCount(0);
+      for (const theme of ['dark', 'light']) {
+        await page.evaluate((dark) => document.documentElement.classList.toggle('dark', dark), theme === 'dark');
+        for (const width of [1280, 390]) {
+          await page.setViewportSize({ width, height: 1000 });
+          expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+          await shot(page, `missing-animations-${locale}-${theme}-${width}`);
+        }
+      }
+
+      // The list is read again every four seconds, and by a reloaded page.
+      await page.waitForTimeout(4_500);
+      expect(cards.dismissed()).toBe(false);
+      await page.reload();
+      await expect(cards.link.locator('.pd-tag.warn')).toHaveText(expected);
+      await expect(cards.link.locator('.pd-pending-foot .pd-btn')).toBeDisabled();
+      await cards.link.locator('.pd-pending-head .pd-btn').click();
+      await expect(cards.link).toHaveCount(0);
+    });
+  }
+
+  test('an import that lost animations without saying how many still says so', async ({ page }) => {
+    const cards = await mockImported(page, { warnings: [MISSING], imported_animation_count: 1 });
+    await open(page, 'library');
+    await cards.sendBoth();
+    const expected = 'The model was imported into Maya, but some of its animations were not.';
+    await expect(cards.library.locator('.pd-tag.warn')).toHaveText(expected);
+    await expect(cards.link.locator('.pd-tag.warn')).toHaveText(expected);
+  });
+
+  test('other import warnings leave the plain success', async ({ page }) => {
+    const cards = await mockImported(page, {
+      warnings: [{ code: 'from_a_newer_connector', message: 'raw warning' }], imported_animation_count: 1, expected_animation_count: 8,
+    });
+    await open(page, 'library');
+    await cards.sendBoth();
+    await expect(cards.library.locator('.pd-tag.ok')).toHaveText('Sent to Maya');
+    await expect.poll(cards.dismissed).toBe(true);
+    await expect(page.locator('.pd-tag.warn')).toHaveCount(0);
+    await expect(page.getByText('raw warning')).toHaveCount(0);
+  });
+
+  test('an import that waited for a decision says what it lost', async ({ page }) => {
+    const cards = await mockImported(page, {});
+    const decided = new Set<string>();
+    await page.route('**/admin/api/imports/jobs/*', (route) => {
+      const id = route.request().url().split('/').pop()!;
+      const job = decided.has(id)
+        ? {
+          status: 'ok', stage: 'completed',
+          readback: { imported_nodes: ['Hero'], imported_count: 1, warnings: [MISSING], imported_animation_count: 1, expected_animation_count: 8 },
+        }
+        : { status: 'needs_action', stage: 'awaiting_resolution', message: 'A project is open.', details: { allowed_policies: ['import_resource'] } };
+      return route.fulfill({ json: { job_id: id, request_id: 'r', duration_ms: 5, ...job } });
+    });
+    await page.route('**/admin/api/imports/jobs/*/resolve', (route) => {
+      const id = route.request().url().split('/').at(-2)!;
+      decided.add(id);
+      return route.fulfill({ json: { job_id: id, request_id: 'r', status: 'running', stage: 'importing' } });
+    });
+    await open(page, 'library');
+    await cards.sendBoth();
+    for (const card of [cards.library, cards.link]) {
+      await card.getByRole('button', { name: 'Import as Resource' }).click();
+      await expect(card.locator('.pd-tag.warn'))
+        .toHaveText('The model was imported into Maya, but not all of its animations were (1 of 8).');
+    }
+    expect(cards.dismissed()).toBe(false);
+  });
+
   test('a confirmed link whose fifteen minutes run out keeps its card while its import waits, and starts no other', async ({ page }) => {
     const confirms: Array<Record<string, unknown>> = [];
     const jobs = await mockLinkImport(page, { dcc: 'substance3d_painter' }, confirms);

@@ -8,6 +8,7 @@ import {
   guessHome,
   importFailureMessage,
   importStageLabel,
+  importedNotice,
   instanceTone,
   isNewer,
   onePerFolder,
@@ -239,6 +240,40 @@ describe('importStageLabel', () => {
       .toBe('<product.pendingImport.multipleAnimations Maya>');
     expect(importFailureMessage({ code: 'import_failed', message: 'raw' }, 'Maya', t)).toBe('raw');
     expect(importFailureMessage({ code: 'import_failed' }, 'Maya', t)).toBe('<product.pendingImport.failed >');
+  });
+});
+
+describe('what an import that went through says', () => {
+  const t = (key: string, values?: Record<string, string | number>) => `<${key} ${Object.values(values ?? {}).join(' ')}>`;
+  const missing = { code: 'missing_animations', message: 'raw: secret dance' };
+  type Readback = NonNullable<Parameters<typeof importedNotice>[0]['readback']>;
+  const notice = (said?: Partial<Readback>) =>
+    importedNotice({ readback: said && { imported_nodes: [], imported_count: 0, warnings: [], ...said } }, 'Maya', 'Done', t);
+
+  it('gives the counts when animations are missing and both are known', () => {
+    expect(notice({ warnings: [missing], imported_animation_count: 1, expected_animation_count: 8 }))
+      .toEqual({ tone: 'warn', message: '<product.pendingImport.missingAnimations Maya 1 8>' });
+    expect(notice({ warnings: [missing], imported_animation_count: 0, expected_animation_count: 1 }))
+      .toEqual({ tone: 'warn', message: '<product.pendingImport.missingAnimations Maya 0 1>' });
+  });
+
+  it('gives no counts when one is unknown or they do not say that any is missing', () => {
+    for (const counts of [
+      {},
+      { imported_animation_count: 1 },
+      { expected_animation_count: 8 },
+      { imported_animation_count: 8, expected_animation_count: 8 },
+    ]) {
+      expect(notice({ warnings: [missing], ...counts }))
+        .toEqual({ tone: 'warn', message: '<product.pendingImport.someAnimationsMissing Maya>' });
+    }
+  });
+
+  it('is the plain success without that warning, whatever the counts say', () => {
+    const plain = { tone: 'ok', message: 'Done' };
+    expect(notice(undefined)).toEqual(plain);
+    expect(notice({ warnings: [], imported_animation_count: 1, expected_animation_count: 8 })).toEqual(plain);
+    expect(notice({ warnings: [{ code: 'from_a_newer_connector', message: 'raw' }] })).toEqual(plain);
   });
 });
 
