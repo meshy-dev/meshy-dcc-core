@@ -19,15 +19,18 @@ use meshy_dcc_cloud::redeem::{DownloadRefusal, REDEEM_PATH, RedeemFailure};
 use meshy_dcc_cloud::{OAUTH_CLIENT_ID, RedeemUrl, Region, SignIn, StoredCredentials, TokenStore};
 
 use crate::gateway::account::{AccountConfig, GatewayAccount};
+use crate::gateway::state::GatewayState;
 
 use super::http::import_routes;
 use super::service::ImportService;
+use super::test_logs::Logs;
 use super::testing::{ContractFixture, MockAnswer, MockRedeemer, gateway_state, send, ticket};
 use super::types::{AssetSource, ConflictPolicy, ImportTicket, ValidatedImportRequest};
 
 const PREFIX: &str = "/imports";
 
 struct Setup {
+    gs: GatewayState,
     fx: ContractFixture,
     redeemer: Arc<MockRedeemer>,
     service: ImportService,
@@ -45,6 +48,7 @@ async fn setup() -> Setup {
         .with_ticket_redeemer(redeemer.clone());
     let app = Router::new().nest(PREFIX, import_routes(service.clone(), PREFIX, None));
     Setup {
+        gs,
         fx,
         redeemer,
         service,
@@ -558,6 +562,237 @@ async fn animation_is_checked_against_the_redeemed_file() {
         let calls = s.fx.adapter_calls();
         let call = calls.last().unwrap();
         assert_eq!(call["arguments"]["extra"]["animation"], animated, "{call}");
+    }
+}
+
+fn names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_string()).collect()
+}
+
+/// The import call says what Meshy said of the file and nothing it did not:
+/// no list of animations is not an empty one.
+#[tokio::test]
+async fn the_import_call_says_what_the_file_holds() {
+    let s = setup().await;
+    let url = s.fx.cdn_url("/hero.glb");
+    let skinned = |animations: &[&str]| MockAnswer::Skinned {
+        url: url.clone(),
+        format: "glb".into(),
+        animations: names(animations),
+    };
+    for (n, dcc, answer, extra) in [
+        (
+            1,
+            "blender",
+            MockAnswer::Url(url.clone()),
+            json!({"animation": false}),
+        ),
+        (
+            2,
+            "blender",
+            skinned(&[]),
+            json!({"animation": false, "skeletal": true, "animation_names": []}),
+        ),
+        (
+            3,
+            "blender",
+            skinned(&["Walking", "我的动作"]),
+            json!({"animation": true, "skeletal": true, "animation_names": ["Walking", "我的动作"]}),
+        ),
+        // A connector without animation learns only that there is a skeleton.
+        (
+            4,
+            "substance3d-painter",
+            skinned(&[]),
+            json!({"skeletal": true, "conflict_policy": "import_resource"}),
+        ),
+    ] {
+        s.redeemer.answer(&ticket(n), answer);
+        let job = s
+            .import_settled(json!({
+                "dcc_type": dcc, "ticket": ticket(n), "conflict_policy": "import_resource"
+            }))
+            .await;
+        assert_eq!(job["status"], "ok", "{job}");
+        let calls = s.fx.adapter_calls();
+        assert_eq!(calls.last().unwrap()["arguments"]["extra"], extra);
+    }
+}
+
+/// A job that waited for a decision still says what its file holds.
+#[tokio::test]
+async fn a_resolved_import_still_says_what_the_file_holds() {
+    let s = setup().await;
+    s.redeemer.answer(
+        &ticket(1),
+        MockAnswer::Skinned {
+            url: s.fx.cdn_url("/hero.glb"),
+            format: "glb".into(),
+            animations: vec![],
+        },
+    );
+    let job = s
+        .import_settled(json!({"dcc_type": "substance3d-painter", "ticket": ticket(1)}))
+        .await;
+    assert_eq!(job["status"], "needs_action", "{job}");
+    let job_id = job["job_id"].as_str().unwrap();
+    let (status, resumed) = send(
+        &s.app,
+        Method::POST,
+        &format!("{PREFIX}/jobs/{job_id}/resolve"),
+        Some(&json!({"conflict_policy": "import_resource"})),
+    )
+    .await;
+    assert_eq!(status, 202, "{resumed}");
+    let job = s.settled(job_id).await;
+    assert_eq!(job["status"], "ok", "{job}");
+    let calls = s.fx.adapter_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1]["arguments"]["extra"]["skeletal"], true);
+}
+
+/// A connector that would lose animations refuses a file with several before
+/// the download, and names the command that updates it.
+#[tokio::test]
+async fn several_animations_need_a_connector_that_takes_them() {
+    let s = setup().await;
+    let mut n = 0;
+    for (dcc, declared, format, animations, taken) in [
+        ("maya", None, "fbx", 2, false),
+        ("3dsmax", None, "fbx", 2, false),
+        ("c4d", None, "glb", 2, false),
+        ("Cinema4D", None, "fbx", 2, false),
+        ("touchdesigner", None, "fbx", 2, false),
+        ("touchdesigner", None, "glb", 2, true),
+        ("unreal", None, "fbx", 2, true),
+        ("blender", None, "fbx", 2, true),
+        ("unity", None, "fbx", 2, true),
+        ("godot", None, "glb", 2, true),
+        // What the connector says comes first.
+        ("maya", Some(true), "fbx", 2, true),
+        ("touchdesigner", Some(true), "fbx", 2, true),
+        ("unreal", Some(false), "glb", 2, false),
+        // One animation, or none, is no question.
+        ("maya", None, "fbx", 1, true),
+        ("maya", Some(false), "fbx", 1, true),
+        ("3dsmax", None, "fbx", 0, true),
+    ] {
+        n += 1;
+        let case = format!("{dcc} {declared:?} {format} {animations}");
+        let id = format!("44440000-0000-4000-8000-{n:012}");
+        s.fx.register_host(&s.gs, dcc, &id, declared);
+        let path = if format == "fbx" {
+            "/bundle.zip"
+        } else {
+            "/hero.glb"
+        };
+        s.redeemer.answer(
+            &ticket(n),
+            MockAnswer::Skinned {
+                url: s.fx.cdn_url(path),
+                format: format.into(),
+                animations: names(&["Walking", "Running"][..animations]),
+            },
+        );
+        let (downloads, calls) = (s.fx.cdn_requests(), s.fx.adapter_calls().len());
+        let job = s
+            .import_settled(json!({"dcc_type": dcc, "instance_id": id, "ticket": ticket(n)}))
+            .await;
+        if taken {
+            assert_eq!(job["status"], "ok", "{case}: {job}");
+            continue;
+        }
+        assert_eq!(
+            job["code"], "multiple_animations_not_supported",
+            "{case}: {job}"
+        );
+        assert_eq!(job["stage"], "downloading", "{case}");
+        assert_eq!(job["retryable"], false, "{case}");
+        let command = format!("meshy-dcc install --dcc-type {} ", dcc.to_lowercase());
+        assert!(
+            job["command"].as_str().unwrap().starts_with(&command),
+            "{case}: {job}"
+        );
+        assert_eq!(
+            s.fx.cdn_requests(),
+            downloads,
+            "{case}: nothing was downloaded"
+        );
+        assert_eq!(
+            s.fx.adapter_calls().len(),
+            calls,
+            "{case}: nothing was imported"
+        );
+    }
+}
+
+/// Without a list of names nothing is known to be lost: the import goes on.
+#[tokio::test]
+async fn unnamed_animations_are_not_refused() {
+    let s = setup().await;
+    let id = "44440000-0000-4000-8000-000000000001";
+    s.fx.register_host(&s.gs, "maya", id, None);
+    s.redeemer.answer(
+        &ticket(1),
+        MockAnswer::Asset {
+            url: s.fx.cdn_url("/bundle.zip"),
+            format: "fbx".into(),
+            animation: true,
+        },
+    );
+    let job = s
+        .import_settled(json!({"dcc_type": "maya", "ticket": ticket(1)}))
+        .await;
+    assert_eq!(job["status"], "ok", "{job}");
+}
+
+/// Animation names go to the connector and come back in the read-back. No
+/// log line and no `Debug` output has them, whether the import succeeds, is
+/// incomplete, fails or is refused.
+#[tokio::test]
+async fn animation_names_reach_no_log_and_no_debug_output() {
+    let s = setup().await;
+    s.fx.register_host(&s.gs, "maya", "44440000-0000-4000-8000-000000000001", None);
+    let (logs, guard) = Logs::capture();
+    let mut shown = String::new();
+    for (n, dcc, name, status) in [
+        (1, "blender", "Hero", "ok"),
+        (2, "blender", "Partial", "ok"),
+        (3, "blender", "Broken", "error"),
+        (4, "maya", "Hero", "error"),
+    ] {
+        s.redeemer.answer(
+            &ticket(n),
+            MockAnswer::Skinned {
+                url: s.fx.cdn_url("/hero.glb"),
+                format: "glb".into(),
+                animations: names(&["Zorbing dance", "机密动作"]),
+            },
+        );
+        let job = s
+            .import_settled(json!({"dcc_type": dcc, "ticket": ticket(n), "name": name}))
+            .await;
+        assert_eq!(job["status"], status, "{job}");
+        if status == "ok" {
+            assert_eq!(job["readback"]["imported_animations"][0], "Zorbing dance");
+        } else {
+            assert!(!job.to_string().contains("Zorbing"), "{job}");
+        }
+        let record = s
+            .service
+            .jobs()
+            .get(job["job_id"].as_str().unwrap())
+            .unwrap();
+        // A refused job keeps nothing of the file.
+        let kept = record.contents.animation_names.is_some();
+        assert_eq!(kept, dcc == "blender", "{record:?}");
+        shown.push_str(&format!("{record:?}{:?}", record.to_response()));
+    }
+    drop(guard);
+    shown.push_str(&logs.text());
+    assert!(shown.contains("[2 names]"), "{shown}");
+    for secret in ["Zorbing", "机密"] {
+        assert!(!shown.contains(secret), "{shown}");
     }
 }
 

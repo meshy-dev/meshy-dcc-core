@@ -99,6 +99,37 @@ async function shot(page: Page, name: string) {
   await page.screenshot({ path: path.join(SHOTS, `${name}.png`), fullPage: true });
 }
 
+/// One library model, a signed-in account and one instance of `dcc` to send it
+/// to, whose import job is `job-lib`. Returns the URLs sent for import.
+async function mockLibrarySend(page: Page, dcc: string, name: string): Promise<string[]> {
+  const submitted: string[] = [];
+  await page.route('**/admin/api/cloud/auth/status', (route) =>
+    route.fulfill({ json: { ok: true, signed_in: true, source: 'o_auth_store', region: 'global', expired: false, has_refresh_token: true, generation: 1 } }));
+  await page.route('**/admin/api/cloud/library?**', (route) =>
+    route.fulfill({ json: { ok: true, data: { items: [{ id: 'task-1', name: 'Sci-fi crate', status: 'SUCCEEDED', model_urls: { glb: 'https://assets.meshy.ai/models/1/crate.glb' } }] } } }));
+  await page.route('**/admin/api/imports/targets', (route) =>
+    route.fulfill({
+      json: {
+        protocol_version: 2,
+        instances: [{
+          instance_id: 'b1e2c3d4-0000-4000-8000-000000000001', instance_short: 'b1e2c3d4', dcc_type: dcc,
+          display_name: name, host_version: '5.0.1', adapter_version: '0.1.4',
+          status: 'available', import_supported: true, unsupported_reason: null, upgrade_command: null,
+          import_contract: { formats: ['glb', 'fbx', 'obj'], accepts_animation: true, max_file_size_mb: 1024, supports_project_open_options: false },
+        }],
+        installed_dccs: [],
+        install_commands: [],
+      },
+    }));
+  await page.route('**/admin/api/cloud/library/resolve-download', (route) =>
+    route.fulfill({ json: { ok: true, url: 'https://assets.meshy.ai/models/1/crate.glb', format: 'glb', task_id: 'task-1' } }));
+  await page.route('**/admin/api/imports/import', (route) => {
+    submitted.push(route.request().postDataJSON().url);
+    return route.fulfill({ status: 202, json: { job_id: 'job-lib', request_id: 'req-lib', status: 'running', stage: 'downloading' } });
+  });
+  return submitted;
+}
+
 test.describe('meshy-dcc ui', () => {
   test('the product shell loads every Barlow weight without a remote font service', async ({ page, baseURL }) => {
     const external: string[] = [];
@@ -1020,32 +1051,8 @@ test.describe('meshy-dcc ui', () => {
   });
 
   test('a library send whose download the gateway retries past three minutes is followed to the end, never sent twice', async ({ page }) => {
-    const submitted: string[] = [];
     let done = false;
-    await page.route('**/admin/api/cloud/auth/status', (route) =>
-      route.fulfill({ json: { ok: true, signed_in: true, source: 'o_auth_store', region: 'global', expired: false, has_refresh_token: true, generation: 1 } }));
-    await page.route('**/admin/api/cloud/library?**', (route) =>
-      route.fulfill({ json: { ok: true, data: { items: [{ id: 'task-1', name: 'Sci-fi crate', status: 'SUCCEEDED', model_urls: { glb: 'https://assets.meshy.ai/models/1/crate.glb' } }] } } }));
-    await page.route('**/admin/api/imports/targets', (route) =>
-      route.fulfill({
-        json: {
-          protocol_version: 2,
-          instances: [{
-            instance_id: 'b1e2c3d4-0000-4000-8000-000000000001', instance_short: 'b1e2c3d4', dcc_type: 'blender',
-            display_name: 'Blender', host_version: '5.0.1', adapter_version: '0.1.4',
-            status: 'available', import_supported: true, unsupported_reason: null, upgrade_command: null,
-            import_contract: { formats: ['glb', 'fbx', 'obj'], accepts_animation: true, max_file_size_mb: 1024, supports_project_open_options: false },
-          }],
-          installed_dccs: [],
-          install_commands: [],
-        },
-      }));
-    await page.route('**/admin/api/cloud/library/resolve-download', (route) =>
-      route.fulfill({ json: { ok: true, url: 'https://assets.meshy.ai/models/1/crate.glb', format: 'glb', task_id: 'task-1' } }));
-    await page.route('**/admin/api/imports/import', (route) => {
-      submitted.push(route.request().postDataJSON().url);
-      return route.fulfill({ status: 202, json: { job_id: 'job-lib', request_id: 'req-lib', status: 'running', stage: 'downloading' } });
-    });
+    const submitted = await mockLibrarySend(page, 'blender', 'Blender');
     await page.route('**/admin/api/imports/jobs/job-lib', (route) =>
       route.fulfill({
         json: done
@@ -1077,6 +1084,30 @@ test.describe('meshy-dcc ui', () => {
     done = true;
     await expect(card.getByText('Sent to Blender')).toBeVisible();
     expect(submitted).toEqual(['https://assets.meshy.ai/models/1/crate.glb']);
+  });
+
+  test('a connector that would lose animations is explained in every language', async ({ page }) => {
+    const refused = {
+      status: 'error', stage: 'downloading', duration_ms: 5, code: 'multiple_animations_not_supported',
+      message: 'raw refusal', retryable: false, command: 'meshy-dcc install --dcc-type maya --execute',
+    };
+    await mockLinkImport(page, { dcc: 'maya', instances: ['b1e2c3d4-0000-4000-8000-000000000001'] });
+    await mockLibrarySend(page, 'maya', 'Maya');
+    await page.route('**/admin/api/imports/jobs/job-lib', (route) =>
+      route.fulfill({ json: { job_id: 'job-lib', request_id: 'req-lib', ...refused } }));
+    for (const locale of SUPPORTED_LOCALES) {
+      await open(page, 'library', { locale });
+      const expected = JSON.parse(await readFile(path.join(import.meta.dirname, `../src/locales/${locale}/product.json`), 'utf8'))['pendingImport.multipleAnimations']
+        .replaceAll('{app}', 'Maya');
+      const library = page.locator('.pd-library-card');
+      await library.locator('.pd-library-card-foot').getByRole('button').click();
+      await expect(library.locator('.pd-error')).toHaveText(expected);
+      const link = page.locator('.pd-pending-card');
+      await link.locator('.pd-pending-foot .pd-btn').click();
+      await expect(link.locator('.pd-error')).toHaveText(expected);
+      await expect(page.getByText('raw refusal')).toHaveCount(0);
+      await shot(page, `multiple-animations-${locale}`);
+    }
   });
 
   test('a confirmed link whose fifteen minutes run out keeps its card while its import waits, and starts no other', async ({ page }) => {

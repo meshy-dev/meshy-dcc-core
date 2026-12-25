@@ -235,6 +235,14 @@ describe('importStageLabel', () => {
 });
 
 describe('importFailureText', () => {
+  it('says what to do about a connector that would lose animations, and passes on other failures', () => {
+    const t = (key: string, values?: Record<string, string>) => `<${key} ${values?.app ?? ''}>`;
+    expect(importFailureText({ code: 'multiple_animations_not_supported', message: 'raw' }, 'maya', t))
+      .toBe('<product.pendingImport.multipleAnimations Maya>');
+    expect(importFailureText({ code: 'import_failed', message: 'raw' }, 'maya', t)).toBe('raw');
+    expect(importFailureText({ code: 'import_failed' }, 'maya', t)).toBe('<product.pendingImport.failed >');
+  });
+
   it('names the app to restart, and shows the message of other failures', () => {
     const t = (key: string, vars?: Record<string, string>) => `<${key} ${vars?.app ?? ''}>`;
     const text = (job: { code?: string; message?: string }) => importFailureText(job, '3dsmax', t);

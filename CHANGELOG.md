@@ -16,6 +16,12 @@ one version line.
 - Meshy DCC Core is published for Linux x86_64 with glibc 2.28 or newer: through
   `install.sh`, npm, and a `manylinux_2_28` wheel. No app has a Linux connector
   yet.
+- Models sent from the Meshy website can bring several animations. Meshy DCC
+  tells the connector which ones the file holds and whether it has a skeleton,
+  and the website learns how many arrived when some did not.
+- Connectors can declare `accepts_multiple_animations`, which `/webapp/v1/status`
+  reports, and check what they imported with
+  `meshy_dcc_core.asset_import.check_imported_animations`.
 
 ### Changed
 
@@ -27,6 +33,9 @@ one version line.
 - Sending a model to an app that is not running asks for your Meshy account
   first when none is connected or it has to be connected again. The app
   starts by itself once you have connected, and stays closed if you cancel.
+- A model with several animations is no longer sent to a connector that would
+  import only some of them. The import stops before the download with
+  `multiple_animations_not_supported` and says how to update the connector.
 - When telemetry is turned off only in the current terminal, a gateway started
   there runs without the background service on macOS and Linux. The command now
   says so, and how to turn telemetry off for good and keep the service.

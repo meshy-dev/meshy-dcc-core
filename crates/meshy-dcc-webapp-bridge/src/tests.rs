@@ -1337,6 +1337,8 @@ fn import_usage_is_bounded_and_excludes_untrusted_text() {
     }
 }
 
+const MAYA_ID: &str = "44440000-0000-4000-8000-000000000001";
+
 #[tokio::test]
 async fn import_usage_counts_finished_jobs_without_polling() {
     const CASE: &str = "tests::import_usage_counts_finished_jobs_without_polling";
@@ -1364,12 +1366,23 @@ async fn import_usage_counts_finished_jobs_without_polling() {
     }
     crate::register();
     let site = Site::start().await;
-    site.redeemer
-        .answer(&ticket(1), MockAnswer::Url(site.fx.cdn_url("/hero.glb")));
+    // Both carry animations whose names the user chose; the connector of the
+    // second would lose one.
+    site.fx.register_host(&site.gs, "maya", MAYA_ID, None);
+    for i in [1, 4] {
+        site.redeemer.answer(
+            &ticket(i),
+            MockAnswer::Skinned {
+                url: site.fx.cdn_url("/hero.glb"),
+                format: "glb".into(),
+                animations: vec!["private_dance".into(), "artist jump".into()],
+            },
+        );
+    }
     site.redeemer
         .answer(&ticket(2), MockAnswer::Fail(RedeemFailure::TicketExpired));
-    for i in [1, 2] {
-        let body = json!({"dcc_type":"blender","ticket":ticket(i),"request_id":format!("private-request-{i}"),"name":"private_scene"});
+    for (i, dcc) in [(1, "blender"), (2, "blender"), (4, "maya")] {
+        let body = json!({"dcc_type":dcc,"ticket":ticket(i),"request_id":format!("private-request-{i}"),"name":"private_scene"});
         let (first, retry) = tokio::join!(site.import(&body), site.import(&body));
         assert_eq!((first.0, retry.0), (202, 202));
         assert_eq!(first.1["job_id"], retry.1["job_id"]);
@@ -1422,6 +1435,9 @@ async fn import_usage_counts_finished_jobs_without_polling() {
         if rows.iter().any(|(_, r)| r["outcome"] == "ok")
             && rows
                 .iter()
+                .any(|(_, r)| r["outcome"] == "error" && r["dcc_type"] == "maya")
+            && rows
+                .iter()
                 .filter(|(_, r)| r["fail_reason"] == "ticket_expired")
                 .map(|(_, r)| r["count"].as_u64().unwrap())
                 .sum::<u64>()
@@ -1433,7 +1449,7 @@ async fn import_usage_counts_finished_jobs_without_polling() {
                     .map(|(_, r)| r["count"].as_u64().unwrap())
                     .sum::<u64>()
             };
-            assert_eq!(total("received", "accepted"), 3);
+            assert_eq!(total("received", "accepted"), 4);
             let previous = rows
                 .iter()
                 .filter(|(_, r)| r["activity_day"] == "2024-10-04")
@@ -1443,7 +1459,7 @@ async fn import_usage_counts_finished_jobs_without_polling() {
             assert_eq!(previous[0].1["count"], 1);
             assert_eq!(total("received", "rejected"), 3);
             assert_eq!(total("terminal", "ok"), 1);
-            assert_eq!(total("terminal", "error"), 2);
+            assert_eq!(total("terminal", "error"), 3);
             assert!(
                 rows.iter()
                     .all(|(_, r)| r["activity_day"].as_str().unwrap().len() == 10)
@@ -1454,6 +1470,7 @@ async fn import_usage_counts_finished_jobs_without_polling() {
             );
             for code in [
                 "ticket_expired",
+                "multiple_animations_not_supported",
                 "host_not_allowed",
                 "origin_not_allowed",
                 "payload_too_large",
@@ -1486,7 +1503,7 @@ async fn import_usage_counts_finished_jobs_without_polling() {
                     .iter()
                     .map(|e| e["value"].as_u64().unwrap())
                     .sum::<u64>(),
-                9
+                11
             );
             for event in imports {
                 assert_eq!(event["metadata"]["event_value"], event["value"].to_string());

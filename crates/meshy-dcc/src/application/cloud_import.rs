@@ -828,6 +828,8 @@ async fn import_local_path(
         format: &format,
         name,
         animation: None,
+        skeletal: None,
+        animation_names: None,
         conflict_policy: declared
             .supports_project_open_options
             .then_some(conflict_policy),

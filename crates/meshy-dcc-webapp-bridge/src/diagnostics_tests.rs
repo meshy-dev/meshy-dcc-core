@@ -17,10 +17,13 @@ const PRIVATE: [&str; 5] = ["alice", "/Users", "Secret", "hero.fbx", "Errno"];
 /// A connector `answer`, as a job's diagnostics hold it.
 fn answered(answer: Value) -> ImportDiagnostics {
     ImportDiagnostics {
-        tool_result: Some(json!({
-            "content": [{"type": "text", "text": answer.to_string()}],
-            "isError": false
-        })),
+        tool_result: Some(
+            json!({
+                "content": [{"type": "text", "text": answer.to_string()}],
+                "isError": false
+            })
+            .into(),
+        ),
         ..ImportDiagnostics::default()
     }
 }
@@ -106,7 +109,7 @@ fn a_connector_answer_gives_its_code_then_its_exception() {
     // A gateway call's answer (`slug` and `output`).
     let gateway = ImportDiagnostics {
         tool_result: Some(
-            json!({"slug": "s", "output": {"success": false, "error": "merge_failed"}}),
+            json!({"slug": "s", "output": {"success": false, "error": "merge_failed"}}).into(),
         ),
         ..ImportDiagnostics::default()
     };

@@ -27,11 +27,13 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use meshy_dcc_cloud::asset::{AssetFetchError, AssetFetcher, STAGING_MARKER, StagedAsset};
+use meshy_dcc_cloud::import_params::{FileContents, PrivateValue};
 use meshy_dcc_cloud::redeem::{
     MAX_REDEEM_FORMATS, RedeemAnswer, RedeemFailure, RedeemedAsset, TicketRedeemer,
 };
 use meshy_dcc_cloud::textures::meshy_texture_channels;
 use meshy_dcc_cloud::token_store::SignIn;
+use meshy_dcc_models::DccName;
 
 use super::catalog::install_command;
 use super::executor::{ImportOutcome, execute_import};
@@ -122,14 +124,14 @@ pub(crate) struct JobRecord {
     pub code: Option<String>,
     pub message: Option<String>,
     pub details: Option<Value>,
-    pub readback: Option<Value>,
+    pub readback: Option<PrivateValue>,
     pub instance_id: Option<String>,
     /// Why the job waits for an account, while it does.
     pub account_issue: Option<String>,
     /// The format downloaded and imported, once the job knows it.
     pub format: Option<String>,
-    /// Whether the file carries animation, once the job knows it.
-    pub animation: Option<bool>,
+    /// What the file holds, once the job knows it.
+    pub contents: FileContents,
     /// The formats every redeem of this job sends: the target's declaration
     /// when the job first redeems. A later redeem of the job reuses them,
     /// whatever the target declares by then.
@@ -168,7 +170,7 @@ impl JobRecord {
             instance_id: None,
             account_issue: None,
             format: None,
-            animation: None,
+            contents: FileContents::default(),
             redeem_formats: None,
             retryable: None,
             command: None,
@@ -1654,9 +1656,13 @@ impl JobContext {
         });
         let downloaded = match &request.source {
             AssetSource::Url { url, format } => {
+                let contents = FileContents {
+                    animation: request.animation,
+                    ..FileContents::default()
+                };
                 self.jobs.update(job_id, |job| {
                     job.format = Some(format.clone());
-                    job.animation = request.animation;
+                    job.contents = contents.clone();
                 });
                 let deadline = Instant::now() + DOWNLOAD_TIMEOUT;
                 self.fetch_with_retries(
@@ -1668,7 +1674,7 @@ impl JobContext {
                     &mut Retries::new(),
                 )
                 .await
-                .map(|staged| (staged, request.animation))
+                .map(|staged| (staged, contents))
             }
             AssetSource::Ticket(ticket) => {
                 let downloaded = self
@@ -1676,10 +1682,10 @@ impl JobContext {
                     .await;
                 // The job is done with its ticket.
                 drop(ticket.take());
-                downloaded.map(|(staged, animation)| (staged, Some(animation)))
+                downloaded
             }
         };
-        let (staged, animation) = match downloaded {
+        let (staged, contents) = match downloaded {
             Ok(downloaded) => downloaded,
             Err(failure) => {
                 self.jobs.fail(job_id, failure);
@@ -1696,7 +1702,7 @@ impl JobContext {
             remove_dirs(&[staged.staging_dir]);
             return;
         }
-        self.import(job_id, &target, &request, &staged, animation)
+        self.import(job_id, &target, &request, &staged, &contents)
             .await;
     }
 
@@ -1773,7 +1779,7 @@ impl JobContext {
     /// [`ACCOUNT_TIMEOUT`] in all; [`TicketClock`] keeps
     /// the job's [`DOWNLOAD_TIMEOUT`] and [`PREPARE_TIMEOUT`] across them,
     /// and the job's [`Retries`] are not given back by a new sign-in.
-    /// Returns the staged files and whether they carry animation.
+    /// Returns the staged files and what they hold.
     async fn download_ticket(
         &self,
         job_id: &str,
@@ -1782,7 +1788,7 @@ impl JobContext {
         target: &ImportTarget,
         contract: &ImportContract,
         account: &mut AccountClock,
-    ) -> Result<(StagedAsset, bool), JobFailure> {
+    ) -> Result<(StagedAsset, FileContents), JobFailure> {
         let Some(redeemer) = self.redeemer.as_deref() else {
             return Err(JobFailure::new(
                 "internal_error",
@@ -1857,7 +1863,7 @@ impl JobContext {
         account: &mut AccountClock,
         clock: &mut TicketClock,
         retries: &mut Retries,
-    ) -> Result<(StagedAsset, bool), NotRedeemed> {
+    ) -> Result<(StagedAsset, FileContents), NotRedeemed> {
         let asset = loop {
             // An ended job holds no ticket: it asks nothing more. Asking
             // again with the same ticket is safe: Meshy charges a ticket
@@ -1927,10 +1933,15 @@ impl JobContext {
         self.jobs.update(job_id, |job| {
             job.stage = "downloading".to_string();
         });
-        let asset = redeemed_for(asset, formats, target, contract)?;
+        let asset = redeemed_for(self.host.as_ref(), asset, formats, target, contract)?;
+        let contents = FileContents {
+            animation: Some(asset.animation),
+            skeletal: asset.skeletal,
+            animation_names: asset.animation_names,
+        };
         self.jobs.update(job_id, |job| {
             job.format = Some(asset.format.clone());
-            job.animation = Some(asset.animation);
+            job.contents = contents.clone();
         });
         let staged = self
             .fetch_with_retries(
@@ -1942,7 +1953,7 @@ impl JobContext {
                 retries,
             )
             .await?;
-        Ok((staged, asset.animation))
+        Ok((staged, contents))
     }
 
     /// Resume a resolved job with its staged files.
@@ -1957,7 +1968,7 @@ impl JobContext {
         let id = job_id.clone();
         let cancelled = record.cancelled.clone();
         self.spawn_job(job_id, cancelled, async move {
-            ctx.import(&id, &target, &record.request, &staged, record.animation)
+            ctx.import(&id, &target, &record.request, &staged, &record.contents)
                 .await;
         });
     }
@@ -1968,7 +1979,7 @@ impl JobContext {
         target: &ImportTarget,
         request: &ValidatedImportRequest,
         staged: &StagedAsset,
-        animation: Option<bool>,
+        contents: &FileContents,
     ) {
         // Meshy packages name their images by material channel.
         let textures = meshy_texture_channels(&staged.primary_file, &staged.texture_files);
@@ -1978,7 +1989,7 @@ impl JobContext {
             request,
             staged,
             &textures,
-            animation,
+            contents,
         )
         .await;
         let unknown =
@@ -2106,6 +2117,7 @@ fn animation_not_supported(target: &ImportTarget) -> JobFailure {
 // Called once per import; a refusal is the job's failure as it is.
 #[allow(clippy::result_large_err)]
 fn redeemed_for(
+    host: &dyn ImportHost,
     asset: RedeemedAsset,
     formats: &[String],
     target: &ImportTarget,
@@ -2123,7 +2135,44 @@ fn redeemed_for(
         failure.retryable = Some(true);
         return Err(failure);
     }
+    let animations = asset
+        .animation_names
+        .as_ref()
+        .map_or(0, |names| names.0.len());
+    if animations > 1
+        && !imports_every_animation(
+            &target.dcc_type,
+            contract.accepts_multiple_animations,
+            &asset.format,
+        )
+    {
+        let name = &target.display_name;
+        let mut failure = JobFailure::new(
+            "multiple_animations_not_supported",
+            format!(
+                "the {name} connector cannot import every animation of this model; update it, restart {name} and send again"
+            ),
+        );
+        failure.command = Some(install_command(
+            &target.dcc_type,
+            per_project(host, &target.dcc_type),
+        ));
+        return Err(failure);
+    }
     Ok(asset)
+}
+
+/// Whether the `dcc_type` connector brings in every animation of a file in
+/// `format`: what it `declared`, else what the connectors made before the
+/// declaration do in real hosts. Those of Maya and 3ds Max keep one
+/// animation, TouchDesigner's cuts those of an FBX to one length, and
+/// Cinema 4D's is untested.
+fn imports_every_animation(dcc_type: &str, declared: Option<bool>, format: &str) -> bool {
+    declared.unwrap_or_else(|| match DccName::parse(dcc_type) {
+        DccName::Maya | DccName::ThreedsMax | DccName::Cinema4d => false,
+        DccName::Other(name) if name == "touchdesigner" => format != "fbx",
+        _ => true,
+    })
 }
 
 pub(crate) fn unsupported_message(target: &ImportTarget, reason: UnsupportedReason) -> String {
@@ -2444,6 +2493,7 @@ mod tests {
         let contract = ImportContract {
             formats: vec!["glb".into()],
             accepts_animation: false,
+            accepts_multiple_animations: None,
             max_file_size_mb: 100,
             supports_project_open_options: false,
         };

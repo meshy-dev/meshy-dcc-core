@@ -410,9 +410,7 @@ export function importStageLabel(stage: string, t: (key: MessageKey) => string):
   }
 }
 
-/// How a failed import into `dccType` is shown. An app that is open without
-/// its connector has its own text, because the user can fix that; everything
-/// else shows the gateway's message.
+/// Show a localized next step when the user can resolve the failure.
 export function importFailureText(
   job: { code?: string; message?: string },
   dccType: string,
@@ -420,6 +418,9 @@ export function importFailureText(
 ): string {
   if (job.code === 'host_restart_required') {
     return t('product.pendingImport.restartRequired', { app: dccName(dccType) });
+  }
+  if (job.code === 'multiple_animations_not_supported') {
+    return t('product.pendingImport.multipleAnimations', { app: dccName(dccType) });
   }
   return job.message || t('product.pendingImport.failed');
 }

@@ -318,6 +318,39 @@ async fn the_answer_names_the_chosen_format_and_animation() {
     assert_eq!(asset.file_name, "model.fbx");
 }
 
+/// Meshy may say whether the file holds a skeleton and name its animations.
+/// Not saying differs from naming none, and neither fails the redeem.
+#[tokio::test]
+async fn the_answer_may_name_the_skeleton_and_the_animations() {
+    let names = |names: &[&str]| Some(names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+    for (skeletal, animation_names, expected) in [
+        (None, None, (None, None)),
+        (Some(json!(true)), Some(json!([])), (Some(true), names(&[]))),
+        (
+            Some(json!(true)),
+            Some(json!(["Walking", "我的 dance"])),
+            (Some(true), names(&["Walking", "我的 dance"])),
+        ),
+        (Some(json!(false)), None, (Some(false), None)),
+        (Some(json!(null)), Some(json!(null)), (None, None)),
+        (Some(json!("yes")), Some(json!(["a", 1])), (None, None)),
+        (Some(json!(1)), Some(json!("Walking")), (None, None)),
+    ] {
+        let mut answer = ready("glb", true);
+        for (key, value) in [("skeletal", skeletal), ("animation_names", animation_names)] {
+            if let Some(value) = value {
+                answer[key] = value;
+            }
+        }
+        let meshy = MockMeshy::start().await;
+        meshy.sign_in(3600);
+        meshy.redeem_answers([json_answer(200, answer.clone())]);
+        let asset = ready_asset(meshy.redeem().await);
+        let names = asset.animation_names.map(|names| names.0);
+        assert_eq!((asset.skeletal, names), expected, "{answer}");
+    }
+}
+
 /// A format that was not asked for is not the agreed answer, and an answer
 /// whose `status` is not `ready`, or without `animation`, is not a ready one.
 #[tokio::test]
@@ -1302,8 +1335,10 @@ async fn a_redeem_logs_and_shows_no_ticket_token_or_address() {
     let issuer = MockMeshy::start().await;
     let redeem_host = MockMeshy::start().await;
     issuer.sign_in(3600);
+    let mut animated = ready("glb", true);
+    animated["animation_names"] = json!(["LEAK dance", "LEAK jump"]);
     redeem_host.redeem_answers([
-        redeemed(),
+        json_answer(200, animated),
         not_allowed(
             403,
             json!({"reason": "rate_limited", "retry_after_ms": 1500}),

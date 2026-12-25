@@ -298,6 +298,7 @@ fn legacy_fallback_is_true_for_six_codes() {
         "ticket_expired",
         "no_common_format",
         "animation_not_supported",
+        "multiple_animations_not_supported",
         "download_not_allowed",
         "download_failed",
         "invalid_url",
@@ -604,6 +605,54 @@ async fn a_request_id_names_one_import() {
         assert_error(status, &error, "request_id_conflict");
     }
     assert_eq!(site.redeemer.redeemed(), vec![ticket(1)]);
+}
+
+/// The website learns how many animations arrived, and that a connector
+/// which would lose some has to be updated, not replaced by the older plugin.
+#[tokio::test]
+async fn a_job_says_what_became_of_the_animations() {
+    let site = Site::start().await;
+    let maya = "44440000-0000-4000-8000-000000000001";
+    site.fx.register_host(&site.gs, "maya", maya, None);
+    for n in 1..=3 {
+        site.redeemer.answer(
+            &ticket(n),
+            MockAnswer::Skinned {
+                url: site.fx.cdn_url("/hero.glb"),
+                format: "glb".into(),
+                animations: vec!["Walking".into(), "Running".into()],
+            },
+        );
+    }
+    let all = site.blender(1, "Hero").await;
+    let job = site.ended(&all).await;
+    assert_eq!(
+        job["readback"],
+        json!({
+            "imported_nodes": ["Hero"], "imported_count": 1, "warnings": [],
+            "imported_animations": ["Walking", "Running"],
+            "imported_animation_count": 2, "expected_animation_count": 2
+        })
+    );
+    let partial = site.blender(2, "Partial").await;
+    let job = site.ended(&partial).await;
+    assert_eq!(job["status"], "ok", "{job}");
+    assert_eq!(job["readback"]["warnings"][0]["code"], "missing_animations");
+    assert_eq!(job["readback"]["imported_animation_count"], 1);
+    assert_eq!(job["readback"]["expected_animation_count"], 2);
+
+    let (_, accepted) = site
+        .import(&json!({"dcc_type": "maya", "ticket": ticket(3)}))
+        .await;
+    let job = site.ended(accepted["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["code"], "multiple_animations_not_supported", "{job}");
+    assert_eq!(job["retryable"], false);
+    assert_eq!(job["legacy_fallback"], false);
+    assert_eq!(
+        job["command"],
+        "meshy-dcc install --dcc-type maya --execute"
+    );
+    assert!(!job.to_string().contains("Walking"), "{job}");
 }
 
 /// Every field a job may carry, in the stage or ending it belongs to, and
