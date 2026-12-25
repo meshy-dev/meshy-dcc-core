@@ -138,6 +138,10 @@ confirmation, use the existing CLI `stop-instance --operation-id <original>
 --discard-unsaved` workflow. Merely allowing a connection is not discard
 consent. Ordinary MCP stop preserves the adapter's unsaved-work refusal.
 
+A `start` whose host runs but never registered ends as `failed`. Its `operation`
+and `wait` results then carry a live `recovery` object; see
+[a host that never registered](instance-lifecycle.md#a-host-that-never-registered).
+
 ## Project creation and reuse
 
 Use ordinary authorized file/code operations to inspect and create native

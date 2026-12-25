@@ -187,6 +187,14 @@ fn view(operation: &LifecycleOperation, registry: &Path) -> Value {
     if let Some(error) = &managed.error {
         output["error"] = json!(error);
     }
+    // Observed now, unlike the report in `result`: the host may have
+    // registered or exited since the start gave up on it.
+    if managed.action == "start"
+        && !matches!(state, "accepted" | "running")
+        && let Some(recovery) = instance_launch::launch_recovery(registry, operation)
+    {
+        output["recovery"] = recovery;
+    }
     output
 }
 

@@ -5,7 +5,10 @@
 //! same parse, same wire shape, no new keys. Rows written **with** it must
 //! survive `services.json`.
 
-use super::{ServiceRole, known_start_time, running_process_started_at, system_time_to_unix_secs};
+use super::{
+    ProcessVariable, ServiceRole, known_start_time, observe_running_process, process_variable,
+    running_process_started_at, system_time_to_unix_secs,
+};
 use crate::discovery::file_registry::FileRegistry;
 use crate::discovery::types::{ServiceEntry, ServiceKey};
 use std::time::{Duration, SystemTime};
@@ -480,4 +483,32 @@ fn an_unreaped_child_has_no_start_time() {
     }
     assert_eq!(running_process_started_at(pid), None);
     child.wait().unwrap();
+}
+
+#[test]
+fn a_running_process_is_observed_with_its_executable_and_start_time() {
+    let observed = observe_running_process(std::process::id(), "MESHY_DCC_TEST_UNSET").unwrap();
+    assert_eq!(
+        observed.started_at,
+        running_process_started_at(std::process::id())
+    );
+    assert_eq!(
+        observed.executable.unwrap().canonicalize().unwrap(),
+        std::env::current_exe().unwrap().canonicalize().unwrap()
+    );
+    assert_eq!(observed.variable, ProcessVariable::Missing);
+}
+
+#[test]
+fn an_environment_that_cannot_be_read_is_not_one_without_the_variable() {
+    let environment = ["OTHER=1", "MARKER=a=b"].map(std::ffi::OsString::from);
+    assert_eq!(
+        process_variable(&environment, "MARKER"),
+        ProcessVariable::Value("a=b".into())
+    );
+    assert_eq!(
+        process_variable(&environment, "MARK"),
+        ProcessVariable::Missing
+    );
+    assert_eq!(process_variable(&[], "MARKER"), ProcessVariable::Unreadable);
 }

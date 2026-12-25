@@ -913,49 +913,78 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             operation_id,
             discard_unsaved,
         } => {
-            // A stop scoped to a lifecycle operation may only touch the
-            // instance that operation launched and owns. Any supplied
-            // --operation-id must resolve to a locally owned operation before
-            // it constrains the stop: the local path re-checks ownership in
-            // stop_instance_local, but the remote path would otherwise forward
-            // a caller-supplied operation id that nothing has validated.
-            // Resolving first also means the routing pair comes from the
-            // operation record rather than straight from the caller, so
-            // supplying both --dcc-type and --instance-id can no longer
-            // short-circuit the ownership check.
-            let owned_operation = crate::application::instance_launch::resolve_owned_operation(
-                &gateway_ensure::default_registry_dir()?,
-                dcc_type.as_deref(),
-                instance_id.as_deref(),
-                operation_id.as_deref(),
-            )?;
-            let (resolved_dcc_type, resolved_instance_id) = match owned_operation {
-                Some(operation) => {
-                    let instance_id = operation.instance_id.clone().ok_or_else(|| {
+            let registry_dir = gateway_ensure::default_registry_dir()?;
+            // A launch that never registered has no instance to route to or
+            // to check an expected owner on; its record and process decide.
+            let unregistered = match operation_id.as_deref() {
+                Some(operation_id)
+                    if instance_id.is_none()
+                        && expected_owner.is_none()
+                        && expected_session.is_none() =>
+                {
+                    Box::pin(
+                        crate::application::instance_launch::stop_unregistered_launch(
+                            &registry_dir,
+                            operation_id,
+                            dcc_type.as_deref(),
+                            discard_unsaved,
+                        ),
+                    )
+                    .await?
+                }
+                _ => None,
+            };
+            if let Some(result) = unregistered {
+                failed = result.get("ok").and_then(Value::as_bool) != Some(true);
+                if failed {
+                    exit_code = ExitCode::Unavailable;
+                }
+                result
+            } else {
+                // A stop scoped to a lifecycle operation may only touch the
+                // instance that operation launched and owns. Any supplied
+                // --operation-id must resolve to a locally owned operation before
+                // it constrains the stop: the local path re-checks ownership in
+                // stop_instance_local, but the remote path would otherwise forward
+                // a caller-supplied operation id that nothing has validated.
+                // Resolving first also means the routing pair comes from the
+                // operation record rather than straight from the caller, so
+                // supplying both --dcc-type and --instance-id can no longer
+                // short-circuit the ownership check.
+                let owned_operation = crate::application::instance_launch::resolve_owned_operation(
+                    &registry_dir,
+                    dcc_type.as_deref(),
+                    instance_id.as_deref(),
+                    operation_id.as_deref(),
+                )?;
+                let (resolved_dcc_type, resolved_instance_id) = match owned_operation {
+                    Some(operation) => {
+                        let instance_id = operation.instance_id.clone().ok_or_else(|| {
                         anyhow!(
                             "--operation-id resolves to an operation without a registered instance"
                         )
                     })?;
-                    (operation.dcc_type.clone(), instance_id)
-                }
-                None => match (dcc_type.as_deref(), instance_id.as_deref()) {
-                    (Some(dcc_type), Some(instance_id)) => {
-                        (dcc_type.to_string(), instance_id.to_string())
+                        (operation.dcc_type.clone(), instance_id)
                     }
-                    _ => anyhow::bail!(
-                        "stop-instance requires both --dcc-type and --instance-id, or an --operation-id that owns a registered instance"
-                    ),
-                },
-            };
-            let request = StopInstanceRequest {
-                dcc_type: resolved_dcc_type,
-                instance_id: resolved_instance_id,
-                expected_owner,
-                expected_session,
-                operation_id,
-                discard_unsaved,
-            };
-            Box::pin(control.stop_instance(request)).await?
+                    None => match (dcc_type.as_deref(), instance_id.as_deref()) {
+                        (Some(dcc_type), Some(instance_id)) => {
+                            (dcc_type.to_string(), instance_id.to_string())
+                        }
+                        _ => anyhow::bail!(
+                            "stop-instance requires both --dcc-type and --instance-id, or an --operation-id that owns a registered instance"
+                        ),
+                    },
+                };
+                let request = StopInstanceRequest {
+                    dcc_type: resolved_dcc_type,
+                    instance_id: resolved_instance_id,
+                    expected_owner,
+                    expected_session,
+                    operation_id,
+                    discard_unsaved,
+                };
+                Box::pin(control.stop_instance(request)).await?
+            }
         }
         Command::StartInstance {
             dcc_type,

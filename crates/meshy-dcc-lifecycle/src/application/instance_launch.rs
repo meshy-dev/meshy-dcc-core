@@ -40,11 +40,13 @@ use crate::domain::start_instance::{
 mod host_start;
 mod ownership;
 pub mod plan;
+mod recovery;
 mod store;
 
 pub use host_start::{StartHostRequest, can_start_host, start_host};
 pub use ownership::project_list_launch_ownership;
 pub use plan::{PlanResolution, missing_project_marker};
+pub use recovery::{launch_recovery, stop_unregistered_launch};
 pub use store::LifecycleStore;
 use store::binding_key;
 
@@ -113,6 +115,21 @@ pub async fn project_lock(
     dcc_type: &str,
     project: &Path,
 ) -> anyhow::Result<std::fs::File> {
+    let path = project_lock_path(registry_dir, dcc_type, project)?;
+    tokio::task::spawn_blocking(move || {
+        let file = open_lock_file(&path)?;
+        file.lock()?;
+        Ok::<_, std::io::Error>(file)
+    })
+    .await?
+    .map_err(Into::into)
+}
+
+fn project_lock_path(
+    registry_dir: &Path,
+    dcc_type: &str,
+    project: &Path,
+) -> anyhow::Result<PathBuf> {
     use sha2::{Digest, Sha256};
     // Same DCC type, however it is spelled, must share one lock.
     let key = format!(
@@ -120,26 +137,25 @@ pub async fn project_lock(
         dcc_type.trim().to_ascii_lowercase(),
         project.canonicalize()?.display()
     );
-    let path = registry_dir.join("start-instance/locks").join(format!(
+    Ok(registry_dir.join("start-instance/locks").join(format!(
         "{}.lock",
         Sha256::digest(key.as_bytes())
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
-    ));
-    tokio::task::spawn_blocking(move || {
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(path)?;
-        file.lock()?;
-        Ok::<_, std::io::Error>(file)
-    })
-    .await?
-    .map_err(Into::into)
+    )))
+}
+
+fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
 }
 
 async fn run_start_instance(
@@ -315,6 +331,8 @@ async fn run_start_instance(
                     "launch_plan": plan.summary(),
                 }),
             );
+            value["recovery"] =
+                recovery::recovery_value(&request.registry_dir, &pending, &request.invocation);
             value["converged_on_operation_id"] = Value::String(pending.operation_id);
             return Ok(value);
         }
@@ -418,6 +436,11 @@ async fn run_start_instance(
                 value["pid"] = Value::from(pid);
                 value["launched"] = Value::Bool(true);
                 value["owned"] = Value::Bool(true);
+                value["recovery"] = recovery::recovery_value(
+                    &request.registry_dir,
+                    &operation,
+                    &request.invocation,
+                );
                 return Ok(value);
             };
             (entry, false, registration.attempts, None, true)
@@ -519,6 +542,8 @@ pub fn resolve_owned_operation(
             "operation '{operation_id}' did not launch its own process; refusing to stop an instance it does not own"
         );
     }
+    // The host may have registered after its launch stopped waiting for it.
+    recovery::claim_registered_launch(registry_dir, &store, &mut operation)?;
     // A stop may only target an instance the operation actually registered. An
     // owned operation is persisted before registration assigns an instance id,
     // so an absent or blank id means there is nothing to stop; degrade here and
@@ -526,7 +551,7 @@ pub fn resolve_owned_operation(
     match operation.instance_id.as_deref().map(str::trim) {
         Some(id) if !id.is_empty() => {}
         _ => anyhow::bail!(
-            "operation '{operation_id}' has not registered an instance yet; refusing to stop an unknown instance"
+            "operation '{operation_id}' has not registered an instance yet; refusing to stop an unknown instance. Nothing was stopped; read the launch operation's `recovery` for its state and what can be done"
         ),
     }
     follow_reregistered_instance(registry_dir, &store, &mut operation)?;

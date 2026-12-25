@@ -192,6 +192,12 @@ that cannot tell whether work is unsaved, such as Blender, refuses with
 2. Ask the user whether the rest may be lost.
 3. Add `--discard-unsaved` only after they agree.
 
+If `start-instance` timed out before the host registered, its report has `recovery`:
+follow `next_steps`, and ask the user before a step with `requires_consent: true`.
+`stop-instance --operation-id` refuses there with `unsaved_state_unknown` too. Core cannot
+save or see work in that host, so ask the user to save it in the app first. For
+`launch_ownership_unverified`, only the user can close the app.
+
 If a host needs to close and you cannot stop it this way, ask the user to save and close
 it.
 

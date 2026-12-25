@@ -3,6 +3,19 @@
 Meshy DCC Core release notes. Crates, the Python wheel and the product share
 one version line.
 
+## Unreleased
+
+### Fixed
+
+- An app that was started for a project but whose connector never registered
+  can be recovered. `start-instance` and the MCP `lifecycle` operation report
+  a `recovery` state with next steps, and `meshy-dcc stop-instance
+  --operation-id <id> --discard-unsaved` closes that exact app once you agree
+  to lose unsaved work. Meshy DCC never closes a process it cannot prove it
+  started.
+- `meshy-dcc stop-instance --operation-id` works for an app that registered
+  after `start-instance` had timed out.
+
 ## 0.4.2 (2026-12-25)
 
 ### Added
