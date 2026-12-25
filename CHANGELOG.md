@@ -10,6 +10,11 @@ one version line.
 - The Windows installer starts installing when opened, without a welcome
   page. When done it sends you back to the web page to continue sending, and
   no longer opens the management page unless you tick "Open Meshy DCC".
+- The Windows installer shows the Meshy DCC logo and uses the Windows system
+  font, also in Chinese.
+- Sending a model to an app that is not running asks for your Meshy account
+  first when none is connected or it has to be connected again. The app
+  starts by itself once you have connected, and stays closed if you cancel.
 
 ## 0.4.2 (2026-12-25)
 

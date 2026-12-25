@@ -687,7 +687,27 @@ async fn a_job_carries_the_contracts_fields() {
     assert_eq!(job["account_issue"], "account_not_linked");
     site.cancel(&waiting).await;
 
-    for job_id in [&ok, &preparing, &no_format, &refused, &failed, &waiting] {
+    // Also before the host it would start is started.
+    let (status, accepted) = site
+        .import(&json!({
+            "request_id": "req-unstarted", "dcc_type": "testhost",
+            "ticket": ticket(7), "auto_launch_confirmed": true
+        }))
+        .await;
+    assert_eq!(status, 202, "{accepted}");
+    assert_eq!(accepted["stage"], "launching_host");
+    let unstarted = accepted["job_id"].as_str().unwrap().to_string();
+    let job = site.in_stage(&unstarted, "awaiting_account").await;
+    assert_eq!(job["account_issue"], "account_not_linked");
+    assert!(job.get("instance_id").is_none(), "{job}");
+    let (status, job) = site.cancel(&unstarted).await;
+    assert_eq!(status, 200, "{job}");
+    assert_eq!(job["code"], "cancelled");
+    assert_eq!(job["stage"], "awaiting_account");
+
+    for job_id in [
+        &ok, &preparing, &no_format, &refused, &failed, &waiting, &unstarted,
+    ] {
         let job = site.job(job_id).await;
         for key in keys(&job) {
             assert!(JOB_KEYS.contains(&key), "{key} in {job}");
