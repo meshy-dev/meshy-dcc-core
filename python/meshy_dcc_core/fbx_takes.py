@@ -352,7 +352,7 @@ class _Source:
                 raise FbxParseError("malformed", node.start)
             return start
 
-        for _ in range(node.count):
+        for _ in range(node.prop_count):
             kind = chr(data[take(1)])
             if kind in _SCALARS:
                 form = _SCALARS[kind]
@@ -370,7 +370,7 @@ class _Source:
 
     def object_id(self, node: _Node) -> int:
         # Only the ID: another object may hold large properties.
-        if node.count and node.children - node.props >= 9:
+        if node.prop_count and node.children - node.props >= 9:
             data = self._read(node.props, 9)
             if data[:1] == b"L":
                 return struct.unpack_from("<q", data, 1)[0]
@@ -577,7 +577,7 @@ class _Copy:
 
     def _changed(self, node: _Node, write: Callable[[_Node], None]) -> None:
         """Write ``node`` with the children that ``write`` writes."""
-        start = self._begin(node.name, node.count)
+        start = self._begin(node.name, node.prop_count)
         self._raw(node.props, node.children)
         length = self._out.tell() - start[1]
         for child in self._source.children(node):
