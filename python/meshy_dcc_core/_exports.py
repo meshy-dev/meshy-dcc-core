@@ -716,6 +716,7 @@ _ALL_LAZY: dict[str, str] = {
     "ImportWarningCode": "meshy_dcc_core.asset_import",
     "MaterialMode": "meshy_dcc_core.asset_import",
     "PlacementHint": "meshy_dcc_core.asset_import",
+    "check_imported_animations": "meshy_dcc_core.asset_import",
     # Content-addressed cross-DCC asset synchronization
     "AssetSyncConflictError": "meshy_dcc_core.asset_sync",
     "AssetSyncRevision": "meshy_dcc_core.asset_sync",

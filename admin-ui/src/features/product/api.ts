@@ -473,6 +473,9 @@ export type ImportJobStatus = {
     imported_nodes: string[];
     imported_count: number;
     warnings: Array<{ code: string; message: string }>;
+    /** Of the animations the file holds; each left out when the connector did not count it. */
+    imported_animation_count?: number;
+    expected_animation_count?: number;
   };
   instance_id?: string;
   /** Why the job waits for a Meshy account, while its stage is `awaiting_account`. */

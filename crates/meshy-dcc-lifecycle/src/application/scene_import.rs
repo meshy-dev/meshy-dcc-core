@@ -13,11 +13,12 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use meshy_dcc_catalog::CatalogEntry;
+use meshy_dcc_models::import_params::PrivateValue;
 use serde_json::{Value, json};
 
 use crate::application::instance_launch::plan::normalized_dcc_key;
 
-/// Most node names a read-back lists.
+/// Most node names, and most animation names, a read-back lists.
 const MAX_READBACK_NODES: usize = 100;
 
 /// Policies a `needs_action` may offer besides `cancel`.
@@ -361,7 +362,7 @@ pub fn node_name(name: &str, home: Option<&Path>) -> String {
 #[derive(Debug, Clone)]
 pub enum ImportOutcome {
     Ok {
-        readback: Value,
+        readback: PrivateValue,
         message: Option<String>,
     },
     NeedsAction {
@@ -433,12 +434,14 @@ pub fn parse_import_result(raw: &Value, supports_project_options: bool) -> Impor
             .get("message")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let mut readback = json!({
+            "imported_nodes": listed,
+            "imported_count": nodes.len(),
+            "warnings": warnings,
+        });
+        read_animations(result, home.as_deref(), &mut readback);
         return ImportOutcome::Ok {
-            readback: json!({
-                "imported_nodes": listed,
-                "imported_count": nodes.len(),
-                "warnings": warnings,
-            }),
+            readback: readback.into(),
             message,
         };
     }
@@ -463,6 +466,27 @@ pub fn parse_import_result(raw: &Value, supports_project_options: bool) -> Impor
             "the connector reported that the import failed"
         });
     ImportOutcome::error("import_failed", message)
+}
+
+/// Copy what the connector's `extra` says of the imported animations into
+/// `readback`; what it does not say is left out.
+fn read_animations(result: &Value, home: Option<&Path>, readback: &mut Value) {
+    let Some(extra) = result.get("extra") else {
+        return;
+    };
+    if let Some(names) = extra.get("imported_animations").and_then(Value::as_array) {
+        readback["imported_animations"] = names
+            .iter()
+            .filter_map(Value::as_str)
+            .take(MAX_READBACK_NODES)
+            .map(|name| node_name(name, home))
+            .collect();
+    }
+    for key in ["imported_animation_count", "expected_animation_count"] {
+        if let Some(count) = extra.get(key).and_then(Value::as_u64) {
+            readback[key] = count.into();
+        }
+    }
 }
 
 /// Why a connector did not import, in its own terms.
