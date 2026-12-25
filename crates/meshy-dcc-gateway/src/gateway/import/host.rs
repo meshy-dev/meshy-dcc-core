@@ -11,7 +11,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use meshy_dcc_transport::discovery::types::{ServiceEntry, instance_status_from_entry};
+use meshy_dcc_transport::discovery::types::{
+    ServiceEntry, ServiceStatus, instance_status_from_entry,
+};
 
 use meshy_dcc_gateway_core::policy::GatewayPolicyOperation;
 
@@ -84,6 +86,12 @@ pub struct IndexedTool {
 pub trait ImportHost: Send + Sync {
     /// Instances currently connected to the gateway.
     async fn live_instances(&self) -> Vec<ServiceEntry>;
+
+    /// Instances that registered but cannot take calls yet: their hosts are
+    /// still starting. They are not among the live ones.
+    async fn booting_instances(&self) -> Vec<ServiceEntry> {
+        Vec::new()
+    }
 
     /// Status label (`available`, `busy`, ...) of a live instance.
     fn instance_status(&self, entry: &ServiceEntry) -> String;
@@ -208,6 +216,14 @@ impl GatewayImportHost {
 impl ImportHost for GatewayImportHost {
     async fn live_instances(&self) -> Vec<ServiceEntry> {
         self.gateway.live_instances_async().await
+    }
+
+    async fn booting_instances(&self) -> Vec<ServiceEntry> {
+        let mut entries = self.gateway.all_instances_async().await;
+        entries.retain(|entry| {
+            entry.status == ServiceStatus::Booting && !entry.is_stale(self.gateway.stale_timeout)
+        });
+        entries
     }
 
     fn instance_status(&self, entry: &ServiceEntry) -> String {
