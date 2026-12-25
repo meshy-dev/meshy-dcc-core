@@ -56,6 +56,16 @@ mod tests {
         assert!(find(&mac, "3dsmax").is_none());
         let windows = commands_of(&hosts("windows-x86_64"));
         assert!(find(&windows, "3dsmax").is_some());
+        for commands in [&mac, &windows] {
+            for dcc in ["roblox", "zbrush"] {
+                let connector = find(commands, dcc).unwrap();
+                assert!(!connector.per_project, "{dcc}");
+                assert_eq!(
+                    connector.install_command,
+                    format!("meshy-dcc install --dcc-type {dcc} --execute")
+                );
+            }
+        }
         assert!(commands_of(&hosts("linux-x86_64")).is_empty());
     }
 

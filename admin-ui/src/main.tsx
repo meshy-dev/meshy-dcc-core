@@ -18,6 +18,7 @@ import './styles/skills.css';
 import './styles/responsive.css';
 // User-facing pages and the Meshy palette; after responsive.css so it wins.
 import './styles/product.css';
+import './styles/connectors.css';
 
 // Apply the persisted color scheme before the first paint to avoid a flash.
 applyTheme(resolveTheme(readThemeMode()));

@@ -10,10 +10,15 @@ meshy-dcc install --dcc-type blender --execute --json
 meshy-dcc install --dcc-type unity --project /absolute/project --execute --json
 ```
 
-Unity, Godot, Unreal, OpenSCAD, Material Maker, FreeCAD, Roblox Studio, ZBrush and OpenUSD
-install into each project (`--project`); see their references. Blender, Maya, Houdini,
-Substance 3D Painter, TouchDesigner and SketchUp install once per computer, 3ds Max once per
-Windows user and 3ds Max version, with the app closed.
+Unity, Godot, Unreal, OpenSCAD, Material Maker, FreeCAD and OpenUSD install into each
+project (`--project`); see their references. Blender, Maya, Houdini, Substance 3D Painter,
+TouchDesigner and SketchUp install once per computer, 3ds Max once per Windows user and
+3ds Max version, with the app closed.
+
+Roblox Studio and ZBrush install once per computer, without `--project`, from Meshy DCC
+Core 0.4.2 (`meshy-dcc --version`). On an earlier Core, or if `install` asks for
+`--project`, pass the project folder. If it says the connector requires a newer
+`meshy-dcc-core`, `--project` does not help: update Core.
 
 `meshy-dcc dcc-types --json` marks a connector `"experimental": true` when it was built
 and tested without the host itself. Tell the user that before installing it, and read
@@ -22,8 +27,8 @@ back every change you make with it.
 - `required_core_version` on a `dcc-types` entry or in an install's `error`: Meshy DCC Core is
   too old for this connector. Offer to update it first, then install. `next_steps` of the failed install has
   the command: `meshy-dcc update apply`, or npm's when Meshy DCC Core came from npm.
-- Any other connector whose `dcc-types` entry has `catalog_install_available: false` is registered but
-  not published yet. Tell the user it cannot be installed yet instead of trying.
+- Any other connector whose `dcc-types` entry has `catalog_install_available: false` is not
+  published yet, or not for this system. Tell the user it cannot be installed now instead of trying.
 - `status` `ok` or `partial` is a normal install: the host registers when it starts.
 - `error.code` `DCC_PATH_REQUIRED`: the host was not found in its usual places, or more
   than one copy was. `error.message` lists any copies found. Ask the user which app to
@@ -44,9 +49,9 @@ There is no uninstall command. With the user's go-ahead and the host closed:
 | OpenSCAD | The project's `.meshy-dcc` folder |
 | Material Maker | The material folder's `.meshy-dcc` folder |
 | FreeCAD | The project's `.meshy-dcc` folder |
-| ZBrush | The project's `.meshy-dcc` folder |
+| ZBrush | Once per computer: run `<package>/bin/meshy-dcc-zbrush uninstall-global --dcc-path <ZBrush> --yes --json` (Windows: `.cmd`), which removes its launch plan. A project install: the project's `.meshy-dcc` folder |
 | OpenUSD | The project's `.meshy-dcc` folder |
-| Roblox Studio | Run `<package>/python/bin/python3.11 -I -m meshy_dcc_roblox uninstall --plugin` (Windows: `<package>\python\python.exe`), which removes `MeshyDcc.lua` from Studio's Plugins folder; then the project's `.meshy-dcc` folder |
+| Roblox Studio | `<roblox-cli>` is `<package>/python/bin/python3.11 -I -m meshy_dcc_roblox` (Windows: `<package>\python\python.exe -I -m meshy_dcc_roblox`). Once per computer: `<roblox-cli> uninstall --global` removes the launch plan and `MeshyDcc.lua` from Studio's Plugins folder. A project install: the project's `.meshy-dcc` folder; `<roblox-cli> uninstall --plugin` also removes `MeshyDcc.lua`, so run it only when nothing else uses the plugin |
 | Maya | Run `<package>/bin/meshy-dcc-maya uninstall --json` (Windows: `.cmd`), which removes the `meshy_dcc_maya.mod` it wrote |
 | Houdini | Run `<package>/bin/meshy-dcc-houdini uninstall --dcc-path <houdini executable> --json` (Windows: `.cmd`) |
 | Substance 3D Painter | Run `<package>/bin/meshy-dcc-substance3d-painter uninstall --yes --json` (Windows: `.cmd`) |
@@ -68,8 +73,9 @@ Blender, Maya, 3ds Max, Houdini, Substance 3D Painter and SketchUp also have a l
 plan, which Meshy DCC Core uses to start the app: delete `blender.json`, `maya.json`,
 `3dsmax.json`, `houdini.json`, `substance3d_painter.json` or `sketchup.json` from
 `~/.meshy-dcc/registry/launch-plans` (`launch-plans` in `MESHY_DCC_REGISTRY_DIR` when that
-is set, otherwise `registry/launch-plans` in `MESHY_DCC_DATA_DIR` when that is set). The
-other connectors have none.
+is set, otherwise `registry/launch-plans` in `MESHY_DCC_DATA_DIR` when that is set).
+Installed once per computer, ZBrush and Roblox Studio have one too, which their uninstall
+commands above remove. The other connectors have none.
 
 Delete only the paths listed here, and list them to the user first.
 

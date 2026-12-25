@@ -26,6 +26,7 @@ import {
 } from './api';
 import { dccName } from './catalog';
 import { importStageLabel } from './model';
+import { ConflictPolicySelect, Select, type ConflictPolicy } from './Select';
 import { DccLogo, Tag, type T } from './ui';
 
 type ImportPhase =
@@ -100,7 +101,7 @@ function PendingImportCard(props: {
   );
 
   const [selectedInstance, setSelectedInstance] = useState('');
-  const [conflictPolicy, setConflictPolicy] = useState('ask');
+  const [conflictPolicy, setConflictPolicy] = useState<ConflictPolicy>('ask');
   const [autoLaunch, setAutoLaunch] = useState(false);
   // A job the link's current attempt started before the page loaded keeps
   // the card busy until the card follows it (below).
@@ -487,7 +488,7 @@ function PendingImportCard(props: {
           <div className="pd-pending-actions">
             <button
               type="button"
-              className="pd-btn sm primary"
+              className="pd-btn sm secondary"
               disabled={(busy && !waiting) || loginMutation.isPending}
               onClick={() => void connectAccount()}
             >
@@ -534,24 +535,25 @@ function PendingImportCard(props: {
         {matchingInstances.length > 1 ? (
           <label className="pd-pending-field">
             <span className="pd-note">{t('product.pendingImport.instanceLabel')}</span>
-            <select
-              className="pd-select"
+            <Select
+              label={t('product.pendingImport.instanceLabel')}
               value={selectedInstance}
               disabled={locked}
-              onChange={(e) => setSelectedInstance(e.target.value)}
-            >
-              <option value="">{t('product.pendingImport.selectInstance')}</option>
-              {matchingInstances.map((inst) => (
-                <option key={inst.instance_id} value={inst.instance_id} disabled={!inst.import_supported}>
-                  {inst.display_name} ({inst.instance_short})
-                  {inst.import_supported ? '' : ` (${t('product.library.targetCannotImport')})`}
-                </option>
-              ))}
-            </select>
+              onChange={setSelectedInstance}
+              options={[
+                { value: '', label: t('product.pendingImport.selectInstance') },
+                ...matchingInstances.map((inst) => ({
+                  value: inst.instance_id,
+                  label: `${inst.display_name} (${inst.instance_short})${
+                    inst.import_supported ? '' : ` (${t('product.library.targetCannotImport')})`}`,
+                  disabled: !inst.import_supported,
+                })),
+              ]}
+            />
           </label>
         ) : matchingInstances.length === 1 ? (
           <div className="pd-pending-meta">
-            <Tag tone={matchingInstances[0].import_supported ? 'ok' : 'warn'} dot>
+            <Tag tone={matchingInstances[0].import_supported ? 'ok' : 'warn'}>
               {matchingInstances[0].display_name} ({matchingInstances[0].instance_short})
               {matchingInstances[0].import_supported ? '' : ` (${t('product.library.targetCannotImport')})`}
             </Tag>
@@ -584,16 +586,7 @@ function PendingImportCard(props: {
         {showConflictPolicy ? (
           <label className="pd-pending-field">
             <span className="pd-note">{t('product.pendingImport.conflictPolicyLabel')}</span>
-            <select
-              className="pd-select"
-              value={conflictPolicy}
-              disabled={locked}
-              onChange={(e) => setConflictPolicy(e.target.value)}
-            >
-              <option value="ask">{t('product.pendingImport.policy.ask')}</option>
-              <option value="close_and_new">{t('product.pendingImport.policy.closeAndNew')}</option>
-              <option value="import_resource">{t('product.pendingImport.policy.importResource')}</option>
-            </select>
+            <ConflictPolicySelect value={conflictPolicy} disabled={locked} onChange={setConflictPolicy} t={t} />
           </label>
         ) : null}
       </div>
@@ -606,7 +599,7 @@ function PendingImportCard(props: {
               <button
                 key={cand.instance_id}
                 type="button"
-                className="pd-btn sm primary"
+                className="pd-btn sm secondary"
                 disabled={busy}
                 onClick={() => {
                   setSelectedInstance(cand.instance_id);
@@ -626,7 +619,7 @@ function PendingImportCard(props: {
           <div className="pd-pending-actions">
             <button
               type="button"
-              className="pd-btn sm primary"
+              className="pd-btn sm secondary"
               disabled={busy}
               onClick={() => {
                 setAutoLaunch(true);
@@ -646,7 +639,7 @@ function PendingImportCard(props: {
             {phase.policies.includes('close_and_new') ? (
               <button
                 type="button"
-                className="pd-btn sm primary"
+                className="pd-btn sm secondary"
                 disabled={busy}
                 onClick={() => void resolvePainterConflict('close_and_new')}
               >
@@ -708,7 +701,7 @@ function PendingImportCard(props: {
         )}
         <button
           type="button"
-          className="pd-btn primary"
+          className="pd-btn secondary"
           disabled={locked || uncertain || blocked || (matchingInstances.length > 1 && !selectedInstance)}
           onClick={() => void runImport()}
         >

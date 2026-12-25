@@ -126,15 +126,14 @@ impl super::InstallService {
         requested_path: Option<&Path>,
     ) -> Result<ResolvedCatalog, super::InstallError> {
         let mut catalog = self.load_catalog_for_any_platform(requested_path)?;
-        let platform =
-            meshy_dcc_updater::meshy_release::current_platform().unwrap_or("unsupported");
+        let platform = current_platform();
         for entry in &mut catalog.entries {
             select_platform(entry, platform);
         }
         Ok(catalog)
     }
 
-    fn load_catalog_for_any_platform(
+    pub(super) fn load_catalog_for_any_platform(
         &self,
         requested_path: Option<&Path>,
     ) -> Result<ResolvedCatalog, super::InstallError> {
@@ -199,10 +198,14 @@ fn check_entries(entries: &[CatalogEntry], loopback_http: bool) -> Result<(), St
     .map_err(|error| error.to_string())
 }
 
+pub(super) fn current_platform() -> &'static str {
+    meshy_dcc_updater::meshy_release::current_platform().unwrap_or("unsupported")
+}
+
 /// Use `platform`'s build of an entry; an entry without one for this
 /// platform becomes `not_available` with the reason (an entry that is already
 /// unavailable keeps its own reason).
-fn select_platform(entry: &mut CatalogEntry, platform: &str) {
+pub(super) fn select_platform(entry: &mut CatalogEntry, platform: &str) {
     let Some(install) = entry.install.as_mut() else {
         return;
     };

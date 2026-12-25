@@ -9,7 +9,15 @@ use serde_json::{Map, Value, json};
 
 use crate::CloudError;
 use crate::oauth::{AuthManager, redirect_refused};
-use crate::token_store::CredentialSource;
+use crate::token_store::{CredentialSource, ResolvedCredential};
+
+/// The values Hosted MCP `list_tasks` takes as `filter`. They group models;
+/// pictures take only `all`, and there is no text search.
+const ASSET_FILTERS: [&str; 4] = ["all", "untextured", "textured", "animation"];
+
+/// The [`CloudError::McpRpc`] code of a tool that answered with an error, as
+/// against a JSON-RPC error of the server.
+pub const TOOL_ERROR_CODE: i64 = -32001;
 
 /// Result of Hosted MCP `download_model`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,6 +35,7 @@ pub struct DownloadModelResult {
 pub struct HostedMcpClient {
     auth: Arc<AuthManager>,
     mcp_url: String,
+    session: Option<String>,
 }
 
 impl HostedMcpClient {
@@ -34,7 +43,7 @@ impl HostedMcpClient {
     #[must_use]
     pub fn new(auth: Arc<AuthManager>) -> Self {
         let mcp_url = auth.profile().mcp_resource.clone();
-        Self { auth, mcp_url }
+        Self::with_url(auth, mcp_url)
     }
 
     /// Construct a Hosted MCP client targeting an explicit MCP URL.
@@ -43,6 +52,24 @@ impl HostedMcpClient {
         Self {
             auth,
             mcp_url: mcp_url.into(),
+            session: None,
+        }
+    }
+
+    /// Make calls only as the sign-in or API key `session` names
+    /// ([`AuthStatus::session`](crate::AuthStatus::session)): once another one
+    /// took its place, they fail with [`CloudError::AccountChanged`] before
+    /// anything is sent. `None` calls as whoever is signed in.
+    #[must_use]
+    pub fn for_session(mut self, session: Option<String>) -> Self {
+        self.session = session;
+        self
+    }
+
+    fn check_session(&self, credential: &ResolvedCredential) -> Result<(), CloudError> {
+        match &self.session {
+            Some(session) if *session != credential.session => Err(CloudError::AccountChanged),
+            _ => Ok(()),
         }
     }
 
@@ -52,6 +79,8 @@ impl HostedMcpClient {
     }
 
     /// List tasks on the user's Meshy account via Hosted MCP `list_tasks`.
+    /// A `filter` the tool would refuse fails here with
+    /// [`CloudError::InvalidAssetFilter`], before any request.
     pub async fn list_tasks(
         &self,
         kind: Option<&str>,
@@ -64,6 +93,17 @@ impl HostedMcpClient {
             args.insert("kind".to_string(), Value::String(kind.to_string()));
         }
         if let Some(filter) = filter.filter(|v| !v.trim().is_empty()) {
+            if !ASSET_FILTERS.contains(&filter) {
+                return Err(CloudError::InvalidAssetFilter(format!(
+                    "unknown filter '{filter}'; use one of: {}",
+                    ASSET_FILTERS.join(", ")
+                )));
+            }
+            if kind == Some("images") && filter != "all" {
+                return Err(CloudError::InvalidAssetFilter(format!(
+                    "only models can be filtered by '{filter}', not images"
+                )));
+            }
             args.insert("filter".to_string(), Value::String(filter.to_string()));
         }
         if let Some(page) = page {
@@ -126,6 +166,7 @@ impl HostedMcpClient {
     /// credentials) and retries the request once.
     pub async fn call_tool(&self, tool_name: &str, arguments: Value) -> Result<Value, CloudError> {
         let mut credential = self.auth.resolve_bearer_token().await?;
+        self.check_session(&credential)?;
         let mut retried_after_401 = false;
 
         loop {
@@ -173,9 +214,8 @@ impl HostedMcpClient {
                     .auth
                     .refresh_single_flight(credential.generation, Some(&credential.bearer_token))
                     .await?;
-                credential.bearer_token = refreshed.access_token;
-                credential.generation = refreshed.generation;
-                credential.expires_at = Some(refreshed.expires_at);
+                credential = ResolvedCredential::from_stored(refreshed);
+                self.check_session(&credential)?;
                 continue;
             }
 
@@ -190,6 +230,7 @@ impl HostedMcpClient {
                 });
             if !status.is_success() {
                 let text = resp.text().await.unwrap_or_default();
+                let text = crate::without_secrets(&text, [credential.bearer_token.as_str()]);
                 return Err(CloudError::HttpStatus {
                     endpoint: self.mcp_url.clone(),
                     status: status.as_u16(),
@@ -218,13 +259,19 @@ impl HostedMcpClient {
                 let message = error
                     .get("message")
                     .and_then(Value::as_str)
-                    .unwrap_or("Hosted MCP JSON-RPC error")
-                    .to_string();
+                    .unwrap_or("Hosted MCP JSON-RPC error");
+                let message = crate::without_secrets(message, [credential.bearer_token.as_str()]);
                 return Err(CloudError::McpRpc { code, message });
             }
 
             let result = rpc_resp.get("result").cloned().unwrap_or(Value::Null);
-            return unwrap_tool_result(result);
+            return unwrap_tool_result(result).map_err(|err| match err {
+                CloudError::McpRpc { code, message } => CloudError::McpRpc {
+                    code,
+                    message: crate::without_secrets(&message, [credential.bearer_token.as_str()]),
+                },
+                other => other,
+            });
         }
     }
 }
@@ -332,7 +379,7 @@ fn unwrap_tool_result(result: Value) -> Result<Value, CloudError> {
                 .unwrap_or("Hosted MCP tool returned an error")
                 .to_string();
             return Err(CloudError::McpRpc {
-                code: -32001,
+                code: TOOL_ERROR_CODE,
                 message,
             });
         }
@@ -348,7 +395,7 @@ fn unwrap_tool_result(result: Value) -> Result<Value, CloudError> {
 
         if is_error {
             return Err(CloudError::McpRpc {
-                code: -32001,
+                code: TOOL_ERROR_CODE,
                 message: first_text
                     .unwrap_or("Hosted MCP tool returned an error")
                     .to_string(),
@@ -365,7 +412,7 @@ fn unwrap_tool_result(result: Value) -> Result<Value, CloudError> {
 
     if is_error {
         return Err(CloudError::McpRpc {
-            code: -32001,
+            code: TOOL_ERROR_CODE,
             message: "Hosted MCP tool returned an error".to_string(),
         });
     }

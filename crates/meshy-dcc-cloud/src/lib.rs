@@ -31,7 +31,7 @@ pub use meshy_dcc_models::textures;
 pub mod token_store;
 
 pub use link::{LINK_TTL, LinkOutcome, LinkParams, LinkSession};
-pub use mcp::{DownloadModelResult, HostedMcpClient};
+pub use mcp::{DownloadModelResult, HostedMcpClient, TOOL_ERROR_CODE};
 pub use oauth::{
     AuthManager, CallbackParams, DevicePrompt, OAuthMetadata, PkceChallenge,
     validate_callback_query,
@@ -70,6 +70,20 @@ pub(crate) fn short_retry_after(headers: &http::HeaderMap) -> Option<std::time::
         .map(std::time::Duration::from_secs)
 }
 
+/// `text`, an answer that goes into an error, without the secrets the request
+/// carried: a server may repeat them.
+pub(crate) fn without_secrets<'a>(
+    text: &str,
+    secrets: impl IntoIterator<Item = &'a str>,
+) -> String {
+    secrets
+        .into_iter()
+        .filter(|secret| !secret.is_empty())
+        .fold(text.to_string(), |text, secret| {
+            text.replace(secret, "[REDACTED]")
+        })
+}
+
 /// Optional environment variable for API key authentication in CI/automation.
 pub const ENV_MESHY_API_KEY: &str = "MESHY_API_KEY";
 
@@ -82,6 +96,9 @@ pub enum CloudError {
     #[error("invalid URL '{url}': {reason}")]
     InvalidUrl { url: String, reason: String },
 
+    #[error("{0}")]
+    InvalidAssetFilter(String),
+
     #[error("URL host is not in the Meshy CDN allowlist: {0}")]
     DisallowedCdnUrl(String),
 
@@ -93,6 +110,9 @@ pub enum CloudError {
 
     #[error("Meshy no longer accepts this sign-in; run `meshy-dcc auth login` to sign in again")]
     ReauthRequired,
+
+    #[error("the Meshy account changed; try again")]
+    AccountChanged,
 
     #[error("OAuth callback state mismatch")]
     StateMismatch,

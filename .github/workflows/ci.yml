@@ -91,6 +91,8 @@ jobs:
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
+      - name: Verify native picker cancellation and reopening
+        run: cargo test -p meshy-dcc-ops --features path-picker --lib path_picker::windows_tests::cancelling_closes_native_picker_before_reopening -- --exact --ignored --nocapture
       - name: Test CLI, shared lifecycle, product ops, job attribution, Meshy sign-in and the Windows launcher
         run: cargo test --no-fail-fast -p meshy-dcc -p meshy-dcc-ops -p meshy-dcc-updater -p meshy-dcc-lifecycle -p meshy-dcc-http-server -p meshy-dcc-job -p meshy-dcc-cloud -p meshy-dcc-launcher -p meshy-dcc-webapp-bridge --features meshy-dcc-job/job-persist-sqlite
       - name: cargo test -p meshy-dcc-gateway --features admin,meshy-cloud

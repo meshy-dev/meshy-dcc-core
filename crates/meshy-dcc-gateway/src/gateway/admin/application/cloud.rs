@@ -33,8 +33,8 @@ use meshy_dcc_cloud::import_params::{
     is_safe_name,
 };
 use meshy_dcc_cloud::{
-    AuthStatus, CloudError, CredentialSource, HostedMcpClient, Region, dcc_type_to_consumer,
-    validate_meshy_cdn_url,
+    AuthStatus, CloudError, CredentialSource, HostedMcpClient, Region, TOOL_ERROR_CODE,
+    dcc_type_to_consumer, validate_meshy_cdn_url,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -42,7 +42,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::gateway::admin::state::AdminState;
-use crate::gateway::import::ImportService;
+use crate::gateway::import::{ImportService, scrub_message};
 pub(crate) use crate::gateway::origin_guard::from_own_page;
 pub use crate::gateway::origin_guard::own_page_only;
 
@@ -463,6 +463,7 @@ fn prune_expired(items: &mut VecDeque<PendingImportItem>, now: u64, imports: &Im
 fn build_mcp_client(
     state: &AdminState,
     region_override: Option<Region>,
+    session: Option<String>,
 ) -> Result<HostedMcpClient, Response> {
     let config = state.account.config();
     let region = region_override
@@ -484,31 +485,134 @@ fn build_mcp_client(
     })?;
     // The library shows the account `/auth/status` reports: the Meshy sign-in
     // when there is one, `MESHY_API_KEY` only without one.
-    Ok(HostedMcpClient::new(Arc::new(auth.preferring_sign_in())))
+    Ok(HostedMcpClient::new(Arc::new(auth.preferring_sign_in())).for_session(session))
 }
 
-fn map_cloud_error(err: CloudError) -> Response {
-    match err {
+/// Which library call failed: a tool error means different things.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LibraryCall {
+    List,
+    Download,
+}
+
+/// What the page is told about a failed cloud call: a code it has words for,
+/// and those words in English. Never what the server said, or where it is.
+fn cloud_failure(err: &CloudError, call: LibraryCall) -> (StatusCode, &'static str, String) {
+    const UNAVAILABLE: (StatusCode, &str, &str) = (
+        StatusCode::BAD_GATEWAY,
+        "cloud_unavailable",
+        "Meshy had a problem. Try again in a few minutes.",
+    );
+    const REFUSED: (StatusCode, &str, &str) = (
+        StatusCode::BAD_GATEWAY,
+        "cloud_request_refused",
+        "Meshy did not accept this request. Update Meshy DCC Core and try again.",
+    );
+    const NOT_SIGNED_IN: (StatusCode, &str, &str) = (
+        StatusCode::UNAUTHORIZED,
+        "not_signed_in",
+        "Not signed in to Meshy, or the sign-in is no longer valid. Sign in again.",
+    );
+    let (status, code, message) = match err {
         CloudError::NotSignedIn | CloudError::MissingRefreshToken | CloudError::ReauthRequired => {
-            error_response(StatusCode::UNAUTHORIZED, "not_signed_in", err.to_string())
+            NOT_SIGNED_IN
         }
         // The token endpoint refused the refresh token (expired or revoked):
         // the session cannot be renewed, so the user has to sign in again.
-        CloudError::OAuthProtocol { ref error, .. } if error == "invalid_grant" => {
-            error_response(StatusCode::UNAUTHORIZED, "not_signed_in", err.to_string())
-        }
-        CloudError::InvalidRegion(_) | CloudError::InvalidUrl { .. } => {
-            error_response(StatusCode::BAD_REQUEST, "invalid_request", err.to_string())
-        }
-        CloudError::DisallowedCdnUrl(_) => {
-            error_response(StatusCode::BAD_GATEWAY, "disallowed_url", err.to_string())
-        }
-        other => error_response(
-            StatusCode::BAD_GATEWAY,
-            "cloud_mcp_error",
-            other.to_string(),
+        CloudError::OAuthProtocol { error, .. } if error == "invalid_grant" => NOT_SIGNED_IN,
+        CloudError::HttpStatus { status: 401, .. } => NOT_SIGNED_IN,
+        CloudError::AccountChanged => (
+            StatusCode::CONFLICT,
+            "account_changed",
+            "The Meshy account changed. Refresh the list, then try again.",
         ),
+        // Written here, before anything was sent.
+        CloudError::InvalidAssetFilter(message) => {
+            return (StatusCode::BAD_REQUEST, "invalid_filter", message.clone());
+        }
+        CloudError::HttpStatus { status: 429, .. } => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "cloud_rate_limited",
+            "Too many requests to Meshy. Wait a minute, then try again.",
+        ),
+        CloudError::HttpStatus { status: 400, .. } => REFUSED,
+        // JSON-RPC: no such method, no such tool or invalid parameters.
+        CloudError::McpRpc {
+            code: -32601 | -32602,
+            ..
+        } => REFUSED,
+        CloudError::McpRpc { code, message } if *code == TOOL_ERROR_CODE => {
+            tool_failure(message, call, REFUSED, UNAVAILABLE)
+        }
+        CloudError::DisallowedCdnUrl(_) => (
+            StatusCode::BAD_GATEWAY,
+            "disallowed_download_url",
+            "Meshy sent a download link this version does not accept. Update Meshy DCC Core and try again.",
+        ),
+        CloudError::Http(err) if !err.is_decode() && !err.is_body() => (
+            StatusCode::BAD_GATEWAY,
+            "cloud_unreachable",
+            "Cannot reach Meshy. Check the internet connection or proxy, then try again.",
+        ),
+        CloudError::Io(_) | CloudError::Json(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "sign_in_unreadable",
+            "Could not read the Meshy sign-in saved on this computer. Sign in again.",
+        ),
+        _ => UNAVAILABLE,
+    };
+    (status, code, message.to_string())
+}
+
+type Failure = (StatusCode, &'static str, &'static str);
+
+/// [`cloud_failure`] for a tool that answered with an error. The errors a
+/// user can act on are told apart by the text the tools give them.
+fn tool_failure(
+    message: &str,
+    call: LibraryCall,
+    refused: Failure,
+    unavailable: Failure,
+) -> Failure {
+    // The tool's input schema refused the arguments: Hosted MCP's definition
+    // has moved on from this build.
+    if message.starts_with("validating ") {
+        refused
+    } else if message.starts_with("scope_not_granted") {
+        (
+            StatusCode::FORBIDDEN,
+            "api_key_permissions",
+            "This API key lacks permissions. Use a key with every permission, or sign in to Meshy.",
+        )
+    } else if message.contains("account is banned") {
+        (
+            StatusCode::FORBIDDEN,
+            "account_blocked",
+            "This Meshy account cannot be used. Contact Meshy support.",
+        )
+    } else if call == LibraryCall::List || message.contains("temporarily unavailable") {
+        unavailable
+    } else if message.starts_with("Task not found") {
+        (
+            StatusCode::NOT_FOUND,
+            "task_not_found",
+            "This model is no longer in the library. Refresh the list.",
+        )
+    } else {
+        (
+            StatusCode::BAD_GATEWAY,
+            "download_refused",
+            "Meshy did not allow this download. Check your plan and its download limit on the Meshy website.",
+        )
     }
+}
+
+/// Answer a failed cloud call ([`cloud_failure`]) and log what it was, with
+/// links, tokens and paths taken out.
+fn map_cloud_error(err: CloudError, call: LibraryCall) -> Response {
+    let (status, code, message) = cloud_failure(&err, call);
+    tracing::warn!(code, detail = %scrub_message(&err.to_string()), "a Meshy cloud call failed");
+    error_response(status, code, message)
 }
 
 /// `GET /admin/api/cloud/auth/status`
@@ -519,6 +623,8 @@ fn map_cloud_error(err: CloudError) -> Response {
 /// refused the stored sign-in and the user has to connect again;
 /// `refresh_failed` that the last attempt to renew the stored sign-in failed
 /// (the page keeps the sign-in: its next cloud call tries again).
+/// `session` names the sign-in or key without telling anything about it, and
+/// changes whenever another one takes its place.
 /// `link_pending` says a sign-in waits for the browser; `link_error` why the
 /// last one ended without signing in.
 pub async fn handle_cloud_auth_status(State(state): State<AdminState>) -> Response {
@@ -549,6 +655,7 @@ pub async fn handle_cloud_auth_status(State(state): State<AdminState>) -> Respon
             "expired": status.expired,
             "has_refresh_token": status.has_refresh_token,
             "generation": status.generation,
+            "session": status.session,
             "reauth_required": status.reauth_required,
             "refresh_failed": status.refresh_failed,
             "link_pending": link.link_pending,
@@ -649,6 +756,10 @@ pub struct LibraryQuery {
     pub page_size: Option<u32>,
     #[serde(default)]
     pub region: Option<String>,
+    /// The `session` of `/auth/status` the page shows. When another account
+    /// has signed in since, the answer is `409 account_changed`.
+    #[serde(default)]
+    pub session: Option<String>,
 }
 
 /// `GET /admin/api/cloud/library`
@@ -677,7 +788,7 @@ pub async fn handle_cloud_library(
         None => None,
     };
 
-    let mcp = match build_mcp_client(&state, region_override) {
+    let mcp = match build_mcp_client(&state, region_override, query.session) {
         Ok(c) => c,
         Err(resp) => return resp,
     };
@@ -697,7 +808,7 @@ pub async fn handle_cloud_library(
             "data": data,
         }))
         .into_response(),
-        Err(err) => map_cloud_error(err),
+        Err(err) => map_cloud_error(err, LibraryCall::List),
     }
 }
 
@@ -709,6 +820,9 @@ pub struct ResolveDownloadBody {
     pub dcc_type: String,
     #[serde(default)]
     pub region: Option<String>,
+    /// As in [`LibraryQuery`]: the account whose list holds the model.
+    #[serde(default)]
+    pub session: Option<String>,
 }
 
 fn default_glb() -> String {
@@ -757,7 +871,7 @@ pub async fn handle_cloud_resolve_download(
         None => None,
     };
 
-    let mcp = match build_mcp_client(&state, region_override) {
+    let mcp = match build_mcp_client(&state, region_override, body.session) {
         Ok(c) => c,
         Err(resp) => return resp,
     };
@@ -775,13 +889,16 @@ pub async fn handle_cloud_resolve_download(
                 "task_id": task_id,
             }))
             .into_response(),
-            Err(err) => error_response(
-                StatusCode::BAD_GATEWAY,
-                "disallowed_download_url",
-                format!("Hosted MCP returned a non-allowlisted download URL: {err}"),
-            ),
+            Err(err) => {
+                let err = match err {
+                    // A link that is no link: refused all the same.
+                    CloudError::InvalidUrl { reason, .. } => CloudError::DisallowedCdnUrl(reason),
+                    other => other,
+                };
+                map_cloud_error(err, LibraryCall::Download)
+            }
         },
-        Err(err) => map_cloud_error(err),
+        Err(err) => map_cloud_error(err, LibraryCall::Download),
     }
 }
 

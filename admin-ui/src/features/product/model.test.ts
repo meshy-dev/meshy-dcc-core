@@ -232,3 +232,20 @@ describe('importStageLabel', () => {
     expect(importStageLabel('importing', t)).toBe('importing');
   });
 });
+
+it('keeps the display position of a connector that needs a Core update', () => {
+  const views = connectorViews({ dcc_types: [
+    { dcc_type: 'houdini', adapters: [{ name: 'h', catalog_install_available: true }] },
+    { dcc_type: 'unreal', adapters: [{ name: 'u', catalog_install_available: false, unavailable_kind: 'core_upgrade_required' }] },
+  ] });
+  expect(views.map(v => [v.dccType, v.state])).toEqual([['unreal', 'blocked'], ['houdini', 'available']]);
+});
+
+it('keeps published but blocked connectors out of coming soon and accepts older responses', () => {
+  const states = ['unsupported_platform', 'core_upgrade_required', 'revoked', 'planned', undefined] as const;
+  const views = connectorViews({ dcc_types: states.map((unavailable_kind, index) => ({
+    dcc_type: String(index), adapters: [{ name: 'a', catalog_install_available: false, unavailable_kind }],
+  })) });
+  expect(views.filter(v => v.state === 'soon').map(v => v.dccType)).toEqual(['3', '4']);
+  expect(views.every(v => !v.installable)).toBe(true);
+});

@@ -5,8 +5,8 @@ use meshy_dcc_models::DccName;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{InstallError, InstallService};
-use crate::domain::install::{InstallPlanError, normalized_dcc_key};
+use super::{InstallError, InstallService, catalog};
+use crate::domain::install::{InstallPlanError, normalized_dcc_key, policy};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DccTypesCatalog {
@@ -33,12 +33,27 @@ pub struct DccAdapterSummary {
     /// version to update to first.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub required_core_version: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub supported_platforms: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_core_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable_kind: Option<UnavailableKind>,
     /// Installed into each project (`install --project`) rather than once per computer.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub per_project: bool,
     /// Tagged `experimental`: built and tested without the host itself.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub experimental: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnavailableKind {
+    Planned,
+    UnsupportedPlatform,
+    CoreUpgradeRequired,
+    Revoked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -155,29 +170,76 @@ struct RuntimeObservation {
 impl InstallService {
     /// List adapter-backed DCC types from the bundled or explicitly supplied catalog.
     pub fn dcc_types(&self, catalog_path: Option<&Path>) -> Result<DccTypesCatalog, InstallError> {
-        let entries = self.load_entries(catalog_path)?;
+        self.adapter_summaries(catalog_path, catalog::current_platform(), false)
+    }
+
+    /// Include availability details for the management page only.
+    pub fn connector_types(
+        &self,
+        catalog_path: Option<&Path>,
+    ) -> Result<DccTypesCatalog, InstallError> {
+        self.adapter_summaries(catalog_path, catalog::current_platform(), true)
+    }
+
+    fn adapter_summaries(
+        &self,
+        catalog_path: Option<&Path>,
+        platform: &str,
+        details: bool,
+    ) -> Result<DccTypesCatalog, InstallError> {
+        let mut entries = self.load_catalog_for_any_platform(catalog_path)?.entries;
         let mut grouped: BTreeMap<String, BTreeMap<String, DccAdapterSummary>> = BTreeMap::new();
         let mut canonical_by_normalized: BTreeMap<String, String> = BTreeMap::new();
 
-        for entry in entries.iter().filter(|entry| {
+        for entry in entries.iter_mut().filter(|entry| {
             entry
                 .tags
                 .iter()
                 .any(|tag| tag.eq_ignore_ascii_case("adapter"))
         }) {
-            let policy = crate::domain::install::policy::validate(entry);
+            // Remember the publisher's decision before selection can mark an
+            // otherwise available package unavailable on this machine.
+            let publisher_block = match entry.policy.as_ref().map(|p| p.installation.as_str()) {
+                Some("not_available") => Some(UnavailableKind::Planned),
+                None | Some("available") => None,
+                _ => Some(UnavailableKind::Revoked),
+            };
+            catalog::select_platform(entry, platform);
+            let validation = policy::validate(entry);
+            let available = entry.install.is_some() && validation.is_ok();
             let adapter = DccAdapterSummary {
                 name: entry.name.clone(),
                 version: entry.version.clone(),
                 url: entry.url.clone(),
-                catalog_install_available: entry.install.is_some() && policy.is_ok(),
-                required_core_version: match policy {
+                catalog_install_available: available,
+                required_core_version: match &validation {
                     Err(InstallPlanError::IncompatibleCoreVersion { required, .. })
                         if entry.install.is_some() =>
                     {
-                        Some(required)
+                        Some(required.clone())
                     }
                     _ => None,
+                },
+                supported_platforms: entry
+                    .install
+                    .as_ref()
+                    .filter(|_| details)
+                    .map(|install| install.platforms.keys().cloned().collect())
+                    .unwrap_or_default(),
+                min_core_version: entry.min_core_version.clone().filter(|_| details),
+                unavailable_kind: if details && !available {
+                    publisher_block.or(Some(match validation {
+                        Err(InstallPlanError::NotAvailable { .. }) => {
+                            UnavailableKind::UnsupportedPlatform
+                        }
+                        Err(InstallPlanError::IncompatibleCoreVersion { .. }) => {
+                            UnavailableKind::CoreUpgradeRequired
+                        }
+                        Ok(()) => UnavailableKind::Planned,
+                        Err(_) => UnavailableKind::Revoked,
+                    }))
+                } else {
+                    None
                 },
                 per_project: entry.install.as_ref().is_some_and(|install| {
                     install
@@ -669,6 +731,61 @@ mod tests {
                 assert_eq!(decision.released_catalog, CatalogPresence::Present);
                 assert_eq!(decision.live_instances, Some(0));
             }
+        }
+    }
+
+    #[test]
+    fn availability_preserves_publisher_policy_and_legacy_fields() {
+        for (platform, policy, minimum, expected) in [
+            ("windows-x86_64", "available", "0.1.0", None),
+            (
+                "macos-arm64",
+                "available",
+                "0.1.0",
+                Some("unsupported_platform"),
+            ),
+            (
+                "windows-x86_64",
+                "available",
+                "999.0.0",
+                Some("core_upgrade_required"),
+            ),
+            ("macos-arm64", "not_available", "999.0.0", Some("planned")),
+            ("macos-arm64", "revoked", "0.1.0", Some("revoked")),
+            ("windows-x86_64", "revoked", "0.1.0", Some("revoked")),
+        ] {
+            let entry = serde_json::from_value(json!({
+                "name": "meshy-dcc-example", "description": "Fixture",
+                "tags": ["adapter"], "dcc": ["example"], "version": "1.0.0",
+                "policy": { "installation": policy }, "min_core_version": minimum,
+                "install": { "type": "host-package", "platforms": {
+                    "windows-x86_64": { "url": "unused", "sha256": "unused" }
+                }}
+            }))
+            .unwrap();
+            let mut service = InstallService::bundled();
+            service.catalog_snapshot = Some(ResolvedCatalog {
+                entries: vec![entry],
+                provenance: CatalogProvenance::local(CatalogSource::Remote),
+            });
+            let listing = service.adapter_summaries(None, platform, true).unwrap();
+            let mut adapter = serde_json::to_value(&listing.dcc_types[0].adapters[0]).unwrap();
+            assert_eq!(adapter["catalog_install_available"], expected.is_none());
+            assert_eq!(adapter["unavailable_kind"], json!(expected));
+            assert_eq!(adapter["supported_platforms"], json!(["windows-x86_64"]));
+            assert_eq!(adapter["min_core_version"], minimum);
+            for key in [
+                "supported_platforms",
+                "unavailable_kind",
+                "min_core_version",
+            ] {
+                adapter.as_object_mut().unwrap().remove(key);
+            }
+            let legacy = service.adapter_summaries(None, platform, false).unwrap();
+            assert_eq!(
+                adapter,
+                serde_json::to_value(&legacy.dcc_types[0].adapters[0]).unwrap()
+            );
         }
     }
 

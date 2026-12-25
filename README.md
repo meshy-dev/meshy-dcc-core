@@ -15,25 +15,25 @@ Documentation: [docs.meshy.ai](https://docs.meshy.ai/en/webapp/plugins/meshy-dcc
 | App | Versions |
 |---|---|
 | Blender | 4.5 – 5.2 |
-| Unity | 2018.4 – 6000.5 |
+| Unity | 2018.4 – 6000.6 |
 | Godot | 4.4 – 4.7 |
-| Unreal Engine | 5.0 – 5.8 |
+| Unreal Engine | 5.0 – 5.9 (5.9 verified on Windows) |
 | Maya | 2023 – 2027 |
 | 3ds Max | 2023 – 2027 |
 | Houdini | 20.5 – 22.0 |
-| Substance 3D Painter | 10.0 – 12.1 |
-| ZBrush | 2026.1 – 2026.2 |
+| Substance 3D Painter | 10.0 – 12.2 (12.2 verified on Windows) |
+| ZBrush | 2026.1 – 2027.1 (2027.1 verified on Windows) |
 | Roblox Studio | current release |
 | FreeCAD | 1.0 – 1.1 |
 | OpenSCAD | 2021.01; 2026.09 – 2026.10 snapshots |
 | Material Maker | 1.7 |
+| OpenUSD | 26.8 bundled |
+| TouchDesigner | 2025 with Python 3.11 |
+| SketchUp | 2021 and newer |
 
 On macOS (Apple Silicon) and Windows x64; 3ds Max on Windows only. Meshy DCC
 Core also installs on Linux x86_64 (glibc 2.28 or newer, as in RHEL 8, Debian 10
 and Ubuntu 20.04), where no app has a connector yet.
-
-OpenUSD, TouchDesigner (2025+) and SketchUp (2021+) are registered in this release and
-become installable with their first connector release.
 
 ## Install
 

@@ -41,8 +41,8 @@ pub(crate) enum AssetsAction {
         /// Asset category (`models` or `images`).
         #[arg(long, value_parser = ["models", "images"])]
         kind: Option<String>,
-        /// Optional filter string passed through to Hosted MCP `list_tasks`.
-        #[arg(long)]
+        /// Show only one group of models (`--kind models`). There is no text search.
+        #[arg(long, value_parser = ["all", "untextured", "textured", "animation"])]
         filter: Option<String>,
         /// 1-based page number.
         #[arg(long)]
