@@ -23,6 +23,7 @@ imports nothing from this package: a plugin that ships without
 
 from __future__ import annotations
 
+from collections.abc import Generator
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -172,7 +173,7 @@ def write_takes_patched(path: str | os.PathLike[str], output: str | os.PathLike[
 
 def _copies(
     source: _Source, directory: Optional[str], fill_takes: bool, kept: list[str]
-) -> Iterator[tuple[FbxTake, str]]:
+) -> Generator[tuple[FbxTake, str], None, None]:
     for take, stack in zip(source.takes, source.stacks):
         handle, copy = tempfile.mkstemp(prefix=f"take_{take.index + 1:03}_", suffix=".fbx", dir=directory)
         try:
@@ -200,7 +201,7 @@ class _Node(NamedTuple):
     name: bytes
     start: int
     #: Number of properties, and where they start.
-    count: int
+    prop_count: int
     props: int
     #: Where the child nodes start, ``end`` when there are none.
     children: int
