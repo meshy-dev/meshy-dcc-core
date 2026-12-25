@@ -32,6 +32,8 @@
   --pd-card: #ffffff0d;
   --pd-sub: #ffffff12;
   --pd-line: #ffffff12;
+  --pd-menu: #1e1e1e;
+  --pd-menu-shadow: 0 8px 16px rgb(0 0 0 / 20%), 0 2px 12px rgb(0 0 0 / 12%);
   --pd-edge: #ffffff24;
   --pd-title: #fff;
   --pd-text: #ffffffdb;
@@ -57,6 +59,8 @@
   --pd-card: #0000000a;
   --pd-sub: #00000012;
   --pd-line: #00000012;
+  --pd-menu: #fff;
+  --pd-menu-shadow: 0 8px 16px rgb(0 0 0 / 12%), 0 2px 12px rgb(0 0 0 / 2%);
   --pd-edge: #00000024;
   --pd-title: #0e0e0e;
   --pd-text: #000000d1;
@@ -679,13 +683,108 @@ body {
 }
 
 .pd-select {
+  align-items: center;
   cursor: pointer;
-  max-width: 100%;
-  min-width: min(160px, 100%);
+  display: inline-flex;
+  gap: 8px;
+  justify-content: space-between;
+  max-width: 240px;
+  min-width: min(96px, 100%);
 }
 
-.pd-select option {
-  background: var(--pd-page);
+.pd-select > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The arrow is drawn narrower than its square, so the square sits 2px out. */
+.pd-select > :is(svg, .pd-spinner) {
+  color: var(--pd-soft);
+  flex: none;
+  height: 16px;
+  margin-right: -2px;
+  width: 16px;
+}
+
+.pd-select:disabled > svg {
+  color: inherit;
+}
+
+/* The menu is drawn at the end of the page, outside .pd-stage. */
+.pd-menu {
+  background: var(--pd-menu);
+  border: 1px solid var(--pd-edge);
+  border-radius: 12px;
+  box-shadow: var(--pd-menu-shadow);
+  color: var(--pd-text);
+  font: 400 14px/1.4 var(--pd-font);
+  max-height: min(328px, var(--radix-select-content-available-height));
+  max-width: var(--radix-select-content-available-width);
+  min-width: var(--radix-select-trigger-width);
+  overflow: hidden;
+  z-index: 50;
+}
+
+/* An open menu makes room for a scroll bar it took away, but <html> scrolls
+   this page and keeps its bar. */
+html body[data-scroll-locked] {
+  margin-right: 0 !important;
+}
+
+.pd-menu-list {
+  padding: 4px;
+}
+
+.pd-menu-item {
+  align-items: center;
+  border-radius: 8px;
+  cursor: pointer;
+  display: flex;
+  gap: 8px;
+  justify-content: space-between;
+  min-height: 32px;
+  outline: none;
+  overflow-wrap: anywhere;
+  padding: 6px 8px;
+  user-select: none;
+}
+
+.pd-menu-item[data-state='checked'] {
+  color: var(--pd-title);
+}
+
+.pd-menu-item > svg {
+  flex: none;
+}
+
+.pd-menu-item[data-highlighted] {
+  background: var(--pd-secondary-hover);
+  color: var(--pd-title);
+}
+
+@media (prefers-contrast: more), (forced-colors: active) {
+  .pd-menu-item[data-highlighted] {
+    outline: 1px solid;
+    outline-offset: -1px;
+  }
+}
+
+.pd-menu-item:active {
+  background: var(--pd-edge);
+}
+
+.pd-menu-item[data-disabled] {
+  color: var(--pd-muted);
+  cursor: default;
+}
+
+.pd-menu-more {
+  color: var(--pd-soft);
+  display: flex;
+  flex: none;
+  justify-content: center;
+  padding: 4px;
 }
 
 .pd-search input {
@@ -703,7 +802,7 @@ body {
   border-color: var(--pd-muted);
 }
 
-.pd-stage :is(.pd-input, .pd-select):active:enabled {
+.pd-stage :is(.pd-input:active, .pd-select:active, .pd-select[data-state='open']):enabled {
   border-color: var(--pd-title);
 }
 
@@ -1370,10 +1469,6 @@ button.pd-stat-label:hover, .pd-btn.icon:hover {
   max-width: 100%;
 }
 
-.pd-account-controls .pd-select {
-  width: 160px;
-}
-
 .pd-row-meta {
   display: flex;
   flex-wrap: wrap;
@@ -1709,6 +1804,23 @@ button.pd-linkbtn {
   min-width: 0;
 }
 
+.pd-pending-field .pd-select {
+  max-width: 100%;
+}
+
+/* Locked, the box cannot open to show a name in full, so it wraps instead. */
+.pd-pending-field .pd-select:disabled {
+  height: auto;
+  min-height: 32px;
+  padding-block: 4px;
+  text-align: left;
+}
+
+.pd-pending-field .pd-select:disabled > span {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
 .pd-pending-meta {
   align-items: center;
   display: flex;
@@ -1754,7 +1866,7 @@ button.pd-linkbtn {
 }
 
 .pd-library-head, .pd-library-account, .pd-library-signin,
-.pd-library-toolbar, .pd-library-search, .pd-library-target {
+.pd-library-toolbar, .pd-library-target {
   align-items: center;
   display: flex;
   gap: 8px;
@@ -1799,10 +1911,6 @@ button.pd-linkbtn {
   padding: 2px;
 }
 
-.pd-library-search .pd-input {
-  flex: 0 1 200px;
-}
-
 .pd-library-target {
   flex: 0 1 auto;
   margin-left: auto;
@@ -1812,25 +1920,15 @@ button.pd-linkbtn {
   flex: none;
 }
 
-.pd-library-target .pd-select {
-  flex: 0 1 auto;
-  max-width: 240px;
-  min-width: 96px;
-  text-overflow: ellipsis;
-}
-
 @container (max-width: 859px) {
   .pd-library-toolbar {
     display: grid;
-    grid-template: 'kind search refresh' 'target target target' / auto 1fr auto;
+    grid-template: 'kind filter refresh' 'target target target' / auto 1fr auto;
   }
 
-  .pd-library-search {
-    grid-area: search;
-  }
-
-  .pd-library-search .pd-input {
-    flex: 1;
+  .pd-library-filter {
+    grid-area: filter;
+    justify-self: start;
   }
 
   .pd-library-target {
@@ -1851,7 +1949,16 @@ button.pd-linkbtn {
 
 @container (max-width: 519px) {
   .pd-library-toolbar {
-    grid-template: 'kind refresh' 'search search' 'target target' / 1fr auto;
+    grid-template: 'kind refresh' 'target target' / 1fr auto;
+  }
+
+  .pd-library-toolbar:has(> .pd-library-filter) {
+    grid-template: 'kind refresh' 'filter filter' 'target target' / 1fr auto;
+  }
+
+  .pd-library-filter {
+    justify-self: stretch;
+    max-width: none;
   }
 
   .pd-library-toolbar .pd-segmented {
@@ -1884,7 +1991,7 @@ button.pd-linkbtn {
 
   .pd-library-signin .pd-select {
     flex: 1 1 0;
-    min-width: 0;
+    max-width: none;
   }
 }
 

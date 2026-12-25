@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
-import { analyticsSeriesFixture, analyticsTotals, chooseSidebarSelectOption, openIntegrationEditor, disableTestMotion, developerNav, enableDeveloperDetails, mockAdminApi } from './admin.fixtures';
+import { analyticsSeriesFixture, analyticsTotals, choose, chooseSidebarSelectOption, openIntegrationEditor, disableTestMotion, developerNav, enableDeveloperDetails, mockAdminApi } from './admin.fixtures';
 
 test.beforeEach(async ({ page }) => {
   await disableTestMotion(page);
@@ -232,7 +232,7 @@ test.describe('Admin Page', () => {
   test('switches language from Settings and persists the override', async ({ page }) => {
     await page.goto('/admin/?panel=settings');
 
-    await page.locator('#pd-lang').selectOption('zh-CN');
+    await choose(page.locator('#pd-lang'), 'zh-CN');
 
     await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
     await expect(page.locator('html')).toHaveAttribute('data-admin-locale-source', 'override');
@@ -243,7 +243,7 @@ test.describe('Admin Page', () => {
     await page.reload();
 
     await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
-    await expect(page.locator('#pd-lang')).toHaveValue('zh-CN');
+    await expect(page.locator('#pd-lang')).toHaveAttribute('value', 'zh-CN');
   });
 
   test('renders an admin flow under Simplified Chinese without translating machine data', async ({ browser }) => {
@@ -1167,22 +1167,22 @@ test.describe('Admin Page', () => {
     const themeSelect = page.locator('#pd-theme');
     await expect(themeSelect).toBeVisible();
 
-    await themeSelect.selectOption('light');
+    await choose(themeSelect, 'light');
     await expect(page.locator('html')).not.toHaveClass(/dark/);
-    await themeSelect.selectOption('dark');
+    await choose(themeSelect, 'dark');
     await expect(page.locator('html')).toHaveClass(/dark/);
     await expect(page.locator('html')).toHaveAttribute('data-admin-theme', 'dark');
     expect(await page.evaluate(() => localStorage.getItem('meshy-dcc-admin-theme'))).toBe('dark');
 
-    await themeSelect.selectOption('light');
+    await choose(themeSelect, 'light');
     await expect(page.locator('html')).not.toHaveClass(/dark/);
     await expect(page.locator('html')).toHaveAttribute('data-admin-theme', 'light');
 
     // The persisted choice survives a reload.
-    await themeSelect.selectOption('dark');
+    await choose(themeSelect, 'dark');
     await page.reload();
     await expect(page.locator('html')).toHaveClass(/dark/);
-    await expect(page.locator('#pd-theme')).toHaveValue('dark');
+    await expect(page.locator('#pd-theme')).toHaveAttribute('value', 'dark');
   });
 
   test.describe('Integrations panel', () => {

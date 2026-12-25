@@ -252,6 +252,9 @@ on its next start, or at once with `meshy-dcc gateway restart`.
    meshy-dcc assets list --kind models --page 1 --page-size 20
    ```
 
+   For models, `--filter` takes `all`, `untextured`, `textured` or `animation`. There is
+   no text search: page through the list to find an asset by its prompt.
+
 3. Import into an explicit live DCC instance (`--instance-id` from `meshy-dcc list`):
 
    ```sh
