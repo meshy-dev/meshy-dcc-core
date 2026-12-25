@@ -29,6 +29,9 @@ SetCompressor /SOLID lzma
 !ifndef ICON
   !error "Pass -DICON=<path to meshy-dcc.ico>"
 !endif
+!ifndef LOGO_DIR
+  !error "Pass -DLOGO_DIR=<folder with logo-100.bmp to logo-200.bmp>"
+!endif
 !ifndef OUT_FILE
   !define OUT_FILE "meshy-dcc-installer-windows-x86_64.exe"
 !endif
@@ -55,12 +58,25 @@ VIAddVersionKey /LANG=0 "LegalCopyright" "Meshy"
 !define MUI_ICON "${ICON}"
 !define MUI_UNICON "${ICON}"
 !define MUI_ABORTWARNING
+; The finish page's left side: ShowLogo puts the logo for the display's scale here.
+!define MUI_WELCOMEFINISHPAGE_BITMAP "${LOGO_DIR}\logo-100.bmp"
+!define LOGO_BACKGROUND "0E0E0E"
+; Most people come from the website and go back to it: opening the window is
+; offered, not chosen, so it does not cover that page.
+!define MUI_FINISHPAGE_TITLE "$FinishTitle"
+!define MUI_FINISHPAGE_TEXT "$FinishText"
+!define MUI_FINISHPAGE_TEXT_LARGE
 !define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_NOTCHECKED
 !define MUI_FINISHPAGE_RUN_TEXT "$(OpenApp)"
 !define MUI_FINISHPAGE_RUN_FUNCTION OpenMeshyDcc
 
-!insertmacro MUI_PAGE_WELCOME
+Var FinishTitle
+Var FinishText
+
+; No welcome page: opening the installer installs.
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW ArrangeFinishPage
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
@@ -69,12 +85,22 @@ VIAddVersionKey /LANG=0 "LegalCopyright" "Meshy"
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
+; The system's own fonts; NSIS takes SimSun for Chinese.
+SetFont /LANG=${LANG_ENGLISH} "Segoe UI" 9
+SetFont /LANG=${LANG_SIMPCHINESE} "Microsoft YaHei UI" 9
+
 LangString OpenApp ${LANG_ENGLISH} "Open Meshy DCC"
 LangString OpenApp ${LANG_SIMPCHINESE} "打开 Meshy DCC"
+LangString InstalledTitle ${LANG_ENGLISH} "Meshy DCC is installed"
+LangString InstalledTitle ${LANG_SIMPCHINESE} "Meshy DCC 已安装好"
+LangString Installed ${LANG_ENGLISH} "Return to the web page to continue sending.$\r$\n$\r$\nYou can also open Meshy DCC from the Start menu."
+LangString Installed ${LANG_SIMPCHINESE} "回到网页即可继续发送。$\r$\n$\r$\n也可以随时从开始菜单打开 Meshy DCC。"
 LangString LinkFailed ${LANG_ENGLISH} "Could not create the meshy-dcc-server.exe hard link in the install folder."
 LangString LinkFailed ${LANG_SIMPCHINESE} "无法在安装目录中创建 meshy-dcc-server.exe 硬链接。"
-LangString ServiceFailed ${LANG_ENGLISH} "Meshy DCC is installed, but its background service and meshy-dcc:// links could not be set up. Open a new terminal and run: meshy-dcc service install"
-LangString ServiceFailed ${LANG_SIMPCHINESE} "Meshy DCC 已安装，但后台服务和 meshy-dcc:// 链接没有设置成功。请打开新的终端运行：meshy-dcc service install"
+LangString ServiceFailedTitle ${LANG_ENGLISH} "One step left to finish setup"
+LangString ServiceFailedTitle ${LANG_SIMPCHINESE} "还差一步：设置后台服务"
+LangString ServiceFailed ${LANG_ENGLISH} "Meshy DCC is installed, but its background service and meshy-dcc:// links could not be set up.$\r$\n$\r$\nOpen a new terminal and run:$\r$\nmeshy-dcc service install"
+LangString ServiceFailed ${LANG_SIMPCHINESE} "Meshy DCC 已安装，但后台服务和 meshy-dcc:// 链接没有设置成功。$\r$\n$\r$\n请打开新的终端运行：$\r$\nmeshy-dcc service install"
 
 ; A file in use (an earlier gateway still running) cannot be overwritten, but
 ; it can be renamed; the renamed copy is removed by the next install or the
@@ -112,6 +138,59 @@ LangString ServiceFailed ${LANG_SIMPCHINESE} "Meshy DCC 已安装，但后台服
   Pop $0
 !macroend
 
+!macro ExtractLogo SCALE
+  File "/oname=$PLUGINSDIR\logo.bmp" "${LOGO_DIR}\logo-${SCALE}.bmp"
+!macroend
+
+Function ArrangeFinishPage
+  Call ShowLogo
+  Call CloseTitleGap
+FunctionEnd
+
+; Centers the logo, drawn for the display's scale (96 DPI is 100%), on the left
+; side. MUI would stretch one bitmap over it, which blurs.
+Function ShowLogo
+  System::Call 'user32::GetDC(p 0) p.r1'
+  System::Call 'gdi32::GetDeviceCaps(p r1, i 88) i.r0' ; LOGPIXELSX
+  System::Call 'user32::ReleaseDC(p 0, p r1)'
+  ${If} $0 >= 192
+    !insertmacro ExtractLogo 200
+  ${ElseIf} $0 >= 144
+    !insertmacro ExtractLogo 150
+  ${ElseIf} $0 >= 120
+    !insertmacro ExtractLogo 125
+  ${Else}
+    !insertmacro ExtractLogo 100
+  ${EndIf}
+  SetCtlColors $mui.FinishPage.Image "" "${LOGO_BACKGROUND}"
+  ${NSD_AddStyle} $mui.FinishPage.Image ${SS_CENTERIMAGE}
+  ${NSD_FreeImage} $mui.FinishPage.Image.Bitmap
+  ${NSD_SetImage} $mui.FinishPage.Image "$PLUGINSDIR\logo.bmp" $mui.FinishPage.Image.Bitmap
+FunctionEnd
+
+; Moves CONTROL of the finish page up by $1 pixels.
+!macro MoveUp CONTROL
+  System::Call '*(i, i, i, i) p.r2'
+  System::Call 'user32::GetWindowRect(p ${CONTROL}, p r2)'
+  System::Call 'user32::MapWindowPoints(p 0, p $mui.FinishPage, p r2, i 2)'
+  System::Call '*$2(i.r3, i.r4)'
+  System::Free $2
+  IntOp $4 $4 - $1
+  System::Call 'user32::SetWindowPos(p ${CONTROL}, p 0, i r3, i r4, i 0, i 0, i 0x15)' ; keeps size and order
+!macroend
+
+; MUI leaves room for a title of two lines; these have one.
+Function CloseTitleGap
+  System::Call '*(i, i, i, i) p.r2'
+  System::Call 'user32::GetClientRect(p $mui.FinishPage.Title, p r2)'
+  System::Call '*$2(i, i, i.r3, i.r1)'
+  System::Free $2
+  IntOp $1 $1 / 2
+  System::Call 'user32::SetWindowPos(p $mui.FinishPage.Title, p 0, i 0, i 0, i r3, i r1, i 0x16)' ; keeps place and order
+  !insertmacro MoveUp $mui.FinishPage.Text
+  !insertmacro MoveUp $mui.FinishPage.Run
+FunctionEnd
+
 Function OpenMeshyDcc
   Exec '"$INSTDIR\meshy-dcc-launcher.exe" ui'
 FunctionEnd
@@ -138,10 +217,14 @@ Section "Install"
   File "/oname=meshy-dcc.ico" "${ICON}"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
+  StrCpy $FinishTitle "$(InstalledTitle)"
+  StrCpy $FinishText "$(Installed)"
   DetailPrint "Registering meshy-dcc:// links and the background service"
   nsExec::ExecToLog '"$INSTDIR\meshy-dcc.exe" --output human service install'
   Pop $0
   ${If} $0 != 0
+    StrCpy $FinishTitle "$(ServiceFailedTitle)"
+    StrCpy $FinishText "$(ServiceFailed)"
     MessageBox MB_ICONEXCLAMATION|MB_OK "$(ServiceFailed)" /SD IDOK
   ${EndIf}
 
