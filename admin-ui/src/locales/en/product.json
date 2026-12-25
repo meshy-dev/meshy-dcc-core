@@ -394,6 +394,7 @@
   "pendingImport.stage.awaitingAccount": "Waiting for a Meshy account…",
   "pendingImport.imported": "Imported “{asset}” into {app}",
   "pendingImport.failed": "Import did not finish.",
+  "pendingImport.restartRequired": "{app} is already open but has not loaded its connector. Save your work, restart {app} and import again.",
   "pendingImport.checkScene": "The asset may already be in {app}. Check the scene before importing it again.",
   "pendingImport.importAgain": "Not in {app}? Import again",
   "pendingImport.localConfirmHint": "Triggered via meshy-dcc://import. Nothing runs until you confirm.",

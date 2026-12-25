@@ -30,6 +30,9 @@ use crate::gateway::state::GatewayState;
 
 #[path = "launch_account_tests.rs"]
 mod launch_account_tests;
+#[cfg(unix)]
+#[path = "running_host_tests.rs"]
+mod running_host_tests;
 
 const PREFIX: &str = "/imports";
 
@@ -1101,6 +1104,7 @@ async fn sync_errors_say_whether_retrying_can_help() {
             per_project: false,
             can_auto_launch: true,
             installed: true,
+            ..InstalledDccInfo::default()
         },
         InstalledDccInfo {
             dcc_type: "unity".into(),
@@ -1109,6 +1113,7 @@ async fn sync_errors_say_whether_retrying_can_help() {
             per_project: true,
             can_auto_launch: false,
             installed: true,
+            ..InstalledDccInfo::default()
         },
     ]));
     let service = ImportService::new(Arc::new(host), fetcher(&cdn, staging.path()));
@@ -2266,6 +2271,7 @@ impl ImportHost for LaunchHost {
             per_project: false,
             can_auto_launch: true,
             installed: true,
+            ..InstalledDccInfo::default()
         }]
     }
     async fn launch_host(&self, dcc_type: &str) -> Result<Option<String>, HostError> {
@@ -2719,6 +2725,7 @@ impl ImportHost for PlanLaunchHost {
             per_project: false,
             can_auto_launch: true,
             installed: true,
+            ..InstalledDccInfo::default()
         }]
     }
     async fn launch_host(&self, dcc_type: &str) -> Result<Option<String>, HostError> {

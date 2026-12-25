@@ -15,8 +15,8 @@ use serde::Serialize;
 use meshy_dcc_cloud::import_params::{MAX_IDENTIFIER_LEN, is_identifier};
 use meshy_dcc_gateway::account::AccountState;
 use meshy_dcc_gateway::import::{
-    ImportTarget, InstallCommand, InstalledDccInfo, TargetsResponse, UnsupportedReason, dcc_key,
-    install_command,
+    HOST_RESTART_REQUIRED, HostRunState, ImportTarget, InstallCommand, InstalledDccInfo,
+    TargetsResponse, UnsupportedReason, dcc_key, install_command,
 };
 
 use crate::IMPORT_NOT_ENABLED;
@@ -58,7 +58,8 @@ pub enum DccAction {
     Import,
     /// Not running; Meshy DCC can start it for the import.
     Launch,
-    /// Not running; the user has to open it (or its project) first.
+    /// Not connected; the user has to open it (or its project) first, or
+    /// restart it when it is open without its connector.
     Open,
     /// Meshy DCC cannot import into it now: only the website's older Send
     /// To plugin can.
@@ -276,11 +277,14 @@ impl Facts<'_> {
             }
             return Some(status);
         }
-        // 4. Installed, not running.
+        // 4. Installed, not connected: started for the import only when it is
+        // not already open.
         if let Some(installed) = self.installed {
             (status.action, status.reason) = if installed.per_project {
                 (DccAction::Open, Some("project_host_not_running"))
-            } else if installed.can_auto_launch {
+            } else if installed.run_state == HostRunState::RestartRequired {
+                (DccAction::Open, Some(HOST_RESTART_REQUIRED))
+            } else if installed.can_auto_launch && installed.run_state == HostRunState::NotRunning {
                 (DccAction::Launch, Some("host_not_running"))
             } else {
                 (DccAction::Open, Some("host_not_running"))

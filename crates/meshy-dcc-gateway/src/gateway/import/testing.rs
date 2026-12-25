@@ -571,6 +571,7 @@ pub fn installed_hosts() -> Vec<InstalledDccInfo> {
         per_project,
         can_auto_launch,
         installed: true,
+        ..InstalledDccInfo::default()
     };
     vec![
         host("maya", "Maya", false, true),

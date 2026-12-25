@@ -33,10 +33,10 @@ use super::scrub::scrub_message;
 use super::staging::spawn_staging_sweeper;
 use super::targets::discover_targets;
 use super::types::{
-    AssetSource, CandidateInstance, ConflictPolicy, IMPORT_PROTOCOL_VERSION,
+    AssetSource, CandidateInstance, ConflictPolicy, HostRunState, IMPORT_PROTOCOL_VERSION,
     ImportAcceptedResponse, ImportDiagnostics, ImportErrorResponse, ImportTarget, ImportTicket,
-    JobStatus, JobStatusResponse, NON_INTERACTIVE_CONFLICT_POLICY, TargetsResponse,
-    ValidatedImportRequest,
+    InstalledDccInfo, JobStatus, JobStatusResponse, NON_INTERACTIVE_CONFLICT_POLICY,
+    TargetsResponse, ValidatedImportRequest,
 };
 
 const ALLOWED_IMPORT_KEYS: &[&str] = &[
@@ -494,14 +494,46 @@ impl ImportService {
         }
     }
 
-    /// Live instances, installed hosts and the connectors this system can install.
+    /// Live instances, installed hosts (and whether those without an instance
+    /// are open) and the connectors this system can install.
     pub async fn targets(&self) -> TargetsResponse {
+        let instances = discover_targets(self.host.as_ref()).await;
+        let mut installed_dccs = self.host.installed_hosts();
+        for dcc in &mut installed_dccs {
+            let key = dcc_key(&dcc.dcc_type);
+            if dcc.installed
+                && dcc.can_auto_launch
+                && !instances.iter().any(|t| dcc_key(&t.dcc_type) == key)
+            {
+                dcc.run_state = self.run_state(dcc, &key).await;
+            }
+        }
         TargetsResponse {
             protocol_version: IMPORT_PROTOCOL_VERSION,
-            instances: discover_targets(self.host.as_ref()).await,
-            installed_dccs: self.host.installed_hosts(),
+            instances,
+            installed_dccs,
             install_commands: commands_of(self.host.catalog().hosts()),
             ui_url: self.ui_url(),
+        }
+    }
+
+    /// Whether `installed`, a host without a live instance, is open. One an
+    /// import is starting, or whose connector registered, is still loading
+    /// however long that takes.
+    async fn run_state(&self, installed: &InstalledDccInfo, key: &str) -> HostRunState {
+        let state = self.host.run_state(installed).await;
+        let connecting = state == HostRunState::RestartRequired
+            && (self.launches.is_starting(key)
+                || self
+                    .host
+                    .booting_instances()
+                    .await
+                    .iter()
+                    .any(|entry| dcc_key(&entry.dcc_type) == key));
+        if connecting {
+            HostRunState::Starting
+        } else {
+            state
         }
     }
 

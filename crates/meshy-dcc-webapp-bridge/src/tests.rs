@@ -129,6 +129,7 @@ fn contract_example(dir: &std::path::Path, enabled: bool) -> Router {
         per_project,
         can_auto_launch: !per_project,
         installed: true,
+        ..InstalledDccInfo::default()
     };
     let installed = vec![
         installed("blender", false),
@@ -881,7 +882,7 @@ async fn dropping_the_router_releases_the_gateway_state() {
 }
 
 /// Wait until the job leaves `running`.
-async fn settled(app: &Router, job_id: &str) -> Value {
+pub(crate) async fn settled(app: &Router, job_id: &str) -> Value {
     for _ in 0..250 {
         let (_, job) = send(app, Method::GET, &format!("/webapp/v1/jobs/{job_id}"), None).await;
         if job["status"] != "running" {

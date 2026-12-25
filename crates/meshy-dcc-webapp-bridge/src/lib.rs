@@ -39,6 +39,8 @@ mod api_tests;
 #[cfg(test)]
 mod diagnostics_tests;
 #[cfg(test)]
+mod running_host_tests;
+#[cfg(test)]
 mod status_tests;
 #[cfg(test)]
 mod tests;
@@ -222,9 +224,11 @@ struct StatusState {
 
 /// `GET /webapp/v1/status`: always `200`, whether website imports are on or
 /// off. Reads only memory and local files (the instance registry, install
-/// receipts, the saved catalog, the credential file): no network, no token
-/// refresh, no credential lock. The only wait is the gateway's loopback
-/// readiness probe of instances that are starting, 2 seconds at most in all.
+/// receipts, the saved catalog, the credential file) and, for an installed DCC
+/// that could be started, the running processes: no network, no token
+/// refresh, no credential lock. The only waits are the gateway's loopback
+/// readiness probe of instances that are starting, 2 seconds at most in all,
+/// and the list of processes, 300 ms at most every 2 seconds.
 async fn handle_status(State(state): State<StatusState>) -> Response {
     let mut targets = state.service.targets().await;
     if let Some(installable) = &state.installable {
