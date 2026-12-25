@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""Run ``meshy-dcc service`` against the real systemd of a disposable Linux machine.
+
+CI only: it installs the service for the current user, on the gateway's default
+port, and changes the user's systemd environment.
+
+    check_linux_service.py path/to/meshy-dcc
+"""
+
+from __future__ import annotations
+
+from contextlib import suppress
+import functools
+import hashlib
+import http.server
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+
+UNIT = "meshy-dcc-gateway.service"
+PORT = 19765
+HOME = Path.home()
+CONFIG = HOME / ".config"
+UNIT_FILE = CONFIG / "systemd/user" / UNIT
+ENTRY = HOME / ".local/share/applications/meshy-dcc-url-handler.desktop"
+MIMEAPPS = CONFIG / "mimeapps.list"
+MINE = "[Default Applications]\ntext/html=firefox.desktop\n"
+LINK = "meshy-dcc://open?quiet=1"
+# What a unit file and a desktop entry have to escape.
+AWKWARD = HOME / 'it\'s a "test" 100% $HOME \\ 美术'
+
+os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+
+
+def run(*command: str | Path, check: bool = True, **env: str) -> str:
+    result = subprocess.run(
+        [str(part) for part in command],
+        env={**os.environ, **env},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    if check and result.returncode:
+        raise SystemExit(f"{command} exited with {result.returncode}\n{result.stdout}\n{result.stderr}")
+    return result.stdout
+
+
+def systemctl(*args: str, check: bool = True) -> str:
+    return run("systemctl", "--user", *args, check=check).strip()
+
+
+def main_pid() -> int:
+    return int(systemctl("show", UNIT, "--property=MainPID", "--value"))
+
+
+def serving_pid() -> int:
+    """Return the process of the gateway that answers, 0 when none does."""
+    url = f"http://127.0.0.1:{PORT}/admin/api/health"
+    with suppress(OSError, ValueError, KeyError), urllib.request.urlopen(url, timeout=2) as response:
+        return int(json.load(response)["gateway"]["current"]["pid"])
+    return 0
+
+
+def wait_for(what: str, condition, timeout: float = 60) -> float:
+    started = time.monotonic()
+    while not condition():
+        if time.monotonic() - started > timeout:
+            print(run("journalctl", "--user", "--no-pager", "-n", "60", check=False))
+            raise SystemExit(f"timed out: {what}")
+        time.sleep(0.2)
+    return time.monotonic() - started
+
+
+def wait_supervised(what: str, *, not_pid: int = 0) -> int:
+    """Wait until the gateway that answers is the process systemd runs."""
+    took = wait_for(what, lambda: main_pid() not in (0, not_pid) and serving_pid() == main_pid())
+    print(f"ok: {what} ({took:.1f} s, process {main_pid()})", flush=True)
+    return main_pid()
+
+
+def expect(what: str, actual, expected) -> None:
+    if actual != expected:
+        raise SystemExit(f"{what}: expected {expected!r}, got {actual!r}")
+    print(f"ok: {what}", flush=True)
+
+
+def serve_release(binary: Path) -> str:
+    """Serve *binary* as release 99.0.0; return the manifest's URL."""
+    directory = HOME / "release"
+    directory.mkdir()
+    shutil.copy(binary, directory / "meshy-dcc")
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(directory))
+    handler.log_message = lambda *_args: None  # type: ignore[attr-defined]
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    base = f"http://127.0.0.1:{server.server_port}"
+    release = {
+        "version": "99.0.0",
+        "url": f"{base}/meshy-dcc",
+        "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+    }
+    (directory / "manifest.json").write_text(json.dumps({"meshy-dcc": release}), encoding="utf-8")
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return f"{base}/manifest.json"
+
+
+def check_service(built: Path) -> None:
+    AWKWARD.mkdir()
+    exe = AWKWARD / "meshy-dcc"
+    shutil.copy(built, exe)
+
+    def cli(*args: str, check: bool = True, **env: str):
+        output = run(exe, "--output", "json", "--non-interactive", *args, check=check, **env)
+        return json.loads(output) if output.strip() else None
+
+    def service() -> dict:
+        return cli("doctor")["gateway"]["service"]
+
+    CONFIG.mkdir(exist_ok=True)
+    MIMEAPPS.write_text(MINE, encoding="utf-8")
+    # CI turns telemetry off for the caller. The service has to be as quiet to be
+    # used at all.
+    cli("telemetry", "off")
+    expect("doctor before the install", service()["state"], "not_installed")
+
+    # A port set for something else, here and in systemd, is not the service's.
+    systemctl("set-environment", "MESHY_DCC_GATEWAY_PORT=29765")
+    installed = cli("service", "install", MESHY_DCC_GATEWAY_PORT="29765")
+    systemctl("unset-environment", "MESHY_DCC_GATEWAY_PORT")
+    expect("install", installed["status"], "installed")
+    expect("install starts it", installed["gateway_restart"]["status"] in ("started", "not_needed"), True)
+    pid = wait_supervised("systemd runs the gateway from a path that needs escaping")
+    expect("the program", Path(f"/proc/{pid}/exe").resolve(), exe)
+    expect("starts at sign-in", systemctl("is-enabled", UNIT), "enabled")
+    expect("doctor", (service()["state"], service()["pid"]), ("running", pid))
+    expect("a second install leaves it running", (cli("service", "install")["status"], main_pid()), ("installed", pid))
+
+    os.kill(pid, signal.SIGKILL)
+    pid = wait_supervised("comes back after kill -9", not_pid=pid)
+    cli("gateway", "restart")
+    pid = wait_supervised("gateway restart", not_pid=pid)
+
+    cli("gateway", "stop")
+    wait_for("the gateway stops", lambda: main_pid() == 0)
+    expect("doctor after a stop", service()["state"], "stopped")
+    cli("ui", "--no-open")
+    pid = wait_supervised("meshy-dcc ui")
+
+    run("desktop-file-validate", ENTRY)
+    cli("gateway", "stop")
+    run("gio", "open", LINK)
+    pid = wait_supervised("a meshy-dcc:// link", not_pid=pid)
+
+    cli("gateway", "stop")
+    guardian = (
+        "import sys; from meshy_dcc_core._server.gateway_guardian import ensure_gateway_daemon as ensure;"
+        "result = ensure(gateway_host='127.0.0.1', gateway_port=19765, registry_dir=None, dcc_type='blender',"
+        " server_bin=sys.argv[1]); assert result['ok'], result"
+    )
+    run(sys.executable, "-c", guardian, exe, PYTHONPATH=str(Path(__file__).parents[2] / "python"))
+    pid = wait_supervised("a connector", not_pid=pid)
+
+    systemctl("set-environment", f"MESHY_DCC_UPDATE_MANIFEST_URL={serve_release(built)}")
+    systemctl("restart", UNIT)
+    pid = wait_supervised("the service with an update to find", not_pid=pid)
+    request = urllib.request.Request(f"http://127.0.0.1:{PORT}/admin/api/update", method="POST")
+    with urllib.request.urlopen(request, timeout=120) as response:
+        expect("Update now", json.load(response)["status"], "restarting")
+    pid = wait_supervised("Update now", not_pid=pid)
+    # The "new" release is the same build, so it reports the old version and the
+    # command says so. Who runs the gateway is what counts here.
+    cli("update", "apply", "--yes", check=False)
+    pid = wait_supervised("update apply", not_pid=pid)
+    systemctl("unset-environment", "MESHY_DCC_UPDATE_MANIFEST_URL")
+
+    cli("telemetry", "on")
+    cli("gateway", "restart", MESHY_DCC_TELEMETRY="0")
+    wait_for("a gateway answers", lambda: serving_pid() not in (0, pid))
+    expect("the gateway stays out of a service that would send telemetry", serving_pid() == main_pid(), False)
+    systemctl("set-environment", "MESHY_DCC_TELEMETRY=0")
+    cli("gateway", "restart", MESHY_DCC_TELEMETRY="0")
+    pid = wait_supervised("a service that sends no telemetry either")
+    systemctl("unset-environment", "MESHY_DCC_TELEMETRY")
+    cli("telemetry", "off")
+
+    run("sudo", "systemctl", "restart", f"user@{os.getuid()}.service")
+    pid = wait_supervised("a new sign-in", not_pid=pid)
+
+    cli("gateway", "stop")
+    with http.server.HTTPServer(("127.0.0.1", PORT), http.server.SimpleHTTPRequestHandler):
+        port_use = cli("doctor")["gateway"]["port_use"]
+        holder = (port_use["state"], port_use["holders"][0]["pid"])
+        expect("doctor names the program on the port", holder, ("other_program", os.getpid()))
+    cli("ui", "--no-open")
+    pid = wait_supervised("the port is free again")
+
+    cli("service", "uninstall")
+    wait_for("the gateway stops with the service", lambda: not Path(f"/proc/{pid}").exists())
+    expect("the unit is gone", systemctl("show", UNIT, "--property=LoadState", "--value"), "not-found")
+    left = [path for path in CONFIG.rglob("*meshy-dcc*") if path.is_symlink() or path.name == UNIT]
+    expect("no file is left", (left, ENTRY.exists()), ([], False))
+    expect("the user's default applications", MIMEAPPS.read_text(encoding="utf-8"), MINE)
+
+
+def check_xdg_open(built: Path) -> None:
+    """``xdg-open`` without a desktop environment, for a path that needs no quotes."""
+    exe = HOME / ".local/bin/meshy-dcc"
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy(built, exe)
+    MIMEAPPS.unlink()
+    run(exe, "service", "install")
+    run(exe, "gateway", "stop")
+    expect(
+        "xdg-mime",
+        run("xdg-mime", "query", "default", "x-scheme-handler/meshy-dcc").strip(),
+        ENTRY.name,
+    )
+    run("xdg-open", LINK, DISPLAY=":99")
+    wait_supervised("xdg-open")
+    run(exe, "service", "uninstall")
+    expect("no default applications are left", MIMEAPPS.exists(), False)
+
+
+def check_container(built: Path) -> None:
+    """Without systemd (and without ``kill`` or ``ps``): links only, started by hand."""
+    script = """set -e
+        meshy-dcc service install > out; cat out
+        grep -q 'not the background service' out
+        meshy-dcc --output json service status | grep -q '"unavailable"'
+        meshy-dcc gateway --daemon --gateway-persist
+        for i in $(seq 100); do
+            meshy-dcc --output json gateway status | grep -q '"healthy": *true' && break
+            sleep 0.2
+        done
+        meshy-dcc gateway stop
+        meshy-dcc service uninstall
+        test -z "$(find ~ -name '*meshy-dcc*.desktop' -o -name mimeapps.list)"
+    """
+    print(
+        run(
+            *("docker", "run", "--rm", "-v", f"{built}:/usr/local/bin/meshy-dcc:ro"),
+            *("debian:trixie-slim", "sh", "-c", script),
+        )
+    )
+    print("ok: a container without systemd")
+
+
+if __name__ == "__main__":
+    binary = Path(sys.argv[1]).resolve()
+    check_service(binary)
+    check_xdg_open(binary)
+    check_container(binary)

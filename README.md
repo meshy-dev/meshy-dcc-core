@@ -74,9 +74,16 @@ yourself. It registers two things for your user account:
 
 - the gateway as a sign-in item. It starts immediately and at each sign-in
   (a LaunchAgent, `ai.meshy.dcc.gateway`, on macOS; a `Run` entry,
-  `MeshyDccGateway`, on Windows);
+  `MeshyDccGateway`, on Windows; a systemd user service, `meshy-dcc-gateway`,
+  on Linux);
 - the handler for `meshy-dcc://` links (a small `Meshy DCC.app` in
-  `~/Applications` on macOS; per-user registry entries on Windows).
+  `~/Applications` on macOS; per-user registry entries on Windows; a desktop
+  entry in `~/.local/share/applications` on Linux).
+
+On Linux without systemd for your user (a container, WSL with systemd off), it
+registers only the links; start the gateway with
+`meshy-dcc gateway --daemon --gateway-persist`. To keep the service running
+without a sign-in, as on a server, run `loginctl enable-linger`.
 
 To skip both, pipe to `MESHY_DCC_NO_SERVICE=1 bash` (or `bash -s -- --no-service`)
 on macOS, or set `$env:MESHY_DCC_NO_SERVICE = "1"` before running the

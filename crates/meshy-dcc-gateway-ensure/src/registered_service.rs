@@ -2,8 +2,8 @@
 //!
 //! Every launcher (the CLI, the sidecar and server guardians) asks here before
 //! it starts a gateway. With a service registered for the endpoint, the
-//! gateway stays up without hosts, and on macOS launchd runs it, so it comes
-//! back after a crash.
+//! gateway stays up without hosts, and on macOS launchd and on Linux systemd
+//! runs it, so it comes back after a crash.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,8 @@ use meshy_dcc_updater::telemetry::{self, disabled_reason_from};
 
 use crate::GatewayLaunchContext;
 use crate::launch_flags::LaunchFlags;
+#[cfg(target_os = "linux")]
+use crate::systemd;
 
 /// macOS LaunchAgent label, and the name of its plist without `.plist`.
 pub const MACOS_LAUNCH_AGENT_LABEL: &str = "ai.meshy.dcc.gateway";
@@ -23,8 +25,8 @@ pub const WINDOWS_RUN_VALUE_NAME: &str = "MeshyDccGateway";
 /// The port a gateway serves unless told otherwise.
 pub const DEFAULT_GATEWAY_PORT: u16 = 19765;
 
-/// Gateway settings that come from the environment only. launchd starts the
-/// service without the caller's environment, so a caller that sets one to
+/// Gateway settings that come from the environment only. launchd and systemd
+/// start the service without the caller's environment, so a caller that sets one to
 /// something else launches its gateway itself.
 /// `python/meshy_dcc_core/constants.py` has the same list.
 const SERVICE_BLIND_ENV: [&str; 19] = [
@@ -74,13 +76,14 @@ fn service_does_as_asked(
             .all(|name| asked(name).is_none() || asked(name) == has(name))
 }
 
-/// The registered service: what it runs, and on macOS the plist saying so.
+/// The registered service: what it runs, and the plist (macOS) or unit file
+/// (Linux) saying so.
 #[derive(Debug, Clone)]
 pub struct RegisteredService {
     program: PathBuf,
     args: Vec<String>,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    plist: PathBuf,
+    #[cfg_attr(windows, allow(dead_code))]
+    definition: PathBuf,
 }
 
 /// The service registered for the gateway at `host:port`, if any. A gateway on
@@ -116,9 +119,9 @@ pub fn replacement_idle_timeout(host: &str, port: u16, running: u64) -> u64 {
     }
 }
 
-/// Have launchd start the gateway described by `context` instead of launching
-/// `exe` directly. `None`, so the caller launches it, when launchd does not
-/// have the service loaded or would run something else: another program or
+/// Have launchd or systemd start the gateway described by `context` instead of
+/// launching `exe` directly. `None`, so the caller launches it, when that does
+/// not have the service loaded or would run something else: another program or
 /// registry, a network listener, an idle timeout, different `flags`, without a
 /// setting of this environment or with telemetry this environment turns off.
 #[must_use]
@@ -136,7 +139,7 @@ pub fn start_registered_service(
     if !same {
         return None;
     }
-    let environment = job_environment(&service.loaded_job()?);
+    let environment = service.environment()?;
     let service_env = |name: &str| environment.get(name).cloned();
     let as_asked = flags.match_service(&service.args, service_env)
         && service_does_as_asked(
@@ -148,13 +151,13 @@ pub fn start_registered_service(
 }
 
 impl RegisteredService {
-    #[cfg(any(target_os = "macos", windows, test))]
-    fn from_command(command: Vec<String>, plist: PathBuf) -> Option<Self> {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+    fn from_command(command: Vec<String>, definition: PathBuf) -> Option<Self> {
         let mut command = command.into_iter();
         Some(Self {
             program: PathBuf::from(command.next()?),
             args: command.collect(),
-            plist,
+            definition,
         })
     }
 
@@ -211,8 +214,13 @@ impl RegisteredService {
     /// service from another's.
     fn loaded_job(&self) -> Option<String> {
         self.job().filter(|job| {
-            job_field(job, "path").is_some_and(|path| same_path(Path::new(path), &self.plist))
+            job_field(job, "path").is_some_and(|path| same_path(Path::new(path), &self.definition))
         })
+    }
+
+    /// The variables launchd starts the loaded service with next.
+    fn environment(&self) -> Option<HashMap<String, String>> {
+        self.loaded_job().map(|job| job_environment(&job))
     }
 
     /// The process launchd runs for the service now.
@@ -280,6 +288,7 @@ fn job_field<'a>(job: &'a str, name: &str) -> Option<&'a str> {
 /// The variables launchd starts the job with next, from its `launchctl print`:
 /// `NAME => value` lines in the sections for the inherited, the default and the
 /// job's own environment, where a later section wins.
+#[cfg(any(target_os = "macos", test))]
 fn job_environment(job: &str) -> HashMap<String, String> {
     let mut in_environment = false;
     let mut variables = HashMap::new();
@@ -294,6 +303,58 @@ fn job_environment(job: &str) -> HashMap<String, String> {
         }
     }
     variables
+}
+
+// ── Linux ──────────────────────────────────────────────────────────────────
+
+#[cfg(target_os = "linux")]
+fn read_registration() -> Option<RegisteredService> {
+    let home = meshy_dcc_paths::user_home()?;
+    systemd::unit_paths(&home, std::env::var_os("XDG_CONFIG_HOME"))
+        .into_iter()
+        .find_map(|path| {
+            let unit = std::fs::read_to_string(&path).ok()?;
+            RegisteredService::from_command(systemd::unit_command(&unit), path)
+        })
+}
+
+#[cfg(target_os = "linux")]
+impl RegisteredService {
+    /// What systemd says about the unit when it loaded this file, not one of
+    /// another home.
+    fn loaded_unit(&self) -> Option<HashMap<String, String>> {
+        systemd::unit_properties().ok().filter(|unit| {
+            unit.get("FragmentPath")
+                .is_some_and(|path| same_path(Path::new(path), &self.definition))
+        })
+    }
+
+    /// The variables systemd starts the loaded service with next.
+    fn environment(&self) -> Option<HashMap<String, String>> {
+        self.loaded_unit()
+            .map(|unit| systemd::unit_environment(&unit))
+    }
+
+    /// The process systemd runs for the service now.
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        let pid = self.loaded_unit()?.get("MainPID")?.parse().ok()?;
+        (pid != 0).then_some(pid)
+    }
+
+    /// Ask systemd to start the service. Does nothing while it runs.
+    pub fn start(&self) -> bool {
+        systemd::systemctl(&["start", systemd::UNIT_NAME]).is_ok()
+    }
+
+    /// As on macOS. systemd does not restart a unit it was asked to stop.
+    pub fn stop_standby(&self, gateway_pid: u32) {
+        let listeners = crate::listener_pids_on_port(self.port());
+        let waits = |pid| listeners.contains(&gateway_pid) && !listeners.contains(&pid);
+        if self.pid().is_some_and(waits) {
+            let _ = systemd::systemctl(&["stop", systemd::UNIT_NAME]);
+        }
+    }
 }
 
 // ── Windows ────────────────────────────────────────────────────────────────
@@ -333,16 +394,16 @@ fn split_command(command: &str) -> Vec<String> {
         .collect()
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn read_registration() -> Option<RegisteredService> {
     None
 }
 
-/// Only launchd can be asked to run the service; elsewhere it is launched like
-/// any other gateway.
-#[cfg(not(target_os = "macos"))]
+/// Only launchd and systemd can be asked to run the service; elsewhere it is
+/// launched like any other gateway.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl RegisteredService {
-    fn loaded_job(&self) -> Option<String> {
+    fn environment(&self) -> Option<HashMap<String, String>> {
         None
     }
 

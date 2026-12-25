@@ -1,13 +1,17 @@
 //! OS background service and `meshy-dcc://` URL scheme registration.
 //!
-//! All plist, app-bundle, and Windows registry payloads are constructed via pure
-//! plan structs so every platform layout can be unit-tested without mutating the
-//! host OS.
+//! All plist, app-bundle, systemd unit, desktop entry, and Windows registry
+//! payloads are constructed via pure plan structs so every platform layout can be
+//! unit-tested without mutating the host OS.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use serde::Serialize;
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod linux;
+pub use linux::{LinuxServicePlan, build_linux_plan};
 
 /// macOS LaunchAgent reverse-DNS label.
 ///
@@ -35,7 +39,7 @@ pub const MACOS_OSACOMPILE_PATH: &str = "/usr/bin/osacompile";
 pub const MACOS_PLIST_BUDDY_PATH: &str = "/usr/libexec/PlistBuddy";
 /// macOS `codesign` tool path used to ad-hoc sign the patched URL-handler bundle.
 pub const MACOS_CODESIGN_PATH: &str = "/usr/bin/codesign";
-/// Custom URL scheme registered on macOS and Windows.
+/// Custom URL scheme registered on macOS, Windows and Linux.
 pub const URL_SCHEME: &str = "meshy-dcc";
 /// Windows Run key value name for gateway autostart.
 pub use meshy_dcc_gateway_ensure::registered_service::WINDOWS_RUN_VALUE_NAME;
@@ -540,7 +544,7 @@ pub fn install_service(opts: &InstallOptions) -> anyhow::Result<serde_json::Valu
     .into());
 
     let exe = meshy_dcc_updater::current_exe().context("resolving current meshy-dcc executable")?;
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     let home = dirs::home_dir().context("could not determine user home directory")?;
 
     #[cfg(target_os = "macos")]
@@ -634,13 +638,30 @@ pub fn install_service(opts: &InstallOptions) -> anyhow::Result<serde_json::Valu
         }))
     }
 
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
     {
-        let _ = (home, exe, opts);
+        anyhow::ensure!(
+            opts.app.is_none(),
+            "--app is for the Meshy DCC app on macOS"
+        );
+        let plan = linux::current_plan(&exe)?;
+        if opts.dry_run {
+            return Ok(serde_json::json!({
+                "status": "dry_run",
+                "platform": "linux",
+                "plan": plan,
+            }));
+        }
+        linux::install(&plan)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = (exe, opts);
         Ok(serde_json::json!({
             "status": "unsupported",
             "platform": std::env::consts::OS,
-            "message": "Background service installation is currently automated for macOS and Windows; run `meshy-dcc gateway --daemon` directly on this platform.",
+            "message": "Background service installation is automated for macOS, Windows and Linux; run `meshy-dcc gateway --daemon` directly on this platform.",
         }))
     }
 }
@@ -648,7 +669,7 @@ pub fn install_service(opts: &InstallOptions) -> anyhow::Result<serde_json::Valu
 /// Report installation status of the background service and URL handler for the current OS.
 pub fn service_status() -> anyhow::Result<serde_json::Value> {
     let exe = meshy_dcc_updater::current_exe().context("resolving current meshy-dcc executable")?;
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     let home = dirs::home_dir().context("could not determine user home directory")?;
 
     #[cfg(target_os = "macos")]
@@ -702,9 +723,12 @@ pub fn service_status() -> anyhow::Result<serde_json::Value> {
         }))
     }
 
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
+    return Ok(linux::status(&linux::current_plan(&exe)?));
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
-        let _ = (home, exe);
+        let _ = exe;
         Ok(serde_json::json!({
             "platform": std::env::consts::OS,
             "installed": false,
@@ -718,7 +742,7 @@ pub fn service_status() -> anyhow::Result<serde_json::Value> {
 /// applet is removed.
 pub fn uninstall_service(dry_run: bool) -> anyhow::Result<serde_json::Value> {
     let exe = meshy_dcc_updater::current_exe().context("resolving current meshy-dcc executable")?;
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     let home = dirs::home_dir().context("could not determine user home directory")?;
 
     #[cfg(target_os = "macos")]
@@ -767,9 +791,12 @@ pub fn uninstall_service(dry_run: bool) -> anyhow::Result<serde_json::Value> {
         }))
     }
 
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
+    return linux::uninstall(&linux::current_plan(&exe)?, dry_run);
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
-        let _ = (home, exe, dry_run);
+        let _ = (exe, dry_run);
         Ok(serde_json::json!({
             "status": "unsupported",
             "platform": std::env::consts::OS,
@@ -1200,8 +1227,16 @@ fn apply_macos_install(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn restart_service() -> anyhow::Result<()> {
+    use meshy_dcc_gateway_ensure::systemd;
+    systemd::systemctl(&["restart", systemd::UNIT_NAME])
+        .map(drop)
+        .map_err(|error| anyhow::anyhow!("Could not restart the background service: {error}"))
+}
+
 #[cfg(target_os = "macos")]
-pub(super) fn restart_launch_agent() -> anyhow::Result<()> {
+pub(super) fn restart_service() -> anyhow::Result<()> {
     let uid = unsafe { libc::getuid() };
     let output = std::process::Command::new("launchctl")
         .args([

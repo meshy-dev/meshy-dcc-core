@@ -5,6 +5,14 @@ one version line.
 
 ## 0.4.3 (unreleased)
 
+### Added
+
+- `meshy-dcc service install` works on Linux. A systemd user service starts
+  Meshy DCC at sign-in and again after a crash, and `meshy-dcc://` links open
+  it. Where systemd does not run user services, as in a container or in WSL with
+  systemd off, only the links are registered and the command says how to start
+  Meshy DCC yourself. `meshy-dcc doctor` reports how the service is doing.
+
 ### Changed
 
 - Sending a model to an app that is not running asks for your Meshy account

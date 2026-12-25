@@ -161,6 +161,40 @@ jobs:
           DISPLAY: ":99"
         run: cargo test --no-fail-fast -p meshy-dcc-paths -p meshy-dcc-process -p meshy-dcc-gateway-ensure -p meshy-dcc-transport -p meshy-dcc-shm -p meshy-dcc-capture
 
+  linux-service:
+    # `meshy-dcc service` and meshy-dcc:// links with the real systemd, and in a
+    # container without it.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      # The gateway's admin feature builds admin-ui in its build script.
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: admin-ui/package-lock.json
+      - run: rustup show active-toolchain
+      # Restored only, for the reason given in rust-linux.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-clippy-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-clippy-${{ runner.os }}-
+      - run: cargo build -p meshy-dcc
+      - name: A user session with systemd, and the tools that open links
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends desktop-file-utils libglib2.0-bin xdg-utils
+          sudo loginctl enable-linger "$USER"
+      - run: python3 scripts/ci/check_linux_service.py target/debug/meshy-dcc
+
   rust-checks:
     runs-on: ubuntu-latest
     timeout-minutes: 20
