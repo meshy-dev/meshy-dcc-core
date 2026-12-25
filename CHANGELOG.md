@@ -19,6 +19,9 @@ one version line.
 
 ### Changed
 
+- Sending a model to an app that is not running asks for your Meshy account
+  first when none is connected or it has to be connected again. The app
+  starts by itself once you have connected, and stays closed if you cancel.
 - When telemetry is turned off only in the current terminal, a gateway started
   there runs without the background service on macOS and Linux. The command now
   says so, and how to turn telemetry off for good and keep the service.
