@@ -12,7 +12,7 @@ one version line.
   grant permission by tool name can allow it without a prompt. `lifecycle`
   keeps all its actions, and still needs permission to change anything.
 
-## 0.4.2 (unreleased)
+## 0.4.2 (2026-12-25)
 
 ### Added
 
