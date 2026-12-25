@@ -23,7 +23,7 @@ pub const GITHUB_RELEASES: &str = "https://github.com/meshy-dev/meshy-dcc-core/r
 pub const LATEST_URL: &str = "https://cdn.meshy.ai/meshy-dcc-core/latest.txt";
 
 const MANIFEST_PREFIX: &str = "meshy-dcc-update-manifest-";
-// Apple Silicon only on macOS; Linux is not published yet.
+// Apple Silicon only on macOS, x86_64 only elsewhere.
 const PLATFORMS: &[&str] = &["linux-x86_64", "windows-x86_64", "macos-arm64"];
 
 /// Signed install catalog feed on each CDN host, in the order to try them;

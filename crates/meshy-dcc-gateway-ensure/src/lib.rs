@@ -241,7 +241,9 @@ pub async fn gateway_health_ok(host: &str, port: u16) -> bool {
 /// caller-specified timeout. Another program's 200 does not count.
 pub async fn gateway_health_ok_with_timeout(host: &str, port: u16, timeout: Duration) -> bool {
     let url = format!("http://{host}:{port}/health");
-    let client = match local_client_builder().timeout(timeout).build() {
+    // A gateway answers itself; another program could send this anywhere.
+    let client = local_client_builder().redirect(reqwest::redirect::Policy::none());
+    let client = match client.timeout(timeout).build() {
         Ok(c) => c,
         Err(_) => return false,
     };

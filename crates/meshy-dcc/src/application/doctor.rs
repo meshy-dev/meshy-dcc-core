@@ -189,7 +189,7 @@ pub async fn run_doctor(request: DoctorRequest) -> anyhow::Result<Value> {
     // systemd is the only service manager here that can say how it is doing.
     #[cfg(target_os = "linux")]
     {
-        let service = crate::application::service::service_status()?["service"].take();
+        let service = crate::application::service::service_status().await?["service"].take();
         if matches!(service["state"].as_str(), Some("failed" | "not_loaded")) {
             snapshot["status"] = json!("degraded");
         }

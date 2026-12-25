@@ -4,7 +4,10 @@
 CI only: it installs the service for the current user, on the gateway's default
 port, and changes the user's systemd environment.
 
-    check_linux_service.py path/to/meshy-dcc
+    check_linux_service.py path/to/meshy-dcc [--service-only]
+
+``--service-only`` leaves out ``xdg-open`` and the container without systemd,
+for when this runs in a container itself.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -39,7 +43,7 @@ AWKWARD = HOME / 'it\'s a "test" 100% $HOME \\ 美术'
 os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
 
 
-def run(*command: str | Path, check: bool = True, **env: str) -> str:
+def completed(*command: str | Path, check: bool = True, **env: str) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(
         [str(part) for part in command],
         env={**os.environ, **env},
@@ -51,7 +55,11 @@ def run(*command: str | Path, check: bool = True, **env: str) -> str:
     )
     if check and result.returncode:
         raise SystemExit(f"{command} exited with {result.returncode}\n{result.stdout}\n{result.stderr}")
-    return result.stdout
+    return result
+
+
+def run(*command: str | Path, check: bool = True, **env: str) -> str:
+    return completed(*command, check=check, **env).stdout
 
 
 def systemctl(*args: str, check: bool = True) -> str:
@@ -112,6 +120,61 @@ def serve_release(binary: Path) -> str:
     return f"{base}/manifest.json"
 
 
+def port_is_open() -> bool:
+    with socket.socket() as client:
+        return client.connect_ex(("127.0.0.1", PORT)) == 0
+
+
+def restarting_process() -> int | None:
+    """Return the ``gateway restart`` that the gateway started, if there is one."""
+    for command in Path("/proc").glob("[0-9]*/cmdline"):
+        with suppress(OSError):
+            if b"\0gateway\0restart\0" in command.read_bytes():
+                return int(command.parent.name)
+    return None
+
+
+def check_restart_lock(what: str, exe: Path, pid: int, restart) -> int:
+    """Look for the gateway from outside while a restart has none running.
+
+    The other command asks for a gateway that systemd would not run, so it gets
+    one of its own if the restart does not keep it from starting any.
+    *restart* begins the restart and returns the process doing it.
+    """
+    for _attempt in range(5):
+        process = restart()
+        deadline = time.monotonic() + 60
+        # Not by asking the port: that many connections keep a gateway from stopping.
+        while Path(f"/proc/{pid}").exists():
+            if time.monotonic() > deadline:
+                raise SystemExit(f"{what}: the old gateway did not stop")
+            time.sleep(0.001)
+        os.kill(process, signal.SIGSTOP)
+        held = main_pid() == 0
+        other = subprocess.Popen(
+            [exe, "--output", "json", "--non-interactive", "ui", "--no-open"],
+            env={**os.environ, "MESHY_DCC_NO_ADMIN": "1"},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        time.sleep(2)
+        if held:
+            expect(f"{what}: another command starts no gateway", port_is_open(), False)
+        os.kill(process, signal.SIGCONT)
+        _, said = other.communicate(timeout=120)
+        expect(
+            f"{what}: the other command gets the gateway", (other.returncode, said if other.returncode else ""), (0, "")
+        )
+        pid = wait_supervised(f"{what} with another command looking for the gateway", not_pid=pid)
+        wait_for("the restart ends", lambda: restarting_process() is None)
+        if held:
+            return pid
+        print(f"{what}: systemd had started the new gateway already; once more", flush=True)
+    raise SystemExit(f"{what}: the restart was never caught between the two gateways")
+
+
 def check_service(built: Path) -> None:
     AWKWARD.mkdir()
     exe = AWKWARD / "meshy-dcc"
@@ -136,7 +199,8 @@ def check_service(built: Path) -> None:
     installed = cli("service", "install", MESHY_DCC_GATEWAY_PORT="29765")
     systemctl("unset-environment", "MESHY_DCC_GATEWAY_PORT")
     expect("install", installed["status"], "installed")
-    expect("install starts it", installed["gateway_restart"]["status"] in ("started", "not_needed"), True)
+    started = installed["gateway_restart"]
+    expect("install starts it", started if started["status"] not in ("started", "not_needed") else None, None)
     pid = wait_supervised("systemd runs the gateway from a path that needs escaping")
     expect("the program", Path(f"/proc/{pid}/exe").resolve(), exe)
     expect("starts at sign-in", systemctl("is-enabled", UNIT), "enabled")
@@ -147,6 +211,22 @@ def check_service(built: Path) -> None:
     pid = wait_supervised("comes back after kill -9", not_pid=pid)
     cli("gateway", "restart")
     pid = wait_supervised("gateway restart", not_pid=pid)
+    restarts = []
+
+    def begin(*args: str) -> int:
+        command = [exe, "--output", "json", "--non-interactive", *args]
+        restarts.append(subprocess.Popen(command, stdin=subprocess.DEVNULL))
+        return restarts[-1].pid
+
+    pid = check_restart_lock("gateway restart", exe, pid, lambda: begin("gateway", "restart"))
+
+    # Neither program that can say who serves the port.
+    tools = HOME / "tools"
+    tools.mkdir()
+    (tools / "systemctl").symlink_to(shutil.which("systemctl"))
+    status = cli("service", "status", PATH=str(tools))["service"]
+    expect("status without ss and lsof", (status["state"], status["pid"]), ("port_unknown", pid))
+    expect("it says what is missing", "`ss`" in status["message"], True)
 
     cli("gateway", "stop")
     wait_for("the gateway stops", lambda: main_pid() == 0)
@@ -171,22 +251,38 @@ def check_service(built: Path) -> None:
     systemctl("set-environment", f"MESHY_DCC_UPDATE_MANIFEST_URL={serve_release(built)}")
     systemctl("restart", UNIT)
     pid = wait_supervised("the service with an update to find", not_pid=pid)
-    request = urllib.request.Request(f"http://127.0.0.1:{PORT}/admin/api/update", method="POST")
-    with urllib.request.urlopen(request, timeout=120) as response:
-        expect("Update now", json.load(response)["status"], "restarting")
+
+    def update_now() -> int:
+        request = urllib.request.Request(f"http://127.0.0.1:{PORT}/admin/api/update", method="POST")
+        with urllib.request.urlopen(request, timeout=120) as response:
+            expect("Update now", json.load(response)["status"], "restarting")
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if process := restarting_process():
+                return process
+        raise SystemExit("Update now did not restart the gateway")
+
+    update_now()
     pid = wait_supervised("Update now", not_pid=pid)
+    wait_for("the restart ends", lambda: restarting_process() is None)
+    pid = check_restart_lock("Update now", exe, pid, update_now)
     # The "new" release is the same build, so it reports the old version and the
     # command says so. Who runs the gateway is what counts here.
     cli("update", "apply", "--yes", check=False)
     pid = wait_supervised("update apply", not_pid=pid)
+    pid = check_restart_lock("update apply", exe, pid, lambda: begin("update", "apply", "--yes"))
     systemctl("unset-environment", "MESHY_DCC_UPDATE_MANIFEST_URL")
 
     cli("telemetry", "on")
-    cli("gateway", "restart", MESHY_DCC_TELEMETRY="0")
+    restart = (exe, "--output", "json", "--non-interactive", "gateway", "restart")
+    result = completed(*restart, MESHY_DCC_TELEMETRY="0")
+    expect("the output is JSON", isinstance(json.loads(result.stdout), dict), True)
+    expect("a hint says why", result.stderr.count("`meshy-dcc telemetry off`"), 1)
     wait_for("a gateway answers", lambda: serving_pid() not in (0, pid))
     expect("the gateway stays out of a service that would send telemetry", serving_pid() == main_pid(), False)
     systemctl("set-environment", "MESHY_DCC_TELEMETRY=0")
-    cli("gateway", "restart", MESHY_DCC_TELEMETRY="0")
+    result = completed(*restart, MESHY_DCC_TELEMETRY="0")
+    expect("no hint when the service runs it", "telemetry off" in result.stderr, False)
     pid = wait_supervised("a service that sends no telemetry either")
     systemctl("unset-environment", "MESHY_DCC_TELEMETRY")
     cli("telemetry", "off")
@@ -199,6 +295,12 @@ def check_service(built: Path) -> None:
         port_use = cli("doctor")["gateway"]["port_use"]
         holder = (port_use["state"], port_use["holders"][0]["pid"])
         expect("doctor names the program on the port", holder, ("other_program", os.getpid()))
+        status = cli("service", "status")["service"]
+        expect(
+            "so does the service's status",
+            (status["state"], f"(process {os.getpid()})" in status["message"]),
+            ("stopped", True),
+        )
     cli("ui", "--no-open")
     pid = wait_supervised("the port is free again")
 
@@ -256,5 +358,6 @@ def check_container(built: Path) -> None:
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     check_service(binary)
-    check_xdg_open(binary)
-    check_container(binary)
+    if "--service-only" not in sys.argv[2:]:
+        check_xdg_open(binary)
+        check_container(binary)

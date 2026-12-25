@@ -11,19 +11,28 @@ one version line.
   Meshy DCC at sign-in and again after a crash, and `meshy-dcc://` links open
   it. Where systemd does not run user services, as in a container or in WSL with
   systemd off, only the links are registered and the command says how to start
-  Meshy DCC yourself. `meshy-dcc doctor` reports how the service is doing.
+  Meshy DCC yourself. `meshy-dcc doctor` and `meshy-dcc service status` report
+  how the service is doing, and name the program that holds its port.
+- Meshy DCC Core is published for Linux x86_64 with glibc 2.28 or newer: through
+  `install.sh`, npm, and a `manylinux_2_28` wheel. No app has a Linux connector
+  yet.
 
 ### Changed
 
 - Sending a model to an app that is not running asks for your Meshy account
   first when none is connected or it has to be connected again. The app
   starts by itself once you have connected, and stays closed if you cancel.
+- When telemetry is turned off only in the current terminal, a gateway started
+  there runs without the background service on macOS and Linux. The command now
+  says so, and how to turn telemetry off for good and keep the service.
 
 ### Fixed
 
 - On Linux, `meshy-dcc update apply` runs the new version right away and restarts
   the gateway onto it. Updates are staged in `~/.local/share/meshy-dcc`, and
   Meshy DCC works on systems without a `kill` program.
+- `meshy-dcc service install` no longer asks for a gateway restart when the
+  service it started comes up while it is being checked.
 
 ## 0.4.2 (2026-12-25)
 

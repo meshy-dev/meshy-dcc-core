@@ -1474,6 +1474,9 @@ class _Systemd:
         ({"MESHY_DCC_GATEWAY_ADMIN_DB": "/a b.db"}, "", "", False),
         ({"MESHY_DCC_GATEWAY_ADMIN_DB": "/a b.db"}, "", 'A=1 "MESHY_DCC_GATEWAY_ADMIN_DB=/a b.db"', True),
         ({"MESHY_DCC_GATEWAY_ADMIN_DB": "/a b.db"}, "MESHY_DCC_GATEWAY_ADMIN_DB=$'/a b.db'\n", "", True),
+        # One apostrophe must not hide the other variables.
+        ({"DO_NOT_TRACK": "1"}, "", "C=it's MESHY_DCC_TELEMETRY=0", True),
+        ({"MESHY_DCC_GATEWAY_ADMIN_DB": "/it's.db"}, "MESHY_DCC_GATEWAY_ADMIN_DB=$'/it\\'s.db'\n", "", True),
     ],
 )
 def test_a_registered_service_is_started_by_systemd(tmp_path, monkeypatch, caller, session, own, by_systemd):
@@ -1490,6 +1493,13 @@ def test_a_registered_service_is_started_by_systemd(tmp_path, monkeypatch, calle
     else:
         # Launched here, but it stays up like the service.
         assert launched[0][launched[0].index("--gateway-idle-timeout-secs") + 1] == "0"
+
+
+def test_the_words_systemd_writes_are_read_as_in_rust():
+    """systemd.rs reads the same samples."""
+    samples = Path(__file__).parent / "fixtures" / "systemd-words.json"
+    for sample in json.loads(samples.read_text(encoding="utf-8")):
+        assert gws._words(sample["text"]) == sample["words"], sample["text"]
 
 
 @pytest.mark.real_install_locations

@@ -667,7 +667,7 @@ pub fn install_service(opts: &InstallOptions) -> anyhow::Result<serde_json::Valu
 }
 
 /// Report installation status of the background service and URL handler for the current OS.
-pub fn service_status() -> anyhow::Result<serde_json::Value> {
+pub async fn service_status() -> anyhow::Result<serde_json::Value> {
     let exe = meshy_dcc_updater::current_exe().context("resolving current meshy-dcc executable")?;
     #[cfg(target_os = "macos")]
     let home = dirs::home_dir().context("could not determine user home directory")?;
@@ -724,7 +724,7 @@ pub fn service_status() -> anyhow::Result<serde_json::Value> {
     }
 
     #[cfg(target_os = "linux")]
-    return Ok(linux::status(&linux::current_plan(&exe)?));
+    return Ok(linux::status(&linux::current_plan(&exe)?).await);
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {

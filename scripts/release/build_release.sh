@@ -4,7 +4,12 @@
 # paths of the build machine inside.
 #
 #   scripts/release/build_release.sh [out_dir]      (default: dist/release)
+#
+# On Linux (x86_64, needs Docker and Node) the Rust code is built in the
+# manylinux_2_28 container, so that it runs with glibc 2.28 and newer.
 set -euo pipefail
+
+manylinux=quay.io/pypa/manylinux_2_28_x86_64:2026.12.19-1@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo"
@@ -12,6 +17,29 @@ cd "$repo"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target/release-build}"
 out="${1:-dist/release}"
 mkdir -p "$out"
+
+linux=0
+if [[ "$(uname -s)" == Linux ]]; then linux=1; fi
+if [[ "$linux" == 1 && "${AUDITWHEEL_POLICY:-}" != manylinux_2_28 ]]; then
+    # The container has no Node: build the management page here.
+    npm --prefix admin-ui ci --ignore-scripts
+    npm --prefix admin-ui run build
+    # Everything keeps its path, so the check for this machine's paths at the
+    # end looks for the right ones. The Rust toolchain itself needs only glibc
+    # 2.17.
+    rustup show active-toolchain
+    cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+    rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+    out="$(cd "$out" && pwd)"
+    exec docker run --rm --user "$(id -u):$(id -g)" --workdir "$repo" \
+        --volume "$repo:$repo" --volume "$out:$out" \
+        --volume "$cargo_home:$cargo_home" --volume "$rustup_home:$rustup_home" \
+        --env HOME="$HOME" --env CARGO_HOME="$cargo_home" --env RUSTUP_HOME="$rustup_home" \
+        --env XDG_CACHE_HOME=/tmp/cache --env XDG_DATA_HOME=/tmp/data \
+        --env MESHY_DCC_ADMIN_UI_PREBUILT=1 \
+        "$manylinux" bash -c 'PATH="$CARGO_HOME/bin:/opt/python/cp311-cp311/bin:$PATH" exec "$@"' - \
+        "$repo/scripts/release/build_release.sh" "$out"
+fi
 
 # Panic locations and file!() keep absolute paths of dependencies and of this
 # checkout; map them to fixed prefixes. With the rust-src component installed,
@@ -37,13 +65,16 @@ case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) exe=".exe"; python=python ;; esa
 # Features come from [tool.maturin] in pyproject.toml.
 # Build the wheel first: maturin adds macOS dynamic-lookup rustflags, so doing
 # native builds first invalidates the warm wheel dependency fingerprints.
+maturin=(uvx --from 'maturin>=1.0,<2.0' maturin build --profile dist --compression-level 9 --out "$out")
 if [[ "$(uname -s)" == "Darwin" ]]; then
     # Rust 1.95's Darwin cdylib stripping can misalign LINKEDIT string tables,
     # rejected by macOS 27 dyld (rust-lang/rust#158410). Keep the wheel unstripped
     # until the pinned toolchain includes the fix; executable profiles stay intact.
-    CARGO_PROFILE_DIST_STRIP=none uvx --from 'maturin>=1.0,<2.0' maturin build --profile dist --compression-level 9 --out "$out"
+    CARGO_PROFILE_DIST_STRIP=none "${maturin[@]}"
+elif [[ "$linux" == 1 ]]; then
+    "${maturin[@]}" --compatibility manylinux_2_28
 else
-    uvx --from 'maturin>=1.0,<2.0' maturin build --profile dist --compression-level 9 --out "$out"
+    "${maturin[@]}"
 fi
 
 # Desktop releases ship the single Multi-Call `meshy-dcc` binary (CLI +
@@ -61,3 +92,7 @@ for binary in "${binaries[@]}"; do
 done
 
 "$python" scripts/release/scrub_artifacts.py "$repo" "$out"
+if [[ "$linux" == 1 ]]; then
+    "$python" scripts/ci/check_python_wheel.py --profile abi3 --platform linux-x86_64 "$out"/*.whl
+    "$python" scripts/ci/check_glibc.py "$out/meshy-dcc" "$out"/*.whl
+fi

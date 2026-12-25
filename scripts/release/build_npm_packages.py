@@ -3,7 +3,8 @@ r"""Build the npm packages: `meshy-dcc` plus one binary package per platform.
 
   build_npm_packages.py --version 0.4.0 --out <dir> \\
       [--macos-arm64 <dir with meshy-dcc>] \\
-      [--windows-x86_64 <dir with meshy-dcc.exe>]
+      [--windows-x86_64 <dir with meshy-dcc.exe>] \\
+      [--linux-x86_64 <dir with meshy-dcc>]
 
 `meshy-dcc` holds only the launcher (npm/meshy-dcc/bin/meshy-dcc.js) and lists
 the platform packages as optional dependencies, so npm installs just the one
@@ -27,6 +28,7 @@ SCOPE = "@meshy-ai"
 PLATFORMS = {
     "macos-arm64": ("darwin", "arm64", ""),
     "windows-x86_64": ("win32", "x64", ".exe"),
+    "linux-x86_64": ("linux", "x64", ""),
 }
 COMMON = {
     "license": "MIT",

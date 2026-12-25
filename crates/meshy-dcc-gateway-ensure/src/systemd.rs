@@ -74,7 +74,10 @@ pub(crate) fn unit_command(unit: &str) -> Vec<String> {
 }
 
 /// Split what systemd writes as a list of words: `plain "quoted" $'quoted'`,
-/// with backslash escapes.
+/// with backslash escapes. A quote inside a word is part of it: systemd 239
+/// (RHEL 8) does not quote the words of `Environment=` at all, and prints
+/// `[unprintable]` for one with a space. `_words` in the Python launcher's
+/// `_gateway_service.py` reads the same way.
 #[cfg(any(target_os = "linux", test))]
 fn split_words(text: &str) -> Vec<String> {
     let mut words = Vec::new();
@@ -88,13 +91,21 @@ fn split_words(text: &str) -> Vec<String> {
                 Some('t') => '\t',
                 escaped => escaped.unwrap_or('\\'),
             }),
-            '"' | '\'' if quote.is_none() => {
+            '"' | '\''
+                if quote.is_none()
+                    && word
+                        .as_ref()
+                        .is_none_or(|word| word.is_empty() || word.ends_with('=')) =>
+            {
                 quote = Some(c);
                 word.get_or_insert_default();
             }
             _ if quote == Some(c) => quote = None,
-            '$' if quote.is_none() && chars.peek() == Some(&'\'') => {}
-            _ if quote.is_none() && c.is_whitespace() => words.extend(word.take()),
+            '$' if quote.is_none() && chars.peek() == Some(&'\'') => {
+                quote = chars.next();
+                word.get_or_insert_default();
+            }
+            _ if quote.is_none() && c.is_ascii_whitespace() => words.extend(word.take()),
             _ => word.get_or_insert_default().push(c),
         }
     }
@@ -242,12 +253,72 @@ mod tests {
         );
     }
 
+    /// The Python launcher reads the same samples.
+    #[test]
+    fn the_words_systemd_writes_are_read_as_in_python() {
+        let samples = include_str!("../../../tests/fixtures/systemd-words.json");
+        let samples: Vec<serde_json::Value> = serde_json::from_str(samples).unwrap();
+        for sample in samples {
+            let words = split_words(sample["text"].as_str().unwrap());
+            assert_eq!(serde_json::json!(words), sample["words"], "{sample}");
+        }
+    }
+
     #[test]
     fn unit_properties_are_read_by_name() {
         let unit = properties("LoadState=loaded\nMainPID=42\nEnvironment=A=1 \"B=x y\"\n");
         assert_eq!(unit["MainPID"], "42");
         let environment = variables(split_words(&unit["Environment"]));
         assert_eq!((&*environment["A"], &*environment["B"]), ("1", "x y"));
+    }
+
+    /// Printed by systemd 239 on Rocky Linux 8 for a unit with
+    /// `Environment=A=1 "B=x y" "C=it's" "D=q\\"q" "E=美术"`.
+    #[test]
+    fn systemd_239_output_is_understood() {
+        let unit = properties(
+            r#"MainPID=367
+Environment=A=1 [unprintable] C=it's D=q"q E=美术
+LoadState=loaded
+ActiveState=active
+FragmentPath=/home/artist/.config/systemd/user/meshy-dcc-gateway.service
+UnitFileState=enabled
+"#,
+        );
+        assert_eq!(
+            [
+                &*unit["LoadState"],
+                &unit["ActiveState"],
+                &unit["UnitFileState"],
+                &unit["MainPID"]
+            ],
+            ["loaded", "active", "enabled", "367"]
+        );
+        let environment = variables(split_words(&unit["Environment"]));
+        let expected = [("A", "1"), ("C", "it's"), ("D", "q\"q"), ("E", "美术")];
+        assert_eq!(
+            environment,
+            expected
+                .map(|(name, value)| (name.into(), value.into()))
+                .into()
+        );
+
+        let removed = properties(
+            "MainPID=0\nEnvironment=\nLoadState=not-found\nActiveState=inactive\nFragmentPath=\nUnitFileState=\n",
+        );
+        assert_eq!(removed["LoadState"], "not-found");
+
+        // `show-environment`
+        let session = r#"HOME=/home/artist
+PROBE=$'a b "c" $d \\e'
+QUOTE=$'it\'s'
+UNICODE=$'美术 x'"#;
+        let session = variables(session.lines().flat_map(split_words));
+        assert_eq!(session["PROBE"], r#"a b "c" $d \e"#);
+        assert_eq!(
+            [&*session["HOME"], &session["QUOTE"], &session["UNICODE"]],
+            ["/home/artist", "it's", "美术 x"]
+        );
     }
 
     #[test]

@@ -1,0 +1,14 @@
+[
+  {"text": "", "words": []},
+  {"text": "A=1  B=2\tC=3", "words": ["A=1", "B=2", "C=3"]},
+  {"text": "A=1 [unprintable] C=it's D=q\"q E=美术", "words": ["A=1", "[unprintable]", "C=it's", "D=q\"q", "E=美术"]},
+  {"text": "A=1 \"B=x \\\"y\\\"\" $'C=it\\'s\\n' D=  E=", "words": ["A=1", "B=x \"y\"", "C=it's\n", "D=", "E="]},
+  {"text": "\"B=it's here\" C=2", "words": ["B=it's here", "C=2"]},
+  {"text": "X=$'/home/it\\'s/admin.db'", "words": ["X=/home/it's/admin.db"]},
+  {"text": "PROBE=$'a b \"c\" $d \\\\e'", "words": ["PROBE=a b \"c\" $d \\e"]},
+  {"text": "P=$'cost $' Q=a$'b c'd", "words": ["P=cost $", "Q=ab cd"]},
+  {"text": "A='x y' B=\"x y\" C=\"\"", "words": ["A=x y", "B=x y", "C="]},
+  {"text": "A=\\$HOME\\ x B=tab\\there C=\\\\", "words": ["A=$HOME x", "B=tab\there", "C=\\"]},
+  {"text": "A=美\u3000术 B=x\u202fy C=1", "words": ["A=美\u3000术", "B=x\u202fy", "C=1"]},
+  {"text": "A=\"never closed", "words": ["A=never closed"]}
+]

@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import shlex
 import subprocess
 import sys
 from typing import Union
@@ -175,11 +174,36 @@ ServiceManager = Union[LaunchdService, SystemdService]
 
 
 def _words(text: str) -> list[str]:
-    """Split what systemd writes as ``plain "quoted" $'quoted'``; unreadable counts as unset."""
-    try:
-        return shlex.split(text.replace("$'", "'"))
-    except ValueError:
-        return []
+    """Split what systemd writes as ``plain "quoted" $'quoted'``, with backslash escapes.
+
+    A quote inside a word is part of it: systemd 239 (RHEL 8) does not quote the
+    words of ``Environment=`` at all. ``split_words`` in ``systemd.rs`` reads the
+    same way; ``tests/fixtures/systemd-words.json`` holds the samples of both.
+    """
+    words: list[str] = []
+    word: str | None = None
+    quote = ""
+    at = 0
+    while at < len(text):
+        char = text[at]
+        at += 1
+        if char == "\\":
+            escaped = text[at : at + 1] or char
+            at += 1
+            word = (word or "") + {"n": "\n", "t": "\t"}.get(escaped, escaped)
+        elif char in "\"'" and not quote and (not word or word.endswith("=")):
+            quote, word = char, word or ""
+        elif char == quote:
+            quote = ""
+        elif not quote and text.startswith("$'", at - 1):
+            quote, word = "'", word or ""
+            at += 1
+        elif not quote and char in " \t\n\r\f":
+            words += [] if word is None else [word]
+            word = None
+        else:
+            word = (word or "") + char
+    return words if word is None else [*words, word]
 
 
 def start_registered_service(cmd: list[str], env: dict[str, str], registry_path: Path) -> ServiceManager | None:

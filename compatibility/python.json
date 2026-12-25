@@ -64,8 +64,7 @@
       "platforms": {
         "linux-x86_64": {
           "allowed_platform_tags": [
-            "manylinux_2_17_x86_64",
-            "manylinux2014_x86_64"
+            "manylinux_2_28_x86_64"
           ]
         },
         "windows-x86_64": {

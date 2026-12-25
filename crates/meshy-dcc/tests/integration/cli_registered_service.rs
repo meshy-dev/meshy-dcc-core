@@ -336,10 +336,14 @@ fn a_restart_with_another_registry_leaves_the_service_running() {
 #[test]
 fn settings_the_service_cannot_see_keep_the_gateway_out_of_launchd() {
     let service = Service::registered(true);
+    service.run(&["telemetry", "on"]);
     let mut ui = service.cli(service.port, &["ui", "--no-open"]);
     ui.env("MESHY_DCC_GATEWAY_ADMIN_DB", service.path("other.db"))
         .env("MESHY_DCC_NO_ADMIN", "0");
-    json_output(&ui.output().unwrap());
+    // Telemetry is not what keeps it out, so turning it off would not help.
+    let output = ui.env("DO_NOT_TRACK", "1").output().unwrap();
+    json_output(&output);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("telemetry off"));
     assert_eq!(service.service_pid(), None);
     assert_eq!(idle_timeout(service.port), 0);
     assert!(service.path("other.db").exists());
@@ -368,7 +372,12 @@ fn telemetry_turned_off_here_keeps_the_gateway_out_of_launchd_only_when_the_serv
             &["gateway", "restart", "--port", &port],
         ] {
             let mut command = service.cli(service.port, args);
-            json_output(&command.env(caller.0, caller.1).output().unwrap());
+            let output = command.env(caller.0, caller.1).output().unwrap();
+            // Outside the JSON, and only where turning it off for good helps.
+            json_output(&output);
+            let said = String::from_utf8_lossy(&output.stderr);
+            let hints = said.matches("`meshy-dcc telemetry off`").count();
+            assert_eq!(hints, usize::from(!by_launchd), "{args:?}\n{said}");
             let (_, health) = get(service.port, "/admin/api/health").unwrap();
             assert_eq!(
                 health["gateway"]["current"]["pid"] == json!(service.service_pid()),

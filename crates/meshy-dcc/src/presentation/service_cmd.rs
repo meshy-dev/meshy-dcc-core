@@ -55,7 +55,7 @@ pub(crate) async fn run(action: ServiceAction, base_url: &str) -> anyhow::Result
                 Ok(value)
             }
         }
-        ServiceAction::Status => service::service_status(),
+        ServiceAction::Status => service::service_status().await,
         ServiceAction::Uninstall { dry_run } => service::uninstall_service(dry_run),
     }
 }
