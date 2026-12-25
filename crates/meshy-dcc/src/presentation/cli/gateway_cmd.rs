@@ -10,6 +10,7 @@ use serde_json::Value;
 use crate::application::gateway_ctrl;
 use crate::application::gateway_ensure;
 use crate::application::gateway_profile::{self, GatewayTarget};
+use crate::domain::refusal::{Refusal, RefusalKind};
 use crate::domain::rest::Endpoint;
 
 use super::cli_args::{
@@ -175,7 +176,9 @@ pub(crate) async fn run_gateway_cmd(
         GatewayAction::List => gateway_profile::list_profiles(profile_path),
         GatewayAction::Set { name } => gateway_profile::set_current_profile(profile_path, name),
         GatewayAction::Daemon { action } => {
-            gateway_ctrl::run_gateway_daemon(gateway_daemon_request(action, &address)).await
+            gateway_ctrl::run_gateway_daemon(gateway_daemon_request(action, &address))
+                .await
+                .and_then(refuse_another_gateway)
         }
         GatewayAction::Ensure(args) => {
             let request = start_request(args, &address);
@@ -212,13 +215,12 @@ pub(crate) async fn run_gateway_cmd(
             ))
             .await
         }
-        GatewayAction::Restart(args) => {
-            gateway_ctrl::run_gateway_daemon(gateway_daemon_request(
-                GatewayDaemonAction::Restart(args),
-                &address,
-            ))
-            .await
-        }
+        GatewayAction::Restart(args) => gateway_ctrl::run_gateway_daemon(gateway_daemon_request(
+            GatewayDaemonAction::Restart(args),
+            &address,
+        ))
+        .await
+        .and_then(refuse_another_gateway),
         GatewayAction::Status(args) => {
             gateway_ctrl::run_gateway_daemon(gateway_ctrl::GatewayDaemonRequest::Status(
                 status_request(args, &address),
@@ -226,6 +228,23 @@ pub(crate) async fn run_gateway_cmd(
             .await
         }
     }
+}
+
+/// A restart after which another gateway has the port did not do what was
+/// asked. An update judges by the version that answers, so it reads the plain
+/// result instead.
+fn refuse_another_gateway(result: Value) -> anyhow::Result<Value> {
+    if result["reason"] != gateway_ctrl::ANOTHER_GATEWAY {
+        return Ok(result);
+    }
+    let message = result["message"].as_str().unwrap_or_default().to_owned();
+    Err(Refusal::new(
+        RefusalKind::Conflict,
+        gateway_ctrl::ANOTHER_GATEWAY,
+        message,
+    )
+    .with_details(result)
+    .into())
 }
 
 pub(crate) fn gateway_daemon_request(

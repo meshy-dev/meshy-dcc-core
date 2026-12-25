@@ -967,6 +967,8 @@ pub fn entry_to_json(
         "parent_pid":      e.parent_pid,
         "role":            e.role,
         "started_at":      e.started_at.and_then(system_time_to_unix_secs),
+        // Tells a connector that is still starting from an old one.
+        "registered_at":   system_time_to_unix_secs(e.registered_at),
         // ── misc ───────────────────────────────────────────────────────────
         "version":         e.version,
         "adapter_version": e.adapter_version,

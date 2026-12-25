@@ -5,9 +5,11 @@
 //! no capability index lookup, no default formats. No per-host branches.
 
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
-use meshy_dcc_cloud::import_params::{SceneImportRefusal, parse_scene_import, scene_import_value};
+use meshy_dcc_cloud::import_params::{
+    self, SceneImportRefusal, parse_scene_import, scene_import_value,
+};
 use meshy_dcc_gateway_core::capability_naming::instance_short;
 use meshy_dcc_transport::discovery::types::ServiceEntry;
 
@@ -16,11 +18,6 @@ use super::host::ImportHost;
 use super::installed::{dcc_key, normalize_dcc};
 use super::scrub::scrub_message;
 use super::types::{ImportContract, ImportTarget, SceneImportDeclaration, UnsupportedReason};
-
-/// How long after registering a connector may still be about to declare:
-/// it writes `scene_import` on a heartbeat (every 5 seconds) after it
-/// starts, so two heartbeats.
-pub(crate) const DECLARATION_GRACE: Duration = Duration::from_secs(10);
 
 /// What an instance's registry row declares about scene import.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,8 +58,7 @@ pub(crate) fn read_declaration(entry: &ServiceEntry) -> Declaration {
 /// Whether `entry` registered recently enough that a missing declaration may
 /// still arrive.
 pub(crate) fn in_declaration_grace(entry: &ServiceEntry, now: SystemTime) -> bool {
-    now.duration_since(entry.registered_at)
-        .map_or(true, |age| age < DECLARATION_GRACE)
+    import_params::in_declaration_grace(entry.registered_at, now)
 }
 
 /// Whether the `dcc_type` connector installs per project: how it is

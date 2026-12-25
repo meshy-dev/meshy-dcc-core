@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -150,6 +151,19 @@ pub enum SceneImportRefusal {
 #[must_use]
 pub fn scene_import_value(capabilities: Option<&Value>) -> Option<&Value> {
     capabilities?.as_object()?.get("scene_import")
+}
+
+/// How long after registering a connector may still be about to declare:
+/// it writes `scene_import` on a heartbeat (every 5 seconds) after it
+/// starts, so two heartbeats.
+pub const DECLARATION_GRACE: Duration = Duration::from_secs(10);
+
+/// Whether a connector that registered at `registered_at` may still declare
+/// `scene_import`, so that a missing declaration does not mean an old one.
+#[must_use]
+pub fn in_declaration_grace(registered_at: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(registered_at)
+        .map_or(true, |age| age < DECLARATION_GRACE)
 }
 
 /// Read a `scene_import` declaration. Formats are trimmed, lowercased and
