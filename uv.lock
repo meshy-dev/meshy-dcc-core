@@ -1260,7 +1260,7 @@ wheels = [
 
 [[package]]
 name = "meshy-dcc-core"
-version = "0.4.2"
+version = "0.4.3"
 source = { editable = "." }
 
 [package.optional-dependencies]
