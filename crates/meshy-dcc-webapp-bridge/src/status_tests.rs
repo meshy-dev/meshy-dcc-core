@@ -682,6 +682,49 @@ async fn formats_need_one_declaration_from_every_listed_instance() {
     }
 }
 
+/// `accepts_multiple_animations` is each instance's own word, and the DCC's
+/// when every listed instance says the same. A connector that does not say
+/// has no such key, and the other declared values stay as they were.
+#[tokio::test]
+async fn multiple_animations_are_reported_only_when_declared() {
+    let blender = |id, multiple: Option<bool>| {
+        let mut declared = declares(&["glb"], true).unwrap();
+        if let Some(multiple) = multiple {
+            declared["scene_import"]["accepts_multiple_animations"] = json!(multiple);
+        }
+        live("blender", id, Some(declared))
+    };
+    for (a, b, common) in [
+        (None, None, None),
+        (Some(true), Some(true), Some(true)),
+        (Some(false), Some(false), Some(false)),
+        (Some(true), Some(false), None),
+        (Some(true), None, None),
+        (None, Some(false), None),
+    ] {
+        let body = Scenario::on()
+            .live(blender(ID_A, a))
+            .live(blender(ID_B, b))
+            .status()
+            .await;
+        let dcc = entry_of(&body, "blender").unwrap();
+        let said = |value: &Value| value.get("accepts_multiple_animations").cloned();
+        assert_eq!(said(dcc), common.map(Value::from), "{dcc}");
+        assert_eq!(said(&dcc["instances"][0]), a.map(Value::from), "{dcc}");
+        assert_eq!(said(&dcc["instances"][1]), b.map(Value::from), "{dcc}");
+        assert_eq!(dcc["formats"], json!(["glb"]), "{dcc}");
+        assert_eq!(dcc["accepts_animation"], true, "{dcc}");
+    }
+    // One that has not declared yet may still say otherwise.
+    let body = Scenario::on()
+        .live(blender(ID_A, Some(true)))
+        .live(just_registered("blender", ID_B))
+        .status()
+        .await;
+    let dcc = entry_of(&body, "blender").unwrap();
+    assert!(dcc.get("accepts_multiple_animations").is_none(), "{dcc}");
+}
+
 /// Every command matches the pattern the website accepts, and names the
 /// entry's own `dcc_type`; a DCC type no command can carry gets none.
 #[tokio::test]

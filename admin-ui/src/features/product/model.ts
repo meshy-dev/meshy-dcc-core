@@ -396,6 +396,17 @@ export function skillPromptTarget(library: SkillLibrary | undefined): { dccType:
   return { dccType, folder };
 }
 
+/// Why an import into `app` failed: in the page's own words where the user has
+/// something to do about it, else as Core says it.
+export function importFailureMessage(
+  failure: { code?: string; message?: string },
+  app: string,
+  t: (key: MessageKey, values?: Record<string, string>) => string,
+): string {
+  if (failure.code === 'multiple_animations_not_supported') return t('product.pendingImport.multipleAnimations', { app });
+  return failure.message || t('product.pendingImport.failed');
+}
+
 /// How the import banners show a job's stage: Meshy preparing the file and
 /// the wait for a Meshy account have their own words; the other stages show
 /// as the job names them.

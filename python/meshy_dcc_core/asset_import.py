@@ -46,6 +46,7 @@ Example:
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from collections.abc import Mapping
 
 # Import built-in modules
@@ -70,6 +71,7 @@ __all__ = [
     "MaterialMode",
     "PlacementHint",
     "UnitHint",
+    "check_imported_animations",
 ]
 
 
@@ -149,6 +151,7 @@ class ImportWarningCode:
     NAMES_COLLIDED = "names_collided"
     MATERIAL_FALLBACK = "material_fallback"
     ANIMATION_STRIPPED = "animation_stripped"
+    MISSING_ANIMATIONS = "missing_animations"
     UNSUPPORTED_FEATURE = "unsupported_feature"
     UNKNOWN = "unknown"
 
@@ -629,3 +632,55 @@ class ImportToSceneResult:
             error_message=data.get("error_message"),
             extra=dict(extra_value),
         )
+
+
+# ---------------------------------------------------------------------------
+# Animation check
+# ---------------------------------------------------------------------------
+
+
+def check_imported_animations(
+    imported_animations: Iterable[str], extra: Mapping[str, Any]
+) -> tuple[dict[str, Any], list[ImportWarning]]:
+    """Compare the animations an import created with those the file holds.
+
+    Call it after every import, with the names read back from the scene. Remove
+    what the host's importer added to them (``Armature|Walk|BaseLayer`` is
+    ``Walk``) first: names are compared exactly, in any order. Animations are
+    compared, not bones: a bone without curves is no missing animation.
+
+    Parameters
+    ----------
+    imported_animations:
+        Names of the animations now in the scene that came from the file.
+    extra:
+        :attr:`ImportToSceneRequest.extra`. ``animation_names`` lists the
+        file's animations; without that list nothing is compared.
+
+    Returns
+    -------
+    tuple
+        The fields to add to :attr:`ImportToSceneResult.extra` and the warnings
+        to add to :attr:`ImportToSceneResult.warnings`. With a list to compare,
+        ``imported_animation_count`` counts the file's animations that were
+        found, so it is below ``expected_animation_count`` exactly when
+        ``missing_animations`` is reported. The warning gives only counts:
+        users choose the names, and a warning may be logged.
+
+    """
+    imported = list(dict.fromkeys(imported_animations))
+    fields: dict[str, Any] = {
+        "imported_animations": imported,
+        "imported_animation_count": len(imported),
+    }
+    names = extra.get("animation_names")
+    if not isinstance(names, list):
+        return fields, []
+    expected = set(names)
+    found = len(expected.intersection(imported))
+    fields["imported_animation_count"] = found
+    fields["expected_animation_count"] = len(expected)
+    if found == len(expected):
+        return fields, []
+    message = f"{found} of {len(expected)} animations were imported"
+    return fields, [ImportWarning(ImportWarningCode.MISSING_ANIMATIONS, message)]

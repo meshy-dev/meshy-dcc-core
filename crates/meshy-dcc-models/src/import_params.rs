@@ -7,6 +7,8 @@
 //! own error codes and messages and applies the rules from here.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -113,6 +115,57 @@ pub fn is_safe_name(value: &str) -> bool {
         && !value.contains('\0')
 }
 
+/// The names of a model file's animations. Users may have chosen them, so
+/// `Debug` shows only how many there are.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AnimationNames(pub Vec<String>);
+
+impl fmt::Debug for AnimationNames {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{} names]", self.0.len())
+    }
+}
+
+/// What a model file holds, as far as Meshy said.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FileContents {
+    /// Whether it carries animation.
+    pub animation: Option<bool>,
+    /// Whether it holds a mesh skinned to a skeleton.
+    pub skeletal: Option<bool>,
+    /// The names of its animations: empty when it has none, `None` when they
+    /// are not known.
+    pub animation_names: Option<AnimationNames>,
+}
+
+/// JSON from a connector, which may hold names the user chose (nodes,
+/// animations): it reads and serializes as the value, and `Debug` shows
+/// nothing of it.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PrivateValue(Value);
+
+impl fmt::Debug for PrivateValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl From<Value> for PrivateValue {
+    fn from(value: Value) -> Self {
+        Self(value)
+    }
+}
+
+impl Deref for PrivateValue {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        &self.0
+    }
+}
+
 /// Newest `scene_import` declaration version this core reads.
 pub const SCENE_IMPORT_VERSION: u64 = 1;
 
@@ -129,6 +182,9 @@ pub struct SceneImport {
     /// Lowercase formats in the connector's order of preference.
     pub formats: Vec<String>,
     pub accepts_animation: bool,
+    /// Whether every animation of a file is imported; `None` when the
+    /// connector does not say.
+    pub accepts_multiple_animations: Option<bool>,
     pub max_file_size_mb: u64,
     pub supports_project_open_options: bool,
 }
@@ -215,6 +271,10 @@ fn scene_import_v1(object: &Map<String, Value>) -> Option<SceneImport> {
         tool,
         formats,
         accepts_animation: flag("accepts_animation")?,
+        accepts_multiple_animations: match object.get("accepts_multiple_animations") {
+            None => None,
+            Some(value) => Some(value.as_bool()?),
+        },
         max_file_size_mb,
         supports_project_open_options: flag("supports_project_open_options")?,
     })
@@ -254,6 +314,11 @@ pub struct SceneImportRequest<'a> {
     pub name: Option<&'a str>,
     /// Set only for a connector that accepts animation.
     pub animation: Option<bool>,
+    /// Whether the file holds a mesh skinned to a skeleton, when known.
+    pub skeletal: Option<bool>,
+    /// The names of the file's animations, when known. Set only for a
+    /// connector that accepts animation.
+    pub animation_names: Option<&'a AnimationNames>,
     /// Set only for a connector that supports project open options.
     pub conflict_policy: Option<&'a str>,
     /// Texture files by channel.
@@ -296,6 +361,12 @@ impl SceneImportRequest<'_> {
         let mut extra = Map::new();
         if let Some(animation) = self.animation {
             extra.insert("animation".into(), Value::Bool(animation));
+        }
+        if let Some(skeletal) = self.skeletal {
+            extra.insert("skeletal".into(), Value::Bool(skeletal));
+        }
+        if let Some(names) = self.animation_names {
+            extra.insert("animation_names".into(), json!(names));
         }
         if let Some(policy) = self.conflict_policy {
             extra.insert("conflict_policy".into(), Value::String(policy.to_string()));
@@ -403,6 +474,8 @@ mod tests {
             json!({"skill": "s", "tool": "t", "formats": ["glb"], "version": "1"}),
             json!({"skill": "s", "tool": "t", "formats": ["glb"], "max_file_size_mb": 0}),
             json!({"skill": "s", "tool": "t", "formats": ["glb"], "accepts_animation": "yes"}),
+            json!({"skill": "s", "tool": "t", "formats": ["glb"], "accepts_multiple_animations": "yes"}),
+            json!({"skill": "s", "tool": "t", "formats": ["glb"], "accepts_multiple_animations": null}),
         ] {
             assert_eq!(
                 parse(invalid.clone()),
@@ -417,6 +490,71 @@ mod tests {
         assert_eq!(scene_import_value(Some(&json!([1]))), None);
     }
 
+    /// Not saying is neither yes nor no.
+    #[test]
+    fn a_declaration_may_say_whether_it_takes_multiple_animations() {
+        for (declared, expected) in [
+            (None, None),
+            (Some(true), Some(true)),
+            (Some(false), Some(false)),
+        ] {
+            let mut value = json!({"skill": "s", "tool": "t", "formats": ["glb"]});
+            if let Some(declared) = declared {
+                value["accepts_multiple_animations"] = json!(declared);
+            }
+            assert_eq!(
+                parse_scene_import(Some(&value))
+                    .unwrap()
+                    .accepts_multiple_animations,
+                expected
+            );
+        }
+    }
+
+    /// An unknown list of animations is left out; an empty one is sent.
+    #[test]
+    fn the_request_names_the_file_animations_only_when_they_are_known() {
+        let textures = BTreeMap::new();
+        let extra = |skeletal, names: Option<&AnimationNames>| {
+            SceneImportRequest {
+                local_path: Path::new("model.fbx"),
+                format: "fbx",
+                name: None,
+                animation: None,
+                skeletal,
+                animation_names: names,
+                conflict_policy: None,
+                textures: &textures,
+            }
+            .to_arguments()["extra"]
+                .clone()
+        };
+        let names = |names: &[&str]| AnimationNames(names.iter().map(|n| n.to_string()).collect());
+        assert_eq!(extra(None, None), json!({}));
+        assert_eq!(
+            extra(Some(true), Some(&names(&[]))),
+            json!({"skeletal": true, "animation_names": []})
+        );
+        assert_eq!(
+            extra(Some(false), Some(&names(&["Walking", "我的动作"]))),
+            json!({"skeletal": false, "animation_names": ["Walking", "我的动作"]})
+        );
+    }
+
+    #[test]
+    fn debug_output_shows_no_animation_name() {
+        let contents = FileContents {
+            animation: Some(true),
+            skeletal: Some(true),
+            animation_names: Some(AnimationNames(vec!["Secret dance".into(), "b".into()])),
+        };
+        let shown = format!("{contents:?}");
+        assert!(shown.contains("[2 names]"), "{shown}");
+        assert!(!shown.contains("Secret"), "{shown}");
+        let shown = format!("{:?}", PrivateValue::from(json!(["Secret dance"])));
+        assert_eq!(shown, "[REDACTED]");
+    }
+
     fn delivered(request_path: &str, textures: &[(&str, &str)]) -> Value {
         let textures: BTreeMap<String, PathBuf> = textures
             .iter()
@@ -427,6 +565,8 @@ mod tests {
             format: "obj",
             name: None,
             animation: None,
+            skeletal: None,
+            animation_names: None,
             conflict_policy: None,
             textures: &textures,
         }
@@ -458,6 +598,8 @@ mod tests {
             format: "glb",
             name: None,
             animation: None,
+            skeletal: None,
+            animation_names: None,
             conflict_policy: None,
             textures: &BTreeMap::new(),
         }

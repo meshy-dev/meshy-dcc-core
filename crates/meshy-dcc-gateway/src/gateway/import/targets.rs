@@ -39,6 +39,7 @@ pub(crate) fn read_declaration(entry: &ServiceEntry) -> Declaration {
             contract: ImportContract {
                 formats: declared.formats,
                 accepts_animation: declared.accepts_animation,
+                accepts_multiple_animations: declared.accepts_multiple_animations,
                 max_file_size_mb: declared.max_file_size_mb,
                 supports_project_open_options: declared.supports_project_open_options,
             },

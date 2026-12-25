@@ -394,6 +394,7 @@
   "pendingImport.stage.awaitingAccount": "Meshy アカウントを待っています…",
   "pendingImport.imported": "「{asset}」を {app} にインポートしました",
   "pendingImport.failed": "インポートを完了できませんでした。",
+  "pendingImport.multipleAnimations": "このモデルには複数のアニメーションがありますが、現在の {app} コネクタではすべてを正しくインポートできません。「コネクタ」ページでコネクタを更新し、{app} を再起動してから、もう一度送信してください。",
   "pendingImport.checkScene": "アセットはすでに {app} に読み込まれている可能性があります。もう一度インポートする前にシーンを確認してください。",
   "pendingImport.importAgain": "{app} にありませんか？もう一度インポート",
   "pendingImport.localConfirmHint": "meshy-dcc://import から起動されました。確認するまで実行されません。",

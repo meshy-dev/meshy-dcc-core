@@ -6,6 +6,7 @@ import {
   connectedInstances,
   connectorViews,
   guessHome,
+  importFailureMessage,
   importStageLabel,
   instanceTone,
   isNewer,
@@ -230,6 +231,14 @@ describe('importStageLabel', () => {
     expect(importStageLabel('awaiting_account', t)).toBe('<product.pendingImport.stage.awaitingAccount>');
     expect(importStageLabel('downloading', t)).toBe('downloading');
     expect(importStageLabel('importing', t)).toBe('importing');
+  });
+
+  it('says what to do about a connector that would lose animations, and passes on other failures', () => {
+    const t = (key: string, values?: Record<string, string>) => `<${key} ${values?.app ?? ''}>`;
+    expect(importFailureMessage({ code: 'multiple_animations_not_supported', message: 'raw' }, 'Maya', t))
+      .toBe('<product.pendingImport.multipleAnimations Maya>');
+    expect(importFailureMessage({ code: 'import_failed', message: 'raw' }, 'Maya', t)).toBe('raw');
+    expect(importFailureMessage({ code: 'import_failed' }, 'Maya', t)).toBe('<product.pendingImport.failed >');
   });
 });
 

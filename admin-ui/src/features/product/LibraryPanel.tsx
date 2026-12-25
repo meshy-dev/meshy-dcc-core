@@ -27,7 +27,7 @@ import {
   allowedResolvePolicies,
 } from './api';
 import { dccName } from './catalog';
-import { importStageLabel } from './model';
+import { importFailureMessage, importStageLabel } from './model';
 import { ConflictPolicySelect, RegionSelect, Select, type ConflictPolicy } from './Select';
 import { Command, DccLogo, ExternalLink, Icon, Tag, regionName, type T } from './ui';
 
@@ -288,7 +288,7 @@ export function LibraryPanel(props: {
       }
       setItemState(item.id, {
         kind: 'error',
-        message: finalJob.message || t('product.pendingImport.failed'),
+        message: importFailureMessage(finalJob, dccName(activeTarget.dccType), t),
       });
     } catch (err) {
       setItemState(item.id, { kind: 'error', message: errorMessage(err) });

@@ -79,6 +79,10 @@ pub struct DccStatus {
     /// the same.
     pub formats: Option<Vec<String>>,
     pub accepts_animation: Option<bool>,
+    /// Whether the connector imports every animation of a file, when every
+    /// listed instance declared the same; left out otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accepts_multiple_animations: Option<bool>,
     /// The connector's version: the one every live instance registered, else
     /// the installed one. Left out when neither is known.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -97,6 +101,10 @@ pub struct DccInstance {
     /// The instance's connector version; left out when it registered none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adapter_version: Option<String>,
+    /// Whether the instance's connector imports every animation of a file;
+    /// left out when it does not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accepts_multiple_animations: Option<bool>,
     pub status: String,
 }
 
@@ -108,9 +116,15 @@ impl From<&ImportTarget> for DccInstance {
             display_name: target.display_name.clone(),
             host_version: target.host_version.clone(),
             adapter_version: target.adapter_version.as_deref().and_then(adapter_version),
+            accepts_multiple_animations: accepts_multiple_animations(target),
             status: target.status.clone(),
         }
     }
+}
+
+/// What `target`'s connector declared about files with several animations.
+fn accepts_multiple_animations(target: &ImportTarget) -> Option<bool> {
+    target.import_contract.as_ref()?.accepts_multiple_animations
 }
 
 /// Reasons a live instance cannot import, the one to report first.
@@ -236,6 +250,7 @@ impl Facts<'_> {
             command: None,
             formats: None,
             accepts_animation: None,
+            accepts_multiple_animations: None,
             adapter_version: self.adapter_version(),
             instances: Vec::new(),
         };
@@ -257,6 +272,12 @@ impl Facts<'_> {
                 status.formats = Some(formats);
                 status.accepts_animation = Some(accepts_animation);
             }
+            let multiple = accepts_multiple_animations(importable[0]);
+            status.accepts_multiple_animations = multiple.filter(|_| {
+                importable
+                    .iter()
+                    .all(|target| accepts_multiple_animations(target) == multiple)
+            });
             status.instances = importable.into_iter().map(DccInstance::from).collect();
             return Some(status);
         }

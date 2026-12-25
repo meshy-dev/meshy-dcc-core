@@ -34,6 +34,7 @@ from meshy_dcc_core.asset_import import ImportWarningCode
 from meshy_dcc_core.asset_import import MaterialMode
 from meshy_dcc_core.asset_import import PlacementHint
 from meshy_dcc_core.asset_import import UnitHint
+from meshy_dcc_core.asset_import import check_imported_animations
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -471,6 +472,56 @@ class TestImportToSceneResult:
         decoded = json.loads(json.dumps(payload))
         assert decoded["success"] is True
         assert "error_message" not in decoded
+
+
+# ---------------------------------------------------------------------------
+# check_imported_animations
+# ---------------------------------------------------------------------------
+
+
+class TestCheckImportedAnimations:
+    """Imported animations are compared by name with those the file holds."""
+
+    @pytest.mark.parametrize(
+        ("imported", "expected", "found", "missing"),
+        [
+            (["Walking", "Running"], ["Running", "Walking"], 2, False),
+            (["Walking"], ["Walking", "Running", "我的动作"], 1, True),
+            ([], ["Walking"], 0, True),
+            # As many as expected, but not the same ones.
+            (["Walking", "Running|BaseLayer"], ["Walking", "Running"], 1, True),
+            # An animation of the host's own changes nothing.
+            (["Walking", "rest"], ["Walking"], 1, False),
+            (["Walking", "Walking"], ["Walking", "Running"], 1, True),
+            ([], [], 0, False),
+        ],
+    )
+    def test_names_are_compared(self, imported, expected, found, missing) -> None:
+        fields, warnings = check_imported_animations(imported, {"animation_names": expected})
+        assert fields == {
+            "imported_animations": list(dict.fromkeys(imported)),
+            "imported_animation_count": found,
+            "expected_animation_count": len(expected),
+        }
+        assert [w.code for w in warnings] == ([ImportWarningCode.MISSING_ANIMATIONS] if missing else [])
+
+    @pytest.mark.parametrize("extra", [{}, {"animation_names": None}, {"animation_names": "Walking"}])
+    def test_an_unknown_list_is_not_an_empty_one(self, extra) -> None:
+        fields, warnings = check_imported_animations(["Walking"], extra)
+        assert fields == {"imported_animations": ["Walking"], "imported_animation_count": 1}
+        assert warnings == []
+
+    def test_the_warning_names_no_animation(self) -> None:
+        _, [warning] = check_imported_animations(["Secret walk"], {"animation_names": ["Secret walk", "Secret dance"]})
+        assert warning.to_dict() == {
+            "code": "missing_animations",
+            "message": "1 of 2 animations were imported",
+        }
+
+    def test_the_result_carries_the_check(self) -> None:
+        fields, warnings = check_imported_animations(["a"], {"animation_names": ["a", "b"]})
+        result = ImportToSceneResult(success=True, imported_nodes=["Hero"], warnings=warnings, extra=fields)
+        assert ImportToSceneResult.from_dict(json.loads(json.dumps(result.to_dict()))) == result
 
 
 # ---------------------------------------------------------------------------
