@@ -655,7 +655,8 @@ def check_imported_animations(
         Names of the animations now in the scene that came from the file.
     extra:
         :attr:`ImportToSceneRequest.extra`. ``animation_names`` lists the
-        file's animations; without that list nothing is compared.
+        file's animations. Nothing is compared when it is missing or not a list
+        of strings; an empty list means the file has none.
 
     Returns
     -------
@@ -674,7 +675,7 @@ def check_imported_animations(
         "imported_animation_count": len(imported),
     }
     names = extra.get("animation_names")
-    if not isinstance(names, list):
+    if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
         return fields, []
     expected = set(names)
     found = len(expected.intersection(imported))

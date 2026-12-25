@@ -511,6 +511,14 @@ class TestCheckImportedAnimations:
         assert fields == {"imported_animations": ["Walking"], "imported_animation_count": 1}
         assert warnings == []
 
+    @pytest.mark.parametrize(
+        "names", [["Walk", {"bad": 1}], ["Walk", 1], [1, None], ["Walk", None], "Walk", {"Walk": 1}]
+    )
+    def test_a_list_that_is_not_all_names_counts_as_not_given(self, names):
+        fields, warnings = check_imported_animations(["Walk"], {"animation_names": names})
+        assert fields == {"imported_animations": ["Walk"], "imported_animation_count": 1}
+        assert warnings == []
+
     def test_the_warning_names_no_animation(self) -> None:
         _, [warning] = check_imported_animations(["Secret walk"], {"animation_names": ["Secret walk", "Secret dance"]})
         assert warning.to_dict() == {
