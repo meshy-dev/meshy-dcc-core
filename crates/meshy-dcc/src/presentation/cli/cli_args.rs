@@ -480,7 +480,7 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: crate::presentation::auth_cmd::AssetsAction,
     },
-    /// Import a Meshy CDN URL, Hosted MCP task, or local file into a live DCC instance.
+    /// Import a Meshy task, Meshy CDN URL, or local file into a live DCC instance.
     Import {
         /// Full instance UUID or unique >=4-character prefix of the target live DCC instance.
         #[arg(long)]
@@ -488,7 +488,7 @@ pub(crate) enum Command {
         /// Signed Meshy CDN HTTPS URL to import.
         #[arg(long, conflicts_with_all = ["task_id", "path"])]
         url: Option<String>,
-        /// Meshy task ID to resolve via Hosted MCP `download_model` and import.
+        /// ID of a Meshy task the signed-in account can see. Import any other model with `--path`.
         #[arg(long, conflicts_with_all = ["url", "path"], requires = "format")]
         task_id: Option<String>,
         /// Local model file path to import directly into the target DCC instance.

@@ -10,8 +10,8 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, anyhow};
 #[cfg(feature = "meshy-cloud")]
 use meshy_dcc_cloud::{
-    AuthManager, CloudProfile, HostedMcpClient, Region, TokenStore, dcc_type_to_consumer,
-    validate_meshy_cdn_url,
+    AuthManager, CloudProfile, CredentialSource, HostedMcpClient, Region, TokenStore,
+    dcc_type_to_consumer, validate_meshy_cdn_url,
 };
 use meshy_dcc_lifecycle::application::scene_import::{
     ACCOUNT_WAIT_LIMIT, ImportOutcome, JOB_LIMIT_WITHOUT_PREPARING, PREPARE_LIMIT, connector_error,
@@ -264,6 +264,11 @@ pub async fn run_cli_import(
     }
 }
 
+/// How long naming the Meshy account may take: a status or an error waits for
+/// it.
+#[cfg(feature = "meshy-cloud")]
+pub(crate) const ACCOUNT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Resolve a signed Meshy CDN URL via Hosted MCP `download_model`.
 #[cfg(feature = "meshy-cloud")]
 pub async fn resolve_task_download_url(
@@ -277,16 +282,34 @@ pub async fn resolve_task_download_url(
         .or_else(|| store.load().ok().flatten().map(|stored| stored.region()))
         .unwrap_or(Region::Global);
     let profile = CloudProfile::from_env(region);
-    let auth = Arc::new(AuthManager::new(store, profile)?);
-    let mcp = HostedMcpClient::new(auth);
+    task_download_url(AuthManager::new(store, profile)?, task_id, format, dcc_type).await
+}
+
+#[cfg(feature = "meshy-cloud")]
+async fn task_download_url(
+    auth: AuthManager,
+    task_id: &str,
+    format: &str,
+    dcc_type: &str,
+) -> anyhow::Result<String> {
+    let auth = Arc::new(auth);
+    let mcp = HostedMcpClient::new(Arc::clone(&auth));
 
     let consumer = dcc_type_to_consumer(dcc_type);
-    let downloaded = mcp
+    let downloaded = match mcp
         .download_model(task_id, format, Some(&consumer), Some(true))
         .await
-        .with_context(|| {
-            format!("Hosted MCP download_model failed for task '{task_id}' ({format})")
-        })?;
+    {
+        Ok(downloaded) => downloaded,
+        Err(err) => {
+            let context = if err.is_task_not_found() {
+                task_not_found_message(task_id, &account_in_words(&auth, mcp).await)
+            } else {
+                format!("Hosted MCP download_model failed for task '{task_id}' ({format})")
+            };
+            return Err(anyhow::Error::new(err).context(context));
+        }
+    };
 
     let validated = validate_meshy_cdn_url(&downloaded.url).map_err(|err| {
         Refusal::new(
@@ -296,6 +319,39 @@ pub async fn resolve_task_download_url(
         )
     })?;
     Ok(validated.to_string())
+}
+
+/// Whose tasks an import can see, for an error: the credential calls are made
+/// with, and the account's email when Meshy tells it.
+#[cfg(feature = "meshy-cloud")]
+async fn account_in_words(auth: &AuthManager, mcp: HostedMcpClient) -> String {
+    let source = auth.resolve_bearer_token().await.map(|used| used.source);
+    let account = match source {
+        Ok(CredentialSource::EnvApiKey) => "the Meshy account of MESHY_API_KEY",
+        _ => "the signed-in Meshy account",
+    };
+    let email = mcp
+        .with_call_timeout(ACCOUNT_LOOKUP_TIMEOUT)
+        .get_account()
+        .await
+        .ok()
+        .and_then(|account| account.email);
+    match email {
+        Some(email) => format!("{account} ({email})"),
+        None => account.to_string(),
+    }
+}
+
+/// Meshy gives every task the caller cannot read the same answer, so this
+/// names what it can be.
+#[cfg(feature = "meshy-cloud")]
+fn task_not_found_message(task_id: &str, account: &str) -> String {
+    format!(
+        "Meshy has no task '{task_id}' that {account} can import by ID. The task may belong to \
+         another account, a workspace or the other Meshy site (`--region`), or be visible only to \
+         the API and the CLI. If you can get the file another way, download it and import it with \
+         `meshy-dcc import --path`"
+    )
 }
 
 /// The cancel routes of the import jobs this command waits for: an interrupt
@@ -1085,6 +1141,86 @@ mod tests {
     use axum::{Json, Router};
 
     use super::*;
+
+    /// The error of `import --task-id` when Meshy has no such task, and what
+    /// `get_account` answers is `account`.
+    #[cfg(feature = "meshy-cloud")]
+    async fn task_not_found_error(account: Value) -> anyhow::Error {
+        let app = Router::new().route(
+            "/mcp",
+            post(move |Json(body): Json<Value>| async move {
+                let result = if body["params"]["name"] == "get_account" {
+                    account
+                } else {
+                    json!({"isError": true, "content": [{"type": "text", "text": "Task not found."}]})
+                };
+                Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": result}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mcp_url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let home = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(home.path());
+        let mut profile = CloudProfile::for_region(Region::Global);
+        profile.mcp_resource = mcp_url;
+        store
+            .save(
+                &serde_json::from_value(json!({
+                    "region": "global",
+                    "issuer": profile.oauth_issuer,
+                    "mcp_resource": profile.mcp_resource,
+                    "client_id": "meshy-dcc",
+                    "access_token": "token",
+                    "expires_at": 4_000_000_000_u64,
+                    "updated_at": 0,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let auth = AuthManager::new(store, profile)
+            .unwrap()
+            .without_env_api_key();
+        let error = task_download_url(auth, "task-1", "glb", "blender")
+            .await
+            .unwrap_err();
+        server.abort();
+        error
+    }
+
+    /// The same answer covers another account's task and one only the API can
+    /// read, so the error names the account and the way around.
+    #[cfg(feature = "meshy-cloud")]
+    #[tokio::test]
+    async fn a_task_not_found_error_names_the_account() {
+        use crate::presentation::output::error_envelope;
+
+        let account = json!({"structuredContent": {"email": "artist@example.com", "tier": "pro"}});
+        let error = error_envelope(&task_not_found_error(account).await).error;
+        assert_eq!(error.code, "TASK_NOT_FOUND");
+        assert_eq!(error.exit_code, 1);
+        for part in [
+            "'task-1'",
+            "the signed-in Meshy account (artist@example.com)",
+            "another account",
+            "--path",
+            "Task not found.",
+        ] {
+            assert!(error.message.contains(part), "{part}: {}", error.message);
+        }
+
+        // The account cannot be read: the error is still about the task.
+        let refused = json!({"isError": true, "content": [{"type": "text", "text": "no"}]});
+        let error = error_envelope(&task_not_found_error(refused).await).error;
+        assert_eq!(error.code, "TASK_NOT_FOUND");
+        assert!(
+            error.message.contains("the signed-in Meshy account can"),
+            "{}",
+            error.message
+        );
+    }
 
     /// Two waits on one job: when one ends, the other still has the job
     /// cancelled on an interrupt.

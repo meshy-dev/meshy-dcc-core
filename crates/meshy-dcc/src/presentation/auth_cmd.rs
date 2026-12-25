@@ -12,10 +12,14 @@ use serde_json::Value;
 #[cfg(feature = "meshy-cloud")]
 use serde_json::json;
 
+#[cfg(feature = "meshy-cloud")]
+use crate::application::cloud_import::ACCOUNT_LOOKUP_TIMEOUT;
 #[cfg(not(feature = "meshy-cloud"))]
 use crate::domain::refusal::{Refusal, RefusalKind};
 #[cfg(feature = "meshy-cloud")]
 use crate::presentation::cli::open_in_browser;
+#[cfg(feature = "meshy-cloud")]
+use crate::presentation::output::error_envelope;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum AuthAction {
@@ -28,7 +32,7 @@ pub(crate) enum AuthAction {
         #[arg(long, default_value = "global", value_parser = ["global", "cn"])]
         region: String,
     },
-    /// Show current sign-in state, region, expiry, and credential source (never prints tokens).
+    /// Show the signed-in account, plan, region, expiry, and credential source (never prints tokens).
     Status,
     /// Clear stored Meshy OAuth credentials.
     Logout,
@@ -131,8 +135,8 @@ pub(crate) async fn run_auth(action: AuthAction) -> anyhow::Result<Value> {
                 }
             }
             AuthAction::Status => {
-                let status = store.status(true)?;
-                Ok(serde_json::to_value(status)?)
+                let profile = CloudProfile::from_env(stored_region(&store));
+                auth_status(AuthManager::new(store, profile)?).await
             }
             AuthAction::Logout => {
                 let removed = store.clear().await?;
@@ -144,6 +148,45 @@ pub(crate) async fn run_auth(action: AuthAction) -> anyhow::Result<Value> {
             }
         }
     }
+}
+
+/// The region of the stored sign-in, also one Meshy no longer accepts.
+#[cfg(feature = "meshy-cloud")]
+fn stored_region(store: &TokenStore) -> Region {
+    store
+        .load()
+        .ok()
+        .flatten()
+        .map(|stored| stored.region())
+        .unwrap_or(Region::Global)
+}
+
+/// The sign-in stored on this computer, with the account Meshy says it is:
+/// `account` (`email`, `plan`), or `account_error` when Meshy could not be
+/// asked. The command succeeds either way.
+#[cfg(feature = "meshy-cloud")]
+async fn auth_status(auth: AuthManager) -> anyhow::Result<Value> {
+    let store = auth.store().clone();
+    let before = store.status(true)?;
+    if !before.signed_in {
+        return Ok(serde_json::to_value(before)?);
+    }
+    let account = HostedMcpClient::new(Arc::new(auth))
+        .for_session(before.session.clone())
+        .with_call_timeout(ACCOUNT_LOOKUP_TIMEOUT)
+        .get_account()
+        .await;
+    // The call may have renewed the sign-in, or found that Meshy no longer
+    // accepts it.
+    let mut status = serde_json::to_value(store.status(true)?)?;
+    match account {
+        Ok(account) => status["account"] = serde_json::to_value(account)?,
+        Err(err) => {
+            let error = error_envelope(&err.into()).error;
+            status["account_error"] = json!({"code": error.code, "message": error.message});
+        }
+    }
+    Ok(status)
 }
 
 pub(crate) async fn run_assets(action: AssetsAction) -> anyhow::Result<Value> {
@@ -165,12 +208,7 @@ pub(crate) async fn run_assets(action: AssetsAction) -> anyhow::Result<Value> {
             let store = TokenStore::default_store();
             let resolved_region = match region {
                 Some(raw) => Region::from_str(&raw)?,
-                None => store
-                    .load()
-                    .ok()
-                    .flatten()
-                    .map(|stored| stored.region())
-                    .unwrap_or(Region::Global),
+                None => stored_region(&store),
             };
             let profile = CloudProfile::from_env(resolved_region);
             let auth = Arc::new(AuthManager::new(store, profile)?);

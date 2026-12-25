@@ -2,7 +2,9 @@
 //!
 //! Handles transparent single-flight OAuth refresh + single retry on HTTP 401.
 
+use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -30,12 +32,36 @@ pub struct DownloadModelResult {
     pub raw: Value,
 }
 
+/// The Meshy account a credential belongs to, as Hosted MCP `get_account`
+/// names it.
+///
+/// The custom [`fmt::Debug`] implementation redacts the email, so it never
+/// reaches a log.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct MeshyAccount {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    /// The account's plan, such as `free`, `pro` or `studio`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+}
+
+impl fmt::Debug for MeshyAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MeshyAccount")
+            .field("email", &self.email.as_ref().map(|_| "[REDACTED]"))
+            .field("plan", &self.plan)
+            .finish()
+    }
+}
+
 /// Stateless JSON-RPC 2.0 client for Meshy's Hosted MCP endpoint.
 #[derive(Debug, Clone)]
 pub struct HostedMcpClient {
     auth: Arc<AuthManager>,
     mcp_url: String,
     session: Option<String>,
+    call_timeout: Option<Duration>,
 }
 
 impl HostedMcpClient {
@@ -53,7 +79,16 @@ impl HostedMcpClient {
             auth,
             mcp_url: mcp_url.into(),
             session: None,
+            call_timeout: None,
         }
+    }
+
+    /// Give each tool request at most `timeout`. Renewing the sign-in keeps
+    /// its own limit: cut short, it could lose the renewed tokens.
+    #[must_use]
+    pub fn with_call_timeout(mut self, timeout: Duration) -> Self {
+        self.call_timeout = Some(timeout);
+        self
     }
 
     /// Make calls only as the sign-in or API key `session` names
@@ -155,6 +190,30 @@ impl HostedMcpClient {
         })
     }
 
+    /// Whose account the calls are made as, via Hosted MCP `get_account`.
+    pub async fn get_account(&self) -> Result<MeshyAccount, CloudError> {
+        let answer = self.call_tool("get_account", json!({})).await?;
+        let text = |key: &str| {
+            answer
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+        };
+        let account = MeshyAccount {
+            email: text("email"),
+            plan: text("tier"),
+        };
+        if account.email.is_none() && account.plan.is_none() {
+            return Err(CloudError::InvalidResponse {
+                endpoint: self.mcp_url.clone(),
+                message: "get_account response did not name an account".to_string(),
+            });
+        }
+        Ok(account)
+    }
+
     /// Fetch current credit balance via Hosted MCP `get_balance`.
     pub async fn get_balance(&self) -> Result<Value, CloudError> {
         self.call_tool("get_balance", json!({})).await
@@ -180,7 +239,7 @@ impl HostedMcpClient {
                 }
             });
 
-            let resp = self
+            let mut request = self
                 .auth
                 .http()
                 .post(&self.mcp_url)
@@ -190,9 +249,11 @@ impl HostedMcpClient {
                 // POST with JSON or with an SSE stream, and may refuse a
                 // client that does not accept both.
                 .header("accept", "application/json, text/event-stream")
-                .json(&rpc_body)
-                .send()
-                .await?;
+                .json(&rpc_body);
+            if let Some(timeout) = self.call_timeout {
+                request = request.timeout(timeout);
+            }
+            let resp = request.send().await?;
 
             let status = resp.status();
             if status.is_redirection() {
@@ -602,6 +663,87 @@ mod tests {
         assert_eq!(captured["no_zip"], true);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn get_account_names_the_account_and_never_prints_the_email() {
+        async fn mcp_handler(Json(body): Json<Value>) -> impl IntoResponse {
+            assert_eq!(body["params"]["name"], "get_account");
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {"structuredContent": {
+                    "email": "artist@example.com",
+                    "tier": "pro",
+                    "entitlements": {"can_download": true},
+                }}
+            }))
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mcp_url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let app = Router::new().route("/mcp", post(mcp_handler));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let auth = signed_in_manager(&temp, &mcp_url);
+
+        let account = HostedMcpClient::new(auth).get_account().await.unwrap();
+        assert_eq!(account.email.as_deref(), Some("artist@example.com"));
+        assert_eq!(account.plan.as_deref(), Some("pro"));
+        assert!(!format!("{account:?}").contains("artist"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_call_timeout_ends_a_tool_request_that_gets_no_answer() {
+        // Accepts connections and never answers.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mcp_url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let temp = tempfile::tempdir().unwrap();
+        let auth = signed_in_manager(&temp, &mcp_url);
+
+        let error = HostedMcpClient::new(auth)
+            .with_call_timeout(Duration::from_millis(200))
+            .get_account()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, CloudError::Http(err) if err.is_timeout()),
+            "{error:?}"
+        );
+    }
+
+    /// A manager with a sign-in stored in `temp` that calls `mcp_url`.
+    fn signed_in_manager(temp: &tempfile::TempDir, mcp_url: &str) -> Arc<AuthManager> {
+        let store = TokenStore::new(temp.path());
+        let now = now_unix_secs();
+        store
+            .save(&StoredCredentials {
+                region: Region::Global,
+                issuer: "http://127.0.0.1:9".to_string(),
+                mcp_resource: mcp_url.to_string(),
+                client_id: OAUTH_CLIENT_ID.to_string(),
+                access_token: "token_v1".to_string(),
+                refresh_token: None,
+                token_type: "Bearer".to_string(),
+                scope: None,
+                expires_at: now + 3600,
+                generation: 1,
+                updated_at: now,
+                user_id: None,
+                token_endpoint: None,
+                sign_in_id: None,
+                refresh_failed_at: None,
+            })
+            .unwrap();
+        let mut profile = CloudProfile::for_region(Region::Global);
+        profile.mcp_resource = mcp_url.to_string();
+        Arc::new(
+            AuthManager::new(store, profile)
+                .unwrap()
+                .without_env_api_key(),
+        )
     }
 
     #[tokio::test]

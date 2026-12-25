@@ -31,7 +31,7 @@ pub use meshy_dcc_models::textures;
 pub mod token_store;
 
 pub use link::{LINK_TTL, LinkOutcome, LinkParams, LinkSession};
-pub use mcp::{DownloadModelResult, HostedMcpClient, TOOL_ERROR_CODE};
+pub use mcp::{DownloadModelResult, HostedMcpClient, MeshyAccount, TOOL_ERROR_CODE};
 pub use oauth::{
     AuthManager, CallbackParams, DevicePrompt, OAuthMetadata, PkceChallenge,
     validate_callback_query,
