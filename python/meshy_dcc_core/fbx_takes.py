@@ -464,7 +464,12 @@ class _Copy:
         removed = {kind: 0 for kind in _ANIMATION_KINDS}
         for dropped_id in dropped:
             removed[source.kinds[dropped_id]] += 1
-        times = {b"TimeSpanStart": stack.local[0], b"TimeSpanStop": stack.local[1]}
+        # The settings that name the take or its times: how each is written, and the new value.
+        settings: dict[Any, tuple[Callable[[Any], bytes], Any]] = {
+            b"TimeSpanStart": (_int64, stack.local[0]),
+            b"TimeSpanStop": (_int64, stack.local[1]),
+            b"ActiveAnimStackName": (_string, stack.name),
+        }
 
         def lower_count(node: _Node, by: int) -> None:
             props = source.props(node)
@@ -483,13 +488,21 @@ class _Copy:
 
         def setting(node: _Node) -> None:
             values = source.values(node)
-            if len(values) == 5 and values[0] in times and isinstance(values[4], int):
-                self._leaf(node.name, 5, source.props(node)[:-8] + struct.pack("<q", times[values[0]]))
-            elif len(values) == 5 and values[0] == b"ActiveAnimStackName" and values[4]:
-                kept = b"".join(_string(value) for value in values[:4])
-                self._leaf(node.name, 5, kept + _string(stack.name))
-            else:
+            if not values or values[0] not in settings:
                 self._node(node)
+                return
+            encode, new = settings[values[0]]
+            *kept, old = values
+            if (
+                len(kept) != 4
+                or not all(isinstance(value, bytes) for value in kept)
+                or not isinstance(old, type(new))
+                or source.props(node) != b"".join(map(_string, kept)) + encode(old)
+            ):
+                raise FbxParseError("malformed", node.start)
+            if old != b"":
+                old = new
+            self._leaf(node.name, 5, b"".join(map(_string, kept)) + encode(old))
 
         def in_properties(node: _Node) -> None:
             if node.name == b"Properties70":
@@ -555,8 +568,8 @@ class _Copy:
         for stack in stacks:
             take = self._begin(b"Take", 1, _string(stack.name))
             self._leaf(b"FileName", 1, _string(stack.name + b".tak"))
-            self._leaf(b"LocalTime", 2, b"L%bL%b" % tuple(struct.pack("<q", t) for t in stack.local))
-            self._leaf(b"ReferenceTime", 2, b"L%bL%b" % tuple(struct.pack("<q", t) for t in stack.reference))
+            self._leaf(b"LocalTime", 2, b"".join(map(_int64, stack.local)))
+            self._leaf(b"ReferenceTime", 2, b"".join(map(_int64, stack.reference)))
             self._end(*take)
         self._end(*takes)
 
@@ -646,3 +659,7 @@ class _Copy:
 
 def _string(value: bytes) -> bytes:
     return b"S" + struct.pack("<I", len(value)) + value
+
+
+def _int64(value: int) -> bytes:
+    return b"L" + struct.pack("<q", value)
