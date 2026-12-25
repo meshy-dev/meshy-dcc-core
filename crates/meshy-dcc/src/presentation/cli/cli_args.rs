@@ -293,7 +293,8 @@ pub(crate) enum Command {
         #[arg(long)]
         instance_id: Option<String>,
     },
-    /// Ask a test-owned instance to stop through its advertised safe-stop hook.
+    /// Ask an instance to stop through its advertised safe-stop hook, or close
+    /// an app that `start-instance` launched but that never registered.
     StopInstance {
         /// DCC type. Optional when `--operation-id` identifies the owner.
         #[arg(long, required_unless_present = "operation_id")]
@@ -307,7 +308,8 @@ pub(crate) enum Command {
         #[arg(long)]
         expected_session: Option<String>,
         /// Restrict the stop to the instance launched and owned by this
-        /// `start-instance` operation.
+        /// `start-instance` operation, or to the app it launched when that
+        /// never registered.
         #[arg(long, value_name = "OPERATION_ID")]
         operation_id: Option<String>,
         /// Tell the host it may close even if work is unsaved. Pass it only

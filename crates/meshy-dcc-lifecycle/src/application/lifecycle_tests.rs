@@ -493,3 +493,72 @@ async fn safe_stop_reconciles_one_callback_and_refuses_changed_launch_identity()
     assert_eq!(count.load(Ordering::SeqCst), 1);
     server.abort();
 }
+
+/// A start whose host never registers ends as `failed` while the host still
+/// runs. Its caller reads the live state from the same operation; closing the
+/// host stays an operator decision outside MCP.
+#[tokio::test]
+async fn a_failed_start_reports_how_to_recover_its_running_host() {
+    let temp = tempfile::tempdir().unwrap();
+    let registry = temp.path().join("registry");
+    let project = temp.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let plans = registry.join(crate::domain::start_instance::LAUNCH_PLAN_DIR_NAME);
+    std::fs::create_dir_all(&plans).unwrap();
+    let plan = json!({
+        "schema_version": 1,
+        "dcc_type": "fixture",
+        "executable": std::env::current_exe().unwrap(),
+        "argv": [
+            "{executable}",
+            "--exact",
+            "application::instance_launch::recovery::tests::fake_host_that_never_registers",
+        ],
+    });
+    std::fs::write(plans.join("fixture.json"), plan.to_string()).unwrap();
+
+    let start = request("start", &project, "launch");
+    submit(&registry, start.clone(), caller("owner")).unwrap();
+    // The operation deadline can report an unknown outcome just before the
+    // start itself ends.
+    let failed = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let value = query_operation(&registry, &start, &caller("owner")).unwrap();
+            if value["state"] == "failed" {
+                break value;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let id = failed["operation_id"].as_str().unwrap().to_owned();
+
+    let mut stop = request("stop", &project, "close");
+    stop.operation_id = Some(id.clone());
+    let refused = submit(&registry, stop.clone(), caller("owner"))
+        .unwrap_err()
+        .to_string();
+    stop.request_id = Some("close-discarding".into());
+    stop.discard_unsaved = true;
+    let consent = submit(&registry, stop, caller("owner")).is_err();
+    let foreign = query_operation(&registry, &start, &caller("someone-else")).is_err();
+    let still_waiting = query_operation(&registry, &start, &caller("owner")).unwrap();
+    let closed = instance_launch::stop_unregistered_launch(&registry, &id, None, true)
+        .await
+        .unwrap()
+        .unwrap();
+    let after = query_operation(&registry, &start, &caller("owner")).unwrap();
+
+    assert_eq!(
+        failed["recovery"]["state"], "awaiting_registration",
+        "{failed}"
+    );
+    assert_eq!(failed["recovery"]["operation_id"], id);
+    assert!(refused.contains("Nothing was stopped"), "{refused}");
+    assert!(consent, "MCP must not accept consent to lose work");
+    assert!(foreign, "another caller must not see this launch");
+    assert_eq!(still_waiting["recovery"]["state"], "awaiting_registration");
+    assert_eq!(closed["exited"], true, "{closed}");
+    assert_eq!(after["recovery"]["state"], "exited", "{after}");
+}

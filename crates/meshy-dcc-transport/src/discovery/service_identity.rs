@@ -11,12 +11,14 @@
 //! predate the envelope keep their exact current wire shape, and readers built
 //! before the envelope keep working unchanged.
 
+use std::ffi::OsString;
 use std::fmt;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use sysinfo::{Pid, ProcessStatus, ProcessesToUpdate, System};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
 
 /// Role of the process that owns a registry row.
 ///
@@ -129,6 +131,67 @@ pub fn running_process_started_at(pid: u32) -> Option<SystemTime> {
     system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
     let process = system.process(pid)?;
     known_start_time(process.status(), process.start_time())
+}
+
+/// What the OS reports about one running process, for a caller that has to
+/// prove it is a process it started itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningProcess {
+    /// `None` when the start time cannot be read.
+    pub started_at: Option<SystemTime>,
+    /// `None` when the executable cannot be read.
+    pub executable: Option<PathBuf>,
+    pub variable: ProcessVariable,
+}
+
+/// One variable of another process's initial environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessVariable {
+    /// The OS does not let this user read the environment, or it is empty.
+    Unreadable,
+    /// The environment was read and does not hold the variable.
+    Missing,
+    Value(String),
+}
+
+/// Observe the running process `pid` and the variable `name` it was started
+/// with. `None` when no such process is running, including a zombie.
+///
+/// Only the named variable leaves this function: the rest of the environment
+/// may hold secrets.
+#[must_use]
+pub fn observe_running_process(pid: u32, name: &str) -> Option<RunningProcess> {
+    let pid = Pid::from_u32(pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing()
+            .with_exe(UpdateKind::Always)
+            .with_environ(UpdateKind::Always),
+    );
+    let process = system.process(pid)?;
+    if process.status() == ProcessStatus::Zombie {
+        return None;
+    }
+    Some(RunningProcess {
+        started_at: known_start_time(process.status(), process.start_time()),
+        executable: process.exe().map(PathBuf::from),
+        variable: process_variable(process.environ(), name),
+    })
+}
+
+fn process_variable(environment: &[OsString], name: &str) -> ProcessVariable {
+    if environment.is_empty() {
+        return ProcessVariable::Unreadable;
+    }
+    environment
+        .iter()
+        .filter_map(|variable| variable.to_str()?.split_once('='))
+        .find(|(key, _)| *key == name)
+        .map_or(ProcessVariable::Missing, |(_, value)| {
+            ProcessVariable::Value(value.to_string())
+        })
 }
 
 /// A start time that identifies a running process, or `None` for an exited
