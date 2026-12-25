@@ -13,6 +13,10 @@ one version line.
   systemd off, only the links are registered and the command says how to start
   Meshy DCC yourself. `meshy-dcc doctor` and `meshy-dcc service status` report
   how the service is doing, and name the program that holds its port.
+- Connectors can read the animations of a binary FBX file with
+  `meshy_dcc_core.fbx_takes`: list them, write temporary copies that hold one
+  each, or write a copy whose `Takes` section names them all, for apps that
+  otherwise import one animation or none.
 - Meshy DCC Core is published for Linux x86_64 with glibc 2.28 or newer: through
   `install.sh`, npm, and a `manylinux_2_28` wheel. No app has a Linux connector
   yet.
