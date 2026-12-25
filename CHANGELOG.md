@@ -13,6 +13,12 @@ one version line.
   systemd off, only the links are registered and the command says how to start
   Meshy DCC yourself. `meshy-dcc doctor` reports how the service is doing.
 
+### Changed
+
+- Sending a model to an app that is not running asks for your Meshy account
+  first when none is connected or it has to be connected again. The app
+  starts by itself once you have connected, and stays closed if you cancel.
+
 ### Fixed
 
 - On Linux, `meshy-dcc update apply` runs the new version right away and restarts
