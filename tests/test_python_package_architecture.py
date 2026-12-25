@@ -102,6 +102,7 @@ _LEGACY_TOP_LEVEL_MODULES = {
     "errors",
     "escape_hatch_policy",
     "factory",
+    "fbx_takes",
     "feedback",
     "gateway_election",
     "guardrails",
