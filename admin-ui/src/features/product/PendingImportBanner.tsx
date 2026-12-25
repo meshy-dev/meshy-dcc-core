@@ -80,6 +80,9 @@ function PendingImportCard(props: {
   item: PendingImportItem;
   highlighted: boolean;
   onNavigate: (panel: Panel) => void;
+  /** Keep the card when its link leaves the list, until `onClose`. */
+  onKeep: () => void;
+  onClose: () => void;
 }) {
   const { t, item } = props;
   const targetsQuery = useImportTargets(true);
@@ -308,6 +311,7 @@ function PendingImportCard(props: {
     const success = t('product.pendingImport.imported', { asset: assetLabel, app: dccLabel });
     const notice = importedNotice(job, dccLabel, success, t);
     if (notice.tone === 'ok') await dismissMutation.mutateAsync(item.id).catch(() => undefined);
+    else props.onKeep();
     setPhase({ kind: 'ok', ...notice });
   }
 
@@ -473,7 +477,10 @@ function PendingImportCard(props: {
           type="button"
           className="pd-btn sm secondary"
           disabled={locked}
-          onClick={() => dismissMutation.mutate(item.id)}
+          onClick={() => {
+            props.onClose();
+            dismissMutation.mutate(item.id);
+          }}
         >
           {t('product.action.cancel')}
         </button>
@@ -727,11 +734,15 @@ export function PendingImportBanner({
   const queryEnabled = cloudQueriesEnabled ?? cloudEnabled;
   const pendingQuery = usePendingImportsQuery(local && queryEnabled);
   const highlightedId = readPendingImportIdFromUrl();
+  // Cards the user has yet to close: the gateway forgets a link whose import
+  // has ended when its fifteen minutes are over.
+  const [kept, setKept] = useState<PendingImportItem[]>([]);
   const items = useMemo(() => {
-    const raw = pendingQuery.data?.items ?? [];
+    const listed = pendingQuery.data?.items ?? [];
+    const raw = [...listed, ...kept.filter((item) => !listed.some(({ id }) => id === item.id))];
     if (!highlightedId) return raw;
     return [...raw].sort((a, b) => (a.id === highlightedId ? -1 : b.id === highlightedId ? 1 : 0));
-  }, [pendingQuery.data?.items, highlightedId]);
+  }, [pendingQuery.data?.items, kept, highlightedId]);
 
   if (!local || !cloudEnabled || items.length === 0) return null;
 
@@ -744,6 +755,8 @@ export function PendingImportBanner({
           item={item}
           highlighted={item.id === highlightedId}
           onNavigate={onNavigate}
+          onKeep={() => setKept((cards) => [...cards.filter(({ id }) => id !== item.id), item])}
+          onClose={() => setKept((cards) => cards.filter(({ id }) => id !== item.id))}
         />
       ))}
     </div>

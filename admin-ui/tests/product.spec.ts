@@ -1117,15 +1117,18 @@ test.describe('meshy-dcc ui', () => {
     const jobs = await mockLinkImport(page, { dcc: 'maya' });
     await mockLibrarySend(page, 'maya', 'Maya');
     let dismissed = false;
+    let listed = true;
     await page.route('**/admin/api/pending-imports', async (route) => {
       const item = {
         id: 'link-item', request_id: 'link-req', dcc_type: 'maya', name: 'Hero', region: 'global',
         created_at_unix: 1, expires_at_unix: 4_000_000_000, status: 'pending', job_id: jobs.get('attempt-1'),
       };
-      await route.fulfill({ json: { ok: true, items: dismissed ? [] : [item] } });
+      await route.fulfill({ json: { ok: true, items: listed ? [item] : [] } });
     });
     await page.route('**/admin/api/pending-imports/link-item/dismiss', (route) => {
       dismissed = true;
+      if (!listed) return route.fulfill({ status: 404, json: { ok: false, error: 'not_found', message: 'no such link' } });
+      listed = false;
       return route.fulfill({ json: { ok: true } });
     });
     await page.route('**/admin/api/imports/import', (route) => {
@@ -1149,6 +1152,8 @@ test.describe('meshy-dcc ui', () => {
       library,
       link,
       dismissed: () => dismissed,
+      /// The link's fifteen minutes end: the gateway forgets it.
+      expire: () => { listed = false; },
       sendBoth: async () => {
         await library.locator('.pd-library-card-foot').getByRole('button').click();
         await link.locator('.pd-pending-foot .pd-btn').click();
@@ -1189,6 +1194,21 @@ test.describe('meshy-dcc ui', () => {
       await expect(cards.link).toHaveCount(0);
     });
   }
+
+  test('an import that lost animations says so past the fifteen minutes of its link', async ({ page }) => {
+    const cards = await mockImported(page, { warnings: [MISSING] });
+    await open(page, 'library');
+    await cards.sendBoth();
+    await expect(cards.link.locator('.pd-tag.warn')).toBeVisible();
+    cards.expire();
+    await page.waitForResponse('**/admin/api/pending-imports');
+    await page.waitForResponse('**/admin/api/pending-imports');
+    await expect(cards.link.locator('.pd-tag.warn')).toBeVisible();
+    await page.locator('.pd-sidebar').getByRole('button', { name: 'Connectors', exact: true }).click();
+    await expect(cards.link.locator('.pd-tag.warn')).toBeVisible();
+    await cards.link.getByRole('button', { name: 'Cancel' }).click();
+    await expect(cards.link).toHaveCount(0);
+  });
 
   test('an import that lost animations without saying how many still says so', async ({ page }) => {
     const cards = await mockImported(page, { warnings: [MISSING], imported_animation_count: 1 });
