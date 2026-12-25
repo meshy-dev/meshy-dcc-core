@@ -24,7 +24,7 @@ native MCP entry instead.
 - [Maya](references/maya.md) 2023+
 - [3ds Max](references/3dsmax.md) 2023+, Windows only.
 - [Substance 3D Painter](references/substance3d-painter.md) 10.0+
-- [ZBrush](references/zbrush.md) 2026.1+, only when started with `start-instance`.
+- [ZBrush](references/zbrush.md) 2026.1+, only when Meshy DCC started it.
 - [OpenUSD](references/openusd.md): headless, no application needed.
 - [TouchDesigner](references/touchdesigner.md) 2025+
 - [SketchUp](references/sketchup.md) 2021+
@@ -251,6 +251,9 @@ on its next start, or at once with `meshy-dcc gateway restart`.
    ```sh
    meshy-dcc assets list --kind models --page 1 --page-size 20
    ```
+
+   For models, `--filter` takes `all`, `untextured`, `textured` or `animation`. There is
+   no text search: page through the list to find an asset by its prompt.
 
 3. Import into an explicit live DCC instance (`--instance-id` from `meshy-dcc list`):
 

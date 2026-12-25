@@ -5,10 +5,13 @@ that ZBrush is signed by Maxon and refuses one that is not. The first start afte
 restart ZBrush through Explorer and lose the script; if `start-instance` times out, run it
 again.
 
-- The adapter installs per project folder: the folder that holds the work (models to import,
-  saved `.zpr` and `.ztl` files). Nothing goes into the ZBrush installation or its settings.
-- Only a ZBrush started by `meshy-dcc start-instance` has the adapter. A ZBrush the user
-  opened by hand is not listed; ask before starting a new one.
+- From Meshy DCC Core 0.4.2 the adapter installs once per computer. On an earlier Core it
+  installs per project folder, the folder that holds the work (models to import, saved
+  `.zpr` and `.ztl` files); existing project installs keep working. Nothing goes into the
+  ZBrush installation or its settings.
+- Only a ZBrush started by Meshy DCC (`start-instance`, or Send To with the once-per-computer
+  install) has the adapter. A ZBrush the user opened by hand is not listed; ask before
+  starting a new one.
 - Each ZBrush process is one `zbrush` instance. ZBrush runs one request at a time; a second
   call waits briefly and is retried for you.
 
@@ -17,9 +20,13 @@ again.
 With the user's go-ahead:
 
 ```sh
-meshy-dcc install --dcc-type zbrush --project <folder> --execute --json
+meshy-dcc install --dcc-type zbrush --execute --json
 meshy-dcc start-instance --dcc-type zbrush --project <folder> --wait-ready --yes
 ```
+
+On a Core earlier than 0.4.2, or if `install` asks for it, add `--project <folder>` to
+`install`. `start-instance` always takes a folder: a project install there takes precedence
+over the once-per-computer one.
 
 - `install` finds ZBrush in `/Applications/Maxon ZBrush 20*` or
   `C:\Program Files\Maxon ZBrush 20*`. With several versions or another location, ask which
