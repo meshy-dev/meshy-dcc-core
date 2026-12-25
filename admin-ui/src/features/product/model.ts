@@ -409,3 +409,17 @@ export function importStageLabel(stage: string, t: (key: MessageKey) => string):
       return stage;
   }
 }
+
+/// How a failed import into `dccType` is shown. An app that is open without
+/// its connector has its own text, because the user can fix that; everything
+/// else shows the gateway's message.
+export function importFailureText(
+  job: { code?: string; message?: string },
+  dccType: string,
+  t: (key: MessageKey, vars?: Record<string, string>) => string,
+): string {
+  if (job.code === 'host_restart_required') {
+    return t('product.pendingImport.restartRequired', { app: dccName(dccType) });
+  }
+  return job.message || t('product.pendingImport.failed');
+}

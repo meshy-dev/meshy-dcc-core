@@ -261,9 +261,9 @@ fn keys(value: &Value) -> BTreeSet<&str> {
         .collect()
 }
 
-/// `legacy_fallback` is `true` for exactly the contract's five codes.
+/// `legacy_fallback` is `true` for exactly the contract's six codes.
 #[test]
-fn legacy_fallback_is_true_for_five_codes() {
+fn legacy_fallback_is_true_for_six_codes() {
     assert_eq!(
         LEGACY_FALLBACK_CODES,
         [
@@ -272,6 +272,7 @@ fn legacy_fallback_is_true_for_five_codes() {
             "adapter_upgrade_required",
             "adapter_capability_invalid",
             "core_upgrade_required",
+            "host_restart_required",
         ]
     );
     for code in [

@@ -25,7 +25,7 @@ import {
   allowedResolvePolicies,
 } from './api';
 import { dccName } from './catalog';
-import { importStageLabel } from './model';
+import { importFailureText, importStageLabel } from './model';
 import { ConflictPolicySelect, Select, type ConflictPolicy } from './Select';
 import { DccLogo, Tag, type T } from './ui';
 
@@ -266,7 +266,7 @@ function PendingImportCard(props: {
     if (!checkScene) startNewAttempt();
     const refused = ticketPhase(job.code);
     if (refused) void authQuery.refetch();
-    setPhase(refused ?? { kind: 'error', message: job.message || t('product.pendingImport.failed'), checkScene });
+    setPhase(refused ?? { kind: 'error', message: importFailureText(job, item.dcc_type, t), checkScene });
   }
 
   // The last job the card followed, and whether a confirmation is starting

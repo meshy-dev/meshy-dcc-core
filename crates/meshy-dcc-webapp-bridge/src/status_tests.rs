@@ -60,6 +60,7 @@ impl Scenario {
             per_project,
             can_auto_launch,
             installed: true,
+            ..InstalledDccInfo::default()
         });
         self
     }

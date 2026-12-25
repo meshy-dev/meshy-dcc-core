@@ -37,6 +37,7 @@ use super::catalog::install_command;
 use super::executor::{ImportOutcome, execute_import};
 use super::host::{HostError, ImportHost};
 use super::installed::dcc_key;
+use super::launch::HOST_RESTART_REQUIRED;
 use super::scrub::scrub_message;
 use super::targets::{
     Declaration, build_target, in_declaration_grace, per_project, read_declaration,
@@ -1170,6 +1171,23 @@ type LaunchCell = Arc<tokio::sync::OnceCell<LaunchResult>>;
 #[derive(Clone, Default)]
 pub(crate) struct Launches {
     inner: Arc<Mutex<HashMap<String, LaunchCell>>>,
+    /// The hosts whose start runs now, once per start.
+    starting: Arc<Mutex<Vec<String>>>,
+}
+
+/// A start that runs, until it is dropped.
+struct Starting<'a> {
+    launches: &'a Launches,
+    key: String,
+}
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        let mut starting = self.launches.starting.lock();
+        if let Some(at) = starting.iter().position(|key| *key == self.key) {
+            starting.swap_remove(at);
+        }
+    }
 }
 
 impl Launches {
@@ -1183,6 +1201,12 @@ impl Launches {
             .entry(dcc_key(dcc_type))
             .or_default()
             .clone()
+    }
+
+    /// Whether a start of the host with this [`dcc_key`] runs now. One that
+    /// waits for a Meshy account does not yet.
+    pub(crate) fn is_starting(&self, key: &str) -> bool {
+        self.starting.lock().iter().any(|starting| starting == key)
     }
 
     #[cfg(test)]
@@ -1199,6 +1223,12 @@ impl Launches {
     ) -> LaunchResult {
         let result = cell
             .get_or_init(|| async {
+                let key = dcc_key(dcc_type);
+                self.starting.lock().push(key.clone());
+                let _starting = Starting {
+                    launches: self,
+                    key,
+                };
                 match tokio::time::timeout(LAUNCH_START_TIMEOUT, host.launch_host(dcc_type)).await {
                     Ok(result) => result,
                     Err(_) => Err(HostError::new(
@@ -1318,6 +1348,8 @@ impl JobContext {
     /// usable Meshy account waits for one first (see
     /// [`Self::account_before_launch`]); if the user opened the host
     /// themselves meanwhile, it imports there instead of starting another.
+    /// A host that is open without its connector ends the job with
+    /// `host_restart_required`.
     pub(crate) fn spawn_auto_launch(&self, job_id: String) {
         let (Some(job), Some(cancelled)) =
             (self.jobs.get(&job_id), self.jobs.cancellation(&job_id))
@@ -1385,8 +1417,8 @@ impl JobContext {
                 ctx.jobs.abandon(&id);
                 return;
             };
-            let instance_id = match launched {
-                Ok(Some(instance_id)) => instance_id,
+            let (instance_id, live) = match launched {
+                Ok(Some(instance_id)) => (instance_id, false),
                 Ok(None) => {
                     ctx.jobs.fail(
                         &id,
@@ -1403,24 +1435,30 @@ impl JobContext {
                     return;
                 }
                 Err(error) => {
-                    let code = if error.code == "launch_timeout" {
-                        "launch_timeout"
-                    } else {
-                        "launch_failed"
+                    let code = match error.code.as_str() {
+                        code @ ("launch_timeout" | "ambiguous_instance" | HOST_RESTART_REQUIRED) => code,
+                        _ => "launch_failed",
                     };
-                    let mut failure = JobFailure::new(code, error.message);
-                    if let Some(cause) = error.cause {
-                        failure = failure.because(cause);
+                    // The open host may have connected since it was looked at.
+                    if code == HOST_RESTART_REQUIRED
+                        && let Ok(Some(opened)) = ctx.opened_meanwhile(&request).await
+                    {
+                        opened
+                    } else {
+                        let mut failure = JobFailure::new(code, error.message);
+                        if let Some(cause) = error.cause {
+                            failure = failure.because(cause);
+                        }
+                        ctx.jobs.fail(&id, failure.at("launching_host"));
+                        return;
                     }
-                    ctx.jobs.fail(&id, failure.at("launching_host"));
-                    return;
                 }
             };
             ctx.jobs.update(&id, |job| {
                 job.instance_id = Some(instance_id.clone());
             });
             let Some(target) = ctx
-                .await_declaration(&id, &request, &instance_id, false)
+                .await_declaration(&id, &request, &instance_id, live)
                 .await
             else {
                 return;
