@@ -226,6 +226,50 @@ async fn expired_admission_and_model_discard_do_not_create_operation_records() {
 }
 
 #[tokio::test]
+async fn a_refused_project_path_is_not_admitted_and_frees_its_request_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let registry = temp.path().join("registry");
+    let file = temp.path().join("scene.blend");
+    std::fs::write(&file, b"scene").unwrap();
+    for action in ["start", "configure_project"] {
+        for (project, reason, expected) in [
+            (
+                temp.path().join("missing"),
+                "project_not_found",
+                "existing_directory",
+            ),
+            (file.clone(), "project_not_directory", "existing_directory"),
+            (
+                PathBuf::from("relative"),
+                "project_not_absolute",
+                "absolute_path",
+            ),
+        ] {
+            let error =
+                submit(&registry, request(action, &project, "same-id"), caller("a")).unwrap_err();
+            let refusal = error.downcast_ref::<Refusal>().expect("a known refusal");
+            assert_eq!(refusal.kind, RefusalKind::InvalidInput);
+            assert_eq!(refusal.reason, reason);
+            assert_eq!(
+                refusal.details,
+                Some(json!({
+                    "category": "invalid_input",
+                    "input": {"field": "project", "expected": expected},
+                }))
+            );
+            assert!(list_operations(&registry).unwrap().is_empty());
+        }
+    }
+    let corrected = submit(
+        &registry,
+        request("start", temp.path(), "same-id"),
+        caller("a"),
+    )
+    .unwrap();
+    assert_eq!(corrected["state"], "accepted");
+}
+
+#[tokio::test]
 async fn admission_contention_cannot_outlive_the_callers_budget_and_dispatch_later() {
     let temp = tempfile::tempdir().unwrap();
     let registry = temp.path().join("registry");

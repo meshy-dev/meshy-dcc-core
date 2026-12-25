@@ -339,6 +339,123 @@ impl BlockingState {
     }
 }
 
+/// `category` of a request refused for its input: nothing was started, and the
+/// same request is refused again until the named input changes.
+pub const CATEGORY_INVALID_INPUT: &str = "invalid_input";
+/// `category` (and `reason`) of a start whose host was launched, or found
+/// running, but was not seen ready in time: it may still be starting.
+pub const CATEGORY_OUTCOME_UNKNOWN: &str = "outcome_unknown";
+
+/// Why a project path was refused before anything was started. Every entry
+/// point reports the same [`Self::reason`] and [`Self::input`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectPathError {
+    /// Nothing exists at the path.
+    NotFound,
+    /// The path is a file; the project folder is needed.
+    NotDirectory,
+    /// The path is relative where an absolute one is required.
+    NotAbsolute,
+    /// The path could not be inspected, for example for lack of permission.
+    Inaccessible,
+}
+
+impl ProjectPathError {
+    /// Stable snake_case reason.
+    #[must_use]
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::NotFound => "project_not_found",
+            Self::NotDirectory => "project_not_directory",
+            Self::NotAbsolute => "project_not_absolute",
+            Self::Inaccessible => "project_inaccessible",
+        }
+    }
+
+    /// Which input to change and what it has to be.
+    #[must_use]
+    pub fn input(self) -> Value {
+        let expected = match self {
+            Self::NotAbsolute => "absolute_path",
+            _ => "existing_directory",
+        };
+        json!({ "field": "project", "expected": expected })
+    }
+
+    #[must_use]
+    pub fn message(self, project: &Path) -> String {
+        let path = project.display();
+        match self {
+            Self::NotFound => format!(
+                "project path does not exist: {path}. Pass an existing project folder, or create the project first; nothing was started"
+            ),
+            Self::NotDirectory => format!(
+                "project path is a file, not a folder: {path}. Pass the project folder, for example the folder that holds the file; nothing was started"
+            ),
+            Self::NotAbsolute => format!(
+                "project path is not absolute: {path}. Pass the absolute path of an existing project folder; nothing was started"
+            ),
+            Self::Inaccessible => format!(
+                "project path cannot be read: {path}. Check its permissions or pass another project folder; nothing was started"
+            ),
+        }
+    }
+}
+
+/// Check that `project` is an existing directory, without changing anything.
+pub fn check_project_dir(project: &Path) -> Result<(), ProjectPathError> {
+    match std::fs::metadata(project) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(ProjectPathError::NotDirectory),
+        Err(error) => Err(match error.kind() {
+            std::io::ErrorKind::PermissionDenied => ProjectPathError::Inaccessible,
+            _ => ProjectPathError::NotFound,
+        }),
+    }
+}
+
+/// Next action after a launch whose outcome is unknown. It only observes:
+/// starting again could open a second copy of an app that is still loading.
+#[must_use]
+pub fn observe_launch_action(
+    dcc_type: &str,
+    instance_id: Option<&str>,
+    invocation: &Invocation,
+) -> Value {
+    let mut command = ["meshy-dcc", "--non-interactive", "--output", "json"]
+        .map(str::to_string)
+        .to_vec();
+    let Some(instance_id) = instance_id else {
+        command.push("list".to_string());
+        return json!({
+            "id": "check_running_host",
+            "summary": "The app was started and may still be loading. List the instances again and use the one for this project once it appears. Start it again only after the user confirms that the app is closed.",
+            "requires_consent": false,
+            "command": command,
+        });
+    };
+    command.extend(
+        [
+            "wait-ready",
+            "--dcc-type",
+            dcc_type,
+            "--instance-id",
+            instance_id,
+        ]
+        .map(str::to_string),
+    );
+    if let Some(at) = invocation.start.iter().position(|flag| flag == "--require") {
+        command.extend(invocation.start.iter().skip(at).take(2).cloned());
+    }
+    command.extend(["--timeout-secs", "300"].map(str::to_string));
+    json!({
+        "id": "wait_for_instance",
+        "summary": "The app is running but was not ready in time. Keep waiting for this instance, or ask the user to look at the app, for example for an open dialog. Do not start it again.",
+        "requires_consent": false,
+        "command": command,
+    })
+}
+
 /// How start-instance was invoked, so a retry in `next_action.command`
 /// repeats it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

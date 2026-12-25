@@ -11,6 +11,7 @@ use crate::application::gateway_ctrl;
 use crate::application::gateway_ensure;
 use crate::application::gateway_profile::{self, GatewayTarget};
 use crate::domain::rest::Endpoint;
+use crate::domain::start_instance::check_project_dir;
 
 use super::cli_args::{
     Command, GatewayAction, GatewayDaemonAction, GatewayStartArgs, GatewayStatusArgs,
@@ -131,6 +132,8 @@ pub(crate) fn gateway_endpoint_for_command(
         | Command::Service { .. }
         | Command::HandleUrl { .. }
         | Command::StartInstance { dry_run: true, .. } => None,
+        // A refused project path starts nothing, not even the gateway.
+        Command::StartInstance { project, .. } if check_project_dir(project).is_err() => None,
         // `start-instance` owns the local lifecycle and never routes through
         // the gateway, but it brings the gateway up first so the host it
         // launches registers behind it instead of hosting one itself.

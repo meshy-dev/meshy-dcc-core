@@ -197,6 +197,107 @@ async fn lifecycle_mcp_admission_reconciles_across_connections_with_typed_origin
 }
 
 #[tokio::test]
+async fn lifecycle_refused_project_path_names_the_input_and_admits_nothing() {
+    let gs = test_gateway_state();
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("scene.blend");
+    std::fs::write(&file, b"scene").unwrap();
+    for (project, reason) in [
+        (root.path().join("missing"), "project_not_found"),
+        (file, "project_not_directory"),
+    ] {
+        let start = request(
+            "tools/call",
+            json!("start"),
+            Some(
+                json!({"name":"lifecycle","arguments":{"action":"start","dcc_type":"fixture",
+                "project":project,"request_id":"refused"}}),
+            ),
+        );
+        let response = dispatch_single_request(&gs, &start, "session", &HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(response["result"]["isError"], true);
+        let answer = &response["result"]["structuredContent"];
+        assert_eq!(answer["not_admitted"], true);
+        assert_eq!(answer["category"], "invalid_input");
+        assert_eq!(answer["reason"], reason);
+        assert_eq!(
+            answer["input"],
+            json!({"field":"project","expected":"existing_directory"})
+        );
+        assert!(
+            answer["error"]
+                .as_str()
+                .unwrap()
+                .contains("nothing was started")
+        );
+
+        let query = request(
+            "tools/call",
+            json!("query"),
+            Some(json!({"name":"lifecycle",
+                "arguments":{"action":"operation","request_id":"refused"}})),
+        );
+        let response = dispatch_single_request(&gs, &query, "session", &HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(response["result"]["isError"], true, "{response}");
+    }
+}
+
+/// The MCP result of a launch that timed out carries the CLI report's fields.
+#[cfg(unix)]
+#[tokio::test]
+async fn lifecycle_launch_timeout_is_unknown_and_only_suggests_observing() {
+    let gs = test_gateway_state();
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir(project.path().join(".meshy-dcc")).unwrap();
+    std::fs::write(
+        project.path().join(".meshy-dcc/launch-plan.json"),
+        json!({"schema_version":1,"dcc_type":"fixture","executable":"/bin/sh",
+            "argv":["{executable}","-c","exec sleep 3"]})
+        .to_string(),
+    )
+    .unwrap();
+    let start = request(
+        "tools/call",
+        json!("start"),
+        Some(
+            json!({"name":"lifecycle","arguments":{"action":"start","dcc_type":"fixture",
+            "project":project.path(),"request_id":"slow","timeout_ms":500}}),
+        ),
+    );
+    let accepted = dispatch_single_request(&gs, &start, "session", &HeaderMap::new())
+        .await
+        .unwrap();
+    assert_eq!(accepted["result"]["isError"], false, "{accepted}");
+    let query = request(
+        "tools/call",
+        json!("query"),
+        Some(json!({"name":"lifecycle",
+            "arguments":{"action":"operation","request_id":"slow"}})),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let operation = loop {
+        let response = dispatch_single_request(&gs, &query, "session", &HeaderMap::new())
+            .await
+            .unwrap();
+        let operation = response["result"]["structuredContent"].clone();
+        if operation.get("result").is_some() || std::time::Instant::now() >= deadline {
+            break operation;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    let result = &operation["result"];
+    assert_eq!(result["launched"], true, "{operation}");
+    assert_eq!(result["category"], "outcome_unknown");
+    assert_eq!(result["reason"], "outcome_unknown");
+    assert_eq!(result["retryable"], false);
+    assert_eq!(result["next_action"]["id"], "check_running_host");
+}
+
+#[tokio::test]
 async fn lifecycle_expired_budget_and_read_only_policy_never_dispatch() {
     let mut gs = test_gateway_state();
     let project = tempfile::tempdir().unwrap();

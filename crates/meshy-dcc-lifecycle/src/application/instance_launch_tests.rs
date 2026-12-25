@@ -369,18 +369,37 @@ async fn no_published_plan_fails_closed_with_launch_plan_missing() {
 }
 
 #[tokio::test]
-async fn project_path_must_exist() {
+async fn a_refused_project_path_names_its_cause_and_starts_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let project = dir.path().join("Missing");
+    let file = dir.path().join("scene.blend");
+    std::fs::write(&file, b"scene").unwrap();
     let registry = dir.path().join("registry");
 
-    let value = start_instance(request(&project, &registry, 200))
-        .await
-        .unwrap();
+    for (project, reason) in [
+        (dir.path().join("Missing"), "project_not_found"),
+        (file.clone(), "project_not_directory"),
+        (file.join("inside"), "project_not_found"),
+    ] {
+        for dry_run in [false, true] {
+            let mut request = request(&project, &registry, 200);
+            request.dry_run = dry_run;
+            let value = start_instance(request).await.unwrap();
 
-    assert_eq!(value["ok"], false);
-    assert_eq!(value["blocking_state"], "project_not_found");
-    assert_eq!(value["stage"], "project_binding");
+            assert_eq!(value["ok"], false);
+            assert_eq!(value["launched"], false);
+            assert_eq!(value["blocking_state"], "project_not_found");
+            assert_eq!(value["stage"], "project_binding");
+            assert_eq!(value["category"], "invalid_input");
+            assert_eq!(value["reason"], reason, "{value}");
+            assert_eq!(value["input"]["field"], "project");
+            assert_eq!(value["retryable"], false);
+            assert_eq!(value["next_action"]["id"], "fix_project_path");
+        }
+    }
+    assert!(
+        !registry.exists(),
+        "a refused path must record no operation"
+    );
 }
 
 #[tokio::test]
@@ -482,7 +501,10 @@ async fn launch_is_reported_and_registration_timeout_is_structured() {
     assert_eq!(value["ok"], false);
     assert_eq!(value["blocking_state"], "timeout");
     assert_eq!(value["timeout_stage"], "registration");
-    assert_eq!(value["next_action"]["id"], "retry_with_longer_timeout");
+    assert_eq!(value["category"], "outcome_unknown");
+    assert_eq!(value["reason"], "outcome_unknown");
+    assert_eq!(value["retryable"], false);
+    assert_eq!(value["next_action"]["id"], "check_running_host");
     assert!(value["pid"].as_u64().is_some(), "a pid must be reported");
 
     let store = LifecycleStore::new(&registry);
@@ -606,6 +628,9 @@ async fn retry_while_owned_launch_is_pending_does_not_spawn_a_second_host() {
     assert_eq!(value["ok"], false, "{value}");
     assert_eq!(value["launched"], false);
     assert_eq!(value["blocking_state"], "adapter_bootstrap");
+    assert_eq!(value["category"], "outcome_unknown");
+    assert_eq!(value["retryable"], false);
+    assert_eq!(value["next_action"]["id"], "check_running_host");
     assert_eq!(value["converged_on_operation_id"], "pending-op");
     assert_eq!(
         store
@@ -1358,11 +1383,38 @@ async fn reuse_with_wait_ready_probes_the_instance_before_claiming_ready() {
 
     let mut closed_request = request(&project, &registry, 1_000);
     closed_request.wait_ready = true;
+    closed_request.invocation.start = ["--require", "dispatcher", "--wait-ready"]
+        .map(str::to_string)
+        .to_vec();
     let value = start_instance(closed_request).await.unwrap();
 
     assert_eq!(value["reused"], true);
     assert_eq!(value["ready"], false, "{value}");
     assert_eq!(value["stage"], "readiness");
+    let message = value["message"].as_str().unwrap();
+    assert!(message.contains("was not ready"), "{message}");
+    // The instance is known, so waiting for it is the way on, not a new start.
+    assert_eq!(value["category"], "outcome_unknown");
+    assert_eq!(value["retryable"], false);
+    assert_eq!(value["next_action"]["id"], "wait_for_instance");
+    assert_eq!(
+        value["next_action"]["command"],
+        json!([
+            "meshy-dcc",
+            "--non-interactive",
+            "--output",
+            "json",
+            "wait-ready",
+            "--dcc-type",
+            "unity",
+            "--instance-id",
+            value["instance_id"],
+            "--require",
+            "dispatcher",
+            "--timeout-secs",
+            "300"
+        ])
+    );
 
     // And a host that answers readyz is reported ready, with its readiness.
     let port = spawn_host_fixture().await;
@@ -1409,6 +1461,7 @@ async fn advertised_blocking_state_drives_the_next_action() {
     assert_eq!(value["blocking_state"], "license");
     assert_eq!(value["next_action"]["id"], "resolve_license");
     assert_eq!(value["retryable"], false);
+    assert!(value.get("category").is_none(), "the cause is known");
     // The blocking state belongs to the persisted record too, not only to the
     // returned report; a later `stop-instance` reads it from disk.
     let persisted = LifecycleStore::new(&registry)
