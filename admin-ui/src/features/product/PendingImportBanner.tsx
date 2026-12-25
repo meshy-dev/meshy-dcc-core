@@ -446,28 +446,33 @@ function PendingImportCard(props: {
   const locked = busy || phase.kind === 'needs_action';
   // The last job may have imported: confirming again would only find it.
   const uncertain = phase.kind === 'error' && Boolean(phase.checkScene);
+  // Such a card stays to say what is missing: its import is over, and there
+  // is nothing left to connect, choose or confirm.
+  const done = phase.kind === 'ok' && phase.tone === 'warn';
   // While the job waits for an account, its own prompt asks for one.
-  const prompt = waiting ? awaitingPrompt(phase.issue) : phase.kind === 'relink' ? phase : accountPrompt();
+  const prompt = done ? null : waiting ? awaitingPrompt(phase.issue) : phase.kind === 'relink' ? phase : accountPrompt();
   // A ticket that is gone makes confirming pointless. Without an account
   // that can redeem it the job waits for one: the user can connect before
-  // or after confirming. An import that lost animations is over: confirming
-  // would only find it again.
-  const blocked = phase.kind === 'expired' || (phase.kind === 'ok' && phase.tone === 'warn');
+  // or after confirming.
+  const blocked = phase.kind === 'expired';
+  const title = t(done ? 'product.pendingImport.done' : 'product.pendingImport.title');
 
   return (
     <div
       className={props.highlighted ? 'pd-card round pd-pending-card highlight' : 'pd-card round pd-pending-card'}
       role="region"
-      aria-label={t('product.pendingImport.title')}
+      aria-label={title}
     >
       <div className="pd-pending-head">
         <div className="pd-pending-title-wrap">
           <DccLogo dccType={item.dcc_type} name={dccLabel} size={24} />
           <div>
             {/* No format: Meshy picks one when the import redeems the ticket. */}
-            <div className="pd-pending-title">{t('product.pendingImport.title')}</div>
+            <div className="pd-pending-title">{title}</div>
             <p className="pd-note">
-              {t('product.pendingImport.summary', { asset: assetLabel, app: dccLabel, site })}
+              {done
+                ? t('product.pendingImport.imported', { asset: assetLabel, app: dccLabel })
+                : t('product.pendingImport.summary', { asset: assetLabel, app: dccLabel, site })}
             </p>
           </div>
         </div>
@@ -482,7 +487,7 @@ function PendingImportCard(props: {
             dismissMutation.mutate(item.id);
           }}
         >
-          {t('product.action.cancel')}
+          {t(done ? 'action.close' : 'product.action.cancel')}
         </button>
       </div>
 
@@ -535,65 +540,67 @@ function PendingImportCard(props: {
         </p>
       ) : null}
 
-      <div className="pd-pending-controls">
-        {matchingInstances.length > 1 ? (
-          <label className="pd-pending-field">
-            <span className="pd-note">{t('product.pendingImport.instanceLabel')}</span>
-            <Select
-              label={t('product.pendingImport.instanceLabel')}
-              value={selectedInstance}
-              disabled={locked}
-              onChange={setSelectedInstance}
-              options={[
-                { value: '', label: t('product.pendingImport.selectInstance') },
-                ...matchingInstances.map((inst) => ({
-                  value: inst.instance_id,
-                  label: `${inst.display_name} (${inst.instance_short})${
-                    inst.import_supported ? '' : ` (${t('product.library.targetCannotImport')})`}`,
-                  disabled: !inst.import_supported,
-                })),
-              ]}
-            />
-          </label>
-        ) : matchingInstances.length === 1 ? (
-          <div className="pd-pending-meta">
-            <Tag tone={matchingInstances[0].import_supported ? 'ok' : 'warn'}>
-              {matchingInstances[0].display_name} ({matchingInstances[0].instance_short})
-              {matchingInstances[0].import_supported ? '' : ` (${t('product.library.targetCannotImport')})`}
-            </Tag>
-          </div>
-        ) : installedInfo?.installed ? (
-          installedInfo.per_project ? (
-            <p className="pd-note">{t('product.pendingImport.perProjectHint', { app: dccLabel })}</p>
-          ) : installedInfo.can_auto_launch ? (
-            <label className="pd-pending-check">
-              <input
-                type="checkbox"
-                checked={autoLaunch}
+      {done ? null : (
+        <div className="pd-pending-controls">
+          {matchingInstances.length > 1 ? (
+            <label className="pd-pending-field">
+              <span className="pd-note">{t('product.pendingImport.instanceLabel')}</span>
+              <Select
+                label={t('product.pendingImport.instanceLabel')}
+                value={selectedInstance}
                 disabled={locked}
-                onChange={(e) => setAutoLaunch(e.target.checked)}
+                onChange={setSelectedInstance}
+                options={[
+                  { value: '', label: t('product.pendingImport.selectInstance') },
+                  ...matchingInstances.map((inst) => ({
+                    value: inst.instance_id,
+                    label: `${inst.display_name} (${inst.instance_short})${
+                      inst.import_supported ? '' : ` (${t('product.library.targetCannotImport')})`}`,
+                    disabled: !inst.import_supported,
+                  })),
+                ]}
               />
-              <span>{t('product.pendingImport.autoLaunchCheck', { app: dccLabel })}</span>
             </label>
+          ) : matchingInstances.length === 1 ? (
+            <div className="pd-pending-meta">
+              <Tag tone={matchingInstances[0].import_supported ? 'ok' : 'warn'}>
+                {matchingInstances[0].display_name} ({matchingInstances[0].instance_short})
+                {matchingInstances[0].import_supported ? '' : ` (${t('product.library.targetCannotImport')})`}
+              </Tag>
+            </div>
+          ) : installedInfo?.installed ? (
+            installedInfo.per_project ? (
+              <p className="pd-note">{t('product.pendingImport.perProjectHint', { app: dccLabel })}</p>
+            ) : installedInfo.can_auto_launch ? (
+              <label className="pd-pending-check">
+                <input
+                  type="checkbox"
+                  checked={autoLaunch}
+                  disabled={locked}
+                  onChange={(e) => setAutoLaunch(e.target.checked)}
+                />
+                <span>{t('product.pendingImport.autoLaunchCheck', { app: dccLabel })}</span>
+              </label>
+            ) : (
+              <p className="pd-note">{t('product.pendingImport.notRunningHint', { app: dccLabel })}</p>
+            )
           ) : (
-            <p className="pd-note">{t('product.pendingImport.notRunningHint', { app: dccLabel })}</p>
-          )
-        ) : (
-          <div className="pd-pending-meta">
-            <span className="pd-note">{t('product.pendingImport.notInstalledHint', { app: dccLabel })}</span>
-            <button type="button" className="pd-btn sm secondary" onClick={() => props.onNavigate('connectors')}>
-              {t('product.nav.connectors')}
-            </button>
-          </div>
-        )}
+            <div className="pd-pending-meta">
+              <span className="pd-note">{t('product.pendingImport.notInstalledHint', { app: dccLabel })}</span>
+              <button type="button" className="pd-btn sm secondary" onClick={() => props.onNavigate('connectors')}>
+                {t('product.nav.connectors')}
+              </button>
+            </div>
+          )}
 
-        {showConflictPolicy ? (
-          <label className="pd-pending-field">
-            <span className="pd-note">{t('product.pendingImport.conflictPolicyLabel')}</span>
-            <ConflictPolicySelect value={conflictPolicy} disabled={locked} onChange={setConflictPolicy} t={t} />
-          </label>
-        ) : null}
-      </div>
+          {showConflictPolicy ? (
+            <label className="pd-pending-field">
+              <span className="pd-note">{t('product.pendingImport.conflictPolicyLabel')}</span>
+              <ConflictPolicySelect value={conflictPolicy} disabled={locked} onChange={setConflictPolicy} t={t} />
+            </label>
+          ) : null}
+        </div>
+      )}
 
       {phase.kind === 'ambiguous' ? (
         <div className="pd-pending-alert">
@@ -691,27 +698,29 @@ function PendingImportCard(props: {
       ) : null}
       {phase.kind === 'ok' ? <Tag tone={phase.tone}>{phase.message}</Tag> : null}
 
-      <div className="pd-pending-foot">
-        {phase.kind === 'running' ? (
-          <Tag tone="info">{phase.stage}</Tag>
-        ) : waiting ? (
-          <Tag tone="info">{t('product.pendingImport.stage.awaitingAccount')}</Tag>
-        ) : (
-          <span className="pd-note">
-            {t('product.pendingImport.localConfirmHint')}
-            <br />
-            {t('product.pendingImport.timeLimit')}
-          </span>
-        )}
-        <button
-          type="button"
-          className="pd-btn secondary"
-          disabled={locked || uncertain || blocked || (matchingInstances.length > 1 && !selectedInstance)}
-          onClick={() => void runImport()}
-        >
-          {busy ? t('product.pendingImport.importing') : t('product.pendingImport.confirm')}
-        </button>
-      </div>
+      {done ? null : (
+        <div className="pd-pending-foot">
+          {phase.kind === 'running' ? (
+            <Tag tone="info">{phase.stage}</Tag>
+          ) : waiting ? (
+            <Tag tone="info">{t('product.pendingImport.stage.awaitingAccount')}</Tag>
+          ) : (
+            <span className="pd-note">
+              {t('product.pendingImport.localConfirmHint')}
+              <br />
+              {t('product.pendingImport.timeLimit')}
+            </span>
+          )}
+          <button
+            type="button"
+            className="pd-btn secondary"
+            disabled={locked || uncertain || blocked || (matchingInstances.length > 1 && !selectedInstance)}
+            onClick={() => void runImport()}
+          >
+            {busy ? t('product.pendingImport.importing') : t('product.pendingImport.confirm')}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

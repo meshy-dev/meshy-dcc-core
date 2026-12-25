@@ -1169,12 +1169,20 @@ test.describe('meshy-dcc ui', () => {
         warnings: [MISSING], imported_animations: ['secret dance'], imported_animation_count: 1, expected_animation_count: 8,
       });
       await open(page, 'library', { locale });
-      const expected = JSON.parse(await readFile(path.join(import.meta.dirname, `../src/locales/${locale}/product.json`), 'utf8'))['pendingImport.missingAnimations']
+      const messages = async (file: string) => JSON.parse(await readFile(path.join(import.meta.dirname, `../src/locales/${locale}/${file}.json`), 'utf8'));
+      const product = await messages('product');
+      const expected = product['pendingImport.missingAnimations']
         .replaceAll('{app}', 'Maya').replaceAll('{imported}', '1').replaceAll('{expected}', '8');
       await cards.sendBoth();
       await expect(cards.library.locator('.pd-tag.warn')).toHaveText(expected);
       await expect(cards.link.locator('.pd-tag.warn')).toHaveText(expected);
       await expect(page.getByText('secret dance')).toHaveCount(0);
+      // The import is over: nothing on the card asks to confirm it.
+      const imported = product['pendingImport.imported'].replaceAll('{asset}', 'Hero').replaceAll('{app}', 'Maya');
+      const close = (await messages('action')).close;
+      await expect(cards.link).toHaveText(`${product['pendingImport.done']}${imported}${close}${expected}`);
+      await expect(cards.link).toHaveAccessibleName(product['pendingImport.done']);
+      await expect(cards.link.getByRole('button')).toHaveText([close]);
       for (const theme of ['dark', 'light']) {
         await page.evaluate((dark) => document.documentElement.classList.toggle('dark', dark), theme === 'dark');
         for (const width of [1280, 390]) {
@@ -1189,8 +1197,12 @@ test.describe('meshy-dcc ui', () => {
       expect(cards.dismissed()).toBe(false);
       await page.reload();
       await expect(cards.link.locator('.pd-tag.warn')).toHaveText(expected);
-      await expect(cards.link.locator('.pd-pending-foot .pd-btn')).toBeDisabled();
-      await cards.link.locator('.pd-pending-head .pd-btn').click();
+      await cards.link.getByRole('button', { name: close }).click();
+      await expect(cards.link).toHaveCount(0);
+      const listed = page.waitForResponse('**/admin/api/pending-imports');
+      await page.reload();
+      await listed;
+      await expect(cards.library).toBeVisible();
       await expect(cards.link).toHaveCount(0);
     });
   }
@@ -1206,8 +1218,61 @@ test.describe('meshy-dcc ui', () => {
     await expect(cards.link.locator('.pd-tag.warn')).toBeVisible();
     await page.locator('.pd-sidebar').getByRole('button', { name: 'Connectors', exact: true }).click();
     await expect(cards.link.locator('.pd-tag.warn')).toBeVisible();
-    await cards.link.getByRole('button', { name: 'Cancel' }).click();
+    await cards.link.getByRole('button', { name: 'Close' }).click();
     await expect(cards.link).toHaveCount(0);
+  });
+
+  test('an import that lost animations asks for no account and no choice', async ({ page }) => {
+    const cards = await mockImported(page, { warnings: [MISSING] });
+    await open(page, 'library');
+    await cards.sendBoth();
+    await expect(cards.link.locator('.pd-tag.warn')).toBeVisible();
+    // Signed out and with Maya closed since.
+    await page.route('**/admin/api/cloud/auth/status', (route) =>
+      route.fulfill({ json: { ok: true, signed_in: false, source: 'none', region: 'global', expired: false, has_refresh_token: false, generation: 2 } }));
+    await page.route('**/admin/api/imports/targets', (route) =>
+      route.fulfill({
+        json: {
+          protocol_version: 2, instances: [], install_commands: [],
+          installed_dccs: [{ dcc_type: 'maya', display_name: 'Maya', installed: true, can_auto_launch: true, per_project: false }],
+        },
+      }));
+    await page.reload();
+    await expect(cards.link.locator('.pd-tag.warn')).toBeVisible();
+    await expect(cards.link.getByRole('button')).toHaveText(['Close']);
+    await expect(cards.link.getByRole('checkbox')).toHaveCount(0);
+  });
+
+  test('a card whose import waits, runs, fails or simply went through asks as before', async ({ page }) => {
+    const cards = await mockImported(page, {});
+    let job: Record<string, unknown> = { status: 'running', stage: 'downloading' };
+    await page.route('**/admin/api/imports/jobs/*', (route) =>
+      route.fulfill({ json: { job_id: 'job-link', request_id: 'r', duration_ms: 5, ...job } }));
+    // A newer attempt keeps the link, so the card of a success stays to look at.
+    await page.route('**/admin/api/pending-imports/link-item/dismiss', (route) =>
+      route.fulfill({ status: 409, json: { ok: false, error: 'import_running', message: 'still running' } }));
+    await open(page, 'home');
+    const { link } = cards;
+    const head = 'Confirm Send To ImportImport “Hero” into Maya, sent from meshy.ai.Cancel';
+    const instance = 'Maya (b1e2c3d4)';
+    const hint = 'Triggered via meshy-dcc://import. Nothing runs until you confirm.Connect and confirm within 15 minutes.';
+    const cancel = link.locator('.pd-pending-head').getByRole('button', { name: 'Cancel' });
+    const confirm = link.locator('.pd-pending-foot').getByRole('button');
+    const shows = async (rest: string, enabled: boolean) => {
+      await expect(link).toHaveText(`${head}${instance}${rest}`);
+      await expect(link).toHaveAccessibleName('Confirm Send To Import');
+      await expect(cancel).toBeEnabled({ enabled });
+      await expect(confirm).toBeEnabled({ enabled });
+    };
+
+    await shows(`${hint}Confirm & Import`, true);
+    await confirm.click();
+    await shows('downloadingImporting…', false);
+    job = { status: 'error', stage: 'importing', code: 'import_failed', message: 'It broke.' };
+    await shows(`It broke.${hint}Confirm & Import`, true);
+    job = { status: 'ok', stage: 'completed', readback: { imported_nodes: ['Hero'], imported_count: 1, warnings: [] } };
+    await confirm.click();
+    await shows(`Imported “Hero” into Maya${hint}Confirm & Import`, true);
   });
 
   test('an import that lost animations without saying how many still says so', async ({ page }) => {

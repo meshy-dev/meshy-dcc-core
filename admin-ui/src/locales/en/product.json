@@ -392,6 +392,7 @@
   "pendingImport.stage.importing": "Importing into DCC…",
   "pendingImport.stage.meshyPreparing": "Meshy is preparing the file…",
   "pendingImport.stage.awaitingAccount": "Waiting for a Meshy account…",
+  "pendingImport.done": "Import Complete",
   "pendingImport.imported": "Imported “{asset}” into {app}",
   "pendingImport.failed": "Import did not finish.",
   "pendingImport.multipleAnimations": "This model has several animations, and your {app} connector cannot import them all correctly. Update the connector on the Connectors page, restart {app}, then send the model again.",
