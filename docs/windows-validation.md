@@ -251,7 +251,8 @@ python -m http.server 8765 --bind 127.0.0.1 --directory <builds>     # 另一个
   - 截图。
 - [ ] **安装**：
   - 不弹 UAC。
-  - 欢迎页、安装进度、完成页正常；中文系统显示中文。
+  - 没有欢迎页：双击后直接安装，再到完成页；中文系统显示中文。
+  - 完成页提示回到网页继续发送，并说明可以从开始菜单打开；"打开 Meshy DCC"默认不勾选，直接点"完成"不打开浏览器。
   - 完成页勾选"打开 Meshy DCC"后浏览器打开 `/admin`，**不出现控制台窗口**。
 - [ ] **安装结果**：
   - `%LOCALAPPDATA%\Programs\Meshy DCC` 下有三个 exe、`meshy-dcc.ico` 和 `uninstall.exe`。

@@ -55,11 +55,18 @@ VIAddVersionKey /LANG=0 "LegalCopyright" "Meshy"
 !define MUI_ICON "${ICON}"
 !define MUI_UNICON "${ICON}"
 !define MUI_ABORTWARNING
+; Most people come from the website and go back to it: opening the window is
+; offered, not chosen, so it does not cover that page.
+!define MUI_FINISHPAGE_TEXT "$FinishText"
+!define MUI_FINISHPAGE_TEXT_LARGE
 !define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_NOTCHECKED
 !define MUI_FINISHPAGE_RUN_TEXT "$(OpenApp)"
 !define MUI_FINISHPAGE_RUN_FUNCTION OpenMeshyDcc
 
-!insertmacro MUI_PAGE_WELCOME
+Var FinishText
+
+; No welcome page: opening the installer installs.
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -71,6 +78,8 @@ VIAddVersionKey /LANG=0 "LegalCopyright" "Meshy"
 
 LangString OpenApp ${LANG_ENGLISH} "Open Meshy DCC"
 LangString OpenApp ${LANG_SIMPCHINESE} "打开 Meshy DCC"
+LangString Installed ${LANG_ENGLISH} "Installation complete. Return to the web page to continue sending.$\r$\n$\r$\nYou can also open Meshy DCC from the Start menu at any time."
+LangString Installed ${LANG_SIMPCHINESE} "安装完成。回到网页即可继续发送。$\r$\n$\r$\n也可以随时从开始菜单打开 Meshy DCC。"
 LangString LinkFailed ${LANG_ENGLISH} "Could not create the meshy-dcc-server.exe hard link in the install folder."
 LangString LinkFailed ${LANG_SIMPCHINESE} "无法在安装目录中创建 meshy-dcc-server.exe 硬链接。"
 LangString ServiceFailed ${LANG_ENGLISH} "Meshy DCC is installed, but its background service and meshy-dcc:// links could not be set up. Open a new terminal and run: meshy-dcc service install"
@@ -138,10 +147,12 @@ Section "Install"
   File "/oname=meshy-dcc.ico" "${ICON}"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
+  StrCpy $FinishText "$(Installed)"
   DetailPrint "Registering meshy-dcc:// links and the background service"
   nsExec::ExecToLog '"$INSTDIR\meshy-dcc.exe" --output human service install'
   Pop $0
   ${If} $0 != 0
+    StrCpy $FinishText "$(ServiceFailed)"
     MessageBox MB_ICONEXCLAMATION|MB_OK "$(ServiceFailed)" /SD IDOK
   ${EndIf}
 
