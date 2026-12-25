@@ -2,6 +2,7 @@
 
 import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 
+import type { MessageKey } from '../../i18n';
 import { API_BASE, AdminApiError, adminJsonResponse, apiJson } from '../../admin-ui-core';
 import type { AgentsPayload, ConnectorsPayload, InstallReport, ReportResult, SkillLibrary, SkillReloadResult, UpdateCheck } from './model';
 
@@ -12,8 +13,10 @@ const keys = {
   update: (version: string) => ['product', 'update', version] as const,
   settings: ['product', 'settings'] as const,
   cloudAuth: ['product', 'cloud', 'auth'] as const,
-  cloudLibrary: (kind: string, filter: string, page: number) =>
-    ['product', 'cloud', 'library', kind, filter, page] as const,
+  cloudLibraries: ['product', 'cloud', 'library'] as const,
+  /// `session` comes first: each sign-in has lists of its own.
+  cloudLibrary: (session: string | null, kind: string, filter: string, page: number) =>
+    ['product', 'cloud', 'library', session, kind, filter, page] as const,
   importTargets: ['product', 'imports', 'targets'] as const,
   pendingImports: ['product', 'pending-imports'] as const,
 };
@@ -51,6 +54,27 @@ export function errorMessage(err: unknown): string {
     if (typeof message === 'string' && message) return message;
   }
   return err instanceof Error ? err.message : String(err);
+}
+
+const CLOUD_ERRORS: Record<string, MessageKey> = {
+  not_signed_in: 'product.cloud.error.signIn',
+  sign_in_unreadable: 'product.cloud.error.signIn',
+  account_changed: 'product.cloud.error.accountChanged',
+  account_blocked: 'product.cloud.error.blocked',
+  api_key_permissions: 'product.cloud.error.permissions',
+  cloud_unreachable: 'product.cloud.error.unreachable',
+  cloud_rate_limited: 'product.cloud.error.rateLimited',
+  cloud_request_refused: 'product.cloud.error.update',
+  disallowed_download_url: 'product.cloud.error.update',
+  download_refused: 'product.cloud.error.download',
+  task_not_found: 'product.cloud.error.notFound',
+};
+
+/// What went wrong with a Meshy library call and what to do, by its code. The
+/// message in the answer is never shown.
+export function cloudErrorKey(err: unknown): MessageKey {
+  if (!(err instanceof AdminApiError)) return 'product.cloud.error.core';
+  return CLOUD_ERRORS[errorCode(err) ?? ''] ?? 'product.cloud.error.unavailable';
 }
 
 export function useConnectorsQuery(enabled = true, refreshOnMount = false) {
@@ -313,6 +337,8 @@ export type CloudAuthStatus = {
   expired?: boolean;
   has_refresh_token?: boolean;
   generation?: number | null;
+  /** Names the sign-in or API key, and changes with it. `generation` starts over after a sign-out. */
+  session?: string | null;
   /** Meshy refused the stored sign-in: connect again (`signed_in` is false). */
   reauth_required?: boolean;
   /** A sign-in is waiting for the browser. */
@@ -532,13 +558,27 @@ export function extractLibraryItems(payload: unknown): CloudLibraryItem[] {
   return items;
 }
 
+/// How often a visible page looks for a sign-in made elsewhere: in a terminal
+/// or another tab. A request for a session that is over finds out sooner.
+const AUTH_POLL_MS = 5_000;
+
 export function useCloudAuthStatus(enabled = true, polling = false) {
+  const client = useQueryClient();
   return useQuery({
     queryKey: keys.cloudAuth,
-    queryFn: () => apiJson<CloudAuthStatus>('/cloud/auth/status'),
+    queryFn: async () => {
+      const status = await apiJson<CloudAuthStatus>('/cloud/auth/status');
+      // Lists of any other sign-in go.
+      client.removeQueries({
+        queryKey: keys.cloudLibraries,
+        predicate: ({ queryKey }) => queryKey[3] !== (status.session ?? null),
+      });
+      return status;
+    },
     enabled,
-    staleTime: 15_000,
-    refetchInterval: polling ? 2_000 : false,
+    staleTime: AUTH_POLL_MS,
+    refetchInterval: polling ? 2_000 : AUTH_POLL_MS,
+    refetchOnWindowFocus: 'always',
   });
 }
 
@@ -557,36 +597,45 @@ export function useCloudLogout() {
   const client = useQueryClient();
   return useMutation({
     mutationFn: () => postJson<{ ok: boolean; signed_in: boolean }>('/cloud/auth/logout', {}, 15_000),
+    // The sign-in is over whatever the status says next: with an API key set,
+    // the gateway goes on with the key and still reads as signed in.
     onSuccess: () => {
+      client.setQueryData<CloudAuthStatus>(keys.cloudAuth, (status) =>
+        status && { ...status, signed_in: false, generation: null, session: null });
+      client.removeQueries({ queryKey: keys.cloudLibraries });
       void client.invalidateQueries({ queryKey: keys.cloudAuth });
-      void client.invalidateQueries({ queryKey: ['product', 'cloud', 'library'] });
     },
   });
 }
 
+/// The filters Meshy lists models by. It has no text search, and images take
+/// no filter.
+export const LIBRARY_FILTERS = ['all', 'untextured', 'textured', 'animation'] as const;
+export type LibraryFilter = (typeof LIBRARY_FILTERS)[number];
+
 export function useCloudLibraryQuery(
-  params: { kind: 'models' | 'images'; filter: string; page: number; pageSize?: number; generation?: number | null },
+  params: { kind: 'models' | 'images'; filter: LibraryFilter; page: number; pageSize?: number; session: string | null },
   enabled: boolean,
 ) {
   const client = useQueryClient();
+  const filter = params.kind === 'models' ? params.filter : 'all';
   return useQuery({
-    // The sign-in generation is part of the key, so a new sign-in after a
-    // refused renewal starts a fresh query instead of keeping its error.
-    queryKey: [...keys.cloudLibrary(params.kind, params.filter, params.page), params.generation ?? null],
+    queryKey: keys.cloudLibrary(params.session, params.kind, filter, params.page),
     queryFn: async () => {
       const qs = new URLSearchParams();
       qs.set('kind', params.kind);
       qs.set('page', String(params.page));
       qs.set('page_size', String(params.pageSize ?? 20));
-      if (params.filter.trim()) qs.set('filter', params.filter.trim());
+      if (filter !== 'all') qs.set('filter', filter);
+      // The gateway answers only as this sign-in, so an answer always belongs
+      // to the key it is cached under.
+      if (params.session) qs.set('session', params.session);
       try {
         return await apiJson<{ ok: boolean; data: unknown }>(`/cloud/library?${qs.toString()}`);
       } catch (err) {
-        // A refused renewal signs the gateway out; refresh the shared sign-in
-        // status so Settings shows sign-in too.
-        if (errorCode(err) === 'not_signed_in') {
-          void client.invalidateQueries({ queryKey: keys.cloudAuth });
-        }
+        // The sign-in may be over or another one: read it before showing the
+        // error, so the last account's list never stands beside it.
+        await client.refetchQueries({ queryKey: keys.cloudAuth });
         throw err;
       }
     },
@@ -596,10 +645,17 @@ export function useCloudLibraryQuery(
   });
 }
 
+/// Read the sign-in again, after a call found another one in its place.
+export function useRefreshCloudAuth() {
+  const client = useQueryClient();
+  return () => client.refetchQueries({ queryKey: keys.cloudAuth });
+}
+
 export async function resolveCloudDownload(body: {
   task_id: string;
   format: string;
   dcc_type: string;
+  session?: string;
 }): Promise<{ ok: boolean; url: string; format: string; task_id: string }> {
   return postJson('/cloud/library/resolve-download', body, 30_000);
 }

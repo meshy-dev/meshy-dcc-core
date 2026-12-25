@@ -23,6 +23,7 @@ mod tests {
     use crate::gateway::account::AccountConfig as CloudAdminOverrides;
     use crate::gateway::admin::application::router::build_admin_router;
     use crate::gateway::admin::state::AdminState;
+    use crate::gateway::import::test_logs::Logs;
     use crate::gateway::state::GatewayState;
 
     fn make_gateway_state() -> GatewayState {
@@ -1038,64 +1039,53 @@ mod tests {
         assert_eq!(status_body["link_pending"], false, "{status_body}");
     }
 
-    #[tokio::test]
-    async fn cloud_library_and_resolve_download_proxy_hosted_mcp_and_validate_cdn() {
-        async fn mock_mcp(Json(body): Json<Value>) -> impl IntoResponse {
-            let name = body["params"]["name"].as_str().unwrap_or_default();
-            match name {
-                "list_tasks" => Json(json!({
-                    "jsonrpc": "2.0",
-                    "id": body["id"],
-                    "result": {
-                        "structuredContent": {
-                            "items": [
-                                {
-                                    "id": "task-101",
-                                    "name": "Cyber Helmet",
-                                    "status": "SUCCEEDED",
-                                    "thumbnail_url": "https://assets.meshy.ai/thumbs/101.png",
-                                    "model_urls": {
-                                        "glb": "https://assets.meshy.ai/models/101/helmet.glb",
-                                        "fbx": "https://assets.meshy.ai/models/101/helmet.fbx"
-                                    }
-                                }
-                            ],
-                            "page": 1,
-                            "total": 1
-                        }
-                    }
-                })),
-                "download_model" => {
-                    let task_id = body["params"]["arguments"]["task_id"]
-                        .as_str()
-                        .unwrap_or("");
-                    let url = if task_id == "task-evil" {
-                        "https://evil.example/bad.glb"
-                    } else {
-                        "https://assets.meshy.ai/models/101/helmet.glb?sig=signed"
-                    };
-                    Json(json!({
-                        "jsonrpc": "2.0",
-                        "id": body["id"],
-                        "result": {
-                            "structuredContent": {
-                                "url": url,
-                                "format": body["params"]["arguments"]["format"]
-                            }
-                        }
-                    }))
-                }
-                _ => Json(json!({
-                    "jsonrpc": "2.0",
-                    "id": body["id"],
-                    "error": { "code": -32601, "message": "method not found" }
-                })),
+    /// Hosted MCP's answer to `list_tasks`, held to the tool's published input
+    /// schema: any value outside an enum is a tool error, and pictures take
+    /// no filter but `all`.
+    fn hosted_list_tasks(args: &Value) -> Value {
+        let refuse = |message: String| json!({ "isError": true, "content": [{ "type": "text", "text": message }] });
+        for (property, allowed) in [
+            ("kind", &["models", "images"][..]),
+            (
+                "filter",
+                &["all", "untextured", "textured", "animation"][..],
+            ),
+        ] {
+            if let Some(value) = args[property].as_str()
+                && !allowed.contains(&value)
+            {
+                return refuse(format!(
+                    "validating \"arguments\": validating root: validating /properties/{property}: \
+                     enum: {value} does not equal any of: [{}]",
+                    allowed.join(" ")
+                ));
             }
         }
+        let kind = args["kind"].as_str().unwrap_or("models");
+        let filter = args["filter"].as_str().unwrap_or("all");
+        if kind == "images" && filter != "all" {
+            return refuse("invalid kind or filter".to_string());
+        }
+        let items: Vec<Value> = [
+            ("task-101", "models", "textured"),
+            ("task-102", "models", "untextured"),
+            ("task-103", "models", "animation"),
+            ("task-201", "images", "picture"),
+        ]
+        .iter()
+        .filter(|(_, of_kind, group)| *of_kind == kind && (filter == "all" || filter == *group))
+        .map(|(id, ..)| json!({ "id": id, "status": "SUCCEEDED" }))
+        .collect();
+        json!({ "structuredContent": { "total": items.len(), "items": items, "page": 1 } })
+    }
 
+    /// An admin router signed in to the Hosted MCP that `mock_app` serves at
+    /// `/mcp`. Keep the directory: it holds the sign-in.
+    async fn signed_in_router(
+        mock_app: Router,
+    ) -> (Router, tempfile::TempDir, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let mock_app = Router::new().route("/mcp", post(mock_mcp));
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, mock_app).await;
         });
@@ -1131,7 +1121,355 @@ mod tests {
             disable_env_api_key: true,
             ..Default::default()
         });
-        let router = build_admin_router(state);
+        (build_admin_router(state), dir, server)
+    }
+
+    async fn library(router: &Router, query: &str) -> (StatusCode, Value) {
+        let uri = format!("/api/cloud/library?{query}");
+        send_json(router.clone(), local_peer(), Method::GET, &uri, None).await
+    }
+
+    #[tokio::test]
+    async fn library_filters_are_the_ones_hosted_mcp_takes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_route = calls.clone();
+        let mock_app = Router::new().route(
+            "/mcp",
+            post(move |Json(body): Json<Value>| {
+                calls_for_route.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let result = hosted_list_tasks(&body["params"]["arguments"]);
+                    Json(json!({ "jsonrpc": "2.0", "id": body["id"], "result": result }))
+                }
+            }),
+        );
+        let (router, _dir, server) = signed_in_router(mock_app).await;
+
+        for (query, expected) in [
+            ("kind=models", &["task-101", "task-102", "task-103"][..]),
+            ("kind=models&filter=", &["task-101", "task-102", "task-103"]),
+            (
+                "kind=models&filter=all",
+                &["task-101", "task-102", "task-103"],
+            ),
+            ("kind=models&filter=textured", &["task-101"]),
+            ("filter=untextured", &["task-102"]),
+            ("kind=models&filter=animation", &["task-103"]),
+            ("kind=images", &["task-201"]),
+            ("kind=images&filter=all", &["task-201"]),
+        ] {
+            let (status, body) = library(&router, query).await;
+            assert_eq!(status, StatusCode::OK, "{query}: {body}");
+            let ids: Vec<&str> = body["data"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids, expected, "{query}");
+        }
+
+        // What the server would refuse is refused here, in plain words.
+        let served = calls.load(Ordering::SeqCst);
+        for (query, says) in [
+            ("kind=models&filter=ladder", "'ladder'"),
+            ("kind=images&filter=textured", "only models"),
+        ] {
+            let (status, body) = library(&router, query).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+            assert_eq!(body["error"], "invalid_filter", "{query}");
+            let message = body["message"].as_str().unwrap();
+            assert!(message.contains(says), "{message}");
+            assert!(!message.contains("validating"), "{message}");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), served);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_schema_refusal_from_hosted_mcp_is_not_shown_raw() {
+        // A server whose definition no longer lists a filter this build sends.
+        let mock_app = Router::new().route(
+            "/mcp",
+            post(|Json(body): Json<Value>| async move {
+                let result = hosted_list_tasks(&json!({ "filter": "retired" }));
+                Json(json!({ "jsonrpc": "2.0", "id": body["id"], "result": result }))
+            }),
+        );
+        let (router, _dir, server) = signed_in_router(mock_app).await;
+
+        let (status, body) = library(&router, "kind=models&filter=animation").await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(body["error"], "cloud_request_refused");
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("Update Meshy DCC Core"), "{message}");
+        assert!(!message.contains("/properties/"), "{message}");
+
+        server.abort();
+    }
+
+    async fn resolve_download(router: &Router, body: Value) -> (StatusCode, Value) {
+        let uri = "/api/cloud/library/resolve-download";
+        send_json(router.clone(), local_peer(), Method::POST, uri, Some(body)).await
+    }
+
+    #[tokio::test]
+    async fn what_meshy_says_when_it_fails_never_reaches_the_page() {
+        const CANARY: &str = "TRACE_CANARY_7f3 panic at tasks.go:42 pq: relation tasks failed";
+        fn tool_error(text: &str) -> (u16, String) {
+            let result = json!({ "isError": true, "content": [{ "type": "text", "text": text }] });
+            (
+                200,
+                json!({ "jsonrpc": "2.0", "id": 1, "result": result }).to_string(),
+            )
+        }
+        fn rpc_error(code: i64) -> (u16, String) {
+            let error = json!({ "code": code, "message": CANARY });
+            (
+                200,
+                json!({ "jsonrpc": "2.0", "id": 1, "error": error }).to_string(),
+            )
+        }
+
+        let answer = Arc::new(parking_lot::Mutex::new((200, String::new())));
+        let answer_for_route = answer.clone();
+        let mock_app = Router::new().route(
+            "/mcp",
+            post(move || {
+                let (status, body) = answer_for_route.lock().clone();
+                async move { (StatusCode::from_u16(status).unwrap(), body) }
+            }),
+        );
+        let (router, _dir, server) = signed_in_router(mock_app).await;
+        let download = json!({ "task_id": "task-101", "format": "glb", "dcc_type": "blender" });
+
+        for (says, for_list, for_download) in [
+            (
+                (500, CANARY.to_string()),
+                "cloud_unavailable",
+                "cloud_unavailable",
+            ),
+            (
+                (403, CANARY.to_string()),
+                "cloud_unavailable",
+                "cloud_unavailable",
+            ),
+            (
+                (400, CANARY.to_string()),
+                "cloud_request_refused",
+                "cloud_request_refused",
+            ),
+            ((401, CANARY.to_string()), "not_signed_in", "not_signed_in"),
+            (
+                (429, CANARY.to_string()),
+                "cloud_rate_limited",
+                "cloud_rate_limited",
+            ),
+            (
+                (200, CANARY.to_string()),
+                "cloud_unavailable",
+                "cloud_unavailable",
+            ),
+            (rpc_error(-32603), "cloud_unavailable", "cloud_unavailable"),
+            (
+                rpc_error(-32602),
+                "cloud_request_refused",
+                "cloud_request_refused",
+            ),
+            (tool_error(CANARY), "cloud_unavailable", "download_refused"),
+            (
+                tool_error("the Meshy service is temporarily unavailable; try again shortly"),
+                "cloud_unavailable",
+                "cloud_unavailable",
+            ),
+            (
+                tool_error("Task not found."),
+                "cloud_unavailable",
+                "task_not_found",
+            ),
+            (
+                tool_error("scope_not_granted: this API key lacks the permissions"),
+                "api_key_permissions",
+                "api_key_permissions",
+            ),
+            (
+                tool_error("this Meshy account is banned"),
+                "account_blocked",
+                "account_blocked",
+            ),
+        ] {
+            *answer.lock() = says.clone();
+            for ((status, body), code) in [
+                (library(&router, "kind=models").await, for_list),
+                (
+                    resolve_download(&router, download.clone()).await,
+                    for_download,
+                ),
+            ] {
+                assert!(!status.is_success(), "{says:?}");
+                assert_eq!(body["error"], code, "{says:?}: {body}");
+                let shown = body.to_string();
+                for raw in ["CANARY", "tasks.go", "127.0.0.1", "HTTP status", "-32"] {
+                    assert!(!shown.contains(raw), "{raw} in {shown}");
+                }
+                assert!(!body["message"].as_str().unwrap().is_empty());
+            }
+        }
+
+        // The log keeps what Meshy said, without links or tokens.
+        let (logs, capturing) = Logs::capture();
+        *answer.lock() = (
+            500,
+            format!("{CANARY} Bearer valid-test-token https://assets.meshy.ai/a.glb?sig=SIGNED"),
+        );
+        library(&router, "kind=models").await;
+        drop(capturing);
+        let logged = logs.text();
+        assert!(logged.contains("TRACE_CANARY_7f3"), "{logged}");
+        assert!(!logged.contains("valid-test-token"), "{logged}");
+        assert!(!logged.contains("SIGNED"), "{logged}");
+
+        // Nothing listens any more.
+        server.abort();
+        let _ = server.await;
+        let (_, body) = library(&router, "kind=models").await;
+        assert_eq!(body["error"], "cloud_unreachable", "{body}");
+        assert!(!body.to_string().contains("127.0.0.1"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_page_that_missed_an_account_switch_gets_nothing_of_the_new_account() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Answers with the account the token belongs to.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_route = calls.clone();
+        let mock_app = Router::new().route(
+            "/mcp",
+            post(move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+                calls_for_route.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let owner = headers["authorization"].to_str().unwrap()["Bearer ".len()..].to_string();
+                    let result = if body["params"]["name"] == "list_tasks" {
+                        json!({ "tasks": [{ "id": format!("task-of-{owner}") }] })
+                    } else {
+                        json!({ "url": "https://assets.meshy.ai/models/1/a.glb?sig=1" })
+                    };
+                    Json(json!({ "jsonrpc": "2.0", "id": body["id"], "result": { "structuredContent": result } }))
+                }
+            }),
+        );
+        let (router, dir, server) = signed_in_router(mock_app).await;
+        let store = TokenStore::new(dir.path());
+        let session = || async {
+            let uri = "/api/cloud/auth/status";
+            let (_, body) = send_json(router.clone(), local_peer(), Method::GET, uri, None).await;
+            assert_eq!(body["signed_in"], true);
+            assert_eq!(body["generation"], 1);
+            body["session"].as_str().expect("a session").to_string()
+        };
+
+        // Both by the name a sign-in gets, and for credentials stored
+        // without one: same generation, same second.
+        let first = store.load_credentials().unwrap().unwrap();
+        for (names, tokens) in [
+            ([None, None], ["account-a", "account-b"]),
+            ([Some("name-1"), Some("name-2")], ["account-c", "account-d"]),
+        ] {
+            let sign_in = |i: usize| StoredCredentials {
+                access_token: tokens[i].to_string(),
+                sign_in_id: names[i].map(str::to_string),
+                ..first.clone()
+            };
+            store.clear().await.unwrap();
+            store.save(&sign_in(0)).unwrap();
+            let before = session().await;
+            assert_eq!(
+                session().await,
+                before,
+                "the same sign-in keeps its session"
+            );
+            let (status, body) = library(&router, &format!("kind=models&session={before}")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(
+                body["data"]["tasks"][0]["id"],
+                format!("task-of-{}", tokens[0])
+            );
+
+            // Another account signs in from a terminal: the file goes and
+            // comes back, and the generation is one again.
+            store.clear().await.unwrap();
+            store.save(&sign_in(1)).unwrap();
+            let served = calls.load(Ordering::SeqCst);
+            let (status, body) = library(&router, &format!("kind=models&session={before}")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["error"], "account_changed");
+            let send = json!({
+                "task_id": "task-1", "format": "glb", "dcc_type": "blender", "session": before
+            });
+            let (status, body) = resolve_download(&router, send).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["error"], "account_changed");
+            assert_eq!(calls.load(Ordering::SeqCst), served, "Meshy was not asked");
+
+            let after = session().await;
+            assert_ne!(after, before);
+            for secret in tokens.iter().chain(names.iter().flatten()) {
+                assert!(!after.contains(secret) && !before.contains(secret));
+            }
+            let (_, body) = library(&router, &format!("kind=models&session={after}")).await;
+            assert_eq!(
+                body["data"]["tasks"][0]["id"],
+                format!("task-of-{}", tokens[1])
+            );
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cloud_library_and_resolve_download_proxy_hosted_mcp_and_validate_cdn() {
+        async fn mock_mcp(Json(body): Json<Value>) -> impl IntoResponse {
+            let name = body["params"]["name"].as_str().unwrap_or_default();
+            match name {
+                "list_tasks" => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": hosted_list_tasks(&body["params"]["arguments"])
+                })),
+                "download_model" => {
+                    let task_id = body["params"]["arguments"]["task_id"]
+                        .as_str()
+                        .unwrap_or("");
+                    let url = if task_id == "task-evil" {
+                        "https://evil.example/bad.glb"
+                    } else {
+                        "https://assets.meshy.ai/models/101/helmet.glb?sig=signed"
+                    };
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": {
+                            "structuredContent": {
+                                "url": url,
+                                "format": body["params"]["arguments"]["format"]
+                            }
+                        }
+                    }))
+                }
+                _ => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "error": { "code": -32601, "message": "method not found" }
+                })),
+            }
+        }
+
+        let mock_app = Router::new().route("/mcp", post(mock_mcp));
+        let (router, _dir, server) = signed_in_router(mock_app).await;
 
         // Library listing returns Hosted MCP items.
         let (status, lib) = send_json(
@@ -1283,12 +1621,28 @@ mod tests {
         assert_eq!(auth["signed_in"], true);
         assert_eq!(auth["expired"], true);
         assert_eq!(auth["has_refresh_token"], true);
-        let (status, _) = send_json(router.clone(), local_peer(), Method::GET, library, None).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            store.load_credentials().unwrap().unwrap().access_token,
-            "renewed-token"
-        );
+        // Stored without a name for the sign-in, which the renewal gives it:
+        // still the same session, so the call the page tied to it goes on.
+        let session = auth["session"].as_str().unwrap();
+        let of_session = format!("{library}&session={session}");
+        let get = |uri: String| {
+            let router = router.clone();
+            async move { send_json(router, local_peer(), Method::GET, &uri, None).await }
+        };
+        let (status, body) = get(of_session.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let renewed = store.load_credentials().unwrap().unwrap();
+        assert_eq!(renewed.access_token, "renewed-token");
+        assert!(!renewed.sign_in_id.unwrap().contains("expired-token"));
+        let (_, auth) = get("/api/cloud/auth/status".to_string()).await;
+        assert_eq!(auth["session"], session);
+
+        // Another account's sign-in that needs renewing too is refused.
+        let mut other = expired(1);
+        other.access_token = "expired-token-of-another".to_string();
+        store.save(&other).unwrap();
+        let (status, body) = get(of_session).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
 
         // A renewal the server refuses reads as signed out, so the page
         // offers sign-in instead of a generic error.

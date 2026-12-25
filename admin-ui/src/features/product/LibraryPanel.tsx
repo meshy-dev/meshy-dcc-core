@@ -1,11 +1,13 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 import type { Panel } from '../../admin-types';
 import {
+  cloudErrorKey,
   cloudSessionUsable,
   errorCode,
   errorMessage,
   extractLibraryItems,
+  LIBRARY_FILTERS,
   pollImportJobUntilSettled,
   resolveCloudDownload,
   resolveImportJob,
@@ -15,8 +17,10 @@ import {
   useCloudLogin,
   useCloudLogout,
   useImportTargets,
+  useRefreshCloudAuth,
   type CloudLibraryItem,
   type CloudRegion,
+  type LibraryFilter,
   type ImportCandidateInstance,
   type ImportTarget,
   type ResolvePolicy,
@@ -24,6 +28,7 @@ import {
 } from './api';
 import { dccName } from './catalog';
 import { importFailureText, importStageLabel } from './model';
+import { ConflictPolicySelect, RegionSelect, Select, type ConflictPolicy } from './Select';
 import { Command, DccLogo, ExternalLink, Icon, Tag, regionName, type T } from './ui';
 
 type SendState =
@@ -92,6 +97,16 @@ function buildTargetOptions(
   return options;
 }
 
+/// The target's name, and in brackets what keeps it from importing right away.
+function targetLabel(opt: TargetOption, t: T): string {
+  const notes: string[] = [];
+  if (!opt.online) notes.push(t(opt.canAutoLaunch ? 'product.library.autoLaunch' : 'product.library.notOpen'));
+  if (opt.unavailable === 'update') notes.push(t('product.library.targetNeedsUpdate'));
+  else if (opt.unavailable === 'starting') notes.push(t('product.library.targetStarting'));
+  else if (opt.unavailable) notes.push(t('product.library.targetCannotImport'));
+  return [opt.label, ...notes.map((note) => `(${note})`)].join(' ');
+}
+
 export function LibraryPanel(props: {
   t: T;
   local: boolean;
@@ -105,11 +120,10 @@ export function LibraryPanel(props: {
   const [loginRegion, setLoginRegion] = useState<CloudRegion>('global');
   const [pendingAuthorizeUrl, setPendingAuthorizeUrl] = useState<string | null>(null);
   const [kind, setKind] = useState<'models' | 'images'>('models');
-  const [filterInput, setFilterInput] = useState('');
-  const [filterQuery, setFilterQuery] = useState('');
+  const [filter, setFilter] = useState<LibraryFilter>('all');
   const [page, setPage] = useState(1);
   const [selectedTargetKey, setSelectedTargetKey] = useState('');
-  const [conflictPolicy, setConflictPolicy] = useState<'ask' | 'close_and_new' | 'import_resource'>('ask');
+  const [conflictPolicy, setConflictPolicy] = useState<ConflictPolicy>('ask');
   const [sendStates, setSendStates] = useState<Record<string, SendState>>({});
 
   const authQuery = useCloudAuthStatus(local && cloudQueriesEnabled, Boolean(pendingAuthorizeUrl));
@@ -117,11 +131,33 @@ export function LibraryPanel(props: {
   const logoutMutation = useCloudLogout();
   const targetsQuery = useImportTargets(local && cloudQueriesEnabled);
 
+  const refreshAuth = useRefreshCloudAuth();
+
   const sessionUsable = cloudEnabled && cloudSessionUsable(authQuery.data);
+  const session = authQuery.data?.session ?? null;
+  // Another account starts at its first page, without the last one's sends.
+  const [listSession, setListSession] = useState(session);
+  if (session !== listSession) {
+    setListSession(session);
+    setPage(1);
+    setSendStates({});
+  }
   const libraryQuery = useCloudLibraryQuery(
-    { kind, filter: filterQuery, page, pageSize: 20, generation: authQuery.data?.generation },
+    { kind, filter, page, pageSize: 20, session },
     local && cloudQueriesEnabled && sessionUsable,
   );
+  // A filter or page still loading, or one that failed, leaves the last list
+  // of the same kind and sign-in in place.
+  const listScope = `${session ?? ''}:${kind}`;
+  const lastList = useRef<{ scope: string; data: unknown } | null>(null);
+  useEffect(() => {
+    lastList.current = null;
+  }, [sessionUsable, session]);
+  useEffect(() => {
+    if (libraryQuery.data) lastList.current = { scope: listScope, data: libraryQuery.data.data };
+  }, [libraryQuery.data, listScope]);
+  const listData = libraryQuery.data?.data
+    ?? (lastList.current?.scope === listScope ? lastList.current.data : undefined);
   // The gateway renews an expired session on the library call; only a
   // renewal it could not make sends the user back to sign-in.
   const signedIn = sessionUsable && errorCode(libraryQuery.error) !== 'not_signed_in';
@@ -146,7 +182,7 @@ export function LibraryPanel(props: {
   }, [targetOptions, selectedTargetKey]);
 
   const activeTarget = targetOptions.find((opt) => opt.key === selectedTargetKey) ?? targetOptions[0];
-  const items = useMemo(() => extractLibraryItems(libraryQuery.data?.data), [libraryQuery.data?.data]);
+  const items = useMemo(() => extractLibraryItems(listData), [listData]);
 
   function setItemState(taskId: string, next: SendState) {
     setSendStates((prev) => ({ ...prev, [taskId]: next }));
@@ -175,13 +211,21 @@ export function LibraryPanel(props: {
     const format = overrides?.format ?? pickFormatForItem(item, activeTarget);
     setItemState(item.id, { kind: 'sending', stage: t('product.library.stage.resolving') });
 
+    let resolved;
     try {
-      const resolved = await resolveCloudDownload({
+      resolved = await resolveCloudDownload({
         task_id: item.id,
         format,
         dcc_type: activeTarget.dccType,
+        session: session ?? undefined,
       });
+    } catch (err) {
+      setItemState(item.id, { kind: 'error', message: t(cloudErrorKey(err)) });
+      if (['account_changed', 'not_signed_in'].includes(errorCode(err) ?? '')) void refreshAuth();
+      return;
+    }
 
+    try {
       setItemState(item.id, { kind: 'sending', stage: t('product.library.stage.sending') });
       const submission = await submitImport({
         dcc_type: activeTarget.dccType,
@@ -320,15 +364,7 @@ export function LibraryPanel(props: {
           ) : (
             <section className="pd-library-signin" aria-label={t('product.cloud.account')}>
               <p className="pd-note"><strong>{t('product.cloud.signedOut')}</strong> {t('product.cloud.signedOutHint')}</p>
-              <select
-                className="pd-select"
-                aria-label={t('product.cloud.region')}
-                value={loginRegion}
-                onChange={(e) => setLoginRegion(e.target.value as CloudRegion)}
-              >
-                <option value="global">{regionName('global', t)} (meshy.ai)</option>
-                <option value="cn">{regionName('cn', t)} (meshy.cn)</option>
-              </select>
+              <RegionSelect value={loginRegion} disabled={loginMutation.isPending} onChange={setLoginRegion} t={t} />
               <button
                 type="button"
                 className="pd-btn primary"
@@ -378,65 +414,38 @@ export function LibraryPanel(props: {
                   </button>
                 </div>
 
-                <form
-                  className="pd-library-search"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    setFilterQuery(filterInput.trim());
-                    setPage(1);
-                  }}
-                >
-                  <input
-                    type="search"
-                    className="pd-input"
-                    aria-label={t('product.library.searchPlaceholder')}
-                    placeholder={t('product.library.searchPlaceholder')}
-                    value={filterInput}
-                    onChange={(e) => setFilterInput(e.target.value)}
+                {kind === 'models' ? (
+                  <Select
+                    className="pd-library-filter"
+                    label={t('product.library.filter')}
+                    busy={libraryQuery.isPending && libraryQuery.isFetching}
+                    value={filter}
+                    onChange={(value) => {
+                      setFilter(value);
+                      setPage(1);
+                    }}
+                    options={LIBRARY_FILTERS.map((value) => ({ value, label: t(`product.library.filter.${value}`) }))}
                   />
-                  <button type="submit" className="pd-btn secondary">
-                    {t('product.library.filter')}
-                  </button>
-                </form>
+                ) : null}
 
                 {targetOptions.length > 0 ? (
                   <div className="pd-library-target">
                     <label className="pd-note" htmlFor="pd-library-target">{t('product.library.targetDcc')}</label>
-                    <select
+                    <Select
                       id="pd-library-target"
-                      className="pd-select"
+                      label={t('product.library.targetDcc')}
+                      align="end"
                       title={activeTarget?.label}
                       value={selectedTargetKey}
-                      onChange={(e) => setSelectedTargetKey(e.target.value)}
-                    >
-                      {targetOptions.map((opt) => (
-                        <option key={opt.key} value={opt.key} disabled={Boolean(opt.unavailable)}>
-                          {opt.label}
-                          {!opt.online && ` (${t(opt.canAutoLaunch ? 'product.library.autoLaunch' : 'product.library.notOpen')})`}
-                          {opt.unavailable === 'update'
-                            ? ` (${t('product.library.targetNeedsUpdate')})`
-                            : opt.unavailable === 'starting'
-                              ? ` (${t('product.library.targetStarting')})`
-                              : opt.unavailable
-                                ? ` (${t('product.library.targetCannotImport')})`
-                                : ''}
-                        </option>
-                      ))}
-                    </select>
+                      onChange={setSelectedTargetKey}
+                      options={targetOptions.map((opt) => ({
+                        value: opt.key,
+                        label: targetLabel(opt, t),
+                        disabled: Boolean(opt.unavailable),
+                      }))}
+                    />
                     {activeTarget?.supportsConflictPolicy ? (
-                      <select
-                        className="pd-select"
-                        aria-label={t('product.pendingImport.conflictPolicyLabel')}
-                        title={t('product.pendingImport.conflictPolicyLabel')}
-                        value={conflictPolicy}
-                        onChange={(e) =>
-                          setConflictPolicy(e.target.value as 'ask' | 'close_and_new' | 'import_resource')
-                        }
-                      >
-                        <option value="ask">{t('product.pendingImport.policy.ask')}</option>
-                        <option value="close_and_new">{t('product.pendingImport.policy.closeAndNew')}</option>
-                        <option value="import_resource">{t('product.pendingImport.policy.importResource')}</option>
-                      </select>
+                      <ConflictPolicySelect value={conflictPolicy} onChange={setConflictPolicy} t={t} />
                     ) : null}
                   </div>
                 ) : (
@@ -462,15 +471,21 @@ export function LibraryPanel(props: {
               {libraryQuery.isError ? (
                 <div className="pd-card round" style={{ padding: 16 }}>
                   <p className="pd-error">
-                    {t('product.library.loadFailed', { reason: errorMessage(libraryQuery.error) })}
+                    {t('product.library.loadFailed', { reason: t(cloudErrorKey(libraryQuery.error)) })}
+                    {items.length > 0 ? ` ${t('product.library.keptList')}` : null}
                   </p>
                 </div>
-              ) : libraryQuery.isLoading ? (
-                <p className="pd-note">{t('product.library.loading')}</p>
+              ) : null}
+              {listData === undefined ? (
+                libraryQuery.isError ? null : <p className="pd-note">{t('product.library.loading')}</p>
               ) : items.length === 0 ? (
-                <div className="pd-card round" style={{ padding: 24, textAlign: 'center' }}>
-                  <p className="pd-note">{t('product.library.empty')}</p>
-                </div>
+                libraryQuery.isError ? null : (
+                  <div className="pd-card round" style={{ padding: 24, textAlign: 'center' }}>
+                    <p className="pd-note">
+                      {t(kind === 'models' && filter !== 'all' ? 'product.library.empty' : 'product.library.emptyAll')}
+                    </p>
+                  </div>
+                )
               ) : (
                 <>
                   <div className="pd-library-grid">

@@ -7,6 +7,7 @@ import path from 'node:path';
 import { expect, test, type Page, type Route } from '@playwright/test';
 
 import { SUPPORTED_LOCALES } from '../src/i18n';
+import { choose } from './admin.fixtures';
 
 const SHOTS = process.env.PRODUCT_SHOTS;
 
@@ -958,17 +959,17 @@ test.describe('meshy-dcc ui', () => {
     await open(page, 'home');
     const card = page.getByRole('region', { name: 'Confirm Send To Import' });
     const target = card.getByLabel('Target instance');
-    await target.selectOption(painterA);
+    await choose(target, painterA);
     await card.getByRole('button', { name: 'Confirm & Import' }).click();
     await expect(card.getByText('A saved project is open.')).toBeVisible();
     // The job waits for this decision: only the prompt's own Cancel ends it.
     await expect(card.locator('.pd-pending-head').getByRole('button', { name: 'Cancel' })).toBeDisabled();
 
     await page.reload();
-    await target.selectOption(painterB);
+    await choose(target, painterB);
     await card.getByRole('button', { name: 'Confirm & Import' }).click();
     await expect(card.getByText('A saved project is open.')).toBeVisible();
-    await expect(target).toHaveValue(painterA);
+    await expect(target).toHaveAttribute('value', painterA);
     await expect(target).toBeDisabled();
     await expect(card.getByRole('button', { name: 'Confirm & Import' })).toBeDisabled();
     await card.locator('.pd-pending-alert').getByRole('button', { name: 'Close & New Project' }).click();
@@ -1058,7 +1059,7 @@ test.describe('meshy-dcc ui', () => {
     await page.clock.install();
     await open(page, 'library');
     const card = page.locator('.pd-library-card', { hasText: 'Sci-fi crate' });
-    await expect(page.getByRole('combobox', { name: 'Target DCC' }).locator('option:checked')).toHaveText('Blender (b1e2c3d4)');
+    await expect(page.getByRole('combobox', { name: 'Target DCC' })).toHaveText('Blender (b1e2c3d4)');
     await expect(page.getByRole('button', { name: 'Models' })).toHaveAttribute('aria-pressed', 'true');
     await expect(page.getByRole('button', { name: 'Images' })).toHaveAttribute('aria-pressed', 'false');
     const send = card.locator('.pd-library-card-foot').getByRole('button');
@@ -2172,12 +2173,34 @@ function importTarget(dcc: string, id: string, name: string, extra: Record<strin
   };
 }
 
+const FILTERS = ['all', 'untextured', 'textured', 'animation'];
+const LIBRARY = {
+  models: LIBRARY_ITEMS.map((item, i) => ({ ...item, group: ['textured', 'untextured', 'textured', 'animation'][i] })),
+  images: [{ id: 'picture-0', name: 'Harbor sketch', status: 'SUCCEEDED', group: 'picture' }],
+};
+
+/// The library as Meshy's `list_tasks` definition has it: a value outside an
+/// enum is refused, and pictures take no filter.
+function answerLibrary(route: Route) {
+  const query = new URL(route.request().url()).searchParams;
+  const kind = query.get('kind') || 'models';
+  const filter = query.get('filter') || 'all';
+  const refuse = (property: string, value: string, allowed: string[]) => route.fulfill({ status: 400, json: {
+    ok: false, error: 'cloud_mcp_error', message: `validating /properties/${property}: enum: ${value} does not equal any of: [${allowed.join(' ')}]`,
+  } });
+  if (kind !== 'models' && kind !== 'images') return refuse('kind', kind, ['models', 'images']);
+  if (!FILTERS.includes(filter)) return refuse('filter', filter, FILTERS);
+  if (kind === 'images' && filter !== 'all') return refuse('filter', filter, ['all']);
+  const tasks = LIBRARY[kind].filter(({ group }) => filter === 'all' || filter === group);
+  const [page, size] = [Number(query.get('page') ?? 1), Number(query.get('page_size') ?? 10)];
+  return route.fulfill({ json: { ok: true, data: { tasks: tasks.slice((page - 1) * size, page * size), total: tasks.length, page, page_size: size } } });
+}
+
 async function mockLibrary(page: Page, options: { signedIn?: boolean; targets?: unknown[]; library?: (route: Route) => unknown } = {}) {
   await page.route('**/admin/api/cloud/auth/status', route => route.fulfill({ json: options.signedIn === false
     ? { ok: true, signed_in: false, source: 'none', expired: false, has_refresh_token: false }
     : { ok: true, signed_in: true, source: 'o_auth_store', region: 'global', expired: false, has_refresh_token: true, generation: 1 } }));
-  await page.route('**/admin/api/cloud/library?**', options.library
-    ?? (route => route.fulfill({ json: { ok: true, data: { items: LIBRARY_ITEMS } } })));
+  await page.route('**/admin/api/cloud/library?**', options.library ?? answerLibrary);
   await page.route('**/admin/api/imports/targets', route => route.fulfill({ json: {
     protocol_version: 2, instances: options.targets ?? [importTarget('unity', '1a2b3c4d', 'Unity')], installed_dccs: [], install_commands: [],
   } }));
@@ -2187,7 +2210,7 @@ async function mockLibrary(page: Page, options: { signedIn?: boolean; targets?: 
 /// break their text over two lines or leave the page.
 async function controlLayout(page: Page, scope: string) {
   return page.locator(scope).first().evaluate((root) => {
-    const boxes = [...root.querySelectorAll('button, input, select')].map((el) => ({ el, box: el.getBoundingClientRect() }));
+    const boxes = [...root.querySelectorAll('button, input')].map((el) => ({ el, box: el.getBoundingClientRect() }));
     const problems: string[] = [];
     for (const [i, { el, box }] of boxes.entries()) {
       const name = el.textContent || el.getAttribute('aria-label') || el.tagName;
@@ -2195,7 +2218,7 @@ async function controlLayout(page: Page, scope: string) {
       if (box.height > 32) problems.push(`tall: ${name}`);
       if (el.tagName === 'BUTTON') {
         const range = document.createRange();
-        range.selectNodeContents(el);
+        range.selectNodeContents(el.getAttribute('role') === 'combobox' ? el.firstElementChild! : el);
         if (new Set([...range.getClientRects()].map((r) => Math.round(r.bottom))).size > 1) problems.push(`wrapped: ${name}`);
       }
       for (const other of boxes.slice(i + 1)) {
@@ -2234,8 +2257,8 @@ test.describe('the library toolbar', () => {
     const layout = await controlLayout(page, '.pd-library-toolbar');
     expect(layout.problems).toEqual([]);
     expect(layout.rows).toHaveLength(1);
-    const heights = await toolbar.locator('.pd-segmented, input, select, .pd-btn').evaluateAll((els) => els.map((el) => el.getBoundingClientRect().height));
-    expect(heights).toEqual([32, 32, 32, 32, 32]);
+    const heights = await toolbar.locator('.pd-segmented, input, .pd-select, .pd-btn').evaluateAll((els) => els.map((el) => el.getBoundingClientRect().height));
+    expect(heights).toEqual([32, 32, 32, 32]);
     expect(await firstCardTop(page)).toBeLessThanOrEqual(160);
   });
 
@@ -2244,22 +2267,276 @@ test.describe('the library toolbar', () => {
     await open(page, 'library');
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(page.getByText('Crate')).toBeVisible();
-    const box = async (name: string, role: 'button' | 'searchbox' | 'combobox') => (await page.getByRole(role, { name }).boundingBox())!;
+    const box = async (name: string, role: 'button' | 'combobox') => (await page.getByRole(role, { name }).boundingBox())!;
     const middle = (b: { y: number; height: number }) => Math.round(b.y + b.height / 2);
-    const [images, refresh, search, filter, target] = [
-      await box('Images', 'button'), await box('Refresh', 'button'), await box('Name or prompt', 'searchbox'),
-      await box('Filter', 'button'), await box('Target DCC', 'combobox'),
+    const [images, refresh, filter, target] = [
+      await box('Images', 'button'), await box('Refresh', 'button'), await box('Filter', 'combobox'), await box('Target DCC', 'combobox'),
     ];
     expect(middle(images)).toBe(middle(refresh));
-    expect(middle(search)).toBe(middle(filter));
-    expect(middle(search)).toBeGreaterThan(middle(refresh));
-    expect(middle(target)).toBeGreaterThan(middle(search));
-    expect(search.x).toBeCloseTo(16, 0);
-    expect(filter.x - (search.x + search.width)).toBeLessThanOrEqual(12);
+    expect(middle(filter)).toBeGreaterThan(middle(refresh));
+    expect(middle(target)).toBeGreaterThan(middle(filter));
+    expect(filter.x).toBeCloseTo(16, 0);
     for (const b of [refresh, filter, target]) expect(b.x + b.width).toBeCloseTo(374, 0);
     expect((await controlLayout(page, '.pd-library-toolbar')).problems).toEqual([]);
-    expect(await firstCardTop(page)).toBeLessThanOrEqual(300);
+    const withFilter = await firstCardTop(page);
+    expect(withFilter).toBeLessThanOrEqual(300);
+    // Pictures have no filter, and its row goes with it.
+    await page.getByRole('button', { name: 'Images' }).click();
+    await expect(page.getByText('Harbor sketch')).toBeVisible();
+    expect(await firstCardTop(page)).toBeCloseTo(withFilter - filter.height - 8, 0);
   });
+
+  test('filters models the way Meshy does and offers no filter for images', async ({ page }) => {
+    const asked: Array<string | null> = [];
+    await mockLibrary(page, { library: (route) => {
+      asked.push(new URL(route.request().url()).searchParams.get('filter'));
+      return answerLibrary(route);
+    } });
+    await open(page, 'library');
+    const names = page.locator('.pd-library-card-title');
+    const filter = page.getByRole('combobox', { name: 'Filter' });
+    await expect(names).toHaveText(['Crate', 'Lighthouse', 'Workbench', 'Cedar']);
+    await expect(page.getByRole('searchbox')).toHaveCount(0);
+    await filter.click();
+    const offered = page.getByRole('listbox').getByRole('option');
+    await expect(offered).toHaveText(['All', 'Untextured', 'Textured', 'Animation']);
+    expect(await offered.evaluateAll((els) => els.map((el) => el.getAttribute('data-value')))).toEqual(FILTERS);
+    await page.keyboard.press('Escape');
+    for (const [label, expected] of [
+      ['Untextured', ['Lighthouse']], ['Textured', ['Crate', 'Workbench']], ['Animation', ['Cedar']],
+      ['All', ['Crate', 'Lighthouse', 'Workbench', 'Cedar']],
+    ] as const) {
+      await choose(filter, { label });
+      await expect(names).toHaveText([...expected]);
+      await expect(page.locator('.pd-error')).toHaveCount(0);
+    }
+    await choose(filter, { label: 'Animation' });
+    await expect(names).toHaveText(['Cedar']);
+    await page.getByRole('button', { name: 'Images' }).click();
+    await expect(names).toHaveText(['Harbor sketch']);
+    await expect(filter).toHaveCount(0);
+    await page.getByRole('button', { name: 'Models' }).click();
+    await expect(filter).toHaveAttribute('value', 'animation');
+    await expect(names).toHaveText(['Cedar']);
+    expect(new Set(asked)).toEqual(new Set([null, 'untextured', 'textured', 'animation']));
+  });
+
+  test('a new filter starts at page one, and a failed one keeps the list', async ({ page }) => {
+    const many = Array.from({ length: 21 }, (_, i) => ({ id: `many-${i}`, name: `Model ${i + 1}`, status: 'SUCCEEDED', formats: ['glb'] }));
+    let failing = false;
+    await mockLibrary(page, { library: (route) => {
+      const query = new URL(route.request().url()).searchParams;
+      if (failing) return route.fulfill({ status: 502, json: { ok: false, error: 'cloud_unavailable', message: 'x' } });
+      if (query.get('kind') === 'images' || query.get('filter')) return answerLibrary(route);
+      const start = (Number(query.get('page')) - 1) * 20;
+      return route.fulfill({ json: { ok: true, data: { tasks: many.slice(start, start + 20), total: 21 } } });
+    } });
+    await open(page, 'library');
+    const names = page.locator('.pd-library-card-title');
+    const filter = page.getByRole('combobox', { name: 'Filter' });
+    await expect(names).toHaveCount(20);
+    await page.getByRole('button', { name: 'Next' }).click();
+    await expect(names).toHaveText(['Model 21']);
+    await choose(filter, { label: 'Textured' });
+    await expect(names).toHaveText(['Crate', 'Workbench']);
+    await expect(page.getByText('Page 1', { exact: true })).toBeVisible();
+
+    failing = true;
+    await choose(filter, { label: 'Untextured' });
+    await expect(page.locator('.pd-error')).toContainText('Meshy had a problem.');
+    await expect(page.locator('.pd-error')).toContainText('Still showing the previous list.');
+    await expect(names).toHaveText(['Crate', 'Workbench']);
+    // Models never stand in for images that did not load.
+    await page.getByRole('button', { name: 'Images' }).click();
+    await expect(page.locator('.pd-error')).toContainText('Meshy had a problem.');
+    await expect(page.locator('.pd-error')).not.toContainText('previous list');
+    await expect(names).toHaveCount(0);
+
+    failing = false;
+    await page.getByRole('button', { name: 'Models' }).click();
+    await page.getByRole('button', { name: 'Refresh' }).click();
+    await expect(names).toHaveText(['Lighthouse']);
+    await expect(page.locator('.pd-error')).toHaveCount(0);
+  });
+
+  test('signing out drops the list, so the next account never sees it', async ({ page }) => {
+    // Sign-ins count from one again after a sign-out, so both share a generation.
+    let signedIn = true;
+    let signIns = 1;
+    let answer: 'list' | 'wait' | 'fail' = 'list';
+    let release = () => {};
+    await mockLibrary(page, { library: async (route) => {
+      if (answer === 'list') return answerLibrary(route);
+      if (answer === 'wait') await new Promise<void>((resolve) => { release = resolve; });
+      return route.fulfill({ status: 502, json: { ok: false, error: 'cloud_unavailable', message: 'x' } });
+    } });
+    await page.route('**/admin/api/cloud/auth/status', route => route.fulfill({ json: signedIn
+      ? { ok: true, signed_in: true, source: 'o_auth_store', region: 'global', expired: false, has_refresh_token: true, generation: 1, session: `session-${signIns}` }
+      : { ok: true, signed_in: false, source: 'none', expired: false, has_refresh_token: false } }));
+    await page.route('**/admin/api/cloud/auth/logout', (route) => {
+      signedIn = false;
+      return route.fulfill({ json: { ok: true, signed_in: false } });
+    });
+    await page.route('**/admin/api/cloud/auth/login', (route) => {
+      signedIn = true;
+      signIns += 1;
+      return route.fulfill({ status: 202, json: { ok: true, status: 'awaiting_browser', authorize_url: 'about:blank', region: 'global' } });
+    });
+    await page.addInitScript(() => { window.open = () => null; });
+    await open(page, 'library');
+    const cards = page.locator('.pd-library-card');
+    await expect(cards).toHaveCount(4);
+    await page.getByRole('button', { name: 'Sign out' }).click();
+    const signIn = page.getByRole('button', { name: 'Sign in with Meshy' });
+    await expect(signIn).toBeVisible();
+    answer = 'wait';
+    await signIn.click();
+    await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
+    await expect(page.locator('.pd-library-toolbar')).toBeVisible();
+    expect(await cards.count()).toBe(0);
+    release();
+    await expect(page.locator('.pd-error')).toContainText('Meshy had a problem.');
+    await expect(cards).toHaveCount(0);
+  });
+
+  /// A gateway whose account changes outside the page. Every sign-in has
+  /// generation 1; `session` tells them apart, and a request for another
+  /// session is refused as the gateway does.
+  async function mockAccounts(page: Page) {
+    const state = {
+      account: 'a',
+      source: 'o_auth_store',
+      fails: '' as string,
+      held: null as null | { filter: string; release: Promise<void> },
+      sent: [] as Array<Record<string, unknown>>,
+    };
+    const accountOf = (session: unknown) => (session && session !== `session-${state.account}` ? null : state.account);
+    const changed = { status: 409, json: { ok: false, error: 'account_changed', message: 'x' } };
+    await mockLibrary(page, { library: async (route) => {
+      const query = new URL(route.request().url()).searchParams;
+      const filter = query.get('filter') ?? 'all';
+      const owner = accountOf(query.get('session'));
+      if (!owner) return route.fulfill(changed);
+      if (state.held?.filter === filter) await state.held.release;
+      if (state.fails === owner) return route.fulfill({ status: 502, json: { ok: false, error: 'cloud_unavailable', message: 'x' } });
+      return route.fulfill({ json: { ok: true, data: { tasks: [{ id: `${owner}-${filter}`, name: `Model of ${owner} ${filter}`, formats: ['glb'] }] } } });
+    } });
+    await page.route('**/admin/api/cloud/auth/status', route => route.fulfill({ json: {
+      ok: true, signed_in: true, source: state.source, region: 'global', expired: false, has_refresh_token: true,
+      generation: state.source === 'env_api_key' ? null : 1, session: `session-${state.account}`,
+    } }));
+    await page.route('**/admin/api/cloud/library/resolve-download', (route) => {
+      const body = route.request().postDataJSON();
+      state.sent.push(body);
+      return accountOf(body.session)
+        ? route.fulfill({ json: { ok: true, url: 'https://assets.meshy.ai/models/1/a.glb', format: 'glb', task_id: body.task_id } })
+        : route.fulfill(changed);
+    });
+    return state;
+  }
+
+  test('an account switched in a terminal or another tab never mixes two lists', async ({ page }) => {
+    const gateway = await mockAccounts(page);
+    await open(page, 'library');
+    const names = page.locator('.pd-library-card-title');
+    const filter = page.getByRole('combobox', { name: 'Filter' });
+    await expect(names).toHaveText(['Model of a all']);
+    await choose(filter, 'textured');
+    await expect(names).toHaveText(['Model of a textured']);
+    let release = () => {};
+    gateway.held = { filter: 'untextured', release: new Promise<void>((resolve) => { release = resolve; }) };
+    await choose(filter, 'untextured');
+
+    // The next account's first list fails: nothing of the last one stands in.
+    gateway.account = 'b';
+    gateway.fails = 'b';
+    await choose(filter, 'animation');
+    await expect(page.locator('.pd-error')).toContainText('Meshy had a problem.');
+    await expect(page.locator('.pd-error')).not.toContainText('previous list');
+    await expect(names).toHaveCount(0);
+    // The last account's answer that was still on its way changes nothing.
+    gateway.fails = '';
+    gateway.held = null;
+    release();
+    await choose(filter, 'all');
+    await expect(names).toHaveText(['Model of b all']);
+    await choose(filter, 'untextured');
+    await expect(names).toHaveText(['Model of b untextured']);
+
+    // Left alone, the page notices by itself.
+    gateway.account = 'c';
+    await expect(names).toHaveText(['Model of c untextured'], { timeout: 8_000 });
+  });
+
+  test('a send goes out only for the account whose list it is', async ({ page }) => {
+    const gateway = await mockAccounts(page);
+    const imports: unknown[] = [];
+    await page.route('**/admin/api/imports/import', (route) => { imports.push(1); return route.abort(); });
+    await open(page, 'library');
+    const card = page.locator('.pd-library-card');
+    await expect(card).toContainText('Model of a all');
+    gateway.account = 'b';
+    await card.getByRole('button', { name: /Send to/ }).click();
+    await expect(card).toContainText('Model of b all');
+    expect(gateway.sent).toEqual([expect.objectContaining({ task_id: 'a-all', session: 'session-a' })]);
+    expect(imports).toEqual([]);
+  });
+
+  test('signing out onto an API key drops the list of the sign-in', async ({ page }) => {
+    const gateway = await mockAccounts(page);
+    await page.route('**/admin/api/cloud/auth/logout', (route) => {
+      gateway.account = 'key';
+      gateway.source = 'env_api_key';
+      return route.fulfill({ json: { ok: true, signed_in: false } });
+    });
+    await open(page, 'library');
+    const names = page.locator('.pd-library-card-title');
+    await expect(names).toHaveText(['Model of a all']);
+    await page.getByRole('button', { name: 'Sign out' }).click();
+    await expect(names).toHaveText(['Model of key all']);
+    gateway.account = 'b';
+    gateway.source = 'o_auth_store';
+    gateway.fails = 'b';
+    await expect(page.locator('.pd-error')).toContainText('Meshy had a problem.', { timeout: 8_000 });
+    await expect(names).toHaveCount(0);
+    gateway.fails = '';
+    await page.getByRole('button', { name: 'Refresh' }).click();
+    await expect(names).toHaveText(['Model of b all']);
+  });
+
+  for (const locale of SUPPORTED_LOCALES) {
+    test(`says what to do when Meshy fails, never what the server said, in ${locale}`, async ({ page }) => {
+      const text = JSON.parse(await readFile(path.join(import.meta.dirname, `../src/locales/${locale}/product.json`), 'utf8'));
+      const canary = 'HTTP status 500 from http://127.0.0.1/mcp: TRACE_CANARY panic at tasks.go:42';
+      let code = '';
+      await mockLibrary(page, { library: (route) => code
+        ? route.fulfill({ status: 502, json: { ok: false, error: code, message: canary } }) : answerLibrary(route) });
+      let sendCode = 'download_refused';
+      await page.route('**/admin/api/cloud/library/resolve-download', route =>
+        route.fulfill({ status: 502, json: { ok: false, error: sendCode, message: canary } }));
+      await open(page, 'library', { locale });
+      const card = page.locator('.pd-library-card').first();
+      for (const [sent, key] of [
+        ['download_refused', 'download'], ['task_not_found', 'notFound'], ['not_signed_in', 'signIn'], ['anything_else', 'unavailable'],
+      ]) {
+        sendCode = sent;
+        await card.locator('.pd-library-card-foot button').click();
+        await expect(card.locator('.pd-error')).toHaveText(text[`cloud.error.${key}`]);
+      }
+      const error = page.locator('.pd-library > .pd-card .pd-error');
+      const refresh = page.locator('.pd-library-toolbar > .pd-btn').last();
+      for (const [sent, key] of [
+        ['cloud_unreachable', 'unreachable'], ['cloud_unavailable', 'unavailable'], ['cloud_request_refused', 'update'],
+        ['cloud_rate_limited', 'rateLimited'], ['api_key_permissions', 'permissions'], ['account_blocked', 'blocked'],
+        ['sign_in_unreadable', 'signIn'], ['cloud_mcp_error', 'unavailable'],
+      ]) {
+        code = sent;
+        await refresh.click();
+        await expect(error).toContainText(text[`cloud.error.${key}`]);
+        await expect(page.locator('body')).not.toContainText(/CANARY|tasks\.go|127\.0\.0\.1/);
+      }
+    });
+  }
 
   for (const locale of SUPPORTED_LOCALES) {
     test(`fits long names and every state in ${locale}`, async ({ page }) => {
@@ -2276,7 +2553,7 @@ test.describe('the library toolbar', () => {
         targets = state === 'no-target' ? [] : LONG_TARGETS;
         await open(page, 'library', { locale });
         await expect(page.locator('.pd-library-toolbar')).toBeVisible();
-        await expect(page.locator('.pd-library-toolbar select')).toHaveCount(targets.length ? 2 : 0);
+        await expect(page.locator('.pd-library-toolbar').getByRole('combobox')).toHaveCount(targets.length ? 3 : 1);
         if (state === 'items') await expect(page.locator('.pd-library-card')).toHaveCount(4);
         if (state === 'failed') await expect(page.locator('.pd-error')).toBeVisible();
         for (const width of [1280, 1024, 800, 600, 390, 320]) {
@@ -2369,4 +2646,315 @@ test('connector installs wait while Core does not answer and resume by themselve
   await expect(page.getByRole('alert')).toHaveCount(0);
   for (const action of actions) await expect(action).toBeEnabled();
   expect(installs).toBe(0);
+});
+
+/// Every dropdown on the user-facing pages, by the page state that shows it,
+/// with the message that names it.
+const DROPDOWN_PAGES = [
+  {
+    name: 'library',
+    show: async (page: Page, locale: string) => {
+      await mockLibrary(page, { targets: LONG_TARGETS });
+      await open(page, 'library', { locale });
+    },
+    names: ['product.library.filter', 'product.library.targetDcc', 'product.pendingImport.conflictPolicyLabel'],
+  },
+  {
+    name: 'library sign-in',
+    show: async (page: Page, locale: string) => {
+      await mockLibrary(page, { signedIn: false });
+      await open(page, 'library', { locale });
+    },
+    names: ['product.cloud.region'],
+  },
+  {
+    name: 'settings',
+    show: async (page: Page, locale: string) => {
+      await mockLibrary(page, { signedIn: false });
+      await open(page, 'settings', { locale });
+    },
+    names: ['product.settings.language', 'product.settings.appearance', 'product.cloud.region'],
+  },
+  {
+    name: 'waiting import',
+    show: async (page: Page, locale: string) => {
+      await mockLinkImport(page, {
+        dcc: 'substance3d_painter',
+        instances: ['a1a1a1a1-0000-4000-8000-00000000000a', 'b2b2b2b2-0000-4000-8000-00000000000b'],
+      });
+      await open(page, 'home', { locale });
+    },
+    names: ['product.pendingImport.instanceLabel', 'product.pendingImport.conflictPolicyLabel'],
+  },
+];
+
+test.describe('dropdowns', () => {
+  for (const locale of SUPPORTED_LOCALES) {
+    for (const { name, show, names } of DROPDOWN_PAGES) {
+      test(`${name}: every arrow sits level inside its box, clear of the text, in ${locale}`, async ({ page }) => {
+        const text = JSON.parse(await readFile(path.join(import.meta.dirname, `../src/locales/${locale}/product.json`), 'utf8'));
+        await show(page, locale);
+        const main = page.locator('.pd-stage');
+        for (const key of names) await expect(main.getByRole('combobox', { name: text[key.slice('product.'.length)] })).toBeVisible();
+        await expect(main.getByRole('combobox')).toHaveCount(names.length);
+        for (const width of [1280, 390]) {
+          await page.setViewportSize({ width, height: 900 });
+          const problems = await main.getByRole('combobox').evaluateAll((boxes) => boxes.flatMap((el) => {
+            const [label, arrow] = [el.querySelector('span'), el.querySelector('svg')];
+            const name = el.textContent;
+            if (!label || !arrow) return [`${name}: no arrow of its own`];
+            const [box, words, icon] = [el, label, arrow].map((part) => part.getBoundingClientRect());
+            const style = getComputedStyle(el);
+            const right = box.right - parseFloat(style.borderRightWidth) - icon.right;
+            const left = words.left - box.left - parseFloat(style.borderLeftWidth);
+            const drift = Math.abs(icon.top + icon.height / 2 - (box.top + box.height / 2));
+            return [
+              right < 9.95 || right > 12.05 ? `${name}: arrow ${right}px from the edge` : '',
+              drift > 0.5 ? `${name}: arrow ${drift}px off centre` : '',
+              icon.left - words.right < 7.95 ? `${name}: arrow ${icon.left - words.right}px from the text` : '',
+              Math.abs(left - 12) > 0.05 ? `${name}: text ${left}px from the edge` : '',
+              Math.abs(icon.width - 16) > 0.05 || Math.abs(box.height - 32) > 0.05 ? `${name}: ${icon.width}px arrow, ${box.height}px box` : '',
+              box.left < 0 || box.right > document.documentElement.clientWidth ? `${name}: outside the page` : '',
+            ].filter(Boolean);
+          }));
+          expect(problems, `${width}`).toEqual([]);
+        }
+      });
+    }
+  }
+
+  test('work from the keyboard and hand the focus back', async ({ page }) => {
+    const asked: Array<string | null> = [];
+    await mockLibrary(page, { targets: LONG_TARGETS, library: (route) => {
+      asked.push(new URL(route.request().url()).searchParams.get('filter'));
+      return answerLibrary(route);
+    } });
+    await open(page, 'library');
+    const names = page.locator('.pd-library-card-title');
+    const filter = page.getByRole('combobox', { name: 'Filter' });
+    const option = (name: string) => page.getByRole('option', { name, exact: true });
+    const { keyboard } = page;
+    await expect(names).toHaveCount(4);
+    await page.getByRole('button', { name: 'Images' }).focus();
+    await keyboard.press('Tab');
+    await expect(filter).toBeFocused();
+    await expect(filter).not.toHaveCSS('outline-style', 'none');
+
+    for (const key of ['Enter', 'Space', 'ArrowDown', 'ArrowUp']) {
+      await keyboard.press(key);
+      await expect(page.getByRole('listbox', { name: 'Filter' })).toBeVisible();
+      await expect(option('All')).toBeFocused();
+      await expect(option('All')).toHaveAttribute('aria-selected', 'true');
+      await keyboard.press('ArrowDown');
+      await expect(option('Untextured')).toBeFocused();
+      await expect(option('Untextured')).not.toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+      await keyboard.press('Escape');
+      await expect(page.getByRole('listbox')).toHaveCount(0);
+      await expect(filter).toBeFocused();
+      await expect(filter).toHaveAttribute('value', 'all');
+    }
+    expect(new Set(asked)).toEqual(new Set([null]));
+
+    await keyboard.press('Enter');
+    await expect(option('All')).toBeFocused();
+    await keyboard.press('a');
+    await keyboard.press('n');
+    await expect(option('Animation')).toBeFocused();
+    await keyboard.press('Enter');
+    await expect(filter).toBeFocused();
+    await expect(names).toHaveText(['Cedar']);
+    await keyboard.press('Space');
+    await expect(option('Animation')).toBeFocused();
+    await keyboard.press('ArrowUp');
+    await expect(option('Textured')).toBeFocused();
+    await keyboard.press('Space');
+    await expect(filter).toBeFocused();
+    await expect(names).toHaveText(['Crate', 'Workbench']);
+    // Closed, a first letter picks at once, as in a system list.
+    await keyboard.press('u');
+    await expect(names).toHaveText(['Lighthouse']);
+
+    // Something that cannot be chosen is passed over.
+    await keyboard.press('Tab');
+    await expect(page.getByRole('combobox', { name: 'Target DCC' })).toBeFocused();
+    await keyboard.press('Enter');
+    await expect(page.getByRole('option', { name: /^Substance/ })).toBeFocused();
+    await keyboard.press('End');
+    await expect(page.getByRole('option', { name: /^Unity/ })).toBeFocused();
+    await expect(page.getByRole('option', { name: /^Blender/ })).toHaveAttribute('aria-disabled', 'true');
+  });
+
+  test('open a menu that fits its choices, the window and a long list', async ({ page }) => {
+    const many = Array.from({ length: 20 }, (_, i) => importTarget('unity', `1a2b3c${i + 10}`, `Unity project ${i + 1}`));
+    await mockLibrary(page, { targets: [LONG_TARGETS[0], ...many] });
+    await open(page, 'library');
+    const menu = page.getByRole('listbox');
+    const filter = page.getByRole('combobox', { name: 'Filter' });
+    const target = page.getByRole('combobox', { name: 'Target DCC' });
+    await expect(page.locator('.pd-library-card')).toHaveCount(4);
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 700 });
+      for (const select of [filter, target]) {
+        const box = (await select.boundingBox())!;
+        await select.click();
+        const list = (await menu.boundingBox())!;
+        expect(list.width).toBeGreaterThanOrEqual(box.width - 0.5);
+        expect(list.x).toBeGreaterThanOrEqual(0);
+        expect(list.x + list.width).toBeLessThanOrEqual(width);
+        expect(list.y).toBeCloseTo(box.y + box.height + 4, 0);
+        expect(list.height).toBeLessThanOrEqual(328);
+        expect((await menu.getByRole('option').last().boundingBox())!.height).toBe(32);
+        await page.keyboard.press('End');
+        await expect(menu.getByRole('option').last()).toBeInViewport({ ratio: 1 });
+        await page.keyboard.press('Escape');
+      }
+    }
+    // With no room below, it opens upwards.
+    await page.setViewportSize({ width: 390, height: 360 });
+    await filter.evaluate((el) => window.scrollBy(0, el.getBoundingClientRect().bottom - 340));
+    const box = (await filter.boundingBox())!;
+    await filter.click();
+    const list = (await menu.boundingBox())!;
+    expect(list.y + list.height).toBeCloseTo(box.y - 4, 0);
+  });
+
+  // Windows and some Linux desktops keep a scroll bar that takes up room.
+  test('opening one moves nothing else, beside a scroll bar that takes up room', async ({ playwright, baseURL }) => {
+    const browser = await playwright.chromium.launch({ ignoreDefaultArgs: ['--hide-scrollbars'] });
+    try {
+      const page = await browser.newPage({ baseURL });
+      await mockLibrary(page, { signedIn: false });
+      await open(page, 'settings');
+      await page.addStyleTag({ content: '::-webkit-scrollbar { width: 15px; }' });
+      const region = page.getByRole('combobox', { name: 'Meshy region' });
+      for (const width of [1280, 500]) {
+        await page.setViewportSize({ width, height: 420 });
+        await region.scrollIntoViewIfNeeded();
+        // The page scrolls at phone widths, the part beside the sidebar at others.
+        const scrolled = await page.evaluate(() => [document.documentElement, document.querySelector('.pd-stage')!]
+          .reduce((sum, el) => { el.scrollTop += 60; return sum + el.scrollTop; }, 0));
+        expect(scrolled).toBeGreaterThan(0);
+        const places = () => page.locator('.pd-sidebar, .pd-row').evaluateAll((els) => els.map((el) => {
+          const { x, y, width } = el.getBoundingClientRect();
+          return [x, y, width];
+        }));
+        if (width === 500) expect(await page.evaluate(() => innerWidth - document.documentElement.clientWidth)).toBe(15);
+        const before = await places();
+        await region.click();
+        await expect(page.getByRole('listbox')).toBeVisible();
+        expect(await places(), `${width}`).toEqual(before);
+        await page.keyboard.press('Escape');
+      }
+    } finally {
+      await browser.close();
+    }
+  });
+
+  for (const panel of ['library', 'settings']) {
+    test(`the region on ${panel} is fixed while a sign-in is requested, and free again after`, async ({ page }) => {
+      const opened: string[] = [];
+      await page.exposeFunction('noteOpened', (url: string) => { opened.push(url); });
+      await page.addInitScript(() => {
+        window.open = (url) => { void (window as unknown as { noteOpened: (url: string) => void }).noteOpened(String(url)); return null; };
+      });
+      await mockLibrary(page, { signedIn: false });
+      const asked: string[] = [];
+      let answer = (_ok: boolean) => {};
+      await page.route('**/admin/api/cloud/auth/login', async (route) => {
+        const { region } = route.request().postDataJSON();
+        asked.push(region);
+        const ok = await new Promise<boolean>((resolve) => { answer = resolve; });
+        return ok
+          ? route.fulfill({ status: 202, json: { ok: true, status: 'awaiting_browser', authorize_url: `https://example.com/authorize?region=${region}`, region } })
+          : route.fulfill({ status: 500, json: { ok: false, error: 'oauth_start_failed', message: 'could not start the Meshy sign-in' } });
+      });
+      await open(page, panel);
+      const region = page.getByRole('combobox', { name: 'Meshy region' });
+      const signIn = page.locator('.pd-stage').getByRole('button', { name: 'Sign in with Meshy' });
+
+      const request = async (count: number, value: string) => {
+        await signIn.click();
+        await expect.poll(() => asked.length).toBe(count);
+        await expect(region).toBeDisabled();
+        await expect(region).toHaveAttribute('value', value);
+      };
+      await choose(region, 'cn');
+      await request(1, 'cn');
+      answer(false);
+      await expect(page.getByText('could not start the Meshy sign-in')).toBeVisible();
+      await expect(region).toBeEnabled();
+      await choose(region, 'global');
+      await request(2, 'global');
+      answer(true);
+
+      // The browser is open on the wrong site: pick the other and start over.
+      const link = page.locator('.pd-stage a[href^="https://example.com/authorize"]');
+      await expect(link).toHaveAttribute('href', /region=global$/);
+      await expect(region).toBeEnabled();
+      await choose(region, 'cn');
+      await request(3, 'cn');
+      answer(true);
+      await expect(link).toHaveAttribute('href', /region=cn$/);
+      await expect(region).toBeEnabled();
+      expect(asked).toEqual(['cn', 'global', 'cn']);
+      expect(opened.map((url) => url.split('=').pop())).toEqual(['global', 'cn']);
+    });
+  }
+
+  test('a waiting import names its whole target, also while the choice is locked', async ({ page }) => {
+    const ids = ['a1a1a1a1', 'b2b2b2b2'];
+    const jobs = await mockLinkImport(page, {
+      dcc: 'substance3d_painter', instances: ids.map((id) => `${id}-0000-4000-8000-000000000001`),
+    });
+    const name = 'Moonlit harbor lighthouse keeper cottage final final v12';
+    await page.route('**/admin/api/imports/targets', (route) => route.fulfill({ json: {
+      protocol_version: 2, instances: ids.map((id) => importTarget('substance3d_painter', id, name)), installed_dccs: [], install_commands: [],
+    } }));
+    await page.route('**/admin/api/imports/import', (route) => {
+      const { request_id } = route.request().postDataJSON();
+      jobs.set(request_id, 'job-1');
+      return route.fulfill({ status: 202, json: { job_id: 'job-1', request_id, status: 'running', stage: 'downloading' } });
+    });
+    await page.route('**/admin/api/imports/jobs/job-1', (route) => route.fulfill({ json: {
+      job_id: 'job-1', request_id: 'attempt-1', status: 'needs_action', stage: 'awaiting_resolution', duration_ms: 5,
+      instance_id: `${ids[1]}-0000-4000-8000-000000000001`, code: 'project_open', message: 'A saved project is open.',
+      details: { allowed_policies: ['close_and_new', 'import_resource'] },
+    } }));
+    await open(page, 'home');
+    const target = page.getByRole('combobox', { name: 'Target instance' });
+    await choose(target, { label: `${name} (${ids[1]})` });
+    await page.getByRole('button', { name: 'Confirm & Import' }).click();
+    await expect(page.getByRole('button', { name: 'Close & New Project' })).toBeVisible();
+    await expect(target).toBeDisabled();
+    await expect(target).toHaveText(`${name} (${ids[1]})`);
+    for (const width of [1280, 390, 320]) {
+      await page.setViewportSize({ width, height: 900 });
+      const cut = await target.locator('span').first().evaluate((el) => [el.scrollWidth - el.clientWidth, el.scrollHeight - el.clientHeight]);
+      expect(cut, `${width}`).toEqual([0, 0]);
+      expect((await controlLayout(page, '.pd-pending-controls')).problems.filter((p) => !/^(tall|wrapped)/.test(p)), `${width}`).toEqual([]);
+      if (width === 1280) expect((await target.boundingBox())!.height).toBe(32);
+    }
+  });
+
+  test('the filter shows that its list is loading and can still be changed', async ({ page }) => {
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    await mockLibrary(page, { library: async (route) => {
+      if (route.request().url().includes('filter=textured')) await held;
+      return answerLibrary(route);
+    } });
+    await open(page, 'library');
+    const filter = page.getByRole('combobox', { name: 'Filter' });
+    await expect(page.locator('.pd-library-card')).toHaveCount(4);
+    const arrow = (await filter.locator('svg').boundingBox())!;
+    await choose(filter, 'textured');
+    await expect(filter).toHaveAttribute('aria-busy', 'true');
+    const spinner = (await filter.locator('.pd-spinner').boundingBox())!;
+    expect(spinner.y + spinner.height / 2).toBeCloseTo(arrow.y + 8, 0);
+    await choose(filter, 'animation');
+    await expect(page.locator('.pd-library-card-title')).toHaveText(['Cedar']);
+    await expect(filter).not.toHaveAttribute('aria-busy');
+    await expect(filter.locator('svg')).toBeVisible();
+    release();
+  });
 });
