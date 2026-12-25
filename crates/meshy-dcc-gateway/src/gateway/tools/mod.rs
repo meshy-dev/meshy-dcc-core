@@ -1353,10 +1353,10 @@ pub fn gateway_tool_defs() -> serde_json::Value {
             }
         }
     ]);
-    definitions
-        .as_array_mut()
-        .unwrap()
-        .push(crate::gateway::lifecycle::tool_definition());
+    definitions.as_array_mut().unwrap().extend([
+        crate::gateway::lifecycle::tool_definition(),
+        crate::gateway::lifecycle::read_tool_definition(),
+    ]);
     definitions
 }
 

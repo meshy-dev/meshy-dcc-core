@@ -81,7 +81,8 @@ Older project installation receipts are separate from this preparation receipt;
 ## MCP lifecycle
 
 The gateway retains `search`, `describe`, `load_skill` and `call` for actual
-backend execution, and advertises one additional `lifecycle` tool. Its actions:
+backend execution, and advertises two additional tools: `lifecycle`, and
+`lifecycle_read` for the actions that only observe. The actions:
 
 | Action | Inputs | Result |
 | --- | --- | --- |
@@ -92,6 +93,16 @@ backend execution, and advertises one additional `lifecycle` tool. Its actions:
 | `wait` | same handle, optional `timeout_ms` | Bounded observation of the same operation; at most 30 seconds per request |
 | `stop` | original owned launch `operation_id`, new stable `request_id`; optional exact `instance_id` | Accepted safe-stop operation, without discarding unsaved work |
 | `active_work` | optional `agent_name`, `session_id`, `turn_id` filters | Activity evidence described below |
+
+`lifecycle_read` accepts `software`, `operation`, `wait` and `active_work` only,
+with the inputs above, and is annotated `readOnlyHint: true`. Any other action
+or input is refused before anything is dispatched. It answers from the same
+records, caller scope and request deadline as `lifecycle`, and works on a
+read-only gateway. A client that grants permission by tool name can allow it
+without a prompt; `lifecycle`, and `load_skill`, which changes the loaded
+capabilities, still need authorization. `lifecycle` keeps accepting the four
+observations for existing clients. Like every MCP call, an observation is
+recorded in the gateway's own call history.
 
 Mutating operations return promptly after their admission is persisted:
 
@@ -148,8 +159,8 @@ For example a Godot project needs `project.godot`; Unity needs its native
 project/version files. Follow the host's creation contract before asking Core
 to configure its adapter.
 
-For project-bound work, use `lifecycle.configure_project`, wait for its result,
-then `lifecycle.start` to open or reuse that exact project. Keep the returned
+For project-bound work, use `lifecycle.configure_project`, wait for its result
+with `lifecycle_read.wait`, then `lifecycle.start` to open or reuse that exact project. Keep the returned
 operation and instance identity, then discover real host tools and read back
 the native project/scene. This also records a recoverable, actual lifecycle
 association. Reusing an external or another caller's process never grants
@@ -181,7 +192,8 @@ still establishes the working document before edits.
 `meshy-dcc active-work --json [--agent-name <name>] [--session-id <id>]
 [--turn-id <run>]` is read-only and never starts a gateway. It uses
 `GET /v1/activity` independently of the MCP client. The same projection is
-available through `lifecycle.active_work`.
+available through `lifecycle_read.active_work` and `lifecycle.active_work`; the
+query itself never counts as active work.
 
 The response has `schema_version: 1`, `state: idle | busy | unknown`, the
 requested `scope`, `lifecycle_operations`, `pending_calls`, `jobs.pending` and
