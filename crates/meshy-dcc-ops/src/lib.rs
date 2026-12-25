@@ -8,6 +8,8 @@
 pub mod agent_skill;
 pub mod connectors;
 pub mod current_exe;
+#[cfg(feature = "path-picker")]
+pub mod path_picker;
 pub mod redaction;
 pub mod report;
 pub mod update;

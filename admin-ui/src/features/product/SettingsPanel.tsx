@@ -1,6 +1,7 @@
 import { useState } from 'react';
 
 import type { HealthPayload } from '../../admin-types';
+import barlowLicense from '../../assets/fonts/OFL.txt?url&inline';
 import { SUPPORTED_LOCALES, type SupportedLocale } from '../../i18n';
 import { LOCALE_LABELS } from '../../locale';
 import type { ThemeMode } from '../../theme';
@@ -18,7 +19,8 @@ import {
 } from './api';
 import { PRODUCT_NAME, WEBSITE_URL } from './catalog';
 import { ReportPanel } from './ReportPanel';
-import { Command, ExternalLink, Icon, Switch, Tag, type T } from './ui';
+import { RegionSelect, Select } from './Select';
+import { Command, ExternalLink, Icon, Switch, Tag, regionName, type T } from './ui';
 
 export function SettingsPanel(props: {
   t: T;
@@ -64,19 +66,13 @@ export function SettingsPanel(props: {
         <div className="pd-card round pd-rows">
           <div className="pd-row">
             <label htmlFor="pd-lang">{t('product.settings.language')}</label>
-            <select id="pd-lang" className="pd-select" value={props.locale}
-              onChange={(e) => props.onLocale(e.target.value as SupportedLocale)}>
-              {SUPPORTED_LOCALES.map((locale) => <option key={locale} value={locale}>{LOCALE_LABELS[locale]}</option>)}
-            </select>
+            <Select id="pd-lang" label={t('product.settings.language')} value={props.locale} onChange={props.onLocale}
+              options={SUPPORTED_LOCALES.map((locale) => ({ value: locale, label: LOCALE_LABELS[locale] }))} />
           </div>
           <div className="pd-row">
             <label htmlFor="pd-theme">{t('product.settings.appearance')}</label>
-            <select id="pd-theme" className="pd-select" value={props.theme}
-              onChange={(e) => props.onTheme(e.target.value as ThemeMode)}>
-              <option value="dark">{t('product.settings.theme.dark')}</option>
-              <option value="light">{t('product.settings.theme.light')}</option>
-              <option value="system">{t('product.settings.theme.system')}</option>
-            </select>
+            <Select id="pd-theme" label={t('product.settings.appearance')} value={props.theme} onChange={props.onTheme}
+              options={(['dark', 'light', 'system'] as const).map((value) => ({ value, label: t(`product.settings.theme.${value}`) }))} />
           </div>
         </div>
       </section>
@@ -87,14 +83,9 @@ export function SettingsPanel(props: {
           <div className="pd-row">
             <div className="pd-row-text">
               <span>
-                {t('product.cloud.account')}
-                {!cloudEnabled
-                  ? <Tag tone="muted">{t('product.cloud.unavailable')}</Tag>
-                  : cloudSignedIn
-                    ? <Tag tone="ok">{t('product.cloud.signedIn')}</Tag>
-                    : <Tag tone="muted">{t('product.cloud.signedOut')}</Tag>}
+                {t(!cloudEnabled ? 'product.cloud.unavailable' : cloudSignedIn ? 'product.cloud.signedIn' : 'product.cloud.signedOut')}
                 {cloudSignedIn && cloudAuth.data?.region
-                  ? <Tag tone="info">{String(cloudAuth.data.region).toUpperCase()}</Tag>
+                  ? <Tag tone="info">{regionName(cloudAuth.data.region, t)}</Tag>
                   : null}
               </span>
               <span className="pd-note">
@@ -110,7 +101,7 @@ export function SettingsPanel(props: {
                 <button
                   type="button"
                   className="pd-btn secondary"
-                  disabled={cloudLogout.isPending}
+                  aria-busy={cloudLogout.isPending} disabled={cloudLogout.isPending}
                   onClick={() => {
                     setPendingAuthUrl(null);
                     cloudLogout.mutate();
@@ -119,20 +110,12 @@ export function SettingsPanel(props: {
                   {t('product.cloud.signOut')}
                 </button>
               ) : (
-                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                  <select
-                    className="pd-select"
-                    aria-label={t('product.cloud.region')}
-                    value={cloudRegion}
-                    onChange={(e) => setCloudRegion(e.target.value as CloudRegion)}
-                  >
-                    <option value="global">{t('product.cloud.regionGlobal')}</option>
-                    <option value="cn">{t('product.cloud.regionCn')}</option>
-                  </select>
+                <div className="pd-account-controls">
+                  <RegionSelect value={cloudRegion} disabled={cloudLogin.isPending} onChange={setCloudRegion} t={t} />
                   <button
                     type="button"
-                    className="pd-btn primary"
-                    disabled={cloudLogin.isPending}
+                    className="pd-btn secondary"
+                    aria-busy={cloudLogin.isPending} disabled={cloudLogin.isPending}
                     onClick={async () => {
                       try {
                         const res = await cloudLogin.mutateAsync(cloudRegion);
@@ -174,10 +157,10 @@ export function SettingsPanel(props: {
                   ? <Tag tone="ok">{t('product.status.running')}</Tag>
                   : <Tag tone="muted">{t('product.status.unreachable')}</Tag>}
               </span>
-              <span className="pd-note">
-                {t(props.local ? 'product.settings.connection.local' : 'product.settings.connection.remote')}
-                {' · '}<code className="pd-mono-text">{props.address}</code>{' · '}
-                {network ? `${t('product.settings.network.on')} (${network})` : t('product.settings.network.off')}
+              <span className="pd-note pd-row-meta">
+                <span>{t(props.local ? 'product.settings.connection.local' : 'product.settings.connection.remote')}</span>
+                <span>{props.address}</span>
+                <span>{network ? `${t('product.settings.network.on')} (${network})` : t('product.settings.network.off')}</span>
               </span>
             </div>
             <button type="button" className="pd-btn secondary" aria-expanded={remoteHelp} onClick={() => setRemoteHelp((v) => !v)}>
@@ -194,12 +177,13 @@ export function SettingsPanel(props: {
           <div className="pd-row">
             <div className="pd-row-text">
               <span>{t('product.settings.version', { version: version ?? '—' })}</span>
-              <span className="pd-note">
-                {update.data && !update.data.update_available ? `${t('product.settings.upToDate')} · ` : ''}
+              <span className="pd-note pd-row-meta">
+                {update.data && !update.data.update_available && <span>{t('product.settings.upToDate')}</span>}
                 <ExternalLink href={t('product.link.releaseNotes')} className="pd-a">{t('product.settings.releaseNotes')}</ExternalLink>
+                <a className="pd-a" href={barlowLicense} download="Barlow-OFL.txt">{t('product.settings.fontLicense')}</a>
               </span>
             </div>
-            <button type="button" className="pd-btn secondary" disabled={update.isFetching || !version}
+            <button type="button" className="pd-btn secondary" aria-busy={update.isFetching} disabled={update.isFetching || !version}
               onClick={() => void update.refetch()}>
               {update.isFetching ? t('product.installed.checking') : t('product.installed.check')}
             </button>
@@ -217,7 +201,7 @@ export function SettingsPanel(props: {
               <span className="pd-note">{t('product.settings.dailyCheckHint')}</span>
             </div>
             <Switch checked={settings.data?.update_check ?? false} label={t('product.settings.dailyCheck')}
-              disabled={!props.local || !settings.data || setUpdateCheck.isPending}
+              busy={setUpdateCheck.isPending} disabled={!props.local || !settings.data || setUpdateCheck.isPending}
               onChange={(on) => setUpdateCheck.mutate(on)} />
             {setUpdateCheck.isError ? <p className="pd-row-detail pd-error">{t('product.settings.saveFailed')}</p> : null}
           </div>
@@ -235,7 +219,7 @@ export function SettingsPanel(props: {
               </span>
             </div>
             <Switch checked={!telemetryOffBy && (settings.data?.telemetry ?? false)} label={t('product.settings.telemetry')}
-              disabled={!props.local || !settings.data || Boolean(telemetryOffBy) || setTelemetry.isPending}
+              busy={setTelemetry.isPending} disabled={!props.local || !settings.data || Boolean(telemetryOffBy) || setTelemetry.isPending}
               onChange={(on) => setTelemetry.mutate({ telemetry: on })} />
             {setTelemetry.isError ? <p className="pd-row-detail pd-error">{t('product.settings.saveFailed')}</p> : null}
           </div>
@@ -289,7 +273,7 @@ export function TelemetryBanner({ t, local }: { t: T; local: boolean }) {
       </span>
       <button type="button" className="pd-btn sm secondary" disabled={setTelemetry.isPending}
         onClick={() => setTelemetry.mutate({ telemetry: false })}>{t('product.telemetry.turnOff')}</button>
-      <button type="button" className="pd-btn sm primary" disabled={setTelemetry.isPending}
+      <button type="button" className="pd-btn sm secondary" disabled={setTelemetry.isPending}
         onClick={() => setTelemetry.mutate({ telemetry_notice_seen: true })}>{t('product.telemetry.ok')}</button>
     </div>
   );

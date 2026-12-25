@@ -2,7 +2,7 @@ import { useState } from 'react';
 
 import { useReport } from './api';
 import type { ReportResult } from './model';
-import { Command, ExternalLink, type T } from './ui';
+import { Command, ExternalLink, Icon, type T } from './ui';
 
 const MAX_LENGTH = 4000;
 
@@ -37,7 +37,10 @@ export function ReportPanel({ t, local, onBack, onDebug }: {
   return (
     <div className="pd-page settings">
       <div>
-        <button type="button" className="pd-btn tertiary sm" onClick={onBack}>← {t('product.nav.settings')}</button>
+        <button type="button" className="pd-btn tertiary sm" onClick={onBack}>
+          <Icon name="chevronLeft" size={14} />
+          {t('product.nav.settings')}
+        </button>
       </div>
       <div className="pd-page-head">
         <div>
@@ -58,11 +61,11 @@ export function ReportPanel({ t, local, onBack, onDebug }: {
 
           <div className="pd-report-actions">
             <button type="button" className="pd-btn secondary" disabled={!summary || report.isPending}
-              onClick={() => void run(false)}>
+              aria-busy={report.isPending && !sending} onClick={() => void run(false)}>
               {t('product.report.preview')}
             </button>
             <button type="button" className="pd-btn primary"
-              disabled={!ready || report.isPending}
+              aria-busy={sending} disabled={!ready || report.isPending}
               onClick={() => void run(true)}>
               {sending ? t('product.report.sending') : t('product.report.send')}
             </button>

@@ -36,9 +36,19 @@ const SHIPPED_CONNECTORS: Record<string, { version: string; per_project?: boolea
   godot: { version: '0.1.0', per_project: true },
   unreal: { version: '0.1.0', per_project: true },
   maya: { version: '0.1.0', experimental: true },
+  ...(process.platform === 'win32' && process.arch === 'x64' ? { '3dsmax': { version: '0.1.5' } } : {}),
+  freecad: { version: '0.1.0', per_project: true },
+  houdini: { version: '0.1.0' },
+  'material-maker': { version: '0.1.0', per_project: true },
+  openscad: { version: '0.1.0', per_project: true },
+  openusd: { version: '0.1.0', per_project: true },
+  roblox: { version: '0.1.0', per_project: true },
+  sketchup: { version: '0.1.0' },
+  substance3d_painter: { version: '0.1.0' },
+  touchdesigner: { version: '0.1.0' },
+  zbrush: { version: '0.1.0', per_project: true },
 };
-const PLANNED_CONNECTORS = ['3dsmax', 'c4d', 'freecad', 'houdini', 'katana', 'mari', 'marmoset', 'material-maker', 'mobu',
-  'omniverse', 'openscad', 'openusd', 'photoshop', 'roblox', 'sketchup', 'substance3d_designer', 'substance3d_painter', 'zbrush'];
+const PLANNED_CONNECTORS = ['c4d', 'katana', 'mari', 'marmoset', 'mobu', 'omniverse', 'photoshop', 'substance3d_designer'];
 let connectorReceipts = [
   { dcc_type: 'blender', adapter_version: '0.1.0', core_version: '0.2.0', installed_at: 1781300000 },
   { dcc_type: 'unity', adapter_version: '0.1.0', core_version: '0.2.0', installed_at: 1781300100, project: `${MOCK_HOME}/Projects/Racer` },
@@ -53,7 +63,11 @@ function connectorsPayload() {
     dcc_type,
     adapters: [{ name: `meshy-dcc-${dcc_type}`, url: 'https://www.meshy.ai', catalog_install_available: false }],
   }));
-  return { total: shipped.length + planned.length, dcc_types: [...shipped, ...planned], custom_types_supported: true, installed: connectorReceipts };
+  const max = { dcc_type: '3dsmax', adapters: [{ name: 'meshy-dcc-3dsmax', version: '0.1.5',
+    catalog_install_available: false, supported_platforms: ['windows-x86_64'],
+    unavailable_kind: 'unsupported_platform' }] };
+  const dcc_types = [...shipped, ...(SHIPPED_CONNECTORS['3dsmax'] ? [] : [max]), ...planned];
+  return { total: dcc_types.length, dcc_types, custom_types_supported: true, installed: connectorReceipts };
 }
 const MOCK_AGENTS: [string, string, string, boolean][] = [
   ['claude-code', 'Claude Code', '.claude/skills', true],
@@ -1478,6 +1492,8 @@ export function adminApiMockPlugin(): Plugin {
         const url = req.url ?? '';
         const requestUrl = new URL(url, 'http://admin.local');
         const pathname = requestUrl.pathname;
+        const projects = pathname.match(/^\/connectors\/([^/]+)\/projects$/);
+        if (projects) return send(res, 200, { dcc_type: projects[1], projects: [] });
         if (pathname === '/connectors/install' && req.method === 'POST') {
           const body = await readJsonBody(req);
           const dccType = String(body.dcc_type ?? '');

@@ -856,10 +856,119 @@ mod endpoint_contracts {
     }
 
     #[tokio::test]
+    async fn pick_path_requires_our_page_and_a_known_connector() {
+        let app = admin_router();
+        let local = "http://127.0.0.1";
+        for (origin, body, expected) in [
+            (
+                Some("https://example.com"),
+                json!({}),
+                StatusCode::FORBIDDEN,
+            ),
+            (None, json!({}), StatusCode::FORBIDDEN),
+            (
+                Some(local),
+                json!({"dcc_type":"unity","mode":"script"}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                Some(local),
+                json!({"dcc_type":"unity","mode":"folder","command":"run"}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                Some(local),
+                json!({"dcc_type":"unknown","mode":"app"}),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let mut req = post_json("/api/pick-path", body, Some([127, 0, 0, 1]));
+            req.headers_mut()
+                .insert("host", "127.0.0.1".parse().unwrap());
+            if let Some(value) = origin {
+                req.headers_mut().insert("origin", value.parse().unwrap());
+            }
+            assert_eq!(send(app.clone(), req).await.0, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn pick_path_stops_when_the_gateway_is_yielding() {
+        let state = make_admin_state();
+        state.gateway.yield_tx.send_replace(true);
+        let mut req = post_json(
+            "/api/pick-path",
+            json!({"dcc_type":"unknown","mode":"folder"}),
+            Some([127, 0, 0, 1]),
+        );
+        req.headers_mut()
+            .insert("host", "127.0.0.1".parse().unwrap());
+        req.headers_mut()
+            .insert("origin", "http://127.0.0.1".parse().unwrap());
+        assert_eq!(
+            send(build_admin_router(state), req).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[tokio::test]
+    async fn pick_path_preferences_stay_out_of_previews() {
+        let dir = tempfile::tempdir().unwrap();
+        let _env = meshy_dcc_test_utils::EnvVarsGuard::set(&[(
+            "MESHY_DCC_DATA_DIR",
+            Some(dir.path().to_str().unwrap()),
+        )]);
+        std::fs::write(
+            dir.path().join("ui-prefs.json"),
+            br#"{"last_picked_dirs":{"godot:project":"/PrivateProjectPickerCanary"}}"#,
+        )
+        .unwrap();
+        let app = admin_router();
+        for (uri, body) in [
+            ("/api/report", json!({"summary": "Check connector"})),
+            ("/api/telemetry/preview", json!({})),
+        ] {
+            let mut req = post_json(uri, body, Some([127, 0, 0, 1]));
+            if uri.ends_with("/preview") {
+                *req.method_mut() = axum::http::Method::GET;
+            }
+            let (status, preview) = send(app.clone(), req).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!preview.to_string().contains("PrivateProjectPickerCanary"));
+        }
+    }
+
+    #[tokio::test]
+    async fn recent_projects_accept_only_local_requests_from_our_page() {
+        let app = admin_router();
+        let request = || {
+            let mut req = post_json(
+                "/api/connectors/custom/projects",
+                json!({}),
+                Some([127, 0, 0, 1]),
+            );
+            *req.method_mut() = axum::http::Method::GET;
+            req.headers_mut()
+                .insert("host", "localhost".parse().unwrap());
+            req
+        };
+        let mut foreign = request();
+        foreign
+            .headers_mut()
+            .insert("origin", "https://example.com".parse().unwrap());
+        assert_eq!(send(app.clone(), foreign).await.0, StatusCode::FORBIDDEN);
+        let (status, body) = send(app, request()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"dcc_type": "custom", "projects": []}));
+    }
+
+    #[tokio::test]
     async fn installs_and_config_writes_refuse_remote_peers() {
         let app = admin_router();
         for (method, uri) in [
+            ("POST", "/api/pick-path"),
             ("POST", "/api/connectors/activity"),
+            ("GET", "/api/connectors/unity/projects"),
             ("POST", "/api/report"),
             ("POST", "/api/update"),
             ("POST", "/api/skill-library/reload"),
@@ -913,6 +1022,16 @@ mod endpoint_contracts {
                 .is_some_and(|rows| !rows.is_empty()),
             "{body}"
         );
+        let rows = body["dcc_types"].as_array().unwrap();
+        let max = &rows.iter().find(|row| row["dcc_type"] == "3dsmax").unwrap()["adapters"][0];
+        assert_eq!(max["supported_platforms"], json!(["windows-x86_64"]));
+        if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            assert_eq!(max["catalog_install_available"], true);
+            assert!(max.get("unavailable_kind").is_none());
+        } else {
+            assert_eq!(max["catalog_install_available"], false);
+            assert_eq!(max["unavailable_kind"], "unsupported_platform");
+        }
         assert!(body["installed"].is_array(), "{body}");
         assert!(body["catalog"].is_object(), "{body}");
 
