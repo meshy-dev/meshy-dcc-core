@@ -76,7 +76,7 @@ Var FinishText
 
 ; No welcome page: opening the installer installs.
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_PAGE_CUSTOMFUNCTION_SHOW ShowLogo
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW ArrangeFinishPage
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
@@ -97,7 +97,7 @@ LangString Installed ${LANG_ENGLISH} "Return to the web page to continue sending
 LangString Installed ${LANG_SIMPCHINESE} "回到网页即可继续发送。$\r$\n$\r$\n也可以随时从开始菜单打开 Meshy DCC。"
 LangString LinkFailed ${LANG_ENGLISH} "Could not create the meshy-dcc-server.exe hard link in the install folder."
 LangString LinkFailed ${LANG_SIMPCHINESE} "无法在安装目录中创建 meshy-dcc-server.exe 硬链接。"
-LangString ServiceFailedTitle ${LANG_ENGLISH} "One step left: set up the background service"
+LangString ServiceFailedTitle ${LANG_ENGLISH} "One step left to finish setup"
 LangString ServiceFailedTitle ${LANG_SIMPCHINESE} "还差一步：设置后台服务"
 LangString ServiceFailed ${LANG_ENGLISH} "Meshy DCC is installed, but its background service and meshy-dcc:// links could not be set up.$\r$\n$\r$\nOpen a new terminal and run:$\r$\nmeshy-dcc service install"
 LangString ServiceFailed ${LANG_SIMPCHINESE} "Meshy DCC 已安装，但后台服务和 meshy-dcc:// 链接没有设置成功。$\r$\n$\r$\n请打开新的终端运行：$\r$\nmeshy-dcc service install"
@@ -142,6 +142,11 @@ LangString ServiceFailed ${LANG_SIMPCHINESE} "Meshy DCC 已安装，但后台服
   File "/oname=$PLUGINSDIR\logo.bmp" "${LOGO_DIR}\logo-${SCALE}.bmp"
 !macroend
 
+Function ArrangeFinishPage
+  Call ShowLogo
+  Call CloseTitleGap
+FunctionEnd
+
 ; Centers the logo, drawn for the display's scale (96 DPI is 100%), on the left
 ; side. MUI would stretch one bitmap over it, which blurs.
 Function ShowLogo
@@ -161,6 +166,29 @@ Function ShowLogo
   ${NSD_AddStyle} $mui.FinishPage.Image ${SS_CENTERIMAGE}
   ${NSD_FreeImage} $mui.FinishPage.Image.Bitmap
   ${NSD_SetImage} $mui.FinishPage.Image "$PLUGINSDIR\logo.bmp" $mui.FinishPage.Image.Bitmap
+FunctionEnd
+
+; Moves CONTROL of the finish page up by $1 pixels.
+!macro MoveUp CONTROL
+  System::Call '*(i, i, i, i) p.r2'
+  System::Call 'user32::GetWindowRect(p ${CONTROL}, p r2)'
+  System::Call 'user32::MapWindowPoints(p 0, p $mui.FinishPage, p r2, i 2)'
+  System::Call '*$2(i.r3, i.r4)'
+  System::Free $2
+  IntOp $4 $4 - $1
+  System::Call 'user32::SetWindowPos(p ${CONTROL}, p 0, i r3, i r4, i 0, i 0, i 0x15)' ; keeps size and order
+!macroend
+
+; MUI leaves room for a title of two lines; these have one.
+Function CloseTitleGap
+  System::Call '*(i, i, i, i) p.r2'
+  System::Call 'user32::GetClientRect(p $mui.FinishPage.Title, p r2)'
+  System::Call '*$2(i, i, i.r3, i.r1)'
+  System::Free $2
+  IntOp $1 $1 / 2
+  System::Call 'user32::SetWindowPos(p $mui.FinishPage.Title, p 0, i 0, i 0, i r3, i r1, i 0x16)' ; keeps place and order
+  !insertmacro MoveUp $mui.FinishPage.Text
+  !insertmacro MoveUp $mui.FinishPage.Run
 FunctionEnd
 
 Function OpenMeshyDcc

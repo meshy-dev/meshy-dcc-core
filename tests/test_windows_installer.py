@@ -45,7 +45,7 @@ LANGUAGES = {
         "Return to the web page to continue sending.\r\n\r\n"
         "You can also open Meshy DCC from the Start menu at any time.",
         "Open Meshy DCC",
-        "One step left: set up the background service",
+        "One step left to finish setup",
         "\r\n\r\nOpen a new terminal and run:\r\nmeshy-dcc service install",
     ),
     "SimpChinese": (
@@ -285,6 +285,7 @@ def test_opening_it_installs_and_the_finish_page_opens_nothing(localized):
     language, path = localized
     title, finished, open_app, _, _ = LANGUAGES[language]
     with _running(path) as installer:
+        _wait_for(installer, "Meshy DCC")
         _screenshot(f"installing-{language}")
         # Nothing is clicked before the finish page: no page comes first.
         _wait_for(installer, title)
