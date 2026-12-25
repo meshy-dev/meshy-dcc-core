@@ -122,7 +122,16 @@ def object_ids(roots, name):
 
 # One stack is 100, 200, ...; its layer, curve node and curve follow.
 def rig(
-    names, version=7400, takes=(), extra_objects=(), extra_links=(), header=(), revision=1003, timed=True, version_at=0
+    names,
+    version=7400,
+    takes=(),
+    extra_objects=(),
+    extra_links=(),
+    header=(),
+    settings=(),
+    revision=1003,
+    timed=True,
+    version_at=0,
 ):
     objects = [
         node(b"Geometry", 1, b"mesh\x00\x01Geometry", b"Mesh", children=[node(b"Vertices", floats([1.0, 2.0]))]),
@@ -161,6 +170,7 @@ def rig(
             setting(b"TimeSpanStart", b"KTime", 0),
             setting(b"TimeSpanStop", b"KTime", 9 * SECOND),
             setting(b"UnitScaleFactor", b"double", 1.0),
+            *settings,
         ])]),
         node(b"Documents", children=[node(b"Document", 9, b"", b"Scene", children=[node(b"Properties70", children=[
             setting(b"ActiveAnimStackName", b"KString", names[0] if names else b""),
@@ -265,22 +275,32 @@ class TestDamagedFiles:
             path.write_bytes(data[:length])
             assert reason(path) in ("truncated", "malformed"), length
 
+    @pytest.mark.parametrize("byte", [b"\xff", b"I"])
     @VERSIONS
-    def test_any_changed_byte_is_read_or_refused(self, model, version):
+    def test_any_changed_byte_is_read_or_refused(self, model, version, byte):
         data = rig([b"Walk", b"Run"], version)
         path = model(data)
         out = path.with_name("out.fbx")
-        for at in range(23, len(data), 3):
-            path.write_bytes(data[:at] + b"\xff" + data[at + 1 :])
+        # "I" makes an integer of a property that says it is something else.
+        changed = (
+            range(23, len(data), 3) if byte == b"\xff" else [at for at in range(27, len(data)) if data[at] in b"SLDf"]
+        )
+        for at in changed:
+            path.write_bytes(data[:at] + byte + data[at + 1 :])
             try:
                 with split_takes(path, path.parent) as copies:
-                    for _ in copies:
-                        pass
+                    written = [copy for _, copy in _reading(copies)]
                 write_takes_patched(path, out)
                 out.unlink()
             except FbxParseError:
-                pass
-            assert file_names(path.parent) == ["model.fbx"]
+                continue
+            finally:
+                assert file_names(path.parent) == ["model.fbx"]
+            # What is copied can be copied again.
+            for copy in written:
+                path.write_bytes(copy)
+                with split_takes(path, path.parent) as copies:
+                    assert len(list(copies)) == 1
 
     def test_a_node_that_ends_outside_its_parent_is_refused(self, model):
         data = bytearray(rig([b"Walk"]))
@@ -312,6 +332,29 @@ class TestDamagedFiles:
         path = model(rig([b"Walk"]))
         monkeypatch.setattr(fbx_takes, "_MAX_NODES", 20)
         assert reason(path) == "too_complex"
+
+    @pytest.mark.parametrize(
+        ("name", "props"),
+        [
+            (b"TimeSpanStart", [b"KTime", b"Time", b"", int32(5)]),
+            (b"TimeSpanStop", [b"KTime", b"Time", b"", Raw(b"Y\x05\x00")]),
+            (b"TimeSpanStop", [b"KTime", b"Time", b"", Raw(b"C\x01")]),
+            (b"TimeSpanStart", [b"KTime", b"Time", b"", 1.0]),
+            (b"TimeSpanStart", [b"KTime", b"Time", b"", b"5"]),
+            (b"TimeSpanStart", [b"KTime", int32(0), b"", 5]),
+            (b"TimeSpanStart", [b"KTime", b"Time", 5]),
+            (b"ActiveAnimStackName", [int32(0), b"", b"", b"Walk"]),
+            (b"ActiveAnimStackName", [b"KString", b"", int32(0), b"Walk"]),
+            (b"ActiveAnimStackName", [b"KString", b"", b"", int32(5)]),
+            (b"ActiveAnimStackName", [b"KString", b"", b"", int32(0)]),
+        ],
+    )
+    def test_a_setting_that_a_copy_changes_has_to_be_well_formed(self, model, name, props):
+        path = model(rig([b"Walk", b"Run"], settings=[node(b"P", name, *props)]))
+        with pytest.raises(FbxParseError) as caught, split_takes(path, path.parent) as copies:
+            list(copies)
+        assert caught.value.reason == "malformed"
+        assert file_names(path.parent) == ["model.fbx"]
 
     def test_a_huge_property_where_a_name_belongs_is_refused(self, model):
         assert reason(model(rig([b"x" * (2 << 20)]))) == "malformed"
