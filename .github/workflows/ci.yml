@@ -1,9 +1,10 @@
 name: ci
 
 # Tests every pull request (ours and Dependabot's) and every push to main.
-# Rust tests run on macOS and Windows; Rust formatting, hakari, cargo-deny,
-# clippy, the admin UI, and Python checks run on Linux. The Python test suite
-# runs on macOS, and the install scripts are also tested on Windows.
+# Rust tests run on macOS, Windows and Linux; Rust formatting, hakari,
+# cargo-deny, clippy, the admin UI, and Python checks run on Linux. The Python
+# test suite runs on macOS and Linux, and the install scripts are also tested
+# on Windows.
 
 on:
   pull_request:
@@ -108,6 +109,57 @@ jobs:
         run: cargo test --no-fail-fast -p meshy-dcc-db --all-features
       - name: Test Windows path delivery to hosts
         run: cargo test --no-fail-fast -p meshy-dcc-models --lib import_params
+
+  rust-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      # The gateway's admin feature builds admin-ui in its build script.
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: admin-ui/package-lock.json
+      # The Rust toolchain comes from rust-toolchain.toml.
+      - run: rustup show active-toolchain
+      # rust-clippy's cache has the crate sources, build scripts and proc
+      # macros. This job saves none of its own: the repository is at its cache
+      # limit, so another one would push out those the other jobs use.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-clippy-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-clippy-${{ runner.os }}-
+      - name: Test CLI, shared lifecycle, product ops, job attribution, Meshy sign-in and the Windows launcher
+        run: cargo test --no-fail-fast -p meshy-dcc -p meshy-dcc-ops -p meshy-dcc-updater -p meshy-dcc-lifecycle -p meshy-dcc-http-server -p meshy-dcc-job -p meshy-dcc-cloud -p meshy-dcc-launcher -p meshy-dcc-webapp-bridge --features meshy-dcc-job/job-persist-sqlite
+      - name: cargo test -p meshy-dcc-gateway --features admin,meshy-cloud
+        if: ${{ !cancelled() }}
+        run: cargo test --no-fail-fast -p meshy-dcc-gateway --features admin,meshy-cloud
+      - name: Verify meshy-dcc client-only and gateway-without-cloud feature pruning
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --no-fail-fast -p meshy-dcc --no-default-features --lib --bins
+          cargo test -p meshy-dcc --no-default-features --test integration client_only_update
+          cargo test --no-fail-fast -p meshy-dcc --no-default-features --features gateway --lib --bins
+      - name: Test sidecar, host RPC, catalog, marketplace, attestation and experimental tunnel crates
+        if: ${{ !cancelled() }}
+        run: cargo test --no-fail-fast -p meshy-dcc-sidecar -p meshy-dcc-host-rpc -p meshy-dcc-catalog -p meshy-dcc-marketplace -p meshy-dcc-attestation -p meshy-dcc-tunnel-protocol -p meshy-dcc-tunnel-relay -p meshy-dcc-tunnel-agent
+      - name: cargo test -p meshy-dcc-db --all-features
+        if: ${{ !cancelled() }}
+        run: cargo test --no-fail-fast -p meshy-dcc-db --all-features
+      # The code with Linux branches of its own. DISPLAY as on a desktop.
+      - name: Test paths, processes, gateway startup, shared memory and capture
+        if: ${{ !cancelled() }}
+        env:
+          DISPLAY: ":99"
+        run: cargo test --no-fail-fast -p meshy-dcc-paths -p meshy-dcc-process -p meshy-dcc-gateway-ensure -p meshy-dcc-transport -p meshy-dcc-shm -p meshy-dcc-capture
 
   rust-checks:
     runs-on: ubuntu-latest
@@ -322,6 +374,58 @@ jobs:
         with:
           name: pytest-junit
           path: ${{ runner.temp }}/pytest.xml
+
+  pytest-linux:
+    # The same suite on Linux. Only the macOS job checks the shell profiles.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      # The gateway's admin feature builds admin-ui in its build script.
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: admin-ui/package-lock.json
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: false
+      - run: rustup show active-toolchain
+      # Restored only, for the reason given in rust-linux.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-clippy-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-clippy-${{ runner.os }}-
+      - name: Libraries Qt needs
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1
+      - name: Test dependencies from uv.lock
+        run: |
+          uv export --locked --extra test --no-emit-project --no-hashes --python 3.12 -o "$RUNNER_TEMP/test-requirements.txt"
+          uv venv .venv --python 3.12
+          uv pip install --python .venv/bin/python -r "$RUNNER_TEMP/test-requirements.txt"
+      - name: Build the extension
+        env:
+          VIRTUAL_ENV: ${{ github.workspace }}/.venv
+        run: >-
+          uvx --from 'maturin>=1.0,<2.0' maturin develop --skip-install
+          --features python-bindings,ext-module,workflow,mcp-2026-07-28
+      - name: pytest
+        timeout-minutes: 20
+        run: |
+          mkdir "$RUNNER_TEMP/home"
+          HOME="$RUNNER_TEMP/home" PYTHONPATH="$PWD/python" \
+            .venv/bin/pytest tests/ -q --tb=short -n 4 --dist loadfile -rfEs
 
   installer-windows:
     # install-cli.sh under Git Bash and install-cli.ps1 under PowerShell. These

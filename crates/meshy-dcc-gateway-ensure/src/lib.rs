@@ -30,6 +30,7 @@ pub mod launch_flags;
 mod port_holders;
 pub mod port_use;
 pub mod registered_service;
+pub use meshy_dcc_updater::current_exe;
 
 pub use port_holders::listener_pids_on_port;
 
@@ -836,7 +837,7 @@ pub fn is_process_alive(pid: u32) -> bool {
     {
         // A child that has exited but whose status the parent has not
         // collected yet is a zombie: it keeps its process-table slot, so
-        // `kill -0` succeeds even though the process holds no descriptors and
+        // `kill` succeeds even though the process holds no descriptors and
         // no port. Treat it as gone — see [`process_is_zombie`].
         #[cfg(target_os = "linux")]
         {
@@ -844,26 +845,21 @@ pub fn is_process_alive(pid: u32) -> bool {
                 return false;
             }
         }
-        // `kill -0 <pid>` succeeds if the process exists and we can signal it.
-        Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        // Signal 0 tests for the process without sending anything.
+        // SAFETY: libc::kill is a thin wrapper over the POSIX kill(2) syscall.
+        i32::try_from(pid).is_ok_and(|pid| unsafe { libc::kill(pid, 0) } == 0)
     }
 }
 
 /// True when `pid` has exited but its exit status has not been collected yet.
 ///
 /// Linux keeps a zombie in the process table until its parent waits on it. It
-/// holds no file descriptors and no port, but `kill -0` still succeeds for it —
+/// holds no file descriptors and no port, but `kill` still succeeds for it —
 /// which made [`is_process_alive`] report a terminated gateway holder as
 /// running after recovery had already released its port.
 ///
 /// Reading `/proc` is best-effort: when it is unavailable this returns
-/// `false`, leaving the `kill -0` probe to decide as before.
+/// `false`, leaving the signal probe to decide as before.
 #[cfg(target_os = "linux")]
 fn process_is_zombie(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
@@ -1141,6 +1137,17 @@ mod tests {
     #[test]
     fn test_is_process_alive_current() {
         assert!(is_process_alive(std::process::id()));
+    }
+
+    /// Minimal containers have no `kill` program.
+    #[cfg(unix)]
+    #[test]
+    fn test_is_process_alive_needs_no_other_program() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::test_is_process_alive_current"])
+            .env("PATH", "/nonexistent")
+            .status();
+        assert!(status.unwrap().success());
     }
 
     #[test]

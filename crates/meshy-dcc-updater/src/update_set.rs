@@ -131,7 +131,7 @@ pub fn stage_verified_binary_update(
     downloaded: &Path,
     expected_sha256: &str,
 ) -> Result<(), UpdateError> {
-    let current_exe = std::env::current_exe().map_err(|_| UpdateError::NoExePath)?;
+    let current_exe = super::current_exe().map_err(|_| UpdateError::NoExePath)?;
     stage_verified_binary_update_for(binary_name, &current_exe, downloaded, expected_sha256)
 }
 
@@ -181,7 +181,7 @@ pub fn stage_update_set(
     binary_name: &str,
     sources: &[UpdateSetSource<'_>],
 ) -> Result<(), UpdateError> {
-    let current_exe = std::env::current_exe().map_err(|_| UpdateError::NoExePath)?;
+    let current_exe = super::current_exe().map_err(|_| UpdateError::NoExePath)?;
     stage_update_set_for(binary_name, &current_exe, sources)
 }
 
@@ -332,13 +332,13 @@ fn stage_update_set_for_build_with_timeout(
 
 /// Apply a complete staged update set to this executable installation.
 pub fn apply_staged_update_set(binary_name: &str) -> Result<bool, UpdateError> {
-    let current_exe = std::env::current_exe().map_err(|_| UpdateError::NoExePath)?;
+    let current_exe = super::current_exe().map_err(|_| UpdateError::NoExePath)?;
     apply_staged_update_set_for(binary_name, &current_exe)
 }
 
 /// Apply one staged binary update bound to the current executable.
 pub fn apply_staged_binary_update(binary_name: &str) -> Result<bool, UpdateError> {
-    let current_exe = std::env::current_exe().map_err(|_| UpdateError::NoExePath)?;
+    let current_exe = super::current_exe().map_err(|_| UpdateError::NoExePath)?;
     apply_staged_binary_update_for(binary_name, &current_exe)
 }
 
@@ -391,7 +391,7 @@ fn stage_pending(staging: &Path, installation: Option<&Path>) -> bool {
 
 /// Clear one staged binary update bound to the current executable.
 pub fn clear_staged_binary_update(binary_name: &str) -> Result<(), UpdateError> {
-    let current_exe = std::env::current_exe().map_err(|_| UpdateError::NoExePath)?;
+    let current_exe = super::current_exe().map_err(|_| UpdateError::NoExePath)?;
     clear_staged_binary_update_for(binary_name, &current_exe)
 }
 

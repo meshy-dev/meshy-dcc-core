@@ -11,6 +11,12 @@ one version line.
   first when none is connected or it has to be connected again. The app
   starts by itself once you have connected, and stays closed if you cancel.
 
+### Fixed
+
+- On Linux, `meshy-dcc update apply` runs the new version right away and restarts
+  the gateway onto it. Updates are staged in `~/.local/share/meshy-dcc`, and
+  Meshy DCC works on systems without a `kill` program.
+
 ## 0.4.2 (2026-12-25)
 
 ### Added

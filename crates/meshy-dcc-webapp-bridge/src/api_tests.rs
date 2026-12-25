@@ -551,9 +551,13 @@ async fn the_instance_is_picked_as_the_table_says() {
     assert_eq!(accepted["stage"], "launching_host");
     let (status, error) = site.import(&import("godot", None, false)).await;
     assert_error(status, &error, "adapter_not_installed");
-    let command = error["command"].as_str().unwrap();
+    // No Linux connector is published yet, so there is no command for one.
+    #[cfg(not(target_os = "linux"))]
     assert!(
-        command.starts_with("meshy-dcc install --dcc-type godot "),
+        error["command"]
+            .as_str()
+            .unwrap()
+            .starts_with("meshy-dcc install --dcc-type godot "),
         "{error}"
     );
     let (status, error) = site.import(&import("maxwell", None, false)).await;

@@ -28,7 +28,7 @@ pub mod settings;
 pub mod telemetry;
 mod update_set;
 
-pub use relaunch::relaunch_current_exe;
+pub use relaunch::{current_exe, relaunch_current_exe};
 
 const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -631,17 +631,6 @@ fn sha256_bytes(bytes: &[u8]) -> String {
 }
 
 fn dirs_data_dir() -> Option<PathBuf> {
-    #[cfg(target_os = "linux")]
-    {
-        std::env::var("XDG_DATA_HOME")
-            .ok()
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var("HOME")
-                    .ok()
-                    .map(|h| PathBuf::from(h).join(".local").join("share"))
-            })
-    }
     #[cfg(target_os = "macos")]
     {
         std::env::var("HOME")
@@ -652,8 +641,10 @@ fn dirs_data_dir() -> Option<PathBuf> {
     {
         std::env::var("APPDATA").ok().map(PathBuf::from)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    { None::<PathBuf> }.map(|p| p.join("meshy-dcc"))
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        dirs::data_dir().map(|dir| dir.join("meshy-dcc"))
+    }
 }
 
 // ── hex is needed for SHA-256 display ────────────────────────────────────────
@@ -739,6 +730,19 @@ mod tests {
         let dir = staging_dir("meshy-dcc").unwrap();
         assert!(dir.to_string_lossy().contains("meshy-dcc"));
         assert!(dir.to_string_lossy().contains("update"));
+        #[cfg(target_os = "linux")]
+        assert!(dir.is_absolute() && dir.ends_with("meshy-dcc/update/meshy-dcc"));
+    }
+
+    /// XDG: an empty `XDG_DATA_HOME` counts as unset.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn staging_dir_is_reasonable_with_an_empty_xdg_data_home() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::staging_dir_is_reasonable"])
+            .env("XDG_DATA_HOME", "")
+            .status();
+        assert!(status.unwrap().success());
     }
 
     #[test]

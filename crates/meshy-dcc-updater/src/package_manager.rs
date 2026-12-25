@@ -96,7 +96,7 @@ pub fn read_marker_for(current_exe: &Path) -> Option<PackageManagerMarker> {
 
 /// Return the marker governing this process, or `None` for a direct install.
 pub fn detect() -> Option<PackageManagerMarker> {
-    read_marker_for(&std::env::current_exe().ok()?)
+    read_marker_for(&crate::current_exe().ok()?)
 }
 
 #[cfg(test)]

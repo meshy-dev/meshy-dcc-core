@@ -43,7 +43,7 @@ impl Fixture {
         #[cfg(target_os = "windows")]
         let update_root = root.path().join("appdata/update");
         #[cfg(target_os = "linux")]
-        let update_root = root.path().join("xdg-data/update");
+        let update_root = root.path().join("xdg-data/meshy-dcc/update");
         #[cfg(target_os = "macos")]
         let update_root = root.path().join("home/Library/Application Support/update");
         let catalog = root.path().join("catalog.json");
@@ -425,7 +425,7 @@ fn client_only_update_leaves_an_older_desktop_stage_when_restart_is_refused() {
         r#"#!/bin/sh
 case "$(uname -s)" in
     Darwin) root="$HOME/Library/Application Support" ;;
-    *) root="$XDG_DATA_HOME" ;;
+    *) root="$XDG_DATA_HOME/meshy-dcc" ;;
 esac
 stage="$root/update/meshy-dcc"
 if [ -f "$stage/pending.marker" ]; then
