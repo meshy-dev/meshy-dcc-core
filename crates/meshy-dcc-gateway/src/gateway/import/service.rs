@@ -522,7 +522,8 @@ impl ImportService {
     /// The request is invalid, reuses a request ID for another request, names
     /// no single live instance that can import it, or needs the user to
     /// start or confirm the host first. The account is not checked here: a
-    /// ticket job waits for one when it redeems the ticket.
+    /// ticket job waits for one before it starts the host, or when it redeems
+    /// the ticket.
     pub async fn submit(
         &self,
         raw: &Value,
