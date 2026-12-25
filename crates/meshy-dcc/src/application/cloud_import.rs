@@ -322,7 +322,7 @@ async fn task_download_url(
 }
 
 /// Whose tasks an import can see, for an error: the credential calls are made
-/// with, and the account's email when Meshy tells it.
+/// with, and the account when Meshy tells it.
 #[cfg(feature = "meshy-cloud")]
 async fn account_in_words(auth: &AuthManager, mcp: HostedMcpClient) -> String {
     let source = auth.resolve_bearer_token().await.map(|used| used.source);
@@ -330,15 +330,15 @@ async fn account_in_words(auth: &AuthManager, mcp: HostedMcpClient) -> String {
         Ok(CredentialSource::EnvApiKey) => "the Meshy account of MESHY_API_KEY",
         _ => "the signed-in Meshy account",
     };
-    let email = mcp
+    let known = mcp
         .with_call_timeout(ACCOUNT_LOOKUP_TIMEOUT)
         .get_account()
         .await
-        .ok()
-        .and_then(|account| account.email);
-    match email {
-        Some(email) => format!("{account} ({email})"),
-        None => account.to_string(),
+        .unwrap_or_default();
+    match (known.email, known.plan) {
+        (Some(email), _) => format!("{account} ({email})"),
+        (None, Some(plan)) => format!("{account} (no email, plan {plan})"),
+        (None, None) => account.to_string(),
     }
 }
 
@@ -1210,6 +1210,17 @@ mod tests {
         ] {
             assert!(error.message.contains(part), "{part}: {}", error.message);
         }
+
+        // An account without an email is told by what is known of it.
+        let no_email = json!({"structuredContent": {"tier": "free"}});
+        let error = error_envelope(&task_not_found_error(no_email).await).error;
+        assert!(
+            error
+                .message
+                .contains("the signed-in Meshy account (no email, plan free) can"),
+            "{}",
+            error.message
+        );
 
         // The account cannot be read: the error is still about the task.
         let refused = json!({"isError": true, "content": [{"type": "text", "text": "no"}]});

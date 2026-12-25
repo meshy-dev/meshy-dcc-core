@@ -37,9 +37,9 @@ pub struct DownloadModelResult {
 ///
 /// The custom [`fmt::Debug`] implementation redacts the email, so it never
 /// reaches a log.
-#[derive(Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize)]
 pub struct MeshyAccount {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// `None`, and `null` in JSON, when Meshy gives no email.
     pub email: Option<String>,
     /// The account's plan, such as `free`, `pro` or `studio`.
     #[serde(skip_serializing_if = "Option::is_none")]

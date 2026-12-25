@@ -252,8 +252,10 @@ on its next start, or at once with `meshy-dcc gateway restart`.
    meshy-dcc auth status             # account, plan, region, expiry and source (never prints tokens)
    ```
 
-   `account` in the status is the account imports by task ID use. When Meshy cannot be
-   asked, `account_error` says why and the rest of the status still holds.
+   `account` in the status is the account imports by task ID use; its `email` is `null`
+   when Meshy gives none. The command asks Meshy over the network and renews an expiring
+   sign-in first. When that fails, `account_error` says why and the rest of the status
+   still holds.
 
 2. List assets on the user's Meshy account, or use a task ID that Meshy's hosted tools or
    the `meshy` CLI returned:

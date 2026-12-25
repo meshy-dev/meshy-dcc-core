@@ -2,7 +2,7 @@
 //! against a stand-in for Meshy's Hosted MCP on loopback. Every run gets its
 //! own HOME and data dir and a made-up credential.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::mpsc;
 
@@ -20,6 +20,25 @@ type Answer = fn(&str) -> Response;
 /// Serve `answer` for every tool call until the test process ends, and return
 /// the MCP URL.
 fn hosted_mcp(answer: Answer) -> String {
+    let app = Router::new().route(
+        "/mcp",
+        post(move |Json(body): Json<Value>| async move {
+            answer(body["params"]["name"].as_str().unwrap())
+        }),
+    );
+    format!("{}/mcp", serve(app))
+}
+
+/// Serve `answer` for every renewal of a sign-in, and return the issuer.
+fn issuer(answer: fn() -> Response) -> String {
+    serve(Router::new().route(
+        "/openapi/oauth/token",
+        post(move || async move { answer() }),
+    ))
+}
+
+/// Serve `app` until the test process ends, and return its URL.
+fn serve(app: Router) -> String {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_current_thread()
@@ -27,18 +46,12 @@ fn hosted_mcp(answer: Answer) -> String {
             .build()
             .unwrap()
             .block_on(async move {
-                let app = Router::new().route(
-                    "/mcp",
-                    post(move |Json(body): Json<Value>| async move {
-                        answer(body["params"]["name"].as_str().unwrap())
-                    }),
-                );
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 sender.send(listener.local_addr().unwrap()).unwrap();
                 axum::serve(listener, app).await.unwrap();
             });
     });
-    format!("http://{}/mcp", receiver.recv().unwrap())
+    format!("http://{}", receiver.recv().unwrap())
 }
 
 fn result(result: Value) -> Response {
@@ -83,19 +96,45 @@ fn cli(home: &Path, mcp_url: &str, api_key: Option<&str>, args: &[&str]) -> Outp
 
 /// A sign-in stored under `home` that expires far in the future.
 fn sign_in(home: &Path, mcp_url: &str) {
+    store_sign_in(
+        home,
+        json!({
+            "region": "global",
+            "issuer": "http://127.0.0.1:9",
+            "mcp_resource": mcp_url,
+            "client_id": "meshy-dcc",
+            "access_token": "token",
+            "expires_at": 4_000_000_000_u64,
+            "updated_at": 0,
+        }),
+    );
+}
+
+/// A sign-in stored under `home` whose access token has expired and that
+/// `issuer` can renew. Returns the file it is stored in.
+fn expired_sign_in(home: &Path, mcp_url: &str, issuer: &str) -> PathBuf {
+    store_sign_in(
+        home,
+        json!({
+            "region": "global",
+            "issuer": issuer,
+            "mcp_resource": mcp_url,
+            "client_id": "meshy-dcc",
+            "access_token": "expired",
+            "refresh_token": "refresh",
+            "expires_at": 1_000,
+            "generation": 1,
+            "updated_at": 0,
+        }),
+    )
+}
+
+fn store_sign_in(home: &Path, credentials: Value) -> PathBuf {
     let store = meshy_dcc_cloud::TokenStore::new(home.join("data"));
-    let credentials = json!({
-        "region": "global",
-        "issuer": "http://127.0.0.1:9",
-        "mcp_resource": mcp_url,
-        "client_id": "meshy-dcc",
-        "access_token": "token",
-        "expires_at": 4_000_000_000_u64,
-        "updated_at": 0,
-    });
     store
         .save(&serde_json::from_value(credentials).unwrap())
         .unwrap();
+    store.auth_path()
 }
 
 fn status(output: &Output) -> Value {
@@ -140,6 +179,74 @@ fn auth_status_names_the_account_and_its_plan() {
     assert_eq!(key["source"], "env_api_key");
     assert_eq!(key["account"]["email"], EMAIL);
     assert!(!key.to_string().contains("msy_dummy"));
+}
+
+#[test]
+fn auth_status_says_when_the_account_has_no_email() {
+    let home = tempfile::tempdir().unwrap();
+    let mcp_url = hosted_mcp(|_| result(json!({"structuredContent": {"tier": "free"}})));
+    let output = cli(
+        home.path(),
+        &mcp_url,
+        Some("msy_dummy"),
+        &["auth", "status"],
+    );
+    assert_eq!(
+        status(&output)["account"],
+        json!({"email": null, "plan": "free"})
+    );
+}
+
+#[test]
+fn auth_status_renews_an_expired_sign_in() {
+    let home = tempfile::tempdir().unwrap();
+    let mcp_url = hosted_mcp(account);
+    let issuer = issuer(|| {
+        Json(json!({"access_token": "renewed", "token_type": "Bearer", "expires_in": 3600}))
+            .into_response()
+    });
+    expired_sign_in(home.path(), &mcp_url, &issuer);
+    let renewed = status(&cli(home.path(), &mcp_url, None, &["auth", "status"]));
+    assert_eq!(renewed["signed_in"], true);
+    assert_eq!(renewed["expired"], false, "{renewed}");
+    assert!(renewed["expires_at"].as_u64().unwrap() > 1_000, "{renewed}");
+    assert_eq!(renewed["account"]["email"], EMAIL);
+}
+
+/// A failure recorded with the sign-in makes the web page ask for a new one,
+/// so looking at the status while Meshy cannot be reached records none.
+#[test]
+fn auth_status_leaves_a_sign_in_it_cannot_renew_as_it_was() {
+    let home = tempfile::tempdir().unwrap();
+    let mcp_url = hosted_mcp(account);
+    // Nothing listens there.
+    let auth_file = expired_sign_in(home.path(), &mcp_url, "http://127.0.0.1:9");
+    let before = std::fs::read(&auth_file).unwrap();
+    let offline = status(&cli(home.path(), &mcp_url, None, &["auth", "status"]));
+    assert_eq!(offline["signed_in"], true);
+    assert_eq!(offline["expired"], true);
+    assert_eq!(offline.get("account"), None);
+    assert_eq!(offline["account_error"]["code"], "MESHY_UNAVAILABLE");
+    assert_eq!(std::fs::read(&auth_file).unwrap(), before);
+}
+
+#[test]
+fn auth_status_says_when_meshy_no_longer_accepts_the_sign_in() {
+    let home = tempfile::tempdir().unwrap();
+    let mcp_url = hosted_mcp(account);
+    let issuer = issuer(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_grant"})),
+        )
+            .into_response()
+    });
+    expired_sign_in(home.path(), &mcp_url, &issuer);
+    let refused = status(&cli(home.path(), &mcp_url, None, &["auth", "status"]));
+    assert_eq!(refused["signed_in"], false);
+    assert_eq!(refused["reauth_required"], true);
+    assert_eq!(refused.get("account"), None);
+    assert_eq!(refused["account_error"]["code"], "NOT_SIGNED_IN");
 }
 
 /// The rest of the status is on this computer, so it is shown without Meshy.

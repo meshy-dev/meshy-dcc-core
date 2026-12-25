@@ -560,6 +560,7 @@ pub struct AuthManager {
     client_id: String,
     metadata_override: Option<OAuthMetadata>,
     allow_env_api_key: bool,
+    record_failed_refresh: bool,
     auth_timeout: Duration,
 }
 
@@ -581,6 +582,7 @@ impl AuthManager {
             client_id: OAUTH_CLIENT_ID.to_string(),
             metadata_override: None,
             allow_env_api_key: true,
+            record_failed_refresh: true,
             auth_timeout: DEFAULT_AUTH_TIMEOUT,
         })
     }
@@ -610,6 +612,16 @@ impl AuthManager {
         } else {
             self
         }
+    }
+
+    /// Do not mark the stored sign-in when renewing it fails: for a caller
+    /// that only looks at the account, whose failure must not make the status
+    /// views ask for a new sign-in. A refusal of the refresh token is still
+    /// stored, as it is final.
+    #[must_use]
+    pub fn without_recording_failed_refresh(mut self) -> Self {
+        self.record_failed_refresh = false;
+        self
     }
 
     #[must_use]
@@ -968,7 +980,9 @@ impl AuthManager {
                 return Err(CloudError::ReauthRequired);
             }
             Err(err) => {
-                self.record_refresh_failure(&current, &refresh_token, &lock);
+                if self.record_failed_refresh {
+                    self.record_refresh_failure(&current, &refresh_token, &lock);
+                }
                 return Err(err);
             }
         };
@@ -2353,6 +2367,28 @@ mod tests {
         let raw = std::fs::read_to_string(store.auth_path()).unwrap();
         assert!(!raw.contains("refresh_failed_at"), "{raw}");
 
+        server.abort();
+    }
+
+    /// A caller that only looks at the account leaves the file as it was, so
+    /// the status views do not ask for a new sign-in because of it.
+    #[tokio::test]
+    async fn a_failed_refresh_can_go_unrecorded() {
+        let (issuer, server) = token_endpoint_answering(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "message": "try again later" }),
+        )
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(temp.path());
+        store.save(&expiring_credentials(&issuer)).unwrap();
+        let before = std::fs::read(store.auth_path()).unwrap();
+        manager_for(&store, &issuer)
+            .without_recording_failed_refresh()
+            .refresh_single_flight(1, None)
+            .await
+            .unwrap_err();
+        assert_eq!(std::fs::read(store.auth_path()).unwrap(), before);
         server.abort();
     }
 

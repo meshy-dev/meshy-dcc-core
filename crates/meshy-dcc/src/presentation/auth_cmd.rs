@@ -163,7 +163,8 @@ fn stored_region(store: &TokenStore) -> Region {
 
 /// The sign-in stored on this computer, with the account Meshy says it is:
 /// `account` (`email`, `plan`), or `account_error` when Meshy could not be
-/// asked. The command succeeds either way.
+/// asked. The command succeeds either way, and a sign-in that could not be
+/// renewed now stays as it was.
 #[cfg(feature = "meshy-cloud")]
 async fn auth_status(auth: AuthManager) -> anyhow::Result<Value> {
     let store = auth.store().clone();
@@ -171,7 +172,7 @@ async fn auth_status(auth: AuthManager) -> anyhow::Result<Value> {
     if !before.signed_in {
         return Ok(serde_json::to_value(before)?);
     }
-    let account = HostedMcpClient::new(Arc::new(auth))
+    let account = HostedMcpClient::new(Arc::new(auth.without_recording_failed_refresh()))
         .for_session(before.session.clone())
         .with_call_timeout(ACCOUNT_LOOKUP_TIMEOUT)
         .get_account()
