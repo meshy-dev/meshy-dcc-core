@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import io
 import os
 from pathlib import Path
 import struct
@@ -55,7 +57,8 @@ def setting(name, kind, value):
     return node(b"P", name, kind, b"", b"", value)
 
 
-def encode(version, roots):
+def encode(version, roots, version_at=0):
+    """Write a file whose footer has its version ``version_at`` bytes past a multiple of 16."""
     header = struct.Struct("<QQQB" if version >= 7500 else "<IIIB")
     out = bytearray(MAGIC + struct.pack("<I", version))
 
@@ -73,8 +76,8 @@ def encode(version, roots):
 
     for item in roots:
         emit(item)
-    out.extend(bytes(header.size) + FOOTER_ID + bytes(4))
-    out.extend(bytes(16 - len(out) % 16) + struct.pack("<I", version) + bytes(120) + FOOTER_END)
+    out.extend(bytes(header.size) + FOOTER_ID + bytes(4 - version_at))
+    out.extend(bytes(16 - len(out) % 16 + version_at) + struct.pack("<I", version) + bytes(120) + FOOTER_END)
     return bytes(out)
 
 
@@ -118,7 +121,9 @@ def object_ids(roots, name):
 
 
 # One stack is 100, 200, ...; its layer, curve node and curve follow.
-def rig(names, version=7400, takes=(), extra_objects=(), extra_links=(), header=()):
+def rig(
+    names, version=7400, takes=(), extra_objects=(), extra_links=(), header=(), revision=1003, timed=True, version_at=0
+):
     objects = [
         node(b"Geometry", 1, b"mesh\x00\x01Geometry", b"Mesh", children=[node(b"Vertices", floats([1.0, 2.0]))]),
         node(b"Model", 2, b"hip\x00\x01Model", b"LimbNode"),
@@ -133,6 +138,7 @@ def rig(names, version=7400, takes=(), extra_objects=(), extra_links=(), header=
             setting(b"ReferenceStart", b"KTime", index * SECOND),
             setting(b"ReferenceStop", b"KTime", (index + 3) * SECOND),
         ]
+        times = times if timed else []
         objects += [
             node(
                 b"AnimationStack", stack, name + b"\x00\x01AnimStack", children=[node(b"Properties70", children=times)]
@@ -150,7 +156,7 @@ def rig(names, version=7400, takes=(), extra_objects=(), extra_links=(), header=
         ]
     count = len(names)
     return encode(version, [
-        node(b"FBXHeaderExtension", children=[node(b"FBXHeaderVersion", int32(1003)), *header]),
+        node(b"FBXHeaderExtension", children=[node(b"FBXHeaderVersion", int32(revision)), *header]),
         node(b"GlobalSettings", children=[node(b"Properties70", children=[
             setting(b"TimeSpanStart", b"KTime", 0),
             setting(b"TimeSpanStop", b"KTime", 9 * SECOND),
@@ -168,7 +174,7 @@ def rig(names, version=7400, takes=(), extra_objects=(), extra_links=(), header=
         node(b"Objects", children=[*objects, *extra_objects]),
         node(b"Connections", children=[*links, *extra_links]),
         node(b"Takes", children=[node(b"Current", names[0] if takes else b""), *takes]),
-    ])  # fmt: skip
+    ], version_at)  # fmt: skip
 
 
 @pytest.fixture
@@ -204,12 +210,30 @@ class TestListTakes:
         assert list_takes(model(rig([]))) == []
 
     @pytest.mark.parametrize(
-        ("version", "definition", "stop"),
-        [(7700, 127, 2.0), (7700, 0, 2 * SECOND / 141120000), (8000, None, 2 * SECOND / 141120000)],
+        ("version", "revision", "definition", "ticks"),
+        [
+            (7700, 1004, 127, SECOND),
+            (7700, 1004, 0, 141120000),
+            # Headers before 1004 do not have the definition.
+            (7700, 1003, 0, SECOND),
+            (8000, 1004, None, 141120000),
+        ],
     )
-    def test_newer_files_count_time_in_other_units(self, model, version, definition, stop):
+    def test_newer_files_may_count_time_in_other_units(self, model, version, revision, definition, ticks):
         flags = [] if definition is None else [node(b"OtherFlags", children=[node(b"TCDefinition", int32(definition))])]
-        assert list_takes(model(rig([b"Walk"], version, header=flags)))[0].stop == stop
+        takes = list_takes(model(rig([b"Walk"], version, header=flags, revision=revision)))
+        assert takes[0].stop == 2 * SECOND / ticks
+
+    def test_times_given_only_in_the_takes_section_are_read(self, model, tmp_path):
+        times = [
+            node(b"LocalTime", SECOND, 3 * SECOND),
+            node(b"ReferenceTime", 0, 4 * SECOND),
+        ]
+        path = model(rig([b"Walk", b"Run"], takes=[node(b"Take", b"Run", children=times)], timed=False))
+        assert [(t.start, t.stop) for t in list_takes(path)] == [(0.0, 0.0), (1.0, 3.0)]
+        write_takes_patched(path, tmp_path / "out.fbx")
+        run = section(decode((tmp_path / "out.fbx").read_bytes())[0], b"Takes")[3][2]
+        assert [child[2] for child in run[3][1:]] == [prop(SECOND) + prop(3 * SECOND), prop(0) + prop(4 * SECOND)]
 
     @pytest.mark.parametrize("data", [b"", b"; FBX 7.4.0 project file\nObjects: {\n}\n", b"glTF\x02\x00\x00\x00"])
     def test_a_file_that_is_not_binary_fbx_is_none(self, model, data):
@@ -438,6 +462,22 @@ class TestWriteTakesPatched:
         assert data[-144:] == path.read_bytes()[-144:]
         assert len(data) % 16 == len(path.read_bytes()) % 16
 
+    @VERSIONS
+    @pytest.mark.parametrize("version_at", [0, 4])
+    @pytest.mark.parametrize("name", [b"Walk" + b"k" * extra for extra in range(0, 16, 5)])
+    def test_the_footer_keeps_its_layout(self, model, tmp_path, version, version_at, name):
+        path = model(rig([name], version, version_at=version_at))
+        write_takes_patched(path, tmp_path / "out.fbx")
+        with split_takes(path) as copies:
+            written = [copy for _, copy in _reading(copies)] + [(tmp_path / "out.fbx").read_bytes()]
+        for data in written:
+            footer = decode(data)[1]
+            assert footer.startswith(FOOTER_ID) and footer.endswith(
+                struct.pack("<I", version) + bytes(120) + FOOTER_END
+            )
+            assert (len(data) - 140) % 16 == version_at
+            assert 5 <= len(footer) - 16 - 140 <= 20
+
     def test_an_existing_file_is_not_overwritten(self, model):
         path = model(rig([b"Walk"]))
         before = path.read_bytes()
@@ -445,14 +485,20 @@ class TestWriteTakesPatched:
             write_takes_patched(path, path)
         assert path.read_bytes() == before
 
-    def test_a_failed_copy_leaves_no_file(self, model, tmp_path, monkeypatch):
+    def test_a_disk_full_at_the_last_bytes_leaves_no_file(self, model, tmp_path, monkeypatch):
         path = model(rig([b"Walk"]))
 
-        def fail(self):
-            raise FbxParseError("too_large")
+        class FullDisk(io.FileIO):
+            def write(self, data):
+                if bytes(data).endswith(FOOTER_END):
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                return super().write(data)
 
-        monkeypatch.setattr(fbx_takes._Copy, "with_all_takes", fail)
-        with pytest.raises(FbxParseError):
+        def open_file(name, mode):
+            return io.BufferedRandom(FullDisk(name, "x+")) if "x" in mode else open(name, mode)  # noqa: PTH123
+
+        monkeypatch.setattr(fbx_takes, "open", open_file, raising=False)
+        with pytest.raises(OSError, match="No space left"):
             write_takes_patched(path, tmp_path / "out.fbx")
         assert file_names(tmp_path) == ["model.fbx"]
 

@@ -161,13 +161,14 @@ def write_takes_patched(path: str | os.PathLike[str], output: str | os.PathLike[
     """
     with _open(path) as source:
         # Not over an existing file, which could be ``path`` itself.
-        with open(output, "x+b") as out:  # noqa: PTH123 - Path.open adds nothing here
-            try:
+        out = open(output, "x+b")  # noqa: PTH123, SIM115 - closed below
+        try:
+            # Closing writes the last bytes, which can fail too.
+            with out:
                 _Copy(source, out).with_all_takes()
-            except BaseException:
-                out.close()
-                _remove(os.fspath(output))
-                raise
+        except BaseException:
+            _remove(os.fspath(output))
+            raise
         return source.takes
 
 
@@ -249,6 +250,12 @@ class _Source:
         #: Where the footer starts.
         self.footer = offset + self.header.size
 
+        #: The times of the takes in ``Takes``, by take name and field.
+        self._listed: dict[bytes, dict[bytes, tuple[int, int]]] = {}
+        for takes in self._roots(b"Takes"):
+            for node in self.children(takes):
+                if node.name == b"Take":
+                    self._listed[self._name(node, 0)] = self._take_times(node)
         self.stacks: list[_Stack] = []
         #: The kind of each animation object, by ID.
         self.kinds: dict[int, bytes] = {}
@@ -386,9 +393,7 @@ class _Source:
         return ids[0], ids[1]
 
     def _stack(self, node: _Node) -> _Stack:
-        values = self.values(node)
-        if len(values) < 2 or not isinstance(values[1], bytes):
-            raise FbxParseError("malformed", node.start)
+        name = self._name(node, 1).split(b"\x00\x01")[0]
         times: dict[Any, int] = {}
         for block in self.children(node):
             if block.name == b"Properties70":
@@ -396,17 +401,42 @@ class _Source:
                     found = self.values(prop)
                     if len(found) == 5 and isinstance(found[4], int):
                         times[found[0]] = found[4]
-        local = (times.get(b"LocalStart", 0), times.get(b"LocalStop", 0))
-        reference = (times.get(b"ReferenceStart", local[0]), times.get(b"ReferenceStop", local[1]))
-        return _Stack(values[0], values[1].split(b"\x00\x01")[0], local, reference)
+        # Some files give the times only in ``Takes``.
+        listed = self._listed.get(name, {})
+        start, stop = listed.get(b"LocalTime", (0, 0))
+        local = (times.get(b"LocalStart", start), times.get(b"LocalStop", stop))
+        start, stop = listed.get(b"ReferenceTime", local)
+        reference = (times.get(b"ReferenceStart", start), times.get(b"ReferenceStop", stop))
+        return _Stack(self.object_id(node), name, local, reference)
+
+    def _name(self, node: _Node, index: int) -> bytes:
+        values = self.values(node)
+        if len(values) <= index or not isinstance(values[index], bytes):
+            raise FbxParseError("malformed", node.start)
+        return values[index]
+
+    def _take_times(self, take: _Node) -> dict[bytes, tuple[int, int]]:
+        times = {}
+        for node in self.children(take):
+            if node.name in (b"LocalTime", b"ReferenceTime"):
+                values = self.values(node)
+                if len(values) == 2 and all(isinstance(value, int) for value in values):
+                    times[node.name] = (values[0], values[1])
+        return times
 
     def _ticks_per_second(self) -> int:
+        revision, definition = 0, None
         for extension in self._roots(b"FBXHeaderExtension"):
-            for flags in self.children(extension):
-                if flags.name == b"OtherFlags":
-                    for flag in self.children(flags):
+            for node in self.children(extension):
+                if node.name == b"FBXHeaderVersion":
+                    revision = (self.values(node) or [0])[0]
+                elif node.name == b"OtherFlags":
+                    for flag in self.children(node):
                         if flag.name == b"TCDefinition":
-                            return _TICKS_V7 if self.values(flag) == [127] else _TICKS_V8
+                            definition = self.values(flag)
+        # Headers before revision 1004 do not have the definition.
+        if definition is not None and isinstance(revision, int) and revision >= 1004:
+            return _TICKS_V7 if definition == [127] else _TICKS_V8
         return _TICKS_V8 if self.version >= 8000 else _TICKS_V7
 
     def chunks(self, start: int, end: int) -> Iterator[bytes]:
@@ -548,16 +578,21 @@ class _Copy:
         self._raw(0, len(_MAGIC) + 4)
 
     def _finish(self) -> None:
-        """End the node list, then write the footer, which is padded to 16 bytes."""
+        """End the node list, then write the footer.
+
+        Zeros in it place the version where a multiple of 16 bytes (Blender) or
+        4 bytes more (Autodesk) come before it, so their number changes with
+        the length of the nodes.
+        """
         source, out = self._source, self._out
         out.write(bytes(source.header.size))
-        length = source.size - source.footer
+        # The version, 120 zeros and the end mark.
         tail = 4 + 120 + len(_FOOTER_END)
-        if 20 + 1 + tail <= length <= 20 + 16 + tail:
+        if 16 + 5 + tail <= source.size - source.footer <= 16 + 20 + tail:
             footer = b"".join(source.chunks(source.footer, source.size))
             if footer.endswith(_FOOTER_END):
-                out.write(footer[:20])
-                out.write(bytes(16 - out.tell() % 16))
+                out.write(footer[:16])
+                out.write(bytes(5 + (source.size - tail - out.tell() - 5) % 16))
                 out.write(footer[-tail:])
                 return
         self._raw(source.footer, source.size)
