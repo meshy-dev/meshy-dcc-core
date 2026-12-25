@@ -52,6 +52,9 @@ one version line.
 - Imports from the Meshy website use the same connector catalog as the
   management page, so a connector that no longer needs a project folder is
   recognized without updating Meshy DCC.
+- The Roblox Studio and ZBrush connectors now install once per computer, with
+  no project folder. This needs Meshy DCC Core 0.4.2; existing project
+  installs are kept.
 
 ### Fixed
 
