@@ -19,12 +19,19 @@ one version line.
 
 ### Changed
 
+- Sending a model to an app that is not running asks for your Meshy account
+  first when none is connected or it has to be connected again. The app
+  starts by itself once you have connected, and stays closed if you cancel.
 - When telemetry is turned off only in the current terminal, a gateway started
   there runs without the background service on macOS and Linux. The command now
   says so, and how to turn telemetry off for good and keep the service.
 
 ### Fixed
 
+- Sending a model no longer opens a second, empty copy of an app that was
+  already open when its connector was installed. The website and the Meshy
+  Library ask you to save and restart the app instead, and an app that is
+  still loading is waited for.
 - On Linux, `meshy-dcc update apply` runs the new version right away and restarts
   the gateway onto it. Updates are staged in `~/.local/share/meshy-dcc`, and
   Meshy DCC works on systems without a `kill` program.

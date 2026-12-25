@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub use meshy_dcc_cloud::import_params::ConflictPolicy;
+pub use meshy_dcc_lifecycle::application::instance_launch::{
+    HostProcess, HostProcesses, HostRunState,
+};
 
 /// Version of the import routes' request and response shapes.
 pub const IMPORT_PROTOCOL_VERSION: u32 = 2;
@@ -110,7 +114,7 @@ pub struct ImportTarget {
 }
 
 /// Summary of an installed DCC adapter (strictly free of local filesystem paths).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstalledDccInfo {
     pub dcc_type: String,
     pub display_name: String,
@@ -119,6 +123,13 @@ pub struct InstalledDccInfo {
     pub per_project: bool,
     pub can_auto_launch: bool,
     pub installed: bool,
+    /// When the connector was installed. Never serialized.
+    #[serde(skip)]
+    pub installed_at: Option<SystemTime>,
+    /// Whether the host is open, looked up only for a host that can be
+    /// started and has no instance. Never serialized.
+    #[serde(skip)]
+    pub run_state: HostRunState,
 }
 
 /// The command that installs or upgrades one connector on this system.

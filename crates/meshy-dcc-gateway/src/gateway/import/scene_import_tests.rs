@@ -28,6 +28,12 @@ use super::{
 };
 use crate::gateway::state::GatewayState;
 
+#[path = "launch_account_tests.rs"]
+mod launch_account_tests;
+#[cfg(unix)]
+#[path = "running_host_tests.rs"]
+mod running_host_tests;
+
 const PREFIX: &str = "/imports";
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
@@ -1098,6 +1104,7 @@ async fn sync_errors_say_whether_retrying_can_help() {
             per_project: false,
             can_auto_launch: true,
             installed: true,
+            ..InstalledDccInfo::default()
         },
         InstalledDccInfo {
             dcc_type: "unity".into(),
@@ -1106,6 +1113,7 @@ async fn sync_errors_say_whether_retrying_can_help() {
             per_project: true,
             can_auto_launch: false,
             installed: true,
+            ..InstalledDccInfo::default()
         },
     ]));
     let service = ImportService::new(Arc::new(host), fetcher(&cdn, staging.path()));
@@ -2230,12 +2238,21 @@ struct LaunchHost {
     register_after: Mutex<Duration>,
     launches: AtomicUsize,
     report_id: bool,
+    /// An instance that gets ready right after the starting ones were read.
+    ready_next: Mutex<Option<ServiceEntry>>,
 }
 
 #[async_trait::async_trait]
 impl ImportHost for LaunchHost {
     async fn live_instances(&self) -> Vec<ServiceEntry> {
         self.gateway.live_instances().await
+    }
+    async fn booting_instances(&self) -> Vec<ServiceEntry> {
+        let booting = self.gateway.booting_instances().await;
+        if let Some(entry) = self.ready_next.lock().take() {
+            self.gs.registry.register(entry).unwrap();
+        }
+        booting
     }
     fn instance_status(&self, entry: &ServiceEntry) -> String {
         self.gateway.instance_status(entry)
@@ -2254,6 +2271,7 @@ impl ImportHost for LaunchHost {
             per_project: false,
             can_auto_launch: true,
             installed: true,
+            ..InstalledDccInfo::default()
         }]
     }
     async fn launch_host(&self, dcc_type: &str) -> Result<Option<String>, HostError> {
@@ -2344,6 +2362,7 @@ async fn launch_setup_for(
         register_after: Mutex::new(Duration::from_millis(600)),
         launches: AtomicUsize::new(0),
         report_id,
+        ready_next: Mutex::default(),
     });
     let service = ImportService::new(host.clone(), fetcher(&cdn, staging.path()));
     let app = routes(&service);
@@ -2706,6 +2725,7 @@ impl ImportHost for PlanLaunchHost {
             per_project: false,
             can_auto_launch: true,
             installed: true,
+            ..InstalledDccInfo::default()
         }]
     }
     async fn launch_host(&self, dcc_type: &str) -> Result<Option<String>, HostError> {

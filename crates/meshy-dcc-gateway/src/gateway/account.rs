@@ -21,7 +21,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 
 use meshy_dcc_cloud::link::{LINK_TTL, LinkOutcome, LinkParams, LinkSession};
-use meshy_dcc_cloud::redeem::{MeshyTicketRedeemer, RedeemFuture, TicketRedeemer};
+use meshy_dcc_cloud::redeem::{MeshyTicketRedeemer, RedeemFuture, SignInCheck, TicketRedeemer};
 use meshy_dcc_cloud::token_store::now_unix_secs;
 use meshy_dcc_cloud::{
     AuthManager, CloudError, CloudProfile, RedeemUrl, SignIn, StoredAuth, TokenStore,
@@ -405,6 +405,11 @@ impl GatewayAccount {
 impl TicketRedeemer for GatewayAccount {
     fn sign_in(&self) -> SignIn {
         self.token_store().sign_in()
+    }
+
+    fn check_sign_in(&self) -> SignInCheck<'_> {
+        let store = self.token_store();
+        Box::pin(async move { MeshyTicketRedeemer::new(store).check_sign_in().await })
     }
 
     fn redeem<'a>(&'a self, ticket: &'a str, formats: &'a [String]) -> RedeemFuture<'a> {
