@@ -25,7 +25,7 @@ const fn failure(code: &'static str, reason: &'static str) -> CloudFailure {
 }
 
 const NOT_SIGNED_IN: CloudFailure = failure("NOT_SIGNED_IN", "not_signed_in");
-const ACCESS_DENIED: CloudFailure = failure("ACCESS_DENIED", "missing_permission");
+const MISSING_PERMISSION: CloudFailure = failure("ACCESS_DENIED", "missing_permission");
 const TASK_NOT_FOUND: CloudFailure = failure("TASK_NOT_FOUND", "task_not_found");
 const PLAN_OR_CREDITS: CloudFailure = failure("PLAN_OR_CREDITS", "plan_or_credits");
 const RATE_LIMITED: CloudFailure = CloudFailure {
@@ -67,10 +67,15 @@ fn classify(error: &CloudError) -> Option<CloudFailure> {
         CloudError::OAuthProtocol { error, .. } if error == "invalid_grant" => {
             failure("NOT_SIGNED_IN", "reauth_required")
         }
-        CloudError::HttpStatus { status, .. } => match status {
+        CloudError::HttpStatus {
+            status, message, ..
+        } => match status {
             401 => NOT_SIGNED_IN,
             402 => PLAN_OR_CREDITS,
-            403 => ACCESS_DENIED,
+            403 if message.contains("insufficient_scope") => MISSING_PERMISSION,
+            // An API key can also be refused for where it is used from or for
+            // its type; the message says which.
+            403 => failure("ACCESS_DENIED", "access_denied"),
             429 => RATE_LIMITED,
             503 => MESHY_UNAVAILABLE,
             // Meshy may have done part of the call.
@@ -97,7 +102,7 @@ fn classify_tool_error(error: &CloudError, message: &str) -> Option<CloudFailure
     Some(if error.is_task_not_found() {
         TASK_NOT_FOUND
     } else if starts(&["scope_not_granted"]) {
-        ACCESS_DENIED
+        MISSING_PERMISSION
     } else if message.contains("account is banned") {
         failure("ACCESS_DENIED", "account_blocked")
     } else if starts(&[
@@ -123,10 +128,14 @@ mod tests {
     use crate::presentation::output::error_envelope;
 
     fn status(status: u16) -> CloudError {
+        status_saying(status, "answer")
+    }
+
+    fn status_saying(status: u16, message: &str) -> CloudError {
         CloudError::HttpStatus {
             endpoint: "https://mcp.meshy.ai/mcp".to_string(),
             status,
-            message: "answer".to_string(),
+            message: message.to_string(),
             retry_after: None,
         }
     }
@@ -170,7 +179,19 @@ mod tests {
             ),
             (status(401), "NOT_SIGNED_IN", "not_signed_in", false),
             (status(402), "PLAN_OR_CREDITS", "plan_or_credits", false),
-            (status(403), "ACCESS_DENIED", "missing_permission", false),
+            (status(403), "ACCESS_DENIED", "access_denied", false),
+            (
+                status_saying(403, r#"{"error":"ip_not_authorized"}"#),
+                "ACCESS_DENIED",
+                "access_denied",
+                false,
+            ),
+            (
+                status_saying(403, r#"{"error":"insufficient_scope"}"#),
+                "ACCESS_DENIED",
+                "missing_permission",
+                false,
+            ),
             (status(429), "RATE_LIMITED", "rate_limited", true),
             (status(503), "MESHY_UNAVAILABLE", "cloud_unavailable", true),
             (status(504), "MESHY_UNAVAILABLE", "cloud_unavailable", false),
@@ -203,6 +224,18 @@ mod tests {
                 "PLAN_OR_CREDITS",
                 "plan_or_credits",
                 false,
+            ),
+            (
+                tool("Not enough Meshy credits for this generation."),
+                "PLAN_OR_CREDITS",
+                "plan_or_credits",
+                false,
+            ),
+            (
+                tool("Too many requests. Try again in a moment."),
+                "RATE_LIMITED",
+                "rate_limited",
+                true,
             ),
             (
                 tool("Another download is in progress, please retry"),
@@ -277,6 +310,28 @@ mod tests {
         assert_eq!(envelope.code, "MESHY_UNAVAILABLE");
         assert_eq!(envelope.exit_code, 1);
         assert!(envelope.retryable);
+        assert_eq!(envelope.details.unwrap()["reason"], "cloud_unreachable");
+    }
+
+    /// Meshy may have got the request, so it is not one to repeat blindly.
+    #[tokio::test]
+    async fn a_request_without_an_answer_is_not_retryable() {
+        // Accepts connections and never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let timed_out = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_millis(200))
+            .build()
+            .unwrap()
+            .get(format!("http://{}/mcp", listener.local_addr().unwrap()))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(timed_out.is_timeout(), "{timed_out:?}");
+        let envelope = error_envelope(&CloudError::Http(timed_out).into()).error;
+        assert_eq!(envelope.code, "MESHY_UNAVAILABLE");
+        assert_eq!(envelope.exit_code, 1);
+        assert!(!envelope.retryable);
         assert_eq!(envelope.details.unwrap()["reason"], "cloud_unreachable");
     }
 }

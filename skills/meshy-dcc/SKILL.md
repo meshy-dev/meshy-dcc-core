@@ -63,10 +63,11 @@ when it is not running (it says so on stderr). `start-instance`, `stop-instance`
   to change).
 - Failed calls to Meshy's cloud (`auth`, `assets list`, `import --task-id`) also exit 1,
   with these codes for what you can act on: `NOT_SIGNED_IN` (sign in with
-  `meshy-dcc auth login`), `ACCESS_DENIED` (the API key or account lacks a permission),
-  `TASK_NOT_FOUND` (see [Meshy models](#meshy-models)), `PLAN_OR_CREDITS` (the plan, its
-  download limit or the credits do not cover it: tell the user), `RATE_LIMITED` (wait,
-  then try again) and `MESHY_UNAVAILABLE` (Meshy cannot be reached or has a problem).
+  `meshy-dcc auth login`), `ACCESS_DENIED` (Meshy refused this API key or account: read
+  the message), `TASK_NOT_FOUND` (see [Meshy models](#meshy-models)), `PLAN_OR_CREDITS`
+  (the plan, its download limit or the credits do not cover it: tell the user),
+  `RATE_LIMITED` (wait, then try again) and `MESHY_UNAVAILABLE` (Meshy cannot be reached
+  or has a problem).
 - A `next_action.command` in a result is complete; run it as it is.
 - If `meshy-dcc` is not on PATH, or the gateway cannot start, stop and tell the user.
 
