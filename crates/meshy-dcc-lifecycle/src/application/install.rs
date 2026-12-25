@@ -30,7 +30,7 @@ mod policy;
 pub mod receipt;
 mod report;
 
-pub use discovery::{DccAdapterSummary, DccTypeSummary, DccTypesCatalog};
+pub use discovery::{DccAdapterSummary, DccTypeSummary, DccTypesCatalog, UnavailableKind};
 use pip::{pip_install_args, pip_show_args, pip_uninstall_args};
 use policy::{AutoInstallPolicy, ask_consent, render_install_policy_prompt};
 pub use report::{

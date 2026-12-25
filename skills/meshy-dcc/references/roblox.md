@@ -2,11 +2,29 @@
 
 Adapter `meshy-dcc-roblox`, for Roblox Studio on macOS and Windows.
 
-- The adapter is a Studio plugin plus a sidecar. `meshy-dcc install --dcc-type roblox
-  --project <dir>` needs a directory holding exactly one place file (`.rbxl` or
-  `.rbxlx`); it also writes the plugin into Studio's local plugins folder.
-- `start-instance` opens that place in Studio. Each instance is one place; the instance
-  only talks to the Studio window of its own place, never to another one.
+- The adapter is a Studio plugin plus a sidecar. Install writes the plugin into Studio's
+  local plugins folder; the user restarts an open Studio and allows local connections if
+  asked. Each instance is one place.
+- From Meshy DCC Core 0.4.2 it installs once per computer:
+  `meshy-dcc install --dcc-type roblox --execute --json`. Then
+  `meshy-dcc start-instance --dcc-type roblox --project <folder> --wait-ready --yes`
+  connects to an open place, or starts Studio when none connects. The user opens a place
+  in edit mode. The first place to connect owns the instance, so check its name with
+  `session` before changing anything.
+- On an earlier Core, or if `install` asks for `--project`, use a project install:
+  `meshy-dcc install --dcc-type roblox --project <dir> --execute --json`, where `<dir>`
+  holds exactly one place file (`.rbxl` or `.rbxlx`).
+- After a once-per-computer install, bind one particular place with the connector's own
+  command, `<roblox-cli> install --project <dir>`; for a published place add
+  `--place-id <id> --universe-id <id>`. `<roblox-cli>` is
+  `<package>/python/bin/python3.11 -I -m meshy_dcc_roblox` (Windows:
+  `<package>\python\python.exe -I -m meshy_dcc_roblox`), with `<package>` as in
+  [Installing and removing connectors](connectors.md#remove). Do not use
+  `meshy-dcc install --project` for this: it binds nothing there, and `start-instance` then
+  takes whichever open place connects first.
+- With either kind of project binding, `start-instance --project <dir>` opens that place,
+  and the instance accepts only a Studio window with the matching file name or PlaceId.
+  Check it with `session`. Existing project installs keep working.
 - `session` reports the place name, PlaceId, Studio version and whether Luau is allowed. For
   a local file the place name is the file name with its extension (`MyPlace.rbxlx`).
 - Studio may update itself when `start-instance` launches it; the first start after an
@@ -17,8 +35,8 @@ Adapter `meshy-dcc-roblox`, for Roblox Studio on macOS and Windows.
 
 | Skill | Tools |
 |---|---|
-| `roblox-scene` | `session`, `get_scene_tree`, `inspect_instance` (read-only); `create_instance`, `set_properties`, `move_instance`, `delete_instance`; `execute_luau` (off unless the user allows it) |
-| `meshy-roblox` | `import_model` (absolute `.glb` path), `inspect_model` |
+| `roblox-scene` | `session`, `get_scene_tree`, `inspect_instance` (read-only); `create_instance`, `set_properties`, `move_instance`, `delete_instance`; `import_model` (absolute `.glb` path); `execute_luau` (off unless the user allows it) |
+| `meshy-roblox` | `inspect_model`; `import_model` (older name of the `roblox-scene` tool) |
 
 - Instances are addressed by path, such as `Workspace/Castle/Gate`. A path with two
   siblings of the same name is refused; names you create must be free among siblings.

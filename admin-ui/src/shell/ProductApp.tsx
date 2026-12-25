@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { HealthPayload, InstanceRow, Panel, Translator } from '../admin-types';
 import { PanelBoundary } from '../components/PanelBoundary';
 import {
@@ -17,12 +17,13 @@ import {
   useConnectorsQuery,
 } from '../features/product';
 import { useImportTargets } from '../features/product/api';
-import { UpgradeBanner } from '../features/product/ConnectorUpdates';
+import { type Installer, InstallerContext, RestartConfirmation, UpgradeBanner } from '../features/product/ConnectorUpdates';
 import { useStatsQuery } from '../hooks/queries';
 import type { SupportedLocale } from '../i18n';
 import type { ThemeMode } from '../theme';
 
 export type ProductAppProps = {
+  installer: Installer;
   activePanel: Panel;
   settingsVisit: number;
   health: HealthPayload | undefined;
@@ -43,6 +44,7 @@ export type ProductAppProps = {
 };
 
 export function ProductApp({
+  installer,
   activePanel,
   settingsVisit,
   health,
@@ -61,6 +63,10 @@ export function ProductApp({
   onRecheckWorkers,
   t,
 }: ProductAppProps) {
+  const [focusUpdates, setFocusUpdates] = useState(false);
+  useEffect(() => {
+    if (activePanel !== 'connectors') setFocusUpdates(false);
+  }, [activePanel]);
   const targets = useImportTargets(localPage && connectedRows.length > 0 && health?.service?.cloud_enabled !== false);
   const liveTargets = connectedRows.length && !targets.isError ? targets.data?.instances : undefined;
   const needsUpgrade = liveTargets?.some((row) => row.unsupported_reason === 'adapter_upgrade_required');
@@ -109,7 +115,8 @@ export function ProductApp({
   const cloudQueriesEnabled = cloudKnown && cloudEnabled;
 
   return (
-    <>
+    <InstallerContext.Provider value={installer}>
+      <RestartConfirmation installer={installer} t={t} />
       <TelemetryBanner t={t} local={localPage} />
       <PendingImportBanner
         t={t}
@@ -122,7 +129,7 @@ export function ProductApp({
         .map((view) => <UpgradeBanner key={view.dccType} view={view} local={localPage} t={t} />)}
       <PanelBoundary key={activePanel} message={(message) => t('common.status.panelError', { message })}>
         {activePanel === 'home' && (
-          <HomePanel t={t} data={homeData} onNavigate={onNavigate} onRecheck={onRecheckWorkers} />
+          <HomePanel focusUpdates={focusUpdates} t={t} data={homeData} onNavigate={onNavigate} onRecheck={onRecheckWorkers} />
         )}
         {activePanel === 'library' && (
           <LibraryPanel
@@ -133,7 +140,8 @@ export function ProductApp({
             onNavigate={onNavigate}
           />
         )}
-        {activePanel === 'connectors' && <ConnectorsPanel t={t} local={localPage} views={connectorList} />}
+        {activePanel === 'connectors' && <ConnectorsPanel t={t} local={localPage} views={connectorList}
+          onUpdates={() => { setFocusUpdates(true); onNavigate('home'); }} />}
         {activePanel === 'skills' && <SkillsPanel t={t} local={localPage} rows={connectedRows} />}
         {activePanel === 'agents' && <AgentsPanel t={t} local={localPage} />}
         {activePanel === 'settings' && (
@@ -154,6 +162,6 @@ export function ProductApp({
           />
         )}
       </PanelBoundary>
-    </>
+    </InstallerContext.Provider>
   );
 }

@@ -4,6 +4,7 @@ import {
   connectedInstances,
   isLocalPage,
 } from './features/product';
+import { useConnectorInstaller } from './features/product/ConnectorUpdates';
 import { useHealthQuery, useWorkersQuery } from './hooks/queries';
 import { createTranslator, detectBrowserLocale, type SupportedLocale } from './i18n';
 import { readLocaleOverride, storeLocaleOverride } from './locale';
@@ -20,9 +21,10 @@ function App() {
 
   const nav = useAdminNavigation(t);
   const opsUi = useOpsUiState();
-
   // The sidebar shows service status and open apps on every page.
   const healthQuery = useHealthQuery(true);
+  // A connector install can finish while a developer panel is open.
+  const installer = useConnectorInstaller(!healthQuery.isError);
   const workersQuery = useWorkersQuery(true);
   const localPage = useMemo(() => isLocalPage(), []);
   const gatewayAddress = window.location.host;
@@ -75,7 +77,6 @@ function App() {
         onNavigate={nav.navigateSidebar}
         reachable={!healthQuery.isError}
         local={localPage}
-        version={healthQuery.data?.version}
         instances={connectedRows}
         devEnabled={nav.devEnabled}
         devOpen={nav.devOpen}
@@ -85,6 +86,7 @@ function App() {
       <main className={onProduct ? 'main-stage pd-stage' : 'main-stage'}>
         {onProduct ? (
           <ProductApp
+            installer={installer}
             activePanel={nav.activePanel}
             settingsVisit={nav.settingsVisit}
             health={healthQuery.data}
