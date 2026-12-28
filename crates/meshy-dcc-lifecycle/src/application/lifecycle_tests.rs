@@ -584,12 +584,18 @@ async fn a_failed_start_reports_how_to_recover_its_running_host() {
     let consent = submit(&registry, stop, caller("owner")).is_err();
     let foreign = query_operation(&registry, &start, &caller("someone-else")).is_err();
     let still_waiting = query_operation(&registry, &start, &caller("owner")).unwrap();
-    let closed = instance_launch::stop_unregistered_launch(&registry, &id, None, true)
-        .await
-        .unwrap()
-        .unwrap();
-    let after = query_operation(&registry, &start, &caller("owner")).unwrap();
-
+    assert_eq!(failed["recovery"]["can_close"], false);
+    assert!(!failed["recovery"].to_string().contains("discard"));
+    std::fs::remove_dir(&project).unwrap();
+    let after = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let value = query_operation(&registry, &start, &caller("owner")).unwrap();
+            if value["recovery"]["state"] == "exited" {
+                break value;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.unwrap();
     assert_eq!(
         failed["recovery"]["state"], "awaiting_registration",
         "{failed}"
@@ -599,6 +605,6 @@ async fn a_failed_start_reports_how_to_recover_its_running_host() {
     assert!(consent, "MCP must not accept consent to lose work");
     assert!(foreign, "another caller must not see this launch");
     assert_eq!(still_waiting["recovery"]["state"], "awaiting_registration");
-    assert_eq!(closed["exited"], true, "{closed}");
+    assert_eq!(after["result"]["recovery"]["state"], "awaiting_registration");
     assert_eq!(after["recovery"]["state"], "exited", "{after}");
 }

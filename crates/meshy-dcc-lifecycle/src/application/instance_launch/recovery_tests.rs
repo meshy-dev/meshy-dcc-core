@@ -10,8 +10,13 @@ use std::path::PathBuf;
 /// Does nothing unless a launch started this process.
 #[test]
 fn fake_host_that_never_registers() {
-    if std::env::var_os(OPERATION_ID_ENV).is_some() {
-        std::thread::sleep(Duration::from_secs(60));
+    if let Some(project) = std::env::var_os("MESHY_DCC_START_PROJECT") {
+        for _ in 0..300 {
+            if !Path::new(&project).exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 
@@ -66,14 +71,8 @@ impl Launched {
         launch_recovery(&self.registry, &self.operation).unwrap()
     }
 
-    async fn stop(&self, discard_unsaved: bool) -> anyhow::Result<Option<Value>> {
-        let id = &self.operation.operation_id;
-        stop_unregistered_launch(&self.registry, id, None, discard_unsaved).await
-    }
-
-    async fn refusal(&self, discard_unsaved: bool) -> Refusal {
-        self.stop(discard_unsaved)
-            .await
+    fn refusal(&self) -> Refusal {
+        resolve_owned_operation(&self.registry, None, None, Some(&self.operation.operation_id))
             .unwrap_err()
             .downcast()
             .unwrap()
@@ -102,19 +101,6 @@ impl Launched {
     }
 }
 
-impl Drop for Launched {
-    fn drop(&mut self) {
-        // Only while it is provably the host this fixture started.
-        let id = self.report["operation_id"].as_str().unwrap();
-        let pid = self.report["pid"].as_u64().unwrap() as u32;
-        if observe_running_process(pid, OPERATION_ID_ENV)
-            .is_some_and(|host| host.variable == ProcessVariable::Value(id.into()))
-        {
-            let _ = meshy_dcc_gateway_ensure::stop_process(pid);
-        }
-    }
-}
-
 fn request(root: &Path) -> StartInstanceRequest {
     StartInstanceRequest {
         dcc_type: "fixture".into(),
@@ -133,58 +119,71 @@ fn request(root: &Path) -> StartInstanceRequest {
     }
 }
 
-fn step_ids(recovery: &Value) -> Vec<&str> {
-    let steps = recovery["next_steps"].as_array().unwrap();
-    steps
-        .iter()
-        .map(|step| step["id"].as_str().unwrap())
-        .collect()
-}
-
 #[tokio::test]
-async fn an_unregistered_host_closes_only_after_the_user_gives_up_unsaved_work() {
+async fn recovery_observes_without_replaying_or_offering_to_terminate_the_host() {
     let launched = Launched::start().await;
     let recovery = &launched.report["recovery"];
     assert_eq!(launched.report["blocking_state"], "timeout");
+    assert_eq!(launched.report["next_action"]["id"], "check_running_host");
     assert_eq!(recovery["state"], "awaiting_registration", "{recovery}");
     assert_eq!(recovery["unsaved_work"], "unknown");
-    assert_eq!(recovery["can_close"], true);
-    assert_eq!(
-        step_ids(recovery),
-        [
-            "wait_for_registration",
-            "close_in_app",
-            "close_discarding_unsaved"
-        ]
-    );
-    assert_eq!(recovery["next_steps"][2]["requires_consent"], true);
-
-    let refusal = launched.refusal(false).await;
+    assert_eq!(recovery["can_close"], false);
+    let text = recovery.to_string();
+    assert!(!text.contains("discard"));
+    assert!(!text.contains("start-instance"));
+    assert!(!text.contains(&launched.root.path().display().to_string()));
+    let refusal = launched.refusal();
     assert_eq!(refusal.reason, "unsaved_state_unknown");
-    assert_eq!(
-        refusal.details.unwrap()["recovery"]["state"],
-        "awaiting_registration"
-    );
-    assert!(launched.host_runs());
+    assert_eq!(refusal.details.unwrap()["recovery"], *recovery);
 
-    // Starting the project again waits for the same host.
     let retry = start_instance(request(launched.root.path())).await.unwrap();
     assert_eq!(retry["launched"], false, "{retry}");
-    assert_eq!(
-        retry["recovery"]["operation_id"],
-        launched.operation.operation_id
-    );
+    assert_eq!(retry["recovery"]["operation_id"], launched.operation.operation_id);
+    assert_eq!(retry["next_action"]["id"], "check_running_host");
+    assert!(launched.host_runs());
+}
 
-    let closed = launched.stop(true).await.unwrap().unwrap();
-    assert_eq!(closed["ok"], true, "{closed}");
-    assert_eq!(closed["exited"], true);
-    assert_eq!(closed["terminated"], true);
-    assert!(!launched.host_runs());
+#[tokio::test]
+async fn recovery_does_not_create_or_repair_a_registry() {
+    let launched = Launched::start().await;
+    let missing = launched.root.path().join("empty-registry");
+    let _ = launch_recovery(&missing, &launched.operation);
+    assert!(!missing.exists());
+    let file = launched.registry.join("services.json");
+    std::fs::write(&file, "invalid").unwrap();
+    let state = launch_recovery(&launched.registry, &launched.operation).unwrap();
+    assert_eq!(state["state"], "ownership_unverified");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "invalid");
+}
 
-    // Repeating the request after a lost reply stops nothing else.
-    let repeated = launched.stop(true).await.unwrap().unwrap();
-    assert_eq!(repeated["exited"], true);
-    assert_eq!(repeated["terminated"], false);
+#[tokio::test]
+async fn a_row_needs_the_same_host_marker_project_and_process() {
+    let launched = Launched::start().await;
+    let (registry, original) = launched.register(18080, &launched.operation.project);
+    for field in ["host_pid", "marker", "project", "conflict"] {
+        let mut entry = original.clone();
+        match field {
+            "host_pid" => entry.host_pid = Some(std::process::id()),
+            "marker" => { entry.metadata.remove("meshy_dcc_operation_id"); }
+            "project" => { entry.metadata.remove("meshy_dcc_project"); }
+            "conflict" => { entry.metadata.insert("operation_id".into(), "other".into()); }
+            _ => unreachable!(),
+        }
+        registry.register(entry).unwrap();
+        let state = launch_recovery(&launched.registry, &launched.operation).unwrap();
+        assert_eq!(state["state"], "ownership_unverified", "{field}: {state}");
+        assert_eq!(launched.refusal().reason, "launch_ownership_unverified");
+        assert!(launched.store().load(&launched.operation.operation_id).unwrap().unwrap().instance_id.is_none());
+    }
+    registry.register(original.clone()).unwrap();
+    let mut another = original;
+    another.instance_id = uuid::Uuid::new_v4();
+    another.port = 18081;
+    registry.register(another).unwrap();
+    let state = launch_recovery(&launched.registry, &launched.operation).unwrap();
+    assert_eq!(state["reason"], "ambiguous_instance");
+    assert_eq!(launched.refusal().reason, "ambiguous_instance");
+    assert!(launched.host_runs());
 }
 
 #[tokio::test]
@@ -199,8 +198,8 @@ async fn a_reused_pid_is_never_stopped() {
     assert_eq!(recovery["reason"], "pid_reused");
     assert_eq!(recovery["can_close"], false);
 
-    let report = launched.stop(true).await.unwrap().unwrap();
-    assert_eq!(report["terminated"], false, "{report}");
+    let (_registry, _) = launched.register(18080, &launched.operation.project);
+    assert_eq!(launched.refusal().reason, "launch_ownership_unverified");
     assert!(launched.host_runs());
 }
 
@@ -239,8 +238,8 @@ async fn a_process_that_does_not_match_the_whole_launch_is_never_stopped() {
         assert_eq!(recovery["state"], "ownership_unverified", "{recovery}");
         assert_eq!(recovery["reason"], reason);
         assert_eq!(recovery["can_close"], false);
-        assert_eq!(step_ids(&recovery), ["close_in_app"]);
-        let refusal = launched.refusal(true).await;
+        assert!(!recovery.to_string().contains("discard"));
+        let refusal = launched.refusal();
         assert_eq!(refusal.reason, "launch_ownership_unverified", "{reason}");
         assert!(launched.host_runs(), "{reason}");
     }
@@ -297,7 +296,7 @@ fn evidence_that_cannot_be_read_does_not_prove_ownership() {
 #[tokio::test]
 async fn a_host_that_already_exited_is_reported_without_a_signal() {
     let launched = Launched::start().await;
-    meshy_dcc_gateway_ensure::stop_process(launched.operation.pid.unwrap()).unwrap();
+    std::fs::remove_dir(&launched.operation.project).unwrap();
     for _ in 0..100 {
         if !launched.host_runs() {
             break;
@@ -307,11 +306,8 @@ async fn a_host_that_already_exited_is_reported_without_a_signal() {
     let recovery = launch_recovery(&launched.registry, &launched.operation).unwrap();
     assert_eq!(recovery["state"], "exited", "{recovery}");
     assert_eq!(recovery["reason"], Value::Null);
-    assert_eq!(step_ids(&recovery), ["start_again"]);
-    // Nothing is left to lose, so no consent is needed to learn that.
-    let report = launched.stop(false).await.unwrap().unwrap();
-    assert_eq!(report["ok"], true, "{report}");
-    assert_eq!(report["terminated"], false);
+    assert_eq!(recovery["can_close"], false);
+    assert_eq!(launched.refusal().reason, "launch_ownership_unverified");
 }
 
 #[tokio::test]
@@ -323,7 +319,10 @@ async fn a_late_registration_goes_through_the_guarded_stop() {
     assert_eq!(recovery["instance_id"], entry.instance_id.to_string());
 
     // The instance can be asked about unsaved work, so it is not terminated.
-    assert!(launched.stop(true).await.unwrap().is_none());
+    let mut inventory = json!({"instances": [local_instance::instance_to_value(entry.clone()).unwrap()]});
+    super::super::project_list_launch_ownership(Some(&launched.registry), &mut inventory);
+    assert_eq!(inventory["instances"][0]["launch"]["operation_id"], launched.operation.operation_id);
+    assert!(launched.store().load(&launched.operation.operation_id).unwrap().unwrap().instance_id.is_none());
     assert!(launched.host_runs());
     let id = &launched.operation.operation_id;
     let claimed = resolve_owned_operation(&launched.registry, None, None, Some(id))
@@ -338,7 +337,7 @@ async fn a_host_registered_for_another_project_is_neither_claimed_nor_stopped() 
     let other = launched.root.path().join("other");
     std::fs::create_dir(&other).unwrap();
     let (_registry, _) = launched.register(18080, &other);
-    let refusal = launched.refusal(true).await;
+    let refusal = launched.refusal();
     assert_eq!(refusal.reason, "launch_ownership_unverified");
     let details = refusal.details.unwrap();
     assert_eq!(details["recovery"]["reason"], "registration_conflict");
@@ -357,7 +356,8 @@ async fn a_host_is_not_closed_while_a_start_still_waits_for_it() {
     )
     .await
     .unwrap();
-    assert_eq!(launched.refusal(true).await.reason, "launch_in_progress");
+    let (_registry, _) = launched.register(18080, &launched.operation.project);
+    assert_eq!(launched.refusal().reason, "launch_in_progress");
     assert!(launched.host_runs());
     drop(lock);
 }

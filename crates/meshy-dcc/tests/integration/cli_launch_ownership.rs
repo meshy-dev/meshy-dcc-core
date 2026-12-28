@@ -59,17 +59,22 @@ fn list_recovers_the_same_owned_launch_in_fresh_cli_processes() {
     assert!(inventory["instances"][0].get("launch").is_none());
 }
 
-/// The app of [`an_app_that_never_registered_closes_only_with_consent`]. Does
+/// The app of [`discard_does_not_terminate_an_app_that_never_registered`]. Does
 /// nothing unless a launch started this process.
 #[test]
 fn fake_host_that_never_registers() {
-    if std::env::var_os("MESHY_DCC_START_OPERATION_ID").is_some() {
-        std::thread::sleep(std::time::Duration::from_secs(60));
+    if let Some(project) = std::env::var_os("MESHY_DCC_START_PROJECT") {
+        for _ in 0..300 {
+            if !std::path::Path::new(&project).exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 }
 
 #[test]
-fn an_app_that_never_registered_closes_only_with_consent() {
+fn discard_does_not_terminate_an_app_that_never_registered() {
     let root = tempfile::tempdir().unwrap();
     let project = root.path().join("project");
     std::fs::create_dir(&project).unwrap();
@@ -87,7 +92,7 @@ fn an_app_that_never_registered_closes_only_with_consent() {
     std::fs::write(&plan, document.to_string()).unwrap();
     // A fresh CLI process each time: only the launch record carries over.
     let cli = |args: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_meshy-dcc"))
+        crate::support::cli_command()
             .args([
                 "--no-auto-gateway",
                 "--gateway",
@@ -96,6 +101,12 @@ fn an_app_that_never_registered_closes_only_with_consent() {
                 "json",
             ])
             .args(args)
+            .env("HOME", root.path())
+            .env("USERPROFILE", root.path())
+            .env("CFFIXED_USER_HOME", root.path())
+            .env("MESHY_DCC_DISABLE_UPDATE_CHECK", "1")
+            .env("MESHY_DCC_TELEMETRY", "0")
+            .env("MESHY_DCC_GATEWAY_PROFILES_FILE", root.path().join("profiles.json"))
             .env("MESHY_DCC_REGISTRY_DIR", root.path().join("registry"))
             .output()
             .unwrap()
@@ -128,18 +139,11 @@ fn an_app_that_never_registered_closes_only_with_consent() {
         report["recovery"]["state"], "awaiting_registration",
         "{report:#}"
     );
-    assert!(!refused.status.success());
-    let refusal = String::from_utf8_lossy(&refused.stderr);
-    assert!(refusal.contains("unsaved_state_unknown"), "{refusal}");
-    assert!(refusal.contains("awaiting_registration"), "{refusal}");
-    assert!(
-        closed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&closed.stderr)
-    );
-    let closed = json(&closed.stdout);
-    assert_eq!(closed["exited"], true, "{closed:#}");
-    assert_eq!(closed["terminated"], true, "{closed:#}");
-    assert!(repeated.status.success());
-    assert_eq!(json(&repeated.stdout)["terminated"], false);
+    for attempt in [refused, closed, repeated] {
+        assert!(!attempt.status.success());
+        let refusal = String::from_utf8_lossy(&attempt.stderr);
+        assert!(refusal.contains("unsaved_state_unknown"), "{refusal}");
+        assert!(refusal.contains("awaiting_registration"), "{refusal}");
+        assert!(!refusal.contains("discard-unsaved"), "{refusal}");
+    }
 }
