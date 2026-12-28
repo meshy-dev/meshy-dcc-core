@@ -65,6 +65,35 @@ fn caller(context: Option<&AgentContext>, session: &str) -> CallerContext {
     }
 }
 
+// A gateway may have its own registry. Keep observations on this connection
+// instead of sending the caller to a CLI with a different local registry.
+fn gateway_start_observation(operation: &mut Value) {
+    use super::native_resources::instances::{PREFIX, ROOT_URI};
+
+    if operation["action"] != "start" {
+        return;
+    }
+    let Some(result) = operation.get_mut("result") else {
+        return;
+    };
+    let uri = match result["next_action"]["id"].as_str() {
+        Some("wait_for_instance") => {
+            let Some(id) = result["instance_id"].as_str() else {
+                return;
+            };
+            format!("{PREFIX}{id}")
+        }
+        Some("check_running_host" | "select_exact_instance") => ROOT_URI.to_owned(),
+        Some("restart_host") if result["owned"] == false => ROOT_URI.to_owned(),
+        _ => return,
+    };
+    if let Some(action) = result["next_action"].as_object_mut() {
+        action.remove("command");
+        let request = json!({"method":"resources/read","params":{"uri":uri}});
+        action.insert("request".into(), request);
+    }
+}
+
 pub async fn dispatch_value(
     gs: &GatewayState,
     args: &Value,
@@ -153,7 +182,10 @@ pub async fn dispatch_value(
     }
     .await;
     match result {
-        Ok(value) => (value, false),
+        Ok(mut value) => {
+            gateway_start_observation(&mut value);
+            (value, false)
+        }
         Err(error) => {
             let mut answer =
                 json!({"schema_version":1,"error":error.to_string(),"not_admitted":true});
@@ -259,4 +291,18 @@ pub async fn dispatch(
 ) -> (String, bool) {
     let (value, failed) = dispatch_value(gs, args, meta, session, context).await;
     (value.to_string(), failed)
+}
+
+#[test]
+fn gateway_start_observations_target_the_exact_registered_instance() {
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut operation = json!({"action":"start","result":{
+        "instance_id": id,
+        "next_action":{"id":"wait_for_instance","command":["meshy-dcc","wait-ready"]}
+    }});
+    gateway_start_observation(&mut operation);
+    let action = &operation["result"]["next_action"];
+    assert!(action.get("command").is_none());
+    let uri = format!("gateway://instances/{id}");
+    assert_eq!(action["request"]["params"]["uri"], uri);
 }

@@ -330,8 +330,7 @@ async fn lifecycle_launch_timeout_is_unknown_and_only_suggests_observing() {
         .await
         .unwrap();
     assert_eq!(
-        response["result"]["contents"][0]["uri"],
-        "gateway://instances",
+        response["result"]["contents"][0]["uri"], "gateway://instances",
         "{response}"
     );
 }

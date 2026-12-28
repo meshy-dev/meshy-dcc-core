@@ -114,8 +114,11 @@ admission, for `start` and `configure_project` alike. The answer is an error wit
 change. No operation was created, so the corrected request may use the
 same `request_id`. A `failed` start whose `result.category` is `outcome_unknown`
 did start or find the app: follow `result.next_action` and do not start again
-under a new `request_id`. Both match the CLI; see
-[Refused input and unknown outcomes](instance-lifecycle.md#refused-input-and-unknown-outcomes).
+under a new `request_id`. For a timeout, send `result.next_action.request` over
+the same MCP connection. It reads `gateway://instances` or, after registration,
+`gateway://instances/{id}` for that exact instance. The gateway can have a
+different registry from the CLI. Listing alone does not establish readiness.
+See [Refused input and unknown outcomes](instance-lifecycle.md#refused-input-and-unknown-outcomes).
 
 Audit and traffic capture mask the submitted project path. If a selected
 session contains a redacted lifecycle project, `capture replay` stops before
