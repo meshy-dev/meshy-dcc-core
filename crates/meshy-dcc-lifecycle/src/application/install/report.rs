@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use crate::domain::install::{InstallPlan, InstallStepAction, normalized_dcc_key};
+use crate::domain::install::{
+    InstallPlan, InstallPlanError, InstallStepAction, normalized_dcc_key,
+};
 use crate::domain::install_catalog::{CatalogProvenance, CatalogSource};
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -79,6 +81,10 @@ pub struct InstallExecutionError {
     /// output never does, since it can hold credentials.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// The oldest Meshy DCC Core the catalog entry accepts, when this one is
+    /// older (`core_version` in the report).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_core_version: Option<String>,
 }
 
 pub(super) fn execution_report_for_plan(plan: &InstallPlan) -> InstallExecutionReport {
@@ -192,6 +198,7 @@ pub(super) fn failed_report(
         exit_code,
         primary_code: primary_code.map(Into::into),
         message: None,
+        required_core_version: None,
     });
     report
 }
@@ -210,6 +217,23 @@ pub(super) fn plan_failure_report(
     let mut report = failed_report(report, "preflight", 10, code, None);
     if let (super::InstallError::Plan(plan_error), Some(error)) = (error, report.error.as_mut()) {
         error.message = Some(plan_error.to_string());
+        if let InstallPlanError::IncompatibleCoreVersion { required, .. } = plan_error {
+            error.required_core_version = Some(required.clone());
+            // Where a package manager without one command owns it, `update
+            // apply` says how.
+            let command = meshy_dcc_updater::package_manager::detect()
+                .and_then(|marker| marker.upgrade_command())
+                .unwrap_or(&["meshy-dcc", "update", "apply"]);
+            report.next_steps.insert(
+                0,
+                InstallReportNextStep {
+                    id: "update-core".into(),
+                    description: format!("Update Meshy DCC Core to {required} or newer."),
+                    why: "This connector does not work with the installed version.".into(),
+                    command: command.iter().copied().map(Into::into).collect(),
+                },
+            );
+        }
     }
     report
 }

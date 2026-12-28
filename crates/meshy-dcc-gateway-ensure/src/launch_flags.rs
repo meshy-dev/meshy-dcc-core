@@ -72,6 +72,15 @@ impl LaunchFlags {
         self.0.iter().map(|(flag, on)| render(flag, *on))
     }
 
+    /// The value `flag` was set to, if it was.
+    #[must_use]
+    pub fn get(&self, flag: &str) -> Option<bool> {
+        self.0
+            .iter()
+            .find(|(set, _)| *set == flag)
+            .map(|(_, on)| *on)
+    }
+
     /// These flags, and those of `other` that are not set here.
     #[must_use]
     pub fn or(mut self, other: Self) -> Self {
@@ -109,8 +118,10 @@ fn render(flag: &str, on: bool) -> String {
     }
 }
 
-/// The values clap's `BoolishValueParser` accepts.
-fn boolish(value: &str) -> Option<bool> {
+/// The values clap's `BoolishValueParser` accepts, as every on/off variable
+/// of Meshy DCC does.
+#[must_use]
+pub fn boolish(value: &str) -> Option<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "y" | "yes" | "t" | "true" | "on" | "1" => Some(true),
         "n" | "no" | "f" | "false" | "off" | "0" => Some(false),

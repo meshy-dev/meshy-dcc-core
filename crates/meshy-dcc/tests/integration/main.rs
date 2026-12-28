@@ -18,7 +18,7 @@ mod cli_marketplace_e2e;
 mod cli_marketplace_install_e2e;
 mod cli_multicall_e2e;
 mod cli_read_only_staged_update;
-#[cfg(all(target_os = "macos", feature = "gateway"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "gateway"))]
 mod cli_registered_service;
 mod cli_registry_dir_e2e;
 mod cli_report_e2e;

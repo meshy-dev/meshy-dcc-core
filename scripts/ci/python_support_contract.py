@@ -169,11 +169,10 @@ def _validate_wheel_profiles(wheel_profiles: Any) -> None:
     if set(platforms) != expected_abi3_platforms:
         raise ContractError("abi3 must cover Linux, Windows, and both macOS wheel shapes")
     linux_abi3 = platforms["linux-x86_64"]
-    if set(linux_abi3.get("allowed_platform_tags", [])) != {
-        "manylinux_2_17_x86_64",
-        "manylinux2014_x86_64",
-    } or linux_abi3.get("allowed_platform_tag_patterns"):
-        raise ContractError("abi3 Linux must retain the manylinux2014 / glibc 2.17 baseline")
+    if linux_abi3.get("allowed_platform_tags") != ["manylinux_2_28_x86_64"] or linux_abi3.get(
+        "allowed_platform_tag_patterns"
+    ):
+        raise ContractError("abi3 Linux must keep the manylinux_2_28 / glibc 2.28 baseline")
     universal_patterns = set(platforms["macos-universal2"].get("allowed_platform_tag_patterns", []))
     if universal_patterns != {
         "macosx_*_universal2",

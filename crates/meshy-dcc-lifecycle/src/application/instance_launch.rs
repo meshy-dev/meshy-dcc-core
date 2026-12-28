@@ -41,11 +41,13 @@ use crate::domain::start_instance::{
 mod host_start;
 mod ownership;
 pub mod plan;
+mod running;
 mod store;
 
 pub use host_start::{StartHostRequest, can_start_host, start_host};
 pub use ownership::project_list_launch_ownership;
 pub use plan::{PlanResolution, missing_project_marker};
+pub use running::{HostProcess, HostProcesses, HostRunState, host_run_state};
 pub use store::LifecycleStore;
 use store::binding_key;
 
@@ -939,6 +941,11 @@ fn spawn_host(
     // the user registry fall back to the temp-dir registry, which another
     // process's temp directory would hide.
     command.env(meshy_dcc_paths::ENV_REGISTRY_DIR, registry_dir);
+    #[cfg(target_os = "linux")]
+    command.envs(display_of_the_session(
+        |name| std::env::var_os(name).is_some(),
+        meshy_dcc_gateway_ensure::systemd::user_environment,
+    ));
     // Detached GUI host: inheriting the CLI's pipes would make the command
     // appear to hang for the lifetime of the DCC.
     command
@@ -946,6 +953,23 @@ fn spawn_host(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     command.spawn()
+}
+
+/// The display a host needs when this process has none: the background service
+/// starts before the desktop session tells systemd which display it uses.
+#[cfg(any(target_os = "linux", test))]
+fn display_of_the_session(
+    is_set: impl Fn(&str) -> bool,
+    session: impl FnOnce() -> std::collections::HashMap<String, String>,
+) -> Vec<(String, String)> {
+    if is_set("DISPLAY") || is_set("WAYLAND_DISPLAY") {
+        return Vec::new();
+    }
+    let needed = ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"];
+    session()
+        .into_iter()
+        .filter(|(name, _)| needed.contains(&name.as_str()))
+        .collect()
 }
 
 // ── Report assembly ────────────────────────────────────────────────────────

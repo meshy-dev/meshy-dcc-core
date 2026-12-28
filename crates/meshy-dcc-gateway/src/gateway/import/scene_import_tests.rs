@@ -28,6 +28,12 @@ use super::{
 };
 use crate::gateway::state::GatewayState;
 
+#[path = "launch_account_tests.rs"]
+mod launch_account_tests;
+#[cfg(unix)]
+#[path = "running_host_tests.rs"]
+mod running_host_tests;
+
 const PREFIX: &str = "/imports";
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
@@ -526,7 +532,7 @@ async fn targets_list_every_instance_with_its_declared_import_support() {
     );
     assert_eq!(
         find(&invalid)["upgrade_command"],
-        "meshy-dcc install --dcc-type zbrush --project <project-folder> --execute"
+        "meshy-dcc install --dcc-type zbrush --execute"
     );
     assert_eq!(find(&unsupported)["upgrade_command"], Value::Null);
     assert_eq!(find(&newer)["upgrade_command"], Value::Null);
@@ -1098,6 +1104,7 @@ async fn sync_errors_say_whether_retrying_can_help() {
             per_project: false,
             can_auto_launch: true,
             installed: true,
+            ..InstalledDccInfo::default()
         },
         InstalledDccInfo {
             dcc_type: "unity".into(),
@@ -1106,6 +1113,7 @@ async fn sync_errors_say_whether_retrying_can_help() {
             per_project: true,
             can_auto_launch: false,
             installed: true,
+            ..InstalledDccInfo::default()
         },
     ]));
     let service = ImportService::new(Arc::new(host), fetcher(&cdn, staging.path()));
@@ -1419,6 +1427,38 @@ async fn read_back_has_a_fixed_shape_without_paths() {
         "{message}"
     );
     assert!(job.get("details").is_none(), "{job}");
+
+    // What the connector says of the animations, and nothing it does not say.
+    for (extra, expected) in [
+        (
+            json!({"imported_animations": ["Walking"], "imported_animation_count": 1,
+                   "expected_animation_count": 8, "other": "x"}),
+            json!({"imported_animations": ["Walking"], "imported_animation_count": 1,
+                   "expected_animation_count": 8}),
+        ),
+        (
+            json!({"imported_animations": [], "imported_animation_count": 0}),
+            json!({"imported_animations": [], "imported_animation_count": 0}),
+        ),
+        (
+            json!({"imported_animations": "Walking", "imported_animation_count": -1,
+                   "expected_animation_count": null}),
+            json!({}),
+        ),
+    ] {
+        let warnings = json!([{"code": "missing_animations", "message": "1 of 8"}]);
+        let result = json!({"success": true, "context": {
+            "success": true, "imported_nodes": ["Hero"], "warnings": warnings, "extra": extra
+        }});
+        let (job, _, _) = import_once(Arc::new(move |_, _| mcp_text(&result, false)), None).await;
+        let mut readback = json!({
+            "imported_nodes": ["Hero"], "imported_count": 1, "warnings": warnings
+        });
+        for (key, value) in expected.as_object().unwrap() {
+            readback[key] = value.clone();
+        }
+        assert_eq!(job["readback"], readback, "{job}");
+    }
 
     let data_result = json!({"success": true, "data": {
         "success": true, "imported_nodes": many, "warnings": []
@@ -2230,12 +2270,21 @@ struct LaunchHost {
     register_after: Mutex<Duration>,
     launches: AtomicUsize,
     report_id: bool,
+    /// An instance that gets ready right after the starting ones were read.
+    ready_next: Mutex<Option<ServiceEntry>>,
 }
 
 #[async_trait::async_trait]
 impl ImportHost for LaunchHost {
     async fn live_instances(&self) -> Vec<ServiceEntry> {
         self.gateway.live_instances().await
+    }
+    async fn booting_instances(&self) -> Vec<ServiceEntry> {
+        let booting = self.gateway.booting_instances().await;
+        if let Some(entry) = self.ready_next.lock().take() {
+            self.gs.registry.register(entry).unwrap();
+        }
+        booting
     }
     fn instance_status(&self, entry: &ServiceEntry) -> String {
         self.gateway.instance_status(entry)
@@ -2254,6 +2303,7 @@ impl ImportHost for LaunchHost {
             per_project: false,
             can_auto_launch: true,
             installed: true,
+            ..InstalledDccInfo::default()
         }]
     }
     async fn launch_host(&self, dcc_type: &str) -> Result<Option<String>, HostError> {
@@ -2344,6 +2394,7 @@ async fn launch_setup_for(
         register_after: Mutex::new(Duration::from_millis(600)),
         launches: AtomicUsize::new(0),
         report_id,
+        ready_next: Mutex::default(),
     });
     let service = ImportService::new(host.clone(), fetcher(&cdn, staging.path()));
     let app = routes(&service);
@@ -2706,6 +2757,7 @@ impl ImportHost for PlanLaunchHost {
             per_project: false,
             can_auto_launch: true,
             installed: true,
+            ..InstalledDccInfo::default()
         }]
     }
     async fn launch_host(&self, dcc_type: &str) -> Result<Option<String>, HostError> {

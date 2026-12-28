@@ -18,17 +18,19 @@ name: release
 # The npm job publishes through npm trusted publishing (GitHub OIDC), so no npm
 # token is stored anywhere. On npmjs.com each package trusts
 # meshy-dev/meshy-dcc-core, this workflow file (release.yml) and the `release`
-# environment, which only `main` may deploy to. That job holds no AWS
+# environment, which only `main` may deploy to. npm has these settings only for
+# packages that exist, so a new platform package is first published by hand; the
+# check job stops the release when one is missing. That job holds no AWS
 # credentials: a job in an environment gets an OIDC subject the AWS role does
 # not trust. Renaming the file or the environment breaks publishing until the
 # npm settings are recreated.
 #
-# Order: build -> load check on the newest macOS -> publish (sign, GitHub
-# Release, release files on the CDN) -> upgrade smoke test from the previous
-# release on macOS and Windows -> npm -> finish (install scripts, the Windows
-# installer's fixed CDN link, latest.txt). latest.txt stays the last write, so no
-# installer or update check sees a release that has not passed the upgrade smoke
-# test.
+# Order: build -> load check on the newest macOS and on two Linux distributions
+# -> publish (sign, GitHub Release, release files on the CDN) -> upgrade smoke
+# test from the previous release on each platform -> npm -> finish (install
+# scripts, the Windows installer's fixed CDN link, latest.txt). latest.txt stays
+# the last write, so no installer or update check sees a release that has not
+# passed the upgrade smoke test.
 #
 # The same workflow publishes the signed install catalog
 # (meshy-dcc-core/catalog/install-catalog.json): meshy-dcc-catalog.yml from main
@@ -37,7 +39,7 @@ name: release
 # run the workflow with no tag to publish it right away, for example after an
 # adapter release.
 #
-# dry_run builds both platforms from main for the given tag's version, runs the
+# dry_run builds every platform from main for the given tag's version, runs the
 # load check and publishes nothing (no GitHub Release needed); the builds stay
 # as run artifacts.
 #
@@ -49,7 +51,7 @@ name: release
 # installer is published only Developer ID signed and notarized, which this
 # workflow does not do yet, so it is not published
 # (docs/desktop-installer-plan.md). The build job's ad hoc signed disk image is
-# a run artifact for checks only.
+# a run artifact for checks only. Linux has no installer besides install.sh.
 
 on:
   workflow_dispatch:
@@ -94,6 +96,17 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null
 
+      - name: The npm packages exist
+        env:
+          LEVEL: ${{ inputs.dry_run && 'warning' || 'error' }}
+        run: |
+          for package in meshy-dcc @meshy-ai/meshy-dcc-{darwin-arm64,win32-x64,linux-x64}; do
+            if ! npm view "$package" name > /dev/null; then
+              echo "::$LEVEL::$package is not on npm. Publish a first version by hand and add its trusted publisher."
+              [ "$LEVEL" = warning ]
+            fi
+          done
+
   build:
     needs: check
     strategy:
@@ -106,6 +119,9 @@ jobs:
           - os: windows-latest
             platform: windows-x86_64
             ext: ".exe"
+          - os: ubuntu-latest
+            platform: linux-x86_64
+            ext: ""
     runs-on: ${{ matrix.os }}
     env:
       # Keep the macOS builds loadable on macOS 11 whatever the runner's SDK.
@@ -151,6 +167,7 @@ jobs:
       # macOS: signed ad hoc, a run artifact for checks; it is not published.
       # Windows: the one that ships (not code signed yet).
       - name: Build the installer
+        if: matrix.platform != 'linux-x86_64'
         run: |
           if [ "${{ matrix.platform }}" = macos-arm64 ]; then
             scripts/release/build_macos_app.sh --bin-dir out --out-dir installer
@@ -196,8 +213,24 @@ jobs:
           chmod +x artifacts/out/meshy-dcc
           artifacts/out/meshy-dcc --version
 
+  load-check-linux:
+    # The ci workflow runs the same check on every pull request.
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ inputs.dry_run && github.sha || inputs.tag }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-linux-x86_64
+          path: artifacts
+      - run: scripts/ci/check_linux_release.sh artifacts
+
   publish:
-    needs: [build, load-check]
+    needs: [build, load-check, load-check-linux]
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     permissions:
@@ -222,7 +255,7 @@ jobs:
       - name: Collect the release files
         run: |
           mkdir -p github cdn
-          for platform in macos-arm64 windows-x86_64; do
+          for platform in macos-arm64 windows-x86_64 linux-x86_64; do
             cp artifacts/release-$platform/release/github/* github/
             cp artifacts/release-$platform/release/cdn/* cdn/
             cp artifacts/release-$platform/out/*.whl github/
@@ -291,7 +324,9 @@ jobs:
   upgrade-smoke:
     # Install the release latest.txt still names, point update checks at the
     # new manifest on the CDN, run `update apply --yes`, and check that the
-    # CLI, the server and the restarted gateway all report the new version.
+    # CLI, the server and the restarted gateway all report the new version. The
+    # first release with a Linux build is installed from scratch there instead
+    # (see upgrade_smoke.sh).
     needs: publish
     strategy:
       fail-fast: false
@@ -301,6 +336,8 @@ jobs:
             label: macos-arm64
           - os: windows-latest
             label: windows-x64
+          - os: ubuntu-latest
+            label: linux-x64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     defaults:
@@ -354,7 +391,8 @@ jobs:
           version="${TAG#v}"
           python3 scripts/release/build_npm_packages.py --version "$version" --out npm-out \
             --macos-arm64 artifacts/release-macos-arm64/out \
-            --windows-x86_64 artifacts/release-windows-x86_64/out
+            --windows-x86_64 artifacts/release-windows-x86_64/out \
+            --linux-x86_64 artifacts/release-linux-x86_64/out
           # Platform packages first, so `meshy-dcc` never points at missing ones.
           for tarball in ./npm-out/meshy-ai-*.tgz ./npm-out/meshy-dcc-*.tgz; do
             name="$(tar -xzOf "$tarball" package/package.json | node -p 'JSON.parse(require("fs").readFileSync(0)).name')"
