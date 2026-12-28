@@ -13,6 +13,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use meshy_dcc_actions::events::EventEnvelope;
+use meshy_dcc_gateway_core::domain::{SENSITIVE_INPUT_PLACEHOLDER, recorded_lifecycle_reply};
 use reqwest::Client;
 use rusqlite::Connection;
 use serde::Serialize;
@@ -284,7 +285,7 @@ async fn replay(args: ReplayArgs) -> anyhow::Result<ReplaySummary> {
                 .body
                 .pointer("/params/arguments/project")
                 .and_then(Value::as_str)
-                == Some("[REDACTED_SENSITIVE_INPUT]")
+                == Some(SENSITIVE_INPUT_PLACEHOLDER)
     }) {
         bail!(
             "cannot replay frame {} with a redacted project path. Select another session or submit a new request with an explicit test project.",
@@ -346,7 +347,8 @@ async fn replay(args: ReplayArgs) -> anyhow::Result<ReplaySummary> {
 
         let ok = match args.assert {
             ReplayAssert::Equal => {
-                status == expected.http_status.unwrap_or(200) && actual_body == expected.body
+                status == expected.http_status.unwrap_or(200)
+                    && replay_outputs_equal(&body, &expected.body, actual_body)
             }
             ReplayAssert::Compatible => {
                 status == expected.http_status.unwrap_or(200)
@@ -560,6 +562,28 @@ fn value_key(value: &Value) -> String {
     }
 }
 
+fn replay_outputs_equal(request: &Value, expected: &Value, mut actual: Value) -> bool {
+    // Preserve exact comparisons for older, unmasked recordings.
+    if actual == *expected {
+        return true;
+    }
+    if request["method"] != "tools/call" || request["params"]["name"] != "lifecycle" {
+        return false;
+    }
+    let Some(live) = actual.pointer("/result/structuredContent") else {
+        return false;
+    };
+    // A changed text reply must not disappear behind the structured copy.
+    let live_text = live.to_string();
+    if actual["result"]["content"][0]["text"] != live_text {
+        return false;
+    }
+    let saved = recorded_lifecycle_reply(&request["params"]["arguments"], live);
+    actual["result"]["content"][0]["text"] = Value::String(saved.to_string());
+    actual["result"]["structuredContent"] = saved;
+    actual == *expected
+}
+
 fn jsonrpc_shape(value: &Value) -> &'static str {
     if value.get("error").is_some() {
         "error"
@@ -640,6 +664,29 @@ mod tests {
                 "body": {"encoding": "json", "data": body, "size_bytes": 2, "redacted_paths": []}
             }),
         )
+    }
+
+    #[test]
+    fn replay_compares_only_lifecycle_outputs_in_their_recorded_form() {
+        let request = json!({"method":"tools/call","params":{
+            "name":"lifecycle","arguments":{"action":"software"}
+        }});
+        let reply = |path: &str, homepage: &str, version: &str| {
+            let item = json!({"executable":path,"homepage":homepage,"version":version});
+            json!({"result":{"structuredContent":item,
+                "content":[{"type":"text","text":item.to_string()}],"isError":false}})
+        };
+        let hidden = "[REDACTED_SENSITIVE_INPUT]";
+        let saved = reply(hidden, hidden, "1");
+        let live = reply("/opt/fixture", "https://example.com", "1");
+        assert!(replay_outputs_equal(&request, &saved, live.clone()));
+        assert!(replay_outputs_equal(&request, &live, live.clone()));
+        assert!(!replay_outputs_equal(&json!({}), &saved, live.clone()));
+        let changed = reply("/opt/fixture", "https://example.com", "2");
+        assert!(!replay_outputs_equal(&request, &saved, changed));
+        let mut inconsistent = live;
+        inconsistent["result"]["content"][0]["text"] = json!("unrelated result");
+        assert!(!replay_outputs_equal(&request, &saved, inconsistent));
     }
 
     #[tokio::test]

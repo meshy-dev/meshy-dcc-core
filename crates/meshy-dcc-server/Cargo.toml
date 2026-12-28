@@ -20,6 +20,7 @@ path = "src/main.rs"
 # workspace inheritance cannot override the inherited `default-features` setting.
 meshy-dcc-http = { path = "../meshy-dcc-http", default-features = false }
 meshy-dcc-actions.workspace = true
+meshy-dcc-gateway-core.workspace = true
 meshy-dcc-skills.workspace = true
 meshy-dcc-protocols.workspace = true
 meshy-dcc-logging.workspace = true

@@ -132,7 +132,9 @@ path-bearing strings from replies, including nested diagnostics and JSON text.
 This also applies to observations made with just an operation ID. If a selected
 session contains a redacted lifecycle project, `capture replay` stops before
 sending any requests. Select a different session or issue a new request with
-an explicit test project.
+an explicit test project. For observations, `capture replay --assert outputs-equal`
+compares the recorded form of the live reply. Changes to hidden values alone
+cannot be detected.
 
 `dcc_path` is a `configure_project` selector, never a `start` override. Project
 commands must declare that they consume it; otherwise Core refuses the selector

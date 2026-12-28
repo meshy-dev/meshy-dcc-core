@@ -375,6 +375,60 @@ impl TracePayload {
 
 pub const SENSITIVE_INPUT_PLACEHOLDER: &str = "[REDACTED_SENSITIVE_INPUT]";
 
+/// A lifecycle observation may contain a project even when the request only
+/// named the operation. Scrub the typed copy before serializing JSON text.
+#[must_use]
+pub fn recorded_lifecycle_reply(args: &Value, reply: &Value) -> Value {
+    let paths = [
+        &args["project"],
+        &args["dcc_path"],
+        &reply["project"],
+        &reply["result"]["project"],
+        &reply["result"]["project_canonical"],
+    ];
+    let private = |text: &str| {
+        // A new diagnostic can embed an unrelated path or escaped Windows
+        // JSON. A separator in a free-form string is enough to omit it.
+        text.contains(['/', '\\'])
+            || paths
+                .iter()
+                .filter_map(|v| v.as_str())
+                .any(|path| !path.is_empty() && text.contains(path))
+    };
+
+    fn scrub(value: &mut Value, private: &impl Fn(&str) -> bool) {
+        match value {
+            Value::Object(fields) => {
+                fields.retain(|key, _| !key.contains(['/', '\\']));
+                for (key, child) in fields {
+                    if child.is_string()
+                        && (matches!(
+                            key.as_str(),
+                            "project" | "project_canonical" | "binding_key" | "executable"
+                        ) || key.ends_with("_path")
+                            || key.ends_with("_dir"))
+                    {
+                        *child = Value::from(SENSITIVE_INPUT_PLACEHOLDER);
+                    } else {
+                        scrub(child, private);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    scrub(item, private);
+                }
+            }
+            Value::String(s) if private(s) => *value = Value::from(SENSITIVE_INPUT_PLACEHOLDER),
+            _ => {}
+        }
+    }
+
+    let mut copy = reply.clone();
+    scrub(&mut copy, &private);
+    copy
+}
+
 pub(crate) fn redact_sensitive_input_fields(value: &mut Value) {
     match value {
         Value::Object(map) => {

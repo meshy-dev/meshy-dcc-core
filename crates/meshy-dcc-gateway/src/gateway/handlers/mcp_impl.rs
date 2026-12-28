@@ -1,4 +1,5 @@
 use super::*;
+use crate::gateway::admin::trace::{SENSITIVE_INPUT_PLACEHOLDER, recorded_lifecycle_reply};
 use crate::gateway::capability::parse_slug;
 use crate::gateway::response_codec::{
     ResponseFormat, TOON_MIME, compact_call_batch_payload, compact_describe_payload,
@@ -788,7 +789,7 @@ async fn handle_tools_call(
     if tool == "lifecycle" {
         for key in ["project", "dcc_path"] {
             if let Some(path) = ctx.args.get_mut(key) {
-                *path = json!(crate::gateway::admin::trace::SENSITIVE_INPUT_PLACEHOLDER);
+                *path = json!(SENSITIVE_INPUT_PLACEHOLDER);
             }
         }
     }
@@ -814,7 +815,7 @@ async fn handle_tools_call(
             use crate::gateway::admin::trace::{MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, TracePayload};
             ctx.input_payload = Some(TracePayload::from_input_value(&ctx.args, MAX_INPUT_BYTES));
             let recorded = if tool == "lifecycle" {
-                crate::gateway::admin::trace::SENSITIVE_INPUT_PLACEHOLDER
+                SENSITIVE_INPUT_PLACEHOLDER
             } else {
                 &msg
             };
@@ -992,7 +993,7 @@ async fn handle_tools_call(
             captured["result"]["structuredContent"] = value;
             saved
         } else {
-            crate::gateway::admin::trace::SENSITIVE_INPUT_PLACEHOLDER.to_owned()
+            SENSITIVE_INPUT_PLACEHOLDER.to_owned()
         };
         captured["result"]["content"] = json!([{"type":"text","text":saved_text}]);
     }
@@ -1009,61 +1010,6 @@ async fn handle_tools_call(
         },
     );
     response
-}
-
-/// A lifecycle observation may contain a project even when the request only
-/// named the operation. Scrub the typed copy before serializing JSON text.
-fn recorded_lifecycle_reply(args: &Value, reply: &Value) -> Value {
-    use crate::gateway::admin::trace::SENSITIVE_INPUT_PLACEHOLDER;
-
-    let paths = [
-        &args["project"],
-        &args["dcc_path"],
-        &reply["project"],
-        &reply["result"]["project"],
-        &reply["result"]["project_canonical"],
-    ];
-    let private = |text: &str| {
-        // A new diagnostic can embed an unrelated path or escaped Windows
-        // JSON. A separator in a free-form string is enough to omit it.
-        text.contains(['/', '\\'])
-            || paths
-                .iter()
-                .filter_map(|v| v.as_str())
-                .any(|path| !path.is_empty() && text.contains(path))
-    };
-
-    fn scrub(value: &mut Value, private: &impl Fn(&str) -> bool) {
-        match value {
-            Value::Object(fields) => {
-                fields.retain(|key, _| !key.contains(['/', '\\']));
-                for (key, child) in fields {
-                    if child.is_string()
-                        && (matches!(
-                            key.as_str(),
-                            "project" | "project_canonical" | "binding_key" | "executable"
-                        ) || key.ends_with("_path")
-                            || key.ends_with("_dir"))
-                    {
-                        *child = json!(SENSITIVE_INPUT_PLACEHOLDER);
-                    } else {
-                        scrub(child, private);
-                    }
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    scrub(item, private);
-                }
-            }
-            Value::String(text) if private(text) => *value = json!(SENSITIVE_INPUT_PLACEHOLDER),
-            _ => {}
-        }
-    }
-
-    let mut copy = reply.clone();
-    scrub(&mut copy, &private);
-    copy
 }
 
 struct McpTrafficFrame<'a> {
