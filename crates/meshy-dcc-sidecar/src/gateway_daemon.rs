@@ -269,6 +269,8 @@ pub async fn restart_gateway(args: &GatewayArgs) -> anyhow::Result<()> {
         }
     };
 
+    meshy_dcc_gateway_ensure::check_pidfile_directory(pidfile)?;
+
     // ── 2. Check liveness and stop old process ─────────────────────
     if !meshy_dcc_gateway_ensure::is_process_alive(old_pid) {
         // Stale pidfile — clean up and spawn fresh.
@@ -721,6 +723,9 @@ fn daemonize_gateway(args: &GatewayArgs) -> anyhow::Result<Option<PidfileGuard>>
         return Ok(guard);
     }
 
+    if let Some(path) = &args.pidfile {
+        meshy_dcc_gateway_ensure::check_pidfile_directory(path)?;
+    }
     let exe = meshy_dcc_gateway_ensure::current_exe().map_err(|err| {
         anyhow::anyhow!("cannot resolve current executable for detached respawn: {err}")
     })?;
