@@ -74,6 +74,7 @@ type Respond = Arc<dyn Fn(&str, &Value) -> Value + Send + Sync>;
 /// A connector's MCP endpoint that records every `tools/call`.
 struct Adapter {
     port: u16,
+    import_timeout_ms: Arc<Mutex<Option<u64>>>,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
     _stop: tokio::sync::oneshot::Sender<()>,
 }
@@ -105,6 +106,9 @@ impl Adapter {
 /// [`rest_answer`] a respond function returns.
 async fn adapter(respond: Respond, delay: Option<Duration>) -> Adapter {
     let calls = Arc::new(Mutex::new(Vec::new()));
+    let import_timeout_ms = Arc::new(Mutex::new(None));
+    let rest_timeout = import_timeout_ms.clone();
+    let mcp_timeout = import_timeout_ms.clone();
     let seen = calls.clone();
     let rest_seen = calls.clone();
     let rest_respond = respond.clone();
@@ -123,6 +127,8 @@ async fn adapter(respond: Respond, delay: Option<Duration>) -> Adapter {
                 "/v1/call",
                 post(
                     move |headers: axum::http::HeaderMap, axum::Json(call): axum::Json<Value>| {
+                        *rest_timeout.lock() =
+                            meshy_dcc_jsonrpc::timeout_ms_from_meta(call.get("meta"));
                         let seen = rest_seen.clone();
                         let respond = rest_respond.clone();
                         async move {
@@ -168,6 +174,8 @@ async fn adapter(respond: Respond, delay: Option<Duration>) -> Adapter {
             .route(
                 "/mcp",
                 post(move |axum::Json(rpc): axum::Json<Value>| {
+                    *mcp_timeout.lock() =
+                        meshy_dcc_jsonrpc::timeout_ms_from_meta(rpc.pointer("/params/_meta"));
                     let seen = seen.clone();
                     let respond = respond.clone();
                     async move {
@@ -198,6 +206,7 @@ async fn adapter(respond: Respond, delay: Option<Duration>) -> Adapter {
     .await;
     Adapter {
         port,
+        import_timeout_ms,
         calls,
         _stop: stop,
     }
@@ -1542,6 +1551,11 @@ async fn a_multi_animation_import_can_take_more_than_two_minutes() {
         })
         .await
         .unwrap();
+        let forwarded = adapter.import_timeout_ms.lock().expect("host deadline");
+        assert!(
+            (125_000..=134_500).contains(&forwarded),
+            "indexed={indexed}: {forwarded}"
+        );
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(122)).await;
         tokio::task::yield_now().await;
@@ -1551,6 +1565,20 @@ async fn a_multi_animation_import_can_take_more_than_two_minutes() {
         assert_eq!(job["status"], "ok", "indexed={indexed}: {job}");
         assert_eq!(adapter.import_calls().len(), 1);
     }
+}
+
+#[tokio::test]
+async fn an_unindexed_import_without_time_to_dispatch_never_reaches_the_host() {
+    let (job, adapter, _) = import_with(
+        Arc::new(|_, _| mcp_text(&imported(&["Late"]), false)),
+        None,
+        Some(Duration::from_millis(400)),
+        "/hero.glb",
+        "glb",
+    )
+    .await;
+    assert_eq!(job["code"], "instance_offline", "{job}");
+    assert!(adapter.import_calls().is_empty());
 }
 
 /// A call that reached the connector and then timed out may have imported:

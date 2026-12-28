@@ -866,12 +866,7 @@ async fn import_local_path(
         )
         .await;
     let answer = match call_result {
-        Ok(answer) => {
-            if let Some(dir) = staged_dir {
-                let _ = std::fs::remove_dir_all(dir);
-            }
-            answer
-        }
+        Ok(answer) => answer,
         Err(err) => {
             // A local HTTP timeout can leave the host reading staged files.
             if err.chain().any(|cause| {
@@ -888,7 +883,14 @@ async fn import_local_path(
         .get("result")
         .filter(|inner| inner.get("content").is_some() || inner.get("structuredContent").is_some())
         .unwrap_or(&answer);
-    match parse_import_result(result, declared.supports_project_open_options) {
+    let outcome = parse_import_result(result, declared.supports_project_open_options);
+    if matches!(&outcome, ImportOutcome::Error { code, .. } if code == "outcome_unknown") {
+        anyhow::bail!("The import timed out (outcome_unknown). {CHECK_SCENE}");
+    }
+    if let Some(dir) = staged_dir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    match outcome {
         ImportOutcome::Ok { readback, message } => Ok(json!({
             "status": "ok",
             "instance_id": instance.instance_id,
@@ -2430,6 +2432,20 @@ mod tests {
         assert_eq!(registered_at(&gateway), Some(at));
         assert_eq!(registered_at(&json!({"registered_at": null})), None);
         assert_eq!(registered_at(&json!({})), None);
+    }
+
+    #[tokio::test]
+    async fn a_local_import_keeps_an_unknown_host_outcome() {
+        let row = |_| json!({"capabilities": scene_import()});
+        let answer = json!({"isError": true, "structuredContent": {
+            "layer": "instance", "code": "OUTCOME_UNKNOWN", "message": "deadline passed"
+        }});
+        let (outcome, _) = import_glb(row, answer).await;
+        let error = outcome.unwrap_err();
+        assert!(
+            error.to_string().contains("may still be importing"),
+            "{error}"
+        );
     }
 
     /// The connector's own code goes along; `code` and the reason stay what

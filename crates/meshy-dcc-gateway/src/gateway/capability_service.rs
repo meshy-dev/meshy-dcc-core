@@ -1688,7 +1688,7 @@ pub(crate) fn import_backend_timeout(configured: Duration) -> Duration {
 /// (`0` = too late to send). The caller's budget, when given, and the
 /// gateway's own call timeout both bound it; the host gets
 /// [`meshy_dcc_jsonrpc::DEADLINE_HOP_MARGIN_MS`] less so it answers first.
-fn call_budget(
+pub(super) fn call_budget(
     backend_timeout: Duration,
     caller_ms: Option<u64>,
     elapsed: Duration,

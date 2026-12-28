@@ -422,6 +422,26 @@ pub fn parse_import_result(raw: &Value, supports_project_options: bool) -> Impor
         .or_else(|| payload.get("success"))
         .and_then(Value::as_bool);
 
+    // A main-thread deadline can arrive inside an otherwise successful
+    // MCP response. The host may still be reading the staged file.
+    if flagged_error {
+        match payload["code"].as_str() {
+            Some("OUTCOME_UNKNOWN") => {
+                return ImportOutcome::error(
+                    "outcome_unknown",
+                    "The connector did not answer in time.",
+                );
+            }
+            Some("NOT_APPLIED") => {
+                return ImportOutcome::error(
+                    "instance_offline",
+                    "The import expired before the host could start it.",
+                );
+            }
+            _ => {}
+        }
+    }
+
     if success == Some(true) && !flagged_error {
         let nodes: Vec<&str> = result
             .get("imported_nodes")

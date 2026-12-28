@@ -1164,6 +1164,21 @@ test.describe('meshy-dcc ui', () => {
     };
   }
 
+  test('both cards warn against resending an import with no confirmed result', async ({ page }) => {
+    const cards = await mockImported(page, {});
+    await page.route('**/admin/api/imports/jobs/*', (route) =>
+      route.fulfill({ json: {
+        job_id: route.request().url().split('/').pop(), status: 'error', stage: 'importing',
+        code: 'outcome_unknown', message: 'Timed out', duration_ms: 5,
+      } }));
+    await open(page, 'library', { locale: 'zh-CN' });
+    await cards.sendBoth();
+    for (const card of [cards.library, cards.link]) {
+      await expect(card).toContainText('Maya 可能还在导入');
+      await expect(card).toContainText('请先别重发');
+    }
+  });
+
   const MISSING = { code: 'missing_animations', message: 'raw warning: secret dance' };
 
   test('after a restart both cards replace the restart message with the missing animation counts', async ({ page }) => {
