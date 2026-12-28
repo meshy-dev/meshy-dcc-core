@@ -1,5 +1,4 @@
 //! Report competing command paths without executing any of them.
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use meshy_dcc_updater::{package_manager, sha256_file};
@@ -163,6 +162,8 @@ fn version_of(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
