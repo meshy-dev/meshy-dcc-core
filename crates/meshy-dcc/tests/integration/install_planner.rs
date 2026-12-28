@@ -43,7 +43,7 @@ fn planner_selects_matching_dcc_case_insensitively() {
         &entries,
         InstallRequest {
             dcc_type: "MAYA".into(),
-            version: Some("2026".into()),
+            version: Some("0.3.0".into()),
             catalog_path: None,
             python: None,
             dcc_path: None,
@@ -518,8 +518,7 @@ fn planner_rejects_unpinned_pip_artifacts_and_version_overrides() {
     let error = InstallPlanner::plan(&[entry(install)], request(Some("0.2.0"))).unwrap_err();
     assert_eq!(
         error,
-        InstallPlanError::PipVersionMismatch {
-            requested: "0.2.0".into(),
+        InstallPlanError::VersionMismatch {
             catalog: "0.3.0".into(),
         }
     );

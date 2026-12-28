@@ -101,7 +101,7 @@ pub enum InstallStepAction {
     PipInstall {
         /// Pip package name (e.g. "meshy-dcc-maya").
         package: String,
-        /// Optional exact package version requested by the user.
+        /// Exact version of the catalog artifact.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         version: Option<String>,
         /// Optional pip extras (e.g. ["maya"]).
@@ -246,8 +246,12 @@ pub enum InstallPlanError {
     InvalidArchiveChecksum,
     #[error("pip install requires a package, version, universal wheel URL, and SHA-256")]
     InvalidPipArtifact,
-    #[error("requested pip version '{requested}' differs from catalog version '{catalog}'")]
-    PipVersionMismatch { requested: String, catalog: String },
+    #[error("the catalog lists no adapter version to match --version")]
+    MissingCatalogVersion,
+    #[error(
+        "requested adapter version differs from catalog version '{catalog}'. Run without --version to install '{catalog}'."
+    )]
+    VersionMismatch { catalog: String },
     #[error("host-package install is invalid: {0}")]
     InvalidHostPackage(&'static str),
 }
@@ -417,7 +421,6 @@ pub struct InstallPlanner;
 fn validate_install_integrity(
     entry: &CatalogEntry,
     install: &CatalogInstall,
-    requested_version: Option<&str>,
 ) -> Result<(), InstallPlanError> {
     match install.install_type.as_str() {
         "git" => {
@@ -492,14 +495,6 @@ fn validate_install_integrity(
                 || !checksum.bytes().all(|byte| byte.is_ascii_hexdigit())
             {
                 return Err(InstallPlanError::InvalidPipArtifact);
-            }
-            if let Some(requested) = requested_version
-                && requested.trim() != catalog_version
-            {
-                return Err(InstallPlanError::PipVersionMismatch {
-                    requested: requested.into(),
-                    catalog: catalog_version.into(),
-                });
             }
         }
         _ => {}
@@ -638,12 +633,25 @@ impl InstallPlanner {
 
         policy::validate(&adapter)?;
 
+        // The catalog pins one artifact. --version only checks that selection.
+        if let Some(requested) = request.version.as_deref() {
+            let catalog = adapter
+                .version
+                .as_deref()
+                .map(str::trim)
+                .filter(|version| !version.is_empty())
+                .ok_or(InstallPlanError::MissingCatalogVersion)?;
+            if requested.trim() != catalog {
+                return Err(InstallPlanError::VersionMismatch {
+                    catalog: catalog.into(),
+                });
+            }
+        }
         let dcc_type = request.dcc_type.clone();
-        let version = request.version.clone().or_else(|| adapter.version.clone());
         let dcc_path = request.dcc_path.clone();
 
         if let Some(install) = &adapter.install {
-            validate_install_integrity(&adapter, install, request.version.as_deref())?;
+            validate_install_integrity(&adapter, install)?;
         }
 
         let steps = match &adapter.install {
@@ -651,7 +659,6 @@ impl InstallPlanner {
                 &adapter,
                 install,
                 &dcc_type,
-                version.clone(),
                 request.python.clone(),
                 dcc_path.clone(),
                 InstallOperatorPaths {
@@ -668,7 +675,7 @@ impl InstallPlanner {
         Ok(InstallPlan {
             next_steps,
             dcc_type,
-            version,
+            version: adapter.version.clone(),
             dcc_path,
             adapter,
             catalog: None,
@@ -682,7 +689,6 @@ impl InstallPlanner {
         entry: &CatalogEntry,
         install: &CatalogInstall,
         dcc_type: &str,
-        version: Option<String>,
         python_override: Option<String>,
         dcc_path: Option<PathBuf>,
         operator_paths: InstallOperatorPaths,
@@ -698,7 +704,7 @@ impl InstallPlanner {
                         .pip_package
                         .clone()
                         .unwrap_or_else(|| entry.name.clone()),
-                    version,
+                    version: entry.version.clone(),
                     extras: install.pip_extras.clone(),
                     python,
                     artifact_url: install.url.clone(),

@@ -113,9 +113,9 @@ pub(super) fn execution_report_for_plan(plan: &InstallPlan) -> InstallExecutionR
         status: "running".into(),
         dcc_type: dcc_type.clone(),
         adapter_version: plan
+            .adapter
             .version
             .as_deref()
-            .or(plan.adapter.version.as_deref())
             .map(|value| safe_report_identifier(value, "unknown"))
             .unwrap_or_else(|| "unknown".into()),
         core_version: env!("CARGO_PKG_VERSION").into(),
