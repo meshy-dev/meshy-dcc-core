@@ -609,7 +609,9 @@ fn a_restart_that_another_gateway_answers_is_not_reported_as_done() {
         let other = json_output(&in_elsewhere(&["gateway", "start", "--port", &port_arg]));
         assert_eq!(unsafe { libc::kill(restart.id() as i32, libc::SIGCONT) }, 0);
         let restart = restart.wait_with_output().unwrap();
+        let still_serving = get(port, "/health");
         in_elsewhere(&["gateway", "stop", "--port", &port_arg]);
+        assert!(matches!(still_serving, Some((200, _))), "{restart:?}");
 
         assert!(!restart.status.success(), "{restart:?}");
         let said = String::from_utf8_lossy(&restart.stderr);
@@ -617,7 +619,12 @@ fn a_restart_that_another_gateway_answers_is_not_reported_as_done() {
             said.contains("another one that this command did not start"),
             "{said}"
         );
-        if !by_flag {
+        if by_flag {
+            assert!(
+                said.contains(&format!("process {}", other["pid"])),
+                "{said}"
+            );
+        } else {
             let error: Value = serde_json::from_slice(&restart.stderr).unwrap();
             let error = &error["error"];
             assert_eq!(

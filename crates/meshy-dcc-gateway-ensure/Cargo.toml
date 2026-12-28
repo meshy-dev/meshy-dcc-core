@@ -16,6 +16,7 @@ meshy-dcc-updater.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
@@ -24,5 +25,4 @@ workspace-hack = { version = "0.1", path = "../workspace-hack" }
 windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
 
 [dev-dependencies]
-tempfile.workspace = true
 meshy-dcc-test-utils = { workspace = true }

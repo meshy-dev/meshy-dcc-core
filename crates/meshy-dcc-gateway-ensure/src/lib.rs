@@ -784,13 +784,37 @@ pub fn read_pid_from_pidfile(pidfile: Option<&Path>) -> Option<u32> {
     raw.trim().parse::<u32>().ok()
 }
 
+fn pidfile_temp(path: &Path) -> anyhow::Result<tempfile::NamedTempFile> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("creating pidfile directory {}", dir.display()))?;
+    tempfile::Builder::new()
+        .make_in(dir, |p| File::create_new(p))
+        .map_err(|err| {
+            anyhow::anyhow!(
+                "cannot create files in {} for PID publication (write access required): {err}",
+                dir.display()
+            )
+        })
+}
+
+/// Check before stopping a running gateway or detaching its replacement.
+pub fn check_pidfile_directory(path: &Path) -> anyhow::Result<()> {
+    pidfile_temp(path).map(drop)
+}
+
 /// Write a PID to a pidfile, creating parent directories as needed.
 pub fn write_pidfile(path: &Path, pid: u32) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating pidfile dir {}", parent.display()))?;
-    }
-    std::fs::write(path, format!("{pid}\n"))
+    use std::io::Write;
+
+    // Use a sibling and std's rename, which can replace an open destination
+    // on Windows. Readers see the previous PID or the complete new one.
+    let mut tmp = pidfile_temp(path)?;
+    writeln!(tmp, "{pid}")
+        .and_then(|()| std::fs::rename(tmp.into_temp_path(), path))
         .with_context(|| format!("writing pidfile {}", path.display()))
 }
 
@@ -1131,6 +1155,42 @@ mod tests {
         let path = tmp.path().join("test.pid");
         std::fs::write(&path, "12345\n").unwrap();
         assert_eq!(read_pid_from_pidfile(Some(&path)), Some(12345));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pidfile_needs_a_writable_directory_even_if_the_file_is_writable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("gateway.pid");
+        write_pidfile(&path, 12345).unwrap();
+        let original = dir.path().metadata().unwrap().permissions();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        // A privileged runner may still be able to create files here.
+        let writable = File::create_new(dir.path().join("probe")).is_ok();
+        let result = check_pidfile_directory(&path);
+        std::fs::set_permissions(dir.path(), original).unwrap();
+        if !writable {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("create files in"), "{error}");
+            assert!(error.contains(&dir.path().display().to_string()), "{error}");
+        }
+        assert_eq!(read_pid_from_pidfile(Some(&path)), Some(12345));
+    }
+
+    #[test]
+    fn replacing_a_pidfile_leaves_an_open_reader_on_the_old_value() {
+        use std::io::Read;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("gateway.pid");
+        write_pidfile(&path, 12345).unwrap();
+        let mut reader = File::open(&path).unwrap();
+        write_pidfile(&path, 987).unwrap();
+        assert_eq!(read_pid_from_pidfile(Some(&path)), Some(987));
+        let mut old = String::new();
+        reader.read_to_string(&mut old).unwrap();
+        assert_eq!(old, "12345\n");
     }
 
     #[test]
