@@ -249,13 +249,14 @@ on its next start, or at once with `meshy-dcc gateway restart`.
    ```sh
    meshy-dcc auth login              # browser PKCE flow (add --region cn for China)
    meshy-dcc auth login --device     # headless/SSH device-code flow
-   meshy-dcc auth status             # account, plan, region, expiry and source (never prints tokens)
+   meshy-dcc auth status             # stored sign-in: region, expiry, source (never prints tokens)
+   meshy-dcc auth status --verify    # also asks Meshy for the account's email and plan
    ```
 
-   `account` in the status is the account imports by task ID use; its `email` is `null`
-   when Meshy gives none. The command asks Meshy over the network and renews an expiring
-   sign-in first. When that fails, `account_error` says why and the rest of the status
-   still holds.
+   `auth status` only reads this computer. Use `--verify` when it matters which account it
+   is: `account` is the one imports by task ID use, and its `email` is `null` when Meshy
+   gives none. It renews an expiring sign-in first. When Meshy cannot be asked,
+   `account_error` says why and the rest of the status still holds.
 
 2. List assets on the user's Meshy account, or use a task ID that Meshy's hosted tools or
    the `meshy` CLI returned:

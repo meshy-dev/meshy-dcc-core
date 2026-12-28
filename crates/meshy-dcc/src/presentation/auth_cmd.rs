@@ -32,8 +32,12 @@ pub(crate) enum AuthAction {
         #[arg(long, default_value = "global", value_parser = ["global", "cn"])]
         region: String,
     },
-    /// Show the signed-in account, plan, region, expiry, and credential source (never prints tokens).
-    Status,
+    /// Show the sign-in stored on this computer: region, expiry, and credential source (never prints tokens).
+    Status {
+        /// Also ask Meshy for the account's email and plan. Renews an expiring sign-in first.
+        #[arg(long)]
+        verify: bool,
+    },
     /// Clear stored Meshy OAuth credentials.
     Logout,
 }
@@ -134,9 +138,20 @@ pub(crate) async fn run_auth(action: AuthAction) -> anyhow::Result<Value> {
                     }))
                 }
             }
-            AuthAction::Status => {
+            AuthAction::Status { verify: false } => {
+                let stored = store.status(true)?;
+                let mut status = serde_json::to_value(&stored)?;
+                if stored.signed_in {
+                    status["account_hint"] = json!(
+                        "Run `meshy-dcc auth status --verify` to ask Meshy for the account's \
+                         email and plan."
+                    );
+                }
+                Ok(status)
+            }
+            AuthAction::Status { verify: true } => {
                 let profile = CloudProfile::from_env(stored_region(&store));
-                auth_status(AuthManager::new(store, profile)?).await
+                verified_status(AuthManager::new(store, profile)?).await
             }
             AuthAction::Logout => {
                 let removed = store.clear().await?;
@@ -161,12 +176,12 @@ fn stored_region(store: &TokenStore) -> Region {
         .unwrap_or(Region::Global)
 }
 
-/// The sign-in stored on this computer, with the account Meshy says it is:
+/// `auth status --verify`: the stored sign-in, with the account Meshy says it is:
 /// `account` (`email`, `plan`), or `account_error` when Meshy could not be
 /// asked. The command succeeds either way, and a sign-in that could not be
 /// renewed now stays as it was.
 #[cfg(feature = "meshy-cloud")]
-async fn auth_status(auth: AuthManager) -> anyhow::Result<Value> {
+async fn verified_status(auth: AuthManager) -> anyhow::Result<Value> {
     let store = auth.store().clone();
     let before = store.status(true)?;
     if !before.signed_in {

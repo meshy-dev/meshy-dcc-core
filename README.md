@@ -113,7 +113,7 @@ by task ID when the account signed in with `meshy-dcc auth login` can see the
 task, and by file path otherwise:
 
 ```sh
-meshy-dcc auth status            # the signed-in account and its plan
+meshy-dcc auth status --verify   # the signed-in account and its plan
 meshy-dcc import --instance-id <id> --task-id <task-id> --format glb
 meshy-dcc import --instance-id <id> --path /absolute/model.glb
 ```

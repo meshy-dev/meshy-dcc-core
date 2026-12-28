@@ -27,6 +27,15 @@ one version line.
 - Connectors can declare `accepts_multiple_animations`, which `/webapp/v1/status`
   reports, and check what they imported with
   `meshy_dcc_core.asset_import.check_imported_animations`.
+- `meshy-dcc auth status --verify` asks Meshy for the email and plan of the
+  account that imports use, also with `MESHY_API_KEY`. It renews an expiring
+  sign-in first. When Meshy cannot be asked, `account_error` says why and the
+  rest of the status is still shown. Without `--verify`, `auth status` reads
+  only this computer, as before.
+- Failed calls to Meshy's cloud have error codes of their own in the structured
+  output: `NOT_SIGNED_IN`, `ACCESS_DENIED`, `TASK_NOT_FOUND`, `PLAN_OR_CREDITS`,
+  `RATE_LIMITED` and `MESHY_UNAVAILABLE`, in place of `GENERAL_ERROR`. The exit
+  code stays 1.
 
 ### Changed
 
@@ -44,6 +53,8 @@ one version line.
 - When telemetry is turned off only in the current terminal, a gateway started
   there runs without the background service on macOS and Linux. The command now
   says so, and how to turn telemetry off for good and keep the service.
+- When `meshy-dcc import --task-id` finds no such task, the error names the
+  account it looked in and says how to import the file with `--path`.
 
 ### Fixed
 
