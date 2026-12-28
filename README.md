@@ -55,8 +55,10 @@ irm https://cdn.meshy.ai/meshy-dcc-core/install.ps1 | iex
 If you use the Windows installer, update with that installer. The script
 will leave it in charge unless you specify another install directory.
 Setup puts its folder first on the user PATH. It removes older script files
-from `~\.local\bin` only when the set matches a known release. Uninstalling
-does not restore those files. You can run the script again after uninstalling.
+from `~\.local\bin` only when all remaining files match one known release.
+If files are in use, close older processes and rerun setup to finish cleanup.
+Uninstalling does not restore those files. You can run the script again after
+uninstalling.
 
 Restart terminals and agents after changing installations. If the version
 still looks wrong, run the newer CLI by its full path. On Windows the default command is
@@ -65,9 +67,9 @@ still looks wrong, run the newer CLI by its full path. On Windows the default co
 & "$env:LOCALAPPDATA\Programs\Meshy DCC\meshy-dcc.exe" doctor
 ```
 
-Check `cli.path_conflict` for competing copies in PATH order. Unknown
-versions are left blank. Update or remove package-managed copies through
-their own package manager.
+Check `cli.path_conflict` for competing copies in PATH order and leftover
+servers without a CLI in the same folder. Unknown versions are left blank.
+Update or remove package-managed copies through their own package manager.
 
 To install with npm, run
 

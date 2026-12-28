@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -300,7 +301,7 @@ def test_opening_it_installs_and_the_finish_page_opens_nothing(localized):
 
 
 @pytest.mark.parametrize("language", list(LANGUAGES))
-def test_a_failed_service_is_not_called_complete(language, tmp_path):
+def test_a_failed_service_is_not_called_complete(language, tmp_path, script_install):
     # findstr takes the installer's arguments for files, finds none and fails.
     broken = tmp_path / "bin"
     broken.mkdir()
@@ -319,6 +320,8 @@ def test_a_failed_service_is_not_called_complete(language, tmp_path):
         assert title not in texts
         user32.PostMessageW(_wait_for(installer, FINISH[language]), BM_CLICK, 0, None)
         assert installer.wait(timeout=60) == 0
+    cli, server, launcher, _, _ = script_install
+    assert all(p.exists() for p in (cli, server, launcher))
 
 
 def test_the_finish_page_is_sharp_on_a_scaled_display(localized):
@@ -349,9 +352,9 @@ def test_silent_install_upgrade_and_uninstall(localized, tmp_path):
     assert _value(UNINSTALL_KEY, "DisplayVersion") is None
 
 
-def test_install_over_script_and_then_run_script_again(localized, tmp_path):
-    language, installer = localized
-    # Same layout as install.ps1, including the extra name for the CLI.
+@pytest.fixture
+def script_install():
+    """Seed the default script directory and unexpanded user PATH on a clean runner."""
     folder = Path.home() / ".local/bin"
     folder.mkdir(parents=True, exist_ok=True)
     cli = folder / "meshy-dcc.exe"
@@ -366,30 +369,93 @@ def test_install_over_script_and_then_run_script_again(localized, tmp_path):
             shutil.copy(Path(BIN_DIR) / cli.name, cli)
             server.hardlink_to(cli)
             shutil.copy(Path(BIN_DIR) / launcher.name, launcher)
-            if language == "English":
-                # A handle without delete sharing blocks cleanup but not the installation.
-                with cli.open("rb"):
-                    subprocess.run([str(installer), "/S"], timeout=180, check=True)
-                    _assert_installed()
-                    assert _value("Environment", "Path") == f"{INSTALL_DIR};{old}"
-                    assert cli.exists()
-            subprocess.run([str(installer), "/S"], timeout=180, check=True)
-            _assert_installed()
-            assert _value("Environment", "Path") == f"{INSTALL_DIR};{old}"
-            assert not any(p.exists() for p in (cli, server, launcher))
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "scripts/install-cli.ps1")],
-                env={**os.environ, "MESHY_DCC_VERSION": "invalid"},
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=True,
-            )
-            assert "Windows installer" in result.stdout
-            _uninstall(tmp_path)
-            assert _value("Environment", "Path") == old
-            assert folder.is_dir()
+            yield cli, server, launcher, key, old
         finally:
             for file in (cli, launcher, server):
                 file.unlink(missing_ok=True)
             winreg.SetValueEx(key, "Path", 0, kind, original)
+
+
+def test_install_over_script_and_then_run_script_again(localized, tmp_path, script_install):
+    language, installer = localized
+    cli, server, launcher, key, old = script_install
+    if language == "English":
+        # A handle without delete sharing blocks cleanup but not the installation.
+        with cli.open("rb"):
+            subprocess.run([str(installer), "/S"], timeout=180, check=True)
+            _assert_installed()
+            assert winreg.QueryValueEx(key, "Path") == (f"{INSTALL_DIR};{old}", winreg.REG_EXPAND_SZ)
+            assert cli.exists()
+    subprocess.run([str(installer), "/S"], timeout=180, check=True)
+    _assert_installed()
+    assert winreg.QueryValueEx(key, "Path") == (f"{INSTALL_DIR};{old}", winreg.REG_EXPAND_SZ)
+    assert not any(p.exists() for p in (cli, server, launcher))
+    result = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "scripts/install-cli.ps1")],
+        env={**os.environ, "MESHY_DCC_VERSION": "invalid"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    assert "Windows installer" in result.stdout
+    _uninstall(tmp_path)
+    assert winreg.QueryValueEx(key, "Path") == (old, winreg.REG_EXPAND_SZ)
+    assert cli.parent.is_dir()
+
+
+def _run_helper(out: Path):
+    return subprocess.run(
+        [
+            "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(out / "install-path.ps1"), "-Action", "add", "-Version", "0.4.3",
+        ],
+        env={**os.environ, "MESHY_DCC_INSTDIR": str(INSTALL_DIR)},
+        capture_output=True,
+        timeout=30,
+    )
+
+
+def test_no_user_path_skips_migration(tmp_path, script_install):
+    cli, server, launcher, key, _ = script_install
+    winreg.DeleteValue(key, "Path")
+    shutil.copy(ROOT / "packaging/windows/install-path.ps1", tmp_path)
+    shutil.copy(ROOT / "packaging/legacy-releases.json", tmp_path)
+    result = _run_helper(tmp_path)
+    assert result.returncode == 0, result
+    assert b"doctor" not in result.stdout
+    assert all(p.exists() for p in (cli, server, launcher))
+    assert winreg.QueryValueEx(key, "Path") == (str(INSTALL_DIR), winreg.REG_EXPAND_SZ)
+
+
+@pytest.mark.parametrize("hardlink", [False, True])
+def test_running_server_warns_until_retry_after_exit(tmp_path, script_install, hardlink):
+    cli, server, launcher, key, old = script_install
+    # Use a real mapped image that won't exit during service registration.
+    if not hardlink:
+        server.unlink()
+    shutil.copyfile(Path(os.environ["SYSTEMROOT"]) / "System32/ping.exe", server)
+    assert server.samefile(cli) == hardlink
+    record = {"version": "0.4.0" if hardlink else "0.3.0"}
+    for name, file in (("cli", cli), ("server", server), ("launcher", launcher)):
+        record[name] = hashlib.sha256(file.read_bytes()).hexdigest()
+    (tmp_path / "legacy-releases.json").write_text(json.dumps([record]), encoding="utf-8")
+    shutil.copy(ROOT / "packaging/windows/install-path.ps1", tmp_path)
+    with subprocess.Popen([server, "-t", "127.0.0.1"], stdout=subprocess.DEVNULL) as running:
+        try:
+            for attempt in range(2):
+                # Recreate the previous installer's partial cleanup on retry.
+                if attempt and not hardlink:
+                    cli.unlink()
+                result = _run_helper(tmp_path)
+                assert running.poll() is None
+                assert result.returncode == 2, result
+                assert b"doctor" in result.stdout
+                assert server.exists() and launcher.exists()
+                assert cli.exists() == (hardlink or attempt == 0)
+                assert winreg.QueryValueEx(key, "Path") == (f"{INSTALL_DIR};{old}", winreg.REG_EXPAND_SZ)
+        finally:
+            running.terminate()
+    result = _run_helper(tmp_path)
+    assert result.returncode == 0, result
+    assert not any(p.exists() for p in (cli, server, launcher))

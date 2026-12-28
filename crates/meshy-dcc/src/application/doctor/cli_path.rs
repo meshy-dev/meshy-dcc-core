@@ -15,6 +15,9 @@ fn inspect(dirs: impl IntoIterator<Item = PathBuf>, current: &Path) -> Option<Va
     let current = current.canonicalize().ok()?;
     let mut seen = std::collections::HashSet::new();
     let mut paths = Vec::new();
+    let mut seen_servers = std::collections::HashSet::new();
+    let mut orphaned_servers = Vec::new();
+    let server_name = format!("meshy-dcc-server{}", std::env::consts::EXE_SUFFIX);
     #[cfg(windows)]
     let names = [
         "meshy-dcc.com",
@@ -32,6 +35,15 @@ fn inspect(dirs: impl IntoIterator<Item = PathBuf>, current: &Path) -> Option<Va
             .map(|name| dir.join(name))
             .find(|p| executable(p))
         else {
+            // A failed cleanup can leave only the legacy gateway entry point.
+            // Hosts can still launch it, but it cannot shadow the CLI.
+            let server = dir.join(&server_name);
+            if executable(&server)
+                && let Ok(real) = server.canonicalize()
+                && seen_servers.insert(real.clone())
+            {
+                orphaned_servers.push(json!({"path": server, "version": version_of(&real)}));
+            }
             continue;
         };
         let Ok(real) = path.canonicalize() else {
@@ -42,14 +54,15 @@ fn inspect(dirs: impl IntoIterator<Item = PathBuf>, current: &Path) -> Option<Va
             paths.push((path, real));
         }
     }
-    if paths.is_empty() {
+    if paths.is_empty() && orphaned_servers.is_empty() {
         return None;
     }
+    let first = paths.first().map(|(path, _)| path.clone());
     // Also cover an explicit invocation of the newer CLI from outside PATH.
     if seen.insert(current.clone()) {
         paths.push((current.clone(), current.clone()));
     }
-    if paths.len() < 2 {
+    if paths.len() < 2 && orphaned_servers.is_empty() {
         return None;
     }
     let copies: Vec<_> = paths
@@ -65,6 +78,7 @@ fn inspect(dirs: impl IntoIterator<Item = PathBuf>, current: &Path) -> Option<Va
         .collect();
     let version = |copy: &Value| Version::parse(copy["version"].as_str()?).ok();
     let older_first = version(&copies[0]).and_then(|first| {
+        copies.get(1)?;
         let others = &copies[1..];
         if others.iter().filter_map(version).any(|v| v > first) {
             Some(true)
@@ -75,14 +89,19 @@ fn inspect(dirs: impl IntoIterator<Item = PathBuf>, current: &Path) -> Option<Va
                 .then_some(false)
         }
     });
-    let hint = if older_first == Some(true) {
-        "PATH selects an older meshy-dcc first. Move the newer folder ahead of it or upgrade the first copy with its installer. Restart terminals and agents."
-    } else {
-        "Multiple meshy-dcc copies found. Check the first PATH entry below, put the preferred folder first and restart terminals and agents."
-    };
-    Some(
-        json!({"first": copies[0]["path"], "copies": copies, "older_first": older_first, "hint": hint}),
-    )
+    let mut hints = Vec::new();
+    if older_first == Some(true) {
+        hints.push("PATH selects an older meshy-dcc first. Move the newer folder ahead of it or upgrade the first copy with its installer. Restart terminals and agents.");
+    } else if copies.len() > 1 {
+        hints.push("Multiple meshy-dcc copies found. Check the first PATH entry below, put the preferred folder first and restart terminals and agents.");
+    }
+    if !orphaned_servers.is_empty() {
+        hints.push("A meshy-dcc-server without its CLI is still on PATH. Close old processes and rerun setup, or check the listed server with its installer before restarting connected apps.");
+    }
+    Some(json!({
+        "first": first, "copies": copies, "older_first": older_first,
+        "orphaned_servers": orphaned_servers, "hint": hints.join(" "),
+    }))
 }
 
 fn executable(path: &Path) -> bool {
@@ -155,7 +174,7 @@ fn version_of(path: &Path) -> Option<String> {
     .ok()?;
     releases
         .iter()
-        .find(|r| r["cli"] == hash || r["macos"] == hash)?["version"]
+        .find(|r| r["cli"] == hash || r["server"] == hash || r["macos"] == hash)?["version"]
         .as_str()
         .map(str::to_owned)
 }
@@ -193,6 +212,35 @@ mod tests {
         assert_eq!(finding["copies"][0]["version"], "0.2.0");
         assert!(finding["hint"].as_str().unwrap().contains("PATH"));
         assert!(inspect([new.clone(), new], &exe).is_none());
+    }
+
+    #[test]
+    fn reports_a_leftover_server_separately_from_cli_resolution() {
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join("old");
+        fs::create_dir(&old).unwrap();
+        let server = old.join(format!("meshy-dcc-server{}", std::env::consts::EXE_SUFFIX));
+        let exe = root
+            .path()
+            .join(format!("meshy-dcc{}", std::env::consts::EXE_SUFFIX));
+        for file in [&server, &exe] {
+            fs::write(file, "unknown").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let finding = inspect([old.clone(), old.clone(), root.path().into()], &exe).unwrap();
+        assert_eq!(finding["first"], json!(exe));
+        assert_eq!(finding["copies"].as_array().unwrap().len(), 1);
+        assert_eq!(finding["older_first"], Value::Null);
+        assert_eq!(
+            finding["orphaned_servers"],
+            json!([{"path": server, "version": null}])
+        );
+        assert!(finding["hint"].as_str().unwrap().contains("server"));
+        assert!(inspect([old], &exe).unwrap()["first"].is_null());
     }
 
     #[test]

@@ -1432,3 +1432,46 @@ if ([IO.File]::ReadAllText($other) -ne 'fixture') { throw 'other' }
         check=True,
         timeout=30,
     )
+
+
+def test_powershell_migration_retries_every_subset_of_a_verified_install(tmp_path: Path) -> None:
+    wrapper = tmp_path / "retry.ps1"
+    wrapper.write_text(
+        r"""
+. $env:HELPER
+$bin = $env:BIN_DIR
+$files = @('meshy-dcc.exe', 'meshy-dcc-server.exe', 'meshy-dcc-launcher.exe') |
+    ForEach-Object { Join-Path $bin $_ }
+$hashes = foreach ($file in $files) {
+    [IO.File]::WriteAllText($file, $file)
+    Get-BinaryHash $file
+    [IO.File]::Delete($file)
+}
+$records = @([pscustomobject]@{version='0.3.0'; cli=$hashes[0]; server=$hashes[1]; launcher=$hashes[2]})
+foreach ($mask in 1..7) {
+    foreach ($i in 0..2) {
+        if ($mask -band (1 -shl $i)) { [IO.File]::WriteAllText($files[$i], $files[$i]) }
+    }
+    if (!(Remove-ScriptInstall $bin '0.4.3' $records)) { throw "retry failed: $mask" }
+    foreach ($file in $files) {
+        if (Test-Path -LiteralPath $file) { throw "retry skipped: $mask $file" }
+    }
+}
+[IO.File]::WriteAllText($files[1], $files[1])
+[IO.File]::WriteAllText($files[2], 'different')
+if (Remove-ScriptInstall $bin '0.4.3' $records) { throw 'unknown partial install' }
+if ([IO.File]::ReadAllText($files[1]) -ne $files[1]) { throw 'partial deletion' }
+if ([IO.File]::ReadAllText($files[2]) -ne 'different') { throw 'foreign file' }
+""",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [_powershell(), "-NoProfile", "-File", str(wrapper)],
+        env={
+            **_isolated_env(tmp_path),
+            "HELPER": str(ROOT / "packaging/windows/install-path.ps1"),
+            "BIN_DIR": str(tmp_path),
+        },
+        check=True,
+        timeout=30,
+    )

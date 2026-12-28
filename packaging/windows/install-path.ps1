@@ -38,28 +38,35 @@ function Remove-ScriptInstall([string] $Bin, [string] $NewVersion, $Records) {
             return $false
         }
     }
-    $cli = Join-Path $Bin 'meshy-dcc.exe'
-    if (!(Test-Path -LiteralPath $cli)) { return $true }
+    $files = [ordered]@{
+        cli = Join-Path $Bin 'meshy-dcc.exe'
+        server = Join-Path $Bin 'meshy-dcc-server.exe'
+        launcher = Join-Path $Bin 'meshy-dcc-launcher.exe'
+    }
+    $present = @($files.Keys | Where-Object { Test-Path -LiteralPath $files[$_] })
+    if (!$present.Count) { return $true }
     if (Test-Path -LiteralPath (Join-Path $Bin 'meshy-dcc.package-manager.json')) { return $false }
 
-    # Old scripts left no receipt and these binaries have no version resource.
-    # Require the whole release set in the default directory. Never run it.
-    $server = Join-Path $Bin 'meshy-dcc-server.exe'
-    $launcher = Join-Path $Bin 'meshy-dcc-launcher.exe'
-    $hash = Get-BinaryHash $cli
-    # Records are stable releases. An equal numeric version (including
-    # a prerelease of it) never supersedes the installed stable release.
+    # An interrupted cleanup may have removed any subset, including the CLI.
+    # Every remaining file must match its role in the same older release.
     $numeric = [version]($NewVersion -split '[-+]', 2)[0]
-    foreach ($record in $Records) {
-        if ($record.cli -ne $hash -or [version]$record.version -ge $numeric) { continue }
-        if ($record.server -ne (Get-BinaryHash $server)) { return $false }
-        if ($record.launcher -and $record.launcher -ne (Get-BinaryHash $launcher)) { return $false }
-        [IO.File]::Delete($cli)
-        [IO.File]::Delete($server)
-        if ($record.launcher) { [IO.File]::Delete($launcher) }
-        return $true
+    $releases = @($Records | Where-Object { [version]$_.version -lt $numeric })
+    foreach ($role in $present) {
+        $hash = Get-BinaryHash $files[$role]
+        $releases = @($releases | Where-Object { $_.$role -eq $hash })
+        if (!$releases.Count) { return $false }
     }
-    return $false
+
+    # Probe each image before deleting any name. Close each handle immediately
+    # because the CLI and server may be hard links to the same file. A later
+    # lock or delete denial is still possible, so retries recheck all survivors.
+    foreach ($role in $present) {
+        [IO.File]::Open($files[$role], 'Open', 'ReadWrite', 'None').Dispose()
+    }
+    foreach ($role in $present) {
+        [IO.File]::Delete($files[$role])
+    }
+    return $true
 }
 
 if (!$Action) { return }
@@ -79,13 +86,13 @@ try {
 if ($Action -eq 'add' -and $Version) {
     $bin = Join-Path $HOME '.local\bin'
     # A default script installation also put this directory on the user PATH.
-    if ($dir.TrimEnd('\') -eq $bin -or (Edit-Path $raw $bin 'remove') -ceq $raw) { return }
+    if ($dir.TrimEnd('\') -eq $bin -or (Edit-Path $raw $bin 'remove') -ceq [string]$raw) { return }
     try {
         $records = Get-Content -LiteralPath "$PSScriptRoot\legacy-releases.json" -Raw | ConvertFrom-Json
         if (Remove-ScriptInstall $bin $Version $records) { return }
     } catch {
         Write-Warning $_.Exception.Message
     }
-    Write-Warning "Could not verify or remove the old installation in $bin. Run the new meshy-dcc doctor."
+    Write-Warning "Could not verify or remove the old installation in $bin. Close old Meshy DCC processes, retry setup and run the new meshy-dcc doctor."
     exit 2
 }

@@ -126,8 +126,8 @@ LangString ServiceFailed ${LANG_SIMPCHINESE} "Meshy DCC 已安装，但后台服
   Delete "$INSTDIR\${NAME}.old"
 !macroend
 
-LangString OlderCopy ${LANG_ENGLISH} "Meshy DCC is installed. Some files in ~\.local\bin could not be verified or removed. Close any old Meshy DCC processes and check which copy your terminal uses in PowerShell:$\r$\n& $\"$INSTDIR\meshy-dcc.exe$\" doctor"
-LangString OlderCopy ${LANG_SIMPCHINESE} "Meshy DCC 已安装。无法确认或移除 ~\.local\bin 中的部分文件。请关闭旧版 Meshy DCC 进程，在 PowerShell 中检查终端使用的版本：$\r$\n& $\"$INSTDIR\meshy-dcc.exe$\" doctor"
+LangString OlderCopy ${LANG_ENGLISH} "Meshy DCC is installed. Some files in ~\.local\bin could not be verified or removed. Close any old Meshy DCC processes, run setup again and check which copy your terminal uses in PowerShell:$\r$\n& $\"$INSTDIR\meshy-dcc.exe$\" doctor"
+LangString OlderCopy ${LANG_SIMPCHINESE} "Meshy DCC 已安装。无法确认或移除 ~\.local\bin 中的部分文件。请关闭旧版 Meshy DCC 进程，重新运行安装包，再在 PowerShell 中检查终端使用的版本：$\r$\n& $\"$INSTDIR\meshy-dcc.exe$\" doctor"
 LangString PathFailed ${LANG_ENGLISH} "Could not update your PATH. Check the entry for $INSTDIR and restart your terminal and agents."
 LangString PathFailed ${LANG_SIMPCHINESE} "无法更新用户 PATH。请检查 $INSTDIR 这一项，并重启终端和智能体。"
 
