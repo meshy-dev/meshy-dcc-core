@@ -292,6 +292,13 @@ impl JobRecord {
         })
     }
 
+    /// Website polling ends after 35 minutes. If sign-in, launch, preparation
+    /// and download all ran long, leave time for a final poll. Interactive
+    /// clients give preparation and sign-in separate clocks.
+    fn import_deadline(&self) -> Option<Instant> {
+        (!self.request.interactive).then(|| self.created_at + Duration::from_secs(35 * 60 - 30))
+    }
+
     /// Mark the job ended. Returns its staged directory when it is to be
     /// removed now.
     fn finish(&mut self) -> Option<PathBuf> {
@@ -1693,16 +1700,18 @@ impl JobContext {
             }
         };
         let mut kept = false;
+        let mut deadline = None;
         self.jobs.update(job_id, |job| {
             job.stage = "importing".to_string();
             job.staged = Some(staged.clone());
+            deadline = job.import_deadline();
             kept = true;
         });
         if !kept {
             remove_dirs(&[staged.staging_dir]);
             return;
         }
-        self.import(job_id, &target, &request, &staged, &contents)
+        self.import(job_id, &target, &request, &staged, &contents, deadline)
             .await;
     }
 
@@ -1968,8 +1977,15 @@ impl JobContext {
         let id = job_id.clone();
         let cancelled = record.cancelled.clone();
         self.spawn_job(job_id, cancelled, async move {
-            ctx.import(&id, &target, &record.request, &staged, &record.contents)
-                .await;
+            ctx.import(
+                &id,
+                &target,
+                &record.request,
+                &staged,
+                &record.contents,
+                record.import_deadline(),
+            )
+            .await;
         });
     }
 
@@ -1980,6 +1996,7 @@ impl JobContext {
         request: &ValidatedImportRequest,
         staged: &StagedAsset,
         contents: &FileContents,
+        deadline: Option<Instant>,
     ) {
         // Meshy packages name their images by material channel.
         let textures = meshy_texture_channels(&staged.primary_file, &staged.texture_files);
@@ -1990,6 +2007,7 @@ impl JobContext {
             staged,
             &textures,
             contents,
+            deadline,
         )
         .await;
         let unknown =
@@ -2263,6 +2281,17 @@ mod tests {
         let job_id = record.job_id.clone();
         assert!(matches!(store.admit(record), Admission::Inserted(_)));
         job_id
+    }
+
+    #[test]
+    fn only_website_imports_share_a_deadline_with_the_polling_client() {
+        let mut job = JobRecord::running(&request(1), "importing");
+        assert!(job.import_deadline().is_none());
+        job.request.interactive = false;
+        assert_eq!(
+            job.import_deadline(),
+            Some(job.created_at + Duration::from_secs(2070))
+        );
     }
 
     /// Nobody answers a non-interactive job's question: an open project ends

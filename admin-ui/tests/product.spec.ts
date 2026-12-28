@@ -863,7 +863,7 @@ test.describe('meshy-dcc ui', () => {
         await card.locator('.pd-pending-alert').getByRole('button', { name: 'Import as Resource' }).click();
       }
       await expect(card.getByText('Blender did not answer in time.')).toBeVisible();
-      await expect(card.getByText('Check the scene before importing it again.', { exact: false })).toBeVisible();
+      await expect(card.getByText('may still be importing', { exact: false })).toBeVisible();
 
       // Confirming again would only find that job; an explicit retry is a
       // new import.
@@ -1042,7 +1042,7 @@ test.describe('meshy-dcc ui', () => {
     const card = page.getByRole('region', { name: 'Confirm Send To Import' });
     await card.getByRole('button', { name: 'Confirm & Import' }).click();
     await expect(card.getByText('this request_id was already used for a different import')).toBeVisible();
-    await expect(card.getByText('Check the scene before importing it again.', { exact: false })).toBeVisible();
+    await expect(card.getByText('Wait for the app to finish and check the scene before sending again.', { exact: false })).toBeVisible();
     await expect(card.getByRole('button', { name: 'Confirm & Import' })).toBeDisabled();
 
     await card.getByRole('button', { name: 'Not in Blender? Import again' }).click();

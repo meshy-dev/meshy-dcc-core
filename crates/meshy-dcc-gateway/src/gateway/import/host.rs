@@ -23,7 +23,7 @@ use meshy_dcc_lifecycle::application::instance_launch::{
 use crate::gateway::backend_client::call_backend;
 use crate::gateway::capability::{CapabilityRecord, tool_slug};
 use crate::gateway::capability_service::{
-    call_service, policy_denied_error, safe_discovery_target,
+    call_service, import_backend_timeout, policy_denied_error, safe_discovery_target,
 };
 use crate::gateway::http_registration::entry_mcp_url;
 use crate::gateway::state::GatewayState;
@@ -412,7 +412,7 @@ impl ImportHost for GatewayImportHost {
             "tools/call",
             Some(params),
             Some(request_id.to_string()),
-            budget.min(self.gateway.backend_timeout),
+            budget.min(import_backend_timeout(self.gateway.backend_timeout)),
         )
         .await
         .map_err(|error| HostError::new(call_error_code(&error), error, false))

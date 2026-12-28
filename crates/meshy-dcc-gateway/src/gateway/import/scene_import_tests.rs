@@ -1497,6 +1497,62 @@ async fn a_reported_failure_is_import_failed_with_the_error_message() {
     assert!(staged_dirs(&root).is_empty());
 }
 
+/// Both the indexed REST path and the MCP fallback must outlast the
+/// gateway's usual two minutes. Advance time only after dispatch.
+#[tokio::test]
+async fn a_multi_animation_import_can_take_more_than_two_minutes() {
+    for indexed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let mut gs = gateway_state(dir.path());
+        gs.backend_timeout = Duration::from_secs(120);
+        let cdn = cdn().await;
+        let adapter = adapter(
+            Arc::new(|_, _| mcp_text(&imported(&["Hero"]), false)),
+            Some(Duration::from_secs(125)),
+        )
+        .await;
+        let id = register(
+            &gs,
+            "blender",
+            adapter.port,
+            Some(declaration("blender", &["glb"], true, false)),
+            OLD,
+        );
+        if indexed {
+            index_import_tool(&gs, "blender", &id);
+        }
+        let redeemer = MockRedeemer::signed_in();
+        redeemer.answer(
+            &ticket(1),
+            MockAnswer::Skinned {
+                url: cdn.url("/hero.glb"),
+                format: "glb".into(),
+                animations: vec!["Walk".into(), "Run".into()],
+            },
+        );
+        let app = routes(&service_for(&gs, &cdn, staging.path()).with_ticket_redeemer(redeemer));
+        let (status, accepted) =
+            post_import(&app, json!({"dcc_type": "blender", "ticket": ticket(1)})).await;
+        assert_eq!(status, 202, "{accepted}");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while adapter.import_calls().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(122)).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::time::resume();
+        let job = settle(&app, accepted["job_id"].as_str().unwrap()).await;
+        assert_eq!(job["status"], "ok", "indexed={indexed}: {job}");
+        assert_eq!(adapter.import_calls().len(), 1);
+    }
+}
+
 /// A call that reached the connector and then timed out may have imported:
 /// it is not retryable, and its staged files stay an hour for the connector.
 #[tokio::test]
