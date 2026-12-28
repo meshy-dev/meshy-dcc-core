@@ -140,6 +140,7 @@ See [Refused input and unknown outcomes](instance-lifecycle.md#refused-input-and
 Live lifecycle replies retain project paths for the caller. Trace storage,
 audit previews and traffic recordings mask the submitted paths and omit
 path-bearing strings from replies, including nested diagnostics and JSON text.
+They also mask the entire launch argument list, including bare filenames.
 This also applies to observations made with just an operation ID. If a selected
 session contains a redacted lifecycle project, `capture replay` stops before
 sending any requests. Select a different session or issue a new request with
