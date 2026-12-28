@@ -67,7 +67,7 @@ fn caller(context: Option<&AgentContext>, session: &str) -> CallerContext {
 
 // A gateway may have its own registry. Keep observations on this connection
 // instead of sending the caller to a CLI with a different local registry.
-fn gateway_start_observation(operation: &mut Value) {
+pub(super) fn gateway_start_observation(operation: &mut Value) {
     use super::native_resources::instances::{PREFIX, ROOT_URI};
 
     if operation["action"] != "start" {
@@ -291,18 +291,4 @@ pub async fn dispatch(
 ) -> (String, bool) {
     let (value, failed) = dispatch_value(gs, args, meta, session, context).await;
     (value.to_string(), failed)
-}
-
-#[test]
-fn gateway_start_observations_target_the_exact_registered_instance() {
-    let id = uuid::Uuid::new_v4().to_string();
-    let mut operation = json!({"action":"start","result":{
-        "instance_id": id,
-        "next_action":{"id":"wait_for_instance","command":["meshy-dcc","wait-ready"]}
-    }});
-    gateway_start_observation(&mut operation);
-    let action = &operation["result"]["next_action"];
-    assert!(action.get("command").is_none());
-    let uri = format!("gateway://instances/{id}");
-    assert_eq!(action["request"]["params"]["uri"], uri);
 }

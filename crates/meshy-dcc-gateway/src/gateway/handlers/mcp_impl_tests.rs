@@ -315,24 +315,45 @@ async fn lifecycle_launch_timeout_is_unknown_and_only_suggests_observing() {
     assert_eq!(result["reason"], "outcome_unknown");
     assert_eq!(result["retryable"], false);
     assert_eq!(result["next_action"]["id"], "check_running_host");
-    // The gateway can have a private registry unrelated to the CLI default.
-    // Follow the suggested observation through the same MCP connection.
+    // Register after the timeout. This row is observable but cannot serve
+    // calls yet. A second row must not appear in an exact instance lookup.
+    use meshy_dcc_transport::discovery::types::{ServiceEntry, ServiceStatus};
+    let mut entry = ServiceEntry::new("fixture", "127.0.0.1", 18001);
+    entry.status = ServiceStatus::Booting;
+    let id = entry.instance_id.to_string();
+    gs.registry.register(entry).unwrap();
     let action = &result["next_action"];
+    let list = read_launch_observation(&gs, action).await;
+    assert_eq!(list["instances"][0]["instance_id"], id);
+    assert_eq!(list["instances"][0]["status"], "booting");
+
+    let other = ServiceEntry::new("fixture", "127.0.0.1", 18002);
+    gs.registry.register(other).unwrap();
+    let mut known = json!({"action":"start","result":{
+        "instance_id": id,
+        "next_action":{"id":"wait_for_instance","command":["meshy-dcc","wait-ready"]}
+    }});
+    crate::gateway::lifecycle::gateway_start_observation(&mut known);
+    let observed = read_launch_observation(&gs, &known["result"]["next_action"]).await;
+    assert_eq!(observed["total"], 1);
+    assert_eq!(observed["instances"][0]["instance_id"], id);
+    assert!(gs.resolve_instance(&gs.registry, Some(&id), None).is_err());
+}
+
+#[cfg(unix)]
+async fn read_launch_observation(gs: &GatewayState, action: &Value) -> Value {
     assert!(action.get("command").is_none(), "{action}");
     assert_eq!(action["request"]["method"], "resources/read");
-    assert_eq!(action["request"]["params"]["uri"], "gateway://instances");
     let read = request(
         "resources/read",
         json!("observe"),
         Some(action["request"]["params"].clone()),
     );
-    let response = dispatch_single_request(&gs, &read, "session", &HeaderMap::new())
+    let response = dispatch_single_request(gs, &read, "session", &HeaderMap::new())
         .await
         .unwrap();
-    assert_eq!(
-        response["result"]["contents"][0]["uri"], "gateway://instances",
-        "{response}"
-    );
+    let text = response["result"]["contents"][0]["text"].as_str().unwrap();
+    serde_json::from_str(text).unwrap()
 }
 
 #[tokio::test]
