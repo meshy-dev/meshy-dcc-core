@@ -126,16 +126,26 @@ LangString ServiceFailed ${LANG_SIMPCHINESE} "Meshy DCC 已安装，但后台服
   Delete "$INSTDIR\${NAME}.old"
 !macroend
 
-; PowerShell edits the user PATH (as install-cli.ps1 does). The folder is
-; passed in an environment variable so no quoting can break the command.
+LangString OlderCopy ${LANG_ENGLISH} "Meshy DCC is installed. Some files in ~\.local\bin could not be verified or removed. Close any old Meshy DCC processes, run setup again and check which copy your terminal uses in PowerShell:$\r$\n& $\"$INSTDIR\meshy-dcc.exe$\" doctor"
+LangString OlderCopy ${LANG_SIMPCHINESE} "Meshy DCC 已安装。无法确认或移除 ~\.local\bin 中的部分文件。请关闭旧版 Meshy DCC 进程，重新运行安装包，再在 PowerShell 中检查终端使用的版本：$\r$\n& $\"$INSTDIR\meshy-dcc.exe$\" doctor"
+LangString PathFailed ${LANG_ENGLISH} "Could not update your PATH. Check the entry for $INSTDIR and restart your terminal and agents."
+LangString PathFailed ${LANG_SIMPCHINESE} "无法更新用户 PATH。请检查 $INSTDIR 这一项，并重启终端和智能体。"
+
 !macro EditUserPath ACTION
-  System::Call 'Kernel32::SetEnvironmentVariable(t "MESHY_DCC_INSTDIR", t "$INSTDIR")'
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\install-path.ps1" "${LOGO_DIR}\install-path.ps1"
   !if "${ACTION}" == "add"
-    nsExec::ExecToLog `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d = $$env:MESHY_DCC_INSTDIR; $$p = [Environment]::GetEnvironmentVariable('Path', 'User'); $$parts = @(); if ($$p) { $$parts = $$p -split ';' | Where-Object { $$_ } }; if ($$parts -notcontains $$d) { [Environment]::SetEnvironmentVariable('Path', (@($$parts) + $$d) -join ';', 'User') }"`
-  !else
-    nsExec::ExecToLog `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d = $$env:MESHY_DCC_INSTDIR; $$p = [Environment]::GetEnvironmentVariable('Path', 'User'); if ($$p) { $$parts = $$p -split ';' | Where-Object { $$_ -and $$_ -ne $$d }; [Environment]::SetEnvironmentVariable('Path', ($$parts -join ';'), 'User') }"`
+    File "/oname=$PLUGINSDIR\legacy-releases.json" "${LOGO_DIR}\..\legacy-releases.json"
   !endif
+  System::Call 'Kernel32::SetEnvironmentVariable(t "MESHY_DCC_INSTDIR", t "$INSTDIR")'
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\install-path.ps1" -Action ${ACTION} $1'
   Pop $0
+  ${If} $0 == 2
+    MessageBox MB_ICONEXCLAMATION|MB_OK "$(OlderCopy)" /SD IDOK
+  ${ElseIf} $0 != 0
+    MessageBox MB_ICONEXCLAMATION|MB_OK "$(PathFailed)" /SD IDOK
+  ${EndIf}
+  SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=2000
 !macroend
 
 !macro ExtractLogo SCALE
@@ -222,7 +232,10 @@ Section "Install"
   DetailPrint "Registering meshy-dcc:// links and the background service"
   nsExec::ExecToLog '"$INSTDIR\meshy-dcc.exe" --output human service install'
   Pop $0
+  StrCpy $1 "-Version ${VERSION}"
   ${If} $0 != 0
+    ; Keep the old files if service registration or startup failed.
+    StrCpy $1 ""
     StrCpy $FinishTitle "$(ServiceFailedTitle)"
     StrCpy $FinishText "$(ServiceFailed)"
     MessageBox MB_ICONEXCLAMATION|MB_OK "$(ServiceFailed)" /SD IDOK
@@ -253,6 +266,7 @@ Section "Uninstall"
   Pop $0
   nsExec::ExecToLog '"$INSTDIR\meshy-dcc.exe" --output human service uninstall'
   Pop $0
+  StrCpy $1 ""
   !insertmacro EditUserPath "remove"
 
   Delete "${SHORTCUT}"

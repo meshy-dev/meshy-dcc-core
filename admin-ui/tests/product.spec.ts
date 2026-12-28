@@ -199,6 +199,15 @@ test.describe('meshy-dcc ui', () => {
     await shot(page, 'overview-en');
   });
 
+  test('a gateway with its idle timer disabled keeps running without the persist flag', async ({ page }) => {
+    await page.route('**/admin/api/health', async (route) => {
+      const health = await (await route.fetch()).json();
+      await route.fulfill({ json: { ...health, service: { ...health.service, persist: false, idle_timeout_secs: 0 } } });
+    });
+    await open(page, 'home');
+    await expect(page.getByText('Keeps running when apps close')).toBeVisible();
+  });
+
   test('get started lists three steps and can be closed', async ({ page }) => {
     // No successful call yet, so step 3 is open and the checklist shows.
     await page.route('**/admin/api/stats?range=all', (route) =>

@@ -11,12 +11,14 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use meshy_dcc_updater::package_manager;
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const SKILL_NAME: &str = "meshy-dcc";
 const MARKER: &str = ".meshy-dcc-skill.json";
+const LOCK: &str = ".meshy-dcc-skill.lock";
 
 /// Embedded files, relative to the Skill directory.
 const FILES: &[(&str, &str)] = &[
@@ -104,7 +106,11 @@ const FILES: &[(&str, &str)] = &[
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Marker {
+    // Read the original format, but write a key that pre-versioning CLIs
+    // will not recognize. They leave unrecognized directories alone.
+    #[serde(rename = "content_digest", alias = "digest")]
     digest: String,
+    core_version: Option<String>,
     files: Vec<String>,
 }
 
@@ -343,8 +349,21 @@ fn state(dir: &Path) -> State {
         Ok(meta) if !meta.is_dir() => State::Foreign,
         Ok(_) => match read_marker(dir) {
             None => State::Foreign,
-            Some(marker) if marker.digest == digest() => State::Current,
-            Some(_) => State::Outdated,
+            Some(marker) => {
+                let Some(version) = marker.core_version else {
+                    // Migrate even when the embedded files have not changed.
+                    return State::Outdated;
+                };
+                let Ok(installed) = Version::parse(&version) else {
+                    return State::Foreign;
+                };
+                let current = Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+                if installed > current || (installed == current && marker.digest == digest()) {
+                    State::Current
+                } else {
+                    State::Outdated
+                }
+            }
         },
     }
 }
@@ -364,6 +383,19 @@ fn write_atomic(path: &Path, contents: &str) -> anyhow::Result<()> {
 }
 
 fn install(dir: &Path) -> anyhow::Result<()> {
+    // Two releases can start together. Recheck the version after the
+    // previous writer has published its marker, before touching any file.
+    fs::create_dir_all(dir)?;
+    anyhow::ensure!(fs::symlink_metadata(dir)?.is_dir(), "not a skill directory");
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(LOCK))?;
+    lock.lock()?;
+    if state(dir) == State::Current {
+        return Ok(());
+    }
     let previous = read_marker(dir)
         .map(|marker| marker.files)
         .unwrap_or_default();
@@ -378,6 +410,7 @@ fn install(dir: &Path) -> anyhow::Result<()> {
         let _ = fs::remove_file(dir.join(stale));
     }
     let marker = Marker {
+        core_version: Some(env!("CARGO_PKG_VERSION").into()),
         digest: digest(),
         files: FILES.iter().map(|(path, _)| (*path).to_string()).collect(),
     };
@@ -390,6 +423,7 @@ fn remove(dir: &Path) -> anyhow::Result<()> {
         let _ = fs::remove_file(dir.join(file));
     }
     fs::remove_file(dir.join(MARKER))?;
+    let _ = fs::remove_file(dir.join(LOCK));
     // Only directories left empty go; anything the user added stays.
     let _ = fs::remove_dir(dir.join("references"));
     let _ = fs::remove_dir(dir);
@@ -574,6 +608,7 @@ mod tests {
         fs::write(
             skill.join(MARKER),
             serde_json::to_vec(&Marker {
+                core_version: None,
                 digest: "old".into(),
                 files: vec!["SKILL.md".into()],
             })
@@ -610,6 +645,7 @@ mod tests {
         fs::write(
             skill.join(MARKER),
             serde_json::to_vec(&Marker {
+                core_version: None,
                 digest: "old".into(),
                 files: vec!["SKILL.md".into()],
             })
@@ -690,6 +726,7 @@ mod tests {
         // An older install: different digest and a file this CLI no longer ships.
         fs::write(dir.join("references/old.md"), "old").unwrap();
         let stale = Marker {
+            core_version: None,
             digest: "old".into(),
             files: vec!["SKILL.md".into(), "references/old.md".into()],
         };
@@ -704,6 +741,35 @@ mod tests {
         run(&targets, true, true).unwrap();
         assert!(!dir.join("SKILL.md").exists());
         assert!(dir.join("notes.md").exists(), "files it did not write stay");
+    }
+
+    #[test]
+    fn migrates_even_an_unchanged_legacy_skill_and_blocks_older_writers() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join(SKILL_NAME);
+        fs::create_dir(&dir).unwrap();
+        let marker = dir.join(MARKER);
+        fs::write(
+            &marker,
+            json!({"digest": digest(), "files": []}).to_string(),
+        )
+        .unwrap();
+        refresh_unmanaged_targets(None, || target(temp.path()));
+        let mut saved: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+        // Published CLIs require a string called "digest" or leave the directory alone.
+        assert!(saved.get("digest").is_none());
+        assert_eq!(saved["core_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(state(&dir), State::Current);
+
+        saved["core_version"] = json!("10.0.0");
+        saved["content_digest"] = json!("different");
+        fs::write(&marker, saved.to_string()).unwrap();
+        fs::write(dir.join("SKILL.md"), "newer").unwrap();
+        refresh_unmanaged_targets(None, || target(temp.path()));
+        let plan = run(&target(temp.path()), false, true).unwrap();
+        assert_eq!(plan["targets"][0]["action"], "none");
+        assert_eq!(fs::read_to_string(dir.join("SKILL.md")).unwrap(), "newer");
+        assert_eq!(fs::read_to_string(marker).unwrap(), saved.to_string());
     }
 
     #[test]

@@ -47,6 +47,16 @@ one version line.
 
 ### Fixed
 
+- After a Windows script install, the Windows installer puts its copy first
+  on the user PATH and removes verified older script binaries. Open a new
+  terminal and restart agents. `meshy-dcc doctor` lists competing command
+  paths and points out older versions that come first.
+- On Windows, a connector using this release can find the newer registered
+  gateway even if its app still has the old script directory first on PATH.
+- The Windows link handler identifies itself as Meshy DCC in browser prompts.
+- Running an older CLI leaves an agent Skill updated by this release alone.
+- The overview says the gateway keeps running when its idle timer is off.
+
 - `meshy-dcc start-instance` and the MCP `lifecycle` tool say what is wrong with
   a refused project path. `category` is `invalid_input`, and `reason` tells a
   missing path (`project_not_found`) from a file given in place of a folder
