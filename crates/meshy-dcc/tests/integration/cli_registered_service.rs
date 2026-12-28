@@ -1,39 +1,115 @@
 //! A gateway on a computer whose background service is registered.
 //!
-//! The home holds a LaunchAgent for a free port, and a stand-in `launchctl` on
-//! `PATH` runs its command, so nothing here reaches the real launchd.
+//! The home holds a LaunchAgent (on Linux a systemd unit) for a free port, and a
+//! stand-in `launchctl` (`systemctl`) on `PATH` runs its command, so nothing here
+//! reaches the real launchd or systemd.
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-const LAUNCHCTL: &str = r#"#!/bin/sh
-echo "$*" >> "$FAKE_LAUNCHD/calls"
-pid=$(cat "$FAKE_LAUNCHD/pid" 2>/dev/null)
+#[cfg(target_os = "macos")]
+const MANAGER: &str = "launchctl";
+/// What a forced restart, and stopping the service, look like in its calls.
+#[cfg(target_os = "macos")]
+const FORCED: &str = "-k";
+#[cfg(target_os = "macos")]
+const STOPPED: &str = "kill";
+#[cfg(target_os = "macos")]
+const MANAGER_SCRIPT: &str = r#"#!/bin/sh
+echo "$*" >> "$FAKE_MANAGER/calls"
+pid=$(cat "$FAKE_MANAGER/pid" 2>/dev/null)
 kill -0 "$pid" 2>/dev/null || pid=
-[ -e "$FAKE_LAUNCHD/loaded" ] || exit 113
+[ -e "$FAKE_MANAGER/loaded" ] || exit 113
 case "$1" in
   print)
-    printf 'job = {\n\tpath = %s\n' "$(cat "$FAKE_LAUNCHD/loaded")"
+    printf 'job = {\n\tpath = %s\n' "$(cat "$FAKE_MANAGER/loaded")"
     [ -z "$pid" ] || printf '\tpid = %s\n' "$pid"
     printf '\n\tinherited environment = {\n'
-    sed 's/^/\t\t/; s/=/ => /' "$FAKE_LAUNCHD/environment"
+    sed 's/^/\t\t/; s/=/ => /' "$FAKE_MANAGER/environment"
     printf '\t}\n}\n' ;;
   kickstart)
     [ -z "$pid" ] || exit 0
     # launchd passes on its own environment, not the caller's.
-    env -u MESHY_DCC_TELEMETRY -u DO_NOT_TRACK $(cat "$FAKE_LAUNCHD/environment") \
-      "$FAKE_LAUNCHD/meshy-dcc" gateway --gateway-persist --standby --port "$FAKE_PORT" \
-      </dev/null >>"$FAKE_LAUNCHD/log" 2>&1 &
-    echo $! > "$FAKE_LAUNCHD/pid" ;;
+    env -u MESHY_DCC_TELEMETRY -u DO_NOT_TRACK $(cat "$FAKE_MANAGER/environment") \
+      "$FAKE_MANAGER/meshy-dcc" gateway --gateway-persist --standby --port "$FAKE_PORT" \
+      </dev/null >>"$FAKE_MANAGER/log" 2>&1 &
+    echo $! > "$FAKE_MANAGER/pid" ;;
   kill) kill "$pid" ;;
 esac
 "#;
+
+#[cfg(target_os = "linux")]
+const MANAGER: &str = "systemctl";
+#[cfg(target_os = "linux")]
+const FORCED: &str = "restart";
+#[cfg(target_os = "linux")]
+const STOPPED: &str = "stop";
+#[cfg(target_os = "linux")]
+const MANAGER_SCRIPT: &str = r#"#!/bin/sh
+shift # --user
+echo "$*" >> "$FAKE_MANAGER/calls"
+pid=$(cat "$FAKE_MANAGER/pid" 2>/dev/null)
+kill -0 "$pid" 2>/dev/null || pid=
+case "$1" in
+  show-environment) cat "$FAKE_MANAGER/environment" ;;
+  show)
+    printf 'FragmentPath=%s\nMainPID=%s\nEnvironment=\n' \
+      "$(cat "$FAKE_MANAGER/loaded" 2>/dev/null)" "${pid:-0}"
+    [ -n "$pid" ] && echo ActiveState=active || echo ActiveState=inactive ;;
+  start)
+    [ -z "$pid" ] || exit 0
+    # systemd passes on its own environment, not the caller's.
+    env -u MESHY_DCC_TELEMETRY -u DO_NOT_TRACK $(cat "$FAKE_MANAGER/environment") \
+      "$FAKE_MANAGER/meshy-dcc" gateway --gateway-persist --standby --port "$FAKE_PORT" \
+      </dev/null >>"$FAKE_MANAGER/log" 2>&1 &
+    echo $! > "$FAKE_MANAGER/pid" ;;
+  stop) kill "$pid" ;;
+esac
+"#;
+
+/// What `service install` writes, for the gateway on `port`.
+#[cfg(target_os = "linux")]
+fn write_definition(home: &Path, program: &Path, port: u16) -> PathBuf {
+    use meshy_dcc_gateway_ensure::systemd;
+    let unit = systemd::unit_paths(home, None).remove(0);
+    let port = port.to_string();
+    let args = ["gateway", "--gateway-persist", "--standby", "--port", &port];
+    let exec_start = systemd::exec_start(program.to_str().unwrap(), &args);
+    std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    std::fs::write(&unit, format!("[Service]\n{exec_start}\n")).unwrap();
+    unit
+}
+
+#[cfg(target_os = "macos")]
+fn write_definition(home: &Path, program: &Path, port: u16) -> PathBuf {
+    let agents = home.join("Library/LaunchAgents");
+    std::fs::create_dir_all(&agents).unwrap();
+    let plist = agents.join("ai.meshy.dcc.gateway.plist");
+    let arguments: String = [
+        &*program.to_string_lossy(),
+        "gateway",
+        "--gateway-persist",
+        "--standby",
+        "--port",
+        &port.to_string(),
+    ]
+    .map(|argument| format!("<string>{argument}</string>"))
+    .concat();
+    std::fs::write(
+        &plist,
+        format!(
+            "<plist><dict><key>ProgramArguments</key><array>{arguments}</array></dict></plist>"
+        ),
+    )
+    .unwrap();
+    plist
+}
 
 /// A home with the service registered for `port`.
 struct Service {
@@ -47,36 +123,21 @@ impl Service {
             root: TempDir::new().unwrap(),
             port: unused_port(),
         };
-        let agents = service.root.path().join("Library/LaunchAgents");
-        std::fs::create_dir_all(&agents).unwrap();
-        let plist = agents.join("ai.meshy.dcc.gateway.plist");
         // Its own copy: an update replaces it.
         std::fs::copy(env!("CARGO_BIN_EXE_meshy-dcc"), service.path("meshy-dcc")).unwrap();
-        let arguments: String = [
-            &*service.path("meshy-dcc").to_string_lossy(),
-            "gateway",
-            "--gateway-persist",
-            "--standby",
-            "--port",
-            &service.port.to_string(),
-        ]
-        .map(|argument| format!("<string>{argument}</string>"))
-        .concat();
-        std::fs::write(
-            &plist,
-            format!(
-                "<plist><dict><key>ProgramArguments</key><array>{arguments}</array></dict></plist>"
-            ),
-        )
-        .unwrap();
+        let definition = write_definition(
+            service.root.path(),
+            &service.path("meshy-dcc"),
+            service.port,
+        );
         service.set_environment("");
         if loaded {
-            std::fs::write(service.path("loaded"), plist.to_str().unwrap()).unwrap();
+            std::fs::write(service.path("loaded"), definition.to_str().unwrap()).unwrap();
         }
-        let launchctl = service.path("bin/launchctl");
-        std::fs::create_dir_all(launchctl.parent().unwrap()).unwrap();
-        std::fs::write(&launchctl, LAUNCHCTL).unwrap();
-        std::fs::set_permissions(&launchctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manager = service.path("bin").join(MANAGER);
+        std::fs::create_dir_all(manager.parent().unwrap()).unwrap();
+        std::fs::write(&manager, MANAGER_SCRIPT).unwrap();
+        std::fs::set_permissions(&manager, std::fs::Permissions::from_mode(0o755)).unwrap();
         service.run(&["telemetry", "off"]);
         service
     }
@@ -85,7 +146,7 @@ impl Service {
         self.root.path().join(name)
     }
 
-    /// `launchctl setenv` for the service: a `NAME=value` or nothing.
+    /// `launchctl setenv` or `systemctl set-environment` for the service: a `NAME=value` or nothing.
     fn set_environment(&self, variable: &str) {
         std::fs::write(self.path("environment"), format!("{variable}\n")).unwrap();
     }
@@ -112,9 +173,11 @@ impl Service {
             .args(args)
             .env("HOME", self.root.path())
             .env("PATH", path)
-            .env("FAKE_LAUNCHD", self.root.path())
+            .env("FAKE_MANAGER", self.root.path())
             .env("FAKE_PORT", self.port.to_string())
             .env_remove("DO_NOT_TRACK")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
             .env("MESHY_DCC_DISABLE_UPDATE_CHECK", "1");
         if port != self.port {
             // A registry tracks one gateway.
@@ -130,8 +193,8 @@ impl Service {
         json_output(&self.cli(self.port, args).output().unwrap())
     }
 
-    /// The process the stand-in launchd runs.
-    fn launchd_pid(&self) -> Option<u32> {
+    /// The process the stand-in service manager runs.
+    fn service_pid(&self) -> Option<u32> {
         std::fs::read_to_string(self.path("pid"))
             .ok()?
             .trim()
@@ -139,8 +202,22 @@ impl Service {
             .ok()
     }
 
-    fn launchctl_calls(&self) -> String {
+    fn manager_calls(&self) -> String {
         std::fs::read_to_string(self.path("calls")).unwrap_or_default()
+    }
+
+    /// The registry of the gateway on `port` and how it was launched, for a
+    /// failure's message.
+    fn records(&self, port: u16) -> String {
+        let files = std::fs::read_dir(self.path(&format!("registry-{port}"))).unwrap();
+        files
+            .map(|file| file.unwrap().path())
+            .filter(|path| path.is_file())
+            .map(|path| {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                format!("\n== {}\n{text}", path.display())
+            })
+            .collect()
     }
 
     fn stop(&self, port: u16) {
@@ -157,7 +234,7 @@ impl Service {
 impl Drop for Service {
     fn drop(&mut self) {
         self.stop(self.port);
-        if let Some(pid) = self.launchd_pid() {
+        if let Some(pid) = self.service_pid() {
             let _ = Command::new("kill").arg(pid.to_string()).output();
         }
     }
@@ -219,17 +296,17 @@ fn a_link_starts_the_registered_service_and_a_restart_leaves_it_to_launchd() {
     let service = Service::registered(true);
     let opened = service.run(&["handle-url", "meshy-dcc://open?quiet=1"]);
     assert_eq!(opened["opened"], false);
-    let first = service.launchd_pid().expect("launchd runs the gateway");
+    let first = service.service_pid().expect("launchd runs the gateway");
     assert_eq!(idle_timeout(service.port), 0);
 
     let port = service.port.to_string();
     let restarted = service.run(&["gateway", "restart", "--port", &port]);
-    let second = service.launchd_pid().unwrap();
+    let second = service.service_pid().unwrap();
     assert_ne!(first, second);
     assert_eq!(restarted["started"]["pid"], second, "{restarted}");
     assert_eq!(idle_timeout(service.port), 0);
-    // `-k` would cut off the request that asked for the restart.
-    assert!(!service.launchctl_calls().contains("-k"));
+    // A forced restart would cut off the request that asked for the restart.
+    assert!(!service.manager_calls().contains(FORCED));
 }
 
 /// The registry of this command knows nothing of the service, so it may not
@@ -238,7 +315,7 @@ fn a_link_starts_the_registered_service_and_a_restart_leaves_it_to_launchd() {
 fn a_restart_with_another_registry_leaves_the_service_running() {
     let service = Service::registered(true);
     service.run(&["ui", "--no-open"]);
-    let before = service.launchd_pid();
+    let before = service.service_pid();
     let port = service.port.to_string();
     let output = service
         .cli(
@@ -250,20 +327,24 @@ fn a_restart_with_another_registry_leaves_the_service_running() {
         .unwrap();
     assert!(!output.status.success());
     std::thread::sleep(Duration::from_secs(1));
-    assert!(!service.launchctl_calls().contains("kill"));
+    assert!(!service.manager_calls().contains(STOPPED));
     assert!(get(service.port, "/health").is_some());
-    assert_eq!(service.launchd_pid(), before);
+    assert_eq!(service.service_pid(), before);
 }
 
 /// launchd would start the service without them.
 #[test]
 fn settings_the_service_cannot_see_keep_the_gateway_out_of_launchd() {
     let service = Service::registered(true);
+    service.run(&["telemetry", "on"]);
     let mut ui = service.cli(service.port, &["ui", "--no-open"]);
     ui.env("MESHY_DCC_GATEWAY_ADMIN_DB", service.path("other.db"))
         .env("MESHY_DCC_NO_ADMIN", "0");
-    json_output(&ui.output().unwrap());
-    assert_eq!(service.launchd_pid(), None);
+    // Telemetry is not what keeps it out, so turning it off would not help.
+    let output = ui.env("DO_NOT_TRACK", "1").output().unwrap();
+    json_output(&output);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("telemetry off"));
+    assert_eq!(service.service_pid(), None);
     assert_eq!(idle_timeout(service.port), 0);
     assert!(service.path("other.db").exists());
 }
@@ -291,10 +372,15 @@ fn telemetry_turned_off_here_keeps_the_gateway_out_of_launchd_only_when_the_serv
             &["gateway", "restart", "--port", &port],
         ] {
             let mut command = service.cli(service.port, args);
-            json_output(&command.env(caller.0, caller.1).output().unwrap());
+            let output = command.env(caller.0, caller.1).output().unwrap();
+            // Outside the JSON, and only where turning it off for good helps.
+            json_output(&output);
+            let said = String::from_utf8_lossy(&output.stderr);
+            let hints = said.matches("`meshy-dcc telemetry off`").count();
+            assert_eq!(hints, usize::from(!by_launchd), "{args:?}\n{said}");
             let (_, health) = get(service.port, "/admin/api/health").unwrap();
             assert_eq!(
-                health["gateway"]["current"]["pid"] == json!(service.launchd_pid()),
+                health["gateway"]["current"]["pid"] == json!(service.service_pid()),
                 by_launchd,
                 "{args:?} with {caller:?}, saved {saved}, launchd has {inherited:?}"
             );
@@ -307,7 +393,7 @@ fn telemetry_turned_off_here_keeps_the_gateway_out_of_launchd_only_when_the_serv
 fn an_unloaded_service_still_keeps_the_gateway_and_other_ports_are_not_its_own() {
     let service = Service::registered(false);
     service.run(&["ui", "--no-open"]);
-    assert_eq!(service.launchd_pid(), None);
+    assert_eq!(service.service_pid(), None);
     assert_eq!(idle_timeout(service.port), 0);
 
     let other = unused_port();
@@ -364,7 +450,7 @@ fn update_now_answers_in_full_and_leaves_the_gateway_to_launchd() {
             .output()
             .unwrap(),
     );
-    let before = service.launchd_pid().unwrap();
+    let before = service.service_pid().unwrap();
 
     let (status, reply) = request("POST", service.port, "/admin/api/update").unwrap();
     assert_eq!(status, 202, "{reply}");
@@ -372,14 +458,14 @@ fn update_now_answers_in_full_and_leaves_the_gateway_to_launchd() {
     assert_eq!(reply["target_version"], "99.0.0", "{reply}");
 
     let deadline = Instant::now() + Duration::from_secs(60);
-    while service.launchd_pid() == Some(before) || get(service.port, "/health").is_none() {
-        assert!(Instant::now() < deadline, "{}", service.launchctl_calls());
+    while service.service_pid() == Some(before) || get(service.port, "/health").is_none() {
+        assert!(Instant::now() < deadline, "{}", service.manager_calls());
         std::thread::sleep(Duration::from_millis(200));
     }
     let (_, health) = get(service.port, "/admin/api/health").unwrap();
     assert_eq!(
         health["gateway"]["current"]["pid"],
-        service.launchd_pid().unwrap(),
+        service.service_pid().unwrap(),
         "{health}"
     );
     assert_eq!(idle_timeout(service.port), 0);
@@ -408,11 +494,16 @@ fn a_restart_keeps_the_options_the_gateway_was_started_with() {
         }
         // Twice: the replacement must record the options too.
         let first = json_output(&restart.output().unwrap());
+        let between = service.records(port);
         let second = json_output(&restart.output().unwrap());
         let status = get(port, "/admin/api/health").unwrap().0;
+        let after = service.records(port);
         service.stop(port);
         assert_ne!(first["started"]["pid"], second["started"]["pid"]);
-        assert_eq!(status, admin, "MESHY_DCC_NO_ADMIN={started_with}");
+        assert_eq!(
+            status, admin,
+            "MESHY_DCC_NO_ADMIN={started_with}\n{first}{between}\n{second}{after}"
+        );
     }
 }
 
@@ -449,14 +540,7 @@ fn a_command_during_a_restart_does_not_start_a_gateway_without_the_options() {
         };
         let restart = restart.stdout(Stdio::piped()).stderr(Stdio::piped());
         let restart = restart.spawn().unwrap();
-        // Hold the restart where the old gateway is gone and no new one is up.
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            assert!(Instant::now() < deadline, "the old gateway did not stop");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let signal = |signal| assert_eq!(unsafe { libc::kill(restart.id() as i32, signal) }, 0);
-        signal(libc::SIGSTOP);
+        signal_between_gateways(&restart, port, libc::SIGSTOP);
         let mut other = if queued {
             restart_by_flag()
         } else {
@@ -469,7 +553,7 @@ fn a_command_during_a_restart_does_not_start_a_gateway_without_the_options() {
         let other = other.stdout(Stdio::piped()).stderr(Stdio::piped());
         let other = other.spawn().unwrap();
         std::thread::sleep(Duration::from_secs(2));
-        signal(libc::SIGCONT);
+        assert_eq!(unsafe { libc::kill(restart.id() as i32, libc::SIGCONT) }, 0);
 
         let restart = restart.wait_with_output().unwrap();
         let other = other.wait_with_output().unwrap();
@@ -480,6 +564,152 @@ fn a_command_during_a_restart_does_not_start_a_gateway_without_the_options() {
         assert!(restart.status.success(), "{restart:?}");
         assert!(other.status.success(), "{other:?}");
         assert_eq!(status, 404, "{restart:?}\n{other:?}");
+    }
+}
+
+/// Send `restart` a signal where the old gateway is gone and no new one is up.
+fn signal_between_gateways(restart: &Child, port: u16, signal: i32) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+        assert!(Instant::now() < deadline, "the old gateway did not stop");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(unsafe { libc::kill(restart.id() as i32, signal) }, 0);
+}
+
+/// A gateway that does not know the launch lock, here for its registry, can
+/// take the port during a restart. The restart says so and what to do.
+#[test]
+fn a_restart_that_another_gateway_answers_is_not_reported_as_done() {
+    let service = Service::registered(false);
+    for by_flag in [false, true] {
+        let port = unused_port();
+        let port_arg = port.to_string();
+        let mut start = service.cli(port, &["gateway", "start", "--port", &port_arg]);
+        json_output(&start.env("MESHY_DCC_NO_ADMIN", "1").output().unwrap());
+
+        let mut restart = if by_flag {
+            let mut restart = service.cli(port, &["gateway", "--restart", "--daemon"]);
+            restart
+                .args(["--port", &port_arg, "--pidfile"])
+                .arg(service.path(&format!("registry-{port}/gateway.pid")));
+            restart
+        } else {
+            service.cli(port, &["gateway", "restart", "--port", &port_arg])
+        };
+        let restart = restart.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let restart = restart.spawn().unwrap();
+        signal_between_gateways(&restart, port, libc::SIGSTOP);
+        let elsewhere = service.path(&format!("elsewhere-{port}"));
+        let in_elsewhere = |args: &[&str]| {
+            let mut command = service.cli(port, args);
+            command.env("MESHY_DCC_REGISTRY_DIR", &elsewhere);
+            command.output().unwrap()
+        };
+        let other = json_output(&in_elsewhere(&["gateway", "start", "--port", &port_arg]));
+        assert_eq!(unsafe { libc::kill(restart.id() as i32, libc::SIGCONT) }, 0);
+        let restart = restart.wait_with_output().unwrap();
+        in_elsewhere(&["gateway", "stop", "--port", &port_arg]);
+
+        assert!(!restart.status.success(), "{restart:?}");
+        let said = String::from_utf8_lossy(&restart.stderr);
+        assert!(
+            said.contains("another one that this command did not start"),
+            "{said}"
+        );
+        if !by_flag {
+            let error: Value = serde_json::from_slice(&restart.stderr).unwrap();
+            let error = &error["error"];
+            assert_eq!(
+                error["details"]["reason"], "another_gateway_answers",
+                "{error}"
+            );
+            assert_eq!(error["details"]["restarted"], false, "{error}");
+            let message = error["message"].as_str().unwrap();
+            assert!(
+                message.contains(&format!("process {}", other["pid"])),
+                "{message}"
+            );
+            let next = format!("`meshy-dcc gateway --daemon --port {port} --no-admin`");
+            assert!(message.contains(&next), "{message}");
+        }
+    }
+}
+
+/// The next gateway has the options even when the restart that stopped the old
+/// one is killed before it starts a new one; but not long after, and only once.
+#[test]
+fn a_killed_restart_leaves_the_options_to_the_next_gateway() {
+    let service = Service::registered(true);
+    // The service has the option set the other way, so it cannot take over.
+    service.set_environment("MESHY_DCC_NO_ADMIN=0");
+    for (by_flag, minutes_ago, admin, port) in [
+        (false, 0, 404, unused_port()),
+        (true, 0, 404, unused_port()),
+        (false, 11, 200, unused_port()),
+        (false, 0, 404, service.port),
+    ] {
+        let port_arg = port.to_string();
+        let mut start = service.cli(port, &["gateway", "start", "--port", &port_arg]);
+        json_output(&start.env("MESHY_DCC_NO_ADMIN", "1").output().unwrap());
+
+        let mut restart = if by_flag {
+            let mut restart = service.cli(port, &["gateway", "--restart", "--daemon"]);
+            restart
+                .args(["--port", &port_arg, "--pidfile"])
+                .arg(service.path(&format!("registry-{port}/gateway.pid")));
+            restart
+        } else {
+            service.cli(port, &["gateway", "restart", "--port", &port_arg])
+        };
+        let restart = restart.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut restart = restart.spawn().unwrap();
+        signal_between_gateways(&restart, port, libc::SIGKILL);
+        restart.wait().unwrap();
+
+        let registry = match port == service.port {
+            true => ".meshy-dcc/registry".to_string(),
+            false => format!("registry-{port}"),
+        };
+        let kept = service.path(&format!("{registry}/gateway-restart-{port}.options"));
+        let age = Duration::from_secs(minutes_ago * 60);
+        let file = std::fs::File::options().write(true).open(&kept).unwrap();
+        file.set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+
+        // The killed restart left its lock too.
+        let mut next = service.cli(port, &["ui", "--no-open"]);
+        next.env("MESHY_DCC_GATEWAY_LAUNCH_LOCK_STALE_SECS", "1");
+        std::thread::sleep(Duration::from_secs(1));
+        json_output(&next.output().unwrap());
+        let status = get(port, "/admin/api/health").unwrap().0;
+        // It answers a moment before it removes them.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while kept.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let left = kept.exists();
+        // Recorded like options that were set, so another restart has them.
+        json_output(
+            &service
+                .cli(port, &["gateway", "restart", "--port", &port_arg])
+                .output()
+                .unwrap(),
+        );
+        let restarted = get(port, "/admin/api/health").unwrap().0;
+        service.stop(port);
+        assert_eq!(
+            (status, restarted),
+            (admin, admin),
+            "{minutes_ago} minutes ago"
+        );
+        assert!(!left, "the options are used once");
+
+        // Stopped by the user: the next one starts afresh.
+        json_output(&service.cli(port, &["ui", "--no-open"]).output().unwrap());
+        let afresh = get(port, "/admin/api/health").unwrap().0;
+        service.stop(port);
+        assert_eq!(afresh, 200);
     }
 }
 
@@ -515,6 +745,43 @@ fn a_port_held_by_another_program_is_named_at_once() {
     let doctor = service.run(&["doctor"]);
     let port_use = &doctor["gateway"]["port_use"];
     assert_eq!(port_use["state"], "other_program");
-    assert_eq!(port_use["holders"][0]["pid"], std::process::id());
+    // A program another test starts right now can hold the port for a moment too.
+    let holders = port_use["holders"].as_array().unwrap();
+    let this = json!(std::process::id());
+    assert!(holders.iter().any(|it| it["pid"] == this), "{port_use}");
     assert_eq!(doctor["status"], "degraded");
+}
+
+/// A container, or WSL with systemd off.
+#[cfg(target_os = "linux")]
+#[test]
+fn without_systemd_only_the_links_are_registered_and_the_gateway_starts_by_hand() {
+    let service = Service::registered(false);
+    let unit = service.path(".config/systemd/user/meshy-dcc-gateway.service");
+    std::fs::remove_file(&unit).unwrap();
+    std::fs::write(
+        service.path("bin/systemctl"),
+        "#!/bin/sh\necho 'Failed to connect to bus: No medium found' >&2\nexit 1\n",
+    )
+    .unwrap();
+    let mimeapps = service.path(".config/mimeapps.list");
+    let mine = "[Default Applications]\ntext/html=firefox.desktop\n";
+    std::fs::write(&mimeapps, mine).unwrap();
+    let entry = service.path(".local/share/applications/meshy-dcc-url-handler.desktop");
+
+    let installed = service.run(&["service", "install"]);
+    assert_eq!(installed["status"], "links_only", "{installed}");
+    let message = installed["message"].as_str().unwrap();
+    assert!(message.contains("No medium found"), "{message}");
+    assert!(message.contains("meshy-dcc gateway --daemon"), "{message}");
+    assert!(entry.exists() && !unit.exists());
+    let doctor = service.run(&["doctor"]);
+    assert_eq!(doctor["gateway"]["service"]["state"], "unavailable");
+
+    service.run(&["handle-url", "meshy-dcc://open?quiet=1"]);
+    assert!(get(service.port, "/health").is_some());
+
+    service.run(&["service", "uninstall"]);
+    assert!(!entry.exists());
+    assert_eq!(std::fs::read_to_string(&mimeapps).unwrap(), mine);
 }

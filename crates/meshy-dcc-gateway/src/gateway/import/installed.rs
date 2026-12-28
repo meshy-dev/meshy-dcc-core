@@ -112,6 +112,9 @@ pub(crate) fn classify_installed_dccs_from_receipts(
                 // After a switch to global installation, a project receipt alone
                 // cannot establish that opening the host would connect it.
                 installed: !project_receipt_for_global || can_auto_launch,
+                installed_at: std::time::UNIX_EPOCH
+                    .checked_add(std::time::Duration::from_secs(receipt.installed_at)),
+                ..InstalledDccInfo::default()
             },
         );
     }

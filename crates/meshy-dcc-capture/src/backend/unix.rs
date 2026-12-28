@@ -1,6 +1,4 @@
-//! Linux X11 XShmGetImage capture backend.
-//!
-//! Uses the X11 MIT-SHM extension for efficient framebuffer capture.
+//! Placeholder for a Linux X11 XShmGetImage capture backend: capturing fails.
 //! On non-Linux platforms this module compiles to a no-op stub.
 
 use crate::capture::DccCapture;
@@ -47,18 +45,10 @@ mod linux_impl {
                 ));
             }
 
-            // Full X11 XShmGetImage implementation uses unsafe FFI calls to
-            // libX11 / libXext.  We provide the scaffolding here; the actual
-            // pixel-level implementation is deferred to a follow-up that adds
-            // x11rb or x11 crate bindings to avoid a direct C FFI dependency
-            // on the CI host.
-            //
-            // For now we return a structured error so upper layers can fall
-            // back to the Mock backend gracefully.
+            // An error, not the mock backend's made-up frame, which a caller
+            // would take for the screen.
             Err(CaptureError::BackendNotSupported(
-                "X11 XShmGetImage is implemented but requires the x11rb crate feature; \
-                 enable the 'x11' cargo feature to activate"
-                    .to_string(),
+                "screen capture is not implemented on Linux yet".to_string(),
             ))
         }
     }

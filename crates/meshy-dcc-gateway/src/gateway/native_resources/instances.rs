@@ -38,7 +38,7 @@ pub fn pointer() -> Value {
     json!({
         "uri":         ROOT_URI,
         "name":        "DCC instance registry",
-        "description": "List live, routable DCC instances registered with the gateway. Supports filtering: ?dcc_type=maya, ?query=<substring>, ?status=available, ?limit=N, ?offset=N, ?verbose=true. Historical/non-routable rows require an explicit diagnostic view via ?include_stale=true, ?include_dead=true, or ?view=all (stale + dead). Default response is compact (~500B/hit); verbose returns full instance objects. Honesty fields (list_ok, index_health) separate listing success from dispatch readiness (PIP-2725).",
+        "description": "List live, routable DCC instances registered with the gateway. Supports filtering: ?dcc_type=maya, ?instance_id=<full UUID>, ?query=<substring>, ?status=available, ?limit=N, ?offset=N, ?verbose=true. Historical/non-routable rows require an explicit diagnostic view via ?include_stale=true, ?include_dead=true, or ?view=all (stale + dead). Default response is compact (~500B/hit); verbose returns full instance objects. Honesty fields (list_ok, index_health) separate listing success from dispatch readiness.",
         "mimeType":    "application/json"
     })
 }
@@ -54,6 +54,8 @@ pub enum Query {
         include_dead: bool,
         /// Exact DCC type filter (e.g. "blender", "maya").
         dcc_type: Option<String>,
+        /// Full instance UUID. This only filters inventory, never routes a call.
+        instance_id: Option<String>,
         /// Substring search across display_id, version, instance_short, scene.
         query: Option<String>,
         /// Status filter: "available", "busy", "stale".
@@ -76,6 +78,7 @@ impl Query {
             include_stale: false,
             include_dead: false,
             dcc_type: None,
+            instance_id: None,
             query: None,
             status: None,
             limit: DEFAULT_LIMIT,
@@ -115,6 +118,7 @@ pub fn parse(uri: &str) -> Option<Query> {
             include_stale,
             include_dead,
             dcc_type,
+            instance_id,
             query: query_filter,
             status,
             limit,
@@ -141,6 +145,9 @@ pub fn parse(uri: &str) -> Option<Query> {
             }
             if let Some(v) = params.get("dcc_type") {
                 *dcc_type = Some(v.to_string());
+            }
+            if let Some(v) = params.get("instance_id") {
+                *instance_id = Some(v.to_string());
             }
             if let Some(v) = params.get("query") {
                 *query_filter = Some(v.to_string());
@@ -182,6 +189,7 @@ pub async fn build_payload(gs: &GatewayState, query: &Query) -> Result<Value, St
             include_stale,
             include_dead,
             dcc_type,
+            instance_id,
             query: query_filter,
             status,
             limit,
@@ -223,6 +231,12 @@ pub async fn build_payload(gs: &GatewayState, query: &Query) -> Result<Value, St
                     if dcc_type
                         .as_ref()
                         .is_some_and(|dt| !e.dcc_type.eq_ignore_ascii_case(dt))
+                    {
+                        return false;
+                    }
+                    if instance_id
+                        .as_ref()
+                        .is_some_and(|id| !id.eq_ignore_ascii_case(&e.instance_id.to_string()))
                     {
                         return false;
                     }
@@ -468,6 +482,7 @@ mod tests {
                 include_stale: false,
                 include_dead: false,
                 dcc_type: None,
+                instance_id: None,
                 query: None,
                 status: None,
                 limit: DEFAULT_LIMIT,
@@ -481,6 +496,7 @@ mod tests {
                 include_stale: false,
                 include_dead: true,
                 dcc_type: None,
+                instance_id: None,
                 query: None,
                 status: None,
                 limit: DEFAULT_LIMIT,
@@ -518,6 +534,7 @@ mod tests {
                 include_stale: false,
                 include_dead: false,
                 dcc_type: None,
+                instance_id: None,
                 query: None,
                 status: None,
                 limit: DEFAULT_LIMIT,
@@ -537,6 +554,7 @@ mod tests {
                 include_stale: false,
                 include_dead: false,
                 dcc_type: Some("blender".to_string()),
+                instance_id: None,
                 query: None,
                 status: None,
                 limit: DEFAULT_LIMIT,
@@ -554,6 +572,7 @@ mod tests {
                 include_stale: false,
                 include_dead: false,
                 dcc_type: None,
+                instance_id: None,
                 query: Some("4.2".to_string()),
                 status: None,
                 limit: DEFAULT_LIMIT,
@@ -571,6 +590,7 @@ mod tests {
                 include_stale: false,
                 include_dead: false,
                 dcc_type: None,
+                instance_id: None,
                 query: None,
                 status: Some("available".to_string()),
                 limit: DEFAULT_LIMIT,
@@ -588,6 +608,7 @@ mod tests {
                 include_stale: false,
                 include_dead: false,
                 dcc_type: None,
+                instance_id: None,
                 query: None,
                 status: None,
                 limit: 10,
@@ -625,6 +646,7 @@ mod tests {
                 include_stale: false,
                 include_dead: false,
                 dcc_type: None,
+                instance_id: None,
                 query: None,
                 status: None,
                 limit: DEFAULT_LIMIT,
@@ -645,6 +667,7 @@ mod tests {
                 include_stale: false,
                 include_dead: false,
                 dcc_type: Some("maya".to_string()),
+                instance_id: None,
                 query: Some("2024".to_string()),
                 status: Some("available".to_string()),
                 limit: 5,

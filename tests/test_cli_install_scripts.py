@@ -93,6 +93,11 @@ case "$url" in
 esac
 """
         )
+    getconf = bin_dir / "getconf"
+    with getconf.open("w", encoding="utf-8", newline="\n") as stream:
+        # As musl's getconf when the system has no glibc.
+        stream.write('#!/bin/sh\n[ -n "$LIBC_VERSION" ] && echo "$LIBC_VERSION"\n')
+    getconf.chmod(0o755)
     uname = bin_dir / "uname"
     with uname.open("w", encoding="utf-8", newline="\n") as stream:
         stream.write(
@@ -147,6 +152,7 @@ def _run_sh_installer(
             "ARG_LOG": _shell_path(tmp_path / "args.log"),
             "UNREACHABLE": unreachable,
             "LATEST_REDIRECT": f"{GITHUB_RELEASES}/tag/v0.2.0",
+            "LIBC_VERSION": "glibc 2.28",
             "SHELL": shell,
         }
     )
@@ -971,16 +977,84 @@ def test_sh_usage_and_readme_document_no_modify_path(tmp_path: Path) -> None:
     assert "MESHY_DCC_NO_MODIFY_PATH=1" in (ROOT / "README.md").read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize(("os_name", "arch"), [("Darwin", "x86_64"), ("Linux", "x86_64")])
-def test_sh_refuses_unpublished_platforms_before_download(tmp_path: Path, os_name: str, arch: str) -> None:
+@pytest.mark.parametrize(
+    ("os_name", "arch", "libc", "message"),
+    [
+        ("Darwin", "x86_64", "", "Apple Silicon Macs only (this Mac is x86_64)"),
+        ("Linux", "aarch64", "glibc 2.39", "Linux on x86_64 only (this machine is aarch64)"),
+        ("Linux", "x86_64", "glibc 2.17", "needs glibc 2.28 or newer (this system has glibc 2.17)"),
+        ("Linux", "x86_64", "glibc 1.99", "needs glibc 2.28 or newer (this system has glibc 1.99)"),
+        *[
+            ("Linux", "x86_64", libc, "could not read this system's glibc version")
+            for libc in ("", "undefined", "musl 3.0", "unknown variable 9.9", "glibc", "glibc x.y", "glibc 3.x")
+        ],
+        ("FreeBSD", "amd64", "", "not for FreeBSD/amd64"),
+    ],
+)
+def test_sh_refuses_unpublished_platforms_before_download(
+    tmp_path: Path, os_name: str, arch: str, libc: str, message: str
+) -> None:
     binary = b"never downloaded"
     result = _run_sh_installer(
-        tmp_path, _manifest(platform="macos-arm64", binary=binary), binary, os_name, arch
+        tmp_path, _manifest(platform="macos-arm64", binary=binary), binary, os_name, arch, env={"LIBC_VERSION": libc}
     )
 
     assert result.returncode != 0
-    assert "Apple Silicon" in result.stderr
+    assert message in result.stderr
     assert not (tmp_path / "requests.log").exists()
+    assert not (tmp_path / "install").exists()
+
+
+@pytest.mark.parametrize("glibc", ["2.28", "2.35", "2.100", "3.0"])
+@pytest.mark.parametrize("source", ["cdn", "github"])
+def test_sh_installs_the_linux_build_under_each_sources_name(tmp_path: Path, source: str, glibc: str) -> None:
+    result = _run_sh_installer(
+        tmp_path,
+        _manifest(platform="linux-x86_64", binary=SH_BINARY, source=source),
+        SH_BINARY,
+        "Linux",
+        "x86_64",
+        unreachable="https://cdn.meshy.ai/ https://cdn.meshy.cn/" if source == "github" else "",
+        env={"LIBC_VERSION": f"glibc {glibc}"},
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "install" / "meshy-dcc").read_bytes() == SH_BINARY
+    base, label = {
+        "cdn": (f"{OFFICIAL_RELEASE}/v0-2-0", "linux-x64"),
+        "github": (f"{GITHUB_RELEASES}/download/v0.2.0", "linux-x86_64"),
+    }[source]
+    assert (tmp_path / "requests.log").read_text(encoding="utf-8").splitlines()[-3:] == [
+        f"{base}/meshy-dcc-update-manifest-{label}.json",
+        f"{base}/meshy-dcc-{label}",
+        f"{base}/meshy-dcc-server-{label}",
+    ]
+    assert "--output human service install" in (tmp_path / "args.log").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("shell", "profile"), [("/bin/bash", ".bashrc"), ("/usr/bin/zsh", ".zshrc"), ("/usr/bin/fish", None)]
+)
+def test_sh_on_linux_edits_the_profile_a_new_terminal_reads(tmp_path: Path, shell: str, profile: str | None) -> None:
+    manifest = _manifest(platform="linux-x86_64", binary=SH_BINARY)
+    result = _run_sh_installer(tmp_path, manifest, SH_BINARY, "Linux", "x86_64", shell=shell)
+
+    assert result.returncode == 0, result.stderr
+    block = _path_block(_shell_path(tmp_path / "install"))
+    assert _home_files(tmp_path) == ({profile: block} if profile else {})
+    if profile is None:
+        assert block.splitlines()[-1] in result.stdout
+
+
+# As `meshy-dcc service install` without systemd: it explains and exits with 0.
+def test_sh_on_linux_passes_on_what_the_service_setup_says(tmp_path: Path) -> None:
+    binary = b'#!/bin/sh\ncase "$*" in *"service install") echo "Links only: systemd is not running." ;; esac\n'
+    manifest = _manifest(platform="linux-x86_64", binary=binary)
+    result = _run_sh_installer(tmp_path, manifest, binary, "Linux", "x86_64")
+
+    assert result.returncode == 0, result.stderr
+    assert "Links only: systemd is not running." in result.stdout
+    assert "Could not finish" not in result.stderr
 
 
 def test_sh_uses_cdn_meshy_cn_when_cdn_meshy_ai_is_unreachable(tmp_path: Path) -> None:

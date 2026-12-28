@@ -1,6 +1,7 @@
 //! Bounded native lifecycle surface; backend execution retains its four tools.
 
 use meshy_dcc_lifecycle::application::lifecycle::{self, CallerContext, LifecycleRequest};
+use meshy_dcc_lifecycle::domain::start_instance::ProjectPathError;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -61,6 +62,37 @@ fn caller(context: Option<&AgentContext>, session: &str) -> CallerContext {
     CallerContext {
         owner: identity.to_string(),
         agent_context: Value::Object(origin),
+    }
+}
+
+// A gateway may have its own registry. Keep observations on this connection
+// instead of sending the caller to a CLI with a different local registry.
+pub(super) fn gateway_start_observation(operation: &mut Value) {
+    use super::native_resources::instances::ROOT_URI;
+
+    if operation["action"] != "start" {
+        return;
+    }
+    let Some(result) = operation.get_mut("result") else {
+        return;
+    };
+    // The routable view omits registrations that are still booting.
+    let diagnostic = format!("{ROOT_URI}?include_stale=true");
+    let uri = match result["next_action"]["id"].as_str() {
+        Some("wait_for_instance") => {
+            let Some(id) = result["instance_id"].as_str() else {
+                return;
+            };
+            format!("{diagnostic}&instance_id={id}&verbose=true")
+        }
+        Some("check_running_host" | "select_exact_instance") => diagnostic,
+        Some("restart_host") if result["owned"] == false => diagnostic,
+        _ => return,
+    };
+    if let Some(action) = result["next_action"].as_object_mut() {
+        action.remove("command");
+        let request = json!({"method":"resources/read","params":{"uri":uri}});
+        action.insert("request".into(), request);
     }
 }
 
@@ -152,11 +184,18 @@ pub async fn dispatch_value(
     }
     .await;
     match result {
-        Ok(value) => (value, false),
-        Err(error) => (
-            json!({"schema_version":1,"error":error.to_string(),"not_admitted":true}),
-            true,
-        ),
+        Ok(mut value) => {
+            gateway_start_observation(&mut value);
+            (value, false)
+        }
+        Err(error) => {
+            let mut answer =
+                json!({"schema_version":1,"error":error.to_string(),"not_admitted":true});
+            if let Some(path) = error.downcast_ref::<ProjectPathError>() {
+                path.write_details(&mut answer);
+            }
+            (answer, true)
+        }
     }
 }
 

@@ -8,7 +8,23 @@
 //! gateway would see its process exit before it became healthy.
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::OnceLock;
+
+/// The path this process was started from, as of the first call; `main` makes
+/// it. `std::env::current_exe` follows the file on Linux: once an update has
+/// replaced the executable it names the removed old file, not the new one.
+///
+/// # Errors
+/// As [`std::env::current_exe`].
+pub fn current_exe() -> std::io::Result<PathBuf> {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    match PATH.get() {
+        Some(path) => Ok(path.clone()),
+        None => std::env::current_exe().map(|path| PATH.get_or_init(|| path).clone()),
+    }
+}
 
 /// Re-run this invocation from the executable now at `current_exe`.
 ///
@@ -17,7 +33,7 @@ use std::process::Command;
 /// the standard streams, is ended together with this one, and this process
 /// exits with its status. Returns only if the new process could not start.
 pub fn relaunch_current_exe(env: &[(&str, &str)]) -> std::io::Error {
-    let executable = match std::env::current_exe() {
+    let executable = match current_exe() {
         Ok(path) => path,
         Err(error) => return error,
     };

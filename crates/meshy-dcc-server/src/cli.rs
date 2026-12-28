@@ -121,7 +121,8 @@ pub struct ServerArgs {
     #[arg(
         long,
         env = "MESHY_DCC_LEGACY_GATEWAY_ELECTION",
-        default_value = "false"
+        default_value = "false",
+        value_parser = clap::builder::BoolishValueParser::new()
     )]
     pub(crate) legacy_gateway_election: bool,
 
@@ -147,7 +148,12 @@ pub struct ServerArgs {
     pub(crate) gateway_remote_port: u16,
 
     /// Disable the Admin UI on the elected gateway.
-    #[arg(long, env = "MESHY_DCC_NO_ADMIN", default_value = "false")]
+    #[arg(
+        long,
+        env = "MESHY_DCC_NO_ADMIN",
+        default_value = "false",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
     pub(crate) no_admin: bool,
 
     /// URL prefix for the Admin UI.
@@ -188,7 +194,12 @@ pub struct ServerArgs {
 
     /// Disable logging to rotating files. By default file logging is enabled
     /// unless this flag is passed.
-    #[arg(long, env = "MESHY_DCC_NO_LOG_FILE", default_value = "false")]
+    #[arg(
+        long,
+        env = "MESHY_DCC_NO_LOG_FILE",
+        default_value = "false",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
     pub(crate) no_log_file: bool,
 
     /// Directory for rotated log files. Defaults to the platform log dir
@@ -222,7 +233,12 @@ pub struct ServerArgs {
 
     /// Advertise this per-Meshy DCC endpoint on the LAN via mDNS/DNS-SD.
     #[cfg(feature = "mdns")]
-    #[arg(long, env = "MESHY_DCC_ADVERTISE_MDNS", default_value = "false")]
+    #[arg(
+        long,
+        env = "MESHY_DCC_ADVERTISE_MDNS",
+        default_value = "false",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
     pub(crate) advertise_mdns: bool,
 }
 
@@ -281,7 +297,9 @@ pub enum CatalogAction {
 
 #[cfg(test)]
 mod tests {
-    use clap::{Parser as _, error::ErrorKind};
+    use std::ffi::OsStr;
+
+    use clap::{CommandFactory as _, Parser as _, error::ErrorKind};
 
     use super::{Args, SubCmd, UpdateAction};
 
@@ -294,6 +312,36 @@ mod tests {
         assert_eq!(parsed.server.gateway_port, 19765);
         assert_eq!(parsed.server.gateway_remote_host, "127.0.0.1");
         assert_eq!(parsed.server.gateway_remote_port, 0);
+    }
+
+    /// Every on/off variable takes the values `meshy-dcc` takes: `1`, `off`.
+    /// The arguments read a variable of this test's own instead, because the
+    /// other tests of this binary parse them from the same environment.
+    #[test]
+    fn on_off_variables_take_the_usual_spellings() {
+        const TEST_VARIABLE: &str = "MESHY_DCC_TEST_ON_OFF";
+        let variables = [
+            ("no_admin", "MESHY_DCC_NO_ADMIN"),
+            ("no_log_file", "MESHY_DCC_NO_LOG_FILE"),
+            (
+                "legacy_gateway_election",
+                "MESHY_DCC_LEGACY_GATEWAY_ELECTION",
+            ),
+        ];
+        for (value, on) in [("1", true), ("yes", true), ("0", false), ("off", false)] {
+            let _guard = meshy_dcc_test_utils::EnvVarGuard::set(TEST_VARIABLE, Some(value));
+            let mut command = Args::command();
+            for (id, variable) in variables {
+                command = command.mut_arg(id, |arg| {
+                    assert_eq!(arg.get_env(), Some(OsStr::new(variable)));
+                    arg.env(TEST_VARIABLE)
+                });
+            }
+            let matches = command.try_get_matches_from(["meshy-dcc-server"]).unwrap();
+            for (id, variable) in variables {
+                assert_eq!(matches.get_flag(id), on, "{variable}={value}");
+            }
+        }
     }
 
     #[test]

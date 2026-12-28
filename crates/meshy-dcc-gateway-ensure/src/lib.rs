@@ -30,6 +30,9 @@ pub mod launch_flags;
 mod port_holders;
 pub mod port_use;
 pub mod registered_service;
+pub mod restart_options;
+pub mod systemd;
+pub use meshy_dcc_updater::current_exe;
 
 pub use port_holders::listener_pids_on_port;
 
@@ -239,7 +242,9 @@ pub async fn gateway_health_ok(host: &str, port: u16) -> bool {
 /// caller-specified timeout. Another program's 200 does not count.
 pub async fn gateway_health_ok_with_timeout(host: &str, port: u16, timeout: Duration) -> bool {
     let url = format!("http://{host}:{port}/health");
-    let client = match local_client_builder().timeout(timeout).build() {
+    // A gateway answers itself; another program could send this anywhere.
+    let client = local_client_builder().redirect(reqwest::redirect::Policy::none());
+    let client = match client.timeout(timeout).build() {
         Ok(c) => c,
         Err(_) => return false,
     };
@@ -306,6 +311,13 @@ pub async fn lock_launches_for_restart(registry_dir: &Path) -> anyhow::Result<La
             {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            // In our words: the system's are in its own language, which a
+            // reader that takes the JSON for another encoding garbles.
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => anyhow::bail!(
+                "the gateway was not restarted: another start of it has not finished; \
+                 it still holds the launch lock {}",
+                path.display()
+            ),
             Err(err) => {
                 return Err(err).with_context(|| {
                     format!(
@@ -836,7 +848,7 @@ pub fn is_process_alive(pid: u32) -> bool {
     {
         // A child that has exited but whose status the parent has not
         // collected yet is a zombie: it keeps its process-table slot, so
-        // `kill -0` succeeds even though the process holds no descriptors and
+        // `kill` succeeds even though the process holds no descriptors and
         // no port. Treat it as gone — see [`process_is_zombie`].
         #[cfg(target_os = "linux")]
         {
@@ -844,26 +856,21 @@ pub fn is_process_alive(pid: u32) -> bool {
                 return false;
             }
         }
-        // `kill -0 <pid>` succeeds if the process exists and we can signal it.
-        Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        // Signal 0 tests for the process without sending anything.
+        // SAFETY: libc::kill is a thin wrapper over the POSIX kill(2) syscall.
+        i32::try_from(pid).is_ok_and(|pid| unsafe { libc::kill(pid, 0) } == 0)
     }
 }
 
 /// True when `pid` has exited but its exit status has not been collected yet.
 ///
 /// Linux keeps a zombie in the process table until its parent waits on it. It
-/// holds no file descriptors and no port, but `kill -0` still succeeds for it —
+/// holds no file descriptors and no port, but `kill` still succeeds for it —
 /// which made [`is_process_alive`] report a terminated gateway holder as
 /// running after recovery had already released its port.
 ///
 /// Reading `/proc` is best-effort: when it is unavailable this returns
-/// `false`, leaving the `kill -0` probe to decide as before.
+/// `false`, leaving the signal probe to decide as before.
 #[cfg(target_os = "linux")]
 fn process_is_zombie(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
@@ -1143,6 +1150,17 @@ mod tests {
         assert!(is_process_alive(std::process::id()));
     }
 
+    /// Minimal containers have no `kill` program.
+    #[cfg(unix)]
+    #[test]
+    fn test_is_process_alive_needs_no_other_program() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::test_is_process_alive_current"])
+            .env("PATH", "/nonexistent")
+            .status();
+        assert!(status.unwrap().success());
+    }
+
     #[test]
     fn test_is_process_alive_invalid() {
         // PIDs are well under 10 million on every OS.
@@ -1202,6 +1220,23 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         drop(lock);
         assert!(!path.exists());
+    }
+
+    /// The system says it in its own language, and other encodings garble that.
+    #[tokio::test]
+    async fn a_restart_names_a_launch_under_way_in_our_words() {
+        let _env = EnvVarGuard::set(ENV_GATEWAY_LAUNCH_LOCK_STALE_SECS, Some("1"));
+        let tmp = TempDir::new().unwrap();
+        let held = lock_launches_for_restart(tmp.path()).await.unwrap();
+        let error = lock_launches_for_restart(tmp.path()).await.unwrap_err();
+        drop(held);
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("another start of it has not finished"),
+            "{text}"
+        );
+        assert!(text.contains("gateway-launch.lock"), "{text}");
+        assert!(!text.contains("os error"), "{text}");
     }
 
     #[test]

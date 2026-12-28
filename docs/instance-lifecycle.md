@@ -5,6 +5,44 @@ Its JSON result separates `ready`, `launched`, `reused` and `owned`, and include
 the operation ID, instance ID, host PID and project. Readiness is separate from
 process liveness; installation success does not establish either.
 
+## Refused input and unknown outcomes
+
+When Core refuses a project path, `start-instance` exits **2** (`INVALID_INPUT`).
+It skips gateway auto-start and creates no launch record. Read `category`,
+`reason` and `input` on stdout or in `error.details` on stderr. The category is
+`invalid_input`. The legacy `blocking_state` remains `project_not_found`.
+
+| `reason` | What to change |
+| --- | --- |
+| `project_not_found` | Choose an existing project folder or create the project first. |
+| `project_not_directory` | Choose the folder that contains the scene file. |
+| `project_inaccessible` | Check permissions and symbolic links. |
+| `project_not_absolute` | Pass an absolute path (MCP only). |
+
+For example, a scene file gives `{"field":"project","expected":"existing_directory"}`
+in `input`. MCP `lifecycle` returns the same fields with `not_admitted: true`.
+The CLI report retains the requested path. The refusal message omits it.
+
+A launch or reuse that times out waiting for registration or readiness exits
+**3** (`UNAVAILABLE`). Both `category` and `reason` are `outcome_unknown`.
+`retryable` is false. Follow `next_action` on stdout to list instances or wait
+for the exact registered instance with the original readiness requirements.
+Run the suggested command on the launch machine. It reads that machine's
+registry even if a remote gateway profile is selected. Seeing a late registration
+in the list does not establish ownership. If Core cannot verify ownership for
+`stop-instance`, ask the user to save and close the app manually.
+
+When a previous launch is still pending, `converged_on_operation_id` identifies
+that launch. Check the app before starting it again. A timeout waiting for an
+app to close also suggests listing instances, without claiming a new launch.
+
+Known blockers keep their own actions. For `host_restart_required`, ask the
+user to save work and restart the app. For `ambiguous_instance`, select the
+exact instance. Their existing `blocking_state` values remain `restart_required`
+and `ambiguous_reuse`, respectively.
+
+## Launch ownership in the inventory
+
 For local inventory, including a loopback gateway, `meshy-dcc list` adds an
 optional `launch` object to each instance row:
 

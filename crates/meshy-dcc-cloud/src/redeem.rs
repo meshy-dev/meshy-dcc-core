@@ -10,7 +10,8 @@
 //!
 //! The ticket names no format: the request sends the formats the target
 //! connector imports, in its order of preference, and Meshy answers with the
-//! one it chose and whether the file carries animation.
+//! one it chose and whether the file carries animation, and may say whether
+//! it holds a skeleton and name its animations.
 //!
 //! A redeem asks once. Meshy may answer that it is still preparing the file
 //! (converting it, exporting its animation) and when to ask again; the
@@ -26,16 +27,19 @@ use std::ops::RangeInclusive;
 use std::pin::Pin;
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::CloudError;
-use crate::import_params::is_format;
+use crate::import_params::{AnimationNames, is_format};
 use crate::mcp::should_refresh_on_401;
 use crate::oauth::AuthManager;
 pub use crate::profile::REDEEM_PATH;
 use crate::profile::{CloudProfile, RedeemUrl, is_loopback_url};
-use crate::token_store::{ResolvedCredential, SignIn, StoredAuth, TokenStore};
+use crate::token_store::{
+    REFRESH_WINDOW_SECS, ResolvedCredential, SignIn, StoredAuth, TokenStore, now_unix_secs,
+};
 
 /// Most formats a redeem request sends.
 pub const MAX_REDEEM_FORMATS: usize = 16;
@@ -58,7 +62,8 @@ const MAX_ANSWER_BYTES: usize = 64 * 1024;
 
 /// What a redeemed ticket points at.
 ///
-/// The custom [`fmt::Debug`] implementation redacts `url`.
+/// The custom [`fmt::Debug`] implementation redacts `url` and the names of
+/// the animations.
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct RedeemedAsset {
     /// Signed download URL (valid for an hour). Still subject to the CDN
@@ -69,6 +74,13 @@ pub struct RedeemedAsset {
     pub format: String,
     /// Whether the file carries animation.
     pub animation: bool,
+    /// Whether the file holds a mesh skinned to a skeleton, when Meshy said.
+    #[serde(default, deserialize_with = "or_none")]
+    pub skeletal: Option<bool>,
+    /// The names of the file's animations, empty when it has none; `None`
+    /// when Meshy did not say.
+    #[serde(default, deserialize_with = "or_none")]
+    pub animation_names: Option<AnimationNames>,
     pub file_name: String,
     pub url_expires_at: String,
 }
@@ -79,10 +91,21 @@ impl fmt::Debug for RedeemedAsset {
             .field("url", &"[REDACTED]")
             .field("format", &self.format)
             .field("animation", &self.animation)
+            .field("skeletal", &self.skeletal)
+            .field("animation_names", &self.animation_names)
             .field("file_name", &self.file_name)
             .field("url_expires_at", &self.url_expires_at)
             .finish()
     }
+}
+
+/// A value the import goes on without: `None` when it is not what was agreed.
+fn or_none<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    Ok(serde_json::from_value(Value::deserialize(deserializer)?).ok())
 }
 
 /// What Meshy answered a redeem with.
@@ -304,6 +327,9 @@ fn download_refusal(answer: Option<&Value>) -> Option<RedeemFailure> {
 pub type RedeemFuture<'a> =
     Pin<Box<dyn Future<Output = Result<RedeemAnswer, RedeemFailure>> + Send + 'a>>;
 
+/// A future returned by [`TicketRedeemer::check_sign_in`].
+pub type SignInCheck<'a> = Pin<Box<dyn Future<Output = Result<(), RedeemFailure>> + Send + 'a>>;
+
 /// Exchanges import tickets for download URLs; a trait so the import service
 /// can run against a test double.
 pub trait TicketRedeemer: Send + Sync {
@@ -311,6 +337,21 @@ pub trait TicketRedeemer: Send + Sync {
     /// refresh, no lock. A job waiting for an account redeems again once it
     /// is replaced.
     fn sign_in(&self) -> SignIn;
+
+    /// Whether the local sign-in can redeem a ticket, without asking Meshy
+    /// about one: an account issue ([`RedeemFailure::is_account_issue`])
+    /// says it cannot before the user signs in again, any other failure that
+    /// it is not known. An access token that is due is renewed, as the redeem
+    /// would; otherwise nothing leaves this computer. Whose ticket it is
+    /// shows only when it is redeemed.
+    fn check_sign_in(&self) -> SignInCheck<'_> {
+        let answer = match self.sign_in() {
+            SignIn::SignedOut => Err(RedeemFailure::NotLinked),
+            SignIn::ReauthRequired => Err(RedeemFailure::ReauthRequired),
+            SignIn::SignedIn { .. } | SignIn::Unreadable => Ok(()),
+        };
+        Box::pin(std::future::ready(answer))
+    }
 
     /// Ask once to exchange `ticket` for its download URL, in one of
     /// `formats` (the target connector's, in its order of preference).
@@ -357,6 +398,20 @@ impl MeshyTicketRedeemer {
         AuthManager::new(self.store.clone(), profile)
             .map(AuthManager::without_env_api_key)
             .map_err(|_| RedeemFailure::Internal)
+    }
+
+    /// See [`TicketRedeemer::check_sign_in`].
+    async fn usable_sign_in(&self) -> Result<(), RedeemFailure> {
+        if let Ok(Some(StoredAuth::Credentials(creds))) = self.store.load()
+            && !creds.is_expiring_within(REFRESH_WINDOW_SECS, now_unix_secs())
+        {
+            return Ok(());
+        }
+        self.auth()?
+            .resolve_bearer_token()
+            .await
+            .map(drop)
+            .map_err(refresh_failure)
     }
 
     async fn redeem_ticket(
@@ -480,6 +535,10 @@ impl MeshyTicketRedeemer {
 impl TicketRedeemer for MeshyTicketRedeemer {
     fn sign_in(&self) -> SignIn {
         self.store.sign_in()
+    }
+
+    fn check_sign_in(&self) -> SignInCheck<'_> {
+        Box::pin(self.usable_sign_in())
     }
 
     fn redeem<'a>(&'a self, ticket: &'a str, formats: &'a [String]) -> RedeemFuture<'a> {

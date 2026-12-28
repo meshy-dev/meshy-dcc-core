@@ -27,7 +27,7 @@ use crate::domain::rest::{
     Endpoint, ReloadSkillsRequest, SearchRequest, StatsRequest, StopInstanceRequest,
     WaitReadyRequest,
 };
-use crate::domain::start_instance::{Invocation, StartInstanceRequest};
+use crate::domain::start_instance::{CATEGORY_INVALID_INPUT, Invocation, StartInstanceRequest};
 use crate::infra::http::HttpGateway;
 
 mod cli_args;
@@ -85,9 +85,14 @@ fn command_endpoint(
     base_url: Option<&str>,
     default_endpoint: &str,
 ) -> Endpoint {
-    // Login services run locally even when DCC calls use a remote profile.
+    // Login services run locally even when DCC calls use a remote profile. On
+    // Linux and macOS they name their port, so one set in this shell is not
+    // their own.
     if matches!(command, Command::Service { .. }) {
-        return Endpoint::new(default_endpoint);
+        return Endpoint::new(match cfg!(any(target_os = "linux", target_os = "macos")) {
+            true => DEFAULT_BASE_URL,
+            false => default_endpoint,
+        });
     }
     target.endpoint_or_default(
         base_url
@@ -119,7 +124,12 @@ pub struct Args {
     #[arg(long, global = true, env = "MESHY_DCC_GATEWAY_PROFILE")]
     gateway: Option<String>,
     /// Disable the default local gateway auto-start before agent control commands.
-    #[arg(long, env = "MESHY_DCC_CLI_NO_AUTO_GATEWAY", default_value = "false")]
+    #[arg(
+        long,
+        env = "MESHY_DCC_CLI_NO_AUTO_GATEWAY",
+        default_value = "false",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
     no_auto_gateway: bool,
     /// Agent-control calls already go through the gateway unless `--gateway local`
     /// is given; this flag is kept so existing invocations keep working.
@@ -127,7 +137,12 @@ pub struct Args {
         long,
         global = true,
         env = "MESHY_DCC_CLI_REQUIRE_GATEWAY",
-        default_value = "false"
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        default_value = "false",
+        value_parser = clap::builder::BoolishValueParser::new()
     )]
     require_gateway: bool,
     /// Task-scoped stats identifier written to _meta.agent_context.session_id on calls.
@@ -154,7 +169,12 @@ pub struct Args {
     )]
     output: Option<OutputFormat>,
     /// Non-interactive mode: zero prompts, missing input fails immediately (exit code 2).
-    #[arg(long, global = true, env = "MESHY_DCC_NON_INTERACTIVE")]
+    #[arg(
+        long,
+        global = true,
+        env = "MESHY_DCC_NON_INTERACTIVE",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
     non_interactive: bool,
     /// Global timeout in seconds for all operations.
     #[arg(long, global = true, env = "MESHY_DCC_TIMEOUT_SECS")]
@@ -1051,7 +1071,11 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 Box::pin(crate::application::instance_launch::start_instance(request)).await?;
             if !result.get("ok").and_then(Value::as_bool).unwrap_or(false) {
                 failed = true;
-                exit_code = ExitCode::Unavailable;
+                exit_code = if result["category"] == CATEGORY_INVALID_INPUT {
+                    ExitCode::InvalidInput
+                } else {
+                    ExitCode::Unavailable
+                };
             } else if wait_ready
                 && !dry_run
                 && !result
@@ -1859,6 +1883,11 @@ fn repeat_global_flags(value: &mut Value, flags: &[Vec<String>]) {
             return;
         };
         if args.first().and_then(Value::as_str) != Some("meshy-dcc") {
+            return;
+        }
+        // Local launch observations pin their own route. Inheriting a remote
+        // URL or a gateway requirement would inspect a different registry.
+        if args.windows(2).any(|pair| pair == ["--gateway", "local"]) {
             return;
         }
         let mut at = 1;

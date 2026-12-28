@@ -199,7 +199,7 @@ fn probe_binary_version(path: &std::path::Path) -> (Option<String>, Option<Strin
 /// Look for `meshy-dcc-server` (or `.exe` on Windows) in the same directory
 /// as the current executable.
 pub(crate) fn find_in_same_dir() -> Option<PathBuf> {
-    find_beside(&std::env::current_exe().ok()?)
+    find_beside(&meshy_dcc_updater::current_exe().ok()?)
 }
 
 /// Look for the gateway binary beside `exe`. A symlinked launch (a Homebrew,

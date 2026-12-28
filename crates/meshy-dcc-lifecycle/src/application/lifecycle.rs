@@ -12,7 +12,8 @@ use sha2::{Digest, Sha256};
 use super::instance_launch::{self, LifecycleStore};
 use crate::domain::rest::StopInstanceRequest;
 use crate::domain::start_instance::{
-    Invocation, LifecycleOperation, ManagedOperation, StartInstanceRequest,
+    Invocation, LifecycleOperation, ManagedOperation, ProjectPathError, StartInstanceRequest,
+    check_project_dir,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -396,11 +397,10 @@ pub fn submit_before(
             "invalid dcc_type"
         );
         let project = request.project.as_deref().context("project is required")?;
-        anyhow::ensure!(
-            project.is_absolute() && project.is_dir(),
-            "project must be an existing absolute directory; create the native project first"
-        );
-        (dcc, project.canonicalize()?)
+        if !project.is_absolute() {
+            return Err(ProjectPathError::NotAbsolute.into());
+        }
+        (dcc, check_project_dir(project)?)
     };
     if request.action == "configure_project" {
         super::install::validate_prepared_project_target(

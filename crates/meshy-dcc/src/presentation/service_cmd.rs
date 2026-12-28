@@ -55,13 +55,16 @@ pub(crate) async fn run(action: ServiceAction, base_url: &str) -> anyhow::Result
                 Ok(value)
             }
         }
-        ServiceAction::Status => service::service_status(),
+        ServiceAction::Status => service::service_status().await,
         ServiceAction::Uninstall { dry_run } => service::uninstall_service(dry_run),
     }
 }
 
 /// Keep dry-run plans and status queries detailed.
 pub(crate) fn install_summary(result: &Value) -> Option<String> {
+    if result["status"] == "links_only" {
+        return result["message"].as_str().map(str::to_owned);
+    }
     if result["status"] != "installed" {
         return None;
     }
@@ -116,6 +119,8 @@ mod install_tests {
         result["gateway_restart"] = json!({"status":"failed","message":"Timed out"});
         assert!(install_summary(&result).unwrap().contains("Timed out"));
         assert!(install_summary(&json!({"status":"dry_run"})).is_none());
+        let links_only = json!({"status":"links_only","message":"No systemd."});
+        assert_eq!(install_summary(&links_only).unwrap(), "No systemd.");
     }
 }
 

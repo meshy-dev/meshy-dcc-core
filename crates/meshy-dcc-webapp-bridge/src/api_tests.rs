@@ -261,9 +261,9 @@ fn keys(value: &Value) -> BTreeSet<&str> {
         .collect()
 }
 
-/// `legacy_fallback` is `true` for exactly the contract's five codes.
+/// `legacy_fallback` is `true` for exactly the contract's six codes.
 #[test]
-fn legacy_fallback_is_true_for_five_codes() {
+fn legacy_fallback_is_true_for_six_codes() {
     assert_eq!(
         LEGACY_FALLBACK_CODES,
         [
@@ -272,6 +272,7 @@ fn legacy_fallback_is_true_for_five_codes() {
             "adapter_upgrade_required",
             "adapter_capability_invalid",
             "core_upgrade_required",
+            "host_restart_required",
         ]
     );
     for code in [
@@ -297,6 +298,7 @@ fn legacy_fallback_is_true_for_five_codes() {
         "ticket_expired",
         "no_common_format",
         "animation_not_supported",
+        "multiple_animations_not_supported",
         "download_not_allowed",
         "download_failed",
         "invalid_url",
@@ -551,9 +553,13 @@ async fn the_instance_is_picked_as_the_table_says() {
     assert_eq!(accepted["stage"], "launching_host");
     let (status, error) = site.import(&import("godot", None, false)).await;
     assert_error(status, &error, "adapter_not_installed");
-    let command = error["command"].as_str().unwrap();
+    // No Linux connector is published yet, so there is no command for one.
+    #[cfg(not(target_os = "linux"))]
     assert!(
-        command.starts_with("meshy-dcc install --dcc-type godot "),
+        error["command"]
+            .as_str()
+            .unwrap()
+            .starts_with("meshy-dcc install --dcc-type godot "),
         "{error}"
     );
     let (status, error) = site.import(&import("maxwell", None, false)).await;
@@ -599,6 +605,54 @@ async fn a_request_id_names_one_import() {
         assert_error(status, &error, "request_id_conflict");
     }
     assert_eq!(site.redeemer.redeemed(), vec![ticket(1)]);
+}
+
+/// The website learns how many animations arrived, and that a connector
+/// which would lose some has to be updated, not replaced by the older plugin.
+#[tokio::test]
+async fn a_job_says_what_became_of_the_animations() {
+    let site = Site::start().await;
+    let maya = "44440000-0000-4000-8000-000000000001";
+    site.fx.register_host(&site.gs, "maya", maya, None);
+    for n in 1..=3 {
+        site.redeemer.answer(
+            &ticket(n),
+            MockAnswer::Skinned {
+                url: site.fx.cdn_url("/hero.glb"),
+                format: "glb".into(),
+                animations: vec!["Walking".into(), "Running".into()],
+            },
+        );
+    }
+    let all = site.blender(1, "Hero").await;
+    let job = site.ended(&all).await;
+    assert_eq!(
+        job["readback"],
+        json!({
+            "imported_nodes": ["Hero"], "imported_count": 1, "warnings": [],
+            "imported_animations": ["Walking", "Running"],
+            "imported_animation_count": 2, "expected_animation_count": 2
+        })
+    );
+    let partial = site.blender(2, "Partial").await;
+    let job = site.ended(&partial).await;
+    assert_eq!(job["status"], "ok", "{job}");
+    assert_eq!(job["readback"]["warnings"][0]["code"], "missing_animations");
+    assert_eq!(job["readback"]["imported_animation_count"], 1);
+    assert_eq!(job["readback"]["expected_animation_count"], 2);
+
+    let (_, accepted) = site
+        .import(&json!({"dcc_type": "maya", "ticket": ticket(3)}))
+        .await;
+    let job = site.ended(accepted["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["code"], "multiple_animations_not_supported", "{job}");
+    assert_eq!(job["retryable"], false);
+    assert_eq!(job["legacy_fallback"], false);
+    assert_eq!(
+        job["command"],
+        "meshy-dcc install --dcc-type maya --execute"
+    );
+    assert!(!job.to_string().contains("Walking"), "{job}");
 }
 
 /// Every field a job may carry, in the stage or ending it belongs to, and
@@ -687,7 +741,27 @@ async fn a_job_carries_the_contracts_fields() {
     assert_eq!(job["account_issue"], "account_not_linked");
     site.cancel(&waiting).await;
 
-    for job_id in [&ok, &preparing, &no_format, &refused, &failed, &waiting] {
+    // Also before the host it would start is started.
+    let (status, accepted) = site
+        .import(&json!({
+            "request_id": "req-unstarted", "dcc_type": "testhost",
+            "ticket": ticket(7), "auto_launch_confirmed": true
+        }))
+        .await;
+    assert_eq!(status, 202, "{accepted}");
+    assert_eq!(accepted["stage"], "launching_host");
+    let unstarted = accepted["job_id"].as_str().unwrap().to_string();
+    let job = site.in_stage(&unstarted, "awaiting_account").await;
+    assert_eq!(job["account_issue"], "account_not_linked");
+    assert!(job.get("instance_id").is_none(), "{job}");
+    let (status, job) = site.cancel(&unstarted).await;
+    assert_eq!(status, 200, "{job}");
+    assert_eq!(job["code"], "cancelled");
+    assert_eq!(job["stage"], "awaiting_account");
+
+    for job_id in [
+        &ok, &preparing, &no_format, &refused, &failed, &waiting, &unstarted,
+    ] {
         let job = site.job(job_id).await;
         for key in keys(&job) {
             assert!(JOB_KEYS.contains(&key), "{key} in {job}");
