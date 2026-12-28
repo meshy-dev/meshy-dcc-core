@@ -13,7 +13,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use meshy_dcc_catalog::CatalogEntry;
-use meshy_dcc_models::import_params::PrivateValue;
+use meshy_dcc_models::import_params::{FileContents, PrivateValue};
 use serde_json::{Value, json};
 
 use crate::application::instance_launch::plan::normalized_dcc_key;
@@ -34,8 +34,32 @@ pub const LAUNCH_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(90);
 /// together, retries included. Meshy preparing the file does not count.
 pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Longest an import call takes, loading its skill included.
+/// An import with at most one animation, including loading its skill.
 pub const IMPORT_CALL_BUDGET: Duration = Duration::from_secs(120);
+/// Upper bound for a single import, even with a long animation list.
+pub const MAX_IMPORT_CALL_BUDGET: Duration = Duration::from_secs(600);
+
+/// Some connectors import each animation separately. A URL or local file
+/// has no list to count, so allow five minutes for a potentially animated
+/// file without parsing it a second time outside the connector.
+#[must_use]
+pub fn import_call_budget(
+    contents: &FileContents,
+    accepts_animation: bool,
+    format: &str,
+) -> Duration {
+    if !accepts_animation
+        || contents.animation == Some(false)
+        || matches!(format, "obj" | "stl" | "ply")
+    {
+        return IMPORT_CALL_BUDGET;
+    }
+    let Some(names) = &contents.animation_names else {
+        return Duration::from_secs(300);
+    };
+    let extra = u32::try_from(names.0.len().saturating_sub(1)).unwrap_or(u32::MAX);
+    (IMPORT_CALL_BUDGET + Duration::from_secs(15) * extra).min(MAX_IMPORT_CALL_BUDGET)
+}
 
 /// How long Meshy may prepare a ticket's file, from its first `preparing`
 /// answer, in all: waits for an account do not count.
@@ -53,7 +77,7 @@ pub const ACCOUNT_TIMEOUT: Duration = Duration::from_secs(600);
 pub const JOB_LIMIT_WITHOUT_PREPARING: Duration = LAUNCH_START_TIMEOUT
     .saturating_add(LAUNCH_REGISTRATION_TIMEOUT)
     .saturating_add(DOWNLOAD_TIMEOUT)
-    .saturating_add(IMPORT_CALL_BUDGET);
+    .saturating_add(MAX_IMPORT_CALL_BUDGET);
 
 /// How long Meshy may prepare a ticket's file, from its first `preparing`
 /// answer, in all.
@@ -397,6 +421,26 @@ pub fn parse_import_result(raw: &Value, supports_project_options: bool) -> Impor
         .get("success")
         .or_else(|| payload.get("success"))
         .and_then(Value::as_bool);
+
+    // A main-thread deadline can arrive inside an otherwise successful
+    // MCP response. The host may still be reading the staged file.
+    if flagged_error {
+        match payload["code"].as_str() {
+            Some("OUTCOME_UNKNOWN") => {
+                return ImportOutcome::error(
+                    "outcome_unknown",
+                    "The connector did not answer in time.",
+                );
+            }
+            Some("NOT_APPLIED") => {
+                return ImportOutcome::error(
+                    "instance_offline",
+                    "The import expired before the host could start it.",
+                );
+            }
+            _ => {}
+        }
+    }
 
     if success == Some(true) && !flagged_error {
         let nodes: Vec<&str> = result
@@ -748,6 +792,36 @@ pub fn connector_install_command(dcc_type: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_time_grows_with_the_animation_list_and_stops_at_ten_minutes() {
+        use meshy_dcc_models::import_params::AnimationNames;
+
+        for (count, seconds) in [
+            (0, 120),
+            (1, 120),
+            (2, 135),
+            (8, 225),
+            (30, 555),
+            (33, 600),
+            (100, 600),
+        ] {
+            let contents = FileContents {
+                animation_names: Some(AnimationNames(vec![String::new(); count])),
+                ..FileContents::default()
+            };
+            assert_eq!(
+                import_call_budget(&contents, true, "fbx").as_secs(),
+                seconds
+            );
+        }
+        let mut unknown = FileContents::default();
+        assert_eq!(import_call_budget(&unknown, true, "fbx").as_secs(), 300);
+        assert_eq!(import_call_budget(&unknown, false, "fbx").as_secs(), 120);
+        assert_eq!(import_call_budget(&unknown, true, "obj").as_secs(), 120);
+        unknown.animation = Some(false);
+        assert_eq!(import_call_budget(&unknown, true, "fbx").as_secs(), 120);
+    }
 
     #[test]
     fn scrub_and_node_name_preserve_contract() {

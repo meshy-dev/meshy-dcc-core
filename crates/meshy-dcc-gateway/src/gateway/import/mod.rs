@@ -73,7 +73,7 @@ mod limit_tests {
     fn the_management_page_knows_the_job_limits() {
         assert_eq!(
             super::JOB_LIMIT_WITHOUT_PREPARING.as_secs(),
-            90 + 90 + 300 + 120
+            90 + 90 + 300 + 600
         );
         assert_eq!(super::PREPARE_LIMIT.as_secs(), 600);
         assert_eq!(super::ACCOUNT_WAIT_LIMIT.as_secs(), 600);

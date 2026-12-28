@@ -8,7 +8,7 @@ pub use super::relay_registration::RelaySourceConfig;
 // Keep the shared timeout default aligned with
 // meshy_dcc_http_types::config::GatewaySettings. Render and simulation tools
 // routinely exceed the former 10-second gateway default.
-const DEFAULT_BACKEND_TIMEOUT_MS: u64 = 120_000;
+pub(crate) const DEFAULT_BACKEND_TIMEOUT_MS: u64 = 120_000;
 
 /// The official channel where Meshy publishes this platform; the update
 /// manifest loader resolves it to the latest release's signed manifest.
