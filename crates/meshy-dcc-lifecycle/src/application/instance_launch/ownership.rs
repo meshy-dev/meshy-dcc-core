@@ -47,19 +47,17 @@ pub fn project_list_launch_ownership(registry_dir: Option<&Path>, inventory: &mu
         let Ok(Some(operation)) = store.load(operation_id) else {
             continue;
         };
-        let Some(project) = entry_project(entry) else {
-            continue;
-        };
         if operation.schema_version == LIFECYCLE_OPERATION_SCHEMA_VERSION
             && operation.operation_id == operation_id
             && operation.launched
             && operation.owned
-            && (operation.instance_id.as_deref() == Some(entry.instance_id.to_string().as_str())
-                || super::recovery::verified_late_row(&live, &operation, entry))
-            && operation.pid.is_some()
-            && operation.pid == entry.host_pid.or(entry.pid)
-            && operation.dcc_type.eq_ignore_ascii_case(&entry.dcc_type)
-            && same_project(&operation.project, &project)
+            && match &operation.instance_id {
+                Some(id) => {
+                    *id == entry.instance_id.to_string()
+                        && super::recovery::matches_launch(entry, &operation)
+                }
+                None => super::recovery::verified_late_row(&live, &operation, entry),
+            }
         {
             row["launch"] = json!({
                 "operation_id": operation.operation_id,

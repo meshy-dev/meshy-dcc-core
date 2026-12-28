@@ -542,7 +542,8 @@ async fn a_launched_sidecar_can_only_stop_its_own_verified_child() {
         .unwrap()
         .unwrap();
     super::super::verify_stop_target(&launched.registry, &target, &entry, true).unwrap();
-    let mut list = json!({"instances": [local_instance::instance_to_value(entry.clone()).unwrap()]});
+    let mut list =
+        json!({"instances": [local_instance::instance_to_value(entry.clone()).unwrap()]});
     super::super::project_list_launch_ownership(Some(&launched.registry), &mut list);
     assert_eq!(list["instances"][0]["launch"]["operation_id"], *id);
     entry.host_pid = Some(std::process::id());
@@ -568,7 +569,9 @@ async fn a_verified_host_can_recover_after_the_controller_died_before_timeout() 
 async fn restart_for_an_owned_reuse_suggests_the_original_launch_id() {
     let launched = Launched::start().await;
     let (registry, mut entry) = launched.register(18080, &launched.operation.project);
-    entry.metadata.insert("restart_required".into(), "true".into());
+    entry
+        .metadata
+        .insert("restart_required".into(), "true".into());
     registry.register(entry).unwrap();
     let retry = start_instance(request(launched.root.path())).await.unwrap();
     assert_eq!(retry["reason"], "host_restart_required");

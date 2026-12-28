@@ -524,13 +524,16 @@ async fn run_start_instance(
     let mut value = report.terminal(
         &entry,
         reused,
-        blocking,
         ready,
         &plan,
         &operation,
         attempts,
         readiness.as_ref(),
     );
+    if let Some(converged) = converged {
+        value["converged_on_operation_id"] = converged.map(Value::String).unwrap_or(Value::Null);
+    }
+    report.set_blocking_state(&mut value, blocking);
     if blocking == BlockingState::Timeout {
         value["message"] = Value::String(format!(
             "{dcc_type} instance {} registered but was not ready within {:?}",
@@ -540,9 +543,6 @@ async fn run_start_instance(
         mark_outcome_unknown(&mut value);
         value["next_action"] =
             wait_for_instance(&dcc_type, &entry.instance_id.to_string(), &request.required);
-    }
-    if let Some(converged) = converged {
-        value["converged_on_operation_id"] = converged.map(Value::String).unwrap_or(Value::Null);
     }
     Ok(value)
 }
@@ -1125,12 +1125,15 @@ impl<'a> ReportContext<'a> {
             BlockingState::RestartRequired => value["reason"] = Value::from(HOST_RESTART_REQUIRED),
             _ => {}
         }
-        value["next_action"] = blocking.next_action(
-            self.dcc_type,
-            Some(self.project()),
-            (value["owned"] == true).then_some(self.operation_id),
-            self.invocation,
-        );
+        let launch = if value["owned"] != true {
+            None
+        } else if value["launched"] == true {
+            Some(self.operation_id)
+        } else {
+            value["converged_on_operation_id"].as_str()
+        };
+        value["next_action"] =
+            blocking.next_action(self.dcc_type, Some(self.project()), launch, self.invocation);
     }
 
     fn failure(
@@ -1202,7 +1205,6 @@ impl<'a> ReportContext<'a> {
         &self,
         entry: &ServiceEntry,
         reused: bool,
-        blocking: BlockingState,
         ready: bool,
         plan: &LaunchPlan,
         operation: &LifecycleOperation,
@@ -1292,7 +1294,6 @@ impl<'a> ReportContext<'a> {
             value["stage"] = Value::String(stage.as_str().to_string());
             value["timeout_stage"] = Value::String(stage.as_str().to_string());
         }
-        self.set_blocking_state(&mut value, blocking);
         value
     }
 }

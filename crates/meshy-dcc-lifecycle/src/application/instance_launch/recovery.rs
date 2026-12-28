@@ -9,10 +9,9 @@ use serde_json::{Value, json};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
 
 use super::{
-    AMBIGUOUS_INSTANCE, BlockingState, HOST_RESTART_REQUIRED, HostProcess, HostRunState,
-    LifecycleOperation, OPERATION_ID_ENV, OPERATION_METADATA_KEYS, PID_RECORD_SLACK_SECS,
-    PROJECT_METADATA_KEYS, host_start, local_instance, open_lock_file, project_lock_path, running,
-    started_by_record,
+    AMBIGUOUS_INSTANCE, HOST_RESTART_REQUIRED, HostProcess, HostRunState, LifecycleOperation,
+    OPERATION_ID_ENV, OPERATION_METADATA_KEYS, PID_RECORD_SLACK_SECS, PROJECT_METADATA_KEYS,
+    host_start, local_instance, open_lock_file, project_lock_path, running, started_by_record,
 };
 use crate::domain::refusal::{Refusal, RefusalKind};
 
@@ -95,7 +94,8 @@ fn observed_launch(
     registry: Option<&Path>,
 ) -> LaunchState {
     let mut candidates = entries.iter().filter(|entry| {
-        entry.host_pid.or(entry.pid) == operation.pid
+        entry.host_pid == operation.pid
+            || entry.pid == operation.pid
             || metadata(entry, OPERATION_METADATA_KEYS).any(|id| id == operation.operation_id)
     });
     let entry = candidates.next();
@@ -135,8 +135,44 @@ fn metadata<'a>(
     })
 }
 
+/// A connector may launch the app itself or watch an app the user opened.
+/// Only a direct child that inherited this launch marker belongs to the former.
+fn matches_process(entry: &ServiceEntry, operation: &LifecycleOperation) -> bool {
+    let Some(pid) = operation.pid.filter(|pid| *pid != 0) else {
+        return false;
+    };
+    if entry.host_pid.or(entry.pid) == Some(pid) {
+        return true;
+    }
+    let Some(host) = entry
+        .host_pid
+        .filter(|host| *host != 0 && entry.pid == Some(pid))
+    else {
+        return false;
+    };
+    let parent = Pid::from_u32(pid);
+    let child = Pid::from_u32(host);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[parent, child]),
+        true,
+        ProcessRefreshKind::nothing()
+            .without_tasks()
+            .with_exe(UpdateKind::Always)
+            .with_environ(UpdateKind::Always),
+    );
+    let (Some(server), Some(app)) = (system.process(parent), system.process(child)) else {
+        return false;
+    };
+    server.status() != ProcessStatus::Zombie
+        && app.status() != ProcessStatus::Zombie
+        && app.parent() == Some(parent)
+        && app.start_time() >= server.start_time()
+        && launch_marker(app, operation) == Some(true)
+        && process_identity(server, operation) == LaunchState::AwaitingRegistration
+}
+
 /// Require affirmative and consistent host, project and operation evidence.
-/// In a sidecar row the server PID does not identify the host process.
 pub(super) fn matches_launch(entry: &ServiceEntry, operation: &LifecycleOperation) -> bool {
     let mut markers = metadata(entry, OPERATION_METADATA_KEYS).peekable();
     let mut projects = metadata(entry, PROJECT_METADATA_KEYS).peekable();
@@ -144,13 +180,12 @@ pub(super) fn matches_launch(entry: &ServiceEntry, operation: &LifecycleOperatio
         return false;
     };
     entry.dcc_type.eq_ignore_ascii_case(&operation.dcc_type)
-        && operation.pid.is_some()
-        && entry.host_pid.or(entry.pid) == operation.pid
         && markers.peek().is_some()
         && markers.all(|id| id == operation.operation_id)
         && project.is_dir()
         && projects.peek().is_some()
         && projects.all(|path| Path::new(path).canonicalize().is_ok_and(|p| p == project))
+        && matches_process(entry, operation)
 }
 
 pub(super) fn verified_late_row(
@@ -161,12 +196,29 @@ pub(super) fn verified_late_row(
     operation.launched
         && operation.owned
         && operation.instance_id.is_none()
-        && operation.blocking_state.as_deref() == Some(BlockingState::Timeout.as_str())
         && observed_launch(entries, operation, None) == LaunchState::Registered(entry.instance_id)
 }
 
-// Inspect only this PID. Compare the launch marker here so no process
-// environment values leave the check, even in diagnostic output.
+// Compare the marker here so no environment values leave the check.
+fn launch_marker(process: &sysinfo::Process, operation: &LifecycleOperation) -> Option<bool> {
+    (!process.environ().is_empty()).then(|| {
+        let expected = format!("{OPERATION_ID_ENV}={}", operation.operation_id);
+        process
+            .environ()
+            .iter()
+            .any(|s| s.to_str() == Some(expected.as_str()))
+    })
+}
+
+fn process_identity(process: &sysinfo::Process, operation: &LifecycleOperation) -> LaunchState {
+    match_process(
+        operation,
+        process.start_time(),
+        process.exe(),
+        launch_marker(process, operation),
+    )
+}
+
 fn check_process(operation: &LifecycleOperation, waiting: Option<&Path>) -> LaunchState {
     let Some(pid) = operation.pid.filter(|pid| *pid != 0) else {
         return LaunchState::Unverified {
@@ -189,14 +241,7 @@ fn check_process(operation: &LifecycleOperation, waiting: Option<&Path>) -> Laun
     else {
         return LaunchState::Exited { reason: None };
     };
-    let marker = (!process.environ().is_empty()).then(|| {
-        let expected = format!("{OPERATION_ID_ENV}={}", operation.operation_id);
-        process
-            .environ()
-            .iter()
-            .any(|s| s.to_str() == Some(expected.as_str()))
-    });
-    let state = match_process(operation, process.start_time(), process.exe(), marker);
+    let state = process_identity(process, operation);
     if state == LaunchState::AwaitingRegistration
         && let Some(registry) = waiting
     {
@@ -300,9 +345,9 @@ pub(super) fn resolve_late(
     if let LaunchState::Registered(id) = state {
         let path = project_lock_path(registry, &operation.dcc_type, &operation.project)?;
         let lock = open_lock_file(&path)?;
-        if operation.blocking_state.as_deref() != Some(BlockingState::Timeout.as_str())
-            || lock.try_lock().is_err()
-        {
+        // A controller can exit after recording the PID but before recording
+        // the timeout. The project lock covers the entire live start.
+        if lock.try_lock().is_err() {
             return Err(Refusal::new(
                 RefusalKind::Unavailable,
                 "launch_in_progress",

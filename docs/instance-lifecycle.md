@@ -93,11 +93,17 @@ top-level `recovery`. Its saved `result.recovery` describes the timeout.
 | `exited` | The recorded process is gone or its PID has been reused. Check for any open app before considering another launch. |
 | `ownership_unverified` | Evidence is missing, conflicting or ambiguous. Ask the user to inspect the app and save and close it themselves. |
 
-A late match requires one live row with the same DCC type, host PID, original
-operation ID and canonical project directory. Core checks the process start
-time, executable and launch marker. A sidecar's PID cannot substitute for the
-host PID. An ambiguous match reports `ambiguous_instance`. Reading inventory
-or status never claims a row or sends a stop.
+A late match requires one live row with the same DCC type, original operation
+ID and canonical project directory. Core checks the launched PID, process
+start time, executable and launch marker. If Core started a sidecar and its row
+names a separate host, that host must be a live direct child that inherited
+the launch marker. Watching an existing app grants no ownership.
+
+An ambiguous match reports `ambiguous_instance`. Reading inventory or status
+never claims a row or sends a stop. If the controller exited before it could
+record a timeout, a verified registration can still be recovered once the
+project lock is free. For a reused instance, keep the original launch ID in
+`converged_on_operation_id` for any authorized stop.
 
 Core never signals the process. Without a verified connector, even
 `stop-instance --operation-id <id> --discard-unsaved` refuses. After a match,
