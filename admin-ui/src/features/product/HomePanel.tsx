@@ -210,10 +210,11 @@ function Overview({ focusUpdates, t, data, onNavigate, onRecheck, onShowStart }:
     : update.isError
       ? t('product.installed.checkFailed')
       : t('product.overview.version.unchecked');
-  const uptimeSub = service?.persist
+  const host = service?.started_by;
+  const uptimeSub = service?.persist || (service?.idle_timeout_secs === 0 && (!host || host === 'gateway'))
     ? t('product.overview.uptime.persist')
-    : service?.started_by && service.started_by !== 'gateway'
-      ? t('product.overview.uptime.startedBy', { app: dccName(service.started_by) })
+    : host && host !== 'gateway'
+      ? t('product.overview.uptime.startedBy', { app: dccName(host) })
       : t('product.overview.uptime.idle', { seconds: service?.idle_timeout_secs ?? 30 });
   const checkNote = update.isError || catalog.isError
     ? t('product.installed.checkFailed')

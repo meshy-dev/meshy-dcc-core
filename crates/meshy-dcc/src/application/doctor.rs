@@ -4,6 +4,8 @@
 //! selection, local registry inventory, daemon health, and gateway binary
 //! discovery state.
 
+pub mod cli_path;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
