@@ -785,10 +785,12 @@ async fn handle_tools_call(
     } else {
         ctx.args.clone()
     };
-    if tool == "lifecycle"
-        && let Some(project) = ctx.args.get_mut("project")
-    {
-        *project = json!(crate::gateway::admin::trace::SENSITIVE_INPUT_PLACEHOLDER);
+    if tool == "lifecycle" {
+        for key in ["project", "dcc_path"] {
+            if let Some(path) = ctx.args.get_mut(key) {
+                *path = json!(crate::gateway::admin::trace::SENSITIVE_INPUT_PLACEHOLDER);
+            }
+        }
     }
     if let Err(e) = before {
         let mut pending = gs.pending_calls.write().await;
@@ -811,7 +813,12 @@ async fn handle_tools_call(
         {
             use crate::gateway::admin::trace::{MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, TracePayload};
             ctx.input_payload = Some(TracePayload::from_input_value(&ctx.args, MAX_INPUT_BYTES));
-            ctx.output_payload = Some(TracePayload::from_str(&msg, MAX_OUTPUT_BYTES));
+            let recorded = if tool == "lifecycle" {
+                crate::gateway::admin::trace::SENSITIVE_INPUT_PLACEHOLDER
+            } else {
+                &msg
+            };
+            ctx.output_payload = Some(TracePayload::from_str(recorded, MAX_OUTPUT_BYTES));
         }
         let rejected_result =
             json!({"content": [{"type": "text", "text": msg.clone()}], "isError": true});
@@ -874,8 +881,9 @@ async fn handle_tools_call(
             ctx.agent_context.as_ref(),
         )
         .await;
-        lifecycle_value = Some(value.clone());
-        (value.to_string(), failed)
+        let text = value.to_string();
+        lifecycle_value = Some(value);
+        (text, failed)
     } else {
         aggregator::route_tools_call(
             gs,
@@ -889,17 +897,22 @@ async fn handle_tools_call(
         .await
     };
     let (text, native_images) = extract_native_rich_images(raw_text);
+    let recorded = lifecycle_value.as_ref().map(|value| {
+        let copy = recorded_lifecycle_reply(&effective_args, value);
+        (copy.to_string(), copy)
+    });
+    let recorded_text = recorded.as_ref().map_or(text.as_str(), |(s, _)| s.as_str());
 
     crate::gateway::agent_telemetry::emit_mcp_tool_event(
         crate::gateway::agent_telemetry::McpToolTelemetryInput {
             search_telemetry: &gs.search_telemetry,
             tool,
-            args: &effective_args,
+            args: &ctx.args,
             meta: meta.as_ref(),
             trace_context: Some(&ctx.trace_context),
             agent_context: ctx.agent_context.as_ref(),
             session_id: Some(session_id),
-            text: &text,
+            text: recorded_text,
             is_error,
         },
     );
@@ -919,7 +932,8 @@ async fn handle_tools_call(
             )
             .with_attr("tool_slug", tool)
             .with_attr("ok", !is_error);
-        let payload = TracePayload::from_str(&text, MAX_OUTPUT_BYTES);
+        // Redact before truncation so a long path cannot leave a partial prefix.
+        let payload = TracePayload::from_str(recorded_text, MAX_OUTPUT_BYTES);
         ctx.push_span(crate::gateway::telemetry::capture_timeout_if_truncated(
             span,
             is_error,
@@ -970,6 +984,18 @@ async fn handle_tools_call(
     if retain_native_images && let Some(value) = lifecycle_value {
         response["result"]["structuredContent"] = value;
     }
+    let mut captured = response.clone();
+    if let Some((saved, value)) = recorded {
+        // Both representations must come from the same protected value.
+        // Never restore a response that an after-call hook replaced.
+        let saved_text = if retain_native_images {
+            captured["result"]["structuredContent"] = value;
+            saved
+        } else {
+            crate::gateway::admin::trace::SENSITIVE_INPUT_PLACEHOLDER.to_owned()
+        };
+        captured["result"]["content"] = json!([{"type":"text","text":saved_text}]);
+    }
     emit_mcp_traffic_frame(
         gs,
         &ctx,
@@ -979,10 +1005,65 @@ async fn handle_tools_call(
             direction: "outbound",
             leg: "gateway_to_client",
             status: Some(200),
-            body: response.clone(),
+            body: captured,
         },
     );
     response
+}
+
+/// A lifecycle observation may contain a project even when the request only
+/// named the operation. Scrub the typed copy before serializing JSON text.
+fn recorded_lifecycle_reply(args: &Value, reply: &Value) -> Value {
+    use crate::gateway::admin::trace::SENSITIVE_INPUT_PLACEHOLDER;
+
+    let paths = [
+        &args["project"],
+        &args["dcc_path"],
+        &reply["project"],
+        &reply["result"]["project"],
+        &reply["result"]["project_canonical"],
+    ];
+    let private = |text: &str| {
+        // A new diagnostic can embed an unrelated path or escaped Windows
+        // JSON. A separator in a free-form string is enough to omit it.
+        text.contains(['/', '\\'])
+            || paths
+                .iter()
+                .filter_map(|v| v.as_str())
+                .any(|path| !path.is_empty() && text.contains(path))
+    };
+
+    fn scrub(value: &mut Value, private: &impl Fn(&str) -> bool) {
+        match value {
+            Value::Object(fields) => {
+                fields.retain(|key, _| !key.contains(['/', '\\']));
+                for (key, child) in fields {
+                    if child.is_string()
+                        && (matches!(
+                            key.as_str(),
+                            "project" | "project_canonical" | "binding_key" | "executable"
+                        ) || key.ends_with("_path")
+                            || key.ends_with("_dir"))
+                    {
+                        *child = json!(SENSITIVE_INPUT_PLACEHOLDER);
+                    } else {
+                        scrub(child, private);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    scrub(item, private);
+                }
+            }
+            Value::String(text) if private(text) => *value = json!(SENSITIVE_INPUT_PLACEHOLDER),
+            _ => {}
+        }
+    }
+
+    let mut copy = reply.clone();
+    scrub(&mut copy, &private);
+    copy
 }
 
 struct McpTrafficFrame<'a> {
