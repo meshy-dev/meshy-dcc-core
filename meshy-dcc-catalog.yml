@@ -277,7 +277,7 @@ entries:
     dcc: ["maya"]
     url: "https://www.meshy.ai"
     tags: ["adapter", "meshy", "maya"]
-    version: "0.1.6"
+    version: "0.1.7"
     min_core_version: "0.4.0"
     maintainer: "Meshy"
     policy:
@@ -290,15 +290,15 @@ entries:
       type: host-package
       platforms:
         macos-arm64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/maya/v0-1-6/meshy-dcc-maya-macos-arm64.zip"
-          sha256: "bf5fb5b0996370ef1087b6e99a4094f75e1b6325722ce33bdda6f2537fda526b"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/maya/v0-1-6/meshy-dcc-maya-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/maya-v0.1.6/meshy-dcc-maya-macos-arm64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/maya/v0-1-7/meshy-dcc-maya-macos-arm64.zip"
+          sha256: "a78249a63842866d41da98e344fed49bfa1ba763caccbc6b381208558788ad00"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/maya/v0-1-7/meshy-dcc-maya-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/maya-v0.1.7/meshy-dcc-maya-macos-arm64.zip"]
           dcc_paths:
             - "/Applications/Autodesk/maya*/Maya.app/Contents/MacOS/Maya"
         windows-x86_64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/maya/v0-1-6/meshy-dcc-maya-windows-x64.zip"
-          sha256: "d32083b7004f54d9a4985b6a02b80bfe50bb8f4469cffa2e12f8dbab47bf428c"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/maya/v0-1-6/meshy-dcc-maya-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/maya-v0.1.6/meshy-dcc-maya-windows-x64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/maya/v0-1-7/meshy-dcc-maya-windows-x64.zip"
+          sha256: "c11a660ea01b412dc0004402ac0f168f559c52ba31c24222b43368b6e9302d23"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/maya/v0-1-7/meshy-dcc-maya-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/maya-v0.1.7/meshy-dcc-maya-windows-x64.zip"]
           dcc_paths:
             - "%ProgramFiles%/Autodesk/Maya*/bin/maya.exe"
             - "C:/Program Files/Autodesk/Maya*/bin/maya.exe"
@@ -322,7 +322,7 @@ entries:
     dcc: ["3dsmax"]
     url: "https://www.meshy.ai"
     tags: ["adapter", "meshy", "3dsmax"]
-    version: "0.1.6"
+    version: "0.1.7"
     min_core_version: "0.4.0"
     maintainer: "Meshy"
     policy:
@@ -333,9 +333,9 @@ entries:
       type: host-package
       platforms:
         windows-x86_64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/3dsmax/v0-1-6/meshy-dcc-3dsmax-windows-x64.zip"
-          sha256: "29da315b7fa78a7249c360778632492d58172328781745f0d96f7f24784cc4f2"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/3dsmax/v0-1-6/meshy-dcc-3dsmax-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/3dsmax-v0.1.6/meshy-dcc-3dsmax-windows-x64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/3dsmax/v0-1-7/meshy-dcc-3dsmax-windows-x64.zip"
+          sha256: "944316854bde44e701cc1deee16e055af742ff8072c56b36ccba53422b40e2ff"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/3dsmax/v0-1-7/meshy-dcc-3dsmax-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/3dsmax-v0.1.7/meshy-dcc-3dsmax-windows-x64.zip"]
           dcc_paths:
             - "%ProgramFiles%/Autodesk/3ds Max */3dsmax.exe"
             - "C:/Program Files/Autodesk/3ds Max */3dsmax.exe"
