@@ -180,6 +180,15 @@ impl AfterCallMiddleware for AuditMiddleware {
                     .as_nanos();
                 Some(((now_ns.saturating_sub(start_ns)) / 1_000_000) as u64)
             });
+        // The live lifecycle reply still contains the caller's project. Use
+        // the protected trace copy for previews and persisted error summaries.
+        let recorded = if ctx.tool_slug.as_deref() == Some("lifecycle") {
+            ctx.output_payload
+                .as_ref()
+                .map_or("", |p| p.content.as_str())
+        } else {
+            &result.text
+        };
         let entry = AuditEntry {
             started_at: ctx.started_at,
             timestamp: SystemTime::now(),
@@ -193,12 +202,12 @@ impl AfterCallMiddleware for AuditMiddleware {
             request_id: ctx.request_id.clone(),
             trace_context: ctx.trace_context.clone(),
             is_error: result.is_error,
-            result_preview: result.text.chars().take(256).collect(),
+            result_preview: recorded.chars().take(256).collect(),
             duration_ms,
             trace_spans: ctx.trace_spans.clone(),
             input_payload: ctx.input_payload.clone(),
             output_payload: ctx.output_payload.clone(),
-            script_execution: ScriptExecutionTelemetry::from_call(&ctx.args, &result.text),
+            script_execution: ScriptExecutionTelemetry::from_call(&ctx.args, recorded),
             token_accounting: ctx.token_accounting.clone(),
             llm_usage: ctx.llm_usage.as_ref().and_then(|v| {
                 let prompt = v.get("prompt_tokens").and_then(|v| v.as_u64());

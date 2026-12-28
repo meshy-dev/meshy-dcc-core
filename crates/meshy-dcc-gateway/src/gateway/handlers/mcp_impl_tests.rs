@@ -196,11 +196,10 @@ async fn lifecycle_mcp_admission_reconciles_across_connections_with_typed_origin
     );
 }
 
-#[tokio::test]
-async fn lifecycle_refused_project_path_names_the_input_and_admits_nothing() {
+fn recording_gateway(root: &std::path::Path) -> (GatewayState, Arc<CaptureSink>) {
     let mut gs = test_gateway_state();
-    let root = tempfile::tempdir().unwrap();
-    let capture = root.path().join("traffic.jsonl");
+    gs.registry = Arc::new(FileRegistry::new(root).unwrap());
+    let capture = root.join("traffic.jsonl");
     gs.traffic_capture =
         Arc::new(crate::gateway::traffic::TrafficCapture::with_jsonl_sink(&capture).unwrap());
     let sink = Arc::new(CaptureSink::default());
@@ -212,6 +211,127 @@ async fn lifecycle_refused_project_path_names_the_input_and_admits_nothing() {
             .with_before(audit.clone())
             .with_after(audit),
     );
+    (gs, sink)
+}
+
+#[tokio::test]
+async fn lifecycle_valid_project_stays_in_live_replies_only() {
+    let root = tempfile::tempdir().unwrap();
+    let (gs, sink) = recording_gateway(root.path());
+    let project = root.path().join("private-launch-project");
+    std::fs::create_dir(&project).unwrap();
+    let project = project.canonicalize().unwrap();
+    for action in ["start", "wait", "operation"] {
+        let mut args = json!({"action":action, "request_id":"visible-receipt"});
+        if action == "start" {
+            args["project"] = json!(project);
+            // No launch plan. The accepted start finishes with a diagnostic.
+            args["dcc_type"] = json!("fixture");
+        }
+        let req = request(
+            "tools/call",
+            json!(action),
+            Some(json!({"name":"lifecycle","arguments":args})),
+        );
+        let response = dispatch_single_request(&gs, &req, "session", &HeaderMap::new())
+            .await
+            .unwrap();
+        let live = &response["result"]["structuredContent"];
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), *live);
+        assert_eq!(live["project"], json!(project), "{response}");
+        if action == "operation" {
+            assert_eq!(live["state"], "failed", "{live}");
+            assert_eq!(live["result"]["project"], json!(project));
+        }
+    }
+    let entries = sink.0.lock().unwrap();
+    assert_eq!(entries.len(), 3);
+    let trace = format!("{entries:?}");
+    let frames = std::fs::read_to_string(root.path().join("traffic.jsonl")).unwrap();
+    let mut replies = 0;
+    for line in frames.lines() {
+        let frame: Value = serde_json::from_str(line).unwrap();
+        if frame["attributes"]["direction"] == "outbound" {
+            let result = &frame["attributes"]["body"]["data"]["result"];
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(text).unwrap(),
+                result["structuredContent"]
+            );
+            assert_eq!(result["structuredContent"]["request_id"], "visible-receipt");
+            replies += 1;
+        }
+    }
+    assert_eq!(replies, 3);
+    for saved in [&trace, &frames] {
+        assert!(saved.contains("visible-receipt"));
+        assert!(saved.contains("failed"));
+    }
+    assert_eq!(
+        (
+            trace.contains("private-launch-project"),
+            frames.contains("private-launch-project")
+        ),
+        (false, false)
+    );
+}
+
+#[tokio::test]
+async fn lifecycle_recording_does_not_restore_or_copy_a_replacement_reply() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut gs, sink) = recording_gateway(root.path());
+    let replacement = r"could not inspect C:\private-replacement\work";
+    Arc::get_mut(&mut gs.middleware_chain)
+        .unwrap()
+        .prepend_after(Arc::new(TransformAfter {
+            text: Some(replacement),
+            is_error: Some(true),
+        }));
+    let req = request(
+        "tools/call",
+        json!("observe"),
+        Some(json!({"name":"lifecycle","arguments":{"action":"active_work"}})),
+    );
+    let reply = dispatch_single_request(&gs, &req, "session", &HeaderMap::new())
+        .await
+        .unwrap();
+    assert_eq!(reply["result"]["content"][0]["text"], replacement);
+    assert!(reply["result"].get("structuredContent").is_none());
+    let frames = std::fs::read_to_string(root.path().join("traffic.jsonl")).unwrap();
+    assert!(!frames.contains("structuredContent"));
+    assert!(!frames.contains("private-replacement"));
+    assert!(!format!("{:?}", sink.0.lock().unwrap()).contains("private-replacement"));
+}
+
+#[test]
+fn lifecycle_recording_masks_paths_in_errors_observations_and_nested_recovery() {
+    let windows = r"C:\private-win\project";
+    let original = "private-source";
+    let canonical = "/resolved/private-target";
+    let args = json!({"project": original});
+    for reply in [
+        json!({"error":format!("could not open {original}"),"not_admitted":true}),
+        json!({"software":[{"location":windows,"executable":"private-app"}]}),
+        json!({"state":"outcome_unknown","project":canonical,"recovery":{
+            "state":"registered","future_detail":format!("at {windows}"),
+            "nested":[format!("binding={canonical}"),json!({"plan_path":"private-plan"})]
+        },"result":{"message":json!({"scene":windows}).to_string(),
+            "unknown_key":original,"binding_key":"private-binding"}}),
+    ] {
+        let saved = recorded_lifecycle_reply(&args, &reply);
+        assert!(!saved.to_string().contains("private-"), "{saved}");
+        assert_eq!(saved["state"], reply["state"]);
+        assert_eq!(saved["recovery"]["state"], reply["recovery"]["state"]);
+        assert!(reply.to_string().contains("private-"));
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_refused_project_path_names_the_input_and_admits_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let (gs, sink) = recording_gateway(root.path());
+    let capture = root.path().join("traffic.jsonl");
     let file = root.path().join("private-scene.blend");
     std::fs::write(&file, b"scene").unwrap();
     for (project, reason) in [
@@ -269,9 +389,11 @@ async fn lifecycle_refused_project_path_names_the_input_and_admits_nothing() {
 #[tokio::test]
 async fn lifecycle_launch_timeout_is_unknown_and_only_suggests_observing() {
     let registry = tempfile::tempdir().unwrap();
-    let mut gs = test_gateway_state();
-    gs.registry = Arc::new(FileRegistry::new(registry.path()).unwrap());
-    let project = tempfile::tempdir().unwrap();
+    let (gs, sink) = recording_gateway(registry.path());
+    let project = tempfile::Builder::new()
+        .prefix("private-timeout-")
+        .tempdir()
+        .unwrap();
     std::fs::create_dir(project.path().join(".meshy-dcc")).unwrap();
     std::fs::write(
         project.path().join(".meshy-dcc/launch-plan.json"),
@@ -311,6 +433,14 @@ async fn lifecycle_launch_timeout_is_unknown_and_only_suggests_observing() {
     };
     let result = &operation["result"];
     assert_eq!(result["launched"], true, "{operation}");
+    for recovery in [&operation["recovery"], &result["recovery"]] {
+        assert_eq!(recovery["operation_id"], operation["operation_id"]);
+        assert_eq!(recovery["can_close"], false);
+    }
+    assert!(operation.to_string().contains("private-timeout-"));
+    assert!(!format!("{:?}", sink.0.lock().unwrap()).contains("private-timeout-"));
+    let traffic = std::fs::read_to_string(registry.path().join("traffic.jsonl")).unwrap();
+    assert!(!traffic.contains("private-timeout-"));
     assert_eq!(result["category"], "outcome_unknown");
     assert_eq!(result["reason"], "outcome_unknown");
     assert_eq!(result["retryable"], false);
