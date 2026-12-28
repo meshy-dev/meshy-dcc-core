@@ -255,7 +255,7 @@ on its next start, or at once with `meshy-dcc gateway restart`.
 
    `auth status` only reads this computer. Use `--verify` when it matters which account it
    is: `account` is the one imports by task ID use, and its `email` is `null` when Meshy
-   gives none. It renews an expiring sign-in first. When Meshy cannot be asked,
+   gives none. Add `--region cn` when `MESHY_API_KEY` is a meshy.cn key. It renews an expiring sign-in first. When Meshy cannot be asked,
    `account_error` says why and the rest of the status still holds.
 
 2. List assets on the user's Meshy account, or use a task ID that Meshy's hosted tools or

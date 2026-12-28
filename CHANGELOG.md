@@ -28,8 +28,8 @@ one version line.
   reports, and check what they imported with
   `meshy_dcc_core.asset_import.check_imported_animations`.
 - `meshy-dcc auth status --verify` asks Meshy for the email and plan of the
-  account that imports use, also with `MESHY_API_KEY`. It renews an expiring
-  sign-in first. When Meshy cannot be asked, `account_error` says why and the
+  account that imports use, also with `MESHY_API_KEY`; add `--region cn` for a
+  meshy.cn key. It renews an expiring sign-in first. When Meshy cannot be asked, `account_error` says why and the
   rest of the status is still shown. Without `--verify`, `auth status` reads
   only this computer, as before.
 - Failed calls to Meshy's cloud have error codes of their own in the structured

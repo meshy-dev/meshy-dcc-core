@@ -84,7 +84,7 @@ fn auth_assets_import_service_and_handle_url_cli_surface_parses() {
     assert!(matches!(
         auth_status.command,
         Command::Auth {
-            action: AuthAction::Status { verify: false }
+            action: AuthAction::Status { verify: false, .. }
         }
     ));
     let auth_verify = Args::try_parse_from(["meshy-dcc", "auth", "status", "--verify"])
@@ -92,7 +92,7 @@ fn auth_assets_import_service_and_handle_url_cli_surface_parses() {
     assert!(matches!(
         auth_verify.command,
         Command::Auth {
-            action: AuthAction::Status { verify: true }
+            action: AuthAction::Status { verify: true, .. }
         }
     ));
 

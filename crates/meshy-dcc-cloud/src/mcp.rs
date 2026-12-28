@@ -308,7 +308,7 @@ impl HostedMcpClient {
                         message: "the event stream carried no JSON-RPC response".to_string(),
                     })?
             } else {
-                let text = resp.text().await.unwrap_or_default();
+                let text = resp.text().await?;
                 serde_json::from_str(&text).map_err(|err| CloudError::InvalidResponse {
                     endpoint: self.mcp_url.clone(),
                     message: err.to_string(),
@@ -712,6 +712,42 @@ mod tests {
             matches!(&error, CloudError::Http(err) if err.is_timeout()),
             "{error:?}"
         );
+    }
+
+    /// The limit covers the whole answer: one that stops half-way is a timeout
+    /// too, not an answer that cannot be read.
+    #[tokio::test]
+    async fn a_call_timeout_ends_an_answer_that_stops_half_way() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mcp_url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 4096]).await.unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                      content-length: 100\r\n\r\n{",
+                )
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let auth = signed_in_manager(&temp, &mcp_url);
+
+        let error = HostedMcpClient::new(auth)
+            .with_call_timeout(Duration::from_millis(300))
+            .get_account()
+            .await
+            .unwrap_err();
+        // The gateway tells a failed answer from an unreachable Meshy by this.
+        assert!(
+            matches!(&error, CloudError::Http(err)
+                if err.is_timeout() && (err.is_body() || err.is_decode())),
+            "{error:?}"
+        );
+        server.abort();
     }
 
     /// A manager with a sign-in stored in `temp` that calls `mcp_url`.

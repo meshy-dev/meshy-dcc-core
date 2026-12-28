@@ -37,6 +37,9 @@ pub(crate) enum AuthAction {
         /// Also ask Meshy for the account's email and plan. Renews an expiring sign-in first.
         #[arg(long)]
         verify: bool,
+        /// Region to ask (`global` or `cn`); by default the one of the stored sign-in.
+        #[arg(long, value_parser = ["global", "cn"], requires = "verify")]
+        region: Option<String>,
     },
     /// Clear stored Meshy OAuth credentials.
     Logout,
@@ -138,7 +141,7 @@ pub(crate) async fn run_auth(action: AuthAction) -> anyhow::Result<Value> {
                     }))
                 }
             }
-            AuthAction::Status { verify: false } => {
+            AuthAction::Status { verify: false, .. } => {
                 let stored = store.status(true)?;
                 let mut status = serde_json::to_value(&stored)?;
                 if stored.signed_in {
@@ -149,8 +152,11 @@ pub(crate) async fn run_auth(action: AuthAction) -> anyhow::Result<Value> {
                 }
                 Ok(status)
             }
-            AuthAction::Status { verify: true } => {
-                let profile = CloudProfile::from_env(stored_region(&store));
+            AuthAction::Status {
+                verify: true,
+                region,
+            } => {
+                let profile = CloudProfile::from_env(named_or_stored_region(region, &store)?);
                 verified_status(AuthManager::new(store, profile)?).await
             }
             AuthAction::Logout => {
@@ -163,6 +169,14 @@ pub(crate) async fn run_auth(action: AuthAction) -> anyhow::Result<Value> {
             }
         }
     }
+}
+
+#[cfg(feature = "meshy-cloud")]
+fn named_or_stored_region(named: Option<String>, store: &TokenStore) -> anyhow::Result<Region> {
+    Ok(match named {
+        Some(raw) => Region::from_str(&raw)?,
+        None => stored_region(store),
+    })
 }
 
 /// The region of the stored sign-in, also one Meshy no longer accepts.
@@ -222,11 +236,7 @@ pub(crate) async fn run_assets(action: AssetsAction) -> anyhow::Result<Value> {
             region,
         } => {
             let store = TokenStore::default_store();
-            let resolved_region = match region {
-                Some(raw) => Region::from_str(&raw)?,
-                None => stored_region(&store),
-            };
-            let profile = CloudProfile::from_env(resolved_region);
+            let profile = CloudProfile::from_env(named_or_stored_region(region, &store)?);
             let auth = Arc::new(AuthManager::new(store, profile)?);
             let mcp = HostedMcpClient::new(auth);
             let result = mcp

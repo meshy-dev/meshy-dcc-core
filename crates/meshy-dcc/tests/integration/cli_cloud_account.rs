@@ -351,6 +351,31 @@ fn failed_cloud_calls_have_their_own_codes_and_exit_1() {
     }
 }
 
+/// An API key does not say which Meshy site it belongs to, so the user can,
+/// as for an import.
+#[test]
+fn auth_status_verify_asks_the_named_region() {
+    let home = tempfile::tempdir().unwrap();
+    let mcp_url = hosted_mcp(account);
+    let verify_cn = ["auth", "status", "--verify", "--region", "cn"];
+    let output = cli_command(home.path(), &mcp_url, Some("msy_dummy"), &verify_cn)
+        .env_remove("MESHY_DCC_MCP_URL")
+        // Nothing gets out: the error names the site that was asked.
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .env("https_proxy", "http://127.0.0.1:9")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .output()
+        .unwrap();
+    let message = status(&output)["account_error"]["message"].to_string();
+    assert!(message.contains("mcp.meshy.cn"), "{message}");
+
+    // Without `--verify` no site is asked.
+    let args = ["auth", "status", "--region", "cn"];
+    let output = cli(home.path(), &mcp_url, None, &args);
+    assert_eq!(output.status.code(), Some(2));
+}
+
 /// A server may repeat the credential it was sent.
 #[test]
 fn a_failed_cloud_call_never_prints_the_credential() {
