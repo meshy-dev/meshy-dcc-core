@@ -778,10 +778,10 @@ async fn an_instance_that_just_registered_is_waited_for() {
     let site = Site::start().await;
     let late = "55550000-0000-4000-8000-000000000001";
     let gone = "55551111-0000-4000-8000-000000000002";
-    // Its grace ends in about a second.
+    // Even after the grace period the website must not offer a legacy fallback.
     site.gs
         .registry
-        .register(live("3dsmax", late, Duration::from_secs(9), None).with_adapter_version("0.1.7"))
+        .register(live("3dsmax", late, Duration::from_secs(12), None).with_adapter_version("0.1.7"))
         .unwrap();
     site.gs
         .registry

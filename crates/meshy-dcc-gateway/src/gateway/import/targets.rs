@@ -7,10 +7,9 @@
 use std::path::Path;
 use std::time::SystemTime;
 
-use meshy_dcc_cloud::import_params::{
-    self, SceneImportRefusal, parse_scene_import, scene_import_value,
-};
+use meshy_dcc_cloud::import_params::{SceneImportRefusal, parse_scene_import, scene_import_value};
 use meshy_dcc_gateway_core::capability_naming::instance_short;
+use meshy_dcc_lifecycle::application::scene_import::{MissingDeclaration, missing_declaration};
 use meshy_dcc_transport::discovery::types::ServiceEntry;
 
 use super::catalog::install_command;
@@ -25,11 +24,11 @@ pub(crate) enum Declaration {
     Supported(SceneImportDeclaration),
     Unsupported(UnsupportedReason),
     /// No `scene_import` key.
-    Missing,
+    Missing(MissingDeclaration),
 }
 
 /// Read the connector's `capabilities.scene_import` declaration from `entry`.
-pub(crate) fn read_declaration(entry: &ServiceEntry) -> Declaration {
+pub(crate) fn read_declaration(entry: &ServiceEntry, now: SystemTime) -> Declaration {
     let value = scene_import_value(entry.extras.get("capabilities"));
     match parse_scene_import(value) {
         Ok(declared) => Declaration::Supported(SceneImportDeclaration {
@@ -43,7 +42,12 @@ pub(crate) fn read_declaration(entry: &ServiceEntry) -> Declaration {
             skill: declared.skill,
             tool: declared.tool,
         }),
-        Err(SceneImportRefusal::Missing) => Declaration::Missing,
+        Err(SceneImportRefusal::Missing) => Declaration::Missing(missing_declaration(
+            &entry.dcc_type,
+            entry.adapter_version.as_deref(),
+            Some(entry.registered_at),
+            now,
+        )),
         Err(SceneImportRefusal::NotSupported) => {
             Declaration::Unsupported(UnsupportedReason::ImportNotSupported)
         }
@@ -54,12 +58,6 @@ pub(crate) fn read_declaration(entry: &ServiceEntry) -> Declaration {
             Declaration::Unsupported(UnsupportedReason::CoreUpgradeRequired)
         }
     }
-}
-
-/// Whether `entry` registered recently enough that a missing declaration may
-/// still arrive.
-pub(crate) fn in_declaration_grace(entry: &ServiceEntry, now: SystemTime) -> bool {
-    import_params::in_declaration_grace(entry.registered_at, now)
 }
 
 /// Whether the `dcc_type` connector installs per project: how it is
@@ -114,18 +112,18 @@ pub(crate) fn build_target(
         reason: None,
         dcc_type,
     };
-    match read_declaration(entry) {
+    match read_declaration(entry, now) {
         Declaration::Supported(declaration) => {
             target.import_supported = true;
             target.import_contract = Some(declaration.contract.clone());
             target.declaration = Some(declaration);
         }
-        Declaration::Missing if in_declaration_grace(entry, now) => {
-            // Still starting: not an old connector yet.
+        Declaration::Missing(MissingDeclaration::Wait | MissingDeclaration::Retry) => {
+            // Keep the instance selectable while it finishes starting.
             target.awaiting_declaration = true;
             target.status = "booting".to_string();
         }
-        Declaration::Missing => {
+        Declaration::Missing(MissingDeclaration::Upgrade) => {
             set_reason(host, &mut target, UnsupportedReason::AdapterUpgradeRequired)
         }
         Declaration::Unsupported(reason) => set_reason(host, &mut target, reason),

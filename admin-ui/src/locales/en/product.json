@@ -395,6 +395,7 @@
   "pendingImport.done": "Import Complete",
   "pendingImport.imported": "Imported “{asset}” into {app}",
   "pendingImport.failed": "Import did not finish.",
+  "pendingImport.stillStarting": "{app} is still starting. Try importing again in a moment.",
   "pendingImport.restartRequired": "{app} is already open but has not loaded its connector. Save your work, restart {app} and import again.",
   "pendingImport.multipleAnimations": "This model has several animations, and your {app} connector cannot import them all correctly. Update the connector on the Connectors page, restart {app}, then send the model again.",
   "pendingImport.missingAnimations": "The model was imported into {app}, but not all of its animations were ({imported} of {expected}).",

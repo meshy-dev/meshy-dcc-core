@@ -9,6 +9,7 @@ import {
   guessHome,
   importFailureMessage,
   importStageLabel,
+  importTargetAvailability,
   importedNotice,
   instanceTone,
   isNewer,
@@ -229,15 +230,23 @@ describe('skills', () => {
 describe('importStageLabel', () => {
   it('words Meshy preparing the file and the wait for an account, and shows other stages as they are', () => {
     const t = (key: string) => `<${key}>`;
+    expect(importStageLabel('launching_host', t)).toBe('<product.instance.starting>');
     expect(importStageLabel('preparing', t)).toBe('<product.pendingImport.stage.meshyPreparing>');
     expect(importStageLabel('awaiting_account', t)).toBe('<product.pendingImport.stage.awaitingAccount>');
     expect(importStageLabel('downloading', t)).toBe('downloading');
     expect(importStageLabel('importing', t)).toBe('importing');
   });
 
+  it('allows a send during startup but keeps older connectors disabled', () => {
+    const target = { import_supported: false, unsupported_reason: null, upgrade_command: null };
+    expect(importTargetAvailability(target)).toEqual({ disabled: false, note: 'product.library.targetStarting' });
+    expect(importTargetAvailability({ ...target, unsupported_reason: 'adapter_upgrade_required', upgrade_command: 'update' }))
+      .toEqual({ disabled: true, note: 'product.library.targetNeedsUpdate' });
+  });
+
   it('explains when to restart the app or update its connector, and passes on other failures', () => {
     const t = (key: string, values?: Record<string, string>) => `<${key} ${values?.app ?? ''}>`;
-    expect(importFailureMessage({ code: 'launch_timeout', message: 'raw' }, 'Maya', t))
+    expect(importFailureMessage({ code: 'launch_timeout', retryable: true, message: 'raw' }, 'Maya', t))
       .toBe('<product.pendingImport.stillStarting Maya>');
     expect(importFailureMessage({ code: 'host_restart_required', message: 'raw' }, dccName('3dsmax'), t))
       .toBe('<product.pendingImport.restartRequired 3ds Max>');

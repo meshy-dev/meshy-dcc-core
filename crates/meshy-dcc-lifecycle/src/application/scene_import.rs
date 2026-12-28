@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use meshy_dcc_catalog::CatalogEntry;
 use meshy_dcc_models::import_params::{FileContents, PrivateValue};
@@ -29,6 +29,63 @@ pub const LAUNCH_START_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// How long a started host may take to connect and declare its import.
 pub const LAUNCH_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// What to do when a live instance has not published `scene_import`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingDeclaration {
+    Wait,
+    Retry,
+    Upgrade,
+}
+
+/// First published adapter releases that declare scene import (including
+/// an explicit `false`). A declaration always takes precedence over version.
+const FIRST_DECLARATION: &[(&str, &str)] = &[
+    ("3dsmax", "0.1.5"),
+    ("blender", "0.1.5"),
+    ("freecad", "0.1.4"),
+    ("godot", "0.1.5"),
+    ("houdini", "0.1.5"),
+    ("material_maker", "0.1.4"),
+    ("maya", "0.1.5"),
+    ("openscad", "0.1.4"),
+    ("openusd", "0.1.3"),
+    ("roblox", "0.1.5"),
+    ("sketchup", "0.1.1"),
+    ("substance3d_painter", "0.1.4"),
+    ("touchdesigner", "0.1.1"),
+    ("unity", "0.1.4"),
+    ("unreal", "0.1.5"),
+    ("zbrush", "0.1.5"),
+];
+
+/// Versions can rule out a declaration, never authorize an import. For
+/// unversioned registry rows retain the two-heartbeat compatibility window.
+#[must_use]
+pub fn missing_declaration(
+    dcc: &str,
+    adapter_version: Option<&str>,
+    registered_at: Option<SystemTime>,
+    now: SystemTime,
+) -> MissingDeclaration {
+    let name = normalized_dcc_key(meshy_dcc_models::DccName::parse(dcc).as_str());
+    if let Some(raw) = adapter_version
+        && let Ok(version) = semver::Version::parse(raw.trim().trim_start_matches('v'))
+        && let Some((_, first)) = FIRST_DECLARATION.iter().find(|(key, _)| *key == name)
+        && version < semver::Version::parse(first).expect("valid release version")
+    {
+        return MissingDeclaration::Upgrade;
+    }
+    if registered_at
+        .is_some_and(|at| meshy_dcc_models::import_params::in_declaration_grace(at, now))
+    {
+        MissingDeclaration::Wait
+    } else if adapter_version.is_some() {
+        MissingDeclaration::Retry
+    } else {
+        MissingDeclaration::Upgrade
+    }
+}
 
 /// How long redeeming the ticket and downloading the asset may take
 /// together, retries included. Meshy preparing the file does not count.
@@ -792,6 +849,31 @@ pub fn connector_install_command(dcc_type: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_declarations_use_the_connectors_own_release_history() {
+        let now = SystemTime::now();
+        let old = now - Duration::from_secs(20);
+        for (dcc, version) in [
+            ("3ds Max", "0.1.7"),
+            ("maya", "0.1.5"),
+            ("unity", "0.1.4"),
+            ("substance3d-painter", "0.1.4"),
+        ] {
+            assert_eq!(
+                missing_declaration(dcc, Some(version), Some(now), now),
+                MissingDeclaration::Wait
+            );
+            assert_eq!(
+                missing_declaration(dcc, Some(version), Some(old), now),
+                MissingDeclaration::Retry
+            );
+        }
+        assert_eq!(
+            missing_declaration("maya", Some("0.1.4"), Some(now), now),
+            MissingDeclaration::Upgrade
+        );
+    }
 
     #[test]
     fn import_time_grows_with_the_animation_list_and_stops_at_ten_minutes() {

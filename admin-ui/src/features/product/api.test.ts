@@ -13,6 +13,7 @@ import {
   resolveImportJob,
   submitImport,
   waitForVersion,
+  waitForImportTarget,
 } from './api';
 
 describe('waitForVersion', () => {
@@ -93,6 +94,30 @@ describe('cloudSessionUsable', () => {
 
 describe('imports', () => {
   afterEach(() => vi.unstubAllGlobals());
+
+  it('waits for formats from the selected instance before resolving a library download', async () => {
+    vi.useFakeTimers();
+    try {
+      const ready = { import_supported: true, import_contract: { formats: ['fbx'] } };
+      let reads = 0;
+      vi.stubGlobal('fetch', async () => Response.json({ instances: [
+        { instance_id: 'other', import_supported: true },
+        { instance_id: 'chosen', ...(reads++ ? ready : { import_supported: false, unsupported_reason: null }) },
+      ] }));
+      const target = waitForImportTarget('chosen');
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(target).resolves.toMatchObject({ instance_id: 'chosen', ...ready });
+      await expect(waitForImportTarget('gone')).resolves.toBeUndefined();
+      vi.stubGlobal('fetch', async () => Response.json({ instances: [
+        { instance_id: 'chosen', import_supported: false, unsupported_reason: null },
+      ] }));
+      const waiting = waitForImportTarget('chosen');
+      await vi.advanceTimersByTimeAsync(10_000);
+      await expect(waiting).resolves.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("go through the gateway's own import routes, not the website's", async () => {
     const calls: Array<{ url: string; method: string }> = [];

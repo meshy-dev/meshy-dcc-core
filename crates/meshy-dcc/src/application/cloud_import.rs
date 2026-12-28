@@ -14,15 +14,16 @@ use meshy_dcc_cloud::{
     validate_meshy_cdn_url,
 };
 use meshy_dcc_lifecycle::application::scene_import::{
-    ACCOUNT_WAIT_LIMIT, ImportOutcome, JOB_LIMIT_WITHOUT_PREPARING, PREPARE_LIMIT, connector_error,
-    connector_install_command, import_call_budget, parse_import_result,
+    ACCOUNT_WAIT_LIMIT, ImportOutcome, JOB_LIMIT_WITHOUT_PREPARING, MissingDeclaration,
+    PREPARE_LIMIT, connector_error, connector_install_command, import_call_budget,
+    missing_declaration, parse_import_result,
 };
 use meshy_dcc_models::asset_staging::{
     DEFAULT_MAX_ASSET_BYTES, default_staging_root, sibling_texture_files, stage_local_archive,
 };
 use meshy_dcc_models::import_params::{
     DECLARATION_GRACE, FileContents, SceneImport, SceneImportRefusal, SceneImportRequest,
-    in_declaration_grace, parse_scene_import, scene_import_value,
+    parse_scene_import, scene_import_value,
 };
 use meshy_dcc_models::textures::{loose_local_texture_channels, meshy_texture_channels};
 use serde_json::{Map, Value, json};
@@ -124,6 +125,7 @@ struct ResolvedInstance {
     instance_id: String,
     instance_short: String,
     dcc_type: String,
+    adapter_version: Option<String>,
     /// The connector's `capabilities` (`extras.capabilities` in a local
     /// registry row).
     capabilities: Option<Value>,
@@ -668,6 +670,12 @@ pub async fn submit_and_poll_gateway_import(
                 tokio::time::sleep(IMPORT_POLL_INTERVAL).await;
             }
             Some("ok") | Some("needs_action") => return Ok(job),
+            Some("error") if job["code"] == "launch_timeout" && job["retryable"] == true => {
+                return Err(starting_refusal(failure_text(
+                    &job,
+                    "The app is still starting. Try again shortly.",
+                )));
+            }
             Some("error") => return Err(anyhow!("{}", failure_text(&job, "import job failed"))),
             _ => return Ok(job),
         }
@@ -931,6 +939,12 @@ async fn import_local_path(
     }
 }
 
+fn starting_refusal(message: String) -> anyhow::Error {
+    Refusal::new(RefusalKind::Unavailable, "launch_timeout", message)
+        .with_details(json!({"code": "launch_timeout"}))
+        .into()
+}
+
 /// `instance` once its connector says whether it imports. As in the
 /// gateway's import, one that registered a moment ago gets time to: it says
 /// so on a heartbeat after it starts.
@@ -941,12 +955,22 @@ async fn await_declaration(
     let mut instance = instance.clone();
     // Its own limit too, should the clock have been set back.
     let deadline = Instant::now() + DECLARATION_GRACE;
-    while scene_import_value(instance.capabilities.as_ref()).is_none()
-        && instance
-            .registered_at
-            .is_some_and(|at| in_declaration_grace(at, SystemTime::now()))
-        && Instant::now() < deadline
-    {
+    while scene_import_value(instance.capabilities.as_ref()).is_none() {
+        match missing_declaration(
+            &instance.dcc_type,
+            instance.adapter_version.as_deref(),
+            instance.registered_at,
+            SystemTime::now(),
+        ) {
+            MissingDeclaration::Upgrade => break,
+            MissingDeclaration::Wait if Instant::now() < deadline => {}
+            _ => {
+                return Err(starting_refusal(format!(
+                    "{} is still starting. Try importing again shortly.",
+                    instance.dcc_type
+                )));
+            }
+        }
         tokio::time::sleep(DECLARATION_POLL_INTERVAL).await;
         instance = resolve_live_instance(control, &instance.instance_id).await?;
     }
@@ -1043,6 +1067,10 @@ async fn resolve_live_instance(
                     instance_short: short,
                     dcc_type,
                     capabilities,
+                    adapter_version: item
+                        .get("adapter_version")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
                     registered_at: registered_at(&item),
                 })
             } else {

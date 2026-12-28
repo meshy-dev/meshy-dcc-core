@@ -395,6 +395,7 @@
   "pendingImport.done": "导入完成",
   "pendingImport.imported": "已将“{asset}”导入到 {app}",
   "pendingImport.failed": "导入未完成。",
+  "pendingImport.stillStarting": "{app} 仍在启动中，请稍后再试。",
   "pendingImport.restartRequired": "{app} 已经打开，但还没加载连接器。请保存后重启 {app}，再导入一次。",
   "pendingImport.multipleAnimations": "这个模型带有多个动作，当前的 {app} 连接器无法完整导入。请在“连接器”页面更新连接器，重启 {app}，然后重新发送。",
   "pendingImport.missingAnimations": "模型已导入 {app}，但 {expected} 个动作只导入了 {imported} 个。",

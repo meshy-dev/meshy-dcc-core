@@ -670,10 +670,34 @@ export async function resolveCloudDownload(body: {
  */
 const IMPORTS_PATH = '/imports';
 
-export async function fetchImportTargets(): Promise<ImportTargetsResponse> {
+const TARGET_TIMEOUT_MS = 10_000;
+
+async function readImportTargets(signal: AbortSignal): Promise<ImportTargetsResponse> {
   const path = `${IMPORTS_PATH}/targets`;
-  const res = await fetch(`${API_BASE}${path}`, { signal: AbortSignal.timeout(10_000) });
+  const res = await fetch(`${API_BASE}${path}`, { signal });
   return adminJsonResponse<ImportTargetsResponse>(res, path);
+}
+
+export function fetchImportTargets() {
+  return readImportTargets(AbortSignal.timeout(TARGET_TIMEOUT_MS));
+}
+
+// A library download needs the connector's formats before it can be submitted.
+// Bound all reads together and never switch to another running instance.
+export async function waitForImportTarget(instanceId: string) {
+  const deadline = Date.now() + TARGET_TIMEOUT_MS;
+  const signal = AbortSignal.timeout(TARGET_TIMEOUT_MS);
+  try {
+    while (Date.now() < deadline) {
+      const { instances } = await readImportTargets(signal);
+      const target = instances.find((row) => row.instance_id === instanceId);
+      if (!target || target.import_supported || target.unsupported_reason) return target;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+  } catch (err) {
+    if (!signal.aborted) throw err;
+  }
+  return null;
 }
 
 export function useImportTargets(enabled = true) {

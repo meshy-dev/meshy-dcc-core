@@ -25,7 +25,7 @@ import {
   allowedResolvePolicies,
 } from './api';
 import { dccName } from './catalog';
-import { importedNotice, importFailureMessage, importStageLabel } from './model';
+import { importedNotice, importFailureMessage, importStageLabel, importTargetAvailability } from './model';
 import { ConflictPolicySelect, Select, type ConflictPolicy } from './Select';
 import { DccLogo, Tag, type T } from './ui';
 
@@ -95,8 +95,12 @@ function PendingImportCard(props: {
   const site = siteOf(item.region);
 
   const matchingInstances = useMemo(
-    () => (targetsQuery.data?.instances ?? []).filter((inst) => inst.dcc_type === item.dcc_type),
-    [targetsQuery.data?.instances, item.dcc_type],
+    () => (targetsQuery.data?.instances ?? []).filter((inst) => inst.dcc_type === item.dcc_type).map((inst) => {
+      const { disabled, note } = importTargetAvailability(inst);
+      const label = `${inst.display_name} (${inst.instance_short})${note ? ` (${t(note)})` : ''}`;
+      return { ...inst, label, disabled };
+    }),
+    [targetsQuery.data?.instances, item.dcc_type, t],
   );
   const installedInfo = useMemo(
     () => (targetsQuery.data?.installed_dccs ?? []).find((d) => d.dcc_type === item.dcc_type),
@@ -389,7 +393,7 @@ function PendingImportCard(props: {
           // An earlier import used this request ID and may have reached the
           // scene: a new attempt only on request, after the user checked.
           const checkScene = conflict.code === 'request_id_conflict';
-          setPhase(refused ?? { kind: 'error', message: conflict.message, checkScene });
+          setPhase(refused ?? { kind: 'error', message: importFailureMessage(conflict, dccLabel, t), checkScene });
           return;
         }
         setPhase({
@@ -554,9 +558,8 @@ function PendingImportCard(props: {
                   { value: '', label: t('product.pendingImport.selectInstance') },
                   ...matchingInstances.map((inst) => ({
                     value: inst.instance_id,
-                    label: `${inst.display_name} (${inst.instance_short})${
-                      inst.import_supported ? '' : ` (${t('product.library.targetCannotImport')})`}`,
-                    disabled: !inst.import_supported,
+                    label: inst.label,
+                    disabled: inst.disabled,
                   })),
                 ]}
               />
@@ -564,8 +567,7 @@ function PendingImportCard(props: {
           ) : matchingInstances.length === 1 ? (
             <div className="pd-pending-meta">
               <Tag tone={matchingInstances[0].import_supported ? 'ok' : 'warn'}>
-                {matchingInstances[0].display_name} ({matchingInstances[0].instance_short})
-                {matchingInstances[0].import_supported ? '' : ` (${t('product.library.targetCannotImport')})`}
+                {matchingInstances[0].label}
               </Tag>
             </div>
           ) : installedInfo?.installed ? (
