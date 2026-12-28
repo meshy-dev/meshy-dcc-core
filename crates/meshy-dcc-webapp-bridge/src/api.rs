@@ -22,7 +22,8 @@ use serde_json::Value;
 
 use meshy_dcc_gateway::import::{
     CandidateInstance, ImportAcceptedResponse, ImportArrival, ImportDiagnostics,
-    ImportErrorResponse, ImportRejection, ImportService, JobStatus, JobStatusResponse, json_object,
+    ImportErrorResponse, ImportRejection, ImportService, JobStatus, JobStatusResponse,
+    PrivateValue, json_object,
 };
 
 use crate::diagnostics::{adapter_version, diagnose, host_version};
@@ -151,6 +152,7 @@ impl From<&CandidateInstance> for DccInstance {
                 .adapter_version
                 .as_deref()
                 .and_then(adapter_version),
+            accepts_multiple_animations: candidate.accepts_multiple_animations,
             status: candidate.status.clone(),
         }
     }
@@ -225,7 +227,7 @@ pub struct WebappJob {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub readback: Option<Value>,
+    pub readback: Option<PrivateValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -163,7 +163,11 @@ pub(crate) enum Command {
     /// List adapter-backed DCC types from the release catalog.
     DccTypes {
         /// Use a still-valid signed cache or the bundled catalog without checking online.
-        #[arg(long, env = "MESHY_DCC_INSTALL_OFFLINE")]
+        #[arg(
+            long,
+            env = "MESHY_DCC_INSTALL_OFFLINE",
+            value_parser = clap::builder::BoolishValueParser::new()
+        )]
         offline: bool,
         /// Read a custom adapter catalog instead of the release catalog.
         #[arg(long, env = "MESHY_DCC_CATALOG_PATH")]
@@ -354,7 +358,11 @@ pub(crate) enum Command {
     /// Build an auditable DCC adapter installation plan.
     Install {
         /// Use a still-valid signed cache or the bundled catalog without checking online.
-        #[arg(long, env = "MESHY_DCC_INSTALL_OFFLINE")]
+        #[arg(
+            long,
+            env = "MESHY_DCC_INSTALL_OFFLINE",
+            value_parser = clap::builder::BoolishValueParser::new()
+        )]
         offline: bool,
         #[arg(long)]
         dcc_type: String,

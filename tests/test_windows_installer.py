@@ -52,6 +52,7 @@ LANGUAGES = {
         "回到网页即可继续发送。\r\n\r\n也可以随时从开始菜单打开 Meshy DCC。",
         "打开 Meshy DCC",
         "还差一步：设置后台服务",  # noqa: RUF001
+        "Meshy DCC 已安装，但后台服务和 meshy-dcc:// 链接未设置成功。"  # noqa: RUF001
         "\r\n\r\n请打开新的终端运行：\r\nmeshy-dcc service install",  # noqa: RUF001
     ),
 }

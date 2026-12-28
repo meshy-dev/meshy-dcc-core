@@ -105,7 +105,10 @@ pub(super) async fn restart_left_behind_gateway(
     }
     eprintln!("info: restarting the idle gateway so the {binary} update applies");
     let flags = recorded_launch_flags(&args.registry_dir, pid);
+    // For the next gateway, should this process be killed before it is up.
+    ensure::restart_options::keep(&args.registry_dir, args.port, &flags);
     if let Err(error) = ensure::stop_process(pid) {
+        ensure::restart_options::forget(&args.registry_dir, args.port);
         eprintln!("warning: could not stop the gateway (pid {pid}): {error:#}");
         waiting(binary, "gateway_stop_failed");
         return Ok(None);
@@ -320,7 +323,7 @@ fn sentinel_pids(snapshot: &RegistrySnapshot, args: &EnsureGatewayArgs) -> Vec<u
 /// gateway reports another version.
 fn cli_gateway_outdated(executable: &Path, running_version: &str) -> bool {
     running_version != env!("CARGO_PKG_VERSION")
-        && std::env::current_exe()
+        && meshy_dcc_updater::current_exe()
             .and_then(|current| Ok(current.canonicalize()? == executable.canonicalize()?))
             .unwrap_or(false)
 }

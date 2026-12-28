@@ -66,6 +66,12 @@ impl PackageManagerMarker {
         }
     }
 
+    /// The command of [`Self::upgrade_hint`], where there is just one.
+    #[must_use]
+    pub fn upgrade_command(&self) -> Option<&'static [&'static str]> {
+        (self.manager == "npm").then_some(&["npm", "install", "-g", "meshy-dcc@latest"])
+    }
+
     /// Message returned by `meshy-dcc update apply`.
     pub fn blocked_message(&self) -> String {
         format!(
@@ -96,7 +102,7 @@ pub fn read_marker_for(current_exe: &Path) -> Option<PackageManagerMarker> {
 
 /// Return the marker governing this process, or `None` for a direct install.
 pub fn detect() -> Option<PackageManagerMarker> {
-    read_marker_for(&std::env::current_exe().ok()?)
+    read_marker_for(&crate::current_exe().ok()?)
 }
 
 #[cfg(test)]

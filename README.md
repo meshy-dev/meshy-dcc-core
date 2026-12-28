@@ -31,11 +31,13 @@ Documentation: [docs.meshy.ai](https://docs.meshy.ai/en/webapp/plugins/meshy-dcc
 | TouchDesigner | 2025 with Python 3.11 |
 | SketchUp | 2021 and newer |
 
-On macOS (Apple Silicon) and Windows x64; 3ds Max on Windows only.
+On macOS (Apple Silicon) and Windows x64; 3ds Max on Windows only. Meshy DCC
+Core also installs on Linux x86_64 (glibc 2.28 or newer, as in RHEL 8, Debian 10
+and Ubuntu 20.04), where no app has a connector yet.
 
 ## Install
 
-macOS:
+macOS and Linux:
 
 ```sh
 curl -fsSL https://cdn.meshy.ai/meshy-dcc-core/install.sh | bash
@@ -74,12 +76,19 @@ yourself. It registers two things for your user account:
 
 - the gateway as a sign-in item. It starts immediately and at each sign-in
   (a LaunchAgent, `ai.meshy.dcc.gateway`, on macOS; a `Run` entry,
-  `MeshyDccGateway`, on Windows);
+  `MeshyDccGateway`, on Windows; a systemd user service, `meshy-dcc-gateway`,
+  on Linux);
 - the handler for `meshy-dcc://` links (a small `Meshy DCC.app` in
-  `~/Applications` on macOS; per-user registry entries on Windows).
+  `~/Applications` on macOS; per-user registry entries on Windows; a desktop
+  entry in `~/.local/share/applications` on Linux).
+
+On Linux without systemd for your user (a container, WSL with systemd off), it
+registers only the links; start the gateway with
+`meshy-dcc gateway --daemon --gateway-persist`. To keep the service running
+without a sign-in, as on a server, run `loginctl enable-linger`.
 
 To skip both, pipe to `MESHY_DCC_NO_SERVICE=1 bash` (or `bash -s -- --no-service`)
-on macOS, or set `$env:MESHY_DCC_NO_SERVICE = "1"` before running the
+on macOS and Linux, or set `$env:MESHY_DCC_NO_SERVICE = "1"` before running the
 PowerShell command. To remove them later, run `meshy-dcc service uninstall`;
 `meshy-dcc service status` shows what is registered.
 
@@ -125,7 +134,9 @@ in a temporary environment and initializes its native extension. With the
 pinned Rust 1.95 toolchain, macOS wheel builds avoid its defective Mach-O
 stripping pass; Apple's strip tool removes local/debug paths and the native
 member is re-signed before its wheel checksum is updated. CLI and server
-executable profiles retain their usual stripping.
+executable profiles retain their usual stripping. On Linux it builds in the
+`manylinux_2_28` container, so it needs Docker and Node, and checks that nothing
+asks for a glibc newer than 2.28.
 
 ## License
 

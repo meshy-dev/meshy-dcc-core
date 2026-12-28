@@ -16,7 +16,8 @@ The same binaries go to two places, each with its own manifest (``--source``):
 - the GitHub Release, under the names above;
 - the Meshy CDN, under ``meshy-dcc-core/<version dir>/`` with names that follow
   the CDN naming rules (lowercase letters, digits and hyphens): the version dir
-  is ``v0-2-0`` for 0.2.0 and ``windows-x86_64`` becomes ``windows-x64``.
+  is ``v0-2-0`` for 0.2.0, and ``windows-x86_64`` becomes ``windows-x64``,
+  ``linux-x86_64`` ``linux-x64``.
   Nothing on the CDN is ever overwritten, so there is no ``latest/``; the
   uncached ``latest.txt`` names the latest version.
 
@@ -39,9 +40,10 @@ import shutil
 CDN = "https://cdn.meshy.ai/meshy-dcc-core"
 CDN_CN = "https://cdn.meshy.cn/meshy-dcc-core"
 GITHUB = "https://github.com/meshy-dev/meshy-dcc-core/releases/download"
-PLATFORMS = ("macos-arm64", "windows-x86_64")
 SOURCES = ("cdn", "github")
-CDN_PLATFORM = {"macos-arm64": "macos-arm64", "windows-x86_64": "windows-x64"}
+# Each release platform and its name on the CDN.
+CDN_PLATFORM = {"macos-arm64": "macos-arm64", "windows-x86_64": "windows-x64", "linux-x86_64": "linux-x64"}
+PLATFORMS = tuple(CDN_PLATFORM)
 
 
 def cdn_version_dir(version: str) -> str:

@@ -17,8 +17,15 @@
 # A release before 0.2.2 does not restart the gateway in `update apply`; then
 # this script runs `meshy-dcc gateway restart` itself and says so.
 #
-# Needs bash, curl and jq (all on GitHub's macOS and Windows runners).
+# On Linux, while latest.txt names a release from before the first Linux build,
+# --install-previous has nothing to install. It then installs NEW with this
+# checkout's install-cli.sh, and checks the versions the CLI and its gateway
+# report. Every other platform and release goes through the upgrade.
+#
+# Needs bash, curl and jq (all on GitHub's runners).
 set -euo pipefail
+
+first_linux_release=0.4.3
 
 bin_dir="" manifest_url="" version="" install_previous=0 port=19865
 while [ "$#" -gt 0 ]; do
@@ -43,7 +50,19 @@ case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) exe=".exe" ;; *) exe="" ;; esac
 mkdir -p "$bin_dir"
 bin_dir="$(cd "$bin_dir" && pwd)"
 
-if [ "$install_previous" = 1 ]; then
+fresh=0
+if [ "$install_previous" = 1 ] && [ "$(uname -s)" = Linux ]; then
+    latest="$(curl -fsSL https://cdn.meshy.ai/meshy-dcc-core/latest.txt)" || fail "could not read latest.txt"
+    [[ "$latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "latest.txt says '$latest'"
+    oldest="$(printf '%s\n' "$latest" "$first_linux_release" | sort -V | head -1)"
+    if [ "$latest" != "$first_linux_release" ] && [ "$oldest" = "$latest" ]; then fresh=1; fi
+fi
+
+if [ "$fresh" = 1 ]; then
+    step "$latest has no Linux build to upgrade from; install $version into $bin_dir"
+    MESHY_DCC_VERSION="$version" MESHY_DCC_INSTALL_DIR="$bin_dir" \
+        sh "$(dirname "${BASH_SOURCE[0]}")/../install-cli.sh"
+elif [ "$install_previous" = 1 ]; then
     step "install the current latest release into $bin_dir"
     if [ -n "$exe" ]; then
         MESHY_DCC_INSTALL_DIR="$(cygpath -w "$bin_dir")" pwsh -NoProfile -Command \
@@ -67,12 +86,22 @@ export MESHY_DCC_UPDATE_CACHE_DIR="$root/cache" MESHY_DCC_GATEWAY_ADMIN_DB="$roo
 export MESHY_DCC_MARKETPLACE_INSTALL_ROOT="$root/marketplace"
 export MESHY_DCC_GATEWAY_PORT="$port" MESHY_DCC_UPDATE_MANIFEST_URL="$manifest_url"
 export MESHY_DCC_NON_INTERACTIVE=true MESHY_DCC_DISABLE_UPDATE_CHECK=1
+unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME
 mkdir -p "$HOME" "$MESHY_DCC_DATA_DIR" "$MESHY_DCC_REGISTRY_DIR" "$MESHY_DCC_UPDATE_CACHE_DIR"
 
 stop_gateway() { "$cli" --output json gateway stop > /dev/null 2>&1 || true; }
 trap stop_gateway EXIT
 
 previous="$("$cli" --version | awk '{print $NF}')"
+if [ "$fresh" = 1 ]; then
+    [ "$previous" = "$version" ] || fail "meshy-dcc is $previous"
+    step "start the gateway on port $port"
+    "$cli" --output json gateway start --port "$port"
+    gateway_version="$(curl -fsS "http://127.0.0.1:$port/admin/api/health" | jq -r .version)"
+    [ "$gateway_version" = "$version" ] || fail "the gateway runs $gateway_version"
+    echo "fresh install smoke passed: $version"
+    exit 0
+fi
 step "installed $previous, upgrading to $version"
 if [ "$previous" = "$version" ]; then
     echo "::warning::latest.txt already names $version; nothing to upgrade from"

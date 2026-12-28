@@ -5,6 +5,29 @@ one version line.
 
 ## 0.4.3 (unreleased)
 
+### Added
+
+- `meshy-dcc service install` works on Linux. A systemd user service starts
+  Meshy DCC at sign-in and again after a crash, and `meshy-dcc://` links open
+  it. Where systemd does not run user services, as in a container or in WSL with
+  systemd off, only the links are registered and the command says how to start
+  Meshy DCC yourself. `meshy-dcc doctor` and `meshy-dcc service status` report
+  how the service is doing, and name the program that holds its port.
+- Connectors can read the animations of a binary FBX file with
+  `meshy_dcc_core.fbx_takes`: list them, write temporary copies that hold one
+  each, or write a copy whose `Takes` section names them all, for apps that
+  otherwise import one animation or none.
+- Meshy DCC Core is published for Linux x86_64 with glibc 2.28 or newer: through
+  `install.sh`, npm, and a `manylinux_2_28` wheel. No app has a Linux connector
+  yet.
+- Models sent from the Meshy website can bring several animations. Meshy DCC
+  tells the connector which ones the file holds and whether it has a skeleton.
+  When some of them do not arrive, the Meshy DCC window says so instead of
+  showing a plain success, and the website learns how many did.
+- Connectors can declare `accepts_multiple_animations`, which `/webapp/v1/status`
+  reports, and check what they imported with
+  `meshy_dcc_core.asset_import.check_imported_animations`.
+
 ### Changed
 
 - The Windows installer starts installing when opened, without a welcome
@@ -15,6 +38,37 @@ one version line.
 - Sending a model to an app that is not running asks for your Meshy account
   first when none is connected or it has to be connected again. The app
   starts by itself once you have connected, and stays closed if you cancel.
+- A model with several animations is no longer sent to a connector that would
+  import only some of them. The import stops before the download with
+  `multiple_animations_not_supported` and says how to update the connector.
+- When telemetry is turned off only in the current terminal, a gateway started
+  there runs without the background service on macOS and Linux. The command now
+  says so, and how to turn telemetry off for good and keep the service.
+
+### Fixed
+
+- On Linux, `meshy-dcc update apply` runs the new version right away and restarts
+  the gateway onto it. Updates are staged in `~/.local/share/meshy-dcc`, and
+  Meshy DCC works on systems without a `kill` program.
+- `meshy-dcc service install` no longer asks for a gateway restart when the
+  service it started comes up while it is being checked.
+- `meshy-dcc import --path` waits for a connector whose app has just started
+  instead of reporting that the connector has to be updated.
+- When a connector refuses an import, the error of `meshy-dcc import` names the
+  reason and carries the connector's own code in `details.connector_code`.
+- On macOS, `meshy-dcc service install` no longer stops a gateway on the port
+  in `MESHY_DCC_GATEWAY_PORT`: the service always uses the default port.
+- `meshy-dcc gateway restart` fails with the next step when another gateway
+  answers afterwards, instead of reporting success. After a restart that was
+  cut short, the next gateway start within ten minutes keeps the options that
+  were turned on or off.
+- On/off variables such as `MESHY_DCC_NO_ADMIN` accept `1`, `yes` and `on` in
+  every program, not only `true`.
+- When a connector needs a newer Meshy DCC Core, `meshy-dcc install` says to
+  update it first. The version is in `required_core_version`, also in
+  `meshy-dcc dcc-types --json`.
+- A gateway restart that waits for another start says so in plain text, without
+  the system's own error message.
 
 ## 0.4.2 (2026-12-25)
 

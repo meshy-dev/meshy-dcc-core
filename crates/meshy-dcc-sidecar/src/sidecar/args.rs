@@ -106,7 +106,8 @@ pub struct SidecarArgs {
     #[arg(
         long,
         env = "MESHY_DCC_LEGACY_GATEWAY_ELECTION",
-        default_value = "false"
+        default_value = "false",
+        value_parser = clap::builder::BoolishValueParser::new()
     )]
     pub legacy_gateway_election: bool,
 

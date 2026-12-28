@@ -13,11 +13,12 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use meshy_dcc_catalog::CatalogEntry;
+use meshy_dcc_models::import_params::PrivateValue;
 use serde_json::{Value, json};
 
 use crate::application::instance_launch::plan::normalized_dcc_key;
 
-/// Most node names a read-back lists.
+/// Most node names, and most animation names, a read-back lists.
 const MAX_READBACK_NODES: usize = 100;
 
 /// Policies a `needs_action` may offer besides `cancel`.
@@ -361,7 +362,7 @@ pub fn node_name(name: &str, home: Option<&Path>) -> String {
 #[derive(Debug, Clone)]
 pub enum ImportOutcome {
     Ok {
-        readback: Value,
+        readback: PrivateValue,
         message: Option<String>,
     },
     NeedsAction {
@@ -388,16 +389,9 @@ impl ImportOutcome {
 /// or in a `context` or `data` envelope, possibly inside MCP content or the
 /// `output` of a REST call answer (`{slug, output, request_id}`).
 pub fn parse_import_result(raw: &Value, supports_project_options: bool) -> ImportOutcome {
-    let raw = raw
-        .get("output")
-        .filter(|_| raw.get("slug").is_some())
-        .unwrap_or(raw);
+    let raw = call_output(raw);
     let payload = unwrap_tool_payload(raw);
-    let result = ["context", "data"]
-        .iter()
-        .filter_map(|key| payload.get(*key))
-        .find(|inner| inner.get("success").is_some() || inner.get("imported_nodes").is_some())
-        .unwrap_or(&payload);
+    let result = result_of(&payload);
     let flagged_error = raw.get("isError").and_then(Value::as_bool) == Some(true);
     let success = result
         .get("success")
@@ -440,12 +434,14 @@ pub fn parse_import_result(raw: &Value, supports_project_options: bool) -> Impor
             .get("message")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let mut readback = json!({
+            "imported_nodes": listed,
+            "imported_count": nodes.len(),
+            "warnings": warnings,
+        });
+        read_animations(result, home.as_deref(), &mut readback);
         return ImportOutcome::Ok {
-            readback: json!({
-                "imported_nodes": listed,
-                "imported_count": nodes.len(),
-                "warnings": warnings,
-            }),
+            readback: readback.into(),
             message,
         };
     }
@@ -470,6 +466,78 @@ pub fn parse_import_result(raw: &Value, supports_project_options: bool) -> Impor
             "the connector reported that the import failed"
         });
     ImportOutcome::error("import_failed", message)
+}
+
+/// Copy what the connector's `extra` says of the imported animations into
+/// `readback`; what it does not say is left out.
+fn read_animations(result: &Value, home: Option<&Path>, readback: &mut Value) {
+    let Some(extra) = result.get("extra") else {
+        return;
+    };
+    if let Some(names) = extra.get("imported_animations").and_then(Value::as_array) {
+        readback["imported_animations"] = names
+            .iter()
+            .filter_map(Value::as_str)
+            .take(MAX_READBACK_NODES)
+            .map(|name| node_name(name, home))
+            .collect();
+    }
+    for key in ["imported_animation_count", "expected_animation_count"] {
+        if let Some(count) = extra.get(key).and_then(Value::as_u64) {
+            readback[key] = count.into();
+        }
+    }
+}
+
+/// Why a connector did not import, in its own terms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectorError {
+    /// Its code, such as `unsupported_format`.
+    pub code: String,
+    /// The sentence it sent along.
+    pub message: Option<String>,
+}
+
+/// The connector's own error in the answer [`parse_import_result`] judges.
+/// `None` when its `error` is missing, or not a code but a sentence or an
+/// exception's name.
+#[must_use]
+pub fn connector_error(raw: &Value) -> Option<ConnectorError> {
+    let payload = unwrap_tool_payload(call_output(raw));
+    let text = |key: &str| {
+        [&payload, result_of(&payload)]
+            .into_iter()
+            .find_map(|value| value.get(key)?.as_str())
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    };
+    let code = text("error").filter(|code| {
+        code.len() <= 48
+            && code.starts_with(|c: char| c.is_ascii_lowercase())
+            && code
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    })?;
+    Some(ConnectorError {
+        code: code.to_string(),
+        message: text("message").map(str::to_string),
+    })
+}
+
+/// The tool's answer in a REST call answer, else `raw`.
+fn call_output(raw: &Value) -> &Value {
+    raw.get("output")
+        .filter(|_| raw.get("slug").is_some())
+        .unwrap_or(raw)
+}
+
+/// The `ImportToSceneResult` in a connector's answer.
+fn result_of(payload: &Value) -> &Value {
+    ["context", "data"]
+        .iter()
+        .filter_map(|key| payload.get(*key))
+        .find(|inner| inner.get("success").is_some() || inner.get("imported_nodes").is_some())
+        .unwrap_or(payload)
 }
 
 fn needs_action_outcome(needs_action: &Value, result: &Value) -> ImportOutcome {
@@ -575,7 +643,9 @@ pub struct ConnectorCatalog {
 impl ConnectorCatalog {
     #[must_use]
     pub fn new(entries: Vec<CatalogEntry>) -> Self {
-        let hosts = catalog_hosts(&entries, current_platform_key());
+        let platform =
+            meshy_dcc_updater::meshy_release::current_platform().unwrap_or("unsupported");
+        let hosts = catalog_hosts(&entries, platform);
         Self { entries, hosts }
     }
 
@@ -675,25 +745,6 @@ pub fn connector_install_command(dcc_type: &str) -> String {
     ConnectorCatalog::current().install_command(dcc_type)
 }
 
-/// The catalog's key for the running system.
-pub fn current_platform_key() -> &'static str {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        "macos-arm64"
-    }
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    {
-        "windows-x86_64"
-    }
-    #[cfg(not(any(
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "windows", target_arch = "x86_64")
-    )))]
-    {
-        "linux-x86_64"
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -723,6 +774,31 @@ mod tests {
             catalog.install_command("unity"),
             "meshy-dcc install --dcc-type unity --project <project-folder> --execute"
         );
+    }
+
+    #[test]
+    fn a_connector_error_is_read_only_when_it_is_a_code() {
+        let read = |error: Value| {
+            let answer = json!({"success": false, "error": error, "message": "No."});
+            let in_mcp = json!({"structuredContent": answer, "isError": true});
+            let in_call = json!({"slug": "a__b", "output": in_mcp});
+            assert_eq!(connector_error(&answer), connector_error(&in_call));
+            connector_error(&answer)
+        };
+        let error = read(json!("unsupported_format")).unwrap();
+        assert_eq!(error.code, "unsupported_format");
+        assert_eq!(error.message.as_deref(), Some("No."));
+        for other in [
+            json!("RuntimeError"),
+            json!("The file /tmp/a.glb is broken"),
+            json!(""),
+            json!({"kind": "backend"}),
+            Value::Null,
+        ] {
+            assert_eq!(read(other.clone()), None, "{other}");
+        }
+        let nested = json!({"success": false, "context": {"success": false, "error": "bad_file"}});
+        assert_eq!(connector_error(&nested).unwrap().code, "bad_file");
     }
 
     #[test]

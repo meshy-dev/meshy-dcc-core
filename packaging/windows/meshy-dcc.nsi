@@ -100,7 +100,7 @@ LangString LinkFailed ${LANG_SIMPCHINESE} "无法在安装目录中创建 meshy-
 LangString ServiceFailedTitle ${LANG_ENGLISH} "One step left to finish setup"
 LangString ServiceFailedTitle ${LANG_SIMPCHINESE} "还差一步：设置后台服务"
 LangString ServiceFailed ${LANG_ENGLISH} "Meshy DCC is installed, but its background service and meshy-dcc:// links could not be set up.$\r$\n$\r$\nOpen a new terminal and run:$\r$\nmeshy-dcc service install"
-LangString ServiceFailed ${LANG_SIMPCHINESE} "Meshy DCC 已安装，但后台服务和 meshy-dcc:// 链接没有设置成功。$\r$\n$\r$\n请打开新的终端运行：$\r$\nmeshy-dcc service install"
+LangString ServiceFailed ${LANG_SIMPCHINESE} "Meshy DCC 已安装，但后台服务和 meshy-dcc:// 链接未设置成功。$\r$\n$\r$\n请打开新的终端运行：$\r$\nmeshy-dcc service install"
 
 ; A file in use (an earlier gateway still running) cannot be overwritten, but
 ; it can be renamed; the renamed copy is removed by the next install or the
