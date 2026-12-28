@@ -13,6 +13,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use meshy_dcc_actions::events::EventEnvelope;
+use meshy_dcc_gateway_core::capability_naming::is_lifecycle_tool;
 use meshy_dcc_gateway_core::domain::{SENSITIVE_INPUT_PLACEHOLDER, recorded_lifecycle_reply};
 use reqwest::Client;
 use rusqlite::Connection;
@@ -280,7 +281,9 @@ async fn replay(args: ReplayArgs) -> anyhow::Result<ReplaySummary> {
         .collect::<Vec<_>>();
     // Validate the whole selection before replaying any earlier mutations.
     if let Some(frame) = requests.iter().find(|frame| {
-        frame.body.pointer("/params/name").and_then(Value::as_str) == Some("lifecycle")
+        frame.body["params"]["name"]
+            .as_str()
+            .is_some_and(is_lifecycle_tool)
             && frame
                 .body
                 .pointer("/params/arguments/project")
@@ -567,7 +570,11 @@ fn replay_outputs_equal(request: &Value, expected: &Value, mut actual: Value) ->
     if actual == *expected {
         return true;
     }
-    if request["method"] != "tools/call" || request["params"]["name"] != "lifecycle" {
+    if request["method"] != "tools/call"
+        || !request["params"]["name"]
+            .as_str()
+            .is_some_and(is_lifecycle_tool)
+    {
         return false;
     }
     let Some(live) = actual.pointer("/result/structuredContent") else {
@@ -668,7 +675,7 @@ mod tests {
 
     #[test]
     fn replay_compares_only_lifecycle_outputs_in_their_recorded_form() {
-        let request = json!({"method":"tools/call","params":{
+        let mut request = json!({"method":"tools/call","params":{
             "name":"lifecycle","arguments":{"action":"software"}
         }});
         let reply = |path: &str, homepage: &str, version: &str| {
@@ -679,6 +686,8 @@ mod tests {
         let hidden = "[REDACTED_SENSITIVE_INPUT]";
         let saved = reply(hidden, hidden, "1");
         let live = reply("/opt/fixture", "https://example.com", "1");
+        assert!(replay_outputs_equal(&request, &saved, live.clone()));
+        request["params"]["name"] = json!("lifecycle_read");
         assert!(replay_outputs_equal(&request, &saved, live.clone()));
         assert!(replay_outputs_equal(&request, &live, live.clone()));
         assert!(!replay_outputs_equal(&json!({}), &saved, live.clone()));
@@ -707,14 +716,18 @@ mod tests {
     #[tokio::test]
     async fn replay_refuses_redacted_projects_before_posting_any_frames() {
         let mut file = NamedTempFile::new().unwrap();
-        for action in ["start", "configure_project"] {
+        for (tool, action) in [
+            ("lifecycle", "start"),
+            ("lifecycle", "configure_project"),
+            ("lifecycle_read", "operation"),
+        ] {
             let request = frame(
                 action,
                 "inbound",
                 "client_to_gateway",
                 action,
                 json!({"method": "tools/call", "params": {
-                    "name": "lifecycle",
+                    "name": tool,
                     "arguments": {"action": action, "project": "[REDACTED_SENSITIVE_INPUT]"}
                 }}),
             );

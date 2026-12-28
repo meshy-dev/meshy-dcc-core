@@ -221,7 +221,14 @@ async fn lifecycle_valid_project_stays_in_live_replies_only() {
     let project = root.path().join("private-launch-project");
     std::fs::create_dir(&project).unwrap();
     let project = project.canonicalize().unwrap();
-    for action in ["start", "wait", "operation"] {
+    let calls = [
+        ("lifecycle", "start"),
+        ("lifecycle", "wait"),
+        ("lifecycle", "operation"),
+        ("lifecycle_read", "wait"),
+        ("lifecycle_read", "operation"),
+    ];
+    for (tool, action) in calls {
         let mut args = json!({"action":action, "request_id":"visible-receipt"});
         if action == "start" {
             args["project"] = json!(project);
@@ -231,7 +238,7 @@ async fn lifecycle_valid_project_stays_in_live_replies_only() {
         let req = request(
             "tools/call",
             json!(action),
-            Some(json!({"name":"lifecycle","arguments":args,
+            Some(json!({"name":tool,"arguments":args,
                 "_meta":{"agent_context":{"actor_id":"fixture-artist"}}})),
         );
         let response = dispatch_single_request(&gs, &req, "session", &HeaderMap::new())
@@ -248,7 +255,7 @@ async fn lifecycle_valid_project_stays_in_live_replies_only() {
         }
     }
     let entries = sink.0.lock().unwrap();
-    assert_eq!(entries.len(), 3);
+    assert_eq!(entries.len(), calls.len());
     let trace = format!("{entries:?}");
     let frames = std::fs::read_to_string(root.path().join("traffic.jsonl")).unwrap();
     let mut replies = 0;
@@ -266,7 +273,7 @@ async fn lifecycle_valid_project_stays_in_live_replies_only() {
             replies += 1;
         }
     }
-    assert_eq!(replies, 3);
+    assert_eq!(replies, calls.len());
     for saved in [&trace, &frames] {
         assert!(saved.contains("visible-receipt"));
         assert!(saved.contains("failed"));
@@ -281,6 +288,34 @@ async fn lifecycle_valid_project_stays_in_live_replies_only() {
 }
 
 #[tokio::test]
+async fn lifecycle_read_masks_refused_inputs_and_policy_errors() {
+    use crate::gateway::middleware::QuotaMiddleware;
+    let root = tempfile::tempdir().unwrap();
+    let (mut gs, sink) = recording_gateway(root.path());
+    let args = json!({"action":"operation","project":"/private-project",
+        "dcc_path":r"C:\private-executable","request_id":"query"});
+    let refused = call_tool(&gs, "lifecycle_read", args.clone(), "owner").await;
+    assert_eq!(refused["structuredContent"]["not_admitted"], true);
+    let frames = std::fs::read_to_string(root.path().join("traffic.jsonl")).unwrap();
+    assert!(frames.contains("lifecycle_read") && frames.contains(SENSITIVE_INPUT_PLACEHOLDER));
+    assert!(!frames.contains("private-"));
+
+    Arc::get_mut(&mut gs.middleware_chain)
+        .unwrap()
+        .add_before(Arc::new(QuotaMiddleware::new(0)));
+    let denied = call_tool(&gs, "lifecycle_read", args, "owner").await;
+    assert_eq!(denied["isError"], true);
+    let entries = sink.0.lock().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(!format!("{entries:?}").contains("private-"));
+    assert_eq!(entries[1].result_preview, SENSITIVE_INPUT_PLACEHOLDER);
+    assert_eq!(
+        entries[1].output_payload.as_ref().unwrap().content,
+        SENSITIVE_INPUT_PLACEHOLDER
+    );
+}
+
+#[tokio::test]
 async fn lifecycle_recording_does_not_restore_or_copy_a_replacement_reply() {
     let root = tempfile::tempdir().unwrap();
     let (mut gs, sink) = recording_gateway(root.path());
@@ -291,16 +326,18 @@ async fn lifecycle_recording_does_not_restore_or_copy_a_replacement_reply() {
             text: Some(replacement),
             is_error: Some(true),
         }));
-    let req = request(
-        "tools/call",
-        json!("observe"),
-        Some(json!({"name":"lifecycle","arguments":{"action":"active_work"}})),
-    );
-    let reply = dispatch_single_request(&gs, &req, "session", &HeaderMap::new())
-        .await
-        .unwrap();
-    assert_eq!(reply["result"]["content"][0]["text"], replacement);
-    assert!(reply["result"].get("structuredContent").is_none());
+    for tool in ["lifecycle", "lifecycle_read"] {
+        let req = request(
+            "tools/call",
+            json!("observe"),
+            Some(json!({"name":tool,"arguments":{"action":"active_work"}})),
+        );
+        let reply = dispatch_single_request(&gs, &req, "session", &HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(reply["result"]["content"][0]["text"], replacement);
+        assert!(reply["result"].get("structuredContent").is_none());
+    }
     let frames = std::fs::read_to_string(root.path().join("traffic.jsonl")).unwrap();
     assert!(!frames.contains("structuredContent"));
     assert!(!frames.contains("private-replacement"));
@@ -691,6 +728,58 @@ async fn lifecycle_read_changes_nothing_for_any_arguments() {
     let accepted = call_tool(&gs, "lifecycle", admitted, "owner").await;
     assert_eq!(accepted["isError"], false, "{accepted}");
     assert!(before.0 != snapshot(registry.path()));
+}
+
+#[tokio::test]
+async fn lifecycle_read_recovery_preserves_dead_rows_receipts_and_project() {
+    use meshy_dcc_lifecycle::application::instance_launch::LifecycleStore;
+    use meshy_dcc_transport::discovery::types::ServiceEntry;
+
+    let registry = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("scene"), b"unsaved work").unwrap();
+    let gs = state_in(registry.path());
+    let settled = settled_start(&gs, project.path()).await;
+    let id = settled["operation_id"].as_str().unwrap();
+    // Model an interrupted launch without spawning a process.
+    let store = LifecycleStore::new(registry.path());
+    let mut launch = store.load(id).unwrap().unwrap();
+    launch.launched = true;
+    launch.owned = true;
+    let managed = launch.management.as_mut().unwrap();
+    managed.state = "outcome_unknown".into();
+    managed.result = Some(json!({"recovery":{"state":"awaiting_registration"},
+        "next_action":{"id":"check_running_host","command":["meshy-dcc","list"]}}));
+    store.save(&launch).unwrap();
+    // Dropping the writer releases its sentinel. A pruning read would delete this row.
+    FileRegistry::new(registry.path())
+        .unwrap()
+        .register(ServiceEntry::new("fixture", "127.0.0.1", 18001))
+        .unwrap();
+    assert_eq!(
+        FileRegistry::read_snapshot(registry.path())
+            .unwrap()
+            .dead
+            .len(),
+        1
+    );
+    let before = (snapshot(registry.path()), snapshot(project.path()));
+    for action in ["operation", "wait"] {
+        let args = json!({"action":action,"operation_id":id});
+        let read = call_tool(&gs, "lifecycle_read", args.clone(), "owner").await;
+        let live = &read["structuredContent"];
+        assert_eq!(live["recovery"]["reason"], "pid_not_recorded", "{read}");
+        assert_eq!(live["result"]["recovery"]["state"], "awaiting_registration");
+        assert_eq!(
+            live["result"]["next_action"]["request"]["method"],
+            "resources/read"
+        );
+        assert_eq!(
+            before,
+            (snapshot(registry.path()), snapshot(project.path()))
+        );
+        assert_eq!(read, call_tool(&gs, "lifecycle", args, "owner").await);
+    }
 }
 
 #[tokio::test]

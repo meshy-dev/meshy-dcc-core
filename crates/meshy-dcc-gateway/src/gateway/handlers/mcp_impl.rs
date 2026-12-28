@@ -744,6 +744,7 @@ async fn handle_tools_call(
 
     // Clients number their requests independently. A read-only observation gets
     // a key of its own, so it never replaces another caller's record.
+    let is_lifecycle = crate::gateway::lifecycle::is_lifecycle_tool(tool);
     let is_lifecycle_read = tool == crate::gateway::lifecycle::READ_TOOL;
     let pending_key = if is_lifecycle_read {
         format!("{tool}:{}", uuid::Uuid::new_v4())
@@ -759,7 +760,7 @@ async fn handle_tools_call(
                     .as_ref()
                     .and_then(|c| serde_json::to_value(c).ok()),
                 work: !is_lifecycle_read
-                    && (tool != "lifecycle"
+                    && (!is_lifecycle
                         || matches!(
                             args["action"].as_str(),
                             Some("configure_project" | "start" | "stop")
@@ -795,7 +796,7 @@ async fn handle_tools_call(
     } else {
         ctx.args.clone()
     };
-    if tool == "lifecycle" {
+    if is_lifecycle {
         for key in ["project", "dcc_path"] {
             if let Some(path) = ctx.args.get_mut(key) {
                 *path = json!(SENSITIVE_INPUT_PLACEHOLDER);
@@ -823,7 +824,7 @@ async fn handle_tools_call(
         {
             use crate::gateway::admin::trace::{MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, TracePayload};
             ctx.input_payload = Some(TracePayload::from_input_value(&ctx.args, MAX_INPUT_BYTES));
-            let recorded = if tool == "lifecycle" {
+            let recorded = if is_lifecycle {
                 SENSITIVE_INPUT_PLACEHOLDER
             } else {
                 &msg
@@ -878,7 +879,7 @@ async fn handle_tools_call(
         .unwrap_or(0);
 
     let mut lifecycle_value = None;
-    let (raw_text, is_error) = if tool == "lifecycle" || is_lifecycle_read {
+    let (raw_text, is_error) = if is_lifecycle {
         let aged_meta = crate::gateway::request_meta::meta_after_elapsed(
             meta.clone(),
             lifecycle_ingress.elapsed(),

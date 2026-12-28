@@ -1,5 +1,8 @@
 //! Bounded native lifecycle surface; backend execution retains its four tools.
 
+pub(crate) use meshy_dcc_gateway_core::capability_naming::{
+    LIFECYCLE_READ_TOOL as READ_TOOL, LIFECYCLE_TOOL as TOOL, is_lifecycle_tool,
+};
 use meshy_dcc_lifecycle::application::lifecycle::{self, CallerContext, LifecycleRequest};
 use meshy_dcc_lifecycle::domain::start_instance::ProjectPathError;
 use serde::Deserialize;
@@ -8,11 +11,6 @@ use std::time::Duration;
 
 use super::admin::trace::AgentContext;
 use super::state::GatewayState;
-
-/// Observations and operations that change state.
-pub const TOOL: &str = "lifecycle";
-/// The observations alone, so a client can grant them by tool name.
-pub const READ_TOOL: &str = "lifecycle_read";
 
 /// The lifecycle actions that change nothing. Both tools serve them from
 /// [`observe`]; `lifecycle_read` accepts no other action.

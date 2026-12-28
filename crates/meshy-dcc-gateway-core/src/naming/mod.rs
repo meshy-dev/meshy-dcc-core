@@ -34,7 +34,8 @@ mod primitives;
 pub use bare::{BareNameInput, resolve_bare_names};
 pub use constants::{
     CORE_TOOL_NAMES, CURSOR_SAFE_PREFIX, CURSOR_SAFE_SEP, GATEWAY_LOCAL_TOOLS, INSTANCE_SEP,
-    SKILL_TOOL_SEP, is_core_tool, is_local_tool,
+    LIFECYCLE_READ_TOOL, LIFECYCLE_TOOL, SKILL_TOOL_SEP, is_core_tool, is_lifecycle_tool,
+    is_local_tool,
 };
 pub use encode::{
     assert_gateway_tool_name, decode_skill_tool_name, decode_tool_name, encode_tool_name,

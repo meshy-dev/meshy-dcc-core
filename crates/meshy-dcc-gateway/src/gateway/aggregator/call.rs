@@ -20,7 +20,7 @@ pub async fn route_tools_call(
     agent_context: Option<&crate::gateway::admin::trace::AgentContext>,
 ) -> (String, bool) {
     // ── Advertised gateway surface (read-only) ───────────────────────
-    if matches!(tool, "lifecycle" | "lifecycle_read") {
+    if crate::gateway::lifecycle::is_lifecycle_tool(tool) {
         return crate::gateway::lifecycle::dispatch(
             gs,
             tool,

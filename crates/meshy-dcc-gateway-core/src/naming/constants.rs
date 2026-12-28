@@ -10,6 +10,17 @@
 
 use super::primitives::ID_PREFIX_LEN;
 
+/// The original gateway tool for lifecycle operations and observations.
+pub const LIFECYCLE_TOOL: &str = "lifecycle";
+/// The gateway tool restricted to lifecycle observations.
+pub const LIFECYCLE_READ_TOOL: &str = "lifecycle_read";
+
+/// Both tools report the same private lifecycle records.
+#[must_use]
+pub fn is_lifecycle_tool(name: &str) -> bool {
+    matches!(name, LIFECYCLE_TOOL | LIFECYCLE_READ_TOOL)
+}
+
 /// Tools that are answered by the gateway itself (never fanned out
 /// to a backend).
 ///
@@ -25,8 +36,8 @@ use super::primitives::ID_PREFIX_LEN;
 /// backend work through [`search`] → [`describe`] → [`call`]; skill lifecycle
 /// uses [`load_skill`] / [`unload_skill`]; multi-instance pooling uses [`lease`].
 pub const GATEWAY_LOCAL_TOOLS: &[&str] = &[
-    "lifecycle",
-    "lifecycle_read",
+    LIFECYCLE_TOOL,
+    LIFECYCLE_READ_TOOL,
     "lease",
     "search",
     "describe",
