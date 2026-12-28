@@ -668,6 +668,7 @@ async fn second_identical_request_converges_on_the_same_instance() {
     assert_eq!(second["reused"], true);
     assert_eq!(second["launched"], false);
     assert_eq!(second["converged_on_operation_id"], first["operation_id"]);
+    assert_eq!(second["owned"], false);
 }
 
 #[tokio::test]

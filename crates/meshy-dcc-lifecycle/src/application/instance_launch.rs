@@ -349,16 +349,15 @@ async fn run_start_instance(
             owning_operation,
             launched_by_owner,
         } => {
-            // A row can match on its project binding alone, so only an owner
-            // that launched the selected row is converged on, claimed, or lends
-            // its ownership. An observation never replaces a recorded owner.
+            // Repeated observations can converge on the same unowned row.
+            // Only a verified launch can lend ownership to a later request.
             let bind_owner = owning_operation.is_none();
             let owner = owning_operation.filter(|owner| {
                 launched_by_owner
                     && match &owner.instance_id {
                         Some(id) => {
                             *id == entry.instance_id.to_string()
-                                && recovery::matches_launch(&entry, owner)
+                                && (!owner.owned || recovery::matches_launch(&entry, owner))
                         }
                         None => local_instance::snapshot_dcc_entries(&request.registry_dir)
                             .is_ok_and(|(live, _)| {
