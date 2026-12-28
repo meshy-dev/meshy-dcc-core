@@ -12,6 +12,8 @@ use meshy_dcc_gateway_core::capability_naming::instance_short;
 use meshy_dcc_lifecycle::application::scene_import::{MissingDeclaration, missing_declaration};
 use meshy_dcc_transport::discovery::types::ServiceEntry;
 
+use crate::gateway::http_registration::entry_registry_source;
+
 use super::catalog::install_command;
 use super::host::ImportHost;
 use super::installed::{dcc_key, normalize_dcc};
@@ -45,6 +47,7 @@ pub(crate) fn read_declaration(entry: &ServiceEntry, now: SystemTime) -> Declara
         Err(SceneImportRefusal::Missing) => Declaration::Missing(missing_declaration(
             &entry.dcc_type,
             entry.adapter_version.as_deref(),
+            Some(entry_registry_source(entry)),
             Some(entry.registered_at),
             now,
         )),
@@ -171,6 +174,25 @@ fn looks_like_absolute_path(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_versions_do_not_imply_a_pending_declaration() {
+        use crate::gateway::http_registration::{
+            REGISTRY_SOURCE_METADATA_KEY, SOURCE_HTTP, SOURCE_MDNS, SOURCE_RELAY,
+        };
+        let mut entry = ServiceEntry::new("blender", "127.0.0.1", 9).with_adapter_version("0.4.2");
+        let now = entry.registered_at + std::time::Duration::from_secs(12);
+        for source in [SOURCE_MDNS, SOURCE_HTTP, SOURCE_RELAY] {
+            entry
+                .metadata
+                .insert(REGISTRY_SOURCE_METADATA_KEY.into(), source.into());
+            assert_eq!(
+                read_declaration(&entry, now),
+                Declaration::Missing(MissingDeclaration::Upgrade),
+                "{source}",
+            );
+        }
+    }
 
     #[test]
     fn display_names_lose_the_paths_inside_them() {

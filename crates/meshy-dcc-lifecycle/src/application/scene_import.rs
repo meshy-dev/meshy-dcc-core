@@ -65,9 +65,14 @@ const FIRST_DECLARATION: &[(&str, &str)] = &[
 pub fn missing_declaration(
     dcc: &str,
     adapter_version: Option<&str>,
+    source: Option<&str>,
     registered_at: Option<SystemTime>,
     now: SystemTime,
 ) -> MissingDeclaration {
+    // Only the file registry carries capability updates. HTTP and relay
+    // carry fingerprints, and mDNS advertises the server version. A local
+    // registry read omits the source.
+    let adapter_version = adapter_version.filter(|_| matches!(source, None | Some("file")));
     let name = normalized_dcc_key(meshy_dcc_models::DccName::parse(dcc).as_str());
     if let Some(raw) = adapter_version
         && let Ok(version) = semver::Version::parse(raw.trim().trim_start_matches('v'))
@@ -861,16 +866,16 @@ mod tests {
             ("substance3d-painter", "0.1.4"),
         ] {
             assert_eq!(
-                missing_declaration(dcc, Some(version), Some(now), now),
+                missing_declaration(dcc, Some(version), None, Some(now), now),
                 MissingDeclaration::Wait
             );
             assert_eq!(
-                missing_declaration(dcc, Some(version), Some(old), now),
+                missing_declaration(dcc, Some(version), Some("file"), Some(old), now),
                 MissingDeclaration::Retry
             );
         }
         assert_eq!(
-            missing_declaration("maya", Some("0.1.4"), Some(now), now),
+            missing_declaration("maya", Some("0.1.4"), None, Some(now), now),
             MissingDeclaration::Upgrade
         );
     }

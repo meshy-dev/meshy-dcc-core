@@ -126,6 +126,7 @@ struct ResolvedInstance {
     instance_short: String,
     dcc_type: String,
     adapter_version: Option<String>,
+    source: Option<String>,
     /// The connector's `capabilities` (`extras.capabilities` in a local
     /// registry row).
     capabilities: Option<Value>,
@@ -959,6 +960,7 @@ async fn await_declaration(
         match missing_declaration(
             &instance.dcc_type,
             instance.adapter_version.as_deref(),
+            instance.source.as_deref(),
             instance.registered_at,
             SystemTime::now(),
         ) {
@@ -1067,6 +1069,10 @@ async fn resolve_live_instance(
                     instance_short: short,
                     dcc_type,
                     capabilities,
+                    source: item
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
                     adapter_version: item
                         .get("adapter_version")
                         .and_then(Value::as_str)
@@ -2456,6 +2462,7 @@ mod tests {
         // Running for a while, or a gateway that does not say since when.
         for row in [
             json!({"adapter_version": "0.1.4", "registered_at": registered(0)}),
+            json!({"source": "mdns", "adapter_version": "0.4.2", "registered_at": registered(11)}),
             json!({"registered_at": registered(11)}),
             json!({}),
         ] {
