@@ -368,6 +368,20 @@ async fn no_published_plan_fails_closed_with_launch_plan_missing() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_project_symlink_loop_is_inaccessible_not_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("loop");
+    std::os::unix::fs::symlink(&project, &project).unwrap();
+    let registry = dir.path().join("registry");
+    let result = start_instance(request(&project, &registry, 200))
+        .await
+        .unwrap();
+    assert_eq!(result["reason"], "project_inaccessible");
+    assert!(!registry.exists());
+}
+
 #[tokio::test]
 async fn a_refused_project_path_names_its_cause_and_starts_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -1145,6 +1159,7 @@ async fn ambiguous_project_binding_is_refused() {
 
     assert_eq!(value["ok"], false);
     assert_eq!(value["blocking_state"], "ambiguous_reuse");
+    assert_eq!(value["reason"], "ambiguous_instance");
     assert_eq!(value["stage"], "reuse");
     assert_eq!(value["next_action"]["id"], "select_exact_instance");
     assert_eq!(
@@ -1349,6 +1364,9 @@ async fn a_stopping_instance_that_never_exits_is_reported_not_reused() {
     assert_eq!(value["ready"], false);
     assert_eq!(value["stage"], "reuse");
     assert_eq!(value["blocking_state"], "timeout");
+    assert_eq!(value["retryable"], false);
+    assert_eq!(value["next_action"]["id"], "check_running_host");
+    assert!(value.get("category").is_none());
     assert_eq!(
         value["diagnostics"]["stopping"][0],
         format!("unity:{}", local_instance::instance_short(&old))
@@ -1383,9 +1401,7 @@ async fn reuse_with_wait_ready_probes_the_instance_before_claiming_ready() {
 
     let mut closed_request = request(&project, &registry, 1_000);
     closed_request.wait_ready = true;
-    closed_request.invocation.start = ["--require", "dispatcher", "--wait-ready"]
-        .map(str::to_string)
-        .to_vec();
+    closed_request.required = vec!["dispatcher".into()];
     let value = start_instance(closed_request).await.unwrap();
 
     assert_eq!(value["reused"], true);
@@ -1435,6 +1451,29 @@ async fn reuse_with_wait_ready_probes_the_instance_before_claiming_ready() {
 }
 
 // ── Blocking-state classification ──────────────────────────────────────────
+
+#[tokio::test]
+async fn restart_required_has_the_same_reason_as_an_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "MyProject", &argv_for(&executable, flag));
+    let registry = dir.path().join("registry");
+    register(
+        &registry,
+        "unity",
+        18080,
+        &[
+            ("meshy_dcc_project", &project.display().to_string()),
+            ("restart_required", "true"),
+        ],
+    );
+    let value = start_instance(request(&project, &registry, 300))
+        .await
+        .unwrap();
+    assert_eq!(value["blocking_state"], "restart_required");
+    assert_eq!(value["reason"], "host_restart_required");
+    assert_eq!(value["retryable"], false);
+}
 
 #[tokio::test]
 async fn advertised_blocking_state_drives_the_next_action() {

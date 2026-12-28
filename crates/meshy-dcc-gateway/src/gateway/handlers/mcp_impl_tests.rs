@@ -198,12 +198,25 @@ async fn lifecycle_mcp_admission_reconciles_across_connections_with_typed_origin
 
 #[tokio::test]
 async fn lifecycle_refused_project_path_names_the_input_and_admits_nothing() {
-    let gs = test_gateway_state();
+    let mut gs = test_gateway_state();
     let root = tempfile::tempdir().unwrap();
-    let file = root.path().join("scene.blend");
+    let capture = root.path().join("traffic.jsonl");
+    gs.traffic_capture = Arc::new(
+        crate::gateway::traffic::TrafficCapture::with_jsonl_sink(&capture).unwrap(),
+    );
+    let sink = Arc::new(CaptureSink::default());
+    let audit = Arc::new(crate::gateway::middleware::AuditMiddleware::new(
+        sink.clone(),
+    ));
+    gs.middleware_chain = Arc::new(
+        crate::gateway::middleware::MiddlewareChain::new()
+            .with_before(audit.clone())
+            .with_after(audit),
+    );
+    let file = root.path().join("private-scene.blend");
     std::fs::write(&file, b"scene").unwrap();
     for (project, reason) in [
-        (root.path().join("missing"), "project_not_found"),
+        (root.path().join("private-missing"), "project_not_found"),
         (file, "project_not_directory"),
     ] {
         let start = request(
@@ -244,6 +257,12 @@ async fn lifecycle_refused_project_path_names_the_input_and_admits_nothing() {
             .unwrap();
         assert_eq!(response["result"]["isError"], true, "{response}");
     }
+    let entries = sink.0.lock().unwrap();
+    assert!(!entries.is_empty());
+    assert!(!format!("{entries:?}").contains("private-"));
+    let traffic = std::fs::read_to_string(capture).unwrap();
+    assert!(traffic.contains("client_to_gateway") && traffic.contains("gateway_to_client"));
+    assert!(!traffic.contains("private-"));
 }
 
 /// The MCP result of a launch that timed out carries the CLI report's fields.
