@@ -201,9 +201,8 @@ async fn lifecycle_refused_project_path_names_the_input_and_admits_nothing() {
     let mut gs = test_gateway_state();
     let root = tempfile::tempdir().unwrap();
     let capture = root.path().join("traffic.jsonl");
-    gs.traffic_capture = Arc::new(
-        crate::gateway::traffic::TrafficCapture::with_jsonl_sink(&capture).unwrap(),
-    );
+    gs.traffic_capture =
+        Arc::new(crate::gateway::traffic::TrafficCapture::with_jsonl_sink(&capture).unwrap());
     let sink = Arc::new(CaptureSink::default());
     let audit = Arc::new(crate::gateway::middleware::AuditMiddleware::new(
         sink.clone(),
@@ -243,7 +242,7 @@ async fn lifecycle_refused_project_path_names_the_input_and_admits_nothing() {
             answer["error"]
                 .as_str()
                 .unwrap()
-                .contains("nothing was started")
+                .contains("Nothing was started")
         );
 
         let query = request(

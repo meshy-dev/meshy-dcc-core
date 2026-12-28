@@ -10,11 +10,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::instance_launch::{self, LifecycleStore};
-use crate::domain::refusal::{Refusal, RefusalKind};
 use crate::domain::rest::StopInstanceRequest;
 use crate::domain::start_instance::{
-    CATEGORY_INVALID_INPUT, Invocation, LifecycleOperation, ManagedOperation, ProjectPathError,
-    StartInstanceRequest, check_project_dir,
+    Invocation, LifecycleOperation, ManagedOperation, ProjectPathError, StartInstanceRequest,
+    check_project_dir,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -390,8 +389,10 @@ pub fn submit_before(
             "invalid dcc_type"
         );
         let project = request.project.as_deref().context("project is required")?;
-        accept_project(project)?;
-        (dcc, project.canonicalize()?)
+        if !project.is_absolute() {
+            return Err(ProjectPathError::NotAbsolute.into());
+        }
+        (dcc, check_project_dir(project)?)
     };
     if request.action == "configure_project" {
         super::install::validate_prepared_project_target(
@@ -425,27 +426,6 @@ pub fn submit_before(
         execute(registry, operation, request).await;
     });
     Ok(accepted)
-}
-
-/// Refuse a project path no operation can use, with the category and reason
-/// the CLI reports for it.
-fn accept_project(project: &Path) -> Result<(), Refusal> {
-    let checked = if project.is_absolute() {
-        check_project_dir(project)
-    } else {
-        Err(ProjectPathError::NotAbsolute)
-    };
-    checked.map_err(|error| {
-        Refusal::new(
-            RefusalKind::InvalidInput,
-            error.reason(),
-            error.message(project),
-        )
-        .with_details(json!({
-            "category": CATEGORY_INVALID_INPUT,
-            "input": error.input(),
-        }))
-    })
 }
 
 fn update(

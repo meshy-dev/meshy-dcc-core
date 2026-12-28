@@ -247,15 +247,11 @@ async fn a_refused_project_path_is_not_admitted_and_frees_its_request_id() {
         ] {
             let error =
                 submit(&registry, request(action, &project, "same-id"), caller("a")).unwrap_err();
-            let refusal = error.downcast_ref::<Refusal>().expect("a known refusal");
-            assert_eq!(refusal.kind, RefusalKind::InvalidInput);
-            assert_eq!(refusal.reason, reason);
+            let refusal = error.downcast_ref::<ProjectPathError>().unwrap();
+            assert_eq!(refusal.reason(), reason);
             assert_eq!(
-                refusal.details,
-                Some(json!({
-                    "category": "invalid_input",
-                    "input": {"field": "project", "expected": expected},
-                }))
+                refusal.input(),
+                json!({"field":"project","expected":expected})
             );
             assert!(list_operations(&registry).unwrap().is_empty());
         }

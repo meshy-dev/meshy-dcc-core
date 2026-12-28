@@ -31,11 +31,11 @@ use crate::application::local_control;
 use crate::application::local_instance;
 use crate::domain::rest::WaitReadyRequest;
 use crate::domain::start_instance::{
-    BlockingState, CATEGORY_INVALID_INPUT, CATEGORY_OUTCOME_UNKNOWN, DCC_TYPE_ENV, Invocation,
-    LIFECYCLE_OPERATION_SCHEMA_VERSION, LaunchPlan, LaunchStage, LifecycleOperation,
-    OPERATION_ID_ENV, OPERATION_METADATA_KEYS, PROJECT_ENV, PROJECT_METADATA_KEYS,
-    ProjectPathError, START_INSTANCE_REPORT_SCHEMA_VERSION, StartInstanceRequest,
-    check_project_dir, classify_blocking_state, observe_launch_action,
+    AMBIGUOUS_INSTANCE, BlockingState, CATEGORY_OUTCOME_UNKNOWN, DCC_TYPE_ENV,
+    HOST_RESTART_REQUIRED, Invocation, LIFECYCLE_OPERATION_SCHEMA_VERSION, LaunchPlan, LaunchStage,
+    LifecycleOperation, OPERATION_ID_ENV, OPERATION_METADATA_KEYS, PROJECT_ENV,
+    PROJECT_METADATA_KEYS, ProjectPathError, START_INSTANCE_REPORT_SCHEMA_VERSION,
+    StartInstanceRequest, check_project_dir, classify_blocking_state, wait_for_instance,
 };
 
 mod host_start;
@@ -91,15 +91,24 @@ pub async fn start_instance_with_id(
 ) -> anyhow::Result<Value> {
     let mut request = request;
     let queued_at = Instant::now();
-    let _lock = if request.authorized && !request.dry_run && request.project.is_dir() {
-        Some(
-            tokio::time::timeout(
-                request.timeout,
-                project_lock(&request.registry_dir, &request.dcc_type, &request.project),
-            )
-            .await
-            .context("launch deadline elapsed before project lock")??,
+    let mut project = check_project_dir(&request.project);
+    let _lock = if request.authorized
+        && !request.dry_run
+        && let Ok(canonical) = &project
+    {
+        let lock = tokio::time::timeout(
+            request.timeout,
+            project_lock(&request.registry_dir, &request.dcc_type, canonical),
         )
+        .await
+        .context("launch deadline elapsed before project lock")??;
+        // The folder may have disappeared or the link changed while queued.
+        // Never dispatch against a different project under this lock.
+        project = match check_project_dir(&request.project) {
+            Ok(current) if current != *canonical => Err(ProjectPathError::Inaccessible),
+            checked => checked,
+        };
+        Some(lock)
     } else {
         None
     };
@@ -108,7 +117,7 @@ pub async fn start_instance_with_id(
         !request.timeout.is_zero(),
         "launch deadline elapsed before dispatch"
     );
-    run_start_instance(request, operation_id).await
+    run_start_instance(request, operation_id, project).await
 }
 
 pub async fn project_lock(
@@ -148,6 +157,7 @@ pub async fn project_lock(
 async fn run_start_instance(
     request: StartInstanceRequest,
     operation_id: String,
+    project: Result<PathBuf, ProjectPathError>,
 ) -> anyhow::Result<Value> {
     let started = Instant::now();
     let dcc_type = request.dcc_type.trim().to_ascii_lowercase();
@@ -167,8 +177,8 @@ async fn run_start_instance(
     };
 
     // ── Stage: project binding ──────────────────────────────────────────────
-    let project = match canonical_dir(&request.project) {
-        Ok(project) => project,
+    let project = match project {
+        Ok(project) => readable_path(&project),
         Err(error) => return Ok(report.rejected_project(error)),
     };
     let report = report.with_project(&project);
@@ -312,7 +322,9 @@ async fn run_start_instance(
                 }),
             );
             value["converged_on_operation_id"] = Value::String(pending.operation_id);
-            report.mark_outcome_unknown(&mut value, None);
+            mark_outcome_unknown(&mut value);
+            value["next_action"] =
+                BlockingState::Timeout.next_action(&dcc_type, None, None, &request.invocation);
             return Ok(value);
         }
         Reuse::Instance {
@@ -415,7 +427,7 @@ async fn run_start_instance(
                 value["pid"] = Value::from(pid);
                 value["launched"] = Value::Bool(true);
                 value["owned"] = Value::Bool(true);
-                report.mark_outcome_unknown(&mut value, None);
+                mark_outcome_unknown(&mut value);
                 return Ok(value);
             };
             (entry, false, registration.attempts, None, true)
@@ -493,11 +505,13 @@ async fn run_start_instance(
     );
     if blocking == BlockingState::Timeout {
         value["message"] = Value::String(format!(
-            "{dcc_type} instance {} is running but was not ready within {:?}",
+            "{dcc_type} instance {} registered but was not ready within {:?}",
             local_instance::instance_short(&entry),
             request.timeout
         ));
-        report.mark_outcome_unknown(&mut value, Some(&entry.instance_id.to_string()));
+        mark_outcome_unknown(&mut value);
+        value["next_action"] =
+            wait_for_instance(&dcc_type, &entry.instance_id.to_string(), &request.required);
     }
     if let Some(converged) = converged {
         value["converged_on_operation_id"] = converged.map(Value::String).unwrap_or(Value::Null);
@@ -974,6 +988,12 @@ fn display_of_the_session(
 
 // ── Report assembly ────────────────────────────────────────────────────────
 
+fn mark_outcome_unknown(value: &mut Value) {
+    value["category"] = Value::from(CATEGORY_OUTCOME_UNKNOWN);
+    value["reason"] = Value::from(CATEGORY_OUTCOME_UNKNOWN);
+    value["retryable"] = Value::Bool(false);
+}
+
 struct ReportContext<'a> {
     dcc_type: &'a str,
     requested_project: &'a Path,
@@ -1015,6 +1035,22 @@ impl<'a> ReportContext<'a> {
         })
     }
 
+    fn set_blocking_state(&self, value: &mut Value, blocking: BlockingState) {
+        value["blocking_state"] = Value::from(blocking.as_str());
+        value["retryable"] = Value::Bool(blocking.retryable());
+        match blocking {
+            BlockingState::AmbiguousReuse => value["reason"] = Value::from(AMBIGUOUS_INSTANCE),
+            BlockingState::RestartRequired => value["reason"] = Value::from(HOST_RESTART_REQUIRED),
+            _ => {}
+        }
+        value["next_action"] = blocking.next_action(
+            self.dcc_type,
+            Some(self.project()),
+            (value["owned"] == true).then_some(self.operation_id),
+            self.invocation,
+        );
+    }
+
     fn failure(
         &self,
         stage: LaunchStage,
@@ -1030,8 +1066,6 @@ impl<'a> ReportContext<'a> {
         value["owned"] = Value::Bool(false);
         value["stage"] = Value::String(stage.as_str().to_string());
         value["timeout_stage"] = Value::String(stage.as_str().to_string());
-        value["blocking_state"] = Value::String(blocking.as_str().to_string());
-        value["retryable"] = Value::Bool(blocking.retryable());
         value["message"] = Value::String(message);
         value["instance"] = Value::Null;
         value["instance_id"] = Value::Null;
@@ -1040,12 +1074,7 @@ impl<'a> ReportContext<'a> {
         value["dispatch_state"] = Value::Null;
         value["converged_on_operation_id"] = Value::Null;
         value["diagnostics"] = diagnostics;
-        value["next_action"] = blocking.next_action(
-            self.dcc_type,
-            Some(self.project()),
-            Some(self.operation_id),
-            self.invocation,
-        );
+        self.set_blocking_state(&mut value, blocking);
         value
     }
 
@@ -1055,22 +1084,11 @@ impl<'a> ReportContext<'a> {
         let mut value = self.failure(
             LaunchStage::ProjectBinding,
             BlockingState::ProjectNotFound,
-            error.message(self.requested_project),
+            error.to_string(),
             json!({}),
         );
-        value["category"] = Value::from(CATEGORY_INVALID_INPUT);
-        value["reason"] = Value::from(error.reason());
-        value["input"] = error.input();
+        error.write_details(&mut value);
         value
-    }
-
-    /// The host runs, or may: another start could open a second one, so the
-    /// report is not retryable and its next action only observes.
-    fn mark_outcome_unknown(&self, value: &mut Value, instance_id: Option<&str>) {
-        value["category"] = Value::from(CATEGORY_OUTCOME_UNKNOWN);
-        value["reason"] = Value::from(CATEGORY_OUTCOME_UNKNOWN);
-        value["retryable"] = Value::Bool(false);
-        value["next_action"] = observe_launch_action(self.dcc_type, instance_id, self.invocation);
     }
 
     fn dry_run(&self, plan: &LaunchPlan) -> Value {
@@ -1192,26 +1210,12 @@ impl<'a> ReportContext<'a> {
             value["stage"] = Value::String(stage.as_str().to_string());
             value["timeout_stage"] = Value::String(stage.as_str().to_string());
         }
-        value["blocking_state"] = Value::String(blocking.as_str().to_string());
-        value["retryable"] = Value::Bool(blocking.retryable());
-        value["next_action"] = blocking.next_action(
-            self.dcc_type,
-            Some(self.project()),
-            Some(self.operation_id),
-            self.invocation,
-        );
+        self.set_blocking_state(&mut value, blocking);
         value
     }
 }
 
 // ── Shared path / metadata helpers ─────────────────────────────────────────
-
-fn canonical_dir(path: &Path) -> Result<PathBuf, ProjectPathError> {
-    check_project_dir(path)?;
-    std::fs::canonicalize(path)
-        .map(|canonical| readable_path(&canonical))
-        .map_err(|_| ProjectPathError::Inaccessible)
-}
 
 /// `std::fs::canonicalize` returns `\\?\`-prefixed paths on Windows. Reports
 /// and suggested commands are operator-facing, so drop the prefix: the path

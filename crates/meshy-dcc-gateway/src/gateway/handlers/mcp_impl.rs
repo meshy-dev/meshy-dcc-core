@@ -777,10 +777,20 @@ async fn handle_tools_call(
         ctx.dcc_type = Some(dcc_type.to_string());
     }
 
-    // Run before-middlewares; abort the call if any rejects.
-    if !gs.middleware_chain.is_empty()
-        && let Err(e) = gs.middleware_chain.run_before(&mut ctx).await
+    // Keep the middleware-approved path for dispatch only. Audit and traffic
+    // capture use the redacted copy even when policy rejects the request.
+    let before = gs.middleware_chain.run_before(&mut ctx).await;
+    let effective_args = if gs.middleware_chain.is_empty() {
+        args
+    } else {
+        ctx.args.clone()
+    };
+    if tool == "lifecycle"
+        && let Some(project) = ctx.args.get_mut("project")
     {
+        *project = json!(crate::gateway::admin::trace::SENSITIVE_INPUT_PLACEHOLDER);
+    }
+    if let Err(e) = before {
         let mut pending = gs.pending_calls.write().await;
         pending.remove(id_str);
         let msg = e.to_string();
@@ -822,12 +832,6 @@ async fn handle_tools_call(
         ctx.input_payload = Some(TracePayload::from_input_value(&ctx.args, MAX_INPUT_BYTES));
     }
 
-    // Use potentially-redacted args from context.
-    let effective_args = if gs.middleware_chain.is_empty() {
-        args
-    } else {
-        ctx.args.clone()
-    };
     emit_mcp_traffic_frame(
         gs,
         &ctx,
@@ -843,7 +847,7 @@ async fn handle_tools_call(
             "method": "tools/call",
             "params": {
                 "name": tool,
-                "arguments": effective_args.clone(),
+                "arguments": ctx.args,
                 "_meta": meta.clone(),
             },
             }),

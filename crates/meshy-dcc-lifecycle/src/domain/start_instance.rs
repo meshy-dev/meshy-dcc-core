@@ -173,11 +173,7 @@ impl BlockingState {
     pub fn retryable(self) -> bool {
         matches!(
             self,
-            Self::Timeout
-                | Self::AdapterBootstrap
-                | Self::ProjectLock
-                | Self::ModalDialog
-                | Self::LaunchFailed
+            Self::AdapterBootstrap | Self::ProjectLock | Self::ModalDialog | Self::LaunchFailed
         )
     }
 
@@ -192,46 +188,19 @@ impl BlockingState {
         operation_id: Option<&str>,
         invocation: &Invocation,
     ) -> Value {
-        let command = |args: &[&str]| -> Vec<String> {
-            let mut command = ["meshy-dcc", "--non-interactive", "--output", "json"]
-                .map(str::to_string)
-                .to_vec();
-            command.extend(args.iter().map(|arg| (*arg).to_string()));
-            command
-        };
-        let project_args = |replace: &[&str]| -> Vec<String> {
+        let project_args = || -> Vec<String> {
             let mut args = command(&["start-instance", "--dcc-type", dcc_type]);
-            if let Some(project) = project {
+            if self == Self::ProjectNotFound {
+                args.extend(["--project".into(), "<absolute-project-path>".into()]);
+            } else if let Some(project) = project {
                 args.push("--project".to_string());
                 args.push(project.display().to_string());
             }
-            args.extend(invocation.start_flags_without(replace));
-            args.extend(replace.iter().map(|flag| (*flag).to_string()));
+            args.extend_from_slice(&invocation.start);
             args.push("--yes".to_string());
-            args
-        };
-        let stop_command = |operation: Option<&str>| -> Vec<String> {
-            let mut args = command(&["stop-instance"]);
-            if let Some(operation) = operation {
-                args.push("--operation-id".to_string());
-                args.push(operation.to_string());
-            }
             args
         };
         let install_command = || command(&["install", "--dcc-type", dcc_type]);
-        let fix_project_command = || {
-            let mut args = command(&[
-                "start-instance",
-                "--dcc-type",
-                dcc_type,
-                "--project",
-                "<absolute-project-path>",
-            ]);
-            args.extend(invocation.start_flags_without(&[]));
-            args.push("--yes".to_string());
-            args
-        };
-
         match self {
             Self::None => json!({
                 "id": "call_instance",
@@ -241,27 +210,30 @@ impl BlockingState {
             }),
             Self::RestartRequired => json!({
                 "id": "restart_host",
-                "summary": "The host must be restarted before the adapter can serve calls. Stop the owned instance, then start it again.",
+                "summary": "Ask the user to save their work and restart the app to load its connector.",
                 "requires_consent": true,
-                "command": stop_command(operation_id),
+                "command": operation_id.map_or_else(
+                    || command(&["list"]),
+                    |id| command(&["stop-instance", "--operation-id", id]),
+                ),
             }),
             Self::ProjectLock => json!({
                 "id": "release_project_lock",
                 "summary": "Another host process holds this project. Close it or pick a different project, then retry.",
                 "requires_consent": true,
-                "command": project_args(&[]),
+                "command": project_args(),
             }),
             Self::License => json!({
                 "id": "resolve_license",
                 "summary": "The host reported a license problem. Resolve it in the host UI, then retry the same operation.",
                 "requires_consent": true,
-                "command": project_args(&[]),
+                "command": project_args(),
             }),
             Self::ModalDialog => json!({
                 "id": "dismiss_modal_dialog",
                 "summary": "A modal dialog is blocking the host. Dismiss it in the host UI, then retry the same operation.",
                 "requires_consent": true,
-                "command": project_args(&[]),
+                "command": project_args(),
             }),
             Self::AdapterBootstrap => json!({
                 "id": "inspect_adapter_bootstrap",
@@ -279,7 +251,7 @@ impl BlockingState {
                 "id": "pin_matching_version",
                 "summary": "The recorded version does not match the requested version. Start without --version, or install the requested version.",
                 "requires_consent": true,
-                "command": project_args(&[]),
+                "command": project_args(),
             }),
             Self::AmbiguousReuse => json!({
                 "id": "select_exact_instance",
@@ -297,19 +269,19 @@ impl BlockingState {
                 "id": "authorize_launch",
                 "summary": "Launching a GUI host needs explicit operator authorization. Re-run with --yes (or interactively confirm).",
                 "requires_consent": true,
-                "command": project_args(&[]),
+                "command": project_args(),
             }),
             Self::Timeout => json!({
-                "id": "retry_with_longer_timeout",
-                "summary": "The operation timed out before terminal readiness. Retry with a larger --timeout-secs, or inspect the instance diagnostics.",
-                "requires_consent": true,
-                "command": project_args(&["--wait-ready", "--timeout-secs", "300"]),
+                "id": "check_running_host",
+                "summary": "List instances and check the app. Wait for it to finish starting or closing before considering another launch.",
+                "requires_consent": false,
+                "command": command(&["list"]),
             }),
             Self::Cancelled => json!({
                 "id": "operator_cancelled",
                 "summary": "The operator cancelled the launch. Re-run when the host may be started.",
                 "requires_consent": true,
-                "command": project_args(&[]),
+                "command": project_args(),
             }),
             Self::InvalidLaunchPlan => json!({
                 "id": "repair_launch_plan",
@@ -319,9 +291,9 @@ impl BlockingState {
             }),
             Self::ProjectNotFound => json!({
                 "id": "fix_project_path",
-                "summary": "The project path does not exist or is not a directory. Pass the exact absolute project root.",
+                "summary": "Choose the absolute path of an accessible project folder.",
                 "requires_consent": true,
-                "command": fix_project_command(),
+                "command": project_args(),
             }),
             Self::ProjectMarkerMissing => json!({
                 "id": "verify_project_binding",
@@ -333,35 +305,63 @@ impl BlockingState {
                 "id": "inspect_launch_failure",
                 "summary": "Spawning the recorded executable failed. Inspect the executable path and OS error, then retry.",
                 "requires_consent": true,
-                "command": project_args(&[]),
+                "command": project_args(),
             }),
         }
     }
 }
 
-/// `category` of a request refused for its input: nothing was started, and the
-/// same request is refused again until the named input changes.
+fn command(args: &[&str]) -> Vec<String> {
+    let mut command = ["meshy-dcc", "--non-interactive", "--output", "json"]
+        .map(str::to_string)
+        .to_vec();
+    command.extend(args.iter().map(|arg| (*arg).to_string()));
+    command
+}
+
+/// After registration, wait for the same instance and the same readiness bits.
+pub(crate) fn wait_for_instance(dcc: &str, instance: &str, required: &[String]) -> Value {
+    let mut args = command(&["wait-ready", "--dcc-type", dcc, "--instance-id", instance]);
+    if !required.is_empty() {
+        args.extend(["--require".into(), required.join(",")]);
+    }
+    args.extend(["--timeout-secs".into(), "300".into()]);
+    json!({
+        "id": "wait_for_instance",
+        "summary": "Wait for this instance to become ready. Check the app for an open dialog.",
+        "requires_consent": false,
+        "command": args,
+    })
+}
+
+/// Shared reasons for project launches and imports into a running host.
+pub const HOST_RESTART_REQUIRED: &str = "host_restart_required";
+pub const AMBIGUOUS_INSTANCE: &str = "ambiguous_instance";
 pub const CATEGORY_INVALID_INPUT: &str = "invalid_input";
-/// `category` (and `reason`) of a start whose host was launched, or found
-/// running, but was not seen ready in time: it may still be starting.
 pub const CATEGORY_OUTCOME_UNKNOWN: &str = "outcome_unknown";
 
-/// Why a project path was refused before anything was started. Every entry
-/// point reports the same [`Self::reason`] and [`Self::input`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Path-free so the MCP error can safely appear in a trace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ProjectPathError {
-    /// Nothing exists at the path.
+    #[error(
+        "The project path does not exist. Choose an existing project folder. Nothing was started."
+    )]
     NotFound,
-    /// The path is a file; the project folder is needed.
+    #[error(
+        "The project path is not a directory. Choose the project folder containing the scene. Nothing was started."
+    )]
     NotDirectory,
-    /// The path is relative where an absolute one is required.
+    #[error(
+        "The project path is relative. Use the absolute path of the project folder. Nothing was started."
+    )]
     NotAbsolute,
-    /// The path could not be inspected, for example for lack of permission.
+    #[error(
+        "Cannot access the project folder. Check permissions and symbolic links. Nothing was started."
+    )]
     Inaccessible,
 }
 
 impl ProjectPathError {
-    /// Stable snake_case reason.
     #[must_use]
     pub fn reason(self) -> &'static str {
         match self {
@@ -372,7 +372,13 @@ impl ProjectPathError {
         }
     }
 
-    /// Which input to change and what it has to be.
+    /// Only these fields may be copied into the public MCP and CLI reports.
+    pub fn write_details(self, report: &mut Value) {
+        report["category"] = Value::from(CATEGORY_INVALID_INPUT);
+        report["reason"] = Value::from(self.reason());
+        report["input"] = self.input();
+    }
+
     #[must_use]
     pub fn input(self) -> Value {
         let expected = match self {
@@ -381,79 +387,24 @@ impl ProjectPathError {
         };
         json!({ "field": "project", "expected": expected })
     }
+}
 
-    #[must_use]
-    pub fn message(self, project: &Path) -> String {
-        let path = project.display();
-        match self {
-            Self::NotFound => format!(
-                "project path does not exist: {path}. Pass an existing project folder, or create the project first; nothing was started"
-            ),
-            Self::NotDirectory => format!(
-                "project path is a file, not a folder: {path}. Pass the project folder, for example the folder that holds the file; nothing was started"
-            ),
-            Self::NotAbsolute => format!(
-                "project path is not absolute: {path}. Pass the absolute path of an existing project folder; nothing was started"
-            ),
-            Self::Inaccessible => format!(
-                "project path cannot be read: {path}. Check its permissions or pass another project folder; nothing was started"
-            ),
+impl From<std::io::Error> for ProjectPathError {
+    fn from(error: std::io::Error) -> Self {
+        match error.kind() {
+            std::io::ErrorKind::NotFound => Self::NotFound,
+            std::io::ErrorKind::NotADirectory => Self::NotDirectory,
+            _ => Self::Inaccessible,
         }
     }
 }
 
-/// Check that `project` is an existing directory, without changing anything.
-pub fn check_project_dir(project: &Path) -> Result<(), ProjectPathError> {
-    match std::fs::metadata(project) {
-        Ok(metadata) if metadata.is_dir() => Ok(()),
-        Ok(_) => Err(ProjectPathError::NotDirectory),
-        Err(error) => Err(match error.kind() {
-            std::io::ErrorKind::PermissionDenied => ProjectPathError::Inaccessible,
-            _ => ProjectPathError::NotFound,
-        }),
+/// Resolve the same path for gateway preflight, project locking and MCP admission.
+pub fn check_project_dir(project: &Path) -> Result<PathBuf, ProjectPathError> {
+    if !project.metadata()?.is_dir() {
+        return Err(ProjectPathError::NotDirectory);
     }
-}
-
-/// Next action after a launch whose outcome is unknown. It only observes:
-/// starting again could open a second copy of an app that is still loading.
-#[must_use]
-pub fn observe_launch_action(
-    dcc_type: &str,
-    instance_id: Option<&str>,
-    invocation: &Invocation,
-) -> Value {
-    let mut command = ["meshy-dcc", "--non-interactive", "--output", "json"]
-        .map(str::to_string)
-        .to_vec();
-    let Some(instance_id) = instance_id else {
-        command.push("list".to_string());
-        return json!({
-            "id": "check_running_host",
-            "summary": "The app was started and may still be loading. List the instances again and use the one for this project once it appears. Start it again only after the user confirms that the app is closed.",
-            "requires_consent": false,
-            "command": command,
-        });
-    };
-    command.extend(
-        [
-            "wait-ready",
-            "--dcc-type",
-            dcc_type,
-            "--instance-id",
-            instance_id,
-        ]
-        .map(str::to_string),
-    );
-    if let Some(at) = invocation.start.iter().position(|flag| flag == "--require") {
-        command.extend(invocation.start.iter().skip(at).take(2).cloned());
-    }
-    command.extend(["--timeout-secs", "300"].map(str::to_string));
-    json!({
-        "id": "wait_for_instance",
-        "summary": "The app is running but was not ready in time. Keep waiting for this instance, or ask the user to look at the app, for example for an open dialog. Do not start it again.",
-        "requires_consent": false,
-        "command": command,
-    })
+    Ok(project.canonicalize()?)
 }
 
 /// How start-instance was invoked, so a retry in `next_action.command`
@@ -463,30 +414,6 @@ pub struct Invocation {
     /// start-instance flags other than `--dcc-type`, `--project` and `--yes`,
     /// for example `--launch-plan <path>` or `--wait-ready`.
     pub start: Vec<String>,
-}
-
-impl Invocation {
-    /// The start-instance flags, minus any flag (with its value) that
-    /// `replace` sets again.
-    fn start_flags_without(&self, replace: &[&str]) -> Vec<String> {
-        let mut flags = Vec::new();
-        let mut skip_value = false;
-        for (index, flag) in self.start.iter().enumerate() {
-            if skip_value {
-                skip_value = false;
-                continue;
-            }
-            if replace.contains(&flag.as_str()) {
-                skip_value = self
-                    .start
-                    .get(index + 1)
-                    .is_some_and(|next| !next.starts_with("--"));
-                continue;
-            }
-            flags.push(flag.clone());
-        }
-        flags
-    }
 }
 
 /// Where a launch plan came from. Most specific source wins.
@@ -1223,9 +1150,9 @@ mod tests {
         };
 
         assert_eq!(
-            command(BlockingState::Timeout).join(" "),
+            command(BlockingState::ProjectLock).join(" "),
             "meshy-dcc --non-interactive --output json start-instance --dcc-type unity --project /work/MyProject \
-             --launch-plan /work/plan.json --wait-ready --timeout-secs 300 --yes"
+             --launch-plan /work/plan.json --timeout-secs 60 --wait-ready --yes"
         );
         assert_eq!(
             command(BlockingState::RestartRequired).join(" "),
@@ -1235,7 +1162,7 @@ mod tests {
 
     #[test]
     fn retryable_states_exclude_terminal_operator_decisions() {
-        assert!(BlockingState::Timeout.retryable());
+        assert!(!BlockingState::Timeout.retryable());
         assert!(BlockingState::ProjectLock.retryable());
         assert!(!BlockingState::License.retryable());
         assert!(!BlockingState::MissingExecutable.retryable());

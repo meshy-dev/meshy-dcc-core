@@ -383,6 +383,26 @@ async fn a_project_symlink_loop_is_inaccessible_not_missing() {
 }
 
 #[tokio::test]
+async fn a_project_removed_while_queued_is_refused_before_plan_resolution() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = dir.path().join("registry");
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let lock = project_lock(&registry, "unity", &project).await.unwrap();
+    let mut start = Box::pin(start_instance(request(&project, &registry, 3_000)));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut start)
+            .await
+            .is_err()
+    );
+    std::fs::remove_dir(&project).unwrap();
+    drop(lock);
+    let result = start.await.unwrap();
+    assert_eq!(result["reason"], "project_not_found");
+    assert_eq!(result["launched"], false);
+}
+
+#[tokio::test]
 async fn a_refused_project_path_names_its_cause_and_starts_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("scene.blend");
@@ -392,7 +412,8 @@ async fn a_refused_project_path_names_its_cause_and_starts_nothing() {
     for (project, reason) in [
         (dir.path().join("Missing"), "project_not_found"),
         (file.clone(), "project_not_directory"),
-        (file.join("inside"), "project_not_found"),
+        #[cfg(unix)]
+        (file.join("inside"), "project_not_directory"),
     ] {
         for dry_run in [false, true] {
             let mut request = request(&project, &registry, 200);
@@ -1472,6 +1493,12 @@ async fn restart_required_has_the_same_reason_as_an_import() {
         .unwrap();
     assert_eq!(value["blocking_state"], "restart_required");
     assert_eq!(value["reason"], "host_restart_required");
+    assert_eq!(value["owned"], false);
+    assert!(
+        !value["next_action"]["command"]
+            .to_string()
+            .contains("stop-instance")
+    );
     assert_eq!(value["retryable"], false);
 }
 

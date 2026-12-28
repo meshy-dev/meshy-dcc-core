@@ -108,10 +108,10 @@ project evidence. A completed stop means its callback returned; inspect the
 instance/process again to establish exit. Host readback still establishes
 scene changes. Configuration success is not registration or readiness.
 
-A project path that is missing, relative or not a folder is refused before
+An inaccessible, missing, relative or non-directory project path is refused before
 admission, for `start` and `configure_project` alike. The answer is an error with
 `not_admitted: true`, `category: "invalid_input"`, a `reason` and the `input` to
-change. Nothing was started or recorded, so the corrected request may use the
+change. No operation was created, so the corrected request may use the
 same `request_id`. A `failed` start whose `result.category` is `outcome_unknown`
 did start or find the app: follow `result.next_action` and do not start again
 under a new `request_id`. Both match the CLI; see
@@ -124,7 +124,7 @@ same verified prepared/published launch target. Other choices require the
 adapter's native project/launch configuration or preparation of a supported
 target; start then consumes the resulting launch plan.
 
-Keep one `request_id` for one mutation and repeat it only with identical
+After admission, keep one `request_id` for one mutation and repeat it only with identical
 arguments to reconcile a lost response. Core returns the original operation
 without dispatching again; changed arguments are refused. The original caller
 is derived from canonical protocol context, never from tool arguments. Provide

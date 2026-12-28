@@ -33,7 +33,10 @@ fn start(root: &Path, project: &Path, plan: &Path, gateway: bool) -> Outcome {
         .env("USERPROFILE", root)
         .env("CFFIXED_USER_HOME", root)
         .env("MESHY_DCC_DATA_DIR", root.join("data"))
-        .env("MESHY_DCC_GATEWAY_PROFILES_FILE", root.join("profiles.json"))
+        .env(
+            "MESHY_DCC_GATEWAY_PROFILES_FILE",
+            root.join("profiles.json"),
+        )
         .env("MESHY_DCC_DISABLE_UPDATE_CHECK", "1")
         .env("MESHY_DCC_TELEMETRY", "0")
         .env("MESHY_DCC_REGISTRY_DIR", root.join("registry"))
@@ -86,12 +89,15 @@ fn a_refused_project_path_is_invalid_input_and_starts_nothing() {
     let file = root.path().join("scene.blend");
     std::fs::write(&file, b"scene").unwrap();
 
+    #[cfg(unix)]
     let link = root.path().join("loop");
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&link, &link).unwrap();
     for (project, reason) in [
         (root.path().join("missing"), "project_not_found"),
         (file, "project_not_directory"),
-        (root.path().join("loop"), "project_inaccessible"),
+        #[cfg(unix)]
+        (link, "project_inaccessible"),
     ] {
         let outcome = start(root.path(), &project, &plan, true);
         let error = outcome.error();
@@ -107,8 +113,8 @@ fn a_refused_project_path_is_invalid_input_and_starts_nothing() {
             json!({"field": "project", "expected": "existing_directory"})
         );
         assert_eq!(error["details"]["launched"], false);
-        let details = error["details"].to_string();
-        assert!(!details.contains(project.to_str().unwrap()));
+        assert!(error["details"].get("operation_id").is_none());
+        assert!(!error.to_string().contains(&json!(project).to_string()));
         // The report on stdout keeps its earlier fields and names the same cause.
         assert_eq!(outcome.report["blocking_state"], "project_not_found");
         assert_eq!(outcome.report["next_action"]["id"], "fix_project_path");
@@ -123,6 +129,7 @@ fn a_refused_project_path_is_invalid_input_and_starts_nothing() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_launch_that_times_out_is_unknown_and_never_suggests_another_start() {
     let root = tempfile::tempdir().unwrap();
