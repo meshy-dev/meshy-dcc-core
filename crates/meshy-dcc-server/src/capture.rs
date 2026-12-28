@@ -580,7 +580,7 @@ fn is_lifecycle_call(request: &Value) -> bool {
 // A changed text reply must not disappear behind the structured copy.
 fn matching_lifecycle_content(response: &Value) -> Option<&Value> {
     let data = response.pointer("/result/structuredContent")?;
-    let text = response.pointer("/result/content/0/text")?.as_str()?;
+    let text = response["result"]["content"].as_array()?.first()?["text"].as_str()?;
     let serialized = data.to_string();
     (text == serialized).then_some(data)
 }
@@ -754,6 +754,20 @@ mod tests {
             &request,
             &saved,
             reply("/private/project", "failed")
+        ));
+        let malformed = |mut response: Value| {
+            response["result"]["content"] = json!({"0":response["result"]["content"][0]});
+            response
+        };
+        assert!(!replay_outputs_equal(
+            &request,
+            &saved,
+            malformed(live.clone())
+        ));
+        assert!(!replay_outputs_equal(
+            &request,
+            &malformed(saved.clone()),
+            live.clone()
         ));
         saved["result"]["content"][0]["text"] = json!("inconsistent");
         assert!(!replay_outputs_equal(&request, &saved, live));
