@@ -346,7 +346,8 @@ async fn replay(args: ReplayArgs) -> anyhow::Result<ReplaySummary> {
 
         let ok = match args.assert {
             ReplayAssert::Equal => {
-                status == expected.http_status.unwrap_or(200) && actual_body == expected.body
+                status == expected.http_status.unwrap_or(200)
+                    && replay_outputs_equal(&body, &expected.body, actual_body)
             }
             ReplayAssert::Compatible => {
                 status == expected.http_status.unwrap_or(200)
@@ -560,6 +561,10 @@ fn value_key(value: &Value) -> String {
     }
 }
 
+fn replay_outputs_equal(_request: &Value, expected: &Value, actual: Value) -> bool {
+    actual == *expected
+}
+
 fn jsonrpc_shape(value: &Value) -> &'static str {
     if value.get("error").is_some() {
         "error"
@@ -640,6 +645,29 @@ mod tests {
                 "body": {"encoding": "json", "data": body, "size_bytes": 2, "redacted_paths": []}
             }),
         )
+    }
+
+    #[test]
+    fn replay_compares_only_lifecycle_outputs_in_their_recorded_form() {
+        let request = json!({"method":"tools/call","params":{
+            "name":"lifecycle","arguments":{"action":"software"}
+        }});
+        let reply = |path: &str, homepage: &str, version: &str| {
+            let item = json!({"executable":path,"homepage":homepage,"version":version});
+            json!({"result":{"structuredContent":item,
+                "content":[{"type":"text","text":item.to_string()}],"isError":false}})
+        };
+        let hidden = "[REDACTED_SENSITIVE_INPUT]";
+        let saved = reply(hidden, hidden, "1");
+        let live = reply("/opt/fixture", "https://example.com", "1");
+        assert!(replay_outputs_equal(&request, &saved, live.clone()));
+        assert!(replay_outputs_equal(&request, &live, live.clone()));
+        assert!(!replay_outputs_equal(&json!({}), &saved, live.clone()));
+        let changed = reply("/opt/fixture", "https://example.com", "2");
+        assert!(!replay_outputs_equal(&request, &saved, changed));
+        let mut inconsistent = live;
+        inconsistent["result"]["content"][0]["text"] = json!("unrelated result");
+        assert!(!replay_outputs_equal(&request, &saved, inconsistent));
     }
 
     #[tokio::test]
