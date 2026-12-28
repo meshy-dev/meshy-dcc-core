@@ -477,7 +477,9 @@ async fn targets_list_every_instance_with_its_declared_import_support() {
         )),
         OLD,
     );
-    let old = register(&gs, "maya", 41002, None, OLD);
+    let legacy = ServiceEntry::new("maya", "127.0.0.1", 41002).with_adapter_version("0.1.4");
+    let old = legacy.instance_id.to_string();
+    gs.registry.register(legacy).unwrap();
     let unsupported = register(&gs, "openscad", 41003, Some(json!(false)), OLD);
     let newer = register(
         &gs,
@@ -702,7 +704,7 @@ async fn an_indexed_import_tool_respects_instance_leases() {
 }
 
 #[tokio::test]
-async fn a_starting_instance_that_never_declares_needs_an_upgrade() {
+async fn a_modern_instance_that_never_declares_can_retry_without_upgrading() {
     let dir = tempfile::tempdir().unwrap();
     let staging = tempfile::tempdir().unwrap();
     let gs = gateway_state(dir.path());
@@ -726,14 +728,11 @@ async fn a_starting_instance_that_never_declares_needs_an_upgrade() {
     assert_eq!(status, 202, "{accepted}");
     let job = settle(&app, accepted["job_id"].as_str().unwrap()).await;
     assert_eq!(job["status"], "error", "{job}");
-    assert_eq!(job["code"], "adapter_upgrade_required", "{job}");
+    assert_eq!(job["code"], "launch_timeout", "{job}");
     assert_eq!(job["stage"], "launching_host", "{job}");
     assert_eq!(job["instance_id"], id, "{job}");
-    assert_eq!(job["retryable"], false);
-    assert_eq!(
-        job["command"],
-        "meshy-dcc install --dcc-type maya --execute"
-    );
+    assert_eq!(job["retryable"], true);
+    assert_eq!(job["command"], Value::Null);
     assert!(adapter.import_calls().is_empty());
     assert_eq!(cdn.downloads.load(Ordering::SeqCst), 0);
 }
@@ -1043,7 +1042,9 @@ async fn an_instance_that_cannot_import_is_refused_with_its_reason() {
     let staging = tempfile::tempdir().unwrap();
     let gs = gateway_state(dir.path());
     let cdn = cdn().await;
-    register(&gs, "maya", 41021, None, OLD);
+    gs.registry
+        .register(ServiceEntry::new("maya", "127.0.0.1", 41021).with_adapter_version("0.1.4"))
+        .unwrap();
     register(&gs, "openscad", 41022, Some(json!(false)), OLD);
     register(
         &gs,

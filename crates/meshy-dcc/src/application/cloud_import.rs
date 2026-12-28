@@ -2076,6 +2076,9 @@ mod tests {
             .route(
                 "/admin/api/imports/import",
                 post(|Json(body): Json<Value>| async move {
+                    if body["format"] == "fbx" {
+                        return (StatusCode::ACCEPTED, Json(json!({"job_id": "starting"})));
+                    }
                     if body["format"] == "obj" {
                         return (
                             StatusCode::UNPROCESSABLE_ENTITY,
@@ -2091,6 +2094,13 @@ mod tests {
                         Json(json!({"job_id": "job-1", "request_id": "r", "status": "running", "stage": "launching_host"})),
                     )
                 }),
+            )
+            .route(
+                "/admin/api/imports/jobs/starting",
+                get(|| async { Json(json!({
+                    "status": "error", "code": "launch_timeout", "retryable": true,
+                    "message": "Blender is still starting"
+                })) }),
             )
             .route(
                 "/admin/api/imports/jobs/job-1",
@@ -2128,6 +2138,14 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("(unsupported_format)"), "{text}");
         assert!(text.contains("supported formats: glb, fbx"), "{text}");
+
+        let error = submit_and_poll_gateway_import(&format!("http://{addr}"), request("fbx"))
+            .await
+            .unwrap_err()
+            .downcast::<Refusal>()
+            .unwrap();
+        assert_eq!(error.kind, RefusalKind::Unavailable);
+        assert_eq!(error.reason, "launch_timeout");
 
         let error = submit_and_poll_gateway_import(&format!("http://{addr}"), request("glb"))
             .await
@@ -2408,17 +2426,27 @@ mod tests {
             error.downcast_ref::<Refusal>().unwrap().reason
         };
         // Running for a while, or a gateway that does not say since when.
-        for row in [json!({"registered_at": registered(11)}), json!({})] {
+        for row in [
+            json!({"adapter_version": "0.1.4", "registered_at": registered(0)}),
+            json!({"registered_at": registered(11)}),
+            json!({}),
+        ] {
             let (outcome, listings) = import_glb(move |_| row.clone(), Value::Null).await;
             assert_eq!(refused(outcome), "adapter_upgrade_required");
             assert_eq!(listings, 1);
         }
-        // One that never declares is refused once its time is over.
+    }
+
+    #[tokio::test]
+    async fn a_modern_connector_missing_its_declaration_can_be_retried() {
         let started = std::time::Instant::now();
         let at = registered(8);
-        let row = move |_| json!({"registered_at": at});
+        let row = move |_| json!({"registered_at": at, "adapter_version": "0.1.5"});
         let (outcome, listings) = import_glb(row, Value::Null).await;
-        assert_eq!(refused(outcome), "adapter_upgrade_required");
+        let error = outcome.unwrap_err().downcast::<Refusal>().unwrap();
+        assert_eq!(error.kind, RefusalKind::Unavailable);
+        assert_eq!(error.reason, "launch_timeout");
+        assert!(error.message.contains("still starting"));
         assert!(listings > 1);
         assert!(started.elapsed() < Duration::from_secs(5));
     }

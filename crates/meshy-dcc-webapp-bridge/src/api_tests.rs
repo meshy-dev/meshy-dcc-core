@@ -771,9 +771,8 @@ async fn a_job_carries_the_contracts_fields() {
 }
 
 /// An instance moments after it registered is taken; the job waits for its
-/// declaration. One that never declares needs a connector upgrade, which
-/// sends the website to its older plugin with the command; one that closes
-/// while the job waits ends the job as offline.
+/// declaration. A slow connector must not trigger the older plugin. A
+/// connector that closes while the job waits ends the job as offline.
 #[tokio::test]
 async fn an_instance_that_just_registered_is_waited_for() {
     let site = Site::start().await;
@@ -782,7 +781,7 @@ async fn an_instance_that_just_registered_is_waited_for() {
     // Its grace ends in about a second.
     site.gs
         .registry
-        .register(live("c4d", late, Duration::from_secs(9), None))
+        .register(live("3dsmax", late, Duration::from_secs(9), None).with_adapter_version("0.1.7"))
         .unwrap();
     site.gs
         .registry
@@ -794,14 +793,14 @@ async fn an_instance_that_just_registered_is_waited_for() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|dcc| dcc["dcc_type"] == "c4d")
+        .find(|dcc| dcc["dcc_type"] == "3dsmax")
         .unwrap();
     assert_eq!(entry["action"], "import", "{entry}");
     assert_eq!(entry["instances"][0]["status"], "booting", "{entry}");
     assert_eq!(entry["formats"], Value::Null);
 
     let mut jobs = Vec::new();
-    for (dcc, id, n) in [("c4d", late, 1), ("maya", gone, 2)] {
+    for (dcc, id, n) in [("3dsmax", late, 1), ("maya", gone, 2)] {
         let (status, accepted) = site
             .import(&json!({"dcc_type": dcc, "instance_id": id, "ticket": ticket(n)}))
             .await;
@@ -818,17 +817,11 @@ async fn an_instance_that_just_registered_is_waited_for() {
         .unwrap();
 
     let job = site.ended(&jobs[0]).await;
-    assert_eq!(job["code"], "adapter_upgrade_required", "{job}");
+    assert_eq!(job["code"], "launch_timeout", "{job}");
     assert_eq!(job["stage"], "launching_host");
-    assert_eq!(job["retryable"], false);
-    assert_eq!(job["legacy_fallback"], true);
-    assert!(
-        job["command"]
-            .as_str()
-            .unwrap()
-            .starts_with("meshy-dcc install --dcc-type c4d "),
-        "{job}"
-    );
+    assert_eq!(job["retryable"], true);
+    assert_eq!(job["legacy_fallback"], false);
+    assert_eq!(job["command"], Value::Null);
     assert_eq!(job["host_version"], "1.0", "{job}");
     let job = site.ended(&jobs[1]).await;
     assert_eq!(job["code"], "instance_offline", "{job}");

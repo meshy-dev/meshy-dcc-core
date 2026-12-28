@@ -237,6 +237,8 @@ describe('importStageLabel', () => {
 
   it('explains when to restart the app or update its connector, and passes on other failures', () => {
     const t = (key: string, values?: Record<string, string>) => `<${key} ${values?.app ?? ''}>`;
+    expect(importFailureMessage({ code: 'launch_timeout', message: 'raw' }, 'Maya', t))
+      .toBe('<product.pendingImport.stillStarting Maya>');
     expect(importFailureMessage({ code: 'host_restart_required', message: 'raw' }, dccName('3dsmax'), t))
       .toBe('<product.pendingImport.restartRequired 3ds Max>');
     expect(importFailureMessage({ code: 'multiple_animations_not_supported', message: 'raw' }, 'Maya', t))
