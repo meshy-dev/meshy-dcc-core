@@ -2122,7 +2122,9 @@ mod tests {
         }
 
         async fn wait_until(mut condition: impl FnMut() -> bool) {
-            tokio::time::timeout(Duration::from_secs(3), async {
+            // Allow the full send timeout plus scheduling and queue writes,
+            // leaving eight seconds for the rest of the 20-second child run.
+            tokio::time::timeout(SEND_TIMEOUT + Duration::from_secs(2), async {
                 while !condition() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
