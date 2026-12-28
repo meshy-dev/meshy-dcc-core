@@ -48,7 +48,7 @@ mod store;
 pub use host_start::{StartHostRequest, can_start_host, start_host};
 pub use ownership::project_list_launch_ownership;
 pub use plan::{PlanResolution, missing_project_marker};
-pub use recovery::{launch_recovery, stop_unregistered_launch};
+pub use recovery::launch_recovery;
 pub use running::{HostProcess, HostProcesses, HostRunState, host_run_state};
 pub use store::LifecycleStore;
 use store::binding_key;
@@ -337,8 +337,7 @@ async fn run_start_instance(
                     "launch_plan": plan.summary(),
                 }),
             );
-            value["recovery"] =
-                recovery::recovery_value(&request.registry_dir, &pending, &request.invocation);
+            value["recovery"] = json!(launch_recovery(&request.registry_dir, &pending));
             value["converged_on_operation_id"] = Value::String(pending.operation_id);
             mark_outcome_unknown(&mut value);
             value["next_action"] =
@@ -354,7 +353,13 @@ async fn run_start_instance(
             // that launched the selected row is converged on, claimed, or lends
             // its ownership. An observation never replaces a recorded owner.
             let bind_owner = owning_operation.is_none();
-            let owner = owning_operation.filter(|_| launched_by_owner);
+            let owner = owning_operation.filter(|owner| {
+                launched_by_owner && match &owner.instance_id {
+                    Some(id) => *id == entry.instance_id.to_string() && recovery::matches_launch(&entry, owner),
+                    None => local_instance::snapshot_dcc_entries(&request.registry_dir)
+                        .is_ok_and(|(live, _)| recovery::verified_late_row(&live, owner, &entry)),
+                }
+            });
             let converged = owner
                 .as_ref()
                 .map(|owner| owner.operation_id.clone())
@@ -440,16 +445,11 @@ async fn run_start_instance(
                         "other_project_instances": registration.other_project_instances,
                     }),
                 );
-                // The host is running even though readiness was never reached,
-                // so the operator needs the pid to inspect or stop it.
+                // A PID is a diagnostic, never a stop target.
                 value["pid"] = Value::from(pid);
                 value["launched"] = Value::Bool(true);
                 value["owned"] = Value::Bool(true);
-                value["recovery"] = recovery::recovery_value(
-                    &request.registry_dir,
-                    &operation,
-                    &request.invocation,
-                );
+                value["recovery"] = json!(launch_recovery(&request.registry_dir, &operation));
                 mark_outcome_unknown(&mut value);
                 return Ok(value);
             };
@@ -550,31 +550,23 @@ pub fn resolve_owned_operation(
     instance_id: Option<&str>,
     operation_id: Option<&str>,
 ) -> anyhow::Result<Option<LifecycleOperation>> {
-    let Some(operation_id) = operation_id.map(str::trim).filter(|id| !id.is_empty()) else {
+    let Some(operation_id) = operation_id.map(str::trim) else {
         return Ok(None);
     };
+    anyhow::ensure!(
+        !operation_id.is_empty()
+            && operation_id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
+        "invalid launch operation ID; nothing was stopped"
+    );
     let store = LifecycleStore::new(registry_dir);
     let Some(mut operation) = store.load(operation_id)? else {
         anyhow::bail!("no lifecycle operation '{operation_id}' is recorded locally");
     };
-    if !operation.owned {
+    if operation.operation_id != operation_id || !operation.launched || !operation.owned {
         anyhow::bail!(
             "operation '{operation_id}' did not launch its own process; refusing to stop an instance it does not own"
         );
     }
-    // The host may have registered after its launch stopped waiting for it.
-    recovery::claim_registered_launch(registry_dir, &store, &mut operation)?;
-    // A stop may only target an instance the operation actually registered. An
-    // owned operation is persisted before registration assigns an instance id,
-    // so an absent or blank id means there is nothing to stop; degrade here and
-    // the caller would route to an empty instance segment.
-    match operation.instance_id.as_deref().map(str::trim) {
-        Some(id) if !id.is_empty() => {}
-        _ => anyhow::bail!(
-            "operation '{operation_id}' has not registered an instance yet; refusing to stop an unknown instance. Nothing was stopped; read the launch operation's `recovery` for its state and what can be done"
-        ),
-    }
-    follow_reregistered_instance(registry_dir, &store, &mut operation)?;
     if let Some(dcc_type) = dcc_type
         && !operation.dcc_type.eq_ignore_ascii_case(dcc_type)
     {
@@ -582,6 +574,15 @@ pub fn resolve_owned_operation(
             "operation '{operation_id}' owns a {} instance, not '{dcc_type}'",
             operation.dcc_type
         );
+    }
+    if operation.instance_id.is_none() {
+        operation.instance_id = Some(recovery::resolve_late(registry_dir, &operation)?);
+    } else {
+        anyhow::ensure!(
+            operation.instance_id.as_deref().is_some_and(|id| !id.trim().is_empty()),
+            "empty registered instance ID; nothing was stopped"
+        );
+        follow_reregistered_instance(registry_dir, &store, &mut operation)?;
     }
     if let Some(instance_id) = instance_id
         && operation.instance_id.as_deref() != Some(instance_id)
@@ -593,6 +594,39 @@ pub fn resolve_owned_operation(
         );
     }
     Ok(Some(operation))
+}
+
+/// Match the actual callback target after any wait for hook publication.
+pub(crate) fn verify_stop_target(
+    registry: &Path,
+    operation: &LifecycleOperation,
+    entry: &ServiceEntry,
+    discard_unsaved: bool,
+) -> anyhow::Result<()> {
+    let current = LifecycleStore::new(registry)
+        .load(&operation.operation_id)?
+        .context("launch operation disappeared; nothing was stopped")?;
+    let id = entry.instance_id.to_string();
+    anyhow::ensure!(
+        current.operation_id == operation.operation_id
+            && current.launched && current.owned
+            && current.pid == operation.pid
+            && operation.instance_id.as_deref() == Some(&id)
+            && running_launch_pid(&current).is_some()
+            && recovery::matches_launch(entry, &current),
+        "live instance no longer matches the original launch PID, operation and project; nothing was stopped"
+    );
+    let current_id = match &current.instance_id {
+        Some(id) => {
+            if discard_unsaved {
+                recovery::verify_discard(registry, &current, entry)?;
+            }
+            id.clone()
+        }
+        None => recovery::resolve_late(registry, &current)?,
+    };
+    anyhow::ensure!(current_id == id, "launch target changed; nothing was stopped");
+    Ok(())
 }
 
 /// A launched host can register again under a new instance id (its server
@@ -617,13 +651,20 @@ fn follow_reregistered_instance(
             entry_metadata(entry, OPERATION_METADATA_KEYS) == Some(operation.operation_id.as_str())
         })
         .collect();
-    if let [entry] = bound.as_slice() {
+    if let [entry] = bound.as_slice()
+        && running_launch_pid(operation).is_some()
+        && recovery::matches_launch(entry, operation)
+    {
         let instance_id = entry.instance_id.to_string();
-        store.modify(&operation.operation_id, |stored| {
+        if store.modify(&operation.operation_id, |stored| {
+            if stored.instance_id != operation.instance_id || !recovery::matches_launch(entry, stored) {
+                return Ok(false);
+            }
             stored.instance_id = Some(instance_id.clone());
             Ok(true)
-        })?;
-        operation.instance_id = Some(instance_id);
+        })? {
+            operation.instance_id = Some(instance_id);
+        }
     }
     Ok(())
 }
@@ -634,7 +675,7 @@ fn instance_matches_operation(instance_id: &str, operation: &LifecycleOperation)
     };
     let instance_id = instance_id.to_ascii_lowercase();
     let owned = owned.to_ascii_lowercase();
-    owned.starts_with(&instance_id) || instance_id.starts_with(&owned)
+    instance_id.len() >= 4 && owned.starts_with(&instance_id)
 }
 
 /// Owned-operation lookup used when the caller only knows dcc_type + project.

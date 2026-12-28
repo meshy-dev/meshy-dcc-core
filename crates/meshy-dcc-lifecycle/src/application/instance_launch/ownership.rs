@@ -54,7 +54,8 @@ pub fn project_list_launch_ownership(registry_dir: Option<&Path>, inventory: &mu
             && operation.operation_id == operation_id
             && operation.launched
             && operation.owned
-            && operation.instance_id.as_deref() == Some(entry.instance_id.to_string().as_str())
+            && (operation.instance_id.as_deref() == Some(entry.instance_id.to_string().as_str())
+                || super::recovery::verified_late_row(&live, &operation, entry))
             && operation.pid.is_some()
             && operation.pid == entry.host_pid.or(entry.pid)
             && operation.dcc_type.eq_ignore_ascii_case(&entry.dcc_type)

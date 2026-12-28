@@ -586,7 +586,17 @@ async fn a_failed_start_reports_how_to_recover_its_running_host() {
     let still_waiting = query_operation(&registry, &start, &caller("owner")).unwrap();
     assert_eq!(failed["recovery"]["can_close"], false);
     assert!(!failed["recovery"].to_string().contains("discard"));
-    std::fs::remove_dir(&project).unwrap();
+    let rows = FileRegistry::new(&registry).unwrap();
+    let mut late = ServiceEntry::new("fixture", "127.0.0.1", 18080);
+    late.host_pid = failed["recovery"]["pid"].as_u64().map(|pid| pid as u32);
+    late.metadata.insert("meshy_dcc_operation_id".into(), id.clone());
+    late.metadata.insert("meshy_dcc_project".into(), project.display().to_string());
+    rows.register(late.clone()).unwrap();
+    let live = query_operation(&registry, &start, &caller("owner")).unwrap();
+    assert_eq!(live["recovery"]["state"], "registered");
+    assert_eq!(live["recovery"]["instance_id"], late.instance_id.to_string());
+    assert_eq!(live["result"], failed["result"]);
+    std::fs::write(project.join("finish"), b"").unwrap();
     let after = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let value = query_operation(&registry, &start, &caller("owner")).unwrap();

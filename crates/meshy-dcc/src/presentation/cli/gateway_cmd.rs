@@ -82,6 +82,7 @@ pub(crate) fn gateway_endpoint_for_command(
     _gateway_target: &GatewayTarget,
 ) -> Option<Endpoint> {
     match command {
+        Command::StopInstance { operation_id: Some(_), .. } => None,
         Command::Software { .. } | Command::PrepareAdapter { .. } | Command::ActiveWork { .. } => {
             None
         }

@@ -155,14 +155,15 @@ Expiry or cancellation of a wait does not guarantee stopping an installer or
 host; Core retains the original handle and reports uncertainty. No client
 should automatically replay an uncertain mutation.
 
-The MCP surface does not accept model-supplied consent to lose work.
-`discard_unsaved: true` is refused before dispatch. After explicit operator
-confirmation, use the existing CLI `stop-instance --operation-id <original>
---discard-unsaved` workflow. Merely allowing a connection is not discard
-consent. Ordinary MCP stop preserves the adapter's unsaved-work refusal.
+MCP refuses `discard_unsaved: true` before dispatch. Ordinary stop preserves
+the connector's unsaved-work refusal. Only the CLI can pass `--discard-unsaved`
+to a verified connector after explicit operator confirmation. A connection
+alone never grants consent to lose work.
 
-A `start` whose host runs but never registered ends as `failed`. Its `operation`
-and `wait` results then carry a live `recovery` object; see
+After a project start times out before registration, query the original
+operation. Its top-level `recovery` changes as the app registers or exits.
+The failed result remains a snapshot. Without a verified connector, ask the
+user to save and close in the app. See
 [a host that never registered](instance-lifecycle.md#a-host-that-never-registered).
 
 ## Project creation and reuse

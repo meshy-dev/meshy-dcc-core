@@ -65,7 +65,7 @@ fn list_recovers_the_same_owned_launch_in_fresh_cli_processes() {
 fn fake_host_that_never_registers() {
     if let Some(project) = std::env::var_os("MESHY_DCC_START_PROJECT") {
         for _ in 0..300 {
-            if !std::path::Path::new(&project).exists() {
+            if !std::path::Path::new(&project).exists() || std::path::Path::new(&project).join("finish").exists() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -134,6 +134,7 @@ fn discard_does_not_terminate_an_app_that_never_registered() {
     let closed = cli(&["stop-instance", "--operation-id", id, "--discard-unsaved"]);
     let repeated = cli(&["stop-instance", "--operation-id", id]);
 
+    std::fs::write(project.join("finish"), b"").unwrap();
     assert!(!start.status.success());
     assert_eq!(
         report["recovery"]["state"], "awaiting_registration",

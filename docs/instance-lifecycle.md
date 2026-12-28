@@ -72,48 +72,41 @@ retrying. `--discard-unsaved` requires authorization to lose unsaved changes.
 
 ## A host that never registered
 
-A launch can start its host and time out before the host's connector registers.
-The operation then has a PID but no instance, and the host may still be running.
-Core adds a `recovery` object to the `start-instance` report, to the report of a
-later start that waits for the same host, and to the MCP `lifecycle` `operation`
-and `wait` results of that launch, where it is observed anew on each query:
+If a project launch times out before registration, keep the original operation
+ID. The app may still be running. Follow the read-only `next_action` to check
+inventory. Do not repeat the launch. The timeout report and any later start
+that waits on the same launch include a snapshot like this one.
 
 ```json
-{"schema_version":1,"operation_id":"<launch-operation-uuid>",
+{"schema_version":1,"operation_id":"<original-operation-uuid>",
  "state":"awaiting_registration","reason":null,"pid":4242,"instance_id":null,
- "can_close":true,"unsaved_work":"unknown","message":"...","next_steps":[]}
+ "can_close":false,"unsaved_work":"unknown","message":"..."}
 ```
 
-| `state` | Meaning | What to do |
-| --- | --- | --- |
-| `awaiting_registration` | The launched process runs and is proven to be the host | Start the project again to wait for it, ask the user to save and close it, or close it with consent |
-| `registered` | The host registered late | Start again to reuse it, or stop `instance_id` through its safe-stop hook |
-| `exited` | The launched process is gone; `reason` is `pid_reused` when its PID now names another process | Check that the app is not still open, then start again |
-| `ownership_unverified` | The evidence does not match or cannot be read; `reason` says which | Ask the user to save and close the app |
+MCP `lifecycle` with `operation` or `wait` refreshes the original launch's
+top-level `recovery`. Its saved `result.recovery` describes the timeout.
 
-Each entry of `next_steps` has an `id`, a `summary`, `requires_consent` and, when
-there is one, a `command`. `recovery` describes this launch only. It never lists
-other processes and says nothing about the one that reused a PID.
+| State | What to do |
+| --- | --- |
+| `awaiting_registration` | Check `meshy-dcc list` again. If `reason` is `host_restart_required`, save your work and restart the app yourself. |
+| `registered` | Check readiness for the exact `instance_id`. A verified connector can now handle a safe-stop request. |
+| `exited` | The recorded process is gone or its PID has been reused. Check for any open app before considering another launch. |
+| `ownership_unverified` | Evidence is missing, conflicting or ambiguous. Ask the user to inspect the app and save and close it themselves. |
 
-Ownership is derived from the existing launch record and the live process; there
-is no second registry. The recorded PID is not enough. The process must also have
-started when the launch recorded it, run the recorded executable, and hold the
-launch's operation ID in its initial environment. Evidence that cannot be read
-counts as missing. Two kinds of launch therefore stay `ownership_unverified` or
-`exited` although an app is open: a recorded executable that is a wrapper script,
-and one that hands over to another process. The user closes those apps.
+A late match requires one live row with the same DCC type, host PID, original
+operation ID and canonical project directory. Core checks the process start
+time, executable and launch marker. A sidecar's PID cannot substitute for the
+host PID. An ambiguous match reports `ambiguous_instance`. Reading inventory
+or status never claims a row or sends a stop.
 
-Core cannot ask an unregistered host whether it holds unsaved work, so a timeout
-never closes it. `meshy-dcc stop-instance --operation-id <id>` refuses with
-`CONFLICT` and `details.reason` `unsaved_state_unknown`. With `--discard-unsaved`,
-after the user agreed to lose unsaved work, Core checks the evidence again and
-terminates that one process (`SIGTERM`, or `TerminateProcess` on Windows). It does
-not escalate or touch child processes. The report's `exited` says whether the
-process is gone; `ok` is false while it still runs. Repeating the command after it
-exited reports `terminated: false`. Other refusals are
-`launch_ownership_unverified`, with `details.recovery`, and the retryable
-`launch_in_progress` while a start of the same project still runs.
+Core never signals the process. Without a verified connector, even
+`stop-instance --operation-id <id> --discard-unsaved` refuses. After a match,
+the original ID can request the connector's normal safe stop. The connector
+may refuse, including when it cannot detect unsaved work. There is no portable
+way to request a save dialog. To keep work, save and quit in the app itself.
 
-MCP `stop` keeps refusing such a launch, because it cannot accept consent to lose
-work. A host started without a project, as website imports do, has no launch record
-and no `recovery`.
+The existing local registry stores `start-instance/<operation-id>.json` and
+a project index. Records include project and executable paths, persist across
+restarts and have no automatic expiry. The recovery view adds no paths or
+environment values. The records are excluded from telemetry and bug reports.
+A projectless start has no project launch receipt or recovery view.
