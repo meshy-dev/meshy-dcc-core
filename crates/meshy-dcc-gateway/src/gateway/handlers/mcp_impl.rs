@@ -1,4 +1,5 @@
 use super::*;
+use crate::gateway::admin::trace::{SENSITIVE_INPUT_PLACEHOLDER, recorded_lifecycle_reply};
 use crate::gateway::capability::parse_slug;
 use crate::gateway::response_codec::{
     ResponseFormat, TOON_MIME, compact_call_batch_payload, compact_describe_payload,
@@ -777,10 +778,22 @@ async fn handle_tools_call(
         ctx.dcc_type = Some(dcc_type.to_string());
     }
 
-    // Run before-middlewares; abort the call if any rejects.
-    if !gs.middleware_chain.is_empty()
-        && let Err(e) = gs.middleware_chain.run_before(&mut ctx).await
-    {
+    // Keep the middleware-approved path for dispatch only. Audit and traffic
+    // capture use the redacted copy even when policy rejects the request.
+    let before = gs.middleware_chain.run_before(&mut ctx).await;
+    let effective_args = if gs.middleware_chain.is_empty() {
+        args
+    } else {
+        ctx.args.clone()
+    };
+    if tool == "lifecycle" {
+        for key in ["project", "dcc_path"] {
+            if let Some(path) = ctx.args.get_mut(key) {
+                *path = json!(SENSITIVE_INPUT_PLACEHOLDER);
+            }
+        }
+    }
+    if let Err(e) = before {
         let mut pending = gs.pending_calls.write().await;
         pending.remove(id_str);
         let msg = e.to_string();
@@ -801,7 +814,12 @@ async fn handle_tools_call(
         {
             use crate::gateway::admin::trace::{MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, TracePayload};
             ctx.input_payload = Some(TracePayload::from_input_value(&ctx.args, MAX_INPUT_BYTES));
-            ctx.output_payload = Some(TracePayload::from_str(&msg, MAX_OUTPUT_BYTES));
+            let recorded = if tool == "lifecycle" {
+                SENSITIVE_INPUT_PLACEHOLDER
+            } else {
+                &msg
+            };
+            ctx.output_payload = Some(TracePayload::from_str(recorded, MAX_OUTPUT_BYTES));
         }
         let rejected_result =
             json!({"content": [{"type": "text", "text": msg.clone()}], "isError": true});
@@ -822,12 +840,6 @@ async fn handle_tools_call(
         ctx.input_payload = Some(TracePayload::from_input_value(&ctx.args, MAX_INPUT_BYTES));
     }
 
-    // Use potentially-redacted args from context.
-    let effective_args = if gs.middleware_chain.is_empty() {
-        args
-    } else {
-        ctx.args.clone()
-    };
     emit_mcp_traffic_frame(
         gs,
         &ctx,
@@ -843,7 +855,7 @@ async fn handle_tools_call(
             "method": "tools/call",
             "params": {
                 "name": tool,
-                "arguments": effective_args.clone(),
+                "arguments": ctx.args,
                 "_meta": meta.clone(),
             },
             }),
@@ -870,8 +882,9 @@ async fn handle_tools_call(
             ctx.agent_context.as_ref(),
         )
         .await;
-        lifecycle_value = Some(value.clone());
-        (value.to_string(), failed)
+        let text = value.to_string();
+        lifecycle_value = Some(value);
+        (text, failed)
     } else {
         aggregator::route_tools_call(
             gs,
@@ -885,17 +898,22 @@ async fn handle_tools_call(
         .await
     };
     let (text, native_images) = extract_native_rich_images(raw_text);
+    let recorded = lifecycle_value.as_ref().map(|value| {
+        let copy = recorded_lifecycle_reply(&effective_args, value);
+        (copy.to_string(), copy)
+    });
+    let recorded_text = recorded.as_ref().map_or(text.as_str(), |(s, _)| s.as_str());
 
     crate::gateway::agent_telemetry::emit_mcp_tool_event(
         crate::gateway::agent_telemetry::McpToolTelemetryInput {
             search_telemetry: &gs.search_telemetry,
             tool,
-            args: &effective_args,
+            args: &ctx.args,
             meta: meta.as_ref(),
             trace_context: Some(&ctx.trace_context),
             agent_context: ctx.agent_context.as_ref(),
             session_id: Some(session_id),
-            text: &text,
+            text: recorded_text,
             is_error,
         },
     );
@@ -915,7 +933,8 @@ async fn handle_tools_call(
             )
             .with_attr("tool_slug", tool)
             .with_attr("ok", !is_error);
-        let payload = TracePayload::from_str(&text, MAX_OUTPUT_BYTES);
+        // Redact before truncation so a long path cannot leave a partial prefix.
+        let payload = TracePayload::from_str(recorded_text, MAX_OUTPUT_BYTES);
         ctx.push_span(crate::gateway::telemetry::capture_timeout_if_truncated(
             span,
             is_error,
@@ -966,6 +985,18 @@ async fn handle_tools_call(
     if retain_native_images && let Some(value) = lifecycle_value {
         response["result"]["structuredContent"] = value;
     }
+    let mut captured = response.clone();
+    if let Some((saved, value)) = recorded {
+        // Both representations must come from the same protected value.
+        // Never restore a response that an after-call hook replaced.
+        let saved_text = if retain_native_images {
+            captured["result"]["structuredContent"] = value;
+            saved
+        } else {
+            SENSITIVE_INPUT_PLACEHOLDER.to_owned()
+        };
+        captured["result"]["content"] = json!([{"type":"text","text":saved_text}]);
+    }
     emit_mcp_traffic_frame(
         gs,
         &ctx,
@@ -975,7 +1006,7 @@ async fn handle_tools_call(
             direction: "outbound",
             leg: "gateway_to_client",
             status: Some(200),
-            body: response.clone(),
+            body: captured,
         },
     );
     response

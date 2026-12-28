@@ -1312,6 +1312,7 @@ async fn gateway_instances_resource_lists_many_dcc_rows_without_gateway_sentinel
             include_stale: true,
             include_dead: false,
             dcc_type: None,
+            instance_id: None,
             query: None,
             status: None,
             limit: 200,

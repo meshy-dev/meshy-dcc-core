@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use meshy_dcc_gateway_core::domain::redact_attribution_field;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -204,11 +205,8 @@ fn redact_default_attribution_fields(
         Value::Object(map) => {
             for (key, child) in map.iter_mut() {
                 path.push(key.clone());
-                if is_sensitive_attribution_key(key) {
-                    if !child.is_null() {
-                        *child = Value::String("[REDACTED_ATTRIBUTION]".to_string());
-                        redacted_paths.push(path.join("."));
-                    }
+                if redact_attribution_field(key, child) {
+                    redacted_paths.push(path.join("."));
                 } else {
                     redact_default_attribution_fields(child, path, redacted_paths);
                 }
@@ -224,27 +222,6 @@ fn redact_default_attribution_fields(
         }
         _ => {}
     }
-}
-
-fn is_sensitive_attribution_key(key: &str) -> bool {
-    let normalised = key
-        .chars()
-        .filter(|ch| *ch != '_' && *ch != '-' && *ch != ' ')
-        .flat_map(char::to_lowercase)
-        .collect::<String>();
-    matches!(
-        normalised.as_str(),
-        "actorid"
-            | "actorname"
-            | "actoremail"
-            | "actoremailhash"
-            | "authsubject"
-            | "clienthost"
-            | "forwardedfor"
-            | "sourceip"
-            | "userinputhash"
-            | "agentreplyhash"
-    )
 }
 
 #[cfg(test)]
