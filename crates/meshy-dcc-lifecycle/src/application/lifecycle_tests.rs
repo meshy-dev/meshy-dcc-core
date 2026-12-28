@@ -601,6 +601,23 @@ async fn a_failed_start_reports_how_to_recover_its_running_host() {
         late.instance_id.to_string()
     );
     assert_eq!(live["result"], failed["result"]);
+
+    // Reuse can bind the instance even if the original controller exited
+    // before saving a result. The owner still needs a live observation.
+    let store = LifecycleStore::new(&registry);
+    let mut interrupted = store.load(&id).unwrap().unwrap();
+    interrupted.blocking_state = None;
+    let managed = interrupted.management.as_mut().unwrap();
+    managed.state = "running".into();
+    managed.controller_pid = i32::MAX as u32;
+    managed.result = None;
+    store.save(&interrupted).unwrap();
+    instance_launch::claim_late_registration(&store, &id, &late).unwrap();
+    let recovered = query_operation(&registry, &start, &caller("owner")).unwrap();
+    assert_eq!(recovered["state"], "outcome_unknown");
+    assert!(recovered.get("result").is_none());
+    assert_eq!(recovered["recovery"], live["recovery"]);
+
     std::fs::write(project.join("finish"), b"").unwrap();
     let after = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -623,7 +640,7 @@ async fn a_failed_start_reports_how_to_recover_its_running_host() {
     assert!(foreign, "another caller must not see this launch");
     assert_eq!(still_waiting["recovery"]["state"], "awaiting_registration");
     assert_eq!(
-        after["result"]["recovery"]["state"],
+        live["result"]["recovery"]["state"],
         "awaiting_registration"
     );
     assert_eq!(after["recovery"]["state"], "exited", "{after}");
