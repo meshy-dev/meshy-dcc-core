@@ -2064,6 +2064,20 @@ async fn a_start_that_waits_out_its_deadline_on_the_host_lock_starts_nothing() {
     );
 }
 
+#[test]
+fn a_host_gets_the_display_of_the_session_only_when_there_is_none() {
+    let session = || {
+        [("DISPLAY", ":1"), ("LANG", "C")]
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .into()
+    };
+    assert_eq!(
+        display_of_the_session(|_| false, session),
+        [("DISPLAY".to_string(), ":1".to_string())]
+    );
+    assert!(display_of_the_session(|name| name == "WAYLAND_DISPLAY", session).is_empty());
+}
+
 /// A host that is a file of its own, whose launch plan passes `args`. It
 /// notes that it was started.
 #[cfg(unix)]

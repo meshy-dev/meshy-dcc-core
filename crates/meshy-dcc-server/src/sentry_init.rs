@@ -262,19 +262,15 @@ mod tests {
     /// GitHub Actions and runs this test with `--test-threads=1`.
     #[test]
     fn sentry_real_ingest_e2e() {
-        let dsn = match std::env::var("MESHY_DCC_SENTRY_DSN") {
-            Ok(v) if !v.trim().is_empty() => v,
-            _ => {
-                eprintln!("SKIP sentry_real_ingest_e2e: MESHY_DCC_SENTRY_DSN not set");
-                return;
-            }
-        };
-
+        // Held before the DSN is read: other tests set one for a while.
         let _g = EnvVarsGuard::set(&[
-            ("MESHY_DCC_SENTRY_DSN", Some(&dsn)),
             ("MESHY_DCC_SENTRY_ENVIRONMENT", Some("ci-e2e")),
             ("MESHY_DCC_SENTRY_SAMPLE_RATE", Some("1.0")),
         ]);
+        if std::env::var("MESHY_DCC_SENTRY_DSN").map_or(true, |dsn| dsn.trim().is_empty()) {
+            eprintln!("SKIP sentry_real_ingest_e2e: MESHY_DCC_SENTRY_DSN not set");
+            return;
+        }
 
         let guard = init_sentry().expect("valid MESHY_DCC_SENTRY_DSN should initialise Sentry");
         let probe = format!("meshy-dcc-core sentry e2e probe {}", uuid::Uuid::new_v4());

@@ -1428,6 +1428,38 @@ async fn read_back_has_a_fixed_shape_without_paths() {
     );
     assert!(job.get("details").is_none(), "{job}");
 
+    // What the connector says of the animations, and nothing it does not say.
+    for (extra, expected) in [
+        (
+            json!({"imported_animations": ["Walking"], "imported_animation_count": 1,
+                   "expected_animation_count": 8, "other": "x"}),
+            json!({"imported_animations": ["Walking"], "imported_animation_count": 1,
+                   "expected_animation_count": 8}),
+        ),
+        (
+            json!({"imported_animations": [], "imported_animation_count": 0}),
+            json!({"imported_animations": [], "imported_animation_count": 0}),
+        ),
+        (
+            json!({"imported_animations": "Walking", "imported_animation_count": -1,
+                   "expected_animation_count": null}),
+            json!({}),
+        ),
+    ] {
+        let warnings = json!([{"code": "missing_animations", "message": "1 of 8"}]);
+        let result = json!({"success": true, "context": {
+            "success": true, "imported_nodes": ["Hero"], "warnings": warnings, "extra": extra
+        }});
+        let (job, _, _) = import_once(Arc::new(move |_, _| mcp_text(&result, false)), None).await;
+        let mut readback = json!({
+            "imported_nodes": ["Hero"], "imported_count": 1, "warnings": warnings
+        });
+        for (key, value) in expected.as_object().unwrap() {
+            readback[key] = value.clone();
+        }
+        assert_eq!(job["readback"], readback, "{job}");
+    }
+
     let data_result = json!({"success": true, "data": {
         "success": true, "imported_nodes": many, "warnings": []
     }});

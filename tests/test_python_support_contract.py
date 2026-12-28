@@ -41,7 +41,7 @@ def test_schema_v2_rejects_baseline_tag_and_version_gaps() -> None:
 def test_contract_rejects_relaxed_core_linux_baseline() -> None:
     contract = load_contract(_REPO_ROOT)
     contract["wheel_profiles"]["abi3"]["platforms"]["linux-x86_64"] = {
-        "allowed_platform_tags": ["manylinux_2_28_x86_64"]
+        "allowed_platform_tags": ["manylinux_2_34_x86_64"]
     }
-    with pytest.raises(ContractError, match="manylinux2014"):
+    with pytest.raises(ContractError, match=r"glibc 2\.28"):
         validate_contract(contract)

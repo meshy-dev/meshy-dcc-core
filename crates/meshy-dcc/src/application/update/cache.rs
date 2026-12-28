@@ -79,7 +79,7 @@ pub fn spawn_cli_update_refresh(base_url: &str) -> bool {
     if !reserve_refresh(&lock, unix_timestamp()) {
         return false;
     }
-    let Ok(executable) = std::env::current_exe() else {
+    let Ok(executable) = meshy_dcc_updater::current_exe() else {
         let _ = std::fs::remove_file(lock);
         return false;
     };

@@ -31,8 +31,8 @@ it finds (Claude Code, Codex), and registers the local background service and
 meshy-dcc:// URL handler (unless --no-service or MESHY_DCC_NO_SERVICE=1).
 
 When the install directory is not on PATH, the installer adds it in ~/.zshrc
-($ZDOTDIR/.zshrc when set) or ~/.bash_profile, by SHELL; --no-modify-path
-prints the line to add instead.
+($ZDOTDIR/.zshrc when set), or for bash in ~/.bash_profile on macOS and
+~/.bashrc on Linux; --no-modify-path prints the line to add instead.
 
 Environment:
   MESHY_DCC_VERSION         Release version, default latest
@@ -95,10 +95,24 @@ done
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 case "$OS/$ARCH" in
-    Darwin/arm64) PLATFORM="macos-arm64" ;;
+    Darwin/arm64) PLATFORM="macos-arm64" CDN_PLATFORM="macos-arm64" ;;
     Darwin/*) fail "meshy-dcc supports Apple Silicon Macs only (this Mac is $ARCH)" ;;
-    *) fail "meshy-dcc is published for macOS (Apple Silicon) and Windows; not for $OS/$ARCH yet" ;;
+    # CDN names allow no underscore.
+    Linux/x86_64) PLATFORM="linux-x86_64" CDN_PLATFORM="linux-x64" ;;
+    Linux/*) fail "meshy-dcc supports Linux on x86_64 only (this machine is $ARCH)" ;;
+    *) fail "meshy-dcc is published for macOS (Apple Silicon), Linux (x86_64) and Windows; not for $OS/$ARCH" ;;
 esac
+if [ "$OS" = Linux ]; then
+    # "glibc 2.35"; nothing, or some other text, on musl.
+    LIBC="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
+    case "$(printf '%s\n' "$LIBC" | awk -F '[ .]' '
+        $1 != "glibc" || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ { print "unknown"; exit }
+        { print ($2 > 2 || ($2 == 2 && $3 >= 28)) ? "ok" : "old"; exit }')" in
+        ok) ;;
+        old) fail "meshy-dcc needs glibc 2.28 or newer (this system has $LIBC)" ;;
+        *) fail "could not read this system's glibc version (getconf reported: ${LIBC:-nothing}); meshy-dcc needs glibc 2.28 or newer and does not run on musl systems such as Alpine Linux" ;;
+    esac
+fi
 
 # The latest version: latest.txt on either CDN host (served uncached), else the
 # GitHub Release redirect releases/latest -> releases/tag/v<version>.
@@ -137,7 +151,7 @@ GITHUB_DIR="$GITHUB/download/v$REQUESTED_VERSION"
 # as the manifest names it. Both CDN hosts use the cdn.meshy.ai URLs.
 release_url() {
     case "$1" in
-        cdn | cdn-cn) printf '%s\n' "$CDN_DIR/$2-$PLATFORM" ;;
+        cdn | cdn-cn) printf '%s\n' "$CDN_DIR/$2-$CDN_PLATFORM" ;;
         github) printf '%s\n' "$GITHUB_DIR/$2-$PLATFORM" ;;
     esac
 }
@@ -335,10 +349,12 @@ case "$NO_SERVICE" in
         ;;
 esac
 
-# Like the Windows installer, which adds it to the user PATH.
-case "${SHELL:-}" in
-    */zsh) PROFILE="${ZDOTDIR:-$HOME}/.zshrc" ;;
-    */bash) PROFILE="$HOME/.bash_profile" ;;
+# Like the Windows installer, which adds it to the user PATH. A new terminal
+# starts bash as a login shell on macOS, but not on Linux.
+case "$OS:${SHELL:-}" in
+    *:*/zsh) PROFILE="${ZDOTDIR:-$HOME}/.zshrc" ;;
+    Linux:*/bash) PROFILE="$HOME/.bashrc" ;;
+    *:*/bash) PROFILE="$HOME/.bash_profile" ;;
     *) PROFILE="" ;;
 esac
 

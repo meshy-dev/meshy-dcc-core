@@ -21,7 +21,9 @@ impl Fixture {
         #[cfg(target_os = "windows")]
         let staging = root.path().join("appdata/update/meshy-dcc-server");
         #[cfg(target_os = "linux")]
-        let staging = root.path().join("xdg-data/update/meshy-dcc-server");
+        let staging = root
+            .path()
+            .join("xdg-data/meshy-dcc/update/meshy-dcc-server");
         #[cfg(target_os = "macos")]
         let staging = root
             .path()

@@ -63,7 +63,7 @@ fn software_and_preparation_plan_leave_staged_updates_untouched() {
     #[cfg(target_os = "windows")]
     let update_root = appdata.clone();
     #[cfg(target_os = "linux")]
-    let update_root = xdg_data.clone();
+    let update_root = xdg_data.join("meshy-dcc");
     #[cfg(target_os = "macos")]
     let update_root = home.join("Library/Application Support");
     let staging = update_root.join("update/meshy-dcc");

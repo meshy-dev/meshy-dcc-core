@@ -1342,7 +1342,14 @@ mod tests {
                 .clone()
         };
         assert_eq!(listed("blender").name, "meshy-dcc-blender");
-        assert!(listed("blender").catalog_install_available);
+        let has_build = |entry: &meshy_dcc_catalog::CatalogEntry| {
+            let platforms = entry.install.as_ref().map(|install| &install.platforms);
+            entry.name == "meshy-dcc-blender" && platforms.unwrap().contains_key(platform)
+        };
+        assert_eq!(
+            listed("blender").catalog_install_available,
+            raw.iter().any(has_build)
+        );
         assert!(!listed("c4d").catalog_install_available);
         let entry = entries
             .iter()

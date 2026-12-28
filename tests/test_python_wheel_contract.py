@@ -343,17 +343,19 @@ def test_wheel_rejects_internal_tag_drift(tmp_path: Path) -> None:
     assert any("WHEEL metadata tags" in error for error in errors)
 
 
-def test_abi3_accepts_historical_compressed_linux_tags(tmp_path: Path) -> None:
-    wheel = tmp_path / ("meshy_dcc_core-1.0.0-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl")
+def test_core_abi3_accepts_manylinux_2_28(tmp_path: Path) -> None:
+    wheel = tmp_path / "meshy_dcc_core-1.0.0-cp38-abi3-manylinux_2_28_x86_64.whl"
     _write_wheel(wheel, pure=False, with_core=True)
     assert validate_wheel(wheel, "abi3", "linux-x86_64", load_contract(_REPO_ROOT)) == []
 
 
-def test_core_abi3_rejects_manylinux_2_28(tmp_path: Path) -> None:
-    wheel = tmp_path / "meshy_dcc_core-1.0.0-cp38-abi3-manylinux_2_28_x86_64.whl"
+# Built outside the manylinux container, or for a glibc newer than 2.28.
+@pytest.mark.parametrize("platform_tag", ["linux_x86_64", "manylinux_2_34_x86_64"])
+def test_core_abi3_rejects_other_linux_tags(tmp_path: Path, platform_tag: str) -> None:
+    wheel = tmp_path / f"meshy_dcc_core-1.0.0-cp38-abi3-{platform_tag}.whl"
     _write_wheel(wheel, pure=False, with_core=True)
     errors = validate_wheel(wheel, "abi3", "linux-x86_64", load_contract(_REPO_ROOT))
-    assert any("manylinux_2_28_x86_64" in error and "not allowed" in error for error in errors)
+    assert any(platform_tag in error and "not allowed" in error for error in errors)
 
 
 def test_abi3_accepts_historical_compressed_macos_universal2_tags(tmp_path: Path) -> None:

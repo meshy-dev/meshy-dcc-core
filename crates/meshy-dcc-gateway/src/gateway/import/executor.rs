@@ -8,7 +8,7 @@ use std::time::Instant;
 use serde_json::Value;
 
 use meshy_dcc_cloud::asset::StagedAsset;
-use meshy_dcc_cloud::import_params::SceneImportRequest;
+use meshy_dcc_cloud::import_params::{FileContents, SceneImportRequest};
 pub use meshy_dcc_lifecycle::application::scene_import::{
     IMPORT_CALL_BUDGET, ImportOutcome, parse_import_result,
 };
@@ -20,7 +20,7 @@ use super::types::{
 };
 
 /// Call the target's declared import tool with the staged asset, which
-/// carries animation as `animation` says. The instance must still be live;
+/// holds `contents`. The instance must still be live;
 /// the call never moves to another instance. Returns the outcome and, for
 /// one that did not import, what the service knows of why.
 pub(crate) async fn execute_import(
@@ -29,7 +29,7 @@ pub(crate) async fn execute_import(
     request: &ValidatedImportRequest,
     staged: &StagedAsset,
     textures: &BTreeMap<String, PathBuf>,
-    animation: Option<bool>,
+    contents: &FileContents,
 ) -> (ImportOutcome, ImportDiagnostics) {
     let because = |cause: &'static str| ImportDiagnostics {
         cause: Some(cause),
@@ -97,7 +97,7 @@ pub(crate) async fn execute_import(
         return (outcome, because("skill_load_timeout"));
     }
 
-    let arguments = import_request(declaration, request, staged, textures, animation);
+    let arguments = import_request(declaration, request, staged, textures, contents);
     match host
         .call_tool(
             &entry,
@@ -115,7 +115,7 @@ pub(crate) async fn execute_import(
             let diagnostics = match &outcome {
                 ImportOutcome::Ok { .. } => ImportDiagnostics::default(),
                 _ => ImportDiagnostics {
-                    tool_result: Some(value),
+                    tool_result: Some(value.into()),
                     ..ImportDiagnostics::default()
                 },
             };
@@ -144,14 +144,19 @@ pub(crate) fn import_request(
     request: &ValidatedImportRequest,
     staged: &StagedAsset,
     textures: &BTreeMap<String, PathBuf>,
-    animation: Option<bool>,
+    contents: &FileContents,
 ) -> Value {
     let contract = &declaration.contract;
     SceneImportRequest {
         local_path: &staged.primary_file,
         format: &staged.format,
         name: request.name.as_deref(),
-        animation: animation.filter(|_| contract.accepts_animation),
+        animation: contents.animation.filter(|_| contract.accepts_animation),
+        skeletal: contents.skeletal,
+        animation_names: contents
+            .animation_names
+            .as_ref()
+            .filter(|_| contract.accepts_animation),
         conflict_policy: contract
             .supports_project_open_options
             .then(|| request.conflict_policy.as_str()),

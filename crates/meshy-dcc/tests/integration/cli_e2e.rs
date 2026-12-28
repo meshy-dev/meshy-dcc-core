@@ -1715,7 +1715,7 @@ fn legacy_unsigned_update_is_quarantined_before_version_short_circuit() {
     #[cfg(target_os = "windows")]
     let data_root = appdata.clone();
     #[cfg(target_os = "linux")]
-    let data_root = xdg_data.clone();
+    let data_root = xdg_data.join("meshy-dcc");
     #[cfg(target_os = "macos")]
     let data_root = home.join("Library").join("Application Support");
 
@@ -1886,7 +1886,11 @@ fn dcc_types_lists_release_catalog_without_a_gateway() {
         .find(|entry| entry["dcc_type"] == "blender")
         .unwrap();
     assert_eq!(blender["adapters"][0]["name"], "meshy-dcc-blender");
-    assert_eq!(blender["adapters"][0]["catalog_install_available"], true);
+    // No Linux connector is published yet.
+    assert_eq!(
+        blender["adapters"][0]["catalog_install_available"],
+        cfg!(not(target_os = "linux"))
+    );
     let c4d = types
         .iter()
         .find(|entry| entry["dcc_type"] == "c4d")
