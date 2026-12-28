@@ -2693,7 +2693,13 @@ def test_open_host_with_old_script_path_prefers_a_newer_windows_service(
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.delenv(gsb.ENV_SERVER_BIN, raising=False)
-    monkeypatch.setattr(gsb, "_run_key_candidate", lambda: str(installed))
+    # Discovery kept the default directory spelling, while the Run key
+    # spells the same Windows path differently.
+    if os.name != "nt":
+        import ntpath
+
+        monkeypatch.setattr(gsb, "_path_key", ntpath.normcase)
+    monkeypatch.setattr(gsb, "_run_key_candidate", lambda: str(installed).upper())
     monkeypatch.setattr(gsb, "_known_location_candidates", lambda registry_dir: [str(script), str(installed)])
     monkeypatch.setattr(gsb.shutil, "which", lambda name: str(script) if name == "meshy-dcc" else None)
 

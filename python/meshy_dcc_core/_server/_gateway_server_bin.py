@@ -450,19 +450,25 @@ def _gateway_binary_candidates(registry_dir: Optional[str] = None) -> list[tuple
     # A host already open during setup inherits the old PATH indefinitely.
     # Prefer the verified replacement service only over the default script
     # directory. Leave managed environments and explicit overrides in charge.
-    registered = _run_key_candidate()
-    if registered and candidates and any(binary == registered for binary, _ in candidates):
-        first = candidates[0][0]
-        try:
-            script_dir = _path_key(str(Path.home() / ".local" / "bin"))
-        except (OSError, RuntimeError):
+    run_entry = _run_key_candidate()
+    if not run_entry or len(candidates) < 2:
+        return candidates
+    first = candidates[0][0]
+    try:
+        if _path_key(str(Path(first).parent)) != _path_key(str(Path.home() / ".local" / "bin")):
             return candidates
-        if first != registered and _path_key(str(Path(first).parent)) == script_dir:
-            version, rejected = _gateway_capability(registered)
-            if version and not rejected:
-                old, _ = _gateway_capability(first)
-                if old and _is_older_version(old, version):
-                    candidates.sort(key=lambda pair: pair[0] != registered)
+        # The default directory may have been found before the Run key
+        # and kept with different casing. Probe the retained spelling.
+        key = _path_key(run_entry)
+        registered = next((path for path, _ in candidates[1:] if _path_key(path) == key), None)
+    except (OSError, RuntimeError, ValueError):
+        return candidates
+    if registered:
+        version, rejected = _gateway_capability(registered)
+        if version and not rejected:
+            old, _ = _gateway_capability(first)
+            if old and _is_older_version(old, version):
+                candidates.sort(key=lambda pair: pair[0] != registered)
     return candidates
 
 
