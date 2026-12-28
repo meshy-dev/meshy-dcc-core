@@ -669,7 +669,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             adapter_catalog,
         } => {
             let overrides = parse_adapter_python(&adapter_python)?;
-            let value = Box::pin(run_doctor(doctor.request_with_adapter_probes(
+            let mut value = Box::pin(run_doctor(doctor.request_with_adapter_probes(
                 registry_dir,
                 gateway_host,
                 gateway_port,
@@ -677,6 +677,10 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 adapter_catalog,
             )))
             .await?;
+            // Keep local command paths out of the snapshots used by reports.
+            if let Some(finding) = crate::application::doctor::cli_path::diagnose() {
+                value["cli"]["path_conflict"] = finding;
+            }
             // A broken adapter install is a real finding: surface it through the
             // exit code instead of reporting `ok` for an unusable host.
             failed =

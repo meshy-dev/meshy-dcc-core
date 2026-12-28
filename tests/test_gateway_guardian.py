@@ -2677,3 +2677,44 @@ def test_auto_ensure_idle_timeout_matches_the_rust_default():
     assert match is not None
     assert int(match.group(1)) == 300
     assert gg._AUTO_ENSURE_GATEWAY_IDLE_TIMEOUT_DEFAULT == 300
+
+
+@pytest.mark.parametrize(
+    ("registered_version", "expected"),
+    [("0.4.3", "installer"), ("0.4.0", "script"), ("0.3.0", "script"), (None, "script")],
+)
+def test_open_host_with_old_script_path_prefers_a_newer_windows_service(
+    tmp_path, monkeypatch, registered_version, expected
+):
+    home = tmp_path / "user"
+    script = _executable(home / ".local/bin/meshy-dcc.exe")
+    installed = _executable(home / "Programs/Meshy DCC/meshy-dcc.exe")
+    other = _executable(tmp_path / "studio/meshy-dcc.exe")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.delenv(gsb.ENV_SERVER_BIN, raising=False)
+    # Discovery kept the default directory spelling, while the Run key
+    # spells the same Windows path differently.
+    if os.name != "nt":
+        import ntpath
+
+        monkeypatch.setattr(gsb, "_path_key", ntpath.normcase)
+    monkeypatch.setattr(gsb, "_run_key_candidate", lambda: str(installed).upper())
+    monkeypatch.setattr(gsb, "_known_location_candidates", lambda registry_dir: [str(script), str(installed)])
+    monkeypatch.setattr(gsb.shutil, "which", lambda name: str(script) if name == "meshy-dcc" else None)
+
+    def probe(binary):
+        if binary == str(installed):
+            return (registered_version, True) if registered_version else None
+        return "0.4.0", True
+
+    monkeypatch.setattr(gsb, "_probe_server_binary", probe)
+    want = str(installed if expected == "installer" else script)
+    assert gsb._resolve_server_bin() == want
+    assert gsb.resolve_takeover_binary("0.4.0") == (want, "")
+    monkeypatch.setattr(gsb.shutil, "which", lambda name: None)
+    assert gsb._resolve_server_bin() == want
+    monkeypatch.setattr(gsb.shutil, "which", lambda name: str(other))
+    assert gsb._resolve_server_bin() == str(other)
+    monkeypatch.setenv(gsb.ENV_SERVER_BIN, str(script))
+    assert gsb._resolve_server_bin() == str(script)
