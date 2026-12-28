@@ -605,7 +605,8 @@ async fn a_failed_start_reports_how_to_recover_its_running_host() {
     // Reuse can bind the instance even if the original controller exited
     // before saving a result. The owner still needs a live observation.
     let store = LifecycleStore::new(&registry);
-    let mut interrupted = store.load(&id).unwrap().unwrap();
+    let original = store.load(&id).unwrap().unwrap();
+    let mut interrupted = original.clone();
     interrupted.blocking_state = None;
     let managed = interrupted.management.as_mut().unwrap();
     managed.state = "running".into();
@@ -618,6 +619,7 @@ async fn a_failed_start_reports_how_to_recover_its_running_host() {
     assert!(recovered.get("result").is_none());
     assert_eq!(recovered["recovery"], live["recovery"]);
 
+    store.save(&original).unwrap();
     std::fs::write(project.join("finish"), b"").unwrap();
     let after = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -640,7 +642,7 @@ async fn a_failed_start_reports_how_to_recover_its_running_host() {
     assert!(foreign, "another caller must not see this launch");
     assert_eq!(still_waiting["recovery"]["state"], "awaiting_registration");
     assert_eq!(
-        live["result"]["recovery"]["state"],
+        after["result"]["recovery"]["state"],
         "awaiting_registration"
     );
     assert_eq!(after["recovery"]["state"], "exited", "{after}");

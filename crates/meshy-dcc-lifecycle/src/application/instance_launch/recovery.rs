@@ -70,12 +70,15 @@ impl LaunchState {
 /// A live observation of the original operation, separate from its saved result.
 #[must_use]
 pub fn launch_recovery(registry_dir: &Path, operation: &LifecycleOperation) -> Option<Value> {
-    let timed_out = operation
-        .management
-        .as_ref()
-        .and_then(|m| m.result.as_ref())
-        .is_some_and(|result| result.get("recovery").is_some());
-    (operation.launched && operation.owned && (operation.instance_id.is_none() || timed_out))
+    // Reuse can fill in the instance after a timeout or controller exit.
+    // The original caller still needs the observation in both cases.
+    let incomplete = operation.management.as_ref().is_some_and(|managed| {
+        managed
+            .result
+            .as_ref()
+            .is_none_or(|result| result.get("recovery").is_some())
+    });
+    (operation.launched && operation.owned && (operation.instance_id.is_none() || incomplete))
         .then(|| observe(registry_dir, operation).report(operation))
 }
 
