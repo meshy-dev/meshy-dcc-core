@@ -47,8 +47,11 @@ function Remove-ScriptInstall([string] $Bin, [string] $NewVersion, $Records) {
     $server = Join-Path $Bin 'meshy-dcc-server.exe'
     $launcher = Join-Path $Bin 'meshy-dcc-launcher.exe'
     $hash = Get-BinaryHash $cli
+    # Records are stable releases. An equal numeric version (including
+    # a prerelease of it) never supersedes the installed stable release.
+    $numeric = [version]($NewVersion -split '[-+]', 2)[0]
     foreach ($record in $Records) {
-        if ($record.cli -ne $hash -or [version]$record.version -ge [version]$NewVersion) { continue }
+        if ($record.cli -ne $hash -or [version]$record.version -ge $numeric) { continue }
         if ($record.server -ne (Get-BinaryHash $server)) { return $false }
         if ($record.launcher -and $record.launcher -ne (Get-BinaryHash $launcher)) { return $false }
         [IO.File]::Delete($cli)

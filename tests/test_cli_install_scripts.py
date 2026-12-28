@@ -1413,12 +1413,12 @@ $records = @([pscustomobject]@{version='0.4.0'; cli=$hash; server=$hash; launche
 [IO.File]::WriteAllText($managed, '{}')
 if (Remove-ScriptInstall $bin '0.4.3' $records) { throw 'package manager' }
 [IO.File]::Delete($managed)
-if (Remove-ScriptInstall $bin '0.3.0' $records) { throw 'newer' }
+if (Remove-ScriptInstall $bin '0.4.0-rc.1' $records) { throw 'newer' }
 [IO.File]::WriteAllText($launcher, 'someone else')
 if (Remove-ScriptInstall $bin '0.4.3' $records) { throw 'unknown' }
 if ([IO.File]::ReadAllText($launcher) -ne 'someone else') { throw 'changed' }
 [IO.File]::WriteAllText($launcher, 'fixture')
-if (!(Remove-ScriptInstall $bin '0.4.3' $records)) { throw 'verified' }
+if (!(Remove-ScriptInstall $bin '0.4.3-rc.1' $records)) { throw 'verified' }
 if ((Test-Path $cli) -or (Test-Path $server) -or (Test-Path $launcher)) { throw 'left behind' }
 if ([IO.File]::ReadAllText($other) -ne 'fixture') { throw 'other' }
 """,

@@ -51,6 +51,9 @@ one version line.
   on the user PATH and removes verified older script binaries. Open a new
   terminal and restart agents. `meshy-dcc doctor` lists competing command
   paths and points out older versions that come first.
+- On Windows, a connector using this release can find the newer registered
+  gateway even if its app still has the old script directory first on PATH.
+- The Windows link handler identifies itself as Meshy DCC in browser prompts.
 - Running an older CLI leaves an agent Skill updated by this release alone.
 - The overview says the gateway keeps running when its idle timer is off.
 

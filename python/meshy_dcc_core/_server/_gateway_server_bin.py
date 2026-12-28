@@ -437,7 +437,7 @@ def _known_location_candidates(registry_dir: Optional[str] = None) -> list[str]:
 
 
 def _gateway_binary_candidates(registry_dir: Optional[str] = None) -> list[tuple[str, str]]:
-    """``(binary, source)`` pairs: PATH first, then the known install locations."""
+    """PATH then known locations, accounting for hosts opened before Windows setup."""
     candidates: list[tuple[str, str]] = []
     for name in _GATEWAY_BINARY_STEMS:
         binary = shutil.which(name)
@@ -447,6 +447,22 @@ def _gateway_binary_candidates(registry_dir: Optional[str] = None) -> list[tuple
     for binary in _known_location_candidates(registry_dir):
         if _path_key(binary) not in on_path:
             candidates.append((binary, "install location"))
+    # A host already open during setup inherits the old PATH indefinitely.
+    # Prefer the verified replacement service only over the default script
+    # directory. Leave managed environments and explicit overrides in charge.
+    registered = _run_key_candidate()
+    if registered and candidates and any(binary == registered for binary, _ in candidates):
+        first = candidates[0][0]
+        try:
+            script_dir = _path_key(str(Path.home() / ".local" / "bin"))
+        except (OSError, RuntimeError):
+            return candidates
+        if first != registered and _path_key(str(Path(first).parent)) == script_dir:
+            version, rejected = _gateway_capability(registered)
+            if version and not rejected:
+                old, _ = _gateway_capability(first)
+                if old and _is_older_version(old, version):
+                    candidates.sort(key=lambda pair: pair[0] != registered)
     return candidates
 
 
@@ -458,7 +474,8 @@ def _resolve_server_bin(registry_dir: Optional[str] = None) -> str:
     1. ``MESHY_DCC_SERVER_BIN`` — explicit operator override.
     2. ``shutil.which("meshy-dcc")`` then ``shutil.which("meshy-dcc-server")``
        — the PATH of the current environment. Under a managed (Rez/pip)
-       deployment this is the resolved binary.
+       deployment this is the resolved binary. A newer registered Windows
+       gateway precedes the default script copy on a stale PATH.
     3. The known install locations (see ``_known_location_candidates``).
        A verified gateway from any of these takes precedence over a PATH
        candidate with an inconclusive probe.

@@ -38,6 +38,7 @@ fn inspect(dirs: impl IntoIterator<Item = PathBuf>, current: &Path) -> Option<Va
         let Ok(real) = path.canonicalize() else {
             continue;
         };
+        let real = npm_target(&real).unwrap_or(real);
         if seen.insert(real.clone()) {
             paths.push((path, real));
         }
@@ -99,25 +100,50 @@ fn executable(path: &Path) -> bool {
     meta.is_file()
 }
 
+// Match the optional dependency selected by npm/meshy-dcc/bin/meshy-dcc.js.
+const NPM_PLATFORM: &str = if cfg!(windows) {
+    "@meshy-ai/meshy-dcc-win32-x64"
+} else if cfg!(target_os = "macos") {
+    "@meshy-ai/meshy-dcc-darwin-arm64"
+} else {
+    "@meshy-ai/meshy-dcc-linux-x64"
+};
+
+fn npm_target(path: &Path) -> Option<PathBuf> {
+    let package = match path.file_name()?.to_str()? {
+        "meshy-dcc.js" => path.parent()?.parent()?.to_owned(),
+        "meshy-dcc.cmd" | "meshy-dcc.ps1" => {
+            let dir = path.parent()?;
+            if dir.ends_with(".bin") {
+                dir.parent()?.join("meshy-dcc")
+            } else {
+                dir.join("node_modules/meshy-dcc")
+            }
+        }
+        _ => return None,
+    };
+    // npm may hoist the platform dependency next to the wrapper.
+    [package.join("node_modules"), package.parent()?.to_owned()]
+        .into_iter()
+        .map(|dir| {
+            dir.join(NPM_PLATFORM)
+                .join("bin")
+                .join(format!("meshy-dcc{}", std::env::consts::EXE_SUFFIX))
+        })
+        .find(|exe| {
+            exe.is_file()
+                && package_manager::read_marker_for(exe)
+                    .is_some_and(|m| m.manager == "npm" && m.distribution == "meshy-dcc")
+        })?
+        .canonicalize()
+        .ok()
+}
+
 fn version_of(path: &Path) -> Option<String> {
     if let Some(marker) = package_manager::read_marker_for(path)
         && marker.distribution == "meshy-dcc"
     {
         return Some(marker.version);
-    }
-    // npm resolves through a .cmd wrapper on Windows and a symlink on Unix.
-    let package = match path.file_name()?.to_str()? {
-        "meshy-dcc.js" => Some(path.parent()?.parent()?.join("package.json")),
-        "meshy-dcc.cmd" | "meshy-dcc.ps1" => {
-            Some(path.parent()?.join("node_modules/meshy-dcc/package.json"))
-        }
-        _ => None,
-    };
-    if let Some(file) = package {
-        let meta: Value = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
-        if meta["name"] == "meshy-dcc" {
-            return meta["version"].as_str().map(str::to_owned);
-        }
     }
     // Earlier standalone releases have no version resource or receipt.
     if path.metadata().ok()?.len() > 256 * 1024 * 1024 {
@@ -166,5 +192,38 @@ mod tests {
         assert_eq!(finding["copies"][0]["version"], "0.2.0");
         assert!(finding["hint"].as_str().unwrap().contains("PATH"));
         assert!(inspect([new.clone(), new], &exe).is_none());
+    }
+
+    #[test]
+    fn npm_wrapper_and_its_platform_binary_count_once_per_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let install = |prefix: &str| {
+            let bin = root.path().join(prefix);
+            let package = bin.join("node_modules/meshy-dcc");
+            let platform = package.join("node_modules").join(NPM_PLATFORM).join("bin");
+            fs::create_dir_all(&platform).unwrap();
+            let exe = platform.join(format!("meshy-dcc{}", std::env::consts::EXE_SUFFIX));
+            fs::write(&exe, "native").unwrap();
+            fs::write(platform.join(package_manager::MARKER_FILE_NAME), r#"{"schema_version":1,"distribution":"meshy-dcc","manager":"npm","version":"0.4.0"}"#).unwrap();
+            #[cfg(windows)]
+            fs::write(bin.join("meshy-dcc.cmd"), "wrapper").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{PermissionsExt, symlink};
+                let js = package.join("bin/meshy-dcc.js");
+                fs::create_dir_all(js.parent().unwrap()).unwrap();
+                fs::write(&js, "wrapper").unwrap();
+                fs::set_permissions(&js, fs::Permissions::from_mode(0o755)).unwrap();
+                symlink(js, bin.join("meshy-dcc")).unwrap();
+            }
+            (bin, exe)
+        };
+        let (one, exe) = install("one");
+        assert!(inspect([one.clone()], &exe).is_none());
+        let (two, _) = install("two");
+        let scan = inspect([two.clone(), one], &exe).unwrap();
+        assert_eq!(scan["copies"].as_array().unwrap().len(), 2);
+        assert!(Path::new(scan["first"].as_str().unwrap()).starts_with(two));
+        assert_eq!(scan["copies"][1]["running"], true);
     }
 }

@@ -3017,6 +3017,7 @@ dependencies = [
 name = "meshy-dcc-launcher"
 version = "0.4.2"
 dependencies = [
+ "find-msvc-tools",
  "serde_json",
  "windows-sys 0.61.2",
  "workspace-hack",
