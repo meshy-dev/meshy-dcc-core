@@ -65,6 +65,7 @@ makensis -V2 -INPUTCHARSET UTF8 \
     "-DVI_VERSION=$VI_VERSION" \
     "-DBIN_DIR=$(native "$BIN_DIR")" \
     "-DICON=$(native "$ROOT/packaging/windows/meshy-dcc.ico")" \
+    "-DLOGO_DIR=$(native "$ROOT/packaging/windows")" \
     "-DOUT_FILE=$(native "$OUT_DIR/$OUT_NAME")" \
     "$(native "$ROOT/packaging/windows/meshy-dcc.nsi")"
 

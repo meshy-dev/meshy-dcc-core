@@ -2,21 +2,28 @@
 //! a host without a project, through the launch plan its install recorded.
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
-use meshy_dcc_lifecycle::application::instance_launch::{StartHostRequest, start_host};
-use meshy_dcc_lifecycle::domain::start_instance::BlockingState;
+use meshy_dcc_lifecycle::application::instance_launch::{
+    HostProcesses, StartHostRequest, start_host,
+};
+pub use meshy_dcc_lifecycle::domain::start_instance::HOST_RESTART_REQUIRED;
+use meshy_dcc_lifecycle::domain::start_instance::{AMBIGUOUS_INSTANCE, BlockingState};
 
 use super::host::HostError;
 use super::jobs::LAUNCH_START_TIMEOUT;
 
-/// Start the installed host `dcc_type` and wait until it is ready. Returns
-/// the ID of the instance this start created.
+/// Start the installed host `dcc_type`, whose connector was installed at
+/// `installed_at`, and wait until it is ready. Returns the ID of the instance
+/// this start created, or of the copy among `processes` the user opened a
+/// moment ago. An open copy without its connector is `host_restart_required`.
 pub(crate) async fn launch_host(
     registry_dir: &Path,
     dcc_type: &str,
+    installed_at: Option<SystemTime>,
+    processes: HostProcesses,
 ) -> Result<Option<String>, HostError> {
     let report = start_host(StartHostRequest {
         dcc_type: dcc_type.to_string(),
@@ -24,6 +31,8 @@ pub(crate) async fn launch_host(
         // Leave the job's own limit on the start the last word.
         timeout: LAUNCH_START_TIMEOUT.saturating_sub(Duration::from_secs(5)),
         interval: Duration::from_millis(500),
+        installed_at,
+        processes,
     })
     .await
     .map_err(|error| {
@@ -47,6 +56,12 @@ pub(crate) async fn launch_host(
     let error = match blocking {
         Some(BlockingState::Timeout) => {
             HostError::new("launch_timeout", message, false).because("launch_timeout")
+        }
+        Some(state @ BlockingState::RestartRequired) => {
+            HostError::new(HOST_RESTART_REQUIRED, message, false).because(state.as_str())
+        }
+        Some(state @ BlockingState::AmbiguousReuse) => {
+            HostError::new(AMBIGUOUS_INSTANCE, message, false).because(state.as_str())
         }
         // Why the start stopped, as the lifecycle names it.
         Some(state) if state != BlockingState::None => {

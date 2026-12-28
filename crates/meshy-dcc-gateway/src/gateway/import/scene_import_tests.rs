@@ -28,6 +28,12 @@ use super::{
 };
 use crate::gateway::state::GatewayState;
 
+#[path = "launch_account_tests.rs"]
+mod launch_account_tests;
+#[cfg(unix)]
+#[path = "running_host_tests.rs"]
+mod running_host_tests;
+
 const PREFIX: &str = "/imports";
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
@@ -68,6 +74,7 @@ type Respond = Arc<dyn Fn(&str, &Value) -> Value + Send + Sync>;
 /// A connector's MCP endpoint that records every `tools/call`.
 struct Adapter {
     port: u16,
+    import_timeout_ms: Arc<Mutex<Option<u64>>>,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
     _stop: tokio::sync::oneshot::Sender<()>,
 }
@@ -99,6 +106,9 @@ impl Adapter {
 /// [`rest_answer`] a respond function returns.
 async fn adapter(respond: Respond, delay: Option<Duration>) -> Adapter {
     let calls = Arc::new(Mutex::new(Vec::new()));
+    let import_timeout_ms = Arc::new(Mutex::new(None));
+    let rest_timeout = import_timeout_ms.clone();
+    let mcp_timeout = import_timeout_ms.clone();
     let seen = calls.clone();
     let rest_seen = calls.clone();
     let rest_respond = respond.clone();
@@ -117,6 +127,8 @@ async fn adapter(respond: Respond, delay: Option<Duration>) -> Adapter {
                 "/v1/call",
                 post(
                     move |headers: axum::http::HeaderMap, axum::Json(call): axum::Json<Value>| {
+                        *rest_timeout.lock() =
+                            meshy_dcc_jsonrpc::timeout_ms_from_meta(call.get("meta"));
                         let seen = rest_seen.clone();
                         let respond = rest_respond.clone();
                         async move {
@@ -162,6 +174,8 @@ async fn adapter(respond: Respond, delay: Option<Duration>) -> Adapter {
             .route(
                 "/mcp",
                 post(move |axum::Json(rpc): axum::Json<Value>| {
+                    *mcp_timeout.lock() =
+                        meshy_dcc_jsonrpc::timeout_ms_from_meta(rpc.pointer("/params/_meta"));
                     let seen = seen.clone();
                     let respond = respond.clone();
                     async move {
@@ -192,6 +206,7 @@ async fn adapter(respond: Respond, delay: Option<Duration>) -> Adapter {
     .await;
     Adapter {
         port,
+        import_timeout_ms,
         calls,
         _stop: stop,
     }
@@ -526,7 +541,7 @@ async fn targets_list_every_instance_with_its_declared_import_support() {
     );
     assert_eq!(
         find(&invalid)["upgrade_command"],
-        "meshy-dcc install --dcc-type zbrush --project <project-folder> --execute"
+        "meshy-dcc install --dcc-type zbrush --execute"
     );
     assert_eq!(find(&unsupported)["upgrade_command"], Value::Null);
     assert_eq!(find(&newer)["upgrade_command"], Value::Null);
@@ -1098,6 +1113,7 @@ async fn sync_errors_say_whether_retrying_can_help() {
             per_project: false,
             can_auto_launch: true,
             installed: true,
+            ..InstalledDccInfo::default()
         },
         InstalledDccInfo {
             dcc_type: "unity".into(),
@@ -1106,6 +1122,7 @@ async fn sync_errors_say_whether_retrying_can_help() {
             per_project: true,
             can_auto_launch: false,
             installed: true,
+            ..InstalledDccInfo::default()
         },
     ]));
     let service = ImportService::new(Arc::new(host), fetcher(&cdn, staging.path()));
@@ -1420,6 +1437,38 @@ async fn read_back_has_a_fixed_shape_without_paths() {
     );
     assert!(job.get("details").is_none(), "{job}");
 
+    // What the connector says of the animations, and nothing it does not say.
+    for (extra, expected) in [
+        (
+            json!({"imported_animations": ["Walking"], "imported_animation_count": 1,
+                   "expected_animation_count": 8, "other": "x"}),
+            json!({"imported_animations": ["Walking"], "imported_animation_count": 1,
+                   "expected_animation_count": 8}),
+        ),
+        (
+            json!({"imported_animations": [], "imported_animation_count": 0}),
+            json!({"imported_animations": [], "imported_animation_count": 0}),
+        ),
+        (
+            json!({"imported_animations": "Walking", "imported_animation_count": -1,
+                   "expected_animation_count": null}),
+            json!({}),
+        ),
+    ] {
+        let warnings = json!([{"code": "missing_animations", "message": "1 of 8"}]);
+        let result = json!({"success": true, "context": {
+            "success": true, "imported_nodes": ["Hero"], "warnings": warnings, "extra": extra
+        }});
+        let (job, _, _) = import_once(Arc::new(move |_, _| mcp_text(&result, false)), None).await;
+        let mut readback = json!({
+            "imported_nodes": ["Hero"], "imported_count": 1, "warnings": warnings
+        });
+        for (key, value) in expected.as_object().unwrap() {
+            readback[key] = value.clone();
+        }
+        assert_eq!(job["readback"], readback, "{job}");
+    }
+
     let data_result = json!({"success": true, "data": {
         "success": true, "imported_nodes": many, "warnings": []
     }});
@@ -1455,6 +1504,81 @@ async fn a_reported_failure_is_import_failed_with_the_error_message() {
     );
     assert!(job.get("details").is_none(), "{job}");
     assert!(staged_dirs(&root).is_empty());
+}
+
+/// Both the indexed REST path and the MCP fallback must outlast the
+/// gateway's usual two minutes. Advance time only after dispatch.
+#[tokio::test]
+async fn a_multi_animation_import_can_take_more_than_two_minutes() {
+    for indexed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let mut gs = gateway_state(dir.path());
+        gs.backend_timeout = Duration::from_secs(120);
+        let cdn = cdn().await;
+        let adapter = adapter(
+            Arc::new(|_, _| mcp_text(&imported(&["Hero"]), false)),
+            Some(Duration::from_secs(125)),
+        )
+        .await;
+        let id = register(
+            &gs,
+            "blender",
+            adapter.port,
+            Some(declaration("blender", &["glb"], true, false)),
+            OLD,
+        );
+        if indexed {
+            index_import_tool(&gs, "blender", &id);
+        }
+        let redeemer = MockRedeemer::signed_in();
+        redeemer.answer(
+            &ticket(1),
+            MockAnswer::Skinned {
+                url: cdn.url("/hero.glb"),
+                format: "glb".into(),
+                animations: vec!["Walk".into(), "Run".into()],
+            },
+        );
+        let app = routes(&service_for(&gs, &cdn, staging.path()).with_ticket_redeemer(redeemer));
+        let (status, accepted) =
+            post_import(&app, json!({"dcc_type": "blender", "ticket": ticket(1)})).await;
+        assert_eq!(status, 202, "{accepted}");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while adapter.import_calls().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let forwarded = adapter.import_timeout_ms.lock().expect("host deadline");
+        assert!(
+            (125_000..=134_500).contains(&forwarded),
+            "indexed={indexed}: {forwarded}"
+        );
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(122)).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::time::resume();
+        let job = settle(&app, accepted["job_id"].as_str().unwrap()).await;
+        assert_eq!(job["status"], "ok", "indexed={indexed}: {job}");
+        assert_eq!(adapter.import_calls().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn an_unindexed_import_without_time_to_dispatch_never_reaches_the_host() {
+    let (job, adapter, _) = import_with(
+        Arc::new(|_, _| mcp_text(&imported(&["Late"]), false)),
+        None,
+        Some(Duration::from_millis(400)),
+        "/hero.glb",
+        "glb",
+    )
+    .await;
+    assert_eq!(job["code"], "instance_offline", "{job}");
+    assert!(adapter.import_calls().is_empty());
 }
 
 /// A call that reached the connector and then timed out may have imported:
@@ -2230,12 +2354,21 @@ struct LaunchHost {
     register_after: Mutex<Duration>,
     launches: AtomicUsize,
     report_id: bool,
+    /// An instance that gets ready right after the starting ones were read.
+    ready_next: Mutex<Option<ServiceEntry>>,
 }
 
 #[async_trait::async_trait]
 impl ImportHost for LaunchHost {
     async fn live_instances(&self) -> Vec<ServiceEntry> {
         self.gateway.live_instances().await
+    }
+    async fn booting_instances(&self) -> Vec<ServiceEntry> {
+        let booting = self.gateway.booting_instances().await;
+        if let Some(entry) = self.ready_next.lock().take() {
+            self.gs.registry.register(entry).unwrap();
+        }
+        booting
     }
     fn instance_status(&self, entry: &ServiceEntry) -> String {
         self.gateway.instance_status(entry)
@@ -2254,6 +2387,7 @@ impl ImportHost for LaunchHost {
             per_project: false,
             can_auto_launch: true,
             installed: true,
+            ..InstalledDccInfo::default()
         }]
     }
     async fn launch_host(&self, dcc_type: &str) -> Result<Option<String>, HostError> {
@@ -2344,6 +2478,7 @@ async fn launch_setup_for(
         register_after: Mutex::new(Duration::from_millis(600)),
         launches: AtomicUsize::new(0),
         report_id,
+        ready_next: Mutex::default(),
     });
     let service = ImportService::new(host.clone(), fetcher(&cdn, staging.path()));
     let app = routes(&service);
@@ -2706,6 +2841,7 @@ impl ImportHost for PlanLaunchHost {
             per_project: false,
             can_auto_launch: true,
             installed: true,
+            ..InstalledDccInfo::default()
         }]
     }
     async fn launch_host(&self, dcc_type: &str) -> Result<Option<String>, HostError> {

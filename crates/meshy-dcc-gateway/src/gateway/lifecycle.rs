@@ -1,6 +1,7 @@
 //! Bounded native lifecycle surface; backend execution retains its four tools.
 
 use meshy_dcc_lifecycle::application::lifecycle::{self, CallerContext, LifecycleRequest};
+use meshy_dcc_lifecycle::domain::start_instance::ProjectPathError;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -72,7 +73,7 @@ pub fn read_tool_definition() -> Value {
 pub fn tool_definition() -> Value {
     json!({
         "name":TOOL,
-        "description":"Configure native projects and open, reuse or safely stop Blender, Godot, Unity and other DCC applications through Core. Use configure_project for an existing native project after its adapter has been prepared, then start with the same project. Each mutation requires a stable request_id and promptly returns an operation_id; query operation (also by original request_id after a lost reply) or wait. Keep the original handle; a timeout never authorizes replay. software, operation, wait and active_work are observations, also available through the read-only lifecycle_read tool. stop requires the original owned launch operation_id and a new request_id; it never discards unsaved work. Use search/describe/load_skill/call for actual host work and readback.",
+        "description":"Configure native projects and open, reuse or safely stop Blender, Godot, Unity and other DCC applications through Core. Use configure_project for an existing native project after its adapter has been prepared, then start with the same project. Each mutation requires a stable request_id and promptly returns an operation_id; query operation (also by original request_id after a lost reply) or wait. Keep the original handle; a timeout never authorizes replay. software, operation, wait and active_work are observations, also available through the read-only lifecycle_read tool. stop requires the original owned launch operation_id and a new request_id; it never discards unsaved work. After a registration timeout, query the original operation for live recovery. Without a verified connector, ask the user to save and close in the app. Use search/describe/load_skill/call for actual host work and readback.",
         "inputSchema":{
             "type":"object","additionalProperties":false,"required":["action"],
             "properties":{
@@ -142,11 +143,18 @@ fn admit(gs: &GatewayState, meta: Option<&Value>) -> anyhow::Result<Option<u64>>
 
 fn outcome(result: anyhow::Result<Value>) -> (Value, bool) {
     match result {
-        Ok(value) => (value, false),
-        Err(error) => (
-            json!({"schema_version":1,"error":error.to_string(),"not_admitted":true}),
-            true,
-        ),
+        Ok(mut value) => {
+            gateway_start_observation(&mut value);
+            (value, false)
+        }
+        Err(error) => {
+            let mut answer =
+                json!({"schema_version":1,"error":error.to_string(),"not_admitted":true});
+            if let Some(path) = error.downcast_ref::<ProjectPathError>() {
+                path.write_details(&mut answer);
+            }
+            (answer, true)
+        }
     }
 }
 
@@ -188,7 +196,7 @@ async fn observe(
 
 /// Serve `lifecycle_read`. The action is parsed into an [`Observation`], so
 /// there is no path from here to an operation that changes state.
-pub async fn dispatch_read_value(
+async fn dispatch_read_value(
     gs: &GatewayState,
     args: &Value,
     meta: Option<&Value>,
@@ -218,13 +226,48 @@ pub async fn dispatch_read_value(
     outcome(result)
 }
 
+// A gateway may have its own registry. Keep observations on this connection
+// instead of sending the caller to a CLI with a different local registry.
+pub(super) fn gateway_start_observation(operation: &mut Value) {
+    use super::native_resources::instances::ROOT_URI;
+
+    if operation["action"] != "start" {
+        return;
+    }
+    let Some(result) = operation.get_mut("result") else {
+        return;
+    };
+    // The routable view omits registrations that are still booting.
+    let diagnostic = format!("{ROOT_URI}?include_stale=true");
+    let uri = match result["next_action"]["id"].as_str() {
+        Some("wait_for_instance") => {
+            let Some(id) = result["instance_id"].as_str() else {
+                return;
+            };
+            format!("{diagnostic}&instance_id={id}&verbose=true")
+        }
+        Some("check_running_host" | "select_exact_instance") => diagnostic,
+        Some("restart_host") if result["owned"] == false => diagnostic,
+        _ => return,
+    };
+    if let Some(action) = result["next_action"].as_object_mut() {
+        action.remove("command");
+        let request = json!({"method":"resources/read","params":{"uri":uri}});
+        action.insert("request".into(), request);
+    }
+}
+
 pub async fn dispatch_value(
     gs: &GatewayState,
+    tool: &str,
     args: &Value,
     meta: Option<&Value>,
     session: &str,
     context: Option<&AgentContext>,
 ) -> (Value, bool) {
+    if tool == READ_TOOL {
+        return dispatch_read_value(gs, args, meta, session, context).await;
+    }
     let result = async {
         let budget = admit(gs, meta)?;
         let request: LifecycleRequest = serde_json::from_value(args.clone())?;
@@ -370,10 +413,6 @@ pub async fn dispatch(
     session: &str,
     context: Option<&AgentContext>,
 ) -> (String, bool) {
-    let (value, failed) = if tool == READ_TOOL {
-        dispatch_read_value(gs, args, meta, session, context).await
-    } else {
-        dispatch_value(gs, args, meta, session, context).await
-    };
+    let (value, failed) = dispatch_value(gs, tool, args, meta, session, context).await;
     (value.to_string(), failed)
 }

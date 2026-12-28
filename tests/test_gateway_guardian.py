@@ -1248,6 +1248,23 @@ def test_build_gateway_daemon_command_uses_adapter_idle_timeout_by_default(monke
     assert env["MESHY_DCC_GATEWAY_IDLE_TIMEOUT_SECS"] == str(gg._AUTO_ENSURE_GATEWAY_IDLE_TIMEOUT_DEFAULT)
 
 
+def _isolate_service(monkeypatch, home, platform):
+    monkeypatch.setattr(gws.sys, "platform", platform)
+    monkeypatch.setattr(gws.os, "getuid", lambda: 501, raising=False)
+    monkeypatch.setattr(gws.Path, "home", classmethod(lambda _cls: home))
+    for variable in (
+        "MESHY_DCC_GATEWAY_IDLE_TIMEOUT_SECS",
+        "MESHY_DCC_GATEWAY_REMOTE_PORT",
+        "XDG_CONFIG_HOME",
+        *gws._OPTIONS,
+        *gws.SERVICE_BLIND_ENV,
+        *gws._CI_VARS,
+        "DO_NOT_TRACK",
+        "MESHY_DCC_TELEMETRY",
+    ):
+        monkeypatch.delenv(variable, raising=False)
+
+
 class _Launchd:
     """Stands in for ``launchctl``: runs the job when it is told to."""
 
@@ -1260,21 +1277,9 @@ class _Launchd:
         self.environment = {"path": "nope", "XPC_SERVICE_NAME": "ai.meshy.dcc.gateway"}
         self._loaded = loaded
         self._plist_path = plist_path or home / "Library" / "LaunchAgents" / "ai.meshy.dcc.gateway.plist"
-        monkeypatch.setattr(gws.sys, "platform", "darwin")
-        monkeypatch.setattr(gws.os, "getuid", lambda: 501, raising=False)
-        monkeypatch.setattr(gws.Path, "home", classmethod(lambda _cls: home))
+        _isolate_service(monkeypatch, home, "darwin")
         monkeypatch.setattr(gws, "_registered_command", lambda: [str(self.program), "gateway", "--gateway-persist"])
         monkeypatch.setattr(gws, "_launchctl", self._launchctl)
-        for variable in (
-            "MESHY_DCC_GATEWAY_IDLE_TIMEOUT_SECS",
-            "MESHY_DCC_GATEWAY_REMOTE_PORT",
-            *gws._OPTIONS,
-            *gws.SERVICE_BLIND_ENV,
-            *gws._CI_VARS,
-            "DO_NOT_TRACK",
-            "MESHY_DCC_TELEMETRY",
-        ):
-            monkeypatch.delenv(variable, raising=False)
 
     def _launchctl(self, *args):
         self.calls.append(args[0])
@@ -1426,6 +1431,86 @@ def test_a_registered_service_leaves_other_ports_and_chosen_timeouts_alone(tmp_p
     _result, launched = _ensure_with_service(monkeypatch, tmp_path, launchd)
     assert launched[0][-1] == "60"
     assert "kickstart" not in launchd.calls
+
+
+class _Systemd:
+    """Stands in for ``systemctl --user``: runs the unit when it is told to."""
+
+    # The line `service install` writes; systemd.rs tests the same escapes.
+    EXEC_START = r"""ExecStart=/bin/sh -c "exec \"$$0\" \"$$@\"" "{}/50%% off/meshy-dcc" gateway --gateway-persist"""
+
+    def __init__(self, monkeypatch, home):
+        _isolate_service(monkeypatch, home, "linux")
+        self.program = home / "50% off" / "meshy-dcc"
+        self.fragment = home / ".config" / "systemd" / "user" / "meshy-dcc-gateway.service"
+        self.fragment.parent.mkdir(parents=True, exist_ok=True)
+        unit = f"[Service]\n{self.EXEC_START.format(home.as_posix())}\n"
+        self.fragment.write_text(unit, encoding="utf-8")
+        self.calls: list[str] = []
+        self.pid = 0
+        self.session = "PATH=/usr/bin\nPS1=$'it\\'s\\n'\n"
+        self.environment = ""
+        monkeypatch.setattr(gws, "_systemctl", self._systemctl)
+
+    def _systemctl(self, *args):
+        self.calls.append(args[0])
+        if args[0] == "start":
+            self.pid = 4242
+        if args[0] == "show-environment":
+            return self.session
+        return f"MainPID={self.pid}\nFragmentPath={self.fragment}\nEnvironment={self.environment}\n"
+
+
+@pytest.mark.real_install_locations
+@pytest.mark.skipif(os.name == "nt", reason="the unit names a POSIX path")
+@pytest.mark.parametrize(
+    ("caller", "session", "own", "by_systemd"),
+    [
+        ({}, "", "", True),
+        ({"DO_NOT_TRACK": "1"}, "", "", False),
+        ({"DO_NOT_TRACK": "1"}, "MESHY_DCC_TELEMETRY=0\n", "", True),
+        # The unit's own variables win over the session's.
+        ({"DO_NOT_TRACK": "1"}, "MESHY_DCC_TELEMETRY=0\n", "A=1 MESHY_DCC_TELEMETRY=1", False),
+        ({"MESHY_DCC_GATEWAY_ADMIN_DB": "/a b.db"}, "", "", False),
+        ({"MESHY_DCC_GATEWAY_ADMIN_DB": "/a b.db"}, "", 'A=1 "MESHY_DCC_GATEWAY_ADMIN_DB=/a b.db"', True),
+        ({"MESHY_DCC_GATEWAY_ADMIN_DB": "/a b.db"}, "MESHY_DCC_GATEWAY_ADMIN_DB=$'/a b.db'\n", "", True),
+        # One apostrophe must not hide the other variables.
+        ({"DO_NOT_TRACK": "1"}, "", "C=it's MESHY_DCC_TELEMETRY=0", True),
+        ({"MESHY_DCC_GATEWAY_ADMIN_DB": "/it's.db"}, "MESHY_DCC_GATEWAY_ADMIN_DB=$'/it\\'s.db'\n", "", True),
+    ],
+)
+def test_a_registered_service_is_started_by_systemd(tmp_path, monkeypatch, caller, session, own, by_systemd):
+    systemd = _Systemd(monkeypatch, tmp_path)
+    systemd.session += session
+    systemd.environment = own
+    for variable, value in caller.items():
+        monkeypatch.setenv(variable, value)
+    result, launched = _ensure_with_service(monkeypatch, tmp_path, systemd)
+    assert ("start" in systemd.calls) == by_systemd
+    if by_systemd:
+        assert launched == []
+        assert result["pid"] == 4242
+    else:
+        # Launched here, but it stays up like the service.
+        assert launched[0][launched[0].index("--gateway-idle-timeout-secs") + 1] == "0"
+
+
+def test_the_words_systemd_writes_are_read_as_in_rust():
+    """systemd.rs reads the same samples."""
+    samples = Path(__file__).parent / "fixtures" / "systemd-words.json"
+    for sample in json.loads(samples.read_text(encoding="utf-8")):
+        assert gws._words(sample["text"]) == sample["words"], sample["text"]
+
+
+@pytest.mark.real_install_locations
+@pytest.mark.skipif(os.name == "nt", reason="the unit names a POSIX path")
+def test_a_unit_of_another_home_is_not_started(tmp_path, monkeypatch):
+    systemd = _Systemd(monkeypatch, tmp_path)
+    assert gsb._systemd_unit_candidate() == str(systemd.program)
+    systemd.fragment = "/home/other/.config/systemd/user/meshy-dcc-gateway.service"
+    _result, launched = _ensure_with_service(monkeypatch, tmp_path, systemd)
+    assert launched
+    assert "start" not in systemd.calls
 
 
 def test_the_launchers_agree_on_what_the_service_cannot_see():
@@ -2390,6 +2475,7 @@ def test_known_locations_include_the_install_dirs(monkeypatch, tmp_path):
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv(gsb.ENV_MCP_INSTALL_DIR, str(install_dir))
     monkeypatch.setattr(gsb, "_launch_agent_candidate", lambda: None)
+    monkeypatch.setattr(gsb, "_systemd_unit_candidate", lambda: None)
     monkeypatch.setattr(gsb, "_run_key_candidate", lambda: None)
 
     candidates = gsb._known_location_candidates(str(tmp_path / "registry"))
@@ -2432,6 +2518,7 @@ def test_an_unreadable_install_location_does_not_hide_the_gateway_on_path(monkey
     monkeypatch.setenv(gsb.ENV_MCP_INSTALL_DIR, str(locked / "bin"))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setattr(gsb, "_launch_agent_candidate", lambda: None)
+    monkeypatch.setattr(gsb, "_systemd_unit_candidate", lambda: None)
 
     def _no_registry_access(registry_dir):
         raise PermissionError("registry")
@@ -2590,3 +2677,44 @@ def test_auto_ensure_idle_timeout_matches_the_rust_default():
     assert match is not None
     assert int(match.group(1)) == 300
     assert gg._AUTO_ENSURE_GATEWAY_IDLE_TIMEOUT_DEFAULT == 300
+
+
+@pytest.mark.parametrize(
+    ("registered_version", "expected"),
+    [("0.4.3", "installer"), ("0.4.0", "script"), ("0.3.0", "script"), (None, "script")],
+)
+def test_open_host_with_old_script_path_prefers_a_newer_windows_service(
+    tmp_path, monkeypatch, registered_version, expected
+):
+    home = tmp_path / "user"
+    script = _executable(home / ".local/bin/meshy-dcc.exe")
+    installed = _executable(home / "Programs/Meshy DCC/meshy-dcc.exe")
+    other = _executable(tmp_path / "studio/meshy-dcc.exe")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.delenv(gsb.ENV_SERVER_BIN, raising=False)
+    # Discovery kept the default directory spelling, while the Run key
+    # spells the same Windows path differently.
+    if os.name != "nt":
+        import ntpath
+
+        monkeypatch.setattr(gsb, "_path_key", ntpath.normcase)
+    monkeypatch.setattr(gsb, "_run_key_candidate", lambda: str(installed).upper())
+    monkeypatch.setattr(gsb, "_known_location_candidates", lambda registry_dir: [str(script), str(installed)])
+    monkeypatch.setattr(gsb.shutil, "which", lambda name: str(script) if name == "meshy-dcc" else None)
+
+    def probe(binary):
+        if binary == str(installed):
+            return (registered_version, True) if registered_version else None
+        return "0.4.0", True
+
+    monkeypatch.setattr(gsb, "_probe_server_binary", probe)
+    want = str(installed if expected == "installer" else script)
+    assert gsb._resolve_server_bin() == want
+    assert gsb.resolve_takeover_binary("0.4.0") == (want, "")
+    monkeypatch.setattr(gsb.shutil, "which", lambda name: None)
+    assert gsb._resolve_server_bin() == want
+    monkeypatch.setattr(gsb.shutil, "which", lambda name: str(other))
+    assert gsb._resolve_server_bin() == str(other)
+    monkeypatch.setenv(gsb.ENV_SERVER_BIN, str(script))
+    assert gsb._resolve_server_bin() == str(script)

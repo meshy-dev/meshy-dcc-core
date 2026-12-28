@@ -2,13 +2,17 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-pub use meshy_dcc_cloud::import_params::ConflictPolicy;
+pub use meshy_dcc_cloud::import_params::{ConflictPolicy, PrivateValue};
+pub use meshy_dcc_lifecycle::application::instance_launch::{
+    HostProcess, HostProcesses, HostRunState,
+};
 
 /// Version of the import routes' request and response shapes.
 pub const IMPORT_PROTOCOL_VERSION: u32 = 2;
@@ -35,6 +39,10 @@ pub struct ImportContract {
     /// Formats in the connector's order of preference.
     pub formats: Vec<String>,
     pub accepts_animation: bool,
+    /// Whether every animation of a file is imported; left out when the
+    /// connector does not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accepts_multiple_animations: Option<bool>,
     pub max_file_size_mb: u64,
     pub supports_project_open_options: bool,
 }
@@ -110,7 +118,7 @@ pub struct ImportTarget {
 }
 
 /// Summary of an installed DCC adapter (strictly free of local filesystem paths).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstalledDccInfo {
     pub dcc_type: String,
     pub display_name: String,
@@ -119,6 +127,13 @@ pub struct InstalledDccInfo {
     pub per_project: bool,
     pub can_auto_launch: bool,
     pub installed: bool,
+    /// When the connector was installed. Never serialized.
+    #[serde(skip)]
+    pub installed_at: Option<SystemTime>,
+    /// Whether the host is open, looked up only for a host that can be
+    /// started and has no instance. Never serialized.
+    #[serde(skip)]
+    pub run_state: HostRunState,
 }
 
 /// The command that installs or upgrades one connector on this system.
@@ -141,7 +156,7 @@ pub struct TargetsResponse {
 }
 
 /// A live instance offered on `409 ambiguous_instance`: an instance row
-/// without its import contract.
+/// with only the animation support of its import contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateInstance {
     pub instance_id: String,
@@ -154,6 +169,8 @@ pub struct CandidateInstance {
     pub import_supported: bool,
     pub unsupported_reason: Option<String>,
     pub upgrade_command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accepts_multiple_animations: Option<bool>,
 }
 
 impl From<&ImportTarget> for CandidateInstance {
@@ -169,6 +186,10 @@ impl From<&ImportTarget> for CandidateInstance {
             import_supported: target.import_supported,
             unsupported_reason: target.unsupported_reason.clone(),
             upgrade_command: target.upgrade_command.clone(),
+            accepts_multiple_animations: target
+                .import_contract
+                .as_ref()
+                .and_then(|contract| contract.accepts_multiple_animations),
         }
     }
 }
@@ -338,7 +359,7 @@ pub struct JobStatusResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub readback: Option<Value>,
+    pub readback: Option<PrivateValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -365,7 +386,7 @@ pub struct ImportDiagnostics {
     pub adapter_version: Option<String>,
     /// What the connector's import tool answered a call that did not
     /// import, as it came back.
-    pub tool_result: Option<Value>,
+    pub tool_result: Option<PrivateValue>,
     /// The gateway's error kind of an import call it refused or that broke
     /// (`skill-not-loaded`, `host-died`, ...).
     pub service_error: Option<String>,

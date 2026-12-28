@@ -119,6 +119,34 @@ project evidence. A completed stop means its callback returned; inspect the
 instance/process again to establish exit. Host readback still establishes
 scene changes. Configuration success is not registration or readiness.
 
+An inaccessible, missing, relative or non-directory project path is refused before
+admission, for `start` and `configure_project` alike. The answer is an error with
+`not_admitted: true`, `category: "invalid_input"`, a `reason` and the `input` to
+change. No operation was created, so the corrected request may use the
+same `request_id`. A `failed` start whose `result.category` is `outcome_unknown`
+did start or find the app: follow `result.next_action` and do not start again
+under a new `request_id`. For a timeout, send `result.next_action.request` over
+the same MCP connection. It reads `gateway://instances?include_stale=true`
+so booting registrations remain visible, adding an exact `instance_id` filter
+when the UUID is known. The gateway can have a different registry from the CLI.
+If `capped` is true, page through the remaining rows with `offset`.
+
+The exact lookup requests verbose diagnostics. Check the instance status and
+the latest `diagnostics.readiness` probe for `process`, `dcc`, `skill_catalog`
+and `dispatcher`. Missing or stale probe results do not establish readiness.
+Booting and stale registrations remain unavailable for dispatch.
+See [Refused input and unknown outcomes](instance-lifecycle.md#refused-input-and-unknown-outcomes).
+
+Live lifecycle replies retain project paths for the caller. Trace storage,
+audit previews and traffic recordings mask the submitted paths and omit
+path-bearing strings from replies, including nested diagnostics and JSON text.
+This also applies to observations made with just an operation ID. If a selected
+session contains a redacted lifecycle project, `capture replay` stops before
+sending any requests. Select a different session or issue a new request with
+an explicit test project. For observations, `capture replay --assert outputs-equal`
+compares the recorded form of the live reply. Changes to hidden values alone
+cannot be detected.
+
 `dcc_path` is a `configure_project` selector, never a `start` override. Project
 commands must declare that they consume it; otherwise Core refuses the selector
 before admission. A global adapter with no project commands can retain the
@@ -126,7 +154,7 @@ same verified prepared/published launch target. Other choices require the
 adapter's native project/launch configuration or preparation of a supported
 target; start then consumes the resulting launch plan.
 
-Keep one `request_id` for one mutation and repeat it only with identical
+After admission, keep one `request_id` for one mutation and repeat it only with identical
 arguments to reconcile a lost response. Core returns the original operation
 without dispatching again; changed arguments are refused. The original caller
 is derived from canonical protocol context, never from tool arguments. Provide
@@ -143,11 +171,16 @@ Expiry or cancellation of a wait does not guarantee stopping an installer or
 host; Core retains the original handle and reports uncertainty. No client
 should automatically replay an uncertain mutation.
 
-The MCP surface does not accept model-supplied consent to lose work.
-`discard_unsaved: true` is refused before dispatch. After explicit operator
-confirmation, use the existing CLI `stop-instance --operation-id <original>
---discard-unsaved` workflow. Merely allowing a connection is not discard
-consent. Ordinary MCP stop preserves the adapter's unsaved-work refusal.
+MCP refuses `discard_unsaved: true` before dispatch. Ordinary stop preserves
+the connector's unsaved-work refusal. Only the CLI can pass `--discard-unsaved`
+to a verified connector after explicit operator confirmation. A connection
+alone never grants consent to lose work.
+
+After a project start times out before registration, query the original
+operation. Its top-level `recovery` changes as the app registers or exits.
+The failed result remains a snapshot. Without a verified connector, ask the
+user to save and close in the app. See
+[a host that never registered](instance-lifecycle.md#a-host-that-never-registered).
 
 ## Project creation and reuse
 

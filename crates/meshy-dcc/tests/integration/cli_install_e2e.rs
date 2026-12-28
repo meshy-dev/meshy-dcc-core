@@ -178,18 +178,18 @@ entries:
     .unwrap();
 
     let catalog_path = catalog.path().to_string_lossy().to_string();
-    let plan = run_json(&[
-        "install",
-        "--dcc-type",
-        "maya",
-        "--version",
-        "2026",
-        "--catalog",
-        &catalog_path,
-    ]);
+    let args = ["install", "--dcc-type", "maya", "--catalog", &catalog_path];
+    let output = cli_command()
+        .args(args)
+        .args(["--version", "2026"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no adapter version"));
 
+    let plan = run_json(&args);
     assert_eq!(plan["dcc_type"], "maya");
-    assert_eq!(plan["version"], "2026");
+    assert!(plan["version"].is_null());
     assert_eq!(plan["adapter"]["name"], "meshy-dcc-maya");
     assert_eq!(plan["steps"].as_array().unwrap().len(), 4);
     assert_eq!(plan["next_steps"][0]["name"], "start-dcc-plugin");

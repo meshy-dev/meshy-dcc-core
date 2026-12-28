@@ -93,6 +93,11 @@ case "$url" in
 esac
 """
         )
+    getconf = bin_dir / "getconf"
+    with getconf.open("w", encoding="utf-8", newline="\n") as stream:
+        # As musl's getconf when the system has no glibc.
+        stream.write('#!/bin/sh\n[ -n "$LIBC_VERSION" ] && echo "$LIBC_VERSION"\n')
+    getconf.chmod(0o755)
     uname = bin_dir / "uname"
     with uname.open("w", encoding="utf-8", newline="\n") as stream:
         stream.write(
@@ -147,6 +152,7 @@ def _run_sh_installer(
             "ARG_LOG": _shell_path(tmp_path / "args.log"),
             "UNREACHABLE": unreachable,
             "LATEST_REDIRECT": f"{GITHUB_RELEASES}/tag/v0.2.0",
+            "LIBC_VERSION": "glibc 2.28",
             "SHELL": shell,
         }
     )
@@ -971,16 +977,84 @@ def test_sh_usage_and_readme_document_no_modify_path(tmp_path: Path) -> None:
     assert "MESHY_DCC_NO_MODIFY_PATH=1" in (ROOT / "README.md").read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize(("os_name", "arch"), [("Darwin", "x86_64"), ("Linux", "x86_64")])
-def test_sh_refuses_unpublished_platforms_before_download(tmp_path: Path, os_name: str, arch: str) -> None:
+@pytest.mark.parametrize(
+    ("os_name", "arch", "libc", "message"),
+    [
+        ("Darwin", "x86_64", "", "Apple Silicon Macs only (this Mac is x86_64)"),
+        ("Linux", "aarch64", "glibc 2.39", "Linux on x86_64 only (this machine is aarch64)"),
+        ("Linux", "x86_64", "glibc 2.17", "needs glibc 2.28 or newer (this system has glibc 2.17)"),
+        ("Linux", "x86_64", "glibc 1.99", "needs glibc 2.28 or newer (this system has glibc 1.99)"),
+        *[
+            ("Linux", "x86_64", libc, "could not read this system's glibc version")
+            for libc in ("", "undefined", "musl 3.0", "unknown variable 9.9", "glibc", "glibc x.y", "glibc 3.x")
+        ],
+        ("FreeBSD", "amd64", "", "not for FreeBSD/amd64"),
+    ],
+)
+def test_sh_refuses_unpublished_platforms_before_download(
+    tmp_path: Path, os_name: str, arch: str, libc: str, message: str
+) -> None:
     binary = b"never downloaded"
     result = _run_sh_installer(
-        tmp_path, _manifest(platform="macos-arm64", binary=binary), binary, os_name, arch
+        tmp_path, _manifest(platform="macos-arm64", binary=binary), binary, os_name, arch, env={"LIBC_VERSION": libc}
     )
 
     assert result.returncode != 0
-    assert "Apple Silicon" in result.stderr
+    assert message in result.stderr
     assert not (tmp_path / "requests.log").exists()
+    assert not (tmp_path / "install").exists()
+
+
+@pytest.mark.parametrize("glibc", ["2.28", "2.35", "2.100", "3.0"])
+@pytest.mark.parametrize("source", ["cdn", "github"])
+def test_sh_installs_the_linux_build_under_each_sources_name(tmp_path: Path, source: str, glibc: str) -> None:
+    result = _run_sh_installer(
+        tmp_path,
+        _manifest(platform="linux-x86_64", binary=SH_BINARY, source=source),
+        SH_BINARY,
+        "Linux",
+        "x86_64",
+        unreachable="https://cdn.meshy.ai/ https://cdn.meshy.cn/" if source == "github" else "",
+        env={"LIBC_VERSION": f"glibc {glibc}"},
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "install" / "meshy-dcc").read_bytes() == SH_BINARY
+    base, label = {
+        "cdn": (f"{OFFICIAL_RELEASE}/v0-2-0", "linux-x64"),
+        "github": (f"{GITHUB_RELEASES}/download/v0.2.0", "linux-x86_64"),
+    }[source]
+    assert (tmp_path / "requests.log").read_text(encoding="utf-8").splitlines()[-3:] == [
+        f"{base}/meshy-dcc-update-manifest-{label}.json",
+        f"{base}/meshy-dcc-{label}",
+        f"{base}/meshy-dcc-server-{label}",
+    ]
+    assert "--output human service install" in (tmp_path / "args.log").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("shell", "profile"), [("/bin/bash", ".bashrc"), ("/usr/bin/zsh", ".zshrc"), ("/usr/bin/fish", None)]
+)
+def test_sh_on_linux_edits_the_profile_a_new_terminal_reads(tmp_path: Path, shell: str, profile: str | None) -> None:
+    manifest = _manifest(platform="linux-x86_64", binary=SH_BINARY)
+    result = _run_sh_installer(tmp_path, manifest, SH_BINARY, "Linux", "x86_64", shell=shell)
+
+    assert result.returncode == 0, result.stderr
+    block = _path_block(_shell_path(tmp_path / "install"))
+    assert _home_files(tmp_path) == ({profile: block} if profile else {})
+    if profile is None:
+        assert block.splitlines()[-1] in result.stdout
+
+
+# As `meshy-dcc service install` without systemd: it explains and exits with 0.
+def test_sh_on_linux_passes_on_what_the_service_setup_says(tmp_path: Path) -> None:
+    binary = b'#!/bin/sh\ncase "$*" in *"service install") echo "Links only: systemd is not running." ;; esac\n'
+    manifest = _manifest(platform="linux-x86_64", binary=binary)
+    result = _run_sh_installer(tmp_path, manifest, binary, "Linux", "x86_64")
+
+    assert result.returncode == 0, result.stderr
+    assert "Links only: systemd is not running." in result.stdout
+    assert "Could not finish" not in result.stderr
 
 
 def test_sh_uses_cdn_meshy_cn_when_cdn_meshy_ai_is_unreachable(tmp_path: Path) -> None:
@@ -1315,3 +1389,89 @@ def test_powershell_rejects_non_official_asset_before_download(tmp_path: Path) -
         f"{OFFICIAL_RELEASE}/v0-2-0/meshy-dcc-update-manifest-windows-x64.json",
     ]
     assert not (tmp_path / "install" / "meshy-dcc.exe").exists()
+
+
+def test_powershell_migration_keeps_other_tools_and_unknown_or_managed_copies(tmp_path: Path) -> None:
+    script = ROOT / "packaging/windows/install-path.ps1"
+    wrapper = tmp_path / "test.ps1"
+    wrapper.write_text(
+        r"""
+$ErrorActionPreference = "Stop"
+. $env:HELPER
+$raw = '%USERPROFILE%\.local\bin;;C:\Tools;C:\App\;'
+if ((Edit-Path $raw 'C:\App' 'add') -cne 'C:\App;%USERPROFILE%\.local\bin;;C:\Tools;') { throw 'prepend' }
+if ((Edit-Path $raw 'C:\App' 'remove') -cne '%USERPROFILE%\.local\bin;;C:\Tools;') { throw 'remove' }
+$bin = $env:BIN_DIR
+$cli = Join-Path $bin 'meshy-dcc.exe'
+$server = Join-Path $bin 'meshy-dcc-server.exe'
+$launcher = Join-Path $bin 'meshy-dcc-launcher.exe'
+$managed = Join-Path $bin 'meshy-dcc.package-manager.json'
+$other = Join-Path $bin 'other.exe'
+foreach ($file in @($cli, $server, $launcher, $other)) { [IO.File]::WriteAllText($file, 'fixture') }
+$hash = (Get-FileHash -LiteralPath $cli).Hash
+$records = @([pscustomobject]@{version='0.4.0'; cli=$hash; server=$hash; launcher=$hash})
+[IO.File]::WriteAllText($managed, '{}')
+if (Remove-ScriptInstall $bin '0.4.3' $records) { throw 'package manager' }
+[IO.File]::Delete($managed)
+if (Remove-ScriptInstall $bin '0.4.0-rc.1' $records) { throw 'newer' }
+[IO.File]::WriteAllText($launcher, 'someone else')
+if (Remove-ScriptInstall $bin '0.4.3' $records) { throw 'unknown' }
+if ([IO.File]::ReadAllText($launcher) -ne 'someone else') { throw 'changed' }
+[IO.File]::WriteAllText($launcher, 'fixture')
+if (!(Remove-ScriptInstall $bin '0.4.3-rc.1' $records)) { throw 'verified' }
+if ((Test-Path $cli) -or (Test-Path $server) -or (Test-Path $launcher)) { throw 'left behind' }
+if ([IO.File]::ReadAllText($other) -ne 'fixture') { throw 'other' }
+""",
+        encoding="utf-8",
+    )
+    bin_dir = tmp_path / ".local/bin"
+    bin_dir.mkdir(parents=True)
+    subprocess.run(
+        [_powershell(), "-NoProfile", "-File", str(wrapper)],
+        env={**_isolated_env(tmp_path), "HELPER": str(script), "BIN_DIR": str(bin_dir)},
+        check=True,
+        timeout=30,
+    )
+
+
+def test_powershell_migration_retries_every_subset_of_a_verified_install(tmp_path: Path) -> None:
+    wrapper = tmp_path / "retry.ps1"
+    wrapper.write_text(
+        r"""
+. $env:HELPER
+$bin = $env:BIN_DIR
+$files = @('meshy-dcc.exe', 'meshy-dcc-server.exe', 'meshy-dcc-launcher.exe') |
+    ForEach-Object { Join-Path $bin $_ }
+$hashes = foreach ($file in $files) {
+    [IO.File]::WriteAllText($file, $file)
+    Get-BinaryHash $file
+    [IO.File]::Delete($file)
+}
+$records = @([pscustomobject]@{version='0.3.0'; cli=$hashes[0]; server=$hashes[1]; launcher=$hashes[2]})
+foreach ($mask in 1..7) {
+    foreach ($i in 0..2) {
+        if ($mask -band (1 -shl $i)) { [IO.File]::WriteAllText($files[$i], $files[$i]) }
+    }
+    if (!(Remove-ScriptInstall $bin '0.4.3' $records)) { throw "retry failed: $mask" }
+    foreach ($file in $files) {
+        if (Test-Path -LiteralPath $file) { throw "retry skipped: $mask $file" }
+    }
+}
+[IO.File]::WriteAllText($files[1], $files[1])
+[IO.File]::WriteAllText($files[2], 'different')
+if (Remove-ScriptInstall $bin '0.4.3' $records) { throw 'unknown partial install' }
+if ([IO.File]::ReadAllText($files[1]) -ne $files[1]) { throw 'partial deletion' }
+if ([IO.File]::ReadAllText($files[2]) -ne 'different') { throw 'foreign file' }
+""",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [_powershell(), "-NoProfile", "-File", str(wrapper)],
+        env={
+            **_isolated_env(tmp_path),
+            "HELPER": str(ROOT / "packaging/windows/install-path.ps1"),
+            "BIN_DIR": str(tmp_path),
+        },
+        check=True,
+        timeout=30,
+    )

@@ -27,6 +27,17 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     $Version = "latest"
 }
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
+    # Leave setup's binaries, startup entry and uninstall record together.
+    # An explicit -InstallDir still requests a separate installation.
+    if ($env:OS -eq 'Windows_NT') {
+        $key = 'HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall\MeshyDCC'
+        $installed = [Microsoft.Win32.Registry]::GetValue($key, 'InstallLocation', $null)
+        if ($installed -and (Test-Path -LiteralPath (Join-Path $installed 'meshy-dcc.exe') -PathType Leaf)) {
+            Write-Host "Meshy DCC is already installed by the Windows installer in $installed."
+            Write-Host "Use the Windows installer to update it, or uninstall it before running this script."
+            return
+        }
+    }
     $InstallDir = Join-Path $HOME ".local\bin"
 }
 

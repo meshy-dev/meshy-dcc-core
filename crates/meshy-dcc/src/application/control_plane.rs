@@ -617,7 +617,12 @@ impl DccControlPlane {
         // Stopping a local host is a lifecycle action, like start-instance:
         // ownership lives in the local operation record, which the gateway
         // never sees, so it stays local even when calls must use the gateway.
-        let result = if stop_runs_locally(&self.target, &request) {
+        let local = stop_runs_locally(&self.target, &request);
+        anyhow::ensure!(
+            local || request.operation_id.is_none(),
+            "a local launch operation cannot authorize a remote stop; use --gateway local on the launch machine"
+        );
+        let result = if local {
             local_control::stop_instance_with_tracking(self.registry_dir.clone(), request).await?
         } else {
             self.gateway_client().stop_instance(request).await?
@@ -761,8 +766,8 @@ fn stop_runs_locally(target: &GatewayTarget, request: &StopInstanceRequest) -> b
     match target {
         GatewayTarget::Local => true,
         GatewayTarget::Remote { endpoint, .. } => {
-            request.expected_owner.is_none()
-                && request.expected_session.is_none()
+            (request.operation_id.is_some()
+                || (request.expected_owner.is_none() && request.expected_session.is_none()))
                 && crate::application::gateway_ctrl::local_auto_gateway_target(endpoint).is_some()
         }
     }
@@ -818,6 +823,16 @@ mod tests {
         assert!(!stop_runs_locally(
             &base_url("http://192.168.1.20:19765"),
             &request(None)
+        ));
+        let mut owned = request(Some("owner"));
+        owned.operation_id = Some(uuid::Uuid::new_v4().to_string());
+        assert!(stop_runs_locally(
+            &base_url("http://127.0.0.1:19865"),
+            &owned
+        ));
+        assert!(!stop_runs_locally(
+            &base_url("http://192.168.1.20:19865"),
+            &owned
         ));
     }
 

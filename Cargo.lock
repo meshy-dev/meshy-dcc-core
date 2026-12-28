@@ -3017,6 +3017,7 @@ dependencies = [
 name = "meshy-dcc-launcher"
 version = "0.4.2"
 dependencies = [
+ "find-msvc-tools",
  "serde_json",
  "windows-sys 0.61.2",
  "workspace-hack",
@@ -3047,6 +3048,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "sysinfo",
  "tempfile",
  "thiserror",
  "tokio",
@@ -3145,6 +3147,7 @@ dependencies = [
  "meshy-dcc-updater",
  "reqwest 0.13.4",
  "rusqlite",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -3291,6 +3294,7 @@ dependencies = [
  "meshy-dcc-capture",
  "meshy-dcc-catalog",
  "meshy-dcc-gateway",
+ "meshy-dcc-gateway-core",
  "meshy-dcc-http",
  "meshy-dcc-jsonrpc",
  "meshy-dcc-logging",

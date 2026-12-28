@@ -368,19 +368,96 @@ async fn no_published_plan_fails_closed_with_launch_plan_missing() {
     );
 }
 
-#[tokio::test]
-async fn project_path_must_exist() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = dir.path().join("Missing");
-    let registry = dir.path().join("registry");
+#[cfg(unix)]
+#[test]
+fn a_project_must_be_searchable_but_need_not_be_listable() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("private");
+    std::fs::create_dir(&project).unwrap();
+    let set_mode = |mode| {
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o111);
+    assert!(check_project_dir(&project).is_ok());
+    set_mode(0);
+    // Root can still enter this directory.
+    let denied = project.join("child").metadata().unwrap_err().kind()
+        == std::io::ErrorKind::PermissionDenied;
+    let result = check_project_dir(&project);
+    set_mode(0o700);
+    if denied {
+        assert_eq!(result, Err(ProjectPathError::Inaccessible));
+    }
+}
 
-    let value = start_instance(request(&project, &registry, 200))
+#[cfg(unix)]
+#[tokio::test]
+async fn a_project_symlink_loop_is_inaccessible_not_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("loop");
+    std::os::unix::fs::symlink(&project, &project).unwrap();
+    let registry = dir.path().join("registry");
+    let result = start_instance(request(&project, &registry, 200))
         .await
         .unwrap();
+    assert_eq!(result["reason"], "project_inaccessible");
+    assert!(!registry.exists());
+}
 
-    assert_eq!(value["ok"], false);
-    assert_eq!(value["blocking_state"], "project_not_found");
-    assert_eq!(value["stage"], "project_binding");
+#[tokio::test]
+async fn a_project_removed_while_queued_is_refused_before_plan_resolution() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = dir.path().join("registry");
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let lock = project_lock(&registry, "unity", &project).await.unwrap();
+    let mut start = Box::pin(start_instance(request(&project, &registry, 3_000)));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut start)
+            .await
+            .is_err()
+    );
+    std::fs::remove_dir(&project).unwrap();
+    drop(lock);
+    let result = start.await.unwrap();
+    assert_eq!(result["reason"], "project_not_found");
+    assert_eq!(result["launched"], false);
+}
+
+#[tokio::test]
+async fn a_refused_project_path_names_its_cause_and_starts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("scene.blend");
+    std::fs::write(&file, b"scene").unwrap();
+    let registry = dir.path().join("registry");
+
+    for (project, reason) in [
+        (dir.path().join("Missing"), "project_not_found"),
+        (file.clone(), "project_not_directory"),
+        #[cfg(unix)]
+        (file.join("inside"), "project_not_directory"),
+    ] {
+        for dry_run in [false, true] {
+            let mut request = request(&project, &registry, 200);
+            request.dry_run = dry_run;
+            let value = start_instance(request).await.unwrap();
+
+            assert_eq!(value["ok"], false);
+            assert_eq!(value["launched"], false);
+            assert_eq!(value["blocking_state"], "project_not_found");
+            assert_eq!(value["stage"], "project_binding");
+            assert_eq!(value["category"], "invalid_input");
+            assert_eq!(value["reason"], reason, "{value}");
+            assert_eq!(value["input"]["field"], "project");
+            assert_eq!(value["retryable"], false);
+            assert_eq!(value["next_action"]["id"], "fix_project_path");
+        }
+    }
+    assert!(
+        !registry.exists(),
+        "a refused path must record no operation"
+    );
 }
 
 #[tokio::test]
@@ -482,7 +559,10 @@ async fn launch_is_reported_and_registration_timeout_is_structured() {
     assert_eq!(value["ok"], false);
     assert_eq!(value["blocking_state"], "timeout");
     assert_eq!(value["timeout_stage"], "registration");
-    assert_eq!(value["next_action"]["id"], "retry_with_longer_timeout");
+    assert_eq!(value["category"], "outcome_unknown");
+    assert_eq!(value["reason"], "outcome_unknown");
+    assert_eq!(value["retryable"], false);
+    assert_eq!(value["next_action"]["id"], "check_running_host");
     assert!(value["pid"].as_u64().is_some(), "a pid must be reported");
 
     let store = LifecycleStore::new(&registry);
@@ -588,6 +668,7 @@ async fn second_identical_request_converges_on_the_same_instance() {
     assert_eq!(second["reused"], true);
     assert_eq!(second["launched"], false);
     assert_eq!(second["converged_on_operation_id"], first["operation_id"]);
+    assert_eq!(second["owned"], false);
 }
 
 #[tokio::test]
@@ -606,6 +687,9 @@ async fn retry_while_owned_launch_is_pending_does_not_spawn_a_second_host() {
     assert_eq!(value["ok"], false, "{value}");
     assert_eq!(value["launched"], false);
     assert_eq!(value["blocking_state"], "adapter_bootstrap");
+    assert_eq!(value["category"], "outcome_unknown");
+    assert_eq!(value["retryable"], false);
+    assert_eq!(value["next_action"]["id"], "check_running_host");
     assert_eq!(value["converged_on_operation_id"], "pending-op");
     assert_eq!(
         store
@@ -680,11 +764,12 @@ async fn retry_waits_for_a_pending_launch_to_register_and_reuses_it() {
     assert_eq!(value["launched"], false);
     assert_eq!(value["reused"], true);
     assert_eq!(value["instance_id"], entry.instance_id.to_string());
-    assert_eq!(value["converged_on_operation_id"], "pending-op");
+    assert_eq!(value["owned"], false);
+    assert!(value["converged_on_operation_id"].is_null());
 }
 
 #[tokio::test]
-async fn late_registration_claims_the_original_operation_for_stop() {
+async fn a_launch_marker_without_process_evidence_cannot_authorize_stop() {
     let dir = tempfile::tempdir().unwrap();
     let (executable, flag) = noop_executable();
     let project = project_with_plan(dir.path(), "ProjectA", &argv_for(&executable, flag));
@@ -711,25 +796,17 @@ async fn late_registration_claims_the_original_operation_for_stop() {
     assert_eq!(value["reused"], true);
     assert_eq!(value["launched"], false);
     assert_eq!(value["instance_id"], entry_id);
-    assert_eq!(value["converged_on_operation_id"], "pending-op");
-
-    let claimed = store.load("pending-op").unwrap().unwrap();
-    assert_eq!(claimed.instance_id.as_deref(), Some(entry_id.as_str()));
-    assert!(claimed.launched && claimed.owned);
-    let entry_id_prefix = entry_id[..8].to_string();
-    assert_eq!(
-        resolve_owned_operation(
-            &registry,
-            Some("unity"),
-            Some(&entry_id_prefix),
-            Some("pending-op"),
-        )
-        .unwrap()
-        .unwrap()
-        .instance_id
-        .as_deref(),
-        Some(entry_id.as_str())
+    assert_eq!(value["owned"], false);
+    assert!(value["converged_on_operation_id"].is_null());
+    assert!(
+        store
+            .load("pending-op")
+            .unwrap()
+            .unwrap()
+            .instance_id
+            .is_none()
     );
+    assert!(resolve_owned_operation(&registry, None, None, Some("pending-op")).is_err());
 }
 
 #[tokio::test]
@@ -775,7 +852,7 @@ async fn unrelated_project_binding_does_not_claim_pending_owner() {
 }
 
 #[tokio::test]
-async fn matching_project_binding_still_converges_on_pending_owner() {
+async fn project_and_pid_without_a_launch_marker_do_not_grant_ownership() {
     let dir = tempfile::tempdir().unwrap();
     let (executable, flag) = noop_executable();
     let project = project_with_plan(dir.path(), "ProjectA", &argv_for(&executable, flag));
@@ -783,8 +860,7 @@ async fn matching_project_binding_still_converges_on_pending_owner() {
     let store = LifecycleStore::new(&registry);
     pending_launch(&store, &project, &executable);
 
-    // A project-only binding that matches the pending owner by PID must still
-    // converge on that owner; this is the counterpart to the unrelated-row case.
+    // Reuse is possible by project, but a reused PID must never authorize stop.
     let entry = register_with_process(
         &registry,
         "unity",
@@ -800,16 +876,15 @@ async fn matching_project_binding_still_converges_on_pending_owner() {
     assert_eq!(value["ok"], true, "{value}");
     assert_eq!(value["reused"], true);
     assert_eq!(value["instance_id"], entry_id);
-    assert_eq!(value["converged_on_operation_id"], "pending-op");
-    assert_eq!(
+    assert_eq!(value["owned"], false);
+    assert!(value["converged_on_operation_id"].is_null());
+    assert!(
         store
             .load("pending-op")
             .unwrap()
             .unwrap()
             .instance_id
-            .as_deref(),
-        Some(entry_id.as_str()),
-        "a matching row must still be claimed for the guarded stop path"
+            .is_none()
     );
 }
 
@@ -1120,6 +1195,7 @@ async fn ambiguous_project_binding_is_refused() {
 
     assert_eq!(value["ok"], false);
     assert_eq!(value["blocking_state"], "ambiguous_reuse");
+    assert_eq!(value["reason"], "ambiguous_instance");
     assert_eq!(value["stage"], "reuse");
     assert_eq!(value["next_action"]["id"], "select_exact_instance");
     assert_eq!(
@@ -1324,6 +1400,9 @@ async fn a_stopping_instance_that_never_exits_is_reported_not_reused() {
     assert_eq!(value["ready"], false);
     assert_eq!(value["stage"], "reuse");
     assert_eq!(value["blocking_state"], "timeout");
+    assert_eq!(value["retryable"], false);
+    assert_eq!(value["next_action"]["id"], "check_running_host");
+    assert!(value.get("category").is_none());
     assert_eq!(
         value["diagnostics"]["stopping"][0],
         format!("unity:{}", local_instance::instance_short(&old))
@@ -1358,11 +1437,42 @@ async fn reuse_with_wait_ready_probes_the_instance_before_claiming_ready() {
 
     let mut closed_request = request(&project, &registry, 1_000);
     closed_request.wait_ready = true;
+    closed_request.required = vec!["dispatcher".into()];
     let value = start_instance(closed_request).await.unwrap();
 
     assert_eq!(value["reused"], true);
     assert_eq!(value["ready"], false, "{value}");
     assert_eq!(value["stage"], "readiness");
+    let message = value["message"].as_str().unwrap();
+    assert!(message.contains("was not ready"), "{message}");
+    // The instance is known, so waiting for it is the way on, not a new start.
+    assert_eq!(value["category"], "outcome_unknown");
+    assert_eq!(value["retryable"], false);
+    assert_eq!(value["next_action"]["id"], "wait_for_instance");
+    assert_eq!(
+        value["next_action"]["command"],
+        json!([
+            "meshy-dcc",
+            "--non-interactive",
+            "--output",
+            "json",
+            "--gateway",
+            "local",
+            "--no-auto-gateway",
+            "--require-gateway=false",
+            "--transport",
+            "auto",
+            "wait-ready",
+            "--dcc-type",
+            "unity",
+            "--instance-id",
+            value["instance_id"],
+            "--require",
+            "dispatcher",
+            "--timeout-secs",
+            "300"
+        ])
+    );
 
     // And a host that answers readyz is reported ready, with its readiness.
     let port = spawn_host_fixture().await;
@@ -1383,6 +1493,35 @@ async fn reuse_with_wait_ready_probes_the_instance_before_claiming_ready() {
 }
 
 // ── Blocking-state classification ──────────────────────────────────────────
+
+#[tokio::test]
+async fn restart_required_has_the_same_reason_as_an_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "MyProject", &argv_for(&executable, flag));
+    let registry = dir.path().join("registry");
+    register(
+        &registry,
+        "unity",
+        18080,
+        &[
+            ("meshy_dcc_project", &project.display().to_string()),
+            ("restart_required", "true"),
+        ],
+    );
+    let value = start_instance(request(&project, &registry, 300))
+        .await
+        .unwrap();
+    assert_eq!(value["blocking_state"], "restart_required");
+    assert_eq!(value["reason"], "host_restart_required");
+    assert_eq!(value["owned"], false);
+    assert!(
+        !value["next_action"]["command"]
+            .to_string()
+            .contains("stop-instance")
+    );
+    assert_eq!(value["retryable"], false);
+}
 
 #[tokio::test]
 async fn advertised_blocking_state_drives_the_next_action() {
@@ -1409,6 +1548,7 @@ async fn advertised_blocking_state_drives_the_next_action() {
     assert_eq!(value["blocking_state"], "license");
     assert_eq!(value["next_action"]["id"], "resolve_license");
     assert_eq!(value["retryable"], false);
+    assert!(value.get("category").is_none(), "the cause is known");
     // The blocking state belongs to the persisted record too, not only to the
     // returned report; a later `stop-instance` reads it from disk.
     let persisted = LifecycleStore::new(&registry)
@@ -1640,6 +1780,8 @@ fn owned_operation_follows_a_reregistered_instance() {
         std::path::Path::new("/opt/unity/Editor/Unity"),
         None,
     );
+    std::fs::create_dir_all(&operation.project).unwrap();
+    operation.record_pid(Some(std::process::id()));
     operation.launched = true;
     operation.owned = true;
     operation.instance_id = Some("11111111-2222-3333-4444-555555555555".to_string());
@@ -1650,11 +1792,31 @@ fn owned_operation_follows_a_reregistered_instance() {
         18081,
         &[("meshy_dcc_operation_id", "op-2")],
     );
+    let incomplete = register(
+        &registry,
+        "unity",
+        18082,
+        &[("meshy_dcc_operation_id", "op-owned")],
+    );
+    let _ = resolve_owned_operation(&registry, Some("unity"), None, Some("op-owned"));
+    assert_eq!(
+        store.load("op-owned").unwrap().unwrap().instance_id,
+        operation.instance_id
+    );
+    registry_handle(&registry)
+        .deregister(&incomplete.key())
+        .unwrap();
     let current = register(
         &registry,
         "unity",
         18080,
-        &[("meshy_dcc_operation_id", "op-owned")],
+        &[
+            ("meshy_dcc_operation_id", "op-owned"),
+            (
+                "meshy_dcc_project",
+                &operation.project.display().to_string(),
+            ),
+        ],
     );
 
     let resolved = resolve_owned_operation(&registry, Some("unity"), None, Some("op-owned"))
@@ -1873,6 +2035,8 @@ fn host_request(registry: &Path, timeout_ms: u64) -> StartHostRequest {
         registry_dir: registry.to_path_buf(),
         timeout: Duration::from_millis(timeout_ms),
         interval: Duration::from_millis(50),
+        installed_at: None,
+        processes: HostProcesses::listed_by(|| Some(Vec::new())),
     }
 }
 
@@ -1974,9 +2138,7 @@ async fn a_host_starts_however_its_type_is_spelled() {
 
         let value = start_host(StartHostRequest {
             dcc_type: requested.to_string(),
-            registry_dir: registry.clone(),
-            timeout: Duration::from_millis(5_000),
-            interval: Duration::from_millis(50),
+            ..host_request(&registry, 5_000)
         })
         .await
         .unwrap();
@@ -2062,4 +2224,189 @@ async fn a_start_that_waits_out_its_deadline_on_the_host_lock_starts_nothing() {
         1,
         "the second start started a host"
     );
+}
+
+#[test]
+fn a_host_gets_the_display_of_the_session_only_when_there_is_none() {
+    let session = || {
+        [("DISPLAY", ":1"), ("LANG", "C")]
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .into()
+    };
+    assert_eq!(
+        display_of_the_session(|_| false, session),
+        [("DISPLAY".to_string(), ":1".to_string())]
+    );
+    assert!(display_of_the_session(|name| name == "WAYLAND_DISPLAY", session).is_empty());
+}
+
+/// A host that is a file of its own, whose launch plan passes `args`. It
+/// notes that it was started.
+#[cfg(unix)]
+struct OpenHost {
+    dir: tempfile::TempDir,
+    registry: PathBuf,
+    executable: PathBuf,
+    /// The processes the start sees.
+    running: std::sync::Arc<std::sync::Mutex<Option<Vec<HostProcess>>>>,
+}
+
+#[cfg(unix)]
+impl OpenHost {
+    fn new(args: &[&str]) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = dir.path().join("registry");
+        let executable = dir.path().join("blender");
+        std::fs::write(
+            &executable,
+            format!("#!/bin/sh\ntouch '{}/started'\n", dir.path().display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut argv = vec![PLACEHOLDER_EXECUTABLE];
+        argv.extend(args);
+        let plans = registry.join(LAUNCH_PLAN_DIR_NAME);
+        std::fs::create_dir_all(&plans).unwrap();
+        std::fs::write(
+            plans.join("blender.json"),
+            json!({"dcc_type": "blender", "executable": executable, "argv": argv}).to_string(),
+        )
+        .unwrap();
+        Self {
+            dir,
+            registry,
+            executable,
+            running: std::sync::Arc::default(),
+        }
+    }
+
+    /// The user's own copy, started `age` ago; this process stands in for it.
+    fn open(&self, age: Duration) {
+        *self.running.lock().unwrap() = Some(vec![HostProcess {
+            pid: std::process::id(),
+            executable: self.executable.clone(),
+            command: vec![self.executable.display().to_string()],
+            started_at: std::time::SystemTime::now() - age,
+        }]);
+    }
+
+    /// A start whose connector was installed a minute and a half ago.
+    fn request(&self, timeout_ms: u64) -> StartHostRequest {
+        let running = self.running.clone();
+        StartHostRequest {
+            installed_at: Some(std::time::SystemTime::now() - Duration::from_secs(90)),
+            processes: HostProcesses::listed_by(move || running.lock().unwrap().clone()),
+            ..host_request(&self.registry, timeout_ms)
+        }
+    }
+
+    /// Whether the host was started, waiting a moment for it to run.
+    async fn started(&self) -> bool {
+        for _ in 0..50 {
+            if self.dir.path().join("started").exists() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+}
+
+/// A host that was open before its connector was installed, or that has been
+/// open for a minute without connecting, is not started a second time.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_host_that_is_open_without_its_connector_is_not_started_again() {
+    for age in [Duration::from_secs(3600), Duration::from_secs(70)] {
+        let host = OpenHost::new(&[]);
+        host.open(age);
+        let value = start_host(host.request(2_000)).await.unwrap();
+        assert_eq!(value["ok"], false, "{value}");
+        assert_eq!(value["blocking_state"], "restart_required", "{value}");
+        assert!(value.get("pid").is_none(), "{value}");
+        assert!(!host.started().await, "a second copy was started");
+    }
+}
+
+/// A host the user opened a moment ago is waited for, and its instance is
+/// the one reported.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_host_that_is_still_loading_is_waited_for() {
+    let host = OpenHost::new(&[]);
+    host.open(Duration::from_secs(5));
+    let port = spawn_host_fixture().await;
+    let registry = host.registry.clone();
+    let connecting = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        register_with_process(&registry, "blender", port, &[], Some(std::process::id()))
+    });
+    let value = start_host(host.request(5_000)).await.unwrap();
+    let entry = connecting.await.unwrap();
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["instance_id"], entry.instance_id.to_string());
+    assert!(!host.started().await, "a second copy was started");
+}
+
+/// Two copies the user opened have both registered: neither is picked for
+/// them.
+#[cfg(unix)]
+#[tokio::test]
+async fn one_of_several_open_hosts_is_never_picked() {
+    let host = OpenHost::new(&[]);
+    host.open(Duration::from_secs(5));
+    let mut second = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    {
+        let mut running = host.running.lock().unwrap();
+        let running = running.as_mut().unwrap();
+        running.push(HostProcess {
+            pid: second.id(),
+            ..running[0].clone()
+        });
+    }
+    let port = spawn_host_fixture().await;
+    for pid in [std::process::id(), second.id()] {
+        register_with_process(&host.registry, "blender", port, &[], Some(pid));
+    }
+    let value = start_host(host.request(2_000)).await.unwrap();
+    let _ = second.kill();
+    let _ = second.wait();
+    assert_eq!(value["blocking_state"], "ambiguous_reuse", "{value}");
+    assert_eq!(value["instance_id"], Value::Null, "{value}");
+    assert!(!host.started().await, "another copy was started");
+}
+
+/// The user closes the host while it is waited for: it is started then.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_host_that_closes_while_it_is_waited_for_is_started() {
+    let host = OpenHost::new(&[]);
+    host.open(Duration::from_secs(5));
+    let start = tokio::spawn(start_host(host.request(2_000)));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!host.dir.path().join("started").exists());
+    *host.running.lock().unwrap() = Some(Vec::new());
+    assert!(host.started().await);
+    let value = start.await.unwrap().unwrap();
+    assert_eq!(value["blocking_state"], "timeout", "{value}");
+}
+
+/// Processes that cannot be listed, and a plan whose host connects only when
+/// Meshy DCC starts it, do not hold a start up.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_start_goes_on_when_an_open_host_is_unknown_or_does_not_matter() {
+    let unknown = OpenHost::new(&[]);
+    let scripted = OpenHost::new(&["-script", "/bridge.py"]);
+    scripted.open(Duration::from_secs(3600));
+    for host in [unknown, scripted] {
+        let value = start_host(host.request(300)).await.unwrap();
+        assert_eq!(value["blocking_state"], "timeout", "{value}");
+        assert!(host.started().await, "the host was not started");
+    }
 }

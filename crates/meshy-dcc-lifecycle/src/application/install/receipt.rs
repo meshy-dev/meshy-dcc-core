@@ -114,8 +114,42 @@ fn list_in(dir: &Path) -> Vec<InstallReceipt> {
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
         .filter_map(|entry| serde_json::from_slice(&fs::read(entry.path()).ok()?).ok())
         .collect();
+    if let Some(root) = dir
+        .parent()
+        .and_then(|data| data.join("adapters").canonicalize().ok())
+    {
+        for receipt in &mut receipts {
+            if let Some(version) = extracted_version(receipt, &root) {
+                receipt.adapter_version = version.to_owned();
+            }
+        }
+    }
     receipts.sort_by_key(|receipt| receipt.installed_at);
     receipts
+}
+
+// Older receipts could record the requested version. The extraction path
+// always used the catalog version. Correct the read view only, and only for
+// a marked package in Core's <entry>/<version>/<archive stem> layout.
+fn extracted_version<'a>(receipt: &'a InstallReceipt, root: &Path) -> Option<&'a str> {
+    let package = receipt.package_dir.as_deref()?;
+    let version_dir = package.parent()?;
+    let entry = version_dir.parent()?;
+    let version = version_dir.file_name()?.to_str()?;
+    if version == receipt.adapter_version
+        || entry.parent()? != root
+        || entry.file_name()?.to_str()?.strip_prefix("meshy-dcc-")?
+            != receipt.dcc_type.replace('_', "-")
+        || semver::Version::parse(version).is_err()
+        || package.canonicalize().ok()? != package
+    {
+        return None;
+    }
+    let marker = package
+        .join(".meshy-dcc-package.sha256")
+        .symlink_metadata()
+        .ok()?;
+    (marker.is_file() && marker.len() == 64).then_some(version)
 }
 
 #[cfg(test)]
@@ -182,19 +216,71 @@ mod tests {
                 adobe_debug_root: None,
                 project: Some(project.path().to_path_buf()),
             };
-            let plan = InstallPlanner::plan(&[entry], request).unwrap();
+            let mut plan = InstallPlanner::plan(&[entry], request).unwrap();
+            // Older plans could carry a caller override alongside the actual package.
+            plan.version = Some("0.9.0".into());
             let mut report = super::super::execution_report_for_plan(&plan);
             report.status = "ok".into();
             report.package_dir = None;
 
             let dir = tempfile::tempdir().unwrap();
             record_in(dir.path(), &report, Some(project.path())).unwrap();
-            assert_eq!(
-                list_in(dir.path())[0].project.is_some(),
-                per_project,
-                "{steps}"
-            );
+            let receipt = list_in(dir.path()).pop().unwrap();
+            assert_eq!(receipt.project.is_some(), per_project, "{steps}");
+            assert_eq!(receipt.adapter_version, "1.0.0");
         }
+    }
+
+    #[test]
+    fn reads_the_version_of_a_managed_package_from_an_old_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("installs");
+        let package = root
+            .path()
+            .join("adapters/meshy-dcc-maya/0.1.7/meshy-dcc-maya-windows-x64");
+        fs::create_dir_all(&package).unwrap();
+        let mut old = report("ok");
+        old.dcc_type = "maya".into();
+        old.adapter_version = "0.1.6".into();
+        old.package_dir = Some(package.clone());
+        let file = record_in(&dir, &old, None).unwrap();
+        let original = fs::read(&file).unwrap();
+        assert_eq!(list_in(&dir)[0].adapter_version, "0.1.6");
+        let marker = package.join(".meshy-dcc-package.sha256");
+        #[cfg(unix)]
+        {
+            let outside = root.path().join("outside");
+            fs::write(&outside, "a".repeat(64)).unwrap();
+            std::os::unix::fs::symlink(outside, &marker).unwrap();
+            assert_eq!(list_in(&dir)[0].adapter_version, "0.1.6");
+            fs::remove_file(&marker).unwrap();
+        }
+        fs::write(marker, "a".repeat(64)).unwrap();
+        assert_eq!(list_in(&dir)[0].adapter_version, "0.1.7");
+        assert_eq!(fs::read(file).unwrap(), original);
+
+        let other = root.path().join("other/meshy-dcc-maya/0.1.7/package");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join(".meshy-dcc-package.sha256"), "a".repeat(64)).unwrap();
+        old.package_dir = Some(other);
+        record_in(&dir, &old, None).unwrap();
+        assert_eq!(list_in(&dir)[0].adapter_version, "0.1.6");
+    }
+
+    #[test]
+    fn matches_underscored_dcc_types_to_hyphenated_package_names() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("installs");
+        let package = root
+            .path()
+            .join("adapters/meshy-dcc-substance3d-painter/1.2.3/package");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join(".meshy-dcc-package.sha256"), "a".repeat(64)).unwrap();
+        let mut old = report("ok");
+        old.dcc_type = "substance3d_painter".into();
+        old.package_dir = Some(package);
+        record_in(&dir, &old, None).unwrap();
+        assert_eq!(list_in(&dir)[0].adapter_version, "1.2.3");
     }
 
     #[test]

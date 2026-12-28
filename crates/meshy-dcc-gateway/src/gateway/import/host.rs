@@ -6,26 +6,33 @@
 //! gateway's implementation; tests can substitute their own.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use meshy_dcc_transport::discovery::types::{ServiceEntry, instance_status_from_entry};
+use meshy_dcc_transport::discovery::types::{
+    ServiceEntry, ServiceStatus, instance_status_from_entry,
+};
 
 use meshy_dcc_gateway_core::policy::GatewayPolicyOperation;
+use meshy_dcc_lifecycle::application::instance_launch::{
+    HostProcesses, HostRunState, host_run_state,
+};
 
-use crate::gateway::backend_client::call_backend;
+use crate::gateway::backend_client::{
+    BackendJsonRpcCallRequest, ops::call_backend_with_structured_error,
+};
 use crate::gateway::capability::{CapabilityRecord, tool_slug};
 use crate::gateway::capability_service::{
-    call_service, policy_denied_error, safe_discovery_target,
+    call_budget, call_service, import_backend_timeout, policy_denied_error, safe_discovery_target,
 };
 use crate::gateway::http_registration::entry_mcp_url;
 use crate::gateway::state::GatewayState;
 use crate::gateway::tools::tool_load_skill;
 
 use super::catalog::ConnectorCatalog;
-use super::installed::discover_installed_dccs;
+use super::installed::{dcc_key, discover_installed_dccs};
 use super::types::InstalledDccInfo;
 
 /// A failed launch or tool call, as the import job reports it.
@@ -85,6 +92,12 @@ pub trait ImportHost: Send + Sync {
     /// Instances currently connected to the gateway.
     async fn live_instances(&self) -> Vec<ServiceEntry>;
 
+    /// Instances that registered but cannot take calls yet: their hosts are
+    /// still starting. They are not among the live ones.
+    async fn booting_instances(&self) -> Vec<ServiceEntry> {
+        Vec::new()
+    }
+
     /// Status label (`available`, `busy`, ...) of a live instance.
     fn instance_status(&self, entry: &ServiceEntry) -> String;
 
@@ -102,9 +115,16 @@ pub trait ImportHost: Send + Sync {
         ConnectorCatalog::bundled()
     }
 
+    /// Whether `installed`, a host without an instance, is already open.
+    async fn run_state(&self, _installed: &InstalledDccInfo) -> HostRunState {
+        HostRunState::NotRunning
+    }
+
     /// Start an installed host that runs without a project, through the
     /// standard lifecycle start, and wait until it is ready. Returns the ID
-    /// of the instance this start created.
+    /// of the instance this start created. A host that is already open is not
+    /// started again: `host_restart_required` when it has not loaded its
+    /// connector.
     async fn launch_host(&self, dcc_type: &str) -> Result<Option<String>, HostError>;
 
     /// Load `skill` on the instance `instance_id` of type `dcc_type`.
@@ -131,7 +151,7 @@ pub trait ImportHost: Send + Sync {
     ) -> Result<Value, HostError>;
 }
 
-/// The import job code of a failed tool call (`call_backend`'s message):
+/// The import job code of a failed tool call without a deadline kind:
 /// `instance_offline` when the call was not sent because the instance is not
 /// serving, `import_failed` when the connector answered with an error, and
 /// `outcome_unknown` otherwise: the call may have reached the scene.
@@ -184,6 +204,7 @@ pub struct GatewayImportHost {
     gateway: GatewayState,
     /// Replaces this machine's install records.
     installed: Option<InstalledHostsProvider>,
+    processes: HostProcesses,
 }
 
 impl GatewayImportHost {
@@ -192,6 +213,7 @@ impl GatewayImportHost {
         Self {
             gateway,
             installed: None,
+            processes: HostProcesses::system(),
         }
     }
 
@@ -202,12 +224,27 @@ impl GatewayImportHost {
         self.installed = Some(provider);
         self
     }
+
+    /// Look for open hosts among `processes` instead of this computer's.
+    #[must_use]
+    pub fn with_processes(mut self, processes: HostProcesses) -> Self {
+        self.processes = processes;
+        self
+    }
 }
 
 #[async_trait::async_trait]
 impl ImportHost for GatewayImportHost {
     async fn live_instances(&self) -> Vec<ServiceEntry> {
         self.gateway.live_instances_async().await
+    }
+
+    async fn booting_instances(&self) -> Vec<ServiceEntry> {
+        let mut entries = self.gateway.all_instances_async().await;
+        entries.retain(|entry| {
+            entry.status == ServiceStatus::Booting && !entry.is_stale(self.gateway.stale_timeout)
+        });
+        entries
     }
 
     fn instance_status(&self, entry: &ServiceEntry) -> String {
@@ -254,7 +291,28 @@ impl ImportHost for GatewayImportHost {
     }
 
     async fn launch_host(&self, dcc_type: &str) -> Result<Option<String>, HostError> {
-        super::launch::launch_host(self.gateway.registry.registry_dir(), dcc_type).await
+        let installed_at = self
+            .installed_hosts()
+            .into_iter()
+            .find(|dcc| dcc_key(&dcc.dcc_type) == dcc_key(dcc_type))
+            .and_then(|dcc| dcc.installed_at);
+        super::launch::launch_host(
+            self.gateway.registry.registry_dir(),
+            dcc_type,
+            installed_at,
+            self.processes.clone(),
+        )
+        .await
+    }
+
+    async fn run_state(&self, installed: &InstalledDccInfo) -> HostRunState {
+        host_run_state(
+            self.gateway.registry.registry_dir(),
+            &installed.dcc_type,
+            installed.installed_at,
+            &self.processes,
+        )
+        .await
     }
 
     async fn load_skill(
@@ -281,6 +339,7 @@ impl ImportHost for GatewayImportHost {
         request_id: &str,
         budget: Duration,
     ) -> Result<Value, HostError> {
+        let started = Instant::now();
         let indexed = self
             .gateway
             .capability_index
@@ -345,20 +404,41 @@ impl ImportHost for GatewayImportHost {
             .with_service_error("instance-leased")
         })?;
         let url = entry_mcp_url(entry);
+        // The sidecar needs a deadline even while queued. The backend
+        // client also deducts the readiness probe before sending the call.
+        let (timeout, host_ms) = call_budget(
+            budget.min(import_backend_timeout(self.gateway.backend_timeout)),
+            None,
+            started.elapsed(),
+        );
         let params = json!({
             "name": tool,
             "arguments": arguments,
+            "_meta": meshy_dcc_jsonrpc::meta_with_timeout_ms(None, host_ms),
         });
-        call_backend(
+        call_backend_with_structured_error(
             &self.gateway.http_client,
             &self.gateway.resilience,
             &url,
-            "tools/call",
-            Some(params),
-            Some(request_id.to_string()),
-            budget.min(self.gateway.backend_timeout),
+            BackendJsonRpcCallRequest {
+                method: "tools/call",
+                params: Some(params),
+                request_id: Some(request_id.to_string()),
+                require_ready: true,
+                trace_context: None,
+                traffic_capture: None,
+                timeout,
+            },
         )
         .await
-        .map_err(|error| HostError::new(call_error_code(&error), error, false))
+        .map_err(|error| {
+            match error.body.as_ref().and_then(|body| body["kind"].as_str()) {
+                Some(kind @ ("not-applied" | "outcome-unknown")) => {
+                    HostError::new(service_error_code(kind), error.message, false)
+                        .with_service_error(kind)
+                }
+                _ => HostError::new(call_error_code(&error.message), error.message, false),
+            }
+        })
     }
 }

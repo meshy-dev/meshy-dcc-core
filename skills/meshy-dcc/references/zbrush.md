@@ -2,8 +2,8 @@
 
 Adapter `meshy-dcc-zbrush`, for ZBrush 2026.1 and later on macOS and Windows. Install checks
 that ZBrush is signed by Maxon and refuses one that is not. The first start after install can
-restart ZBrush through Explorer and lose the script; if `start-instance` times out, run it
-again.
+restart ZBrush through Explorer and lose the script; if `start-instance` times out, ask the
+user to close ZBrush, then run it again.
 
 - From Meshy DCC Core 0.4.2 the adapter installs once per computer. On an earlier Core it
   installs per project folder, the folder that holds the work (models to import, saved

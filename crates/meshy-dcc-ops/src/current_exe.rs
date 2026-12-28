@@ -18,10 +18,11 @@ use anyhow::Context;
 
 /// Return the running executable with symlinks resolved.
 ///
-/// Falls back to the path `std::env::current_exe()` reports when it cannot be
+/// Falls back to the path `meshy_dcc_updater::current_exe` reports when it cannot be
 /// resolved, so callers keep working on an unreadable path.
 pub fn current_exe() -> anyhow::Result<PathBuf> {
-    let reported = std::env::current_exe().context("cannot resolve the current executable")?;
+    let reported =
+        meshy_dcc_updater::current_exe().context("cannot resolve the current executable")?;
     Ok(resolve(&reported))
 }
 

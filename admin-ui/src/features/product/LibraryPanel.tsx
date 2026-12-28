@@ -22,12 +22,13 @@ import {
   type CloudRegion,
   type LibraryFilter,
   type ImportCandidateInstance,
+  type ImportJobStatus,
   type ImportTarget,
   type ResolvePolicy,
   allowedResolvePolicies,
 } from './api';
 import { dccName } from './catalog';
-import { importStageLabel } from './model';
+import { importedNotice, importFailureMessage, importStageLabel } from './model';
 import { ConflictPolicySelect, RegionSelect, Select, type ConflictPolicy } from './Select';
 import { Command, DccLogo, ExternalLink, Icon, Tag, regionName, type T } from './ui';
 
@@ -37,7 +38,7 @@ type SendState =
   | { kind: 'ambiguous'; message: string; candidates: ImportCandidateInstance[]; format: string }
   | { kind: 'confirm_launch'; message: string; format: string }
   | { kind: 'needs_action'; jobId: string; message: string; policies: ResolvePolicy[] }
-  | { kind: 'ok'; message: string }
+  | { kind: 'ok'; tone: 'ok' | 'warn'; message: string }
   | { kind: 'error'; message: string };
 
 type TargetOption = {
@@ -188,6 +189,13 @@ export function LibraryPanel(props: {
     setSendStates((prev) => ({ ...prev, [taskId]: next }));
   }
 
+  function importError(job: ImportJobStatus) {
+    const app = activeTarget ? dccName(activeTarget.dccType) : 'DCC';
+    return job.code === 'outcome_unknown'
+      ? t('product.pendingImport.checkScene', { app })
+      : importFailureMessage(job, app, t);
+  }
+
   async function startLogin() {
     try {
       const started = await loginMutation.mutateAsync(loginRegion);
@@ -280,16 +288,14 @@ export function LibraryPanel(props: {
         return;
       }
       if (finalJob.status === 'ok') {
+        const app = dccName(activeTarget.dccType);
         setItemState(item.id, {
           kind: 'ok',
-          message: t('product.library.sentOk', { app: dccName(activeTarget.dccType) }),
+          ...importedNotice(finalJob, app, t('product.library.sentOk', { app }), t),
         });
         return;
       }
-      setItemState(item.id, {
-        kind: 'error',
-        message: finalJob.message || t('product.pendingImport.failed'),
-      });
+      setItemState(item.id, { kind: 'error', message: importError(finalJob) });
     } catch (err) {
       setItemState(item.id, { kind: 'error', message: errorMessage(err) });
     }
@@ -312,13 +318,14 @@ export function LibraryPanel(props: {
         if (job.stage) setItemState(taskId, { kind: 'sending', stage: importStageLabel(job.stage, t) });
       });
       if (finalJob.status === 'ok') {
+        const app = activeTarget ? dccName(activeTarget.dccType) : 'DCC';
         setItemState(taskId, {
           kind: 'ok',
-          message: t('product.library.sentOk', { app: activeTarget ? dccName(activeTarget.dccType) : 'DCC' }),
+          ...importedNotice(finalJob, app, t('product.library.sentOk', { app }), t),
         });
         return;
       }
-      setItemState(taskId, { kind: 'error', message: finalJob.message || t('product.pendingImport.failed') });
+      setItemState(taskId, { kind: 'error', message: importError(finalJob) });
     } catch (err) {
       setItemState(taskId, { kind: 'error', message: errorMessage(err) });
     }
@@ -592,7 +599,7 @@ export function LibraryPanel(props: {
                               </div>
                             ) : null}
 
-                            {state.kind === 'ok' ? <Tag tone="ok">{state.message}</Tag> : null}
+                            {state.kind === 'ok' ? <Tag tone={state.tone}>{state.message}</Tag> : null}
                             {state.kind === 'error' ? <p className="pd-error">{state.message}</p> : null}
 
                             <div className="pd-library-card-foot">

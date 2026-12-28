@@ -10,7 +10,9 @@ use serde_json::Value;
 use crate::application::gateway_ctrl;
 use crate::application::gateway_ensure;
 use crate::application::gateway_profile::{self, GatewayTarget};
+use crate::domain::refusal::{Refusal, RefusalKind};
 use crate::domain::rest::Endpoint;
+use crate::domain::start_instance::check_project_dir;
 
 use super::cli_args::{
     Command, GatewayAction, GatewayDaemonAction, GatewayStartArgs, GatewayStatusArgs,
@@ -80,6 +82,7 @@ pub(crate) fn gateway_endpoint_for_command(
     _gateway_target: &GatewayTarget,
 ) -> Option<Endpoint> {
     match command {
+        Command::StopInstance { operation_id: Some(_), .. } => None,
         Command::Software { .. } | Command::PrepareAdapter { .. } | Command::ActiveWork { .. } => {
             None
         }
@@ -131,6 +134,8 @@ pub(crate) fn gateway_endpoint_for_command(
         | Command::Service { .. }
         | Command::HandleUrl { .. }
         | Command::StartInstance { dry_run: true, .. } => None,
+        // A refused project path starts nothing, not even the gateway.
+        Command::StartInstance { project, .. } if check_project_dir(project).is_err() => None,
         // `start-instance` owns the local lifecycle and never routes through
         // the gateway, but it brings the gateway up first so the host it
         // launches registers behind it instead of hosting one itself.
@@ -175,7 +180,9 @@ pub(crate) async fn run_gateway_cmd(
         GatewayAction::List => gateway_profile::list_profiles(profile_path),
         GatewayAction::Set { name } => gateway_profile::set_current_profile(profile_path, name),
         GatewayAction::Daemon { action } => {
-            gateway_ctrl::run_gateway_daemon(gateway_daemon_request(action, &address)).await
+            gateway_ctrl::run_gateway_daemon(gateway_daemon_request(action, &address))
+                .await
+                .and_then(refuse_another_gateway)
         }
         GatewayAction::Ensure(args) => {
             let request = start_request(args, &address);
@@ -212,13 +219,12 @@ pub(crate) async fn run_gateway_cmd(
             ))
             .await
         }
-        GatewayAction::Restart(args) => {
-            gateway_ctrl::run_gateway_daemon(gateway_daemon_request(
-                GatewayDaemonAction::Restart(args),
-                &address,
-            ))
-            .await
-        }
+        GatewayAction::Restart(args) => gateway_ctrl::run_gateway_daemon(gateway_daemon_request(
+            GatewayDaemonAction::Restart(args),
+            &address,
+        ))
+        .await
+        .and_then(refuse_another_gateway),
         GatewayAction::Status(args) => {
             gateway_ctrl::run_gateway_daemon(gateway_ctrl::GatewayDaemonRequest::Status(
                 status_request(args, &address),
@@ -226,6 +232,23 @@ pub(crate) async fn run_gateway_cmd(
             .await
         }
     }
+}
+
+/// A restart after which another gateway has the port did not do what was
+/// asked. An update judges by the version that answers, so it reads the plain
+/// result instead.
+fn refuse_another_gateway(result: Value) -> anyhow::Result<Value> {
+    if result["reason"] != gateway_ctrl::ANOTHER_GATEWAY {
+        return Ok(result);
+    }
+    let message = result["message"].as_str().unwrap_or_default().to_owned();
+    Err(Refusal::new(
+        RefusalKind::Conflict,
+        gateway_ctrl::ANOTHER_GATEWAY,
+        message,
+    )
+    .with_details(result)
+    .into())
 }
 
 pub(crate) fn gateway_daemon_request(

@@ -21,8 +21,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use meshy_dcc_gateway::import::{
-    CandidateInstance, ImportAcceptedResponse, ImportArrival, ImportDiagnostics,
-    ImportErrorResponse, ImportRejection, ImportService, JobStatus, JobStatusResponse, json_object,
+    CandidateInstance, HOST_RESTART_REQUIRED, ImportAcceptedResponse, ImportArrival,
+    ImportDiagnostics, ImportErrorResponse, ImportRejection, ImportService, JobStatus,
+    JobStatusResponse, PrivateValue, json_object,
 };
 
 use crate::diagnostics::{adapter_version, diagnose, host_version};
@@ -57,12 +58,13 @@ const FORBIDDEN_FIELDS: &[&str] = &[
 /// The error codes after which the website sends the model through its
 /// older Send To plugin: Meshy DCC did not touch the DCC, and cannot import
 /// into it now.
-pub const LEGACY_FALLBACK_CODES: [&str; 5] = [
+pub const LEGACY_FALLBACK_CODES: [&str; 6] = [
     IMPORT_NOT_ENABLED,
     "adapter_not_installed",
     "adapter_upgrade_required",
     "adapter_capability_invalid",
     "core_upgrade_required",
+    HOST_RESTART_REQUIRED,
 ];
 
 /// Whether the website falls back to its older Send To plugin after `code`.
@@ -151,6 +153,7 @@ impl From<&CandidateInstance> for DccInstance {
                 .adapter_version
                 .as_deref()
                 .and_then(adapter_version),
+            accepts_multiple_animations: candidate.accepts_multiple_animations,
             status: candidate.status.clone(),
         }
     }
@@ -225,7 +228,7 @@ pub struct WebappJob {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub readback: Option<Value>,
+    pub readback: Option<PrivateValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

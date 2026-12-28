@@ -14,6 +14,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -54,6 +55,7 @@ _GATEWAY_BINARY_STEMS = ("meshy-dcc", "meshy-dcc-server")
 # Where the installers put the binary. A host started from the Dock, Finder or
 # a launcher does not inherit the login shell's PATH, so PATH alone misses it.
 _MACOS_LAUNCH_AGENT_PLIST = "ai.meshy.dcc.gateway.plist"
+_SYSTEMD_UNIT = "meshy-dcc-gateway.service"
 _WINDOWS_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _WINDOWS_RUN_VALUE_NAME = "MeshyDccGateway"
 _WINDOWS_LAUNCHER_STEM = "meshy-dcc-launcher"
@@ -295,6 +297,34 @@ def _program_from_launch_agent(plist_path: Path) -> Optional[str]:
     return None
 
 
+def _systemd_unit_path() -> Optional[Path]:
+    """Return the unit file ``meshy-dcc service install`` wrote on Linux."""
+    default = Path.home() / ".config"
+    configured = Path(os.environ.get("XDG_CONFIG_HOME") or "")
+    config_dirs = [configured, default] if configured.is_absolute() else [default]
+    paths = [config_dir / "systemd" / "user" / _SYSTEMD_UNIT for config_dir in config_dirs]
+    return next((path for path in paths if path.is_file()), None)
+
+
+def _command_from_systemd_unit(unit: str) -> list[str]:
+    """Return the command that ``ExecStart=/bin/sh -c 'exec "$0" "$@"'`` is given."""
+    for line in unit.splitlines():
+        if line.startswith("ExecStart="):
+            words = shlex.split(line[len("ExecStart=") :])
+            return [word.replace("%%", "%").replace("$$", "$") for word in words[3:]]
+    return []
+
+
+def _systemd_unit_candidate() -> Optional[str]:
+    """Return the program the Linux gateway service runs."""
+    path = _systemd_unit_path() if sys.platform == "linux" else None
+    try:
+        command = _command_from_systemd_unit(path.read_text(encoding="utf-8")) if path else []
+    except (OSError, ValueError):
+        return None
+    return command[0] if command else None
+
+
 def _launch_agent_candidate() -> Optional[str]:
     """Return the program the macOS gateway LaunchAgent runs."""
     if sys.platform != "darwin":
@@ -378,6 +408,7 @@ def _known_location_candidates(registry_dir: Optional[str] = None) -> list[str]:
     sources: tuple[Callable[[], Any], ...] = (
         _install_dir_candidates,
         _launch_agent_candidate,
+        _systemd_unit_candidate,
         _run_key_candidate,
         lambda: _sentinel_candidates(registry_dir),
     )
@@ -406,7 +437,7 @@ def _known_location_candidates(registry_dir: Optional[str] = None) -> list[str]:
 
 
 def _gateway_binary_candidates(registry_dir: Optional[str] = None) -> list[tuple[str, str]]:
-    """``(binary, source)`` pairs: PATH first, then the known install locations."""
+    """PATH then known locations, accounting for hosts opened before Windows setup."""
     candidates: list[tuple[str, str]] = []
     for name in _GATEWAY_BINARY_STEMS:
         binary = shutil.which(name)
@@ -416,6 +447,28 @@ def _gateway_binary_candidates(registry_dir: Optional[str] = None) -> list[tuple
     for binary in _known_location_candidates(registry_dir):
         if _path_key(binary) not in on_path:
             candidates.append((binary, "install location"))
+    # A host already open during setup inherits the old PATH indefinitely.
+    # Prefer the verified replacement service only over the default script
+    # directory. Leave managed environments and explicit overrides in charge.
+    run_entry = _run_key_candidate()
+    if not run_entry or len(candidates) < 2:
+        return candidates
+    first = candidates[0][0]
+    try:
+        if _path_key(str(Path(first).parent)) != _path_key(str(Path.home() / ".local" / "bin")):
+            return candidates
+        # The default directory may have been found before the Run key
+        # and kept with different casing. Probe the retained spelling.
+        key = _path_key(run_entry)
+        registered = next((path for path, _ in candidates[1:] if _path_key(path) == key), None)
+    except (OSError, RuntimeError, ValueError):
+        return candidates
+    if registered:
+        version, rejected = _gateway_capability(registered)
+        if version and not rejected:
+            old, _ = _gateway_capability(first)
+            if old and _is_older_version(old, version):
+                candidates.sort(key=lambda pair: pair[0] != registered)
     return candidates
 
 
@@ -427,7 +480,8 @@ def _resolve_server_bin(registry_dir: Optional[str] = None) -> str:
     1. ``MESHY_DCC_SERVER_BIN`` — explicit operator override.
     2. ``shutil.which("meshy-dcc")`` then ``shutil.which("meshy-dcc-server")``
        — the PATH of the current environment. Under a managed (Rez/pip)
-       deployment this is the resolved binary.
+       deployment this is the resolved binary. A newer registered Windows
+       gateway precedes the default script copy on a stale PATH.
     3. The known install locations (see ``_known_location_candidates``).
        A verified gateway from any of these takes precedence over a PATH
        candidate with an inconclusive probe.

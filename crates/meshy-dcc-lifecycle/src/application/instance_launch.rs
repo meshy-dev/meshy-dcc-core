@@ -31,20 +31,25 @@ use crate::application::local_control;
 use crate::application::local_instance;
 use crate::domain::rest::WaitReadyRequest;
 use crate::domain::start_instance::{
-    BlockingState, DCC_TYPE_ENV, Invocation, LIFECYCLE_OPERATION_SCHEMA_VERSION, LaunchPlan,
-    LaunchStage, LifecycleOperation, OPERATION_ID_ENV, OPERATION_METADATA_KEYS, PROJECT_ENV,
-    PROJECT_METADATA_KEYS, START_INSTANCE_REPORT_SCHEMA_VERSION, StartInstanceRequest,
-    classify_blocking_state,
+    AMBIGUOUS_INSTANCE, BlockingState, CATEGORY_OUTCOME_UNKNOWN, DCC_TYPE_ENV,
+    HOST_RESTART_REQUIRED, Invocation, LIFECYCLE_OPERATION_SCHEMA_VERSION, LaunchPlan, LaunchStage,
+    LifecycleOperation, OPERATION_ID_ENV, OPERATION_METADATA_KEYS, PROJECT_ENV,
+    PROJECT_METADATA_KEYS, ProjectPathError, START_INSTANCE_REPORT_SCHEMA_VERSION,
+    StartInstanceRequest, check_project_dir, classify_blocking_state, wait_for_instance,
 };
 
 mod host_start;
 mod ownership;
 pub mod plan;
+mod recovery;
+mod running;
 mod store;
 
 pub use host_start::{StartHostRequest, can_start_host, start_host};
 pub use ownership::project_list_launch_ownership;
 pub use plan::{PlanResolution, missing_project_marker};
+pub use recovery::launch_recovery;
+pub use running::{HostProcess, HostProcesses, HostRunState, host_run_state};
 pub use store::LifecycleStore;
 use store::binding_key;
 
@@ -88,15 +93,24 @@ pub async fn start_instance_with_id(
 ) -> anyhow::Result<Value> {
     let mut request = request;
     let queued_at = Instant::now();
-    let _lock = if request.authorized && !request.dry_run && request.project.is_dir() {
-        Some(
-            tokio::time::timeout(
-                request.timeout,
-                project_lock(&request.registry_dir, &request.dcc_type, &request.project),
-            )
-            .await
-            .context("launch deadline elapsed before project lock")??,
+    let mut project = check_project_dir(&request.project);
+    let _lock = if request.authorized
+        && !request.dry_run
+        && let Ok(canonical) = &project
+    {
+        let lock = tokio::time::timeout(
+            request.timeout,
+            project_lock(&request.registry_dir, &request.dcc_type, canonical),
         )
+        .await
+        .context("launch deadline elapsed before project lock")??;
+        // The folder may have disappeared or the link changed while queued.
+        // Never dispatch against a different project under this lock.
+        project = match check_project_dir(&request.project) {
+            Ok(current) if current != *canonical => Err(ProjectPathError::Inaccessible),
+            checked => checked,
+        };
+        Some(lock)
     } else {
         None
     };
@@ -105,7 +119,7 @@ pub async fn start_instance_with_id(
         !request.timeout.is_zero(),
         "launch deadline elapsed before dispatch"
     );
-    run_start_instance(request, operation_id).await
+    run_start_instance(request, operation_id, project).await
 }
 
 pub async fn project_lock(
@@ -113,28 +127,9 @@ pub async fn project_lock(
     dcc_type: &str,
     project: &Path,
 ) -> anyhow::Result<std::fs::File> {
-    use sha2::{Digest, Sha256};
-    // Same DCC type, however it is spelled, must share one lock.
-    let key = format!(
-        "{}|{}",
-        dcc_type.trim().to_ascii_lowercase(),
-        project.canonicalize()?.display()
-    );
-    let path = registry_dir.join("start-instance/locks").join(format!(
-        "{}.lock",
-        Sha256::digest(key.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    ));
+    let path = project_lock_path(registry_dir, dcc_type, project)?;
     tokio::task::spawn_blocking(move || {
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(path)?;
+        let file = open_lock_file(&path)?;
         file.lock()?;
         Ok::<_, std::io::Error>(file)
     })
@@ -142,9 +137,43 @@ pub async fn project_lock(
     .map_err(Into::into)
 }
 
+fn project_lock_path(
+    registry_dir: &Path,
+    dcc_type: &str,
+    project: &Path,
+) -> anyhow::Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    // Same DCC type, however it is spelled, must share one lock.
+    let key = format!(
+        "{}|{}",
+        dcc_type.trim().to_ascii_lowercase(),
+        project.canonicalize()?.display()
+    );
+    Ok(registry_dir.join("start-instance/locks").join(format!(
+        "{}.lock",
+        Sha256::digest(key.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    )))
+}
+
+fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+}
+
 async fn run_start_instance(
     request: StartInstanceRequest,
     operation_id: String,
+    project: Result<PathBuf, ProjectPathError>,
 ) -> anyhow::Result<Value> {
     let started = Instant::now();
     let dcc_type = request.dcc_type.trim().to_ascii_lowercase();
@@ -164,16 +193,9 @@ async fn run_start_instance(
     };
 
     // ── Stage: project binding ──────────────────────────────────────────────
-    let Some(project) = canonical_dir(&request.project) else {
-        return Ok(report.failure(
-            LaunchStage::ProjectBinding,
-            BlockingState::ProjectNotFound,
-            format!(
-                "project path does not exist or is not a directory: {}",
-                request.project.display()
-            ),
-            json!({}),
-        ));
+    let project = match project {
+        Ok(project) => readable_path(&project),
+        Err(error) => return Ok(report.rejected_project(error)),
     };
     let report = report.with_project(&project);
 
@@ -315,7 +337,11 @@ async fn run_start_instance(
                     "launch_plan": plan.summary(),
                 }),
             );
+            value["recovery"] = json!(launch_recovery(&request.registry_dir, &pending));
             value["converged_on_operation_id"] = Value::String(pending.operation_id);
+            mark_outcome_unknown(&mut value);
+            value["next_action"] =
+                BlockingState::Timeout.next_action(&dcc_type, None, None, &request.invocation);
             return Ok(value);
         }
         Reuse::Instance {
@@ -323,11 +349,22 @@ async fn run_start_instance(
             owning_operation,
             launched_by_owner,
         } => {
-            // A row can match on its project binding alone, so only an owner
-            // that launched the selected row is converged on, claimed, or lends
-            // its ownership. An observation never replaces a recorded owner.
+            // Repeated observations can converge on the same unowned row.
+            // Only a verified launch can lend ownership to a later request.
             let bind_owner = owning_operation.is_none();
-            let owner = owning_operation.filter(|_| launched_by_owner);
+            let owner = owning_operation.filter(|owner| {
+                launched_by_owner
+                    && match &owner.instance_id {
+                        Some(id) => {
+                            *id == entry.instance_id.to_string()
+                                && (!owner.owned || recovery::matches_launch(&entry, owner))
+                        }
+                        None => local_instance::snapshot_dcc_entries(&request.registry_dir)
+                            .is_ok_and(|(live, _)| {
+                                recovery::verified_late_row(&live, owner, &entry)
+                            }),
+                    }
+            });
             let converged = owner
                 .as_ref()
                 .map(|owner| owner.operation_id.clone())
@@ -413,11 +450,12 @@ async fn run_start_instance(
                         "other_project_instances": registration.other_project_instances,
                     }),
                 );
-                // The host is running even though readiness was never reached,
-                // so the operator needs the pid to inspect or stop it.
+                // A PID is a diagnostic, never a stop target.
                 value["pid"] = Value::from(pid);
                 value["launched"] = Value::Bool(true);
                 value["owned"] = Value::Bool(true);
+                value["recovery"] = json!(launch_recovery(&request.registry_dir, &operation));
+                mark_outcome_unknown(&mut value);
                 return Ok(value);
             };
             (entry, false, registration.attempts, None, true)
@@ -486,7 +524,6 @@ async fn run_start_instance(
     let mut value = report.terminal(
         &entry,
         reused,
-        blocking,
         ready,
         &plan,
         &operation,
@@ -495,6 +532,17 @@ async fn run_start_instance(
     );
     if let Some(converged) = converged {
         value["converged_on_operation_id"] = converged.map(Value::String).unwrap_or(Value::Null);
+    }
+    report.set_blocking_state(&mut value, blocking);
+    if blocking == BlockingState::Timeout {
+        value["message"] = Value::String(format!(
+            "{dcc_type} instance {} registered but was not ready within {:?}",
+            local_instance::instance_short(&entry),
+            request.timeout
+        ));
+        mark_outcome_unknown(&mut value);
+        value["next_action"] =
+            wait_for_instance(&dcc_type, &entry.instance_id.to_string(), &request.required);
     }
     Ok(value)
 }
@@ -507,29 +555,25 @@ pub fn resolve_owned_operation(
     instance_id: Option<&str>,
     operation_id: Option<&str>,
 ) -> anyhow::Result<Option<LifecycleOperation>> {
-    let Some(operation_id) = operation_id.map(str::trim).filter(|id| !id.is_empty()) else {
+    let Some(operation_id) = operation_id.map(str::trim) else {
         return Ok(None);
     };
+    anyhow::ensure!(
+        !operation_id.is_empty()
+            && operation_id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
+        "invalid launch operation ID; nothing was stopped"
+    );
     let store = LifecycleStore::new(registry_dir);
     let Some(mut operation) = store.load(operation_id)? else {
         anyhow::bail!("no lifecycle operation '{operation_id}' is recorded locally");
     };
-    if !operation.owned {
+    if operation.operation_id != operation_id || !operation.launched || !operation.owned {
         anyhow::bail!(
             "operation '{operation_id}' did not launch its own process; refusing to stop an instance it does not own"
         );
     }
-    // A stop may only target an instance the operation actually registered. An
-    // owned operation is persisted before registration assigns an instance id,
-    // so an absent or blank id means there is nothing to stop; degrade here and
-    // the caller would route to an empty instance segment.
-    match operation.instance_id.as_deref().map(str::trim) {
-        Some(id) if !id.is_empty() => {}
-        _ => anyhow::bail!(
-            "operation '{operation_id}' has not registered an instance yet; refusing to stop an unknown instance"
-        ),
-    }
-    follow_reregistered_instance(registry_dir, &store, &mut operation)?;
     if let Some(dcc_type) = dcc_type
         && !operation.dcc_type.eq_ignore_ascii_case(dcc_type)
     {
@@ -537,6 +581,18 @@ pub fn resolve_owned_operation(
             "operation '{operation_id}' owns a {} instance, not '{dcc_type}'",
             operation.dcc_type
         );
+    }
+    if operation.instance_id.is_none() {
+        operation.instance_id = Some(recovery::resolve_late(registry_dir, &operation)?);
+    } else {
+        anyhow::ensure!(
+            operation
+                .instance_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty()),
+            "empty registered instance ID; nothing was stopped"
+        );
+        follow_reregistered_instance(registry_dir, &store, &mut operation)?;
     }
     if let Some(instance_id) = instance_id
         && operation.instance_id.as_deref() != Some(instance_id)
@@ -548,6 +604,43 @@ pub fn resolve_owned_operation(
         );
     }
     Ok(Some(operation))
+}
+
+/// Match the actual callback target after any wait for hook publication.
+pub(crate) fn verify_stop_target(
+    registry: &Path,
+    operation: &LifecycleOperation,
+    entry: &ServiceEntry,
+    discard_unsaved: bool,
+) -> anyhow::Result<()> {
+    let current = LifecycleStore::new(registry)
+        .load(&operation.operation_id)?
+        .context("launch operation disappeared; nothing was stopped")?;
+    let id = entry.instance_id.to_string();
+    anyhow::ensure!(
+        current.operation_id == operation.operation_id
+            && current.launched
+            && current.owned
+            && current.pid == operation.pid
+            && operation.instance_id.as_deref() == Some(&id)
+            && running_launch_pid(&current).is_some()
+            && recovery::matches_launch(entry, &current),
+        "live instance no longer matches the original launch PID, operation and project; nothing was stopped"
+    );
+    let current_id = match &current.instance_id {
+        Some(id) => {
+            if discard_unsaved {
+                recovery::verify_discard(registry, &current, entry)?;
+            }
+            id.clone()
+        }
+        None => recovery::resolve_late(registry, &current)?,
+    };
+    anyhow::ensure!(
+        current_id == id,
+        "launch target changed; nothing was stopped"
+    );
+    Ok(())
 }
 
 /// A launched host can register again under a new instance id (its server
@@ -572,13 +665,22 @@ fn follow_reregistered_instance(
             entry_metadata(entry, OPERATION_METADATA_KEYS) == Some(operation.operation_id.as_str())
         })
         .collect();
-    if let [entry] = bound.as_slice() {
+    if let [entry] = bound.as_slice()
+        && running_launch_pid(operation).is_some()
+        && recovery::matches_launch(entry, operation)
+    {
         let instance_id = entry.instance_id.to_string();
-        store.modify(&operation.operation_id, |stored| {
+        if store.modify(&operation.operation_id, |stored| {
+            if stored.instance_id != operation.instance_id
+                || !recovery::matches_launch(entry, stored)
+            {
+                return Ok(false);
+            }
             stored.instance_id = Some(instance_id.clone());
             Ok(true)
-        })?;
-        operation.instance_id = Some(instance_id);
+        })? {
+            operation.instance_id = Some(instance_id);
+        }
     }
     Ok(())
 }
@@ -589,7 +691,7 @@ fn instance_matches_operation(instance_id: &str, operation: &LifecycleOperation)
     };
     let instance_id = instance_id.to_ascii_lowercase();
     let owned = owned.to_ascii_lowercase();
-    owned.starts_with(&instance_id) || instance_id.starts_with(&owned)
+    instance_id.len() >= 4 && owned.starts_with(&instance_id)
 }
 
 /// Owned-operation lookup used when the caller only knows dcc_type + project.
@@ -935,6 +1037,11 @@ fn spawn_host(
     // the user registry fall back to the temp-dir registry, which another
     // process's temp directory would hide.
     command.env(meshy_dcc_paths::ENV_REGISTRY_DIR, registry_dir);
+    #[cfg(target_os = "linux")]
+    command.envs(display_of_the_session(
+        |name| std::env::var_os(name).is_some(),
+        meshy_dcc_gateway_ensure::systemd::user_environment,
+    ));
     // Detached GUI host: inheriting the CLI's pipes would make the command
     // appear to hang for the lifetime of the DCC.
     command
@@ -944,7 +1051,30 @@ fn spawn_host(
     command.spawn()
 }
 
+/// The display a host needs when this process has none: the background service
+/// starts before the desktop session tells systemd which display it uses.
+#[cfg(any(target_os = "linux", test))]
+fn display_of_the_session(
+    is_set: impl Fn(&str) -> bool,
+    session: impl FnOnce() -> std::collections::HashMap<String, String>,
+) -> Vec<(String, String)> {
+    if is_set("DISPLAY") || is_set("WAYLAND_DISPLAY") {
+        return Vec::new();
+    }
+    let needed = ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"];
+    session()
+        .into_iter()
+        .filter(|(name, _)| needed.contains(&name.as_str()))
+        .collect()
+}
+
 // ── Report assembly ────────────────────────────────────────────────────────
+
+fn mark_outcome_unknown(value: &mut Value) {
+    value["category"] = Value::from(CATEGORY_OUTCOME_UNKNOWN);
+    value["reason"] = Value::from(CATEGORY_OUTCOME_UNKNOWN);
+    value["retryable"] = Value::Bool(false);
+}
 
 struct ReportContext<'a> {
     dcc_type: &'a str,
@@ -987,6 +1117,25 @@ impl<'a> ReportContext<'a> {
         })
     }
 
+    fn set_blocking_state(&self, value: &mut Value, blocking: BlockingState) {
+        value["blocking_state"] = Value::from(blocking.as_str());
+        value["retryable"] = Value::Bool(blocking.retryable());
+        match blocking {
+            BlockingState::AmbiguousReuse => value["reason"] = Value::from(AMBIGUOUS_INSTANCE),
+            BlockingState::RestartRequired => value["reason"] = Value::from(HOST_RESTART_REQUIRED),
+            _ => {}
+        }
+        let launch = if value["owned"] != true {
+            None
+        } else if value["launched"] == true {
+            Some(self.operation_id)
+        } else {
+            value["converged_on_operation_id"].as_str()
+        };
+        value["next_action"] =
+            blocking.next_action(self.dcc_type, Some(self.project()), launch, self.invocation);
+    }
+
     fn failure(
         &self,
         stage: LaunchStage,
@@ -1002,8 +1151,6 @@ impl<'a> ReportContext<'a> {
         value["owned"] = Value::Bool(false);
         value["stage"] = Value::String(stage.as_str().to_string());
         value["timeout_stage"] = Value::String(stage.as_str().to_string());
-        value["blocking_state"] = Value::String(blocking.as_str().to_string());
-        value["retryable"] = Value::Bool(blocking.retryable());
         value["message"] = Value::String(message);
         value["instance"] = Value::Null;
         value["instance_id"] = Value::Null;
@@ -1012,12 +1159,20 @@ impl<'a> ReportContext<'a> {
         value["dispatch_state"] = Value::Null;
         value["converged_on_operation_id"] = Value::Null;
         value["diagnostics"] = diagnostics;
-        value["next_action"] = blocking.next_action(
-            self.dcc_type,
-            Some(self.project()),
-            Some(self.operation_id),
-            self.invocation,
+        self.set_blocking_state(&mut value, blocking);
+        value
+    }
+
+    /// The project path was refused, so nothing was started. `blocking_state`
+    /// stays `project_not_found` for every cause; `reason` tells them apart.
+    fn rejected_project(&self, error: ProjectPathError) -> Value {
+        let mut value = self.failure(
+            LaunchStage::ProjectBinding,
+            BlockingState::ProjectNotFound,
+            error.to_string(),
+            json!({}),
         );
+        error.write_details(&mut value);
         value
     }
 
@@ -1050,7 +1205,6 @@ impl<'a> ReportContext<'a> {
         &self,
         entry: &ServiceEntry,
         reused: bool,
-        blocking: BlockingState,
         ready: bool,
         plan: &LaunchPlan,
         operation: &LifecycleOperation,
@@ -1140,26 +1294,11 @@ impl<'a> ReportContext<'a> {
             value["stage"] = Value::String(stage.as_str().to_string());
             value["timeout_stage"] = Value::String(stage.as_str().to_string());
         }
-        value["blocking_state"] = Value::String(blocking.as_str().to_string());
-        value["retryable"] = Value::Bool(blocking.retryable());
-        value["next_action"] = blocking.next_action(
-            self.dcc_type,
-            Some(self.project()),
-            Some(self.operation_id),
-            self.invocation,
-        );
         value
     }
 }
 
 // ── Shared path / metadata helpers ─────────────────────────────────────────
-
-fn canonical_dir(path: &Path) -> Option<PathBuf> {
-    path.is_dir()
-        .then(|| std::fs::canonicalize(path).ok())
-        .flatten()
-        .map(|canonical| readable_path(&canonical))
-}
 
 /// `std::fs::canonicalize` returns `\\?\`-prefixed paths on Windows. Reports
 /// and suggested commands are operator-facing, so drop the prefix: the path

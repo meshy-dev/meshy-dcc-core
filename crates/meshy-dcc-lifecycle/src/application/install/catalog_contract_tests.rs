@@ -69,6 +69,41 @@ fn discovery_and_plan_share_the_refreshed_version_and_locked_artifact() {
 }
 
 #[test]
+fn host_package_version_is_checked_before_planning_or_execution() {
+    let mut service = service(CatalogSource::Remote, u64::MAX);
+    let mut entry: CatalogEntry =
+        serde_json::from_value(local_host_package_entry("meshy-dcc-maya", "maya")).unwrap();
+    entry.version = Some("0.1.7".into());
+    let install = entry.install.as_mut().unwrap();
+    install.select_platform("windows-x86_64").unwrap();
+    install.platforms.clear();
+    service.catalog_snapshot.as_mut().unwrap().entries = vec![entry];
+    let install = |version: Option<&str>| InstallRequest {
+        dcc_type: "maya".into(),
+        version: version.map(str::to_owned),
+        ..request()
+    };
+
+    let error = service
+        .plan(install(Some("0.1.6")))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("0.1.7") && error.contains("without --version"));
+    let report = service.execute(install(Some("0.1.6")), true);
+    assert_eq!(report.stage, "preflight");
+    assert!(report.steps.is_empty());
+    let failure = report.error.unwrap();
+    assert_eq!(failure.code, "INSTALL_PLAN_FAILED");
+    assert_eq!(failure.message, Some(error));
+
+    for version in [None, Some("0.1.7"), Some(" 0.1.7 ")] {
+        let plan = service.plan(install(version)).unwrap();
+        assert_eq!(plan.version.as_deref(), Some("0.1.7"));
+        assert_eq!(plan.version, plan.adapter.version);
+    }
+}
+
+#[test]
 fn default_catalog_fallback_reports_bundled_and_cannot_bypass_freshness() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("catalog.json");
@@ -511,7 +546,8 @@ fn bundled_catalog_rewritten_for_local_builds_is_a_valid_local_catalog() {
         entry["policy"] = serde_json::json!({"installation": "available"});
         served += 1;
     }
-    assert!(served > 0);
+    // No Linux connector is published yet.
+    assert!(served > 0 || cfg!(target_os = "linux"));
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("local-test-catalog.json");
     std::fs::write(
@@ -526,7 +562,7 @@ fn bundled_catalog_rewritten_for_local_builds_is_a_valid_local_catalog() {
         service.catalog_provenance(Some(&path)).source,
         CatalogSource::Explicit
     );
-    if meshy_dcc_updater::meshy_release::current_platform().is_some() {
+    if served > 0 && meshy_dcc_updater::meshy_release::current_platform().is_some() {
         let blender = loaded
             .iter()
             .find(|entry| entry.name == "meshy-dcc-blender")

@@ -46,9 +46,13 @@ impl ScopedUpdateDataDir {
                 .join("Application Support")
                 .join("update")
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
         {
             self.root().join("update")
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            self.root().join("meshy-dcc").join("update")
         }
     }
 }

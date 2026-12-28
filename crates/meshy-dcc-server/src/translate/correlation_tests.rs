@@ -686,10 +686,7 @@ while time.time() < deadline and os.path.exists(marker):
             return;
         }
         let (cmd, _script) = child_command(SILENT_FIRST_CHILD_PY);
-        // The retry gets the same bound, and the child may still be starting
-        // when the first call is sent: leave room for a Python start-up on a
-        // loaded machine running the suite in parallel.
-        let bridge = start_bridge_with(cmd, Some(Duration::from_secs(2)), false);
+        let bridge = start_bridge_with(cmd, Some(Duration::from_millis(500)), false);
 
         // The child never answers the first request, so this call must fail on
         // the wait bound rather than hang forever.
@@ -701,12 +698,19 @@ while time.time() < deadline and os.path.exists(marker):
         );
 
         // Same id again: the child answers every request after the first one.
-        // If the timed-out call had kept the entry, this call would be refused
-        // as a duplicate (or evict an entry it does not own).
-        let retry = bridge
-            .call(request(1))
-            .await
-            .expect("the timed-out call must have released id 1");
+        // If the timed-out call had kept the entry, the first retry would be
+        // refused as a duplicate, however slow the child is. A child that is
+        // still starting on a loaded machine makes a retry time out instead,
+        // which releases the id once more: only then ask again.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let retry = loop {
+            match bridge.call(request(1)).await {
+                Err(error)
+                    if error.to_string().contains("timed out")
+                        && std::time::Instant::now() < deadline => {}
+                outcome => break outcome.expect("the timed-out call must have released id 1"),
+            }
+        };
         assert!(
             retry.error.is_none(),
             "the retry must be served, not refused as a duplicate: {:?}",

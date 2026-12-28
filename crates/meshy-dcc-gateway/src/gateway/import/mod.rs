@@ -51,6 +51,7 @@ pub use http::{
 };
 pub use installed::dcc_key;
 pub use jobs::AwaitingImport;
+pub use launch::HOST_RESTART_REQUIRED;
 pub(crate) use scrub::scrub_message;
 #[cfg(test)]
 pub(crate) use service::SUBMIT_HOLD;
@@ -72,7 +73,7 @@ mod limit_tests {
     fn the_management_page_knows_the_job_limits() {
         assert_eq!(
             super::JOB_LIMIT_WITHOUT_PREPARING.as_secs(),
-            90 + 90 + 300 + 120
+            90 + 90 + 300 + 600
         );
         assert_eq!(super::PREPARE_LIMIT.as_secs(), 600);
         assert_eq!(super::ACCOUNT_WAIT_LIMIT.as_secs(), 600);
