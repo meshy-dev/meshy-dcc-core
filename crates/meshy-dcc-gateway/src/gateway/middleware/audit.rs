@@ -182,7 +182,11 @@ impl AfterCallMiddleware for AuditMiddleware {
             });
         // The live lifecycle reply still contains the caller's project. Use
         // the protected trace copy for previews and persisted error summaries.
-        let recorded = if ctx.tool_slug.as_deref() == Some("lifecycle") {
+        let recorded = if ctx
+            .tool_slug
+            .as_deref()
+            .is_some_and(crate::gateway::lifecycle::is_lifecycle_tool)
+        {
             ctx.output_payload
                 .as_ref()
                 .map_or("", |p| p.content.as_str())

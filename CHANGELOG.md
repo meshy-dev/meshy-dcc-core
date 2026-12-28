@@ -7,6 +7,10 @@ one version line.
 
 ### Added
 
+- The gateway has a read-only MCP tool, `lifecycle_read`, to list software,
+  check or wait for a lifecycle operation and see active work. Clients that
+  grant permission by tool name can allow it without a prompt. `lifecycle`
+  keeps all its actions, and still needs permission to change anything.
 - `meshy-dcc service install` works on Linux. A systemd user service starts
   Meshy DCC at sign-in and again after a crash, and `meshy-dcc://` links open
   it. Where systemd does not run user services, as in a container or in WSL with

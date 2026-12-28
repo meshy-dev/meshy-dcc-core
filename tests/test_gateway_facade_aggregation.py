@@ -250,9 +250,9 @@ class TestFacadeToolsAggregation:
             )
 
         # Tier 2 — advertised gateway canonical workflow tools.
-        for mgmt in ("search", "describe", "load_skill", "call", "lifecycle"):
+        for mgmt in ("search", "describe", "load_skill", "call", "lifecycle", "lifecycle_read"):
             assert mgmt in names, f"missing skill-management tool {mgmt!r}"
-        assert names == {"search", "describe", "load_skill", "call", "lifecycle"}, (
+        assert names == {"search", "describe", "load_skill", "call", "lifecycle", "lifecycle_read"}, (
             f"gateway tools/list should advertise only canonical workflow tools; got {sorted(names)!r}"
         )
 

@@ -314,7 +314,14 @@ async fn aggregate_tools_list_returns_only_minimal_gateway_surface() {
         !names.contains(&"create_sphere"),
         "bare backend tool name must not appear on the gateway surface: {names:?}"
     );
-    for expected in ["search", "describe", "load_skill", "call", "lifecycle"] {
+    for expected in [
+        "search",
+        "describe",
+        "load_skill",
+        "call",
+        "lifecycle",
+        "lifecycle_read",
+    ] {
         assert!(
             names.contains(&expected),
             "missing core gateway tool {expected} in: {names:?}",
@@ -322,8 +329,8 @@ async fn aggregate_tools_list_returns_only_minimal_gateway_surface() {
     }
     assert_eq!(
         names.len(),
-        5,
-        "gateway tools/list must expose four host tools plus lifecycle: {names:?}"
+        6,
+        "gateway tools/list must expose four host tools plus the two lifecycle tools: {names:?}"
     );
 
     let _ = shutdown_tx.send(());

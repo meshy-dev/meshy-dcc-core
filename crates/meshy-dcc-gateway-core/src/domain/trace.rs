@@ -435,12 +435,14 @@ pub fn recorded_lifecycle_reply(args: &Value, reply: &Value) -> Value {
                     if redact_attribution_field(key, child) {
                         continue;
                     }
-                    if child.is_string()
-                        && (matches!(
-                            key.as_str(),
-                            "project" | "project_canonical" | "binding_key" | "executable"
-                        ) || key.ends_with("_path")
-                            || key.ends_with("_dir"))
+                    // Bare filenames and option values can be private too.
+                    if key == "argv"
+                        || (child.is_string()
+                            && (matches!(
+                                key.as_str(),
+                                "project" | "project_canonical" | "binding_key" | "executable"
+                            ) || key.ends_with("_path")
+                                || key.ends_with("_dir")))
                     {
                         *child = Value::from(SENSITIVE_INPUT_PLACEHOLDER);
                     } else {
@@ -811,4 +813,20 @@ mod timestamp_serde {
         let ms = u64::deserialize(d)?;
         Ok(UNIX_EPOCH + Duration::from_millis(ms))
     }
+}
+
+#[test]
+fn recorded_lifecycle_reply_hides_launch_arguments_without_path_separators() {
+    let reply = serde_json::json!({"result":{"diagnostics":{"launch_plan":{
+        "argv":["{executable}", "--project=private-scene", "private.blend"],
+        "dcc_type":"fixture"
+    }}}});
+    let saved = recorded_lifecycle_reply(&Value::Null, &reply);
+    let plan = &saved["result"]["diagnostics"]["launch_plan"];
+    assert_eq!(plan["argv"], SENSITIVE_INPUT_PLACEHOLDER);
+    assert_eq!(plan["dcc_type"], "fixture");
+    assert_eq!(
+        reply["result"]["diagnostics"]["launch_plan"]["argv"][2],
+        "private.blend"
+    );
 }

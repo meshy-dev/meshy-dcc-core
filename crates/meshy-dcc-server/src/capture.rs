@@ -13,6 +13,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use meshy_dcc_actions::events::EventEnvelope;
+use meshy_dcc_gateway_core::capability_naming::is_lifecycle_tool;
 use meshy_dcc_gateway_core::domain::{SENSITIVE_INPUT_PLACEHOLDER, recorded_lifecycle_reply};
 use reqwest::Client;
 use rusqlite::Connection;
@@ -280,7 +281,9 @@ async fn replay(args: ReplayArgs) -> anyhow::Result<ReplaySummary> {
         .collect::<Vec<_>>();
     // Validate the whole selection before replaying any earlier mutations.
     if let Some(frame) = requests.iter().find(|frame| {
-        frame.body.pointer("/params/name").and_then(Value::as_str) == Some("lifecycle")
+        frame.body["params"]["name"]
+            .as_str()
+            .is_some_and(is_lifecycle_tool)
             && frame
                 .body
                 .pointer("/params/arguments/project")
@@ -305,6 +308,11 @@ async fn replay(args: ReplayArgs) -> anyhow::Result<ReplaySummary> {
             rebind_instance(&mut body, instance_id);
         }
 
+        // The gateway captures lifecycle JSON before compacting the wire reply.
+        // A top-level preference wins over _meta without changing tool inputs.
+        if args.assert == ReplayAssert::Equal && is_lifecycle_call(&body) {
+            body["params"]["response_format"] = Value::from("json");
+        }
         let response = match client.post(&args.target).json(&body).send().await {
             Ok(response) => response,
             Err(error) => {
@@ -562,26 +570,61 @@ fn value_key(value: &Value) -> String {
     }
 }
 
+fn is_lifecycle_call(request: &Value) -> bool {
+    request["method"] == "tools/call"
+        && request["params"]["name"]
+            .as_str()
+            .is_some_and(is_lifecycle_tool)
+}
+
+// A changed text reply must not disappear behind the structured copy.
+fn matching_lifecycle_content(response: &Value) -> Option<&Value> {
+    let data = response.pointer("/result/structuredContent")?;
+    let text = response["result"]["content"].as_array()?.first()?["text"].as_str()?;
+    let serialized = data.to_string();
+    (text == serialized).then_some(data)
+}
+
 fn replay_outputs_equal(request: &Value, expected: &Value, mut actual: Value) -> bool {
     // Preserve exact comparisons for older, unmasked recordings.
     if actual == *expected {
         return true;
     }
-    if request["method"] != "tools/call" || request["params"]["name"] != "lifecycle" {
+    if !is_lifecycle_call(request) {
         return false;
     }
-    let Some(live) = actual.pointer("/result/structuredContent") else {
+    let Some(live) = matching_lifecycle_content(&actual) else {
         return false;
     };
-    // A changed text reply must not disappear behind the structured copy.
-    let live_text = live.to_string();
-    if actual["result"]["content"][0]["text"] != live_text {
-        return false;
-    }
     let saved = recorded_lifecycle_reply(&request["params"]["arguments"], live);
     actual["result"]["content"][0]["text"] = Value::String(saved.to_string());
     actual["result"]["structuredContent"] = saved;
-    actual == *expected
+    if actual == *expected {
+        return true;
+    }
+
+    // Older captures masked paths inside argv but retained the array. Upgrade
+    // only those fields, and only when the recorded text agrees with the data.
+    let Some(recorded) = matching_lifecycle_content(expected) else {
+        return false;
+    };
+    let legacy_args = ["/result/argv", "/result/diagnostics/launch_plan/argv"];
+    if !legacy_args
+        .iter()
+        .any(|key| recorded.pointer(key).is_some_and(Value::is_array))
+    {
+        return false;
+    }
+    let mut upgraded = expected.clone();
+    let data = &mut upgraded["result"]["structuredContent"];
+    for key in legacy_args {
+        if let Some(argv) = data.pointer_mut(key).filter(|v| v.is_array()) {
+            *argv = Value::from(SENSITIVE_INPUT_PLACEHOLDER);
+        }
+    }
+    let text = data.to_string();
+    upgraded["result"]["content"][0]["text"] = Value::String(text);
+    actual == upgraded
 }
 
 fn jsonrpc_shape(value: &Value) -> &'static str {
@@ -668,7 +711,7 @@ mod tests {
 
     #[test]
     fn replay_compares_only_lifecycle_outputs_in_their_recorded_form() {
-        let request = json!({"method":"tools/call","params":{
+        let mut request = json!({"method":"tools/call","params":{
             "name":"lifecycle","arguments":{"action":"software"}
         }});
         let reply = |path: &str, homepage: &str, version: &str| {
@@ -680,6 +723,8 @@ mod tests {
         let saved = reply(hidden, hidden, "1");
         let live = reply("/opt/fixture", "https://example.com", "1");
         assert!(replay_outputs_equal(&request, &saved, live.clone()));
+        request["params"]["name"] = json!("lifecycle_read");
+        assert!(replay_outputs_equal(&request, &saved, live.clone()));
         assert!(replay_outputs_equal(&request, &live, live.clone()));
         assert!(!replay_outputs_equal(&json!({}), &saved, live.clone()));
         let changed = reply("/opt/fixture", "https://example.com", "2");
@@ -687,6 +732,96 @@ mod tests {
         let mut inconsistent = live;
         inconsistent["result"]["content"][0]["text"] = json!("unrelated result");
         assert!(!replay_outputs_equal(&request, &saved, inconsistent));
+    }
+
+    #[test]
+    fn replay_accepts_legacy_launch_arrays_only_with_consistent_text() {
+        let request = json!({"method":"tools/call","params":{
+            "name":"lifecycle","arguments":{"action":"operation"}
+        }});
+        let reply = |path: &str, state: &str| {
+            let args = json!([path, "--project", "scene"]);
+            let item = json!({"project":path,"state":state,"result":{
+                "argv":args,"diagnostics":{"launch_plan":{"argv":args}}
+            }});
+            json!({"result":{"structuredContent":item,
+                "content":[{"type":"text","text":item.to_string()}]}})
+        };
+        let mut saved = reply(SENSITIVE_INPUT_PLACEHOLDER, "done");
+        let live = reply("/private/project", "done");
+        assert!(replay_outputs_equal(&request, &saved, live.clone()));
+        assert!(!replay_outputs_equal(
+            &request,
+            &saved,
+            reply("/private/project", "failed")
+        ));
+        let malformed = |mut response: Value| {
+            response["result"]["content"] = json!({"0":response["result"]["content"][0]});
+            response
+        };
+        assert!(!replay_outputs_equal(
+            &request,
+            &saved,
+            malformed(live.clone())
+        ));
+        assert!(!replay_outputs_equal(
+            &request,
+            &malformed(saved.clone()),
+            live.clone()
+        ));
+        saved["result"]["content"][0]["text"] = json!("inconsistent");
+        assert!(!replay_outputs_equal(&request, &saved, live));
+    }
+
+    #[tokio::test]
+    async fn replay_requests_recorded_json_for_compact_lifecycle_reads() {
+        use axum::{Json, Router, routing::post};
+        let mut file = NamedTempFile::new().unwrap();
+        let request = json!({"method":"tools/call","params":{
+            "name":"lifecycle_read","arguments":{"action":"active_work"},
+            "_meta":{"response_format":"toon","other":"preserved"}
+        }});
+        let saved = json!({"result":{"structuredContent":{"state":"idle"},
+            "content":[{"type":"text","text":r#"{"state":"idle"}"#}]}});
+        for event in [
+            frame("in", "inbound", "client_to_gateway", "sess", request),
+            frame(
+                "out",
+                "outbound",
+                "gateway_to_client",
+                "sess",
+                saved.clone(),
+            ),
+        ] {
+            writeln!(file, "{}", serde_json::to_string(&event).unwrap()).unwrap();
+        }
+        let app = Router::new().route("/mcp", post(move |Json(body): Json<Value>| async move {
+            let params = &body["params"];
+            assert_eq!(params["_meta"]["other"], "preserved");
+            assert_eq!(params["arguments"], json!({"action":"active_work"}));
+            if params["response_format"] == "json" {
+                Json(saved)
+            } else {
+                Json(json!({"result":{"structuredContent":{"state":"idle"},
+                    "content":[{"type":"text","text":"state: idle","mimeType":"application/toon"}]}}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = replay(ReplayArgs {
+            capture: file.path().into(),
+            target,
+            session: None,
+            format: CaptureFormat::Jsonl,
+            assert: ReplayAssert::Equal,
+            rebind_instance_id: None,
+            timeout_secs: 2,
+        })
+        .await
+        .unwrap();
+        server.abort();
+        assert_eq!(result.matched, 1, "{result:?}");
     }
 
     #[test]
@@ -707,14 +842,18 @@ mod tests {
     #[tokio::test]
     async fn replay_refuses_redacted_projects_before_posting_any_frames() {
         let mut file = NamedTempFile::new().unwrap();
-        for action in ["start", "configure_project"] {
+        for (tool, action) in [
+            ("lifecycle", "start"),
+            ("lifecycle", "configure_project"),
+            ("lifecycle_read", "operation"),
+        ] {
             let request = frame(
                 action,
                 "inbound",
                 "client_to_gateway",
                 action,
                 json!({"method": "tools/call", "params": {
-                    "name": "lifecycle",
+                    "name": tool,
                     "arguments": {"action": action, "project": "[REDACTED_SENSITIVE_INPUT]"}
                 }}),
             );

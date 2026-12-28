@@ -446,7 +446,7 @@ async fn handle_initialize(
                 "Meshy DCC Core discovers, opens and controls Blender, Godot, Unity and other DCC apps across projects and processes.\n\
                  \n\
                  tools/list is intentionally bounded. It returns four host gateway\n\
-                 workflow tools: search, describe, load_skill, and call, plus lifecycle for project configuration, open/reuse, operation status and safe stop. It never\n\
+                 workflow tools: search, describe, load_skill, and call, plus lifecycle for project configuration, open/reuse and safe stop, and the read-only lifecycle_read for software, operation status, bounded wait and active work. It never\n\
                  fans out every backend action. Instance registry, diagnostics,\n\
                  and catalog views are MCP resources such as gateway://instances,\n\
                  gateway://diagnostics/*, gateway://catalog, and gateway://docs/agent-workflows.\n\
@@ -454,7 +454,7 @@ async fn handle_initialize(
                  For an application task, use the live host through Core and verify the result with native readback. Reuse the indicated native project, or first inspect the current workspace for a compatible native project; create one with ordinary authorized file/code tools only when none exists. Ask the user when the target is ambiguous. An explicit code-only request may omit host launch.\n\
                  \n\
                  Workflow:\n\
-                 0. For project-bound work, use lifecycle configure_project after adapter preparation, then lifecycle start to open or reuse the exact native project. Keep its operation_id and query operation/wait; use the same request_id to reconcile a lost admission reply, never submit duplicate work. Create a missing native project with ordinary authorized file/code tools first.\n\
+                 0. For project-bound work, use lifecycle configure_project after adapter preparation, then lifecycle start to open or reuse the exact native project. Keep its operation_id and query it with lifecycle_read operation/wait; use the same request_id to reconcile a lost admission reply, never submit duplicate work. Create a missing native project with ordinary authorized file/code tools first.\n\
                  1. Optional: resources/read uri=gateway://instances to inspect live DCCs\n\
                  1b. Optional: resources/read uri=gateway://docs/agent-workflows (MCP+REST patterns, path /v1/dcc/.../call, re-list instances after DCC restart)\n\
                  2. search(kind=\"skill\", ...) then load_skill(skill_name=..., instance_id=... when needed)\n\
@@ -742,19 +742,29 @@ async fn handle_tools_call(
         _ => None,
     };
 
+    // Clients number their requests independently. A read-only observation gets
+    // a key of its own, so it never replaces another caller's record.
+    let is_lifecycle = crate::gateway::lifecycle::is_lifecycle_tool(tool);
+    let is_lifecycle_read = tool == crate::gateway::lifecycle::READ_TOOL;
+    let pending_key = if is_lifecycle_read {
+        format!("{tool}:{}", uuid::Uuid::new_v4())
+    } else {
+        id_str.to_string()
+    };
     {
         let mut pending = gs.pending_calls.write().await;
         pending.insert(
-            id_str.to_string(),
+            pending_key.clone(),
             super::super::state::PendingCall {
                 agent_context: agent_context
                     .as_ref()
                     .and_then(|c| serde_json::to_value(c).ok()),
-                work: tool != "lifecycle"
-                    || matches!(
-                        args["action"].as_str(),
-                        Some("configure_project" | "start" | "stop")
-                    ),
+                work: !is_lifecycle_read
+                    && (!is_lifecycle
+                        || matches!(
+                            args["action"].as_str(),
+                            Some("configure_project" | "start" | "stop")
+                        )),
                 backend_url: String::new(),
                 backend_request_id: id_str.to_string(),
             },
@@ -786,7 +796,7 @@ async fn handle_tools_call(
     } else {
         ctx.args.clone()
     };
-    if tool == "lifecycle" {
+    if is_lifecycle {
         for key in ["project", "dcc_path"] {
             if let Some(path) = ctx.args.get_mut(key) {
                 *path = json!(SENSITIVE_INPUT_PLACEHOLDER);
@@ -795,7 +805,7 @@ async fn handle_tools_call(
     }
     if let Err(e) = before {
         let mut pending = gs.pending_calls.write().await;
-        pending.remove(id_str);
+        pending.remove(&pending_key);
         let msg = e.to_string();
         crate::gateway::metrics::record_gateway_governance_event(e.governance_category(), e.kind());
         crate::gateway::agent_telemetry::AgentWorkflowEvent::new("gateway.call", "mcp")
@@ -814,7 +824,7 @@ async fn handle_tools_call(
         {
             use crate::gateway::admin::trace::{MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, TracePayload};
             ctx.input_payload = Some(TracePayload::from_input_value(&ctx.args, MAX_INPUT_BYTES));
-            let recorded = if tool == "lifecycle" {
+            let recorded = if is_lifecycle {
                 SENSITIVE_INPUT_PLACEHOLDER
             } else {
                 &msg
@@ -869,13 +879,14 @@ async fn handle_tools_call(
         .unwrap_or(0);
 
     let mut lifecycle_value = None;
-    let (raw_text, is_error) = if tool == "lifecycle" {
+    let (raw_text, is_error) = if is_lifecycle {
         let aged_meta = crate::gateway::request_meta::meta_after_elapsed(
             meta.clone(),
             lifecycle_ingress.elapsed(),
         );
         let (value, failed) = crate::gateway::lifecycle::dispatch_value(
             gs,
+            tool,
             &effective_args,
             aged_meta.as_ref(),
             session_id,
@@ -956,7 +967,7 @@ async fn handle_tools_call(
         && let Err(e) = gs.middleware_chain.run_after(&ctx, &mut call_result).await
     {
         let mut pending = gs.pending_calls.write().await;
-        pending.remove(id_str);
+        pending.remove(&pending_key);
         let msg = e.to_string();
         return json!({
             "jsonrpc": "2.0", "id": id,
@@ -973,7 +984,7 @@ async fn handle_tools_call(
 
     {
         let mut pending = gs.pending_calls.write().await;
-        pending.remove(id_str);
+        pending.remove(&pending_key);
     }
 
     let mut response = json!({
