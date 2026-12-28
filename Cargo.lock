@@ -3146,6 +3146,7 @@ dependencies = [
  "meshy-dcc-updater",
  "reqwest 0.13.4",
  "rusqlite",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.11.0",

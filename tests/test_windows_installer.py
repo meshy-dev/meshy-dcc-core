@@ -93,8 +93,8 @@ def _build(out: Path, bin_dir: Path, language: str) -> Path:
             "-V2",
             "-INPUTCHARSET",
             "UTF8",
-            "-DVERSION=0.0.1",
-            "-DVI_VERSION=0.0.1.0",
+            "-DVERSION=0.4.3",
+            "-DVI_VERSION=0.4.3.0",
             f"-DBIN_DIR={bin_dir}",
             f"-DICON={ROOT / 'packaging/windows/meshy-dcc.ico'}",
             f"-DLOGO_DIR={ROOT / 'packaging/windows'}",
@@ -234,7 +234,7 @@ def _assert_installed() -> None:
     assert (INSTALL_DIR / "meshy-dcc-server.exe").is_file()
     assert "meshy-dcc-launcher.exe" in (_value(RUN_KEY, "MeshyDccGateway") or "")
     assert "meshy-dcc-launcher.exe" in (_value(LINK_KEY) or "")
-    assert _value(UNINSTALL_KEY, "DisplayVersion") == "0.0.1"
+    assert _value(UNINSTALL_KEY, "DisplayVersion") == "0.4.3"
     assert SHORTCUT.is_file()
     assert _on_path()
     assert _gateway_stays_on(), "the background service does not run"
@@ -347,3 +347,49 @@ def test_silent_install_upgrade_and_uninstall(localized, tmp_path):
     assert _value(RUN_KEY, "MeshyDccGateway") is None
     assert _value(LINK_KEY) is None
     assert _value(UNINSTALL_KEY, "DisplayVersion") is None
+
+
+def test_install_over_script_and_then_run_script_again(localized, tmp_path):
+    language, installer = localized
+    # Same layout as install.ps1, including the extra name for the CLI.
+    folder = Path.home() / ".local/bin"
+    folder.mkdir(parents=True, exist_ok=True)
+    cli = folder / "meshy-dcc.exe"
+    launcher = folder / "meshy-dcc-launcher.exe"
+    server = folder / "meshy-dcc-server.exe"
+    assert not any(p.exists() for p in (cli, server, launcher))
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_ALL_ACCESS) as key:
+        original, kind = winreg.QueryValueEx(key, "Path")
+        try:
+            old = rf"%USERPROFILE%\.local\bin;{original}"
+            winreg.SetValueEx(key, "Path", 0, winreg.REG_EXPAND_SZ, old)
+            shutil.copy(Path(BIN_DIR) / cli.name, cli)
+            server.hardlink_to(cli)
+            shutil.copy(Path(BIN_DIR) / launcher.name, launcher)
+            if language == "English":
+                # A handle without delete sharing blocks cleanup but not the installation.
+                with cli.open("rb"):
+                    subprocess.run([str(installer), "/S"], timeout=180, check=True)
+                    _assert_installed()
+                    assert _value("Environment", "Path") == f"{INSTALL_DIR};{old}"
+                    assert cli.exists()
+            subprocess.run([str(installer), "/S"], timeout=180, check=True)
+            _assert_installed()
+            assert _value("Environment", "Path") == f"{INSTALL_DIR};{old}"
+            assert not any(p.exists() for p in (cli, server, launcher))
+            result = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "scripts/install-cli.ps1")],
+                env={**os.environ, "MESHY_DCC_VERSION": "invalid"},
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=True,
+            )
+            assert "Windows installer" in result.stdout
+            _uninstall(tmp_path)
+            assert _value("Environment", "Path") == old
+            assert folder.is_dir()
+        finally:
+            for file in (cli, launcher, server):
+                file.unlink(missing_ok=True)
+            winreg.SetValueEx(key, "Path", 0, kind, original)
