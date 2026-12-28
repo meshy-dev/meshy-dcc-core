@@ -42,6 +42,7 @@ const REASONS: &[&str] = &[
     "ticket_expired",
     "no_common_format",
     "animation_not_supported",
+    "multiple_animations_not_supported",
     "download_not_allowed",
     "download_failed",
     "invalid_url",

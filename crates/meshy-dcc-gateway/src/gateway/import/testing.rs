@@ -28,6 +28,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use meshy_dcc_cloud::SignIn;
+use meshy_dcc_cloud::import_params::AnimationNames;
 use meshy_dcc_cloud::redeem::{
     RedeemAnswer, RedeemFailure, RedeemFuture, RedeemedAsset, TicketRedeemer,
 };
@@ -68,6 +69,13 @@ pub enum MockAnswer {
         url: String,
         format: String,
         animation: bool,
+    },
+    /// Redeemed for this download URL of a skinned model in `format` that
+    /// carries these animations.
+    Skinned {
+        url: String,
+        format: String,
+        animations: Vec<String>,
     },
     /// Meshy is still preparing the file: ask again after this long.
     Preparing(Duration),
@@ -189,6 +197,8 @@ async fn mock_answer(mut answer: Option<MockAnswer>) -> Result<RedeemAnswer, Red
             url,
             format: format.to_string(),
             animation,
+            skeletal: None,
+            animation_names: None,
             file_name: format!("model.{format}"),
             url_expires_at: "2026-12-08T12:00:00Z".to_string(),
         }))
@@ -200,6 +210,18 @@ async fn mock_answer(mut answer: Option<MockAnswer>) -> Result<RedeemAnswer, Red
             format,
             animation,
         }) => ready(url, &format, animation),
+        Some(MockAnswer::Skinned {
+            url,
+            format,
+            animations,
+        }) => ready(url, &format, !animations.is_empty()).map(|answer| match answer {
+            RedeemAnswer::Ready(asset) => RedeemAnswer::Ready(RedeemedAsset {
+                skeletal: Some(true),
+                animation_names: Some(AnimationNames(animations)),
+                ..asset
+            }),
+            preparing => preparing,
+        }),
         Some(MockAnswer::Preparing(retry_after)) => Ok(RedeemAnswer::Preparing { retry_after }),
         Some(MockAnswer::Fail(failure)) => Err(failure),
         Some(MockAnswer::Hang) => std::future::pending().await,
@@ -456,6 +478,9 @@ fn mock_adapter(
                                 args["descriptor"]["asset_id"].as_str().unwrap_or(""),
                             ) {
                                 text(answer)
+                            } else if let Some(names) = args["extra"]["animation_names"].as_array()
+                            {
+                                text(imported_animations(&args["descriptor"]["asset_id"], names))
                             } else {
                                 imported(json!([args["descriptor"]["asset_id"].clone()]))
                             }
@@ -466,6 +491,40 @@ fn mock_adapter(
                 }
             }),
         )
+}
+
+/// What the mock adapter answers an import of `model` with the animations
+/// `names`, as a connector that checks what it imported: every one, or only
+/// the first of a model named `Partial`.
+fn imported_animations(model: &Value, names: &[Value]) -> Value {
+    let imported = if model == "Partial" {
+        &names[..1]
+    } else {
+        names
+    };
+    let (count, expected) = (imported.len(), names.len());
+    let warnings = if count < expected {
+        json!([{
+            "code": "missing_animations",
+            "message": format!("{count} of {expected} animations were imported"),
+        }])
+    } else {
+        json!([])
+    };
+    json!({
+        "success": true,
+        "message": "imported",
+        "context": {
+            "success": true,
+            "imported_nodes": [model],
+            "warnings": warnings,
+            "extra": {
+                "imported_animations": imported,
+                "imported_animation_count": count,
+                "expected_animation_count": expected,
+            },
+        },
+    })
 }
 
 /// What the mock adapter answers an import of the model `name` that does
@@ -744,6 +803,25 @@ impl ContractFixture {
             _stops: vec![cdn_stop, blender_stop, painter_stop],
             _dirs: vec![staging],
         }
+    }
+
+    /// Register another live instance in `gs`, a `dcc` that imports GLB and
+    /// FBX with animation through the mock Blender adapter and declares
+    /// `accepts_multiple_animations` when that is given.
+    pub fn register_host(&self, gs: &GatewayState, dcc: &str, id: &str, multiple: Option<bool>) {
+        let mut declaration = scene_import("blender", &["glb", "fbx"], true, false);
+        if let Some(multiple) = multiple {
+            declaration["scene_import"]["accepts_multiple_animations"] = json!(multiple);
+        }
+        gs.registry
+            .register(entry(
+                dcc,
+                id,
+                self.adapter_ports[0],
+                dcc,
+                Some(declaration),
+            ))
+            .expect("register");
     }
 
     /// Every import call the mock adapters received, with its arguments.

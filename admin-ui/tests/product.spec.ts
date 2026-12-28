@@ -99,6 +99,37 @@ async function shot(page: Page, name: string) {
   await page.screenshot({ path: path.join(SHOTS, `${name}.png`), fullPage: true });
 }
 
+/// One library model, a signed-in account and one instance of `dcc` to send it
+/// to, whose import job is `job-lib`. Returns the URLs sent for import.
+async function mockLibrarySend(page: Page, dcc: string, name: string): Promise<string[]> {
+  const submitted: string[] = [];
+  await page.route('**/admin/api/cloud/auth/status', (route) =>
+    route.fulfill({ json: { ok: true, signed_in: true, source: 'o_auth_store', region: 'global', expired: false, has_refresh_token: true, generation: 1 } }));
+  await page.route('**/admin/api/cloud/library?**', (route) =>
+    route.fulfill({ json: { ok: true, data: { items: [{ id: 'task-1', name: 'Sci-fi crate', status: 'SUCCEEDED', model_urls: { glb: 'https://assets.meshy.ai/models/1/crate.glb' } }] } } }));
+  await page.route('**/admin/api/imports/targets', (route) =>
+    route.fulfill({
+      json: {
+        protocol_version: 2,
+        instances: [{
+          instance_id: 'b1e2c3d4-0000-4000-8000-000000000001', instance_short: 'b1e2c3d4', dcc_type: dcc,
+          display_name: name, host_version: '5.0.1', adapter_version: '0.1.4',
+          status: 'available', import_supported: true, unsupported_reason: null, upgrade_command: null,
+          import_contract: { formats: ['glb', 'fbx', 'obj'], accepts_animation: true, max_file_size_mb: 1024, supports_project_open_options: false },
+        }],
+        installed_dccs: [],
+        install_commands: [],
+      },
+    }));
+  await page.route('**/admin/api/cloud/library/resolve-download', (route) =>
+    route.fulfill({ json: { ok: true, url: 'https://assets.meshy.ai/models/1/crate.glb', format: 'glb', task_id: 'task-1' } }));
+  await page.route('**/admin/api/imports/import', (route) => {
+    submitted.push(route.request().postDataJSON().url);
+    return route.fulfill({ status: 202, json: { job_id: 'job-lib', request_id: 'req-lib', status: 'running', stage: 'downloading' } });
+  });
+  return submitted;
+}
+
 test.describe('meshy-dcc ui', () => {
   test('the product shell loads every Barlow weight without a remote font service', async ({ page, baseURL }) => {
     const external: string[] = [];
@@ -1020,32 +1051,8 @@ test.describe('meshy-dcc ui', () => {
   });
 
   test('a library send whose download the gateway retries past three minutes is followed to the end, never sent twice', async ({ page }) => {
-    const submitted: string[] = [];
     let done = false;
-    await page.route('**/admin/api/cloud/auth/status', (route) =>
-      route.fulfill({ json: { ok: true, signed_in: true, source: 'o_auth_store', region: 'global', expired: false, has_refresh_token: true, generation: 1 } }));
-    await page.route('**/admin/api/cloud/library?**', (route) =>
-      route.fulfill({ json: { ok: true, data: { items: [{ id: 'task-1', name: 'Sci-fi crate', status: 'SUCCEEDED', model_urls: { glb: 'https://assets.meshy.ai/models/1/crate.glb' } }] } } }));
-    await page.route('**/admin/api/imports/targets', (route) =>
-      route.fulfill({
-        json: {
-          protocol_version: 2,
-          instances: [{
-            instance_id: 'b1e2c3d4-0000-4000-8000-000000000001', instance_short: 'b1e2c3d4', dcc_type: 'blender',
-            display_name: 'Blender', host_version: '5.0.1', adapter_version: '0.1.4',
-            status: 'available', import_supported: true, unsupported_reason: null, upgrade_command: null,
-            import_contract: { formats: ['glb', 'fbx', 'obj'], accepts_animation: true, max_file_size_mb: 1024, supports_project_open_options: false },
-          }],
-          installed_dccs: [],
-          install_commands: [],
-        },
-      }));
-    await page.route('**/admin/api/cloud/library/resolve-download', (route) =>
-      route.fulfill({ json: { ok: true, url: 'https://assets.meshy.ai/models/1/crate.glb', format: 'glb', task_id: 'task-1' } }));
-    await page.route('**/admin/api/imports/import', (route) => {
-      submitted.push(route.request().postDataJSON().url);
-      return route.fulfill({ status: 202, json: { job_id: 'job-lib', request_id: 'req-lib', status: 'running', stage: 'downloading' } });
-    });
+    const submitted = await mockLibrarySend(page, 'blender', 'Blender');
     await page.route('**/admin/api/imports/jobs/job-lib', (route) =>
       route.fulfill({
         json: done
@@ -1077,6 +1084,244 @@ test.describe('meshy-dcc ui', () => {
     done = true;
     await expect(card.getByText('Sent to Blender')).toBeVisible();
     expect(submitted).toEqual(['https://assets.meshy.ai/models/1/crate.glb']);
+  });
+
+  test('a connector that would lose animations is explained in every language', async ({ page }) => {
+    const refused = {
+      status: 'error', stage: 'downloading', duration_ms: 5, code: 'multiple_animations_not_supported',
+      message: 'raw refusal', retryable: false, command: 'meshy-dcc install --dcc-type maya --execute',
+    };
+    await mockLinkImport(page, { dcc: 'maya', instances: ['b1e2c3d4-0000-4000-8000-000000000001'] });
+    await mockLibrarySend(page, 'maya', 'Maya');
+    await page.route('**/admin/api/imports/jobs/job-lib', (route) =>
+      route.fulfill({ json: { job_id: 'job-lib', request_id: 'req-lib', ...refused } }));
+    for (const locale of SUPPORTED_LOCALES) {
+      await open(page, 'library', { locale });
+      const expected = JSON.parse(await readFile(path.join(import.meta.dirname, `../src/locales/${locale}/product.json`), 'utf8'))['pendingImport.multipleAnimations']
+        .replaceAll('{app}', 'Maya');
+      const library = page.locator('.pd-library-card');
+      await library.locator('.pd-library-card-foot').getByRole('button').click();
+      await expect(library.locator('.pd-error')).toHaveText(expected);
+      const link = page.locator('.pd-pending-card');
+      await link.locator('.pd-pending-foot .pd-btn').click();
+      await expect(link.locator('.pd-error')).toHaveText(expected);
+      await expect(page.getByText('raw refusal')).toHaveCount(0);
+      await shot(page, `multiple-animations-${locale}`);
+    }
+  });
+
+  /// The link card and the library card of a page where both imports into Maya
+  /// end with `readback`. As in the gateway, a dismissed link leaves the list
+  /// and a link names the job it started.
+  async function mockImported(page: Page, readback: Record<string, unknown>) {
+    const jobs = await mockLinkImport(page, { dcc: 'maya' });
+    await mockLibrarySend(page, 'maya', 'Maya');
+    let dismissed = false;
+    let listed = true;
+    await page.route('**/admin/api/pending-imports', async (route) => {
+      const item = {
+        id: 'link-item', request_id: 'link-req', dcc_type: 'maya', name: 'Hero', region: 'global',
+        created_at_unix: 1, expires_at_unix: 4_000_000_000, status: 'pending', job_id: jobs.get('attempt-1'),
+      };
+      await route.fulfill({ json: { ok: true, items: listed ? [item] : [] } });
+    });
+    await page.route('**/admin/api/pending-imports/link-item/dismiss', (route) => {
+      dismissed = true;
+      if (!listed) return route.fulfill({ status: 404, json: { ok: false, error: 'not_found', message: 'no such link' } });
+      listed = false;
+      return route.fulfill({ json: { ok: true } });
+    });
+    await page.route('**/admin/api/imports/import', (route) => {
+      const body = route.request().postDataJSON();
+      if (body.ticket) jobs.set(body.request_id, 'job-link');
+      return route.fulfill({
+        status: 202,
+        json: { job_id: body.ticket ? 'job-link' : 'job-lib', request_id: body.request_id ?? 'req-lib', status: 'running', stage: 'downloading' },
+      });
+    });
+    await page.route('**/admin/api/imports/jobs/*', (route) =>
+      route.fulfill({
+        json: {
+          job_id: route.request().url().split('/').pop(), request_id: 'r', status: 'ok', stage: 'completed', duration_ms: 5,
+          readback: { imported_nodes: ['Hero'], imported_count: 1, warnings: [], ...readback },
+        },
+      }));
+    const library = page.locator('.pd-library-card');
+    const link = page.locator('.pd-pending-card');
+    return {
+      library,
+      link,
+      dismissed: () => dismissed,
+      /// The link's fifteen minutes end: the gateway forgets it.
+      expire: () => { listed = false; },
+      sendBoth: async () => {
+        await library.locator('.pd-library-card-foot').getByRole('button').click();
+        await link.locator('.pd-pending-foot .pd-btn').click();
+      },
+    };
+  }
+
+  const MISSING = { code: 'missing_animations', message: 'raw warning: secret dance' };
+
+  for (const locale of SUPPORTED_LOCALES) {
+    test(`an import that lost animations says how many and stays until it is closed (${locale})`, async ({ page }) => {
+      const cards = await mockImported(page, {
+        warnings: [MISSING], imported_animations: ['secret dance'], imported_animation_count: 1, expected_animation_count: 8,
+      });
+      await open(page, 'library', { locale });
+      const messages = async (file: string) => JSON.parse(await readFile(path.join(import.meta.dirname, `../src/locales/${locale}/${file}.json`), 'utf8'));
+      const product = await messages('product');
+      const expected = product['pendingImport.missingAnimations']
+        .replaceAll('{app}', 'Maya').replaceAll('{imported}', '1').replaceAll('{expected}', '8');
+      await cards.sendBoth();
+      await expect(cards.library.locator('.pd-tag.warn')).toHaveText(expected);
+      await expect(cards.link.locator('.pd-tag.warn')).toHaveText(expected);
+      await expect(page.getByText('secret dance')).toHaveCount(0);
+      // The import is over: nothing on the card asks to confirm it.
+      const imported = product['pendingImport.imported'].replaceAll('{asset}', 'Hero').replaceAll('{app}', 'Maya');
+      const close = (await messages('action')).close;
+      await expect(cards.link).toHaveText(`${product['pendingImport.done']}${imported}${close}${expected}`);
+      await expect(cards.link).toHaveAccessibleName(product['pendingImport.done']);
+      await expect(cards.link.getByRole('button')).toHaveText([close]);
+      for (const theme of ['dark', 'light']) {
+        await page.evaluate((dark) => document.documentElement.classList.toggle('dark', dark), theme === 'dark');
+        for (const width of [1280, 390]) {
+          await page.setViewportSize({ width, height: 1000 });
+          expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+          await shot(page, `missing-animations-${locale}-${theme}-${width}`);
+        }
+      }
+
+      // The list is read again every four seconds, and by a reloaded page.
+      await page.waitForTimeout(4_500);
+      expect(cards.dismissed()).toBe(false);
+      await page.reload();
+      await expect(cards.link.locator('.pd-tag.warn')).toHaveText(expected);
+      await cards.link.getByRole('button', { name: close }).click();
+      await expect(cards.link).toHaveCount(0);
+      const listed = page.waitForResponse('**/admin/api/pending-imports');
+      await page.reload();
+      await listed;
+      await expect(cards.library).toBeVisible();
+      await expect(cards.link).toHaveCount(0);
+    });
+  }
+
+  test('an import that lost animations says so past the fifteen minutes of its link', async ({ page }) => {
+    const cards = await mockImported(page, { warnings: [MISSING] });
+    await open(page, 'library');
+    await cards.sendBoth();
+    await expect(cards.link.locator('.pd-tag.warn')).toBeVisible();
+    cards.expire();
+    await page.waitForResponse('**/admin/api/pending-imports');
+    await page.waitForResponse('**/admin/api/pending-imports');
+    await expect(cards.link.locator('.pd-tag.warn')).toBeVisible();
+    await page.locator('.pd-sidebar').getByRole('button', { name: 'Connectors', exact: true }).click();
+    await expect(cards.link.locator('.pd-tag.warn')).toBeVisible();
+    await cards.link.getByRole('button', { name: 'Close' }).click();
+    await expect(cards.link).toHaveCount(0);
+  });
+
+  test('an import that lost animations asks for no account and no choice', async ({ page }) => {
+    const cards = await mockImported(page, { warnings: [MISSING] });
+    await open(page, 'library');
+    await cards.sendBoth();
+    await expect(cards.link.locator('.pd-tag.warn')).toBeVisible();
+    // Signed out and with Maya closed since.
+    await page.route('**/admin/api/cloud/auth/status', (route) =>
+      route.fulfill({ json: { ok: true, signed_in: false, source: 'none', region: 'global', expired: false, has_refresh_token: false, generation: 2 } }));
+    await page.route('**/admin/api/imports/targets', (route) =>
+      route.fulfill({
+        json: {
+          protocol_version: 2, instances: [], install_commands: [],
+          installed_dccs: [{ dcc_type: 'maya', display_name: 'Maya', installed: true, can_auto_launch: true, per_project: false }],
+        },
+      }));
+    await page.reload();
+    await expect(cards.link.locator('.pd-tag.warn')).toBeVisible();
+    await expect(cards.link.getByRole('button')).toHaveText(['Close']);
+    await expect(cards.link.getByRole('checkbox')).toHaveCount(0);
+  });
+
+  test('a card whose import waits, runs, fails or simply went through asks as before', async ({ page }) => {
+    const cards = await mockImported(page, {});
+    let job: Record<string, unknown> = { status: 'running', stage: 'downloading' };
+    await page.route('**/admin/api/imports/jobs/*', (route) =>
+      route.fulfill({ json: { job_id: 'job-link', request_id: 'r', duration_ms: 5, ...job } }));
+    // A newer attempt keeps the link, so the card of a success stays to look at.
+    await page.route('**/admin/api/pending-imports/link-item/dismiss', (route) =>
+      route.fulfill({ status: 409, json: { ok: false, error: 'import_running', message: 'still running' } }));
+    await open(page, 'home');
+    const { link } = cards;
+    const head = 'Confirm Send To ImportImport “Hero” into Maya, sent from meshy.ai.Cancel';
+    const instance = 'Maya (b1e2c3d4)';
+    const hint = 'Triggered via meshy-dcc://import. Nothing runs until you confirm.Connect and confirm within 15 minutes.';
+    const cancel = link.locator('.pd-pending-head').getByRole('button', { name: 'Cancel' });
+    const confirm = link.locator('.pd-pending-foot').getByRole('button');
+    const shows = async (rest: string, enabled: boolean) => {
+      await expect(link).toHaveText(`${head}${instance}${rest}`);
+      await expect(link).toHaveAccessibleName('Confirm Send To Import');
+      await expect(cancel).toBeEnabled({ enabled });
+      await expect(confirm).toBeEnabled({ enabled });
+    };
+
+    await shows(`${hint}Confirm & Import`, true);
+    await confirm.click();
+    await shows('downloadingImporting…', false);
+    job = { status: 'error', stage: 'importing', code: 'import_failed', message: 'It broke.' };
+    await shows(`It broke.${hint}Confirm & Import`, true);
+    job = { status: 'ok', stage: 'completed', readback: { imported_nodes: ['Hero'], imported_count: 1, warnings: [] } };
+    await confirm.click();
+    await shows(`Imported “Hero” into Maya${hint}Confirm & Import`, true);
+  });
+
+  test('an import that lost animations without saying how many still says so', async ({ page }) => {
+    const cards = await mockImported(page, { warnings: [MISSING], imported_animation_count: 1 });
+    await open(page, 'library');
+    await cards.sendBoth();
+    const expected = 'The model was imported into Maya, but some of its animations were not.';
+    await expect(cards.library.locator('.pd-tag.warn')).toHaveText(expected);
+    await expect(cards.link.locator('.pd-tag.warn')).toHaveText(expected);
+  });
+
+  test('other import warnings leave the plain success', async ({ page }) => {
+    const cards = await mockImported(page, {
+      warnings: [{ code: 'from_a_newer_connector', message: 'raw warning' }], imported_animation_count: 1, expected_animation_count: 8,
+    });
+    await open(page, 'library');
+    await cards.sendBoth();
+    await expect(cards.library.locator('.pd-tag.ok')).toHaveText('Sent to Maya');
+    await expect.poll(cards.dismissed).toBe(true);
+    await expect(page.locator('.pd-tag.warn')).toHaveCount(0);
+    await expect(page.getByText('raw warning')).toHaveCount(0);
+  });
+
+  test('an import that waited for a decision says what it lost', async ({ page }) => {
+    const cards = await mockImported(page, {});
+    const decided = new Set<string>();
+    await page.route('**/admin/api/imports/jobs/*', (route) => {
+      const id = route.request().url().split('/').pop()!;
+      const job = decided.has(id)
+        ? {
+          status: 'ok', stage: 'completed',
+          readback: { imported_nodes: ['Hero'], imported_count: 1, warnings: [MISSING], imported_animation_count: 1, expected_animation_count: 8 },
+        }
+        : { status: 'needs_action', stage: 'awaiting_resolution', message: 'A project is open.', details: { allowed_policies: ['import_resource'] } };
+      return route.fulfill({ json: { job_id: id, request_id: 'r', duration_ms: 5, ...job } });
+    });
+    await page.route('**/admin/api/imports/jobs/*/resolve', (route) => {
+      const id = route.request().url().split('/').at(-2)!;
+      decided.add(id);
+      return route.fulfill({ json: { job_id: id, request_id: 'r', status: 'running', stage: 'importing' } });
+    });
+    await open(page, 'library');
+    await cards.sendBoth();
+    for (const card of [cards.library, cards.link]) {
+      await card.getByRole('button', { name: 'Import as Resource' }).click();
+      await expect(card.locator('.pd-tag.warn'))
+        .toHaveText('The model was imported into Maya, but not all of its animations were (1 of 8).');
+    }
+    expect(cards.dismissed()).toBe(false);
   });
 
   test('a confirmed link whose fifteen minutes run out keeps its card while its import waits, and starts no other', async ({ page }) => {
