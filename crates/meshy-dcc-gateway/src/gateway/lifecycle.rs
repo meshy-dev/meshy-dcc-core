@@ -68,7 +68,7 @@ fn caller(context: Option<&AgentContext>, session: &str) -> CallerContext {
 // A gateway may have its own registry. Keep observations on this connection
 // instead of sending the caller to a CLI with a different local registry.
 pub(super) fn gateway_start_observation(operation: &mut Value) {
-    use super::native_resources::instances::{PREFIX, ROOT_URI};
+    use super::native_resources::instances::ROOT_URI;
 
     if operation["action"] != "start" {
         return;
@@ -76,15 +76,17 @@ pub(super) fn gateway_start_observation(operation: &mut Value) {
     let Some(result) = operation.get_mut("result") else {
         return;
     };
+    // The routable view omits registrations that are still booting.
+    let diagnostic = format!("{ROOT_URI}?include_stale=true");
     let uri = match result["next_action"]["id"].as_str() {
         Some("wait_for_instance") => {
             let Some(id) = result["instance_id"].as_str() else {
                 return;
             };
-            format!("{PREFIX}{id}")
+            format!("{diagnostic}&instance_id={id}")
         }
-        Some("check_running_host" | "select_exact_instance") => ROOT_URI.to_owned(),
-        Some("restart_host") if result["owned"] == false => ROOT_URI.to_owned(),
+        Some("check_running_host" | "select_exact_instance") => diagnostic,
+        Some("restart_host") if result["owned"] == false => diagnostic,
         _ => return,
     };
     if let Some(action) = result["next_action"].as_object_mut() {

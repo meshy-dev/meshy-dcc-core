@@ -115,9 +115,12 @@ change. No operation was created, so the corrected request may use the
 same `request_id`. A `failed` start whose `result.category` is `outcome_unknown`
 did start or find the app: follow `result.next_action` and do not start again
 under a new `request_id`. For a timeout, send `result.next_action.request` over
-the same MCP connection. It reads `gateway://instances` or, after registration,
-`gateway://instances/{id}` for that exact instance. The gateway can have a
-different registry from the CLI. Listing alone does not establish readiness.
+the same MCP connection. It reads `gateway://instances?include_stale=true`
+so booting registrations remain visible, adding an exact `instance_id` filter
+when the UUID is known. The gateway can have a different registry from the CLI.
+Check status and readiness before routing a call. The diagnostic list can
+also contain stale entries. If `capped` is true, page through the remaining
+rows with `offset` before concluding that registration is missing.
 See [Refused input and unknown outcomes](instance-lifecycle.md#refused-input-and-unknown-outcomes).
 
 Audit and traffic capture mask the submitted project path. If a selected
