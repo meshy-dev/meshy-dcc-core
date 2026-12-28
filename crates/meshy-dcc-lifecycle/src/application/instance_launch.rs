@@ -354,11 +354,17 @@ async fn run_start_instance(
             // its ownership. An observation never replaces a recorded owner.
             let bind_owner = owning_operation.is_none();
             let owner = owning_operation.filter(|owner| {
-                launched_by_owner && match &owner.instance_id {
-                    Some(id) => *id == entry.instance_id.to_string() && recovery::matches_launch(&entry, owner),
-                    None => local_instance::snapshot_dcc_entries(&request.registry_dir)
-                        .is_ok_and(|(live, _)| recovery::verified_late_row(&live, owner, &entry)),
-                }
+                launched_by_owner
+                    && match &owner.instance_id {
+                        Some(id) => {
+                            *id == entry.instance_id.to_string()
+                                && recovery::matches_launch(&entry, owner)
+                        }
+                        None => local_instance::snapshot_dcc_entries(&request.registry_dir)
+                            .is_ok_and(|(live, _)| {
+                                recovery::verified_late_row(&live, owner, &entry)
+                            }),
+                    }
             });
             let converged = owner
                 .as_ref()
@@ -555,7 +561,9 @@ pub fn resolve_owned_operation(
     };
     anyhow::ensure!(
         !operation_id.is_empty()
-            && operation_id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
+            && operation_id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
         "invalid launch operation ID; nothing was stopped"
     );
     let store = LifecycleStore::new(registry_dir);
@@ -579,7 +587,10 @@ pub fn resolve_owned_operation(
         operation.instance_id = Some(recovery::resolve_late(registry_dir, &operation)?);
     } else {
         anyhow::ensure!(
-            operation.instance_id.as_deref().is_some_and(|id| !id.trim().is_empty()),
+            operation
+                .instance_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty()),
             "empty registered instance ID; nothing was stopped"
         );
         follow_reregistered_instance(registry_dir, &store, &mut operation)?;
@@ -609,7 +620,8 @@ pub(crate) fn verify_stop_target(
     let id = entry.instance_id.to_string();
     anyhow::ensure!(
         current.operation_id == operation.operation_id
-            && current.launched && current.owned
+            && current.launched
+            && current.owned
             && current.pid == operation.pid
             && operation.instance_id.as_deref() == Some(&id)
             && running_launch_pid(&current).is_some()
@@ -625,7 +637,10 @@ pub(crate) fn verify_stop_target(
         }
         None => recovery::resolve_late(registry, &current)?,
     };
-    anyhow::ensure!(current_id == id, "launch target changed; nothing was stopped");
+    anyhow::ensure!(
+        current_id == id,
+        "launch target changed; nothing was stopped"
+    );
     Ok(())
 }
 
@@ -657,7 +672,9 @@ fn follow_reregistered_instance(
     {
         let instance_id = entry.instance_id.to_string();
         if store.modify(&operation.operation_id, |stored| {
-            if stored.instance_id != operation.instance_id || !recovery::matches_launch(entry, stored) {
+            if stored.instance_id != operation.instance_id
+                || !recovery::matches_launch(entry, stored)
+            {
                 return Ok(false);
             }
             stored.instance_id = Some(instance_id.clone());

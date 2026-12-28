@@ -797,7 +797,14 @@ async fn a_launch_marker_without_process_evidence_cannot_authorize_stop() {
     assert_eq!(value["instance_id"], entry_id);
     assert_eq!(value["owned"], false);
     assert!(value["converged_on_operation_id"].is_null());
-    assert!(store.load("pending-op").unwrap().unwrap().instance_id.is_none());
+    assert!(
+        store
+            .load("pending-op")
+            .unwrap()
+            .unwrap()
+            .instance_id
+            .is_none()
+    );
     assert!(resolve_owned_operation(&registry, None, None, Some("pending-op")).is_err());
 }
 
@@ -870,7 +877,14 @@ async fn project_and_pid_without_a_launch_marker_do_not_grant_ownership() {
     assert_eq!(value["instance_id"], entry_id);
     assert_eq!(value["owned"], false);
     assert!(value["converged_on_operation_id"].is_null());
-    assert!(store.load("pending-op").unwrap().unwrap().instance_id.is_none());
+    assert!(
+        store
+            .load("pending-op")
+            .unwrap()
+            .unwrap()
+            .instance_id
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -1778,18 +1792,29 @@ fn owned_operation_follows_a_reregistered_instance() {
         &[("meshy_dcc_operation_id", "op-2")],
     );
     let incomplete = register(
-        &registry, "unity", 18082, &[("meshy_dcc_operation_id", "op-owned")],
+        &registry,
+        "unity",
+        18082,
+        &[("meshy_dcc_operation_id", "op-owned")],
     );
     let _ = resolve_owned_operation(&registry, Some("unity"), None, Some("op-owned"));
-    assert_eq!(store.load("op-owned").unwrap().unwrap().instance_id, operation.instance_id);
-    registry_handle(&registry).deregister(&incomplete.key()).unwrap();
+    assert_eq!(
+        store.load("op-owned").unwrap().unwrap().instance_id,
+        operation.instance_id
+    );
+    registry_handle(&registry)
+        .deregister(&incomplete.key())
+        .unwrap();
     let current = register(
         &registry,
         "unity",
         18080,
         &[
             ("meshy_dcc_operation_id", "op-owned"),
-            ("meshy_dcc_project", &operation.project.display().to_string()),
+            (
+                "meshy_dcc_project",
+                &operation.project.display().to_string(),
+            ),
         ],
     );
 

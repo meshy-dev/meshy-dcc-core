@@ -65,7 +65,9 @@ fn list_recovers_the_same_owned_launch_in_fresh_cli_processes() {
 fn fake_host_that_never_registers() {
     if let Some(project) = std::env::var_os("MESHY_DCC_START_PROJECT") {
         for _ in 0..300 {
-            if !std::path::Path::new(&project).exists() || std::path::Path::new(&project).join("finish").exists() {
+            if !std::path::Path::new(&project).exists()
+                || std::path::Path::new(&project).join("finish").exists()
+            {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -106,7 +108,10 @@ fn discard_does_not_terminate_an_app_that_never_registered() {
             .env("CFFIXED_USER_HOME", root.path())
             .env("MESHY_DCC_DISABLE_UPDATE_CHECK", "1")
             .env("MESHY_DCC_TELEMETRY", "0")
-            .env("MESHY_DCC_GATEWAY_PROFILES_FILE", root.path().join("profiles.json"))
+            .env(
+                "MESHY_DCC_GATEWAY_PROFILES_FILE",
+                root.path().join("profiles.json"),
+            )
             .env("MESHY_DCC_REGISTRY_DIR", root.path().join("registry"))
             .output()
             .unwrap()

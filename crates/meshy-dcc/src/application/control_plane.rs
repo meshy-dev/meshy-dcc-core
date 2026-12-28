@@ -826,8 +826,14 @@ mod tests {
         ));
         let mut owned = request(Some("owner"));
         owned.operation_id = Some(uuid::Uuid::new_v4().to_string());
-        assert!(stop_runs_locally(&base_url("http://127.0.0.1:19865"), &owned));
-        assert!(!stop_runs_locally(&base_url("http://192.168.1.20:19865"), &owned));
+        assert!(stop_runs_locally(
+            &base_url("http://127.0.0.1:19865"),
+            &owned
+        ));
+        assert!(!stop_runs_locally(
+            &base_url("http://192.168.1.20:19865"),
+            &owned
+        ));
     }
 
     async fn echo_request_id(request: Request, next: Next) -> Response {

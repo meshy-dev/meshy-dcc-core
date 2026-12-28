@@ -931,7 +931,12 @@ pub async fn stop_instance_local(
     }
 
     let gateway = if let Some(operation) = &owned_operation {
-        super::instance_launch::verify_stop_target(&registry_dir, operation, &entry, request.discard_unsaved)?;
+        super::instance_launch::verify_stop_target(
+            &registry_dir,
+            operation,
+            &entry,
+            request.discard_unsaved,
+        )?;
         HttpGateway::for_local_stop(stop_url)?
     } else {
         HttpGateway::default()

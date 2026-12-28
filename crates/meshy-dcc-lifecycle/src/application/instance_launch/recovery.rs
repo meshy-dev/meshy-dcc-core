@@ -9,9 +9,10 @@ use serde_json::{Value, json};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
 
 use super::{
-    AMBIGUOUS_INSTANCE, HOST_RESTART_REQUIRED, BlockingState, HostProcess, HostRunState, LifecycleOperation, OPERATION_ID_ENV, OPERATION_METADATA_KEYS,
-    PID_RECORD_SLACK_SECS, PROJECT_METADATA_KEYS, local_instance, open_lock_file, project_lock_path,
-    host_start, running, started_by_record,
+    AMBIGUOUS_INSTANCE, BlockingState, HOST_RESTART_REQUIRED, HostProcess, HostRunState,
+    LifecycleOperation, OPERATION_ID_ENV, OPERATION_METADATA_KEYS, PID_RECORD_SLACK_SECS,
+    PROJECT_METADATA_KEYS, host_start, local_instance, open_lock_file, project_lock_path, running,
+    started_by_record,
 };
 use crate::domain::refusal::{Refusal, RefusalKind};
 
@@ -70,7 +71,9 @@ impl LaunchState {
 /// A live observation of the original operation, separate from its saved result.
 #[must_use]
 pub fn launch_recovery(registry_dir: &Path, operation: &LifecycleOperation) -> Option<Value> {
-    let timed_out = operation.management.as_ref()
+    let timed_out = operation
+        .management
+        .as_ref()
         .and_then(|m| m.result.as_ref())
         .is_some_and(|result| result.get("recovery").is_some());
     (operation.launched && operation.owned && (operation.instance_id.is_none() || timed_out))
@@ -79,12 +82,18 @@ pub fn launch_recovery(registry_dir: &Path, operation: &LifecycleOperation) -> O
 
 fn observe(registry_dir: &Path, operation: &LifecycleOperation) -> LaunchState {
     let Ok((entries, _)) = local_instance::snapshot_dcc_entries(registry_dir) else {
-        return LaunchState::Unverified { reason: "registry_unreadable" };
+        return LaunchState::Unverified {
+            reason: "registry_unreadable",
+        };
     };
     observed_launch(&entries, operation, Some(registry_dir))
 }
 
-fn observed_launch(entries: &[ServiceEntry], operation: &LifecycleOperation, registry: Option<&Path>) -> LaunchState {
+fn observed_launch(
+    entries: &[ServiceEntry],
+    operation: &LifecycleOperation,
+    registry: Option<&Path>,
+) -> LaunchState {
     let mut candidates = entries.iter().filter(|entry| {
         entry.host_pid.or(entry.pid) == operation.pid
             || metadata(entry, OPERATION_METADATA_KEYS).any(|id| id == operation.operation_id)
@@ -98,15 +107,22 @@ fn observed_launch(entries: &[ServiceEntry], operation: &LifecycleOperation, reg
         return state;
     }
     if candidates.next().is_some() {
-        return LaunchState::Unverified { reason: AMBIGUOUS_INSTANCE };
+        return LaunchState::Unverified {
+            reason: AMBIGUOUS_INSTANCE,
+        };
     }
     if !matches_launch(entry, operation) {
-        return LaunchState::Unverified { reason: "registration_conflict" };
+        return LaunchState::Unverified {
+            reason: "registration_conflict",
+        };
     }
     LaunchState::Registered(entry.instance_id)
 }
 
-fn metadata<'a>(entry: &'a ServiceEntry, keys: &'static [&'static str]) -> impl Iterator<Item = &'a str> {
+fn metadata<'a>(
+    entry: &'a ServiceEntry,
+    keys: &'static [&'static str],
+) -> impl Iterator<Item = &'a str> {
     keys.iter().flat_map(move |key| {
         [
             entry.metadata.get(*key).map(String::as_str),
@@ -142,7 +158,8 @@ pub(super) fn verified_late_row(
     operation: &LifecycleOperation,
     entry: &ServiceEntry,
 ) -> bool {
-    operation.launched && operation.owned
+    operation.launched
+        && operation.owned
         && operation.instance_id.is_none()
         && operation.blocking_state.as_deref() == Some(BlockingState::Timeout.as_str())
         && observed_launch(entries, operation, None) == LaunchState::Registered(entry.instance_id)
@@ -152,32 +169,45 @@ pub(super) fn verified_late_row(
 // environment values leave the check, even in diagnostic output.
 fn check_process(operation: &LifecycleOperation, waiting: Option<&Path>) -> LaunchState {
     let Some(pid) = operation.pid.filter(|pid| *pid != 0) else {
-        return LaunchState::Unverified { reason: "pid_not_recorded" };
+        return LaunchState::Unverified {
+            reason: "pid_not_recorded",
+        };
     };
     let pid = Pid::from_u32(pid);
     let mut system = System::new();
-    let mut refresh = ProcessRefreshKind::nothing().without_tasks().with_exe(UpdateKind::Always).with_environ(UpdateKind::Always);
+    let mut refresh = ProcessRefreshKind::nothing()
+        .without_tasks()
+        .with_exe(UpdateKind::Always)
+        .with_environ(UpdateKind::Always);
     if waiting.is_some() {
         refresh = refresh.with_cmd(UpdateKind::Always);
     }
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[pid]),
-        true,
-        refresh,
-    );
-    let Some(process) = system.process(pid).filter(|p| p.status() != ProcessStatus::Zombie) else {
+    system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, refresh);
+    let Some(process) = system
+        .process(pid)
+        .filter(|p| p.status() != ProcessStatus::Zombie)
+    else {
         return LaunchState::Exited { reason: None };
     };
     let marker = (!process.environ().is_empty()).then(|| {
         let expected = format!("{OPERATION_ID_ENV}={}", operation.operation_id);
-        process.environ().iter().any(|s| s.to_str() == Some(expected.as_str()))
+        process
+            .environ()
+            .iter()
+            .any(|s| s.to_str() == Some(expected.as_str()))
     });
     let state = match_process(operation, process.start_time(), process.exe(), marker);
-    if state == LaunchState::AwaitingRegistration && let Some(registry) = waiting {
+    if state == LaunchState::AwaitingRegistration
+        && let Some(registry) = waiting
+    {
         let host = HostProcess {
             pid: pid.as_u32(),
             executable: operation.executable.clone(),
-            command: process.cmd().iter().map(|arg| arg.to_string_lossy().into_owned()).collect(),
+            command: process
+                .cmd()
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect(),
             started_at: SystemTime::UNIX_EPOCH + Duration::from_secs(process.start_time()),
         };
         return registration_wait(registry, &operation.dcc_type, &host, SystemTime::now());
@@ -187,10 +217,19 @@ fn check_process(operation: &LifecycleOperation, waiting: Option<&Path>) -> Laun
 
 // The same restart advice as a projectless launch, but restricted to this
 // process. An unrelated open window cannot explain this launch's timeout.
-fn registration_wait(registry: &Path, dcc_type: &str, host: &HostProcess, now: SystemTime) -> LaunchState {
+fn registration_wait(
+    registry: &Path,
+    dcc_type: &str,
+    host: &HostProcess,
+    now: SystemTime,
+) -> LaunchState {
     if let Ok(plan) = host_start::host_plan(registry, dcc_type)
         && running::connects_when_opened_by_hand(&plan)
-        && running::run_state(&running::open_hosts(&plan, std::slice::from_ref(host)), None, now) == HostRunState::RestartRequired
+        && running::run_state(
+            &running::open_hosts(&plan, std::slice::from_ref(host)),
+            None,
+            now,
+        ) == HostRunState::RestartRequired
     {
         return LaunchState::RestartRequired;
     }
@@ -211,7 +250,9 @@ fn match_process(
         return unverified("start_time_unreadable");
     }
     if !started_by_record(started, recorded) {
-        return LaunchState::Exited { reason: Some("pid_reused") };
+        return LaunchState::Exited {
+            reason: Some("pid_reused"),
+        };
     }
     if started.saturating_add(PID_RECORD_SLACK_SECS) < operation.created_at_unix {
         return unverified("start_time_mismatch");
@@ -219,7 +260,10 @@ fn match_process(
     let Some(executable) = executable else {
         return unverified("executable_unreadable");
     };
-    if !executable.canonicalize().is_ok_and(|path| operation.executable.canonicalize().ok() == Some(path)) {
+    if !executable
+        .canonicalize()
+        .is_ok_and(|path| operation.executable.canonicalize().ok() == Some(path))
+    {
         return unverified("executable_changed");
     }
     match marker {
@@ -248,7 +292,10 @@ pub(super) fn verify_discard(
 
 /// Resolve in memory. A read or failed stop must never turn a match into
 /// permanent authority over a process. The stop path rechecks before dispatch.
-pub(super) fn resolve_late(registry: &Path, operation: &LifecycleOperation) -> anyhow::Result<String> {
+pub(super) fn resolve_late(
+    registry: &Path,
+    operation: &LifecycleOperation,
+) -> anyhow::Result<String> {
     let state = observe(registry, operation);
     if let LaunchState::Registered(id) = state {
         let path = project_lock_path(registry, &operation.dcc_type, &operation.project)?;
@@ -257,15 +304,19 @@ pub(super) fn resolve_late(registry: &Path, operation: &LifecycleOperation) -> a
             || lock.try_lock().is_err()
         {
             return Err(Refusal::new(
-                RefusalKind::Unavailable, "launch_in_progress",
+                RefusalKind::Unavailable,
+                "launch_in_progress",
                 "A start is still in progress. Nothing was stopped. Check the original operation.",
-            ).into());
+            )
+            .into());
         }
         return Ok(id.to_string());
     }
     let reason = match state {
         LaunchState::AwaitingRegistration | LaunchState::RestartRequired => "unsaved_state_unknown",
-        LaunchState::Unverified { reason: AMBIGUOUS_INSTANCE } => AMBIGUOUS_INSTANCE,
+        LaunchState::Unverified {
+            reason: AMBIGUOUS_INSTANCE,
+        } => AMBIGUOUS_INSTANCE,
         _ => "launch_ownership_unverified",
     };
     Err(Refusal::new(

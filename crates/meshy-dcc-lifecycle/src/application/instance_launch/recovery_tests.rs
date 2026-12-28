@@ -2,8 +2,12 @@
 //! binary running [`fake_host_that_never_registers`].
 
 use super::*;
-use crate::application::instance_launch::{LifecycleStore, resolve_owned_operation, start_instance};
-use crate::domain::start_instance::{Invocation, LAUNCH_PLAN_DIR_NAME, StartInstanceRequest, unix_now_secs};
+use crate::application::instance_launch::{
+    LifecycleStore, resolve_owned_operation, start_instance,
+};
+use crate::domain::start_instance::{
+    Invocation, LAUNCH_PLAN_DIR_NAME, StartInstanceRequest, unix_now_secs,
+};
 use meshy_dcc_transport::discovery::file_registry::FileRegistry;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -73,10 +77,15 @@ impl Launched {
     }
 
     fn refusal(&self) -> Refusal {
-        resolve_owned_operation(&self.registry, None, None, Some(&self.operation.operation_id))
-            .unwrap_err()
-            .downcast()
-            .unwrap()
+        resolve_owned_operation(
+            &self.registry,
+            None,
+            None,
+            Some(&self.operation.operation_id),
+        )
+        .unwrap_err()
+        .downcast()
+        .unwrap()
     }
 
     fn host_runs(&self) -> bool {
@@ -139,7 +148,10 @@ async fn recovery_observes_without_replaying_or_offering_to_terminate_the_host()
 
     let retry = start_instance(request(launched.root.path())).await.unwrap();
     assert_eq!(retry["launched"], false, "{retry}");
-    assert_eq!(retry["recovery"]["operation_id"], launched.operation.operation_id);
+    assert_eq!(
+        retry["recovery"]["operation_id"],
+        launched.operation.operation_id
+    );
     assert_eq!(retry["next_action"]["id"], "check_running_host");
     assert!(launched.host_runs());
 }
@@ -165,16 +177,30 @@ async fn a_row_needs_the_same_host_marker_project_and_process() {
         let mut entry = original.clone();
         match field {
             "host_pid" => entry.host_pid = Some(std::process::id()),
-            "marker" => { entry.metadata.remove("meshy_dcc_operation_id"); }
-            "project" => { entry.metadata.remove("meshy_dcc_project"); }
-            "conflict" => { entry.metadata.insert("operation_id".into(), "other".into()); }
+            "marker" => {
+                entry.metadata.remove("meshy_dcc_operation_id");
+            }
+            "project" => {
+                entry.metadata.remove("meshy_dcc_project");
+            }
+            "conflict" => {
+                entry.metadata.insert("operation_id".into(), "other".into());
+            }
             _ => unreachable!(),
         }
         registry.register(entry).unwrap();
         let state = launch_recovery(&launched.registry, &launched.operation).unwrap();
         assert_eq!(state["state"], "ownership_unverified", "{field}: {state}");
         assert_eq!(launched.refusal().reason, "launch_ownership_unverified");
-        assert!(launched.store().load(&launched.operation.operation_id).unwrap().unwrap().instance_id.is_none());
+        assert!(
+            launched
+                .store()
+                .load(&launched.operation.operation_id)
+                .unwrap()
+                .unwrap()
+                .instance_id
+                .is_none()
+        );
     }
     registry.register(original.clone()).unwrap();
     let mut another = original;
@@ -249,7 +275,8 @@ async fn a_process_that_does_not_match_the_whole_launch_is_never_stopped() {
 #[test]
 fn evidence_that_cannot_be_read_does_not_prove_ownership() {
     let executable = std::env::current_exe().unwrap();
-    let mut operation = LifecycleOperation::new("launch", "fixture", Path::new("/p"), &executable, None);
+    let mut operation =
+        LifecycleOperation::new("launch", "fixture", Path::new("/p"), &executable, None);
     operation.record_pid(Some(std::process::id()));
     let now = unix_now_secs();
     let exe = Some(executable.as_path());
@@ -258,7 +285,10 @@ fn evidence_that_cannot_be_read_does_not_prove_ownership() {
         ("executable_unreadable", now, None, Some(true)),
         ("launch_marker_unreadable", now, exe, None),
     ] {
-        assert_eq!(match_process(&operation, start, path, marker), LaunchState::Unverified { reason });
+        assert_eq!(
+            match_process(&operation, start, path, marker),
+            LaunchState::Unverified { reason }
+        );
     }
 }
 
@@ -288,10 +318,22 @@ async fn a_late_registration_goes_through_the_guarded_stop() {
     assert_eq!(recovery["instance_id"], entry.instance_id.to_string());
 
     // The instance can be asked about unsaved work, so it is not terminated.
-    let mut inventory = json!({"instances": [local_instance::instance_to_value(entry.clone()).unwrap()]});
+    let mut inventory =
+        json!({"instances": [local_instance::instance_to_value(entry.clone()).unwrap()]});
     super::super::project_list_launch_ownership(Some(&launched.registry), &mut inventory);
-    assert_eq!(inventory["instances"][0]["launch"]["operation_id"], launched.operation.operation_id);
-    assert!(launched.store().load(&launched.operation.operation_id).unwrap().unwrap().instance_id.is_none());
+    assert_eq!(
+        inventory["instances"][0]["launch"]["operation_id"],
+        launched.operation.operation_id
+    );
+    assert!(
+        launched
+            .store()
+            .load(&launched.operation.operation_id)
+            .unwrap()
+            .unwrap()
+            .instance_id
+            .is_none()
+    );
     assert!(launched.host_runs());
     let id = &launched.operation.operation_id;
     let claimed = resolve_owned_operation(&launched.registry, None, None, Some(id))
@@ -306,13 +348,14 @@ async fn a_late_registration_goes_through_the_guarded_stop() {
     entry.metadata.insert("safe_stop_url".into(), url);
     registry.register(entry.clone()).unwrap();
     let expected = entry.instance_id.to_string();
-    let app = axum::Router::new().route("/stop", axum::routing::post(
-        move |axum::Json(body): axum::Json<Value>| async move {
+    let app = axum::Router::new().route(
+        "/stop",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
             assert_eq!(body["instance_id"], expected);
             assert_eq!(body["discard_unsaved"], false);
             axum::Json(json!({"stopping": true}))
-        },
-    ));
+        }),
+    );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let stop = crate::domain::rest::StopInstanceRequest {
         dcc_type: "fixture".into(),
@@ -323,15 +366,20 @@ async fn a_late_registration_goes_through_the_guarded_stop() {
         discard_unsaved: false,
     };
     let accepted = crate::application::local_control::stop_instance_with_tracking(
-        launched.registry.clone(), stop.clone(),
-    ).await.unwrap();
+        launched.registry.clone(),
+        stop.clone(),
+    )
+    .await
+    .unwrap();
     assert_eq!(accepted["stop_scope"], "owned_operation");
     assert!(launched.host_runs());
     entry.host_pid = Some(std::process::id());
     registry.register(entry).unwrap();
-    assert!(crate::application::local_control::stop_instance_local(
-        launched.registry.clone(), stop,
-    ).await.is_err());
+    assert!(
+        crate::application::local_control::stop_instance_local(launched.registry.clone(), stop,)
+            .await
+            .is_err()
+    );
     server.abort();
 }
 
@@ -373,8 +421,15 @@ async fn reuse_claims_a_verified_late_row_but_does_not_weaken_discard_checks() {
     let retry = start_instance(request(launched.root.path())).await.unwrap();
     assert_eq!(retry["reused"], true, "{retry}");
     assert_eq!(retry["owned"], true);
-    assert_eq!(retry["converged_on_operation_id"], launched.operation.operation_id);
-    let mut bound = launched.store().load(&launched.operation.operation_id).unwrap().unwrap();
+    assert_eq!(
+        retry["converged_on_operation_id"],
+        launched.operation.operation_id
+    );
+    let mut bound = launched
+        .store()
+        .load(&launched.operation.operation_id)
+        .unwrap()
+        .unwrap();
     assert_eq!(bound.instance_id, Some(entry.instance_id.to_string()));
     let stop = crate::domain::rest::StopInstanceRequest {
         dcc_type: "fixture".into(),
@@ -384,17 +439,34 @@ async fn reuse_claims_a_verified_late_row_but_does_not_weaken_discard_checks() {
         operation_id: Some(bound.operation_id.clone()),
         discard_unsaved: true,
     };
-    entry.metadata.insert("safe_stop_url".into(), "https://example.invalid/stop".into());
-    registry.register(entry.clone()).unwrap();
-    let refuse = |request| crate::application::local_control::stop_instance_local(
-        launched.registry.clone(), request,
+    entry.metadata.insert(
+        "safe_stop_url".into(),
+        "https://example.invalid/stop".into(),
     );
-    assert!(refuse(stop.clone()).await.unwrap_err().to_string().contains("loopback"));
-    entry.metadata.insert("safe_stop_url".into(), "http://127.0.0.1:1/stop".into());
+    registry.register(entry.clone()).unwrap();
+    let refuse = |request| {
+        crate::application::local_control::stop_instance_local(launched.registry.clone(), request)
+    };
+    assert!(
+        refuse(stop.clone())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("loopback")
+    );
+    entry
+        .metadata
+        .insert("safe_stop_url".into(), "http://127.0.0.1:1/stop".into());
     registry.register(entry).unwrap();
     bound.executable = launched.root.path().join("other-app");
     launched.store().save(&bound).unwrap();
-    assert!(refuse(stop).await.unwrap_err().to_string().contains("save and close"));
+    assert!(
+        refuse(stop)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("save and close")
+    );
     assert!(launched.host_runs());
 }
 
@@ -419,7 +491,7 @@ fn restart_advice_uses_the_open_host_rules_only_for_an_interactive_launch() {
         executable,
         started_at: now,
     };
-    let state = |host| registration_wait(temp.path(), "fixture", host, now);
+    let state = |host: &HostProcess| registration_wait(temp.path(), "fixture", host, now);
     assert_eq!(state(&host), LaunchState::AwaitingRegistration);
     host.started_at = now - super::super::running::HOST_LOADING_TIME;
     assert_eq!(state(&host), LaunchState::RestartRequired);
