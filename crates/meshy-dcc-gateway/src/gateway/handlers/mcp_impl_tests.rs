@@ -231,7 +231,8 @@ async fn lifecycle_valid_project_stays_in_live_replies_only() {
         let req = request(
             "tools/call",
             json!(action),
-            Some(json!({"name":"lifecycle","arguments":args})),
+            Some(json!({"name":"lifecycle","arguments":args,
+                "_meta":{"agent_context":{"actor_id":"fixture-artist"}}})),
         );
         let response = dispatch_single_request(&gs, &req, "session", &HeaderMap::new())
             .await
@@ -240,6 +241,7 @@ async fn lifecycle_valid_project_stays_in_live_replies_only() {
         let text = response["result"]["content"][0]["text"].as_str().unwrap();
         assert_eq!(serde_json::from_str::<Value>(text).unwrap(), *live);
         assert_eq!(live["project"], json!(project), "{response}");
+        assert_eq!(live["agent_context"]["actor_id"], "fixture-artist");
         if action == "operation" {
             assert_eq!(live["state"], "failed", "{live}");
             assert_eq!(live["result"]["project"], json!(project));
@@ -260,6 +262,7 @@ async fn lifecycle_valid_project_stays_in_live_replies_only() {
                 result["structuredContent"]
             );
             assert_eq!(result["structuredContent"]["request_id"], "visible-receipt");
+            assert!(!result.to_string().contains("fixture-artist"));
             replies += 1;
         }
     }

@@ -375,6 +375,37 @@ impl TracePayload {
 
 pub const SENSITIVE_INPUT_PLACEHOLDER: &str = "[REDACTED_SENSITIVE_INPUT]";
 
+/// Apply the traffic recorder's default attribution mask to a single field.
+/// Return whether the recorder should include this field in its redaction list.
+pub fn redact_attribution_field(key: &str, value: &mut Value) -> bool {
+    if value.is_null() || !is_sensitive_attribution_key(key) {
+        return false;
+    }
+    *value = Value::from("[REDACTED_ATTRIBUTION]");
+    true
+}
+
+fn is_sensitive_attribution_key(key: &str) -> bool {
+    let normalised = key
+        .chars()
+        .filter(|ch| *ch != '_' && *ch != '-' && *ch != ' ')
+        .flat_map(char::to_lowercase)
+        .collect::<String>();
+    matches!(
+        normalised.as_str(),
+        "actorid"
+            | "actorname"
+            | "actoremail"
+            | "actoremailhash"
+            | "authsubject"
+            | "clienthost"
+            | "forwardedfor"
+            | "sourceip"
+            | "userinputhash"
+            | "agentreplyhash"
+    )
+}
+
 /// A lifecycle observation may contain a project even when the request only
 /// named the operation. Scrub the typed copy before serializing JSON text.
 #[must_use]
@@ -401,6 +432,9 @@ pub fn recorded_lifecycle_reply(args: &Value, reply: &Value) -> Value {
             Value::Object(fields) => {
                 fields.retain(|key, _| !key.contains(['/', '\\']));
                 for (key, child) in fields {
+                    if redact_attribution_field(key, child) {
+                        continue;
+                    }
                     if child.is_string()
                         && (matches!(
                             key.as_str(),
