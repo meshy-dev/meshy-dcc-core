@@ -109,8 +109,8 @@ pub struct ImportTarget {
     /// The declaration behind `import_contract`, when the instance can import.
     #[serde(skip)]
     pub declaration: Option<SceneImportDeclaration>,
-    /// Registered moments ago and has not declared yet: its first heartbeat
-    /// may still bring the declaration.
+    /// A heartbeat may still bring this instance's declaration. The job
+    /// checks the registration deadline before waiting.
     #[serde(skip)]
     pub awaiting_declaration: bool,
     #[serde(skip)]

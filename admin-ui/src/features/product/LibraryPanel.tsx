@@ -17,6 +17,7 @@ import {
   useCloudLogin,
   useCloudLogout,
   useImportTargets,
+  waitForImportTarget,
   useRefreshCloudAuth,
   type CloudLibraryItem,
   type CloudRegion,
@@ -28,7 +29,7 @@ import {
   allowedResolvePolicies,
 } from './api';
 import { dccName } from './catalog';
-import { importedNotice, importFailureMessage, importStageLabel } from './model';
+import { importedNotice, importFailureMessage, importStageLabel, importTargetAvailability } from './model';
 import { ConflictPolicySelect, RegionSelect, Select, type ConflictPolicy } from './Select';
 import { Command, DccLogo, ExternalLink, Icon, Tag, regionName, type T } from './ui';
 
@@ -49,16 +50,8 @@ type TargetOption = {
   online: boolean;
   canAutoLaunch: boolean;
   supportsConflictPolicy: boolean;
-  formats: string[];
-  /** Why a live instance cannot take imports now. */
-  unavailable?: 'update' | 'starting' | 'unsupported';
-};
-
-function unavailableReason(inst: ImportTarget): TargetOption['unavailable'] {
-  if (inst.import_supported) return undefined;
-  if (inst.unsupported_reason === null) return 'starting';
-  return inst.upgrade_command ? 'update' : 'unsupported';
-}
+  formats: string[] | undefined;
+} & ReturnType<typeof importTargetAvailability>;
 
 function buildTargetOptions(
   instances: ImportTarget[],
@@ -77,8 +70,8 @@ function buildTargetOptions(
       online: true,
       canAutoLaunch: false,
       supportsConflictPolicy: inst.import_contract?.supports_project_open_options ?? false,
-      formats: inst.import_contract?.formats ?? ['glb', 'fbx', 'obj'],
-      unavailable: unavailableReason(inst),
+      formats: inst.import_contract?.formats,
+      ...importTargetAvailability(inst),
     });
   }
 
@@ -89,6 +82,7 @@ function buildTargetOptions(
       dccType: info.dcc_type,
       label: dccName(info.dcc_type),
       online: false,
+      disabled: false,
       canAutoLaunch: info.can_auto_launch,
       supportsConflictPolicy: info.dcc_type === 'substance3d_painter',
       formats: ['glb', 'fbx', 'obj'],
@@ -102,9 +96,7 @@ function buildTargetOptions(
 function targetLabel(opt: TargetOption, t: T): string {
   const notes: string[] = [];
   if (!opt.online) notes.push(t(opt.canAutoLaunch ? 'product.library.autoLaunch' : 'product.library.notOpen'));
-  if (opt.unavailable === 'update') notes.push(t('product.library.targetNeedsUpdate'));
-  else if (opt.unavailable === 'starting') notes.push(t('product.library.targetStarting'));
-  else if (opt.unavailable) notes.push(t('product.library.targetCannotImport'));
+  if (opt.note) notes.push(t(opt.note));
   return [opt.label, ...notes.map((note) => `(${note})`)].join(' ');
 }
 
@@ -178,7 +170,8 @@ export function LibraryPanel(props: {
   useEffect(() => {
     if (targetOptions.length === 0) return;
     if (!selectedTargetKey || !targetOptions.some((opt) => opt.key === selectedTargetKey)) {
-      setSelectedTargetKey((targetOptions.find((opt) => !opt.unavailable) ?? targetOptions[0]).key);
+      const preferred = targetOptions.find((opt) => !opt.note) ?? targetOptions.find((opt) => !opt.disabled);
+      setSelectedTargetKey((preferred ?? targetOptions[0]).key);
     }
   }, [targetOptions, selectedTargetKey]);
 
@@ -207,7 +200,7 @@ export function LibraryPanel(props: {
   }
 
   function pickFormatForItem(item: CloudLibraryItem, target: TargetOption): string {
-    const preferred = target.formats.find((fmt) => item.formats.includes(fmt));
+    const preferred = target.formats?.find((fmt) => item.formats.includes(fmt));
     return preferred ?? item.formats[0] ?? 'glb';
   }
 
@@ -216,7 +209,29 @@ export function LibraryPanel(props: {
     overrides?: { instanceId?: string; autoLaunchConfirmed?: boolean; format?: string },
   ) {
     if (!activeTarget) return;
-    const format = overrides?.format ?? pickFormatForItem(item, activeTarget);
+    let target = activeTarget;
+    if (target.instanceId && !target.formats) {
+      setItemState(item.id, { kind: 'sending', stage: t('product.instance.starting') });
+      const app = dccName(target.dccType);
+      try {
+        const live = await waitForImportTarget(target.instanceId);
+        if (!live?.import_supported || !live.import_contract || live.dcc_type !== target.dccType) {
+          const message = live === null ? t('product.pendingImport.stillStarting', { app })
+            : importFailureMessage({ code: live?.unsupported_reason ?? undefined }, app, t);
+          setItemState(item.id, { kind: 'error', message });
+          return;
+        }
+        target = {
+          ...target,
+          formats: live.import_contract.formats,
+          supportsConflictPolicy: live.import_contract.supports_project_open_options,
+        };
+      } catch (err) {
+        setItemState(item.id, { kind: 'error', message: errorMessage(err) });
+        return;
+      }
+    }
+    const format = overrides?.format ?? pickFormatForItem(item, target);
     setItemState(item.id, { kind: 'sending', stage: t('product.library.stage.resolving') });
 
     let resolved;
@@ -241,7 +256,7 @@ export function LibraryPanel(props: {
         url: resolved.url,
         format: resolved.format,
         name: item.name,
-        conflict_policy: activeTarget.supportsConflictPolicy ? conflictPolicy : undefined,
+        conflict_policy: target.supportsConflictPolicy ? conflictPolicy : undefined,
         auto_launch_confirmed: overrides?.autoLaunchConfirmed,
       });
 
@@ -264,7 +279,7 @@ export function LibraryPanel(props: {
           });
           return;
         }
-        setItemState(item.id, { kind: 'error', message: conflict.message });
+        setItemState(item.id, { kind: 'error', message: importFailureMessage(conflict, dccName(activeTarget.dccType), t) });
         return;
       }
 
@@ -448,7 +463,7 @@ export function LibraryPanel(props: {
                       options={targetOptions.map((opt) => ({
                         value: opt.key,
                         label: targetLabel(opt, t),
-                        disabled: Boolean(opt.unavailable),
+                        disabled: opt.disabled,
                       }))}
                     />
                     {activeTarget?.supportsConflictPolicy ? (
@@ -606,7 +621,7 @@ export function LibraryPanel(props: {
                               <button
                                 type="button"
                                 className="pd-btn sm secondary"
-                                disabled={!activeTarget || Boolean(activeTarget.unavailable) || busy}
+                                disabled={!activeTarget || activeTarget.disabled || busy}
                                 onClick={() => void sendItemToDcc(item)}
                               >
                                 {activeTarget ? (

@@ -14,15 +14,16 @@ use meshy_dcc_cloud::{
     validate_meshy_cdn_url,
 };
 use meshy_dcc_lifecycle::application::scene_import::{
-    ACCOUNT_WAIT_LIMIT, ImportOutcome, JOB_LIMIT_WITHOUT_PREPARING, PREPARE_LIMIT, connector_error,
-    connector_install_command, import_call_budget, parse_import_result,
+    ACCOUNT_WAIT_LIMIT, ImportOutcome, JOB_LIMIT_WITHOUT_PREPARING, MissingDeclaration,
+    PREPARE_LIMIT, connector_error, connector_install_command, import_call_budget,
+    missing_declaration, parse_import_result,
 };
 use meshy_dcc_models::asset_staging::{
     DEFAULT_MAX_ASSET_BYTES, default_staging_root, sibling_texture_files, stage_local_archive,
 };
 use meshy_dcc_models::import_params::{
     DECLARATION_GRACE, FileContents, SceneImport, SceneImportRefusal, SceneImportRequest,
-    in_declaration_grace, parse_scene_import, scene_import_value,
+    parse_scene_import, scene_import_value,
 };
 use meshy_dcc_models::textures::{loose_local_texture_channels, meshy_texture_channels};
 use serde_json::{Map, Value, json};
@@ -124,6 +125,8 @@ struct ResolvedInstance {
     instance_id: String,
     instance_short: String,
     dcc_type: String,
+    adapter_version: Option<String>,
+    source: Option<String>,
     /// The connector's `capabilities` (`extras.capabilities` in a local
     /// registry row).
     capabilities: Option<Value>,
@@ -668,6 +671,12 @@ pub async fn submit_and_poll_gateway_import(
                 tokio::time::sleep(IMPORT_POLL_INTERVAL).await;
             }
             Some("ok") | Some("needs_action") => return Ok(job),
+            Some("error") if job["code"] == "launch_timeout" && job["retryable"] == true => {
+                return Err(starting_refusal(failure_text(
+                    &job,
+                    "The app is still starting. Try again shortly.",
+                )));
+            }
             Some("error") => return Err(anyhow!("{}", failure_text(&job, "import job failed"))),
             _ => return Ok(job),
         }
@@ -931,6 +940,12 @@ async fn import_local_path(
     }
 }
 
+fn starting_refusal(message: String) -> anyhow::Error {
+    Refusal::new(RefusalKind::Unavailable, "launch_timeout", message)
+        .with_details(json!({"code": "launch_timeout"}))
+        .into()
+}
+
 /// `instance` once its connector says whether it imports. As in the
 /// gateway's import, one that registered a moment ago gets time to: it says
 /// so on a heartbeat after it starts.
@@ -941,12 +956,23 @@ async fn await_declaration(
     let mut instance = instance.clone();
     // Its own limit too, should the clock have been set back.
     let deadline = Instant::now() + DECLARATION_GRACE;
-    while scene_import_value(instance.capabilities.as_ref()).is_none()
-        && instance
-            .registered_at
-            .is_some_and(|at| in_declaration_grace(at, SystemTime::now()))
-        && Instant::now() < deadline
-    {
+    while scene_import_value(instance.capabilities.as_ref()).is_none() {
+        match missing_declaration(
+            &instance.dcc_type,
+            instance.adapter_version.as_deref(),
+            instance.source.as_deref(),
+            instance.registered_at,
+            SystemTime::now(),
+        ) {
+            MissingDeclaration::Upgrade => break,
+            MissingDeclaration::Wait if Instant::now() < deadline => {}
+            _ => {
+                return Err(starting_refusal(format!(
+                    "{} is still starting. Try importing again shortly.",
+                    instance.dcc_type
+                )));
+            }
+        }
         tokio::time::sleep(DECLARATION_POLL_INTERVAL).await;
         instance = resolve_live_instance(control, &instance.instance_id).await?;
     }
@@ -1043,6 +1069,14 @@ async fn resolve_live_instance(
                     instance_short: short,
                     dcc_type,
                     capabilities,
+                    source: item
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    adapter_version: item
+                        .get("adapter_version")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
                     registered_at: registered_at(&item),
                 })
             } else {
@@ -2076,6 +2110,9 @@ mod tests {
             .route(
                 "/admin/api/imports/import",
                 post(|Json(body): Json<Value>| async move {
+                    if body["format"] == "fbx" {
+                        return (StatusCode::ACCEPTED, Json(json!({"job_id": "starting"})));
+                    }
                     if body["format"] == "obj" {
                         return (
                             StatusCode::UNPROCESSABLE_ENTITY,
@@ -2091,6 +2128,13 @@ mod tests {
                         Json(json!({"job_id": "job-1", "request_id": "r", "status": "running", "stage": "launching_host"})),
                     )
                 }),
+            )
+            .route(
+                "/admin/api/imports/jobs/starting",
+                get(|| async { Json(json!({
+                    "status": "error", "code": "launch_timeout", "retryable": true,
+                    "message": "Blender is still starting"
+                })) }),
             )
             .route(
                 "/admin/api/imports/jobs/job-1",
@@ -2128,6 +2172,14 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("(unsupported_format)"), "{text}");
         assert!(text.contains("supported formats: glb, fbx"), "{text}");
+
+        let error = submit_and_poll_gateway_import(&format!("http://{addr}"), request("fbx"))
+            .await
+            .unwrap_err()
+            .downcast::<Refusal>()
+            .unwrap();
+        assert_eq!(error.kind, RefusalKind::Unavailable);
+        assert_eq!(error.reason, "launch_timeout");
 
         let error = submit_and_poll_gateway_import(&format!("http://{addr}"), request("glb"))
             .await
@@ -2408,17 +2460,28 @@ mod tests {
             error.downcast_ref::<Refusal>().unwrap().reason
         };
         // Running for a while, or a gateway that does not say since when.
-        for row in [json!({"registered_at": registered(11)}), json!({})] {
+        for row in [
+            json!({"adapter_version": "0.1.4", "registered_at": registered(0)}),
+            json!({"source": "mdns", "adapter_version": "0.4.2", "registered_at": registered(11)}),
+            json!({"registered_at": registered(11)}),
+            json!({}),
+        ] {
             let (outcome, listings) = import_glb(move |_| row.clone(), Value::Null).await;
             assert_eq!(refused(outcome), "adapter_upgrade_required");
             assert_eq!(listings, 1);
         }
-        // One that never declares is refused once its time is over.
+    }
+
+    #[tokio::test]
+    async fn a_modern_connector_missing_its_declaration_can_be_retried() {
         let started = std::time::Instant::now();
         let at = registered(8);
-        let row = move |_| json!({"registered_at": at});
+        let row = move |_| json!({"registered_at": at, "adapter_version": "0.1.5"});
         let (outcome, listings) = import_glb(row, Value::Null).await;
-        assert_eq!(refused(outcome), "adapter_upgrade_required");
+        let error = outcome.unwrap_err().downcast::<Refusal>().unwrap();
+        assert_eq!(error.kind, RefusalKind::Unavailable);
+        assert_eq!(error.reason, "launch_timeout");
+        assert!(error.message.contains("still starting"));
         assert!(listings > 1);
         assert!(started.elapsed() < Duration::from_secs(5));
     }

@@ -41,9 +41,7 @@ use super::host::{HostError, ImportHost};
 use super::installed::dcc_key;
 use super::launch::HOST_RESTART_REQUIRED;
 use super::scrub::scrub_message;
-use super::targets::{
-    Declaration, build_target, in_declaration_grace, per_project, read_declaration,
-};
+use super::targets::{Declaration, build_target, per_project, read_declaration};
 use super::types::{
     AssetSource, ConflictPolicy, ImportAcceptedResponse, ImportContract, ImportDiagnostics,
     ImportTarget, ImportTicket, JobStatus, JobStatusResponse, UnsupportedReason,
@@ -64,7 +62,7 @@ pub(crate) const ACTION_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub(crate) use meshy_dcc_lifecycle::application::scene_import::{
     ACCOUNT_TIMEOUT, DOWNLOAD_TIMEOUT, LAUNCH_REGISTRATION_TIMEOUT, LAUNCH_START_TIMEOUT,
-    PREPARE_TIMEOUT,
+    MissingDeclaration, PREPARE_TIMEOUT,
 };
 
 /// How often a job looks for an instance or its declaration.
@@ -1603,8 +1601,20 @@ impl JobContext {
                         .clone_from(&entry.adapter_version);
                 });
                 let now = SystemTime::now();
-                match read_declaration(entry) {
-                    Declaration::Missing if in_declaration_grace(entry, now) => {}
+                match read_declaration(entry, now) {
+                    Declaration::Missing(MissingDeclaration::Wait) if Instant::now() < deadline => {
+                    }
+                    Declaration::Missing(MissingDeclaration::Wait | MissingDeclaration::Retry) => {
+                        let mut failure = JobFailure::new(
+                            "launch_timeout",
+                            format!(
+                                "{} is still starting. Try importing again shortly.",
+                                DccName::parse(&entry.dcc_type).display_name()
+                            ),
+                        );
+                        failure.retryable = Some(true);
+                        return fail(failure);
+                    }
                     _ => {
                         let target = build_target(self.host.as_ref(), entry, now);
                         if let Err(failure) = check_request(self.host.as_ref(), &target, request) {

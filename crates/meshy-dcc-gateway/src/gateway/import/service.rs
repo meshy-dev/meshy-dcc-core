@@ -890,7 +890,7 @@ impl ImportService {
         received_at: SystemTime,
     ) -> Result<ImportAcceptedResponse, ImportRejection> {
         if target.awaiting_declaration {
-            // Registered moments ago: wait for its declaration in the job.
+            // Check the declaration and its deadline in the job.
             let mut record = JobRecord::running(&validated, "launching_host");
             record.instance_id = Some(target.instance_id.clone());
             // Its versions, should it close before it declares.

@@ -2,7 +2,7 @@
 
 import type { InstanceRow } from '../../admin-types';
 import type { MessageKey } from '../../i18n';
-import type { ImportJobStatus } from './api';
+import type { ImportJobStatus, ImportTarget } from './api';
 import { DCC_NAMES, dccName } from './catalog';
 
 // ── API payloads (CLI JSON passed through the admin endpoints) ────────────────
@@ -397,13 +397,24 @@ export function skillPromptTarget(library: SkillLibrary | undefined): { dccType:
   return { dccType, folder };
 }
 
+/** The gateway can wait for a starting instance inside the import job. */
+export function importTargetAvailability(
+  target: Pick<ImportTarget, 'import_supported' | 'unsupported_reason' | 'upgrade_command'>,
+): { disabled: boolean; note?: MessageKey } {
+  if (target.import_supported) return { disabled: false };
+  if (target.unsupported_reason === null) return { disabled: false, note: 'product.library.targetStarting' };
+  return { disabled: true, note: target.upgrade_command ? 'product.library.targetNeedsUpdate' : 'product.library.targetCannotImport' };
+}
+
 /// Why an import into `app` failed: in the page's own words where the user has
 /// something to do about it, else as Core says it.
 export function importFailureMessage(
-  failure: { code?: string; message?: string },
+  failure: { code?: string; message?: string; retryable?: boolean },
   app: string,
   t: (key: MessageKey, values?: Record<string, string>) => string,
 ): string {
+  if (failure.code === 'launch_timeout' && failure.retryable) return t('product.pendingImport.stillStarting', { app });
+  if (failure.code === 'adapter_upgrade_required') return t('product.connectors.upgradeRequired', { app });
   if (failure.code === 'host_restart_required') return t('product.pendingImport.restartRequired', { app });
   if (failure.code === 'multiple_animations_not_supported') return t('product.pendingImport.multipleAnimations', { app });
   return failure.message || t('product.pendingImport.failed');
@@ -433,6 +444,8 @@ export function importedNotice(
 /// as the job names them.
 export function importStageLabel(stage: string, t: (key: MessageKey) => string): string {
   switch (stage) {
+    case 'launching_host':
+      return t('product.instance.starting');
     case 'preparing':
       return t('product.pendingImport.stage.meshyPreparing');
     case 'awaiting_account':
