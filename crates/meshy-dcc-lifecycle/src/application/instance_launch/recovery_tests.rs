@@ -35,6 +35,10 @@ struct Launched {
 
 impl Launched {
     async fn start() -> Self {
+        Self::with_host("fake_host_that_never_registers").await
+    }
+
+    async fn with_host(host: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
         let registry = root.path().join("registry");
         std::fs::create_dir_all(root.path().join("project")).unwrap();
@@ -47,7 +51,7 @@ impl Launched {
             "argv": [
                 "{executable}",
                 "--exact",
-                "application::instance_launch::recovery::tests::fake_host_that_never_registers",
+                format!("application::instance_launch::recovery::tests::{host}"),
             ],
         });
         std::fs::write(plans.join("fixture.json"), plan.to_string()).unwrap();
@@ -501,4 +505,74 @@ fn restart_advice_uses_the_open_host_rules_only_for_an_interactive_launch() {
     document["argv"] = json!(["{executable}", "--script"]);
     std::fs::write(file, document.to_string()).unwrap();
     assert_eq!(state(&host), LaunchState::AwaitingRegistration);
+}
+
+#[test]
+fn fake_sidecar() {
+    let Some(project) = std::env::var_os("MESHY_DCC_START_PROJECT") else {
+        return;
+    };
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("application::instance_launch::recovery::tests::fake_host_that_never_registers")
+        .spawn()
+        .unwrap();
+    std::fs::write(Path::new(&project).join("child"), child.id().to_string()).unwrap();
+    child.wait().unwrap();
+}
+
+#[tokio::test]
+async fn a_launched_sidecar_can_only_stop_its_own_verified_child() {
+    let launched = Launched::with_host("fake_sidecar").await;
+    let project = &launched.operation.project;
+    let file = project.join("child");
+    for _ in 0..100 {
+        if file.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let child = std::fs::read_to_string(file).unwrap().parse().unwrap();
+    let (registry, mut entry) = launched.register(18080, project);
+    entry.pid = launched.operation.pid;
+    entry.host_pid = Some(child);
+    registry.register(entry.clone()).unwrap();
+    let id = &launched.operation.operation_id;
+    let target = resolve_owned_operation(&launched.registry, None, None, Some(id))
+        .unwrap()
+        .unwrap();
+    super::super::verify_stop_target(&launched.registry, &target, &entry, true).unwrap();
+    let mut list = json!({"instances": [local_instance::instance_to_value(entry.clone()).unwrap()]});
+    super::super::project_list_launch_ownership(Some(&launched.registry), &mut list);
+    assert_eq!(list["instances"][0]["launch"]["operation_id"], *id);
+    entry.host_pid = Some(std::process::id());
+    registry.register(entry.clone()).unwrap();
+    assert_eq!(launched.refusal().reason, "launch_ownership_unverified");
+    assert!(super::super::verify_stop_target(&launched.registry, &target, &entry, true).is_err());
+    std::fs::write(project.join("finish"), b"").unwrap();
+}
+
+#[tokio::test]
+async fn a_verified_host_can_recover_after_the_controller_died_before_timeout() {
+    let mut launched = Launched::start().await;
+    launched.change(|operation| operation.blocking_state = None);
+    let (_rows, entry) = launched.register(18080, &launched.operation.project);
+    let id = &launched.operation.operation_id;
+    let target = resolve_owned_operation(&launched.registry, None, None, Some(id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(target.instance_id, Some(entry.instance_id.to_string()));
+}
+
+#[tokio::test]
+async fn restart_for_an_owned_reuse_suggests_the_original_launch_id() {
+    let launched = Launched::start().await;
+    let (registry, mut entry) = launched.register(18080, &launched.operation.project);
+    entry.metadata.insert("restart_required".into(), "true".into());
+    registry.register(entry).unwrap();
+    let retry = start_instance(request(launched.root.path())).await.unwrap();
+    assert_eq!(retry["reason"], "host_restart_required");
+    let command = retry["next_action"]["command"].as_array().unwrap();
+    assert_eq!(command.last().unwrap(), &launched.operation.operation_id);
+    assert_ne!(retry["operation_id"], launched.operation.operation_id);
 }
