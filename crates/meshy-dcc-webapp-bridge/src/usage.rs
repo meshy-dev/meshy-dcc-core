@@ -33,6 +33,7 @@ const REASONS: &[&str] = &[
     "import_not_supported",
     "project_host_not_running",
     "host_not_running",
+    "host_restart_required",
     "launch_failed",
     "launch_timeout",
     "instance_offline",

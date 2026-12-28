@@ -1873,6 +1873,8 @@ fn host_request(registry: &Path, timeout_ms: u64) -> StartHostRequest {
         registry_dir: registry.to_path_buf(),
         timeout: Duration::from_millis(timeout_ms),
         interval: Duration::from_millis(50),
+        installed_at: None,
+        processes: HostProcesses::listed_by(|| Some(Vec::new())),
     }
 }
 
@@ -1974,9 +1976,7 @@ async fn a_host_starts_however_its_type_is_spelled() {
 
         let value = start_host(StartHostRequest {
             dcc_type: requested.to_string(),
-            registry_dir: registry.clone(),
-            timeout: Duration::from_millis(5_000),
-            interval: Duration::from_millis(50),
+            ..host_request(&registry, 5_000)
         })
         .await
         .unwrap();
@@ -2076,4 +2076,175 @@ fn a_host_gets_the_display_of_the_session_only_when_there_is_none() {
         [("DISPLAY".to_string(), ":1".to_string())]
     );
     assert!(display_of_the_session(|name| name == "WAYLAND_DISPLAY", session).is_empty());
+}
+
+/// A host that is a file of its own, whose launch plan passes `args`. It
+/// notes that it was started.
+#[cfg(unix)]
+struct OpenHost {
+    dir: tempfile::TempDir,
+    registry: PathBuf,
+    executable: PathBuf,
+    /// The processes the start sees.
+    running: std::sync::Arc<std::sync::Mutex<Option<Vec<HostProcess>>>>,
+}
+
+#[cfg(unix)]
+impl OpenHost {
+    fn new(args: &[&str]) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = dir.path().join("registry");
+        let executable = dir.path().join("blender");
+        std::fs::write(
+            &executable,
+            format!("#!/bin/sh\ntouch '{}/started'\n", dir.path().display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut argv = vec![PLACEHOLDER_EXECUTABLE];
+        argv.extend(args);
+        let plans = registry.join(LAUNCH_PLAN_DIR_NAME);
+        std::fs::create_dir_all(&plans).unwrap();
+        std::fs::write(
+            plans.join("blender.json"),
+            json!({"dcc_type": "blender", "executable": executable, "argv": argv}).to_string(),
+        )
+        .unwrap();
+        Self {
+            dir,
+            registry,
+            executable,
+            running: std::sync::Arc::default(),
+        }
+    }
+
+    /// The user's own copy, started `age` ago; this process stands in for it.
+    fn open(&self, age: Duration) {
+        *self.running.lock().unwrap() = Some(vec![HostProcess {
+            pid: std::process::id(),
+            executable: self.executable.clone(),
+            command: vec![self.executable.display().to_string()],
+            started_at: std::time::SystemTime::now() - age,
+        }]);
+    }
+
+    /// A start whose connector was installed a minute and a half ago.
+    fn request(&self, timeout_ms: u64) -> StartHostRequest {
+        let running = self.running.clone();
+        StartHostRequest {
+            installed_at: Some(std::time::SystemTime::now() - Duration::from_secs(90)),
+            processes: HostProcesses::listed_by(move || running.lock().unwrap().clone()),
+            ..host_request(&self.registry, timeout_ms)
+        }
+    }
+
+    /// Whether the host was started, waiting a moment for it to run.
+    async fn started(&self) -> bool {
+        for _ in 0..50 {
+            if self.dir.path().join("started").exists() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+}
+
+/// A host that was open before its connector was installed, or that has been
+/// open for a minute without connecting, is not started a second time.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_host_that_is_open_without_its_connector_is_not_started_again() {
+    for age in [Duration::from_secs(3600), Duration::from_secs(70)] {
+        let host = OpenHost::new(&[]);
+        host.open(age);
+        let value = start_host(host.request(2_000)).await.unwrap();
+        assert_eq!(value["ok"], false, "{value}");
+        assert_eq!(value["blocking_state"], "restart_required", "{value}");
+        assert!(value.get("pid").is_none(), "{value}");
+        assert!(!host.started().await, "a second copy was started");
+    }
+}
+
+/// A host the user opened a moment ago is waited for, and its instance is
+/// the one reported.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_host_that_is_still_loading_is_waited_for() {
+    let host = OpenHost::new(&[]);
+    host.open(Duration::from_secs(5));
+    let port = spawn_host_fixture().await;
+    let registry = host.registry.clone();
+    let connecting = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        register_with_process(&registry, "blender", port, &[], Some(std::process::id()))
+    });
+    let value = start_host(host.request(5_000)).await.unwrap();
+    let entry = connecting.await.unwrap();
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["instance_id"], entry.instance_id.to_string());
+    assert!(!host.started().await, "a second copy was started");
+}
+
+/// Two copies the user opened have both registered: neither is picked for
+/// them.
+#[cfg(unix)]
+#[tokio::test]
+async fn one_of_several_open_hosts_is_never_picked() {
+    let host = OpenHost::new(&[]);
+    host.open(Duration::from_secs(5));
+    let mut second = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    {
+        let mut running = host.running.lock().unwrap();
+        let running = running.as_mut().unwrap();
+        running.push(HostProcess {
+            pid: second.id(),
+            ..running[0].clone()
+        });
+    }
+    let port = spawn_host_fixture().await;
+    for pid in [std::process::id(), second.id()] {
+        register_with_process(&host.registry, "blender", port, &[], Some(pid));
+    }
+    let value = start_host(host.request(2_000)).await.unwrap();
+    let _ = second.kill();
+    let _ = second.wait();
+    assert_eq!(value["blocking_state"], "ambiguous_reuse", "{value}");
+    assert_eq!(value["instance_id"], Value::Null, "{value}");
+    assert!(!host.started().await, "another copy was started");
+}
+
+/// The user closes the host while it is waited for: it is started then.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_host_that_closes_while_it_is_waited_for_is_started() {
+    let host = OpenHost::new(&[]);
+    host.open(Duration::from_secs(5));
+    let start = tokio::spawn(start_host(host.request(2_000)));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!host.dir.path().join("started").exists());
+    *host.running.lock().unwrap() = Some(Vec::new());
+    assert!(host.started().await);
+    let value = start.await.unwrap().unwrap();
+    assert_eq!(value["blocking_state"], "timeout", "{value}");
+}
+
+/// Processes that cannot be listed, and a plan whose host connects only when
+/// Meshy DCC starts it, do not hold a start up.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_start_goes_on_when_an_open_host_is_unknown_or_does_not_matter() {
+    let unknown = OpenHost::new(&[]);
+    let scripted = OpenHost::new(&["-script", "/bridge.py"]);
+    scripted.open(Duration::from_secs(3600));
+    for host in [unknown, scripted] {
+        let value = start_host(host.request(300)).await.unwrap();
+        assert_eq!(value["blocking_state"], "timeout", "{value}");
+        assert!(host.started().await, "the host was not started");
+    }
 }

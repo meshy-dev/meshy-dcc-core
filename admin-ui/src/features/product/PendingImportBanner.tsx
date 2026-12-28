@@ -272,9 +272,9 @@ function PendingImportCard(props: {
     setPhase(refused ?? { kind: 'error', message: importFailureMessage(job, dccLabel, t), checkScene });
   }
 
-  // The last job the card followed, and whether a confirmation is starting
-  // one: the list's job is then the card's own.
-  const followed = useRef<string | null>(null);
+  // The list can still name a failed job after a retry has finished.
+  // Don't let an earlier attempt replace the new result.
+  const followed = useRef(new Set<string>());
   const confirming = useRef(false);
   // Stops the polls of the job the card follows: following another job, or
   // the card leaving the page (another panel), ends them.
@@ -283,7 +283,7 @@ function PendingImportCard(props: {
     () => () => {
       following.current?.abort();
       // Shown again, the card follows the list's job anew.
-      followed.current = null;
+      followed.current.clear();
     },
     [],
   );
@@ -294,7 +294,7 @@ function PendingImportCard(props: {
     following.current?.abort();
     const controller = new AbortController();
     following.current = controller;
-    followed.current = jobId;
+    followed.current.add(jobId);
     try {
       return await pollImportJobUntilSettled(jobId, showRunning, undefined, controller.signal);
     } catch (err) {
@@ -345,7 +345,7 @@ function PendingImportCard(props: {
   // shows its wait for an account and its cancel stops the job, not only the
   // card.
   useEffect(() => {
-    if (!item.job_id || item.job_id === followed.current || confirming.current) return;
+    if (!item.job_id || followed.current.has(item.job_id) || confirming.current) return;
     followJob(item.job_id).catch((err) => setPhase({ kind: 'error', message: errorMessage(err) }));
   }, [item.job_id, phase.kind]);
 

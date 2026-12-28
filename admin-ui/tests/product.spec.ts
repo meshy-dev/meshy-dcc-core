@@ -1121,7 +1121,7 @@ test.describe('meshy-dcc ui', () => {
     await page.route('**/admin/api/pending-imports', async (route) => {
       const item = {
         id: 'link-item', request_id: 'link-req', dcc_type: 'maya', name: 'Hero', region: 'global',
-        created_at_unix: 1, expires_at_unix: 4_000_000_000, status: 'pending', job_id: jobs.get('attempt-1'),
+        created_at_unix: 1, expires_at_unix: 4_000_000_000, status: 'pending', job_id: [...jobs.values()].at(-1),
       };
       await route.fulfill({ json: { ok: true, items: listed ? [item] : [] } });
     });
@@ -1131,12 +1131,15 @@ test.describe('meshy-dcc ui', () => {
       listed = false;
       return route.fulfill({ json: { ok: true } });
     });
+    let libraryAttempts = 0;
     await page.route('**/admin/api/imports/import', (route) => {
       const body = route.request().postDataJSON();
-      if (body.ticket) jobs.set(body.request_id, 'job-link');
+      const requestId = body.ticket ? body.request_id : `lib-${++libraryAttempts}`;
+      const jobId = `job-${requestId}`;
+      if (body.ticket) jobs.set(requestId, jobId);
       return route.fulfill({
         status: 202,
-        json: { job_id: body.ticket ? 'job-link' : 'job-lib', request_id: body.request_id ?? 'req-lib', status: 'running', stage: 'downloading' },
+        json: { job_id: jobId, request_id: requestId, status: 'running', stage: 'downloading' },
       });
     });
     await page.route('**/admin/api/imports/jobs/*', (route) =>
@@ -1162,6 +1165,41 @@ test.describe('meshy-dcc ui', () => {
   }
 
   const MISSING = { code: 'missing_animations', message: 'raw warning: secret dance' };
+
+  test('after a restart both cards replace the restart message with the missing animation counts', async ({ page }) => {
+    const cards = await mockImported(page, {
+      warnings: [MISSING], imported_animation_count: 1, expected_animation_count: 8,
+    });
+    const firstJobs: string[] = [];
+    await page.route('**/admin/api/imports/jobs/job-{attempt,lib}-1', (route) => {
+      const jobId = route.request().url().split('/').pop()!;
+      firstJobs.push(jobId);
+      return route.fulfill({
+        json: {
+          job_id: jobId, status: 'error', stage: 'launching_host',
+          code: 'host_restart_required', message: 'raw failure', retryable: false, duration_ms: 5,
+        },
+      });
+    });
+    await open(page, 'library', { locale: 'zh-CN' });
+    await cards.sendBoth();
+    for (const card of [cards.library, cards.link]) {
+      await expect(card.locator('.pd-error')).toHaveText('Maya 已经打开，但还没加载连接器。请保存后重启 Maya，再导入一次。');
+    }
+
+    // The list still names the first job when the user confirms again.
+    await page.waitForResponse('**/admin/api/pending-imports');
+    await cards.sendBoth();
+    for (const card of [cards.library, cards.link]) {
+      await expect(card.locator('.pd-tag.warn')).toHaveText('模型已导入 Maya，但 8 个动作只导入了 1 个。');
+      await expect(card.locator('.pd-error')).toHaveCount(0);
+    }
+    await expect(cards.link).not.toContainText('在你确认之前不会执行导入');
+    await page.waitForResponse('**/admin/api/pending-imports');
+    await expect(cards.link.locator('.pd-tag.warn')).toBeVisible();
+    expect(firstJobs.sort()).toEqual(['job-attempt-1', 'job-lib-1']);
+    expect(cards.dismissed()).toBe(false);
+  });
 
   for (const locale of SUPPORTED_LOCALES) {
     test(`an import that lost animations says how many and stays until it is closed (${locale})`, async ({ page }) => {

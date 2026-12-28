@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { InstanceRow } from '../../admin-types';
+import { dccName } from './catalog';
 import {
   agentEntries,
   connectedInstances,
@@ -234,8 +235,10 @@ describe('importStageLabel', () => {
     expect(importStageLabel('importing', t)).toBe('importing');
   });
 
-  it('says what to do about a connector that would lose animations, and passes on other failures', () => {
+  it('explains when to restart the app or update its connector, and passes on other failures', () => {
     const t = (key: string, values?: Record<string, string>) => `<${key} ${values?.app ?? ''}>`;
+    expect(importFailureMessage({ code: 'host_restart_required', message: 'raw' }, dccName('3dsmax'), t))
+      .toBe('<product.pendingImport.restartRequired 3ds Max>');
     expect(importFailureMessage({ code: 'multiple_animations_not_supported', message: 'raw' }, 'Maya', t))
       .toBe('<product.pendingImport.multipleAnimations Maya>');
     expect(importFailureMessage({ code: 'import_failed', message: 'raw' }, 'Maya', t)).toBe('raw');

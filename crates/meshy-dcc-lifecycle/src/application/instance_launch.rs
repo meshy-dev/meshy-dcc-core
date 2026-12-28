@@ -40,11 +40,13 @@ use crate::domain::start_instance::{
 mod host_start;
 mod ownership;
 pub mod plan;
+mod running;
 mod store;
 
 pub use host_start::{StartHostRequest, can_start_host, start_host};
 pub use ownership::project_list_launch_ownership;
 pub use plan::{PlanResolution, missing_project_marker};
+pub use running::{HostProcess, HostProcesses, HostRunState, host_run_state};
 pub use store::LifecycleStore;
 use store::binding_key;
 

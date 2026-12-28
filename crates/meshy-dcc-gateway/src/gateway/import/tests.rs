@@ -808,6 +808,7 @@ mod admin_surface {
                     per_project: false,
                     can_auto_launch: true,
                     installed: true,
+                    ..InstalledDccInfo::default()
                 }]
             }
             async fn launch_host(&self, _: &str) -> Result<Option<String>, HostError> {

@@ -404,6 +404,7 @@ export function importFailureMessage(
   app: string,
   t: (key: MessageKey, values?: Record<string, string>) => string,
 ): string {
+  if (failure.code === 'host_restart_required') return t('product.pendingImport.restartRequired', { app });
   if (failure.code === 'multiple_animations_not_supported') return t('product.pendingImport.multipleAnimations', { app });
   return failure.message || t('product.pendingImport.failed');
 }
