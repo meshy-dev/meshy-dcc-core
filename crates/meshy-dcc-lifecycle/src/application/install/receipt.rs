@@ -138,14 +138,18 @@ fn extracted_version<'a>(receipt: &'a InstallReceipt, root: &Path) -> Option<&'a
     let version = version_dir.file_name()?.to_str()?;
     if version == receipt.adapter_version
         || entry.parent()? != root
-        || entry.file_name()?.to_str()? != format!("meshy-dcc-{}", receipt.dcc_type)
+        || entry.file_name()?.to_str()?.strip_prefix("meshy-dcc-")?
+            != receipt.dcc_type.replace('_', "-")
         || semver::Version::parse(version).is_err()
         || package.canonicalize().ok()? != package
-        || !package.join(".meshy-dcc-package.sha256").is_file()
     {
         return None;
     }
-    Some(version)
+    let marker = package
+        .join(".meshy-dcc-package.sha256")
+        .symlink_metadata()
+        .ok()?;
+    (marker.is_file() && marker.len() == 64).then_some(version)
 }
 
 #[cfg(test)]
@@ -242,7 +246,16 @@ mod tests {
         let file = record_in(&dir, &old, None).unwrap();
         let original = fs::read(&file).unwrap();
         assert_eq!(list_in(&dir)[0].adapter_version, "0.1.6");
-        fs::write(package.join(".meshy-dcc-package.sha256"), "a".repeat(64)).unwrap();
+        let marker = package.join(".meshy-dcc-package.sha256");
+        #[cfg(unix)]
+        {
+            let outside = root.path().join("outside");
+            fs::write(&outside, "a".repeat(64)).unwrap();
+            std::os::unix::fs::symlink(outside, &marker).unwrap();
+            assert_eq!(list_in(&dir)[0].adapter_version, "0.1.6");
+            fs::remove_file(&marker).unwrap();
+        }
+        fs::write(marker, "a".repeat(64)).unwrap();
         assert_eq!(list_in(&dir)[0].adapter_version, "0.1.7");
         assert_eq!(fs::read(file).unwrap(), original);
 
@@ -252,6 +265,22 @@ mod tests {
         old.package_dir = Some(other);
         record_in(&dir, &old, None).unwrap();
         assert_eq!(list_in(&dir)[0].adapter_version, "0.1.6");
+    }
+
+    #[test]
+    fn matches_underscored_dcc_types_to_hyphenated_package_names() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("installs");
+        let package = root
+            .path()
+            .join("adapters/meshy-dcc-substance3d-painter/1.2.3/package");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join(".meshy-dcc-package.sha256"), "a".repeat(64)).unwrap();
+        let mut old = report("ok");
+        old.dcc_type = "substance3d_painter".into();
+        old.package_dir = Some(package);
+        record_in(&dir, &old, None).unwrap();
+        assert_eq!(list_in(&dir)[0].adapter_version, "1.2.3");
     }
 
     #[test]

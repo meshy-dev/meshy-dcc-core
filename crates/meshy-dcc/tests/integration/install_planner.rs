@@ -513,7 +513,16 @@ fn planner_rejects_unpinned_pip_artifacts_and_version_overrides() {
             .into(),
     );
     install.sha256 = Some("a".repeat(64));
-    assert!(InstallPlanner::plan(&[entry(install.clone())], request(None)).is_ok());
+    let mut padded = entry(install.clone());
+    padded.version = Some(" 0.3.0 ".into());
+    for version in [None, Some("0.3.0")] {
+        let plan = InstallPlanner::plan(std::slice::from_ref(&padded), request(version)).unwrap();
+        assert_eq!(plan.version.as_deref(), Some("0.3.0"));
+        assert!(plan.steps.iter().any(|step| matches!(
+            &step.action,
+            Some(InstallStepAction::PipInstall { version: Some(v), .. }) if v == "0.3.0"
+        )));
+    }
 
     let error = InstallPlanner::plan(&[entry(install)], request(Some("0.2.0"))).unwrap_err();
     assert_eq!(

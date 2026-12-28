@@ -627,19 +627,23 @@ impl InstallPlanner {
         request: InstallRequest,
     ) -> Result<InstallPlan, InstallPlanError> {
         let dcc_key = normalized_dcc_key(&request.dcc_type);
-        let adapter = select_adapter(entries, &dcc_key)
+        let mut adapter = select_adapter(entries, &dcc_key)
             .cloned()
             .ok_or_else(|| InstallPlanError::UnsupportedDcc(request.dcc_type.clone()))?;
 
         policy::validate(&adapter)?;
 
         // The catalog pins one artifact. --version only checks that selection.
+        adapter.version = adapter
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|version| !version.is_empty())
+            .map(str::to_owned);
         if let Some(requested) = request.version.as_deref() {
             let catalog = adapter
                 .version
                 .as_deref()
-                .map(str::trim)
-                .filter(|version| !version.is_empty())
                 .ok_or(InstallPlanError::MissingCatalogVersion)?;
             if requested.trim() != catalog {
                 return Err(InstallPlanError::VersionMismatch {
