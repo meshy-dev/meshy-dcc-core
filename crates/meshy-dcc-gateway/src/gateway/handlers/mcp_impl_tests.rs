@@ -255,7 +255,10 @@ async fn lifecycle_valid_project_stays_in_live_replies_only() {
         if frame["attributes"]["direction"] == "outbound" {
             let result = &frame["attributes"]["body"]["data"]["result"];
             let text = result["content"][0]["text"].as_str().unwrap();
-            assert_eq!(serde_json::from_str::<Value>(text).unwrap(), result["structuredContent"]);
+            assert_eq!(
+                serde_json::from_str::<Value>(text).unwrap(),
+                result["structuredContent"]
+            );
             assert_eq!(result["structuredContent"]["request_id"], "visible-receipt");
             replies += 1;
         }
