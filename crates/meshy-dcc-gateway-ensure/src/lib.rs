@@ -786,12 +786,22 @@ pub fn read_pid_from_pidfile(pidfile: Option<&Path>) -> Option<u32> {
 
 /// Write a PID to a pidfile, creating parent directories as needed.
 pub fn write_pidfile(path: &Path, pid: u32) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating pidfile dir {}", parent.display()))?;
-    }
-    std::fs::write(path, format!("{pid}\n"))
-        .with_context(|| format!("writing pidfile {}", path.display()))
+    use std::io::Write;
+
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("creating pidfile directory {}", dir.display()))?;
+    // Use a sibling and std's rename, which can replace an open destination
+    // on Windows. Readers see the previous PID or the complete new one.
+    let publish = || -> std::io::Result<()> {
+        let mut tmp = tempfile::Builder::new().make_in(dir, |p| File::create_new(p))?;
+        writeln!(tmp, "{pid}")?;
+        std::fs::rename(tmp.into_temp_path(), path)
+    };
+    publish().with_context(|| format!("writing pidfile {}", path.display()))
 }
 
 /// Remove the pidfile if it exists.
@@ -1131,6 +1141,20 @@ mod tests {
         let path = tmp.path().join("test.pid");
         std::fs::write(&path, "12345\n").unwrap();
         assert_eq!(read_pid_from_pidfile(Some(&path)), Some(12345));
+    }
+
+    #[test]
+    fn replacing_a_pidfile_leaves_an_open_reader_on_the_old_value() {
+        use std::io::Read;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("gateway.pid");
+        write_pidfile(&path, 12345).unwrap();
+        let mut reader = File::open(&path).unwrap();
+        write_pidfile(&path, 987).unwrap();
+        assert_eq!(read_pid_from_pidfile(Some(&path)), Some(987));
+        let mut old = String::new();
+        reader.read_to_string(&mut old).unwrap();
+        assert_eq!(old, "12345\n");
     }
 
     #[test]

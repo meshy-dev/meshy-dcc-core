@@ -402,42 +402,35 @@ async fn restart_spawn_new(args: &GatewayArgs, flags: LaunchFlags) -> anyhow::Re
         .map_err(|e| anyhow::anyhow!("cannot resolve current executable: {e}"))?;
     let child_args = replacement_args(args, &flags);
 
-    // Re-read pidfile after child daemonizes (child writes its new PID).
-    let pidfile_path = args.pidfile.as_deref().unwrap(); // guaranteed Some by caller
-
     let mut cmd = Command::new(&exe);
+    // Detach once so the child handle identifies the actual replacement.
+    // A second respawn would leave us relying on the pidfile alone.
     cmd.args(&child_args)
+        .env(DAEMONIZED_ENV, "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     configure_detached_command(&mut cmd);
 
-    let _child = cmd
+    let child_pid = cmd
         .spawn()
-        .map_err(|e| anyhow::anyhow!("failed to spawn gateway child: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("failed to spawn gateway child: {e}"))?
+        .id();
 
     // ── 4. Wait for new gateway to become ready ────────────────────
     let timeout = Duration::from_secs(meshy_dcc_gateway_ensure::resolve_ensure_timeout_secs(0));
+    let deadline = tokio::time::Instant::now() + timeout;
     meshy_dcc_gateway_ensure::wait_gateway_ready(&args.host, args.port, timeout)
         .await
         .map_err(|e| anyhow::anyhow!("gateway did not become ready: {e}"))?;
 
-    // ── 5. Read new PID and print restart summary ───────────────────
-    let new_pid = meshy_dcc_gateway_ensure::read_pid_from_pidfile(Some(pidfile_path))
-        .ok_or_else(|| anyhow::anyhow!("could not read new PID from pidfile"))?;
-
-    // A gateway an app hosts, or one with another registry, can take the port
-    // while the old gateway is gone.
-    if gateway_row(args, new_pid).is_none()
-        && !meshy_dcc_gateway_ensure::listener_pids_on_port(args.port).contains(&new_pid)
-    {
-        anyhow::bail!(
-            "the gateway stopped, but another one that this command did not start now answers on \
-             port {}; run `meshy-dcc doctor` to see which program it is, quit that program and \
-             start the gateway again",
-            args.port
-        );
-    }
+    let new_pid = verify_replacement(
+        args,
+        child_pid,
+        deadline,
+        meshy_dcc_gateway_ensure::listener_pids_on_port,
+    )
+    .await?;
 
     let version = env!("CARGO_PKG_VERSION");
     let log_dir = registry_dir(args)?;
@@ -446,6 +439,54 @@ async fn restart_spawn_new(args: &GatewayArgs, flags: LaunchFlags) -> anyhow::Re
     eprintln!("Logs: {}", log_dir.display());
 
     Ok(())
+}
+
+/// Health only proves that *a* gateway answered. The replacement may still
+/// be publishing its PID or may have already lost the port and removed it.
+async fn verify_replacement(
+    args: &GatewayArgs,
+    expected_pid: u32,
+    deadline: tokio::time::Instant,
+    listeners: impl FnOnce(u16) -> Vec<u32>,
+) -> anyhow::Result<u32> {
+    use tokio::time::Instant;
+
+    let until = deadline.min(Instant::now() + Duration::from_millis(500));
+    let published = loop {
+        if meshy_dcc_gateway_ensure::read_pid_from_pidfile(args.pidfile.as_deref())
+            == Some(expected_pid)
+        {
+            break true;
+        }
+        let now = Instant::now();
+        if now >= until {
+            break false;
+        }
+        tokio::time::sleep_until(until.min(now + Duration::from_millis(25))).await;
+    };
+
+    // A challenger can have a live registry row without serving the port.
+    if published
+        && gateway_row(args, expected_pid).is_some_and(|entry| {
+            entry.port == args.port
+                && entry.metadata.get("gateway_role").map(String::as_str) == Some("active")
+        })
+    {
+        return Ok(expected_pid);
+    }
+    let owners = listeners(args.port);
+    let who = match owners.as_slice() {
+        [pid] if *pid == expected_pid => return Ok(expected_pid),
+        [pid] => format!(" (process {pid})"),
+        [] if !published => anyhow::bail!("could not read new PID from pidfile"),
+        _ => String::new(),
+    };
+    anyhow::bail!(
+        "the gateway stopped, but another one that this command did not start now answers on \
+         port {}{who}; run `meshy-dcc doctor` to see which program it is, quit that program and \
+         start the gateway again",
+        args.port
+    )
 }
 
 /// Push a `--flag` and its value.
@@ -697,7 +738,7 @@ fn daemonize_gateway(args: &GatewayArgs) -> anyhow::Result<Option<PidfileGuard>>
 
     // Write pidfile for the spawned child before the parent exits.
     if let Some(ref pidfile) = args.pidfile {
-        write_pidfile_value(pidfile, child.id())?;
+        meshy_dcc_gateway_ensure::write_pidfile(pidfile, child.id())?;
     }
     if args.daemon && args.pidfile.is_none() {
         tracing::info!(pid = child.id(), "gateway daemonized (detached child)");
@@ -767,18 +808,8 @@ fn write_gateway_pidfile(pidfile: &Option<PathBuf>) -> anyhow::Result<Option<Pid
     let Some(path) = pidfile.as_ref() else {
         return Ok(None);
     };
-    write_pidfile_value(path, std::process::id())?;
+    meshy_dcc_gateway_ensure::write_pidfile(path, std::process::id())?;
     Ok(Some(PidfileGuard { path: path.clone() }))
-}
-
-fn write_pidfile_value(path: &PathBuf, pid: u32) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| {
-            anyhow::anyhow!("creating pidfile directory {}: {err}", parent.display())
-        })?;
-    }
-    std::fs::write(path, format!("{pid}\n"))
-        .map_err(|err| anyhow::anyhow!("writing pidfile {}: {err}", path.display()))
 }
 
 fn default_gateway_name() -> String {
@@ -790,6 +821,8 @@ fn default_gateway_name() -> String {
 
 #[cfg(test)]
 mod tests {
+    mod restart;
+
     use super::*;
     use meshy_dcc_transport::discovery::file_registry::FileRegistry;
     use meshy_dcc_transport::discovery::types::{
