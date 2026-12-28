@@ -277,6 +277,20 @@ async fn replay(args: ReplayArgs) -> anyhow::Result<ReplaySummary> {
         .filter(|frame| frame.is_client_request())
         .cloned()
         .collect::<Vec<_>>();
+    // Validate the whole selection before replaying any earlier mutations.
+    if let Some(frame) = requests.iter().find(|frame| {
+        frame.body.pointer("/params/name").and_then(Value::as_str) == Some("lifecycle")
+            && frame
+                .body
+                .pointer("/params/arguments/project")
+                .and_then(Value::as_str)
+                == Some("[REDACTED_SENSITIVE_INPUT]")
+    }) {
+        bail!(
+            "cannot replay frame {} with a redacted project path. Select another session or submit a new request with an explicit test project.",
+            frame.ordinal
+        );
+    }
     let responses = response_index(&frames, args.session.as_deref());
     let client = Client::builder()
         .timeout(Duration::from_secs(args.timeout_secs))
@@ -626,6 +640,36 @@ mod tests {
                 "body": {"encoding": "json", "data": body, "size_bytes": 2, "redacted_paths": []}
             }),
         )
+    }
+
+    #[tokio::test]
+    async fn replay_refuses_redacted_projects_before_posting_any_frames() {
+        let mut file = NamedTempFile::new().unwrap();
+        for action in ["start", "configure_project"] {
+            let request = frame(
+                action,
+                "inbound",
+                "client_to_gateway",
+                action,
+                json!({"method": "tools/call", "params": {
+                    "name": "lifecycle",
+                    "arguments": {"action": action, "project": "[REDACTED_SENSITIVE_INPUT]"}
+                }}),
+            );
+            writeln!(file, "{}", serde_json::to_string(&request).unwrap()).unwrap();
+            let error = replay(ReplayArgs {
+                capture: file.path().into(),
+                target: "invalid-target".into(),
+                session: Some(action.into()),
+                format: CaptureFormat::Jsonl,
+                assert: ReplayAssert::Ignored,
+                rebind_instance_id: None,
+                timeout_secs: 1,
+            })
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains("redacted project"), "{error}");
+        }
     }
 
     #[test]

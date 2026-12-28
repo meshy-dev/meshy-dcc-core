@@ -213,7 +213,7 @@ impl BlockingState {
                 "summary": "Ask the user to save their work and restart the app to load its connector.",
                 "requires_consent": true,
                 "command": operation_id.map_or_else(
-                    || command(&["list"]),
+                    || local_observation(&["list"]),
                     |id| command(&["stop-instance", "--operation-id", id]),
                 ),
             }),
@@ -257,7 +257,7 @@ impl BlockingState {
                 "id": "select_exact_instance",
                 "summary": "Several live instances claim this project. Stop the extra instance or pass --instance-id to target one exactly.",
                 "requires_consent": true,
-                "command": command(&["list"]),
+                "command": local_observation(&["list"]),
             }),
             Self::LaunchPlanMissing => json!({
                 "id": "install_adapter",
@@ -275,7 +275,7 @@ impl BlockingState {
                 "id": "check_running_host",
                 "summary": "List instances and check the app. Wait for it to finish starting or closing before considering another launch.",
                 "requires_consent": false,
-                "command": command(&["list"]),
+                "command": local_observation(&["list"]),
             }),
             Self::Cancelled => json!({
                 "id": "operator_cancelled",
@@ -319,9 +319,24 @@ fn command(args: &[&str]) -> Vec<String> {
     command
 }
 
+/// Launch uses the local registry even when a profile, gateway requirement or
+/// REST transport is configured in the caller's environment.
+fn local_observation(args: &[&str]) -> Vec<String> {
+    let mut command = command(&[
+        "--gateway",
+        "local",
+        "--no-auto-gateway",
+        "--require-gateway=false",
+        "--transport",
+        "auto",
+    ]);
+    command.extend(args.iter().map(|arg| (*arg).to_string()));
+    command
+}
+
 /// After registration, wait for the same instance and the same readiness bits.
 pub(crate) fn wait_for_instance(dcc: &str, instance: &str, required: &[String]) -> Value {
-    let mut args = command(&["wait-ready", "--dcc-type", dcc, "--instance-id", instance]);
+    let mut args = local_observation(&["wait-ready", "--dcc-type", dcc, "--instance-id", instance]);
     if !required.is_empty() {
         args.extend(["--require".into(), required.join(",")]);
     }
@@ -404,7 +419,12 @@ pub fn check_project_dir(project: &Path) -> Result<PathBuf, ProjectPathError> {
     if !project.metadata()?.is_dir() {
         return Err(ProjectPathError::NotDirectory);
     }
-    Ok(project.canonicalize()?)
+    let canonical = project.canonicalize()?;
+    // stat on the folder only needs search permission on its parent. Lookup
+    // inside it as well, without requiring permission to list its contents.
+    #[cfg(unix)]
+    canonical.join(".").metadata()?;
+    Ok(canonical)
 }
 
 /// How start-instance was invoked, so a retry in `next_action.command`

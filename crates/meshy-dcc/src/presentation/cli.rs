@@ -137,6 +137,10 @@ pub struct Args {
         long,
         global = true,
         env = "MESHY_DCC_CLI_REQUIRE_GATEWAY",
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
         default_value = "false",
         value_parser = clap::builder::BoolishValueParser::new()
     )]
@@ -1850,6 +1854,11 @@ fn repeat_global_flags(value: &mut Value, flags: &[Vec<String>]) {
             return;
         };
         if args.first().and_then(Value::as_str) != Some("meshy-dcc") {
+            return;
+        }
+        // Local launch observations pin their own route. Inheriting a remote
+        // URL or a gateway requirement would inspect a different registry.
+        if args.windows(2).any(|pair| pair == ["--gateway", "local"]) {
             return;
         }
         let mut at = 1;

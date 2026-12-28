@@ -27,6 +27,11 @@ A launch or reuse that times out waiting for registration or readiness exits
 **3** (`UNAVAILABLE`). Both `category` and `reason` are `outcome_unknown`.
 `retryable` is false. Follow `next_action` on stdout to list instances or wait
 for the exact registered instance with the original readiness requirements.
+Run the suggested command on the launch machine. It reads that machine's
+registry even if a remote gateway profile is selected. Seeing a late registration
+in the list does not establish ownership. If Core cannot verify ownership for
+`stop-instance`, ask the user to save and close the app manually.
+
 When a previous launch is still pending, `converged_on_operation_id` identifies
 that launch. Check the app before starting it again. A timeout waiting for an
 app to close also suggests listing instances, without claiming a new launch.

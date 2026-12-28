@@ -117,6 +117,11 @@ did start or find the app: follow `result.next_action` and do not start again
 under a new `request_id`. Both match the CLI; see
 [Refused input and unknown outcomes](instance-lifecycle.md#refused-input-and-unknown-outcomes).
 
+Audit and traffic capture mask the submitted project path. If a selected
+session contains a redacted lifecycle project, `capture replay` stops before
+sending any requests. Select a different session or issue a new request with
+an explicit test project.
+
 `dcc_path` is a `configure_project` selector, never a `start` override. Project
 commands must declare that they consume it; otherwise Core refuses the selector
 before admission. A global adapter with no project commands can retain the

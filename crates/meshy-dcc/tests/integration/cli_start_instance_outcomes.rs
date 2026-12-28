@@ -20,13 +20,7 @@ impl Outcome {
     }
 }
 
-/// Start the fake host of `plan` for `project`. With `gateway`, the command
-/// may bring up a gateway, whose binary does not exist: trying to is reported.
-fn start(root: &Path, project: &Path, plan: &Path, gateway: bool) -> Outcome {
-    let base_url = format!(
-        "http://127.0.0.1:{}",
-        crate::support::unused_loopback_port()
-    );
+fn isolated_cli(root: &Path) -> std::process::Command {
     let mut command = crate::support::cli_command();
     command
         .env("HOME", root)
@@ -41,13 +35,28 @@ fn start(root: &Path, project: &Path, plan: &Path, gateway: bool) -> Outcome {
         .env("MESHY_DCC_TELEMETRY", "0")
         .env("MESHY_DCC_REGISTRY_DIR", root.join("registry"))
         .env_remove("MESHY_DCC_CLI_NO_AUTO_GATEWAY")
-        .args(["--output", "json", "--base-url", &base_url]);
+        .env(
+            "MESHY_DCC_GATEWAY_PORT",
+            crate::support::unused_loopback_port().to_string(),
+        );
+    command
+}
+
+/// Start the fake host of `plan` for `project`. With `gateway`, the command
+/// may bring up a gateway, whose binary does not exist: trying to is reported.
+fn start(root: &Path, project: &Path, plan: &Path, gateway: bool) -> Outcome {
+    let base_url = format!(
+        "http://127.0.0.1:{}",
+        crate::support::unused_loopback_port()
+    );
+    let mut command = isolated_cli(root);
+    command.args(["--output", "json", "--base-url", &base_url]);
     if gateway {
         command
             .arg("--auto-gateway-bin")
             .arg(root.join("no-such-gateway"));
     } else {
-        command.arg("--no-auto-gateway");
+        command.args(["--no-auto-gateway", "--require-gateway"]);
     }
     let output = command
         .args(["start-instance", "--dcc-type", "custom-host", "--project"])
@@ -165,7 +174,27 @@ fn a_launch_that_times_out_is_unknown_and_never_suggests_another_start() {
         let command = outcome.report["next_action"]["command"].to_string();
         assert!(command.contains("\"list\""), "{command}");
         assert!(!command.contains("start-instance"), "{command}");
+        assert!(!command.contains("--base-url"), "{command}");
+        assert!(command.contains("--no-auto-gateway"), "{command}");
     }
+    // Run the suggested command verbatim, with a conflicting profile and
+    // transport in the environment. Only the launch machine can observe it.
+    let args = first.report["next_action"]["command"].as_array().unwrap();
+    let output = isolated_cli(root.path())
+        .env("MESHY_DCC_GATEWAY_PROFILE", "other-machine")
+        .env("MESHY_DCC_CLI_REQUIRE_GATEWAY", "true")
+        .env("MESHY_DCC_CLI_TRANSPORT", "rest")
+        .args(args.iter().skip(1).map(|arg| arg.as_str().unwrap()))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let list: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(list["source"], "local_registry");
+    assert_eq!(list["registry_dir"], json!(root.path().join("registry")));
     assert!(first.error()["details"]["pid"].is_u64());
     assert_eq!(
         second.error()["details"]["converged_on_operation_id"],

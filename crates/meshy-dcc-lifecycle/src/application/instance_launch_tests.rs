@@ -369,6 +369,29 @@ async fn no_published_plan_fails_closed_with_launch_plan_missing() {
 }
 
 #[cfg(unix)]
+#[test]
+fn a_project_must_be_searchable_but_need_not_be_listable() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("private");
+    std::fs::create_dir(&project).unwrap();
+    let set_mode = |mode| {
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o111);
+    assert!(check_project_dir(&project).is_ok());
+    set_mode(0);
+    // Root can still enter this directory.
+    let denied = project.join("child").metadata().unwrap_err().kind()
+        == std::io::ErrorKind::PermissionDenied;
+    let result = check_project_dir(&project);
+    set_mode(0o700);
+    if denied {
+        assert_eq!(result, Err(ProjectPathError::Inaccessible));
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn a_project_symlink_loop_is_inaccessible_not_missing() {
     let dir = tempfile::tempdir().unwrap();
@@ -1441,6 +1464,12 @@ async fn reuse_with_wait_ready_probes_the_instance_before_claiming_ready() {
             "--non-interactive",
             "--output",
             "json",
+            "--gateway",
+            "local",
+            "--no-auto-gateway",
+            "--require-gateway=false",
+            "--transport",
+            "auto",
             "wait-ready",
             "--dcc-type",
             "unity",
