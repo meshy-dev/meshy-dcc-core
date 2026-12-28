@@ -3,6 +3,8 @@
 mod support;
 
 mod cli_auto_gateway;
+#[cfg(feature = "meshy-cloud")]
+mod cli_cloud_account;
 mod cli_curated_install_e2e;
 mod cli_doctor_e2e;
 mod cli_e2e;

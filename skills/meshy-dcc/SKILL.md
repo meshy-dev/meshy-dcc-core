@@ -33,10 +33,10 @@ Cinema 4D is not supported in this release.
 
 For any other host, tell the user it is not supported yet instead of improvising.
 
-Meshy generation runs through Meshy Hosted MCP (`https://mcp.meshy.ai/mcp`, or
-`https://mcp.meshy.cn/mcp` for `cn`). This Skill handles Meshy sign-in (`meshy-dcc auth`),
-browsing and importing Meshy assets (`meshy-dcc assets list`, `meshy-dcc import`), and
-importing local model files directly into a live DCC instance.
+A model can come from any Meshy surface: Meshy's hosted tools (`https://mcp.meshy.ai/mcp`,
+or `https://mcp.meshy.cn/mcp` for `cn`), the `meshy` CLI or the Meshy website. `meshy-dcc`
+does not generate models. It brings one into the running application by task ID when the
+signed-in account can see the task, and by file path otherwise ([Meshy models](#meshy-models)).
 
 ## Invocation
 
@@ -61,6 +61,13 @@ when it is not running (it says so on stderr). `start-instance`, `stop-instance`
   example a skill that is not loaded yet), `GENERAL_ERROR` (exit 1; also a tool that ran
   and reported `success: false`, whose result is still on stdout: its `message` says what
   to change).
+- Failed calls to Meshy's cloud (`auth`, `assets list`, `import --task-id`) also exit 1,
+  with these codes for what you can act on: `NOT_SIGNED_IN` (sign in with
+  `meshy-dcc auth login`), `ACCESS_DENIED` (Meshy refused this API key or account: read
+  the message), `TASK_NOT_FOUND` (see [Meshy models](#meshy-models)), `PLAN_OR_CREDITS`
+  (the plan, its download limit or the credits do not cover it: tell the user),
+  `RATE_LIMITED` (wait, then try again) and `MESHY_UNAVAILABLE` (Meshy cannot be reached
+  or has a problem).
 - Before using `next_action.command`, fill in any placeholder and check `requires_consent`.
 - If `meshy-dcc` is not on PATH, or the gateway cannot start, stop and tell the user.
 
@@ -251,11 +258,17 @@ on its next start, or at once with `meshy-dcc gateway restart`.
    ```sh
    meshy-dcc auth login              # browser PKCE flow (add --region cn for China)
    meshy-dcc auth login --device     # headless/SSH device-code flow
-   meshy-dcc auth status             # inspect region, expiry and source (never prints tokens)
+   meshy-dcc auth status             # stored sign-in: region, expiry, source (never prints tokens)
+   meshy-dcc auth status --verify    # also asks Meshy for the account's email and plan
    ```
 
-2. List assets on the user's Meshy account via Hosted MCP, or use a task ID returned by
-   Meshy Hosted MCP:
+   `auth status` only reads this computer. Use `--verify` when it matters which account it
+   is: `account` is the one imports by task ID use, and its `email` is `null` when Meshy
+   gives none. Add `--region cn` when `MESHY_API_KEY` is a meshy.cn key. It renews an expiring sign-in first. When Meshy cannot be asked,
+   `account_error` says why and the rest of the status still holds.
+
+2. List assets on the user's Meshy account, or use a task ID that Meshy's hosted tools or
+   the `meshy` CLI returned:
 
    ```sh
    meshy-dcc assets list --kind models --page 1 --page-size 20
@@ -267,7 +280,7 @@ on its next start, or at once with `meshy-dcc gateway restart`.
 3. Import into an explicit live DCC instance (`--instance-id` from `meshy-dcc list`):
 
    ```sh
-   # From a Meshy Hosted MCP task ID (fetches signed CDN URL with DCC consumer + no_zip=true):
+   # From the ID of a task the signed-in account can see:
    meshy-dcc import --instance-id ID --task-id TASK_ID --format glb --name "Hero"
 
    # From a signed Meshy CDN HTTPS URL (assets.meshy.ai / cdn.meshy.ai / assets.meshy.cn / cdn.meshy.cn):
@@ -276,6 +289,11 @@ on its next start, or at once with `meshy-dcc gateway restart`.
    # From a local model file already on disk (uses the host's meshy-import or interchange tool):
    meshy-dcc import --instance-id ID --path /absolute/model.glb
    ```
+
+   `TASK_NOT_FOUND` need not mean the model is gone. The task may belong to another
+   account (the message names the one used) or a workspace, or be visible only to the API
+   and the CLI, like models the CLI made with an API key. Then download the file with the
+   tool that made it, and import that with `--path`. Do not generate the model again.
 
    For a loose model, let the host read its authored materials. Add
    `--sibling-textures` only when the user wants nearby images used as texture

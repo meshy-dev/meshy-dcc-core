@@ -1,5 +1,7 @@
 pub(crate) mod auth_cmd;
 pub mod cli;
+#[cfg(feature = "meshy-cloud")]
+pub(crate) mod cloud_error;
 pub(crate) mod components_cmd;
 pub(crate) mod feedback_cmd;
 pub(crate) mod marketplace_cmd;

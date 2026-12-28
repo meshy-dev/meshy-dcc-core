@@ -31,7 +31,7 @@ pub use meshy_dcc_models::textures;
 pub mod token_store;
 
 pub use link::{LINK_TTL, LinkOutcome, LinkParams, LinkSession};
-pub use mcp::{DownloadModelResult, HostedMcpClient, TOOL_ERROR_CODE};
+pub use mcp::{DownloadModelResult, HostedMcpClient, MeshyAccount, TOOL_ERROR_CODE};
 pub use oauth::{
     AuthManager, CallbackParams, DevicePrompt, OAuthMetadata, PkceChallenge,
     validate_callback_query,
@@ -156,4 +156,17 @@ pub enum CloudError {
 
     #[error("credential serialization error: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+impl CloudError {
+    /// Whether Hosted MCP answered that the caller has no such task. Another
+    /// account's task, and one only the API can read, get the same answer.
+    #[must_use]
+    pub fn is_task_not_found(&self) -> bool {
+        matches!(
+            self,
+            Self::McpRpc { code, message }
+                if *code == TOOL_ERROR_CODE && message.starts_with("Task not found")
+        )
+    }
 }

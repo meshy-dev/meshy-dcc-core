@@ -13,7 +13,8 @@
   两条入口共用同一套实现。Core 通过 `crates/meshy-dcc-cloud` 自带第一方 OAuth 2.1 公共客户端
   （`client_id = "meshy-dcc"`，PKCE + Device Flow + 单飞刷新锁）、无状态 Hosted MCP 客户端
   （`mcp.meshy.ai` / `mcp.meshy.cn`）与白名单 Meshy CDN 资产传输；仍不复制 Meshy 业务 REST API、
-  计费或生成编排逻辑。
+  计费或生成编排逻辑。模型可以来自任一 Meshy 入口（Meshy 托管工具、`meshy` CLI、网站）；登录账号看得到该任务时，
+  `meshy-dcc import` 按任务 ID 导入正在运行的应用，否则按文件路径导入。
 - **全部 Meshy 命名**：
   - CLI：`meshy-dcc`（二进制、crate、安装脚本、release 资产、PyPI 包统一这一个名字）；其余 crate 为 `meshy-dcc-*`；
   - Python 包：`meshy_dcc_core`；

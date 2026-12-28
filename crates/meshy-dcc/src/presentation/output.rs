@@ -171,8 +171,9 @@ impl ErrorEnvelope {
 }
 
 /// Classify an error that ended a command: a known refusal, an HTTP status
-/// with the peer's own `reason` (a host refusing to stop, say), or an
-/// unreachable peer. Anything else is `GENERAL_ERROR`.
+/// with the peer's own `reason` (a host refusing to stop, say), an
+/// unreachable peer, or a failed call to Meshy's cloud. Anything else is
+/// `GENERAL_ERROR`.
 pub fn error_envelope(error: &anyhow::Error) -> ErrorEnvelope {
     use crate::application::client::ClientError;
     use crate::domain::refusal::{Refusal, RefusalKind};
@@ -197,6 +198,15 @@ pub fn error_envelope(error: &anyhow::Error) -> ErrorEnvelope {
         return ErrorEnvelope::new(code, message, exit_code)
             .with_retryable(refusal.kind == RefusalKind::Unavailable)
             .with_details(Value::Object(details));
+    }
+
+    #[cfg(feature = "meshy-cloud")]
+    if let Some(envelope) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<meshy_dcc_cloud::CloudError>())
+        .and_then(|cloud| super::cloud_error::cloud_error_envelope(cloud, &message))
+    {
+        return envelope;
     }
 
     let http = error.chain().find_map(|cause| {
