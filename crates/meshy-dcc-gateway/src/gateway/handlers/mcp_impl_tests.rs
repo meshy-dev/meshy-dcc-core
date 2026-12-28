@@ -268,7 +268,9 @@ async fn lifecycle_refused_project_path_names_the_input_and_admits_nothing() {
 #[cfg(unix)]
 #[tokio::test]
 async fn lifecycle_launch_timeout_is_unknown_and_only_suggests_observing() {
-    let gs = test_gateway_state();
+    let registry = tempfile::tempdir().unwrap();
+    let mut gs = test_gateway_state();
+    gs.registry = Arc::new(FileRegistry::new(registry.path()).unwrap());
     let project = tempfile::tempdir().unwrap();
     std::fs::create_dir(project.path().join(".meshy-dcc")).unwrap();
     std::fs::write(
@@ -313,6 +315,25 @@ async fn lifecycle_launch_timeout_is_unknown_and_only_suggests_observing() {
     assert_eq!(result["reason"], "outcome_unknown");
     assert_eq!(result["retryable"], false);
     assert_eq!(result["next_action"]["id"], "check_running_host");
+    // The gateway can have a private registry unrelated to the CLI default.
+    // Follow the suggested observation through the same MCP connection.
+    let action = &result["next_action"];
+    assert!(action.get("command").is_none(), "{action}");
+    assert_eq!(action["request"]["method"], "resources/read");
+    assert_eq!(action["request"]["params"]["uri"], "gateway://instances");
+    let read = request(
+        "resources/read",
+        json!("observe"),
+        Some(action["request"]["params"].clone()),
+    );
+    let response = dispatch_single_request(&gs, &read, "session", &HeaderMap::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        response["result"]["contents"][0]["uri"],
+        "gateway://instances",
+        "{response}"
+    );
 }
 
 #[tokio::test]
