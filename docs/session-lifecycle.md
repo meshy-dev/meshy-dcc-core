@@ -118,9 +118,12 @@ under a new `request_id`. For a timeout, send `result.next_action.request` over
 the same MCP connection. It reads `gateway://instances?include_stale=true`
 so booting registrations remain visible, adding an exact `instance_id` filter
 when the UUID is known. The gateway can have a different registry from the CLI.
-Check status and readiness before routing a call. The diagnostic list can
-also contain stale entries. If `capped` is true, page through the remaining
-rows with `offset` before concluding that registration is missing.
+If `capped` is true, page through the remaining rows with `offset`.
+
+The exact lookup requests verbose diagnostics. Check the instance status and
+the latest `diagnostics.readiness` probe for `process`, `dcc`, `skill_catalog`
+and `dispatcher`. Missing or stale probe results do not establish readiness.
+Booting and stale registrations remain unavailable for dispatch.
 See [Refused input and unknown outcomes](instance-lifecycle.md#refused-input-and-unknown-outcomes).
 
 Audit and traffic capture mask the submitted project path. If a selected

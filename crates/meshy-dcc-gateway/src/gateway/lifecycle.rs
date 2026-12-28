@@ -83,7 +83,7 @@ pub(super) fn gateway_start_observation(operation: &mut Value) {
             let Some(id) = result["instance_id"].as_str() else {
                 return;
             };
-            format!("{diagnostic}&instance_id={id}")
+            format!("{diagnostic}&instance_id={id}&verbose=true")
         }
         Some("check_running_host" | "select_exact_instance") => diagnostic,
         Some("restart_host") if result["owned"] == false => diagnostic,

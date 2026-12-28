@@ -321,6 +321,17 @@ async fn lifecycle_launch_timeout_is_unknown_and_only_suggests_observing() {
     let mut entry = ServiceEntry::new("fixture", "127.0.0.1", 18001);
     entry.status = ServiceStatus::Booting;
     let id = entry.instance_id.to_string();
+    gs.instance_diagnostics.record_readiness(
+        entry.instance_id,
+        meshy_dcc_skill_rest::ReadinessReport {
+            process: true,
+            dcc: true,
+            skill_catalog: false,
+            dispatcher: true,
+            host_execution_bridge: false,
+            main_thread_executor: false,
+        },
+    );
     gs.registry.register(entry).unwrap();
     let action = &result["next_action"];
     let list = read_launch_observation(&gs, action).await;
@@ -337,6 +348,9 @@ async fn lifecycle_launch_timeout_is_unknown_and_only_suggests_observing() {
     let observed = read_launch_observation(&gs, &known["result"]["next_action"]).await;
     assert_eq!(observed["total"], 1);
     assert_eq!(observed["instances"][0]["instance_id"], id);
+    let readiness = &observed["instances"][0]["diagnostics"]["readiness"];
+    assert_eq!(readiness["skill_catalog"], false);
+    assert_eq!(readiness["dispatcher"], true);
     assert!(gs.resolve_instance(&gs.registry, Some(&id), None).is_err());
 }
 
