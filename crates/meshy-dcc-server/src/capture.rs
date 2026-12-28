@@ -689,6 +689,21 @@ mod tests {
         assert!(!replay_outputs_equal(&request, &saved, inconsistent));
     }
 
+    #[test]
+    fn replay_matches_the_recorded_attribution_in_active_work() {
+        let request = json!({"method":"tools/call","params":{
+            "name":"lifecycle","arguments":{"action":"active_work"}
+        }});
+        let reply = |actor: &str| {
+            let work = json!([{"agent_context":{"actor_id":actor},"state":"running"}]);
+            json!({"result":{"structuredContent":work,
+                "content":[{"type":"text","text":work.to_string()}]}})
+        };
+        let saved = reply("[REDACTED_ATTRIBUTION]");
+        let live = reply("fixture-artist");
+        assert!(replay_outputs_equal(&request, &saved, live));
+    }
+
     #[tokio::test]
     async fn replay_refuses_redacted_projects_before_posting_any_frames() {
         let mut file = NamedTempFile::new().unwrap();
