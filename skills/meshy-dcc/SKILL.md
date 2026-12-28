@@ -195,6 +195,12 @@ that cannot tell whether work is unsaved, such as Blender, refuses with
 2. Ask the user whether the rest may be lost.
 3. Add `--discard-unsaved` only after they agree.
 
+If `start-instance` timed out before registration, keep the original operation ID.
+Check `meshy-dcc list` or query the original MCP operation. Never relaunch on a
+timeout. When `recovery.state` becomes `registered`, check readiness for that
+exact instance. Without a verified connector, even `--discard-unsaved` cannot
+close the app. Ask the user to save and quit in the app.
+
 If a host needs to close and you cannot stop it this way, ask the user to save and close
 it.
 

@@ -188,6 +188,14 @@ fn view(operation: &LifecycleOperation, registry: &Path) -> Value {
     if let Some(error) = &managed.error {
         output["error"] = json!(error);
     }
+    // Observed now, unlike the report in `result`: the host may have
+    // registered or exited since the start gave up on it.
+    if managed.action == "start"
+        && !matches!(state, "accepted" | "running")
+        && let Some(recovery) = instance_launch::launch_recovery(registry, operation)
+    {
+        output["recovery"] = recovery;
+    }
     output
 }
 
@@ -227,7 +235,9 @@ fn owned_stop_target(
     target_id: &str,
     owner: &str,
 ) -> anyhow::Result<LifecycleOperation> {
-    let target = instance_launch::resolve_owned_operation(registry, None, None, Some(target_id))?
+    // Check the caller before inspecting any process or reconciling a row.
+    let target = LifecycleStore::new(registry)
+        .load(target_id)?
         .context("launch operation not found")?;
     anyhow::ensure!(
         target.launched
@@ -238,28 +248,15 @@ fn owned_stop_target(
                 .is_some_and(|m| m.owner == owner && m.action == "start"),
         "this caller does not own the original launch; nothing was stopped"
     );
+    let target = instance_launch::resolve_owned_operation(registry, None, None, Some(target_id))?
+        .context("launch operation not found")?;
     let id = target
         .instance_id
         .as_deref()
         .context("launch has not registered an instance")?;
     let entry =
         super::local_instance::select_one_entry(registry, Some(&target.dcc_type), Some(id))?;
-    let project = target
-        .project
-        .canonicalize()
-        .context("launch project cannot be verified; nothing was stopped")?;
-    anyhow::ensure!(
-        entry.instance_id.to_string() == id
-            && target.pid.is_some()
-            && target.pid == entry.host_pid.or(entry.pid)
-            && instance_launch::entry_metadata(
-                &entry,
-                crate::domain::start_instance::OPERATION_METADATA_KEYS
-            ) == Some(target_id)
-            && instance_launch::entry_project(&entry).and_then(|p| p.canonicalize().ok())
-                == Some(project),
-        "live instance no longer matches the original launch PID, operation and project; nothing was stopped"
-    );
+    instance_launch::verify_stop_target(registry, &target, &entry, false)?;
     Ok(target)
 }
 

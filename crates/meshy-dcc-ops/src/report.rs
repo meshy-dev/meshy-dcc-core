@@ -640,11 +640,19 @@ mod tests {
     #[test]
     fn in_process_environment_redacts_paths_and_endpoints() {
         let dir = tempfile::tempdir().unwrap();
+        let launches = dir.path().join("start-instance");
+        std::fs::create_dir(&launches).unwrap();
+        std::fs::write(
+            launches.join("private-launch.json"),
+            json!({"project":"/private/SecretIsland", "recovery":{"operation_id":"private-launch"}}).to_string(),
+        ).unwrap();
         let env = collect_in_process_environment(&InProcessGatewayReportContext {
             registry_dir: dir.path().to_path_buf(),
             own_port: 19765,
             server_version: CLI_VERSION.into(),
         });
+        assert!(!env.to_string().contains("private-launch"));
+        assert!(!env.to_string().contains("SecretIsland"));
         assert_eq!(env["status"], "ok");
         assert_eq!(env["profile"]["mode"], "local");
         assert_eq!(env["local"]["registry_dir"], "[path-redacted]");

@@ -533,3 +533,117 @@ async fn safe_stop_reconciles_one_callback_and_refuses_changed_launch_identity()
     assert_eq!(count.load(Ordering::SeqCst), 1);
     server.abort();
 }
+
+/// A start whose host never registers ends as `failed` while the host still
+/// runs. Its caller reads the live state from the same operation; closing the
+/// host stays an operator decision outside MCP.
+#[tokio::test]
+async fn a_failed_start_reports_how_to_recover_its_running_host() {
+    let temp = tempfile::tempdir().unwrap();
+    let registry = temp.path().join("registry");
+    let project = temp.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let plans = registry.join(crate::domain::start_instance::LAUNCH_PLAN_DIR_NAME);
+    std::fs::create_dir_all(&plans).unwrap();
+    let plan = json!({
+        "schema_version": 1,
+        "dcc_type": "fixture",
+        "executable": std::env::current_exe().unwrap(),
+        "argv": [
+            "{executable}",
+            "--exact",
+            "application::instance_launch::recovery::tests::fake_host_that_never_registers",
+        ],
+    });
+    std::fs::write(plans.join("fixture.json"), plan.to_string()).unwrap();
+
+    let start = request("start", &project, "launch");
+    submit(&registry, start.clone(), caller("owner")).unwrap();
+    // The operation deadline can report an unknown outcome just before the
+    // start itself ends.
+    let failed = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let value = query_operation(&registry, &start, &caller("owner")).unwrap();
+            if value["state"] == "failed" {
+                break value;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let id = failed["operation_id"].as_str().unwrap().to_owned();
+
+    let mut stop = request("stop", &project, "close");
+    stop.operation_id = Some(id.clone());
+    let refused = submit(&registry, stop.clone(), caller("owner"))
+        .unwrap_err()
+        .to_string();
+    stop.request_id = Some("close-discarding".into());
+    stop.discard_unsaved = true;
+    let consent = submit(&registry, stop, caller("owner")).is_err();
+    let foreign = query_operation(&registry, &start, &caller("someone-else")).is_err();
+    let still_waiting = query_operation(&registry, &start, &caller("owner")).unwrap();
+    assert_eq!(failed["recovery"]["can_close"], false);
+    assert!(!failed["recovery"].to_string().contains("discard"));
+    let rows = FileRegistry::new(&registry).unwrap();
+    let mut late = ServiceEntry::new("fixture", "127.0.0.1", 18080);
+    late.host_pid = failed["recovery"]["pid"].as_u64().map(|pid| pid as u32);
+    late.metadata
+        .insert("meshy_dcc_operation_id".into(), id.clone());
+    late.metadata
+        .insert("meshy_dcc_project".into(), project.display().to_string());
+    rows.register(late.clone()).unwrap();
+    let live = query_operation(&registry, &start, &caller("owner")).unwrap();
+    assert_eq!(live["recovery"]["state"], "registered");
+    assert_eq!(
+        live["recovery"]["instance_id"],
+        late.instance_id.to_string()
+    );
+    assert_eq!(live["result"], failed["result"]);
+
+    // Reuse can bind the instance even if the original controller exited
+    // before saving a result. The owner still needs a live observation.
+    let store = LifecycleStore::new(&registry);
+    let original = store.load(&id).unwrap().unwrap();
+    let mut interrupted = original.clone();
+    interrupted.blocking_state = None;
+    let managed = interrupted.management.as_mut().unwrap();
+    managed.state = "running".into();
+    managed.controller_pid = i32::MAX as u32;
+    managed.result = None;
+    store.save(&interrupted).unwrap();
+    instance_launch::claim_late_registration(&store, &id, &late).unwrap();
+    let recovered = query_operation(&registry, &start, &caller("owner")).unwrap();
+    assert_eq!(recovered["state"], "outcome_unknown");
+    assert!(recovered.get("result").is_none());
+    assert_eq!(recovered["recovery"], live["recovery"]);
+
+    store.save(&original).unwrap();
+    std::fs::write(project.join("finish"), b"").unwrap();
+    let after = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let value = query_operation(&registry, &start, &caller("owner")).unwrap();
+            if value["recovery"]["state"] == "exited" {
+                break value;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        failed["recovery"]["state"], "awaiting_registration",
+        "{failed}"
+    );
+    assert_eq!(failed["recovery"]["operation_id"], id);
+    assert!(refused.contains("Nothing was stopped"), "{refused}");
+    assert!(consent, "MCP must not accept consent to lose work");
+    assert!(foreign, "another caller must not see this launch");
+    assert_eq!(still_waiting["recovery"]["state"], "awaiting_registration");
+    assert_eq!(
+        after["result"]["recovery"]["state"],
+        "awaiting_registration"
+    );
+    assert_eq!(after["recovery"]["state"], "exited", "{after}");
+}

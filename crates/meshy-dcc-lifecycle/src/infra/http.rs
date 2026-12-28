@@ -33,6 +33,23 @@ impl Default for HttpGateway {
 }
 
 impl HttpGateway {
+    /// A local launch can authorize a stop only on this machine. A redirect
+    /// must not transfer the request to another connector.
+    pub(crate) fn for_local_stop(stop_url: &str) -> anyhow::Result<Self> {
+        let url = reqwest::Url::parse(stop_url)?;
+        anyhow::ensure!(
+            matches!(url.scheme(), "http" | "https")
+                && matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")),
+            "an owned stop requires a loopback connector"
+        );
+        Ok(Self {
+            client: meshy_dcc_gateway_ensure::local_client_builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(30))
+                .build()?,
+        })
+    }
+
     #[must_use]
     pub fn with_timeout(timeout: Duration) -> Self {
         Self {

@@ -668,6 +668,7 @@ async fn second_identical_request_converges_on_the_same_instance() {
     assert_eq!(second["reused"], true);
     assert_eq!(second["launched"], false);
     assert_eq!(second["converged_on_operation_id"], first["operation_id"]);
+    assert_eq!(second["owned"], false);
 }
 
 #[tokio::test]
@@ -763,11 +764,12 @@ async fn retry_waits_for_a_pending_launch_to_register_and_reuses_it() {
     assert_eq!(value["launched"], false);
     assert_eq!(value["reused"], true);
     assert_eq!(value["instance_id"], entry.instance_id.to_string());
-    assert_eq!(value["converged_on_operation_id"], "pending-op");
+    assert_eq!(value["owned"], false);
+    assert!(value["converged_on_operation_id"].is_null());
 }
 
 #[tokio::test]
-async fn late_registration_claims_the_original_operation_for_stop() {
+async fn a_launch_marker_without_process_evidence_cannot_authorize_stop() {
     let dir = tempfile::tempdir().unwrap();
     let (executable, flag) = noop_executable();
     let project = project_with_plan(dir.path(), "ProjectA", &argv_for(&executable, flag));
@@ -794,25 +796,17 @@ async fn late_registration_claims_the_original_operation_for_stop() {
     assert_eq!(value["reused"], true);
     assert_eq!(value["launched"], false);
     assert_eq!(value["instance_id"], entry_id);
-    assert_eq!(value["converged_on_operation_id"], "pending-op");
-
-    let claimed = store.load("pending-op").unwrap().unwrap();
-    assert_eq!(claimed.instance_id.as_deref(), Some(entry_id.as_str()));
-    assert!(claimed.launched && claimed.owned);
-    let entry_id_prefix = entry_id[..8].to_string();
-    assert_eq!(
-        resolve_owned_operation(
-            &registry,
-            Some("unity"),
-            Some(&entry_id_prefix),
-            Some("pending-op"),
-        )
-        .unwrap()
-        .unwrap()
-        .instance_id
-        .as_deref(),
-        Some(entry_id.as_str())
+    assert_eq!(value["owned"], false);
+    assert!(value["converged_on_operation_id"].is_null());
+    assert!(
+        store
+            .load("pending-op")
+            .unwrap()
+            .unwrap()
+            .instance_id
+            .is_none()
     );
+    assert!(resolve_owned_operation(&registry, None, None, Some("pending-op")).is_err());
 }
 
 #[tokio::test]
@@ -858,7 +852,7 @@ async fn unrelated_project_binding_does_not_claim_pending_owner() {
 }
 
 #[tokio::test]
-async fn matching_project_binding_still_converges_on_pending_owner() {
+async fn project_and_pid_without_a_launch_marker_do_not_grant_ownership() {
     let dir = tempfile::tempdir().unwrap();
     let (executable, flag) = noop_executable();
     let project = project_with_plan(dir.path(), "ProjectA", &argv_for(&executable, flag));
@@ -866,8 +860,7 @@ async fn matching_project_binding_still_converges_on_pending_owner() {
     let store = LifecycleStore::new(&registry);
     pending_launch(&store, &project, &executable);
 
-    // A project-only binding that matches the pending owner by PID must still
-    // converge on that owner; this is the counterpart to the unrelated-row case.
+    // Reuse is possible by project, but a reused PID must never authorize stop.
     let entry = register_with_process(
         &registry,
         "unity",
@@ -883,16 +876,15 @@ async fn matching_project_binding_still_converges_on_pending_owner() {
     assert_eq!(value["ok"], true, "{value}");
     assert_eq!(value["reused"], true);
     assert_eq!(value["instance_id"], entry_id);
-    assert_eq!(value["converged_on_operation_id"], "pending-op");
-    assert_eq!(
+    assert_eq!(value["owned"], false);
+    assert!(value["converged_on_operation_id"].is_null());
+    assert!(
         store
             .load("pending-op")
             .unwrap()
             .unwrap()
             .instance_id
-            .as_deref(),
-        Some(entry_id.as_str()),
-        "a matching row must still be claimed for the guarded stop path"
+            .is_none()
     );
 }
 
@@ -1788,6 +1780,8 @@ fn owned_operation_follows_a_reregistered_instance() {
         std::path::Path::new("/opt/unity/Editor/Unity"),
         None,
     );
+    std::fs::create_dir_all(&operation.project).unwrap();
+    operation.record_pid(Some(std::process::id()));
     operation.launched = true;
     operation.owned = true;
     operation.instance_id = Some("11111111-2222-3333-4444-555555555555".to_string());
@@ -1798,11 +1792,31 @@ fn owned_operation_follows_a_reregistered_instance() {
         18081,
         &[("meshy_dcc_operation_id", "op-2")],
     );
+    let incomplete = register(
+        &registry,
+        "unity",
+        18082,
+        &[("meshy_dcc_operation_id", "op-owned")],
+    );
+    let _ = resolve_owned_operation(&registry, Some("unity"), None, Some("op-owned"));
+    assert_eq!(
+        store.load("op-owned").unwrap().unwrap().instance_id,
+        operation.instance_id
+    );
+    registry_handle(&registry)
+        .deregister(&incomplete.key())
+        .unwrap();
     let current = register(
         &registry,
         "unity",
         18080,
-        &[("meshy_dcc_operation_id", "op-owned")],
+        &[
+            ("meshy_dcc_operation_id", "op-owned"),
+            (
+                "meshy_dcc_project",
+                &operation.project.display().to_string(),
+            ),
+        ],
     );
 
     let resolved = resolve_owned_operation(&registry, Some("unity"), None, Some("op-owned"))

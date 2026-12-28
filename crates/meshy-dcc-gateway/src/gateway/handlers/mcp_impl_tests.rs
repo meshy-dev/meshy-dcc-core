@@ -436,6 +436,10 @@ async fn lifecycle_launch_timeout_is_unknown_and_only_suggests_observing() {
     };
     let result = &operation["result"];
     assert_eq!(result["launched"], true, "{operation}");
+    for recovery in [&operation["recovery"], &result["recovery"]] {
+        assert_eq!(recovery["operation_id"], operation["operation_id"]);
+        assert_eq!(recovery["can_close"], false);
+    }
     assert!(operation.to_string().contains("private-timeout-"));
     assert!(!format!("{:?}", sink.0.lock().unwrap()).contains("private-timeout-"));
     let traffic = std::fs::read_to_string(registry.path().join("traffic.jsonl")).unwrap();

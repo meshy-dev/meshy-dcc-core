@@ -69,3 +69,50 @@ Core revalidates ownership and invokes the adapter's advertised stop hook.
 An accepted stop is not proof of process exit: read the inventory again.
 Unsaved work may cause the adapter to refuse; save it in the host before
 retrying. `--discard-unsaved` requires authorization to lose unsaved changes.
+
+## A host that never registered
+
+If a project launch times out before registration, keep the original operation
+ID. The app may still be running. Follow the read-only `next_action` to check
+inventory. Do not repeat the launch. The timeout report and any later start
+that waits on the same launch include a snapshot like this one.
+
+```json
+{"schema_version":1,"operation_id":"<original-operation-uuid>",
+ "state":"awaiting_registration","reason":null,"pid":4242,"instance_id":null,
+ "can_close":false,"unsaved_work":"unknown","message":"..."}
+```
+
+MCP `lifecycle` with `operation` or `wait` refreshes the original launch's
+top-level `recovery`. Its saved `result.recovery` describes the timeout.
+
+| State | What to do |
+| --- | --- |
+| `awaiting_registration` | Check `meshy-dcc list` again. If `reason` is `host_restart_required`, save your work and restart the app yourself. |
+| `registered` | Check readiness for the exact `instance_id`. A verified connector can now handle a safe-stop request. |
+| `exited` | The recorded process is gone or its PID has been reused. Check for any open app before considering another launch. |
+| `ownership_unverified` | Evidence is missing, conflicting or ambiguous. Ask the user to inspect the app and save and close it themselves. |
+
+A late match requires one live row with the same DCC type, original operation
+ID and canonical project directory. Core checks the launched PID, process
+start time, executable and launch marker. If Core started a sidecar and its row
+names a separate host, that host must be a live direct child that inherited
+the launch marker. Watching an existing app grants no ownership.
+
+An ambiguous match reports `ambiguous_instance`. Reading inventory or status
+never claims a row or sends a stop. If the controller exited before it could
+record a timeout, a verified registration can still be recovered once the
+project lock is free. For a reused instance, keep the original launch ID in
+`converged_on_operation_id` for any authorized stop.
+
+Core never signals the process. Without a verified connector, even
+`stop-instance --operation-id <id> --discard-unsaved` refuses. After a match,
+the original ID can request the connector's normal safe stop. The connector
+may refuse, including when it cannot detect unsaved work. There is no portable
+way to request a save dialog. To keep work, save and quit in the app itself.
+
+The existing local registry stores `start-instance/<operation-id>.json` and
+a project index. Records include project and executable paths, persist across
+restarts and have no automatic expiry. The recovery view adds no paths or
+environment values. The records are excluded from telemetry and bug reports.
+A projectless start has no project launch receipt or recovery view.

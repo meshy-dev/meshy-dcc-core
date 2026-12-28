@@ -57,6 +57,11 @@ one version line.
 - Running an older CLI leaves an agent Skill updated by this release alone.
 - The overview says the gateway keeps running when its idle timer is off.
 
+- If a project launch times out before its connector registers, `start-instance`
+  and MCP `lifecycle` report how to check the app without launching it again.
+  After a verified late registration, `list` shows the original operation ID
+  and `stop-instance --operation-id` can request a safe stop through the connector.
+  An unregistered app stays open even with `--discard-unsaved`.
 - `meshy-dcc start-instance` and the MCP `lifecycle` tool say what is wrong with
   a refused project path. `category` is `invalid_input`, and `reason` tells a
   missing path (`project_not_found`) from a file given in place of a folder
