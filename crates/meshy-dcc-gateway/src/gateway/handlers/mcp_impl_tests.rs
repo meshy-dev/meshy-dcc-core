@@ -196,11 +196,10 @@ async fn lifecycle_mcp_admission_reconciles_across_connections_with_typed_origin
     );
 }
 
-#[tokio::test]
-async fn lifecycle_refused_project_path_names_the_input_and_admits_nothing() {
+fn recording_gateway(root: &std::path::Path) -> (GatewayState, Arc<CaptureSink>) {
     let mut gs = test_gateway_state();
-    let root = tempfile::tempdir().unwrap();
-    let capture = root.path().join("traffic.jsonl");
+    gs.registry = Arc::new(FileRegistry::new(root).unwrap());
+    let capture = root.join("traffic.jsonl");
     gs.traffic_capture =
         Arc::new(crate::gateway::traffic::TrafficCapture::with_jsonl_sink(&capture).unwrap());
     let sink = Arc::new(CaptureSink::default());
@@ -212,6 +211,60 @@ async fn lifecycle_refused_project_path_names_the_input_and_admits_nothing() {
             .with_before(audit.clone())
             .with_after(audit),
     );
+    (gs, sink)
+}
+
+#[tokio::test]
+async fn lifecycle_valid_project_stays_in_live_replies_only() {
+    let root = tempfile::tempdir().unwrap();
+    let (gs, sink) = recording_gateway(root.path());
+    let project = root.path().join("private-launch-project");
+    std::fs::create_dir(&project).unwrap();
+    let project = project.canonicalize().unwrap();
+    for action in ["start", "wait", "operation"] {
+        let mut args = json!({"action":action, "request_id":"visible-receipt"});
+        if action == "start" {
+            args["project"] = json!(project);
+            // No launch plan. The accepted start finishes with a diagnostic.
+            args["dcc_type"] = json!("fixture");
+        }
+        let req = request(
+            "tools/call",
+            json!(action),
+            Some(json!({"name":"lifecycle","arguments":args})),
+        );
+        let response = dispatch_single_request(&gs, &req, "session", &HeaderMap::new())
+            .await
+            .unwrap();
+        let live = &response["result"]["structuredContent"];
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), *live);
+        assert_eq!(live["project"], json!(project), "{response}");
+        if action == "operation" {
+            assert_eq!(live["state"], "failed", "{live}");
+            assert_eq!(live["result"]["project"], json!(project));
+        }
+    }
+    let entries = sink.0.lock().unwrap();
+    assert_eq!(entries.len(), 3);
+    let trace = format!("{entries:?}");
+    let frames = std::fs::read_to_string(root.path().join("traffic.jsonl")).unwrap();
+    assert_eq!(frames.matches("gateway_to_client").count(), 3);
+    for saved in [&trace, &frames] {
+        assert!(saved.contains("visible-receipt"));
+        assert!(saved.contains("failed"));
+    }
+    assert_eq!(
+        (trace.contains("private-launch-project"), frames.contains("private-launch-project")),
+        (false, false)
+    );
+}
+
+#[tokio::test]
+async fn lifecycle_refused_project_path_names_the_input_and_admits_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let (gs, sink) = recording_gateway(root.path());
+    let capture = root.path().join("traffic.jsonl");
     let file = root.path().join("private-scene.blend");
     std::fs::write(&file, b"scene").unwrap();
     for (project, reason) in [
