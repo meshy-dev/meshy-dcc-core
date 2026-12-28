@@ -175,11 +175,11 @@ describe('imports', () => {
     try {
       const start = Date.now();
       // Close to every limit of the gateway: 170 s starting the app, 290 s
-      // downloading with retries, 110 s importing.
+      // downloading with retries, 590 s importing.
       vi.stubGlobal('fetch', async () => {
         const elapsed = Date.now() - start;
         const body =
-          elapsed < 570_000
+          elapsed < 1_050_000
             ? {
               job_id: 'job-1', request_id: 'req-1', status: 'running',
               stage: elapsed < 170_000 ? 'launching_host' : elapsed < 460_000 ? 'downloading' : 'importing',
@@ -196,7 +196,7 @@ describe('imports', () => {
           settled = err;
         },
       );
-      await vi.advanceTimersByTimeAsync(569_000);
+      await vi.advanceTimersByTimeAsync(1_049_000);
       expect(settled).toBeUndefined();
       await vi.advanceTimersByTimeAsync(5_000);
       expect(settled).toMatchObject({ status: 'ok' });
@@ -222,7 +222,7 @@ describe('imports', () => {
           settled = err;
         },
       );
-      await vi.advanceTimersByTimeAsync(629_000);
+      await vi.advanceTimersByTimeAsync(1_109_000);
       expect(settled).toBeUndefined();
       await vi.advanceTimersByTimeAsync(10_000);
       expect(settled).toBeInstanceOf(Error);

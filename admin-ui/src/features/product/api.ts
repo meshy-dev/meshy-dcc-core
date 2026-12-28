@@ -760,11 +760,11 @@ const WAIT_MARGIN_MS = 30_000;
  * and the job waiting for a Meshy account: the gateway's limits for the
  * rest of the job (starting the app and waiting for it to connect, 90 s
  * each; redeeming and downloading with retries, 5 min in all; the import
- * call, 2 min), and a little more. The gateway ends every job by then, so
+ * call, up to 10 min), and a little more. The gateway ends every job by then, so
  * the page never gives up on a job that still runs and lets the user send
  * it again. The gateway's `import` module has these limits as
  * `JOB_LIMIT_WITHOUT_PREPARING`. */
-const JOB_WAIT_MS = (90 + 90 + 300 + 120) * 1000 + WAIT_MARGIN_MS;
+const JOB_WAIT_MS = (90 + 90 + 300 + 600) * 1000 + WAIT_MARGIN_MS;
 
 /** The stages the gateway limits on their own, how long waiting for a job
  * stops in each (the gateway's ten minutes of each, `PREPARE_LIMIT` and

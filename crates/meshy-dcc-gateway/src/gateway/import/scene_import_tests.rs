@@ -74,6 +74,7 @@ type Respond = Arc<dyn Fn(&str, &Value) -> Value + Send + Sync>;
 /// A connector's MCP endpoint that records every `tools/call`.
 struct Adapter {
     port: u16,
+    import_timeout_ms: Arc<Mutex<Option<u64>>>,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
     _stop: tokio::sync::oneshot::Sender<()>,
 }
@@ -105,6 +106,9 @@ impl Adapter {
 /// [`rest_answer`] a respond function returns.
 async fn adapter(respond: Respond, delay: Option<Duration>) -> Adapter {
     let calls = Arc::new(Mutex::new(Vec::new()));
+    let import_timeout_ms = Arc::new(Mutex::new(None));
+    let rest_timeout = import_timeout_ms.clone();
+    let mcp_timeout = import_timeout_ms.clone();
     let seen = calls.clone();
     let rest_seen = calls.clone();
     let rest_respond = respond.clone();
@@ -123,6 +127,8 @@ async fn adapter(respond: Respond, delay: Option<Duration>) -> Adapter {
                 "/v1/call",
                 post(
                     move |headers: axum::http::HeaderMap, axum::Json(call): axum::Json<Value>| {
+                        *rest_timeout.lock() =
+                            meshy_dcc_jsonrpc::timeout_ms_from_meta(call.get("meta"));
                         let seen = rest_seen.clone();
                         let respond = rest_respond.clone();
                         async move {
@@ -168,6 +174,8 @@ async fn adapter(respond: Respond, delay: Option<Duration>) -> Adapter {
             .route(
                 "/mcp",
                 post(move |axum::Json(rpc): axum::Json<Value>| {
+                    *mcp_timeout.lock() =
+                        meshy_dcc_jsonrpc::timeout_ms_from_meta(rpc.pointer("/params/_meta"));
                     let seen = seen.clone();
                     let respond = respond.clone();
                     async move {
@@ -198,6 +206,7 @@ async fn adapter(respond: Respond, delay: Option<Duration>) -> Adapter {
     .await;
     Adapter {
         port,
+        import_timeout_ms,
         calls,
         _stop: stop,
     }
@@ -1495,6 +1504,81 @@ async fn a_reported_failure_is_import_failed_with_the_error_message() {
     );
     assert!(job.get("details").is_none(), "{job}");
     assert!(staged_dirs(&root).is_empty());
+}
+
+/// Both the indexed REST path and the MCP fallback must outlast the
+/// gateway's usual two minutes. Advance time only after dispatch.
+#[tokio::test]
+async fn a_multi_animation_import_can_take_more_than_two_minutes() {
+    for indexed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let mut gs = gateway_state(dir.path());
+        gs.backend_timeout = Duration::from_secs(120);
+        let cdn = cdn().await;
+        let adapter = adapter(
+            Arc::new(|_, _| mcp_text(&imported(&["Hero"]), false)),
+            Some(Duration::from_secs(125)),
+        )
+        .await;
+        let id = register(
+            &gs,
+            "blender",
+            adapter.port,
+            Some(declaration("blender", &["glb"], true, false)),
+            OLD,
+        );
+        if indexed {
+            index_import_tool(&gs, "blender", &id);
+        }
+        let redeemer = MockRedeemer::signed_in();
+        redeemer.answer(
+            &ticket(1),
+            MockAnswer::Skinned {
+                url: cdn.url("/hero.glb"),
+                format: "glb".into(),
+                animations: vec!["Walk".into(), "Run".into()],
+            },
+        );
+        let app = routes(&service_for(&gs, &cdn, staging.path()).with_ticket_redeemer(redeemer));
+        let (status, accepted) =
+            post_import(&app, json!({"dcc_type": "blender", "ticket": ticket(1)})).await;
+        assert_eq!(status, 202, "{accepted}");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while adapter.import_calls().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let forwarded = adapter.import_timeout_ms.lock().expect("host deadline");
+        assert!(
+            (125_000..=134_500).contains(&forwarded),
+            "indexed={indexed}: {forwarded}"
+        );
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(122)).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::time::resume();
+        let job = settle(&app, accepted["job_id"].as_str().unwrap()).await;
+        assert_eq!(job["status"], "ok", "indexed={indexed}: {job}");
+        assert_eq!(adapter.import_calls().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn an_unindexed_import_without_time_to_dispatch_never_reaches_the_host() {
+    let (job, adapter, _) = import_with(
+        Arc::new(|_, _| mcp_text(&imported(&["Late"]), false)),
+        None,
+        Some(Duration::from_millis(400)),
+        "/hero.glb",
+        "glb",
+    )
+    .await;
+    assert_eq!(job["code"], "instance_offline", "{job}");
+    assert!(adapter.import_calls().is_empty());
 }
 
 /// A call that reached the connector and then timed out may have imported:
