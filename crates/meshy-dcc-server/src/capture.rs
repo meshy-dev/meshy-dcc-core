@@ -577,6 +577,14 @@ fn is_lifecycle_call(request: &Value) -> bool {
             .is_some_and(is_lifecycle_tool)
 }
 
+// A changed text reply must not disappear behind the structured copy.
+fn matching_lifecycle_content(response: &Value) -> Option<&Value> {
+    let data = response.pointer("/result/structuredContent")?;
+    let text = response.pointer("/result/content/0/text")?.as_str()?;
+    let serialized = data.to_string();
+    (text == serialized).then_some(data)
+}
+
 fn replay_outputs_equal(request: &Value, expected: &Value, mut actual: Value) -> bool {
     // Preserve exact comparisons for older, unmasked recordings.
     if actual == *expected {
@@ -585,14 +593,9 @@ fn replay_outputs_equal(request: &Value, expected: &Value, mut actual: Value) ->
     if !is_lifecycle_call(request) {
         return false;
     }
-    let Some(live) = actual.pointer("/result/structuredContent") else {
+    let Some(live) = matching_lifecycle_content(&actual) else {
         return false;
     };
-    // A changed text reply must not disappear behind the structured copy.
-    let live_text = live.to_string();
-    if actual["result"]["content"][0]["text"] != live_text {
-        return false;
-    }
     let saved = recorded_lifecycle_reply(&request["params"]["arguments"], live);
     actual["result"]["content"][0]["text"] = Value::String(saved.to_string());
     actual["result"]["structuredContent"] = saved;
@@ -602,12 +605,13 @@ fn replay_outputs_equal(request: &Value, expected: &Value, mut actual: Value) ->
 
     // Older captures masked paths inside argv but retained the array. Upgrade
     // only those fields, and only when the recorded text agrees with the data.
-    let recorded = &expected["result"]["structuredContent"];
+    let Some(recorded) = matching_lifecycle_content(expected) else {
+        return false;
+    };
     let legacy_args = ["/result/argv", "/result/diagnostics/launch_plan/argv"];
     if !legacy_args
         .iter()
         .any(|key| recorded.pointer(key).is_some_and(Value::is_array))
-        || expected["result"]["content"][0]["text"] != recorded.to_string()
     {
         return false;
     }
