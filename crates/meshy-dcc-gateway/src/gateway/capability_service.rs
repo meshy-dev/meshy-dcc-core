@@ -791,11 +791,22 @@ pub async fn call_service(
         .map(|context| context.request_id.clone())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-    let (timeout, host_ms) = call_budget(
-        gs.backend_timeout,
-        meshy_dcc_jsonrpc::timeout_ms_from_meta(meta.as_ref()),
-        started.elapsed(),
-    );
+    let caller_ms = meshy_dcc_jsonrpc::timeout_ms_from_meta(meta.as_ref());
+    // The import service and local-file CLI both request longer calls.
+    // Only the exact instance's declared import tool gets this allowance.
+    let backend_timeout = if caller_ms
+        .is_some_and(|ms| ms > super::config::DEFAULT_BACKEND_TIMEOUT_MS)
+        && meshy_dcc_models::import_params::parse_scene_import(
+            meshy_dcc_models::import_params::scene_import_value(entry.extras.get("capabilities")),
+        )
+        .is_ok_and(|declared| {
+            declared.tool == record.backend_tool || declared.tool == record.callable_id
+        }) {
+        import_backend_timeout(gs.backend_timeout)
+    } else {
+        gs.backend_timeout
+    };
+    let (timeout, host_ms) = call_budget(backend_timeout, caller_ms, started.elapsed());
     if host_ms == 0 {
         let mut error = ServiceError::new(
             "not-applied",
@@ -1664,11 +1675,20 @@ fn inject_call_instance_meta(result: &mut Value, entry: &ServiceEntry) {
     dcc_obj.insert("display_id".to_string(), json!(entry.display_id()));
 }
 
+/// Replace only the stock transport limit. Honor custom gateway limits.
+pub(crate) fn import_backend_timeout(configured: Duration) -> Duration {
+    if configured == Duration::from_millis(super::config::DEFAULT_BACKEND_TIMEOUT_MS) {
+        meshy_dcc_lifecycle::application::scene_import::MAX_IMPORT_CALL_BUDGET
+    } else {
+        configured
+    }
+}
+
 /// How long the gateway waits for the host, and the budget it forwards to it
 /// (`0` = too late to send). The caller's budget, when given, and the
 /// gateway's own call timeout both bound it; the host gets
 /// [`meshy_dcc_jsonrpc::DEADLINE_HOP_MARGIN_MS`] less so it answers first.
-fn call_budget(
+pub(super) fn call_budget(
     backend_timeout: Duration,
     caller_ms: Option<u64>,
     elapsed: Duration,

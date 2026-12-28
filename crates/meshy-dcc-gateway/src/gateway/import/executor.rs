@@ -1,16 +1,15 @@
 //! Run an import on one exact live instance through the tool its connector
 //! declared, and read the connector's `ImportToSceneResult` back.
 
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::Instant;
-
-use serde_json::Value;
+use tokio::time::Instant;
 
 use meshy_dcc_cloud::asset::StagedAsset;
 use meshy_dcc_cloud::import_params::{FileContents, SceneImportRequest};
 pub use meshy_dcc_lifecycle::application::scene_import::{
-    IMPORT_CALL_BUDGET, ImportOutcome, parse_import_result,
+    ImportOutcome, import_call_budget, parse_import_result,
 };
 
 use super::host::ImportHost;
@@ -30,6 +29,7 @@ pub(crate) async fn execute_import(
     staged: &StagedAsset,
     textures: &BTreeMap<String, PathBuf>,
     contents: &FileContents,
+    job_deadline: Option<Instant>,
 ) -> (ImportOutcome, ImportDiagnostics) {
     let because = |cause: &'static str| ImportDiagnostics {
         cause: Some(cause),
@@ -64,13 +64,19 @@ pub(crate) async fn execute_import(
         return (outcome, because("unsafe_target"));
     }
 
-    let started = Instant::now();
+    let deadline = Instant::now()
+        + import_call_budget(
+            contents,
+            declaration.contract.accepts_animation,
+            &staged.format,
+        );
+    let deadline = job_deadline.map_or(deadline, |end| end.min(deadline));
     let tool_loaded = host.indexed_tools(instance_uuid).iter().any(|row| {
         row.loaded && (row.backend_tool == declaration.tool || row.callable_id == declaration.tool)
     });
     if !tool_loaded {
-        let loaded = tokio::time::timeout(
-            IMPORT_CALL_BUDGET,
+        let loaded = tokio::time::timeout_at(
+            deadline,
             host.load_skill(&target.instance_id, &target.dcc_type, &declaration.skill),
         )
         .await
@@ -85,7 +91,7 @@ pub(crate) async fn execute_import(
             );
         }
     }
-    let budget = IMPORT_CALL_BUDGET.saturating_sub(started.elapsed());
+    let budget = deadline.saturating_duration_since(Instant::now());
     if budget.is_zero() {
         let outcome = ImportOutcome::error(
             "instance_offline",
@@ -98,17 +104,23 @@ pub(crate) async fn execute_import(
     }
 
     let arguments = import_request(declaration, request, staged, textures, contents);
-    match host
-        .call_tool(
-            &entry,
-            &declaration.skill,
-            &declaration.tool,
-            arguments,
-            &request.request_id,
-            budget,
-        )
+    let call = host.call_tool(
+        &entry,
+        &declaration.skill,
+        &declaration.tool,
+        arguments,
+        &request.request_id,
+        budget,
+    );
+    match tokio::time::timeout_at(deadline, call)
         .await
-    {
+        .unwrap_or_else(|_| {
+            Err(super::host::HostError::new(
+                "outcome_unknown",
+                "The connector did not answer in time.",
+                false,
+            ))
+        }) {
         Ok(value) => {
             let outcome =
                 parse_import_result(&value, declaration.contract.supports_project_open_options);

@@ -525,6 +525,10 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/python
         run: ./.venv/Scripts/python.exe -m pytest tests/test_cli_install_scripts.py -v --tb=short -rs --junitxml="$env:RUNNER_TEMP/pytest.xml"
+      - name: An open host keeps its pre-install PATH
+        env:
+          PYTHONPATH: ${{ github.workspace }}/python
+        run: ./.venv/Scripts/python.exe -m pytest --noconftest tests/test_gateway_guardian.py -k open_host_with_old_script_path -v --tb=short
       # The sh and PowerShell tests both ran: none was skipped for want of its
       # interpreter, and at least one of each passed. Other skips are allowed;
       # pytest -rs lists them.

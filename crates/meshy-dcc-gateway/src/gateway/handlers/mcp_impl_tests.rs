@@ -196,6 +196,309 @@ async fn lifecycle_mcp_admission_reconciles_across_connections_with_typed_origin
     );
 }
 
+fn recording_gateway(root: &std::path::Path) -> (GatewayState, Arc<CaptureSink>) {
+    let mut gs = test_gateway_state();
+    gs.registry = Arc::new(FileRegistry::new(root).unwrap());
+    let capture = root.join("traffic.jsonl");
+    gs.traffic_capture =
+        Arc::new(crate::gateway::traffic::TrafficCapture::with_jsonl_sink(&capture).unwrap());
+    let sink = Arc::new(CaptureSink::default());
+    let audit = Arc::new(crate::gateway::middleware::AuditMiddleware::new(
+        sink.clone(),
+    ));
+    gs.middleware_chain = Arc::new(
+        crate::gateway::middleware::MiddlewareChain::new()
+            .with_before(audit.clone())
+            .with_after(audit),
+    );
+    (gs, sink)
+}
+
+#[tokio::test]
+async fn lifecycle_valid_project_stays_in_live_replies_only() {
+    let root = tempfile::tempdir().unwrap();
+    let (gs, sink) = recording_gateway(root.path());
+    let project = root.path().join("private-launch-project");
+    std::fs::create_dir(&project).unwrap();
+    let project = project.canonicalize().unwrap();
+    for action in ["start", "wait", "operation"] {
+        let mut args = json!({"action":action, "request_id":"visible-receipt"});
+        if action == "start" {
+            args["project"] = json!(project);
+            // No launch plan. The accepted start finishes with a diagnostic.
+            args["dcc_type"] = json!("fixture");
+        }
+        let req = request(
+            "tools/call",
+            json!(action),
+            Some(json!({"name":"lifecycle","arguments":args,
+                "_meta":{"agent_context":{"actor_id":"fixture-artist"}}})),
+        );
+        let response = dispatch_single_request(&gs, &req, "session", &HeaderMap::new())
+            .await
+            .unwrap();
+        let live = &response["result"]["structuredContent"];
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), *live);
+        assert_eq!(live["project"], json!(project), "{response}");
+        assert_eq!(live["agent_context"]["actor_id"], "fixture-artist");
+        if action == "operation" {
+            assert_eq!(live["state"], "failed", "{live}");
+            assert_eq!(live["result"]["project"], json!(project));
+        }
+    }
+    let entries = sink.0.lock().unwrap();
+    assert_eq!(entries.len(), 3);
+    let trace = format!("{entries:?}");
+    let frames = std::fs::read_to_string(root.path().join("traffic.jsonl")).unwrap();
+    let mut replies = 0;
+    for line in frames.lines() {
+        let frame: Value = serde_json::from_str(line).unwrap();
+        if frame["attributes"]["direction"] == "outbound" {
+            let result = &frame["attributes"]["body"]["data"]["result"];
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(text).unwrap(),
+                result["structuredContent"]
+            );
+            assert_eq!(result["structuredContent"]["request_id"], "visible-receipt");
+            assert!(!result.to_string().contains("fixture-artist"));
+            replies += 1;
+        }
+    }
+    assert_eq!(replies, 3);
+    for saved in [&trace, &frames] {
+        assert!(saved.contains("visible-receipt"));
+        assert!(saved.contains("failed"));
+    }
+    assert_eq!(
+        (
+            trace.contains("private-launch-project"),
+            frames.contains("private-launch-project")
+        ),
+        (false, false)
+    );
+}
+
+#[tokio::test]
+async fn lifecycle_recording_does_not_restore_or_copy_a_replacement_reply() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut gs, sink) = recording_gateway(root.path());
+    let replacement = r"could not inspect C:\private-replacement\work";
+    Arc::get_mut(&mut gs.middleware_chain)
+        .unwrap()
+        .prepend_after(Arc::new(TransformAfter {
+            text: Some(replacement),
+            is_error: Some(true),
+        }));
+    let req = request(
+        "tools/call",
+        json!("observe"),
+        Some(json!({"name":"lifecycle","arguments":{"action":"active_work"}})),
+    );
+    let reply = dispatch_single_request(&gs, &req, "session", &HeaderMap::new())
+        .await
+        .unwrap();
+    assert_eq!(reply["result"]["content"][0]["text"], replacement);
+    assert!(reply["result"].get("structuredContent").is_none());
+    let frames = std::fs::read_to_string(root.path().join("traffic.jsonl")).unwrap();
+    assert!(!frames.contains("structuredContent"));
+    assert!(!frames.contains("private-replacement"));
+    assert!(!format!("{:?}", sink.0.lock().unwrap()).contains("private-replacement"));
+}
+
+#[test]
+fn lifecycle_recording_masks_paths_in_errors_observations_and_nested_recovery() {
+    let windows = r"C:\private-win\project";
+    let original = "private-source";
+    let canonical = "/resolved/private-target";
+    let args = json!({"project": original});
+    for reply in [
+        json!({"error":format!("could not open {original}"),"not_admitted":true}),
+        json!({"software":[{"location":windows,"executable":"private-app"}]}),
+        json!({"state":"outcome_unknown","project":canonical,"recovery":{
+            "state":"registered","future_detail":format!("at {windows}"),
+            "nested":[format!("binding={canonical}"),json!({"plan_path":"private-plan"})]
+        },"result":{"message":json!({"scene":windows}).to_string(),
+            "unknown_key":original,"binding_key":"private-binding"}}),
+    ] {
+        let saved = recorded_lifecycle_reply(&args, &reply);
+        assert!(!saved.to_string().contains("private-"), "{saved}");
+        assert_eq!(saved["state"], reply["state"]);
+        assert_eq!(saved["recovery"]["state"], reply["recovery"]["state"]);
+        assert!(reply.to_string().contains("private-"));
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_refused_project_path_names_the_input_and_admits_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let (gs, sink) = recording_gateway(root.path());
+    let capture = root.path().join("traffic.jsonl");
+    let file = root.path().join("private-scene.blend");
+    std::fs::write(&file, b"scene").unwrap();
+    for (project, reason) in [
+        (root.path().join("private-missing"), "project_not_found"),
+        (file, "project_not_directory"),
+    ] {
+        let start = request(
+            "tools/call",
+            json!("start"),
+            Some(
+                json!({"name":"lifecycle","arguments":{"action":"start","dcc_type":"fixture",
+                "project":project,"request_id":"refused"}}),
+            ),
+        );
+        let response = dispatch_single_request(&gs, &start, "session", &HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(response["result"]["isError"], true);
+        let answer = &response["result"]["structuredContent"];
+        assert_eq!(answer["not_admitted"], true);
+        assert_eq!(answer["category"], "invalid_input");
+        assert_eq!(answer["reason"], reason);
+        assert_eq!(
+            answer["input"],
+            json!({"field":"project","expected":"existing_directory"})
+        );
+        assert!(
+            answer["error"]
+                .as_str()
+                .unwrap()
+                .contains("Nothing was started")
+        );
+
+        let query = request(
+            "tools/call",
+            json!("query"),
+            Some(json!({"name":"lifecycle",
+                "arguments":{"action":"operation","request_id":"refused"}})),
+        );
+        let response = dispatch_single_request(&gs, &query, "session", &HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(response["result"]["isError"], true, "{response}");
+    }
+    let entries = sink.0.lock().unwrap();
+    assert!(!entries.is_empty());
+    assert!(!format!("{entries:?}").contains("private-"));
+    let traffic = std::fs::read_to_string(capture).unwrap();
+    assert!(traffic.contains("client_to_gateway") && traffic.contains("gateway_to_client"));
+    assert!(!traffic.contains("private-"));
+}
+
+/// The MCP result of a launch that timed out carries the CLI report's fields.
+#[cfg(unix)]
+#[tokio::test]
+async fn lifecycle_launch_timeout_is_unknown_and_only_suggests_observing() {
+    let registry = tempfile::tempdir().unwrap();
+    let (gs, sink) = recording_gateway(registry.path());
+    let project = tempfile::Builder::new()
+        .prefix("private-timeout-")
+        .tempdir()
+        .unwrap();
+    std::fs::create_dir(project.path().join(".meshy-dcc")).unwrap();
+    std::fs::write(
+        project.path().join(".meshy-dcc/launch-plan.json"),
+        json!({"schema_version":1,"dcc_type":"fixture","executable":"/bin/sh",
+            "argv":["{executable}","-c","exec sleep 3"]})
+        .to_string(),
+    )
+    .unwrap();
+    let start = request(
+        "tools/call",
+        json!("start"),
+        Some(
+            json!({"name":"lifecycle","arguments":{"action":"start","dcc_type":"fixture",
+            "project":project.path(),"request_id":"slow","timeout_ms":500}}),
+        ),
+    );
+    let accepted = dispatch_single_request(&gs, &start, "session", &HeaderMap::new())
+        .await
+        .unwrap();
+    assert_eq!(accepted["result"]["isError"], false, "{accepted}");
+    let query = request(
+        "tools/call",
+        json!("query"),
+        Some(json!({"name":"lifecycle",
+            "arguments":{"action":"operation","request_id":"slow"}})),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let operation = loop {
+        let response = dispatch_single_request(&gs, &query, "session", &HeaderMap::new())
+            .await
+            .unwrap();
+        let operation = response["result"]["structuredContent"].clone();
+        if operation.get("result").is_some() || std::time::Instant::now() >= deadline {
+            break operation;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    let result = &operation["result"];
+    assert_eq!(result["launched"], true, "{operation}");
+    assert!(operation.to_string().contains("private-timeout-"));
+    assert!(!format!("{:?}", sink.0.lock().unwrap()).contains("private-timeout-"));
+    let traffic = std::fs::read_to_string(registry.path().join("traffic.jsonl")).unwrap();
+    assert!(!traffic.contains("private-timeout-"));
+    assert_eq!(result["category"], "outcome_unknown");
+    assert_eq!(result["reason"], "outcome_unknown");
+    assert_eq!(result["retryable"], false);
+    assert_eq!(result["next_action"]["id"], "check_running_host");
+    // Register after the timeout. This row is observable but cannot serve
+    // calls yet. A second row must not appear in an exact instance lookup.
+    use meshy_dcc_transport::discovery::types::{ServiceEntry, ServiceStatus};
+    let mut entry = ServiceEntry::new("fixture", "127.0.0.1", 18001);
+    entry.status = ServiceStatus::Booting;
+    let id = entry.instance_id.to_string();
+    gs.instance_diagnostics.record_readiness(
+        entry.instance_id,
+        meshy_dcc_skill_rest::ReadinessReport {
+            process: true,
+            dcc: true,
+            skill_catalog: false,
+            dispatcher: true,
+            host_execution_bridge: false,
+            main_thread_executor: false,
+        },
+    );
+    gs.registry.register(entry).unwrap();
+    let action = &result["next_action"];
+    let list = read_launch_observation(&gs, action).await;
+    assert_eq!(list["instances"][0]["instance_id"], id);
+    assert_eq!(list["instances"][0]["status"], "booting");
+
+    let other = ServiceEntry::new("fixture", "127.0.0.1", 18002);
+    gs.registry.register(other).unwrap();
+    let mut known = json!({"action":"start","result":{
+        "instance_id": id,
+        "next_action":{"id":"wait_for_instance","command":["meshy-dcc","wait-ready"]}
+    }});
+    crate::gateway::lifecycle::gateway_start_observation(&mut known);
+    let observed = read_launch_observation(&gs, &known["result"]["next_action"]).await;
+    assert_eq!(observed["total"], 1);
+    assert_eq!(observed["instances"][0]["instance_id"], id);
+    let readiness = &observed["instances"][0]["diagnostics"]["readiness"];
+    assert_eq!(readiness["skill_catalog"], false);
+    assert_eq!(readiness["dispatcher"], true);
+    assert!(gs.resolve_instance(&gs.registry, Some(&id), None).is_err());
+}
+
+#[cfg(unix)]
+async fn read_launch_observation(gs: &GatewayState, action: &Value) -> Value {
+    assert!(action.get("command").is_none(), "{action}");
+    assert_eq!(action["request"]["method"], "resources/read");
+    let read = request(
+        "resources/read",
+        json!("observe"),
+        Some(action["request"]["params"].clone()),
+    );
+    let response = dispatch_single_request(gs, &read, "session", &HeaderMap::new())
+        .await
+        .unwrap();
+    let text = response["result"]["contents"][0]["text"].as_str().unwrap();
+    serde_json::from_str(text).unwrap()
+}
+
 #[tokio::test]
 async fn lifecycle_expired_budget_and_read_only_policy_never_dispatch() {
     let mut gs = test_gateway_state();

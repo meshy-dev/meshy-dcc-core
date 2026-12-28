@@ -6,7 +6,7 @@
 //! gateway's implementation; tests can substitute their own.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -20,10 +20,12 @@ use meshy_dcc_lifecycle::application::instance_launch::{
     HostProcesses, HostRunState, host_run_state,
 };
 
-use crate::gateway::backend_client::call_backend;
+use crate::gateway::backend_client::{
+    BackendJsonRpcCallRequest, ops::call_backend_with_structured_error,
+};
 use crate::gateway::capability::{CapabilityRecord, tool_slug};
 use crate::gateway::capability_service::{
-    call_service, policy_denied_error, safe_discovery_target,
+    call_budget, call_service, import_backend_timeout, policy_denied_error, safe_discovery_target,
 };
 use crate::gateway::http_registration::entry_mcp_url;
 use crate::gateway::state::GatewayState;
@@ -149,7 +151,7 @@ pub trait ImportHost: Send + Sync {
     ) -> Result<Value, HostError>;
 }
 
-/// The import job code of a failed tool call (`call_backend`'s message):
+/// The import job code of a failed tool call without a deadline kind:
 /// `instance_offline` when the call was not sent because the instance is not
 /// serving, `import_failed` when the connector answered with an error, and
 /// `outcome_unknown` otherwise: the call may have reached the scene.
@@ -337,6 +339,7 @@ impl ImportHost for GatewayImportHost {
         request_id: &str,
         budget: Duration,
     ) -> Result<Value, HostError> {
+        let started = Instant::now();
         let indexed = self
             .gateway
             .capability_index
@@ -401,20 +404,41 @@ impl ImportHost for GatewayImportHost {
             .with_service_error("instance-leased")
         })?;
         let url = entry_mcp_url(entry);
+        // The sidecar needs a deadline even while queued. The backend
+        // client also deducts the readiness probe before sending the call.
+        let (timeout, host_ms) = call_budget(
+            budget.min(import_backend_timeout(self.gateway.backend_timeout)),
+            None,
+            started.elapsed(),
+        );
         let params = json!({
             "name": tool,
             "arguments": arguments,
+            "_meta": meshy_dcc_jsonrpc::meta_with_timeout_ms(None, host_ms),
         });
-        call_backend(
+        call_backend_with_structured_error(
             &self.gateway.http_client,
             &self.gateway.resilience,
             &url,
-            "tools/call",
-            Some(params),
-            Some(request_id.to_string()),
-            budget.min(self.gateway.backend_timeout),
+            BackendJsonRpcCallRequest {
+                method: "tools/call",
+                params: Some(params),
+                request_id: Some(request_id.to_string()),
+                require_ready: true,
+                trace_context: None,
+                traffic_capture: None,
+                timeout,
+            },
         )
         .await
-        .map_err(|error| HostError::new(call_error_code(&error), error, false))
+        .map_err(|error| {
+            match error.body.as_ref().and_then(|body| body["kind"].as_str()) {
+                Some(kind @ ("not-applied" | "outcome-unknown")) => {
+                    HostError::new(service_error_code(kind), error.message, false)
+                        .with_service_error(kind)
+                }
+                _ => HostError::new(call_error_code(&error.message), error.message, false),
+            }
+        })
     }
 }

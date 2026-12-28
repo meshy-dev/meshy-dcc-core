@@ -27,7 +27,7 @@ use crate::domain::rest::{
     Endpoint, ReloadSkillsRequest, SearchRequest, StatsRequest, StopInstanceRequest,
     WaitReadyRequest,
 };
-use crate::domain::start_instance::{Invocation, StartInstanceRequest};
+use crate::domain::start_instance::{CATEGORY_INVALID_INPUT, Invocation, StartInstanceRequest};
 use crate::infra::http::HttpGateway;
 
 mod cli_args;
@@ -137,6 +137,10 @@ pub struct Args {
         long,
         global = true,
         env = "MESHY_DCC_CLI_REQUIRE_GATEWAY",
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
         default_value = "false",
         value_parser = clap::builder::BoolishValueParser::new()
     )]
@@ -669,7 +673,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             adapter_catalog,
         } => {
             let overrides = parse_adapter_python(&adapter_python)?;
-            let value = Box::pin(run_doctor(doctor.request_with_adapter_probes(
+            let mut value = Box::pin(run_doctor(doctor.request_with_adapter_probes(
                 registry_dir,
                 gateway_host,
                 gateway_port,
@@ -677,6 +681,10 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 adapter_catalog,
             )))
             .await?;
+            // Keep local command paths out of the snapshots used by reports.
+            if let Some(finding) = crate::application::doctor::cli_path::diagnose() {
+                value["cli"]["path_conflict"] = finding;
+            }
             // A broken adapter install is a real finding: surface it through the
             // exit code instead of reporting `ok` for an unusable host.
             failed =
@@ -1038,7 +1046,11 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 Box::pin(crate::application::instance_launch::start_instance(request)).await?;
             if !result.get("ok").and_then(Value::as_bool).unwrap_or(false) {
                 failed = true;
-                exit_code = ExitCode::Unavailable;
+                exit_code = if result["category"] == CATEGORY_INVALID_INPUT {
+                    ExitCode::InvalidInput
+                } else {
+                    ExitCode::Unavailable
+                };
             } else if wait_ready
                 && !dry_run
                 && !result
@@ -1846,6 +1858,11 @@ fn repeat_global_flags(value: &mut Value, flags: &[Vec<String>]) {
             return;
         };
         if args.first().and_then(Value::as_str) != Some("meshy-dcc") {
+            return;
+        }
+        // Local launch observations pin their own route. Inheriting a remote
+        // URL or a gateway requirement would inspect a different registry.
+        if args.windows(2).any(|pair| pair == ["--gateway", "local"]) {
             return;
         }
         let mut at = 1;

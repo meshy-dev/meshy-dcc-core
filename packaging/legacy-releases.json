@@ -1,0 +1,65 @@
+[
+  {
+    "version": "0.4.2",
+    "cli": "4e163d452af2bba8bdbf0182b3c2b69d2c378b55e6627ec8f66e490d42622f6d",
+    "server": "4e163d452af2bba8bdbf0182b3c2b69d2c378b55e6627ec8f66e490d42622f6d",
+    "launcher": "52dde3b94940ec4b665ae948ccfe0b2f4b39fddf57735b0fc4dd291b61453921",
+    "macos": "e112f6a4a2978019359a7fb515d860902b530e4803502c5673ec7b28cb34cf29"
+  },
+  {
+    "version": "0.4.1",
+    "cli": "46f6332d25979f1a2707925b66b0181ecf57b639b718334ed5c7c8d18ac84223",
+    "server": "46f6332d25979f1a2707925b66b0181ecf57b639b718334ed5c7c8d18ac84223",
+    "launcher": "395380e9def7625cf9cebf3641e16ef61af6bba6c6c6b42bc7ed73b28cc72937",
+    "macos": "4fe9dd1fccdff4dac89e0680e0f4f9faf84a55cec9c85f5c022b0684f7f6f9af"
+  },
+  {
+    "version": "0.4.0",
+    "cli": "c9d791334d0f65ec1b60a1a63a68a70dfbc7bb40b6ea7ea178097daa3ec6adb8",
+    "server": "c9d791334d0f65ec1b60a1a63a68a70dfbc7bb40b6ea7ea178097daa3ec6adb8",
+    "launcher": "69ef0b58b519c18f00e8eab57bdc09ca7ab0f1aac91838fdf894ea3b28dd3470",
+    "macos": "e63396a42c50bc24514180187fd0d60812326260b173ec63e565da1e6afbf2cc"
+  },
+  {
+    "version": "0.3.0",
+    "cli": "082d4185c8c8730e101b019bb9af19724264a0be7a912582e228a4038eba3715",
+    "server": "fed7cdd3668489d4c427bbcb0aa2bfb5f11a01c4a5d8f3dc8a21ffdf25f4456c",
+    "launcher": "ace6efc1ece82ce75471f99071f239954b337630c3e0ee4e6bbebd661130d3fd",
+    "macos": "42f32be8c8d8229b9ecd277a3938700f1a6dfcad604f5615d80e3391f01e4a20"
+  },
+  {
+    "version": "0.2.4",
+    "cli": "f8b7ba845febd2b7285a27dc461cb533131e8e191bf74dd1cb67779e64d08282",
+    "server": "9817267df5d23c47264d754cfb0568bcc89b60cf7d5090bfa5bcac9eec757e89",
+    "launcher": null,
+    "macos": "3fc7b3f79a9b2c10816d19ea46357559fc478937f24bb959e08d6a9aebe1a058"
+  },
+  {
+    "version": "0.2.3",
+    "cli": "7443e3012841eeb224d89b6b1652b029b39ee20d3af5f996757060696fecd5a1",
+    "server": "fec3b0dcb04ba7e362c7277c172286835af45f654e682b4468a14aaa78f9f487",
+    "launcher": null,
+    "macos": "38f3bf7cb066c34fb24f54a965ccdf6885f37a688294739d960b7c0434c5c211"
+  },
+  {
+    "version": "0.2.2",
+    "cli": "9f5058b79f38f2684ad0eb71debe8eca852155fd7760f545cbecb31317433bf7",
+    "server": "7096a064b65b3e893765a7f19a3f9f87b61d02ba52e6d54f0df9d9a1745c0ab6",
+    "launcher": null,
+    "macos": "ad75da94c6a83a82f84399e674a6b4ff287fab83d7182a6f8bc48c373b7d2fad"
+  },
+  {
+    "version": "0.2.1",
+    "cli": "e9cf7d6cbcf96ba92424854ab913c3d60f48130f8213420a29559f9584ffff96",
+    "server": "8a4cebf47c08cfc39715542fc40281b88216e6e090a8bcee804214822abd5746",
+    "launcher": null,
+    "macos": "d5ae2b25130a1ccba9d445ed0ead9b2f6e4579ad63a3b4d2b79fd52a7d808549"
+  },
+  {
+    "version": "0.2.0",
+    "cli": "35a65df9faeb5a06f4db4e406e35672c43f0e4efe40df4259c348c8de9cb33e1",
+    "server": "313907e27b934bba8b7786d3505fdfcc72b3ee6d9adba2a779d29da29d9a8ebe",
+    "launcher": null,
+    "macos": "9d56b613c16167b8b3c0e102be191d9c8eb9b6bfe038735f975f56bdb4d92b21"
+  }
+]

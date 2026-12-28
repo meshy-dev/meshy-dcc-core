@@ -15,14 +15,14 @@ use meshy_dcc_cloud::{
 };
 use meshy_dcc_lifecycle::application::scene_import::{
     ACCOUNT_WAIT_LIMIT, ImportOutcome, JOB_LIMIT_WITHOUT_PREPARING, PREPARE_LIMIT, connector_error,
-    connector_install_command, parse_import_result,
+    connector_install_command, import_call_budget, parse_import_result,
 };
 use meshy_dcc_models::asset_staging::{
     DEFAULT_MAX_ASSET_BYTES, default_staging_root, sibling_texture_files, stage_local_archive,
 };
 use meshy_dcc_models::import_params::{
-    DECLARATION_GRACE, SceneImport, SceneImportRefusal, SceneImportRequest, in_declaration_grace,
-    parse_scene_import, scene_import_value,
+    DECLARATION_GRACE, FileContents, SceneImport, SceneImportRefusal, SceneImportRequest,
+    in_declaration_grace, parse_scene_import, scene_import_value,
 };
 use meshy_dcc_models::textures::{loose_local_texture_channels, meshy_texture_channels};
 use serde_json::{Map, Value, json};
@@ -52,7 +52,7 @@ const MAX_ACCOUNT_WAIT: Duration = ACCOUNT_WAIT_LIMIT.saturating_add(WAIT_MARGIN
 /// How often a connector that is still starting is asked again whether it
 /// imports.
 const DECLARATION_POLL_INTERVAL: Duration = Duration::from_millis(250);
-const LOCAL_IMPORT_TOOL_TIMEOUT: Duration = Duration::from_secs(180);
+const CHECK_SCENE: &str = "The app may still be importing. Wait for it to finish and check the scene before sending again.";
 
 /// Input source for `meshy-dcc import`.
 #[derive(Debug, Clone)]
@@ -698,7 +698,7 @@ pub async fn submit_and_poll_gateway_import(
     let mut notices = AccountWaitNotices::default();
     loop {
         if let Some(why) = wait.over(Instant::now()) {
-            anyhow::bail!("timed out waiting for import job '{job_id}'{why}");
+            anyhow::bail!("timed out waiting for import job '{job_id}'{why}. {CHECK_SCENE}");
         }
         let poll = http
             .get(&job_url)
@@ -740,6 +740,10 @@ fn failure_text(body: &Value, fallback: &str) -> String {
         .to_string();
     if let Some(code) = body.get("code").and_then(Value::as_str) {
         text.push_str(&format!(" ({code})"));
+        if code == "outcome_unknown" {
+            text.push(' ');
+            text.push_str(CHECK_SCENE);
+        }
     }
     if let Some(formats) = body.get("supported_formats").and_then(Value::as_array) {
         let formats: Vec<&str> = formats.iter().filter_map(Value::as_str).collect();
@@ -869,6 +873,12 @@ async fn import_local_path(
 
     // As in the gateway's import: the tool call below reports a skill that is
     // really missing.
+    let deadline = Instant::now()
+        + import_call_budget(
+            &FileContents::default(),
+            declared.accepts_animation,
+            &format,
+        );
     let _ = control
         .load_skill(LoadSkillRequest {
             body: json!({
@@ -879,6 +889,13 @@ async fn import_local_path(
         })
         .await;
 
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        if let Some(dir) = staged_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        anyhow::bail!("loading the import tool timed out before the import was sent");
+    }
     let arguments = SceneImportRequest {
         local_path: &local_path,
         format: &format,
@@ -901,18 +918,20 @@ async fn import_local_path(
             Some(instance.instance_id.clone()),
             arguments,
             None,
-            LOCAL_IMPORT_TOOL_TIMEOUT,
+            remaining,
         )
         .await;
     let answer = match call_result {
-        Ok(answer) => {
-            if let Some(dir) = staged_dir {
-                let _ = std::fs::remove_dir_all(dir);
-            }
-            answer
-        }
+        Ok(answer) => answer,
         Err(err) => {
-            // Outcome may be unknown while the host is still reading staged files.
+            // A local HTTP timeout can leave the host reading staged files.
+            if err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(reqwest::Error::is_timeout)
+            }) {
+                anyhow::bail!("The import timed out (outcome_unknown). {CHECK_SCENE}");
+            }
             return Err(err);
         }
     };
@@ -920,7 +939,14 @@ async fn import_local_path(
         .get("result")
         .filter(|inner| inner.get("content").is_some() || inner.get("structuredContent").is_some())
         .unwrap_or(&answer);
-    match parse_import_result(result, declared.supports_project_open_options) {
+    let outcome = parse_import_result(result, declared.supports_project_open_options);
+    if matches!(&outcome, ImportOutcome::Error { code, .. } if code == "outcome_unknown") {
+        anyhow::bail!("The import timed out (outcome_unknown). {CHECK_SCENE}");
+    }
+    if let Some(dir) = staged_dir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    match outcome {
         ImportOutcome::Ok { readback, message } => Ok(json!({
             "status": "ok",
             "instance_id": instance.instance_id,
@@ -1579,7 +1605,7 @@ mod tests {
         // Ten minutes in the paused stage, then the wait for the rest of the
         // job.
         assert!(
-            waited >= Duration::from_secs(1230) && waited < Duration::from_secs(1240),
+            waited >= Duration::from_secs(1710) && waited < Duration::from_secs(1720),
             "{waited:?}"
         );
         ticker.abort();
@@ -1599,7 +1625,7 @@ mod tests {
         });
         let started = Instant::now();
         // Close to every limit of the gateway: 170 s starting the host,
-        // 290 s downloading with retries, 110 s importing.
+        // 290 s downloading with retries, 590 s importing.
         let app = Router::new()
             .route(
                 "/admin/api/imports/import",
@@ -1618,7 +1644,7 @@ mod tests {
                         "launching_host"
                     } else if elapsed < Duration::from_secs(460) {
                         "downloading"
-                    } else if elapsed < Duration::from_secs(570) {
+                    } else if elapsed < Duration::from_secs(1050) {
                         "importing"
                     } else {
                         return Json(json!({
@@ -1654,7 +1680,7 @@ mod tests {
         assert_eq!(result["status"], "ok");
         let waited = started.elapsed();
         assert!(
-            waited >= Duration::from_secs(570) && waited < Duration::from_secs(580),
+            waited >= Duration::from_secs(1050) && waited < Duration::from_secs(1060),
             "{waited:?}"
         );
         ticker.abort();
@@ -1797,7 +1823,7 @@ mod tests {
         let waited = started.elapsed();
         assert!(error.to_string().contains("timed out"), "{error}");
         assert!(
-            waited >= Duration::from_secs(630) && waited < Duration::from_secs(640),
+            waited >= Duration::from_secs(1110) && waited < Duration::from_secs(1120),
             "{waited:?}"
         );
         ticker.abort();
@@ -1818,8 +1844,8 @@ mod tests {
         assert_eq!(wait.over(at(729)), None);
         wait.saw(Some("downloading"), at(730));
         // The wait for the rest of the job runs on from where it stopped.
-        assert_eq!(wait.over(at(630 + 720 - 1)), None);
-        assert_eq!(wait.over(at(630 + 720)), Some(""));
+        assert_eq!(wait.over(at(1110 + 720 - 1)), None);
+        assert_eq!(wait.over(at(1110 + 720)), Some(""));
     }
 
     /// The wait for an account counts across the job, as at the gateway:
@@ -2184,6 +2210,13 @@ mod tests {
         server.abort();
     }
 
+    #[test]
+    fn an_unknown_import_warns_against_sending_again() {
+        let text = failure_text(&json!({"code": "outcome_unknown"}), "Timed out");
+        assert!(text.contains("may still be importing"));
+        assert!(text.contains("check the scene"));
+    }
+
     #[tokio::test]
     async fn failures_name_their_code_formats_and_fix() {
         let app = Router::new()
@@ -2296,6 +2329,7 @@ mod tests {
                                     "supported": true,
                                     "skill": "blender_import_to_scene",
                                     "tool": "import_to_scene",
+                                    "accepts_animation": true,
                                     "formats": ["glb", "fbx"]
                                 }
                             }
@@ -2318,6 +2352,11 @@ mod tests {
                                 .and_then(|v| v.to_str().ok())
                                 .unwrap_or("req-local-zip")
                                 .to_string();
+                            assert!(
+                                (295_000..300_000).contains(
+                                    &body["meta"]["meshy-dcc/timeout_ms"].as_u64().unwrap()
+                                )
+                            );
                             let args = body["arguments"].clone();
                             // Verify staged primary file and extracted textures exist on disk during the call.
                             let variant = &args["descriptor"]["variants"][0];
@@ -2540,6 +2579,20 @@ mod tests {
         assert_eq!(registered_at(&gateway), Some(at));
         assert_eq!(registered_at(&json!({"registered_at": null})), None);
         assert_eq!(registered_at(&json!({})), None);
+    }
+
+    #[tokio::test]
+    async fn a_local_import_keeps_an_unknown_host_outcome() {
+        let row = |_| json!({"capabilities": scene_import()});
+        let answer = json!({"isError": true, "structuredContent": {
+            "layer": "instance", "code": "OUTCOME_UNKNOWN", "message": "deadline passed"
+        }});
+        let (outcome, _) = import_glb(row, answer).await;
+        let error = outcome.unwrap_err();
+        assert!(
+            error.to_string().contains("may still be importing"),
+            "{error}"
+        );
     }
 
     /// The connector's own code goes along; `code` and the reason stay what

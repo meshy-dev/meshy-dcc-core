@@ -22,6 +22,7 @@ import {
   type CloudRegion,
   type LibraryFilter,
   type ImportCandidateInstance,
+  type ImportJobStatus,
   type ImportTarget,
   type ResolvePolicy,
   allowedResolvePolicies,
@@ -188,6 +189,13 @@ export function LibraryPanel(props: {
     setSendStates((prev) => ({ ...prev, [taskId]: next }));
   }
 
+  function importError(job: ImportJobStatus) {
+    const app = activeTarget ? dccName(activeTarget.dccType) : 'DCC';
+    return job.code === 'outcome_unknown'
+      ? t('product.pendingImport.checkScene', { app })
+      : importFailureMessage(job, app, t);
+  }
+
   async function startLogin() {
     try {
       const started = await loginMutation.mutateAsync(loginRegion);
@@ -287,10 +295,7 @@ export function LibraryPanel(props: {
         });
         return;
       }
-      setItemState(item.id, {
-        kind: 'error',
-        message: importFailureMessage(finalJob, dccName(activeTarget.dccType), t),
-      });
+      setItemState(item.id, { kind: 'error', message: importError(finalJob) });
     } catch (err) {
       setItemState(item.id, { kind: 'error', message: errorMessage(err) });
     }
@@ -320,7 +325,7 @@ export function LibraryPanel(props: {
         });
         return;
       }
-      setItemState(taskId, { kind: 'error', message: finalJob.message || t('product.pendingImport.failed') });
+      setItemState(taskId, { kind: 'error', message: importError(finalJob) });
     } catch (err) {
       setItemState(taskId, { kind: 'error', message: errorMessage(err) });
     }

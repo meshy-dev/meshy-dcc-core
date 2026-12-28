@@ -68,7 +68,7 @@ when it is not running (it says so on stderr). `start-instance`, `stop-instance`
   (the plan, its download limit or the credits do not cover it: tell the user),
   `RATE_LIMITED` (wait, then try again) and `MESHY_UNAVAILABLE` (Meshy cannot be reached
   or has a problem).
-- A `next_action.command` in a result is complete; run it as it is.
+- Before using `next_action.command`, fill in any placeholder and check `requires_consent`.
 - If `meshy-dcc` is not on PATH, or the gateway cannot start, stop and tell the user.
 
 ## 1. Choose the instance
@@ -97,7 +97,10 @@ meshy-dcc dcc-types --dcc-type blender --project /absolute/project
 - If `next_action.id` is `start_instance`, the adapter is installed and left a
   launch plan. With the user's go-ahead to open the application, run
   `meshy-dcc start-instance --dcc-type blender --project /absolute/project --wait-ready --yes`.
-  Then use the instance it reports.
+  Then use the instance it reports. `--project` takes an existing project folder.
+  For `invalid_input` (exit 2), use `error.details.reason` to correct the path or its
+  permissions. For `outcome_unknown` (exit 3), follow `next_action` to list instances or
+  wait for the exact one. Ask the user to confirm the app is closed before starting again.
 - If `next_action.id` is `report_unavailable`, there is nothing to run. Tell the user
   `next_action.reason`, for example that the adapter for that host is not published yet.
 - Unity, Godot and Unreal install into each project. If such a project has no

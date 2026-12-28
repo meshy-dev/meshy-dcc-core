@@ -9,13 +9,11 @@ use serde_json::Value;
 use meshy_dcc_lifecycle::application::instance_launch::{
     HostProcesses, StartHostRequest, start_host,
 };
-use meshy_dcc_lifecycle::domain::start_instance::BlockingState;
+pub use meshy_dcc_lifecycle::domain::start_instance::HOST_RESTART_REQUIRED;
+use meshy_dcc_lifecycle::domain::start_instance::{AMBIGUOUS_INSTANCE, BlockingState};
 
 use super::host::HostError;
 use super::jobs::LAUNCH_START_TIMEOUT;
-
-/// The host is open, but its connector loads only when it is restarted.
-pub const HOST_RESTART_REQUIRED: &str = "host_restart_required";
 
 /// Start the installed host `dcc_type`, whose connector was installed at
 /// `installed_at`, and wait until it is ready. Returns the ID of the instance
@@ -63,7 +61,7 @@ pub(crate) async fn launch_host(
             HostError::new(HOST_RESTART_REQUIRED, message, false).because(state.as_str())
         }
         Some(state @ BlockingState::AmbiguousReuse) => {
-            HostError::new("ambiguous_instance", message, false).because(state.as_str())
+            HostError::new(AMBIGUOUS_INSTANCE, message, false).because(state.as_str())
         }
         // Why the start stopped, as the lifecycle names it.
         Some(state) if state != BlockingState::None => {

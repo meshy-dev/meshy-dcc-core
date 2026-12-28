@@ -199,6 +199,15 @@ test.describe('meshy-dcc ui', () => {
     await shot(page, 'overview-en');
   });
 
+  test('a gateway with its idle timer disabled keeps running without the persist flag', async ({ page }) => {
+    await page.route('**/admin/api/health', async (route) => {
+      const health = await (await route.fetch()).json();
+      await route.fulfill({ json: { ...health, service: { ...health.service, persist: false, idle_timeout_secs: 0 } } });
+    });
+    await open(page, 'home');
+    await expect(page.getByText('Keeps running when apps close')).toBeVisible();
+  });
+
   test('get started lists three steps and can be closed', async ({ page }) => {
     // No successful call yet, so step 3 is open and the checklist shows.
     await page.route('**/admin/api/stats?range=all', (route) =>
@@ -863,7 +872,7 @@ test.describe('meshy-dcc ui', () => {
         await card.locator('.pd-pending-alert').getByRole('button', { name: 'Import as Resource' }).click();
       }
       await expect(card.getByText('Blender did not answer in time.')).toBeVisible();
-      await expect(card.getByText('Check the scene before importing it again.', { exact: false })).toBeVisible();
+      await expect(card.getByText('may still be importing', { exact: false })).toBeVisible();
 
       // Confirming again would only find that job; an explicit retry is a
       // new import.
@@ -1042,7 +1051,7 @@ test.describe('meshy-dcc ui', () => {
     const card = page.getByRole('region', { name: 'Confirm Send To Import' });
     await card.getByRole('button', { name: 'Confirm & Import' }).click();
     await expect(card.getByText('this request_id was already used for a different import')).toBeVisible();
-    await expect(card.getByText('Check the scene before importing it again.', { exact: false })).toBeVisible();
+    await expect(card.getByText('Wait for the app to finish and check the scene before sending again.', { exact: false })).toBeVisible();
     await expect(card.getByRole('button', { name: 'Confirm & Import' })).toBeDisabled();
 
     await card.getByRole('button', { name: 'Not in Blender? Import again' }).click();
@@ -1163,6 +1172,21 @@ test.describe('meshy-dcc ui', () => {
       },
     };
   }
+
+  test('both cards warn against resending an import with no confirmed result', async ({ page }) => {
+    const cards = await mockImported(page, {});
+    await page.route('**/admin/api/imports/jobs/*', (route) =>
+      route.fulfill({ json: {
+        job_id: route.request().url().split('/').pop(), status: 'error', stage: 'importing',
+        code: 'outcome_unknown', message: 'Timed out', duration_ms: 5,
+      } }));
+    await open(page, 'library', { locale: 'zh-CN' });
+    await cards.sendBoth();
+    for (const card of [cards.library, cards.link]) {
+      await expect(card).toContainText('Maya 可能还在导入');
+      await expect(card).toContainText('请先别重发');
+    }
+  });
 
   const MISSING = { code: 'missing_animations', message: 'raw warning: secret dance' };
 
