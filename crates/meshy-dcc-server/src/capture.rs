@@ -13,6 +13,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use meshy_dcc_actions::events::EventEnvelope;
+use meshy_dcc_gateway_core::domain::{SENSITIVE_INPUT_PLACEHOLDER, recorded_lifecycle_reply};
 use reqwest::Client;
 use rusqlite::Connection;
 use serde::Serialize;
@@ -284,7 +285,7 @@ async fn replay(args: ReplayArgs) -> anyhow::Result<ReplaySummary> {
                 .body
                 .pointer("/params/arguments/project")
                 .and_then(Value::as_str)
-                == Some("[REDACTED_SENSITIVE_INPUT]")
+                == Some(SENSITIVE_INPUT_PLACEHOLDER)
     }) {
         bail!(
             "cannot replay frame {} with a redacted project path. Select another session or submit a new request with an explicit test project.",
@@ -561,7 +562,25 @@ fn value_key(value: &Value) -> String {
     }
 }
 
-fn replay_outputs_equal(_request: &Value, expected: &Value, actual: Value) -> bool {
+fn replay_outputs_equal(request: &Value, expected: &Value, mut actual: Value) -> bool {
+    // Preserve exact comparisons for older, unmasked recordings.
+    if actual == *expected {
+        return true;
+    }
+    if request["method"] != "tools/call" || request["params"]["name"] != "lifecycle" {
+        return false;
+    }
+    let Some(live) = actual.pointer("/result/structuredContent") else {
+        return false;
+    };
+    // A changed text reply must not disappear behind the structured copy.
+    let live_text = live.to_string();
+    if actual["result"]["content"][0]["text"] != live_text {
+        return false;
+    }
+    let saved = recorded_lifecycle_reply(&request["params"]["arguments"], live);
+    actual["result"]["content"][0]["text"] = Value::String(saved.to_string());
+    actual["result"]["structuredContent"] = saved;
     actual == *expected
 }
 

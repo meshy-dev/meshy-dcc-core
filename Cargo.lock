@@ -3292,6 +3292,7 @@ dependencies = [
  "meshy-dcc-capture",
  "meshy-dcc-catalog",
  "meshy-dcc-gateway",
+ "meshy-dcc-gateway-core",
  "meshy-dcc-http",
  "meshy-dcc-jsonrpc",
  "meshy-dcc-logging",
