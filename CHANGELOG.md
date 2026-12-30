@@ -71,6 +71,9 @@ one version line.
 - The Windows link handler identifies itself as Meshy DCC in browser prompts.
 - Running an older CLI leaves an agent Skill updated by this release alone.
 - The overview says the gateway keeps running when its idle timer is off.
+- After an update from 0.4.1 or earlier, the background service reports that it
+  keeps running (`persist` in `/admin/api/health`). It did keep running, but
+  reported `false`.
 
 - If a project launch times out before its connector registers, `start-instance`
   and MCP `lifecycle` report how to check the app without launching it again.

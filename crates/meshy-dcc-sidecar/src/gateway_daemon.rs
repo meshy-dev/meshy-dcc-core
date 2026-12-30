@@ -533,7 +533,11 @@ pub fn build_gateway_config(args: &GatewayArgs, gateway_name: &str) -> GatewayCo
             ..AdminPersistConfig::default()
         },
         // The variables are read by the parser, where a flag overrides them.
-        gateway_persist: args.gateway_persist.unwrap_or(false),
+        // Without an idle timeout the gateway stays up too, and a restart of
+        // the background service may ask for it only this way.
+        gateway_persist: args
+            .gateway_persist
+            .unwrap_or(args.gateway_idle_timeout_secs() == 0),
         gateway_idle_timeout_secs: args.gateway_idle_timeout_secs(),
         launch_flags: args.launch_flags(),
         semantic_search_enabled: args.semantic_search_enabled.unwrap_or(false),
