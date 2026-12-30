@@ -284,3 +284,30 @@ fn a_direct_call_dropped_before_it_started_is_retryable() {
         );
     }
 }
+
+#[test]
+fn apps_that_would_close_have_a_stable_code_and_no_paths() {
+    use meshy_dcc_gateway_ensure::open_apps::{AppsOpen, OpenApp, RETRY_COMMAND};
+    let app = |name: &str, pid| OpenApp {
+        name: name.into(),
+        pid,
+    };
+    let open = AppsOpen {
+        apps: vec![app("Blender", 819), app("Maya", 900)],
+        retry: RETRY_COMMAND,
+    };
+    let error = anyhow::Error::new(open).context("restarting");
+    let envelope = serde_json::to_value(error_envelope(&error)).unwrap();
+    let error = &envelope["error"];
+    assert_eq!(
+        (&error["code"], &error["exit_code"]),
+        (&json!("CONFLICT"), &json!(7))
+    );
+    assert_eq!(error["retryable"], false);
+    assert_eq!(
+        error["details"],
+        json!({"reason": "apps_open", "processes": [
+            {"name": "Blender", "pid": 819}, {"name": "Maya", "pid": 900},
+        ]})
+    );
+}

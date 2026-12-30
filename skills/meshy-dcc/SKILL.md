@@ -247,7 +247,11 @@ When a command prints that a newer meshy-dcc is available, tell the user and ask
 updating. After a yes, run `meshy-dcc update apply --yes`. It updates the CLI and the
 server and restarts the local gateway, so open apps reconnect; run `list` again before
 the next call. Check `gateway_restart.status` in the result: on `skipped`, `failed` or
-`unknown`, tell the user what its `message` says, and don't run the update again. Add
+`unknown`, tell the user what its `message` says, and don't run the update again. With
+`reason: apps_open`, the apps in `processes` would close with the old gateway: ask the user
+to save and quit them, then run `meshy-dcc gateway restart`. On macOS, before updating from
+0.4.2 or earlier, have the user save and quit the apps Meshy DCC opened: that version closes
+them without asking. Add
 `--no-restart` when the user wants the gateway left running; it then picks up the update
 on its next start, or at once with `meshy-dcc gateway restart`.
 

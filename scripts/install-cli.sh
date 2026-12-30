@@ -47,6 +47,51 @@ fail() {
     exit 1
 }
 
+# open_apps: the apps that would close together with the background service, as
+# "Blender (PID 819), Maya (PID 900)". macOS ends the process group of a service
+# with it, and releases up to 0.4.2 left the apps they opened in that group.
+# The same rules as crates/meshy-dcc-gateway-ensure/src/open_apps.rs: Meshy DCC's
+# own programs and ended processes do not count, nor do an app's own helpers
+# while it runs.
+open_apps() {
+    service="$(launchctl print "gui/$(id -u)/ai.meshy.dcc.gateway" 2>/dev/null \
+        | awk '$1 == "pid" && $2 == "=" { print $3; exit }')"
+    [ -n "$service" ] || return 0
+    processes="$(ps -axww -o pid=,ppid=,pgid=,stat=,comm=)" || return 1
+    printf '%s\n' "$processes" | sort -n | awk -v service="$service" '
+        $3 != service || $4 ~ /^Z/ { next }
+        {
+            pid = $1
+            parent = $2
+            sub(/^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+[^[:space:]]+[[:space:]]+/, "")
+            name = $0
+            sub(/^.*\//, "", name)
+            if (name ~ /^meshy-dcc(-|$)/ || name == "dcc-cua") next
+            if (match($0, /[^\/]+\.app\//)) name = substr($0, RSTART, RLENGTH - 5)
+            pids[++count] = pid
+            parents[pid] = parent
+            names[pid] = name
+        }
+        END {
+            for (i = 1; i <= count; i++) {
+                pid = pids[i]
+                if ((parents[pid] in names) && names[parents[pid]] == names[pid]) continue
+                printf "%s%s (PID %s)", separator, names[pid], pid
+                separator = ", "
+            }
+        }'
+}
+
+# Stop before anything is replaced: setting up the new version stops the running
+# one.
+keep_open_apps() {
+    [ "$OS" = Darwin ] || return 0
+    case "$NO_SERVICE" in 1 | true | TRUE | yes | YES) return 0 ;; esac
+    APPS="$(open_apps)" || fail "could not check which apps would close with the Meshy DCC background service"
+    [ -z "$APPS" ] || fail "these apps would close together with the Meshy DCC background service, so nothing was installed: $APPS
+Save your work and quit them (in Activity Monitor if there is no window), then run this installer again."
+}
+
 download_to() {
     url="$1"
     output="$2"
@@ -113,6 +158,8 @@ if [ "$OS" = Linux ]; then
         *) fail "could not read this system's glibc version (getconf reported: ${LIBC:-nothing}); meshy-dcc needs glibc 2.28 or newer and does not run on musl systems such as Alpine Linux" ;;
     esac
 fi
+
+keep_open_apps
 
 # The latest version: latest.txt on either CDN host (served uncached), else the
 # GitHub Release redirect releases/latest -> releases/tag/v<version>.
@@ -331,6 +378,8 @@ if [ "$HAS_SERVER" = "0" ]; then
     rm -f "$SERVER_TMP"
     ln -s meshy-dcc "$SERVER_TMP"
 fi
+# Again: an app may have been opened during the download.
+keep_open_apps
 mv -f "$SERVER_TMP" "$SERVER"
 mv -f "$CLI_TMP" "$TARGET"
 printf 'Installed verified meshy-dcc %s to %s\n' "$REQUESTED_VERSION" "$INSTALL_DIR"
@@ -344,8 +393,14 @@ case "$NO_SERVICE" in
         echo "Skipping background service and meshy-dcc:// registration (--no-service / MESHY_DCC_NO_SERVICE=1)."
         ;;
     *)
-        "$TARGET" --output human service install \
-            || echo "Could not finish background service setup. Run: meshy-dcc service install" >&2
+        SERVICE_STATUS=0
+        "$TARGET" --output human service install || SERVICE_STATUS=$?
+        # 7: an app was opened just now, and the message above says what to do.
+        case "$OS/$SERVICE_STATUS" in
+            */0) ;;
+            Darwin/7) exit 1 ;;
+            *) echo "Could not finish background service setup. Run: meshy-dcc service install" >&2 ;;
+        esac
         ;;
 esac
 

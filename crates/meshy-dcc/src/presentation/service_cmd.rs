@@ -3,6 +3,8 @@
 use std::path::PathBuf;
 
 use clap::Subcommand;
+#[cfg(feature = "gateway")]
+use meshy_dcc_gateway_ensure::open_apps::{APPS_OPEN, AppsOpen, RETRY_COMMAND};
 use serde_json::Value;
 
 use crate::application::service;
@@ -47,17 +49,45 @@ pub(crate) async fn run(action: ServiceAction, base_url: &str) -> anyhow::Result
             }
             #[cfg(feature = "gateway")]
             {
-                let mut value =
-                    service::install_service(&service::InstallOptions { dry_run, app })?;
-                if value["status"] == "installed" {
-                    value["gateway_restart"] = restart_onto_this_install(base_url, &value).await;
-                }
-                Ok(value)
+                let from_app = app.is_some();
+                install(service::InstallOptions { dry_run, app }, base_url)
+                    .await
+                    .map_err(|error| match error.downcast::<AppsOpen>() {
+                        Ok(open) if from_app => AppsOpen {
+                            retry: "open Meshy DCC again",
+                            ..open
+                        }
+                        .into(),
+                        Ok(open) => open.into(),
+                        Err(error) => error,
+                    })
             }
         }
         ServiceAction::Status => service::service_status().await,
         ServiceAction::Uninstall { dry_run } => service::uninstall_service(dry_run),
     }
+}
+
+#[cfg(feature = "gateway")]
+async fn install(options: service::InstallOptions, base_url: &str) -> anyhow::Result<Value> {
+    #[cfg(target_os = "macos")]
+    if !options.dry_run {
+        service::check_open_apps(&options, base_url).await?;
+    }
+    let mut value = service::install_service(&options)?;
+    if value["status"] == "installed" {
+        let restart = restart_onto_this_install(base_url, &value).await;
+        // An app opened after the check above.
+        if restart["reason"] == APPS_OPEN {
+            return Err(AppsOpen {
+                apps: serde_json::from_value(restart["processes"].clone())?,
+                retry: RETRY_COMMAND,
+            }
+            .into());
+        }
+        value["gateway_restart"] = restart;
+    }
+    Ok(value)
 }
 
 /// Keep dry-run plans and status queries detailed.

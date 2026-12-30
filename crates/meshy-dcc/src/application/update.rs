@@ -15,4 +15,6 @@ pub use cache::{
     cached_cli_update, is_background_refresh, just_applied_status, record_cli_update,
     spawn_cli_update_refresh, update_checks_turned_off,
 };
+#[cfg(target_os = "macos")]
+pub use gateway_restart::service_install_stops_gateway;
 pub use gateway_restart::{restart_local_gateway, restart_local_gateway_with};

@@ -62,6 +62,17 @@ one version line.
 
 ### Fixed
 
+- On macOS, updating from 0.4.2 or earlier no longer closes the apps that Meshy
+  DCC opened. The install script, the Meshy DCC app, `meshy-dcc service install`
+  and `meshy-dcc gateway restart` or `stop` name the open apps and leave the
+  running version alone. Save your work, quit those apps, then do the same
+  again. Apps you opened yourself are not affected.
+  **Before you update from 0.4.2 or earlier with
+  `meshy-dcc update apply --yes`, save your work and quit the apps that Meshy
+  DCC opened.** That command is part of the old version and still closes them,
+  and so does a crash of the old version. After "Update now" the page can say
+  that Meshy DCC did not come back as the new version: quit those apps, then
+  press the button again.
 - On macOS, an app that Meshy DCC opened stays open, with its unsaved work, when
   the background service stops, restarts, crashes or is updated. Its connector
   finds the new service by itself. Before, the app was closed without asking.
@@ -72,6 +83,8 @@ one version line.
   paths and points out older versions that come first.
 - On Windows, a connector using this release can find the newer registered
   gateway even if its app still has the old script directory first on PATH.
+- `install.ps1` no longer stops before it sets up the background service when
+  the step that installs the agent Skill ends very quickly.
 - The Windows link handler identifies itself as Meshy DCC in browser prompts.
 - Running an older CLI leaves an agent Skill updated by this release alone.
 - The overview says the gateway keeps running when its idle timer is off.
