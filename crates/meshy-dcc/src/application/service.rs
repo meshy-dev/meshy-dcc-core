@@ -1339,13 +1339,19 @@ fn is_launch_agent_loaded(plan: &MacOsServicePlan) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-/// By its label: the LaunchAgent it was loaded from may be gone.
+/// By its label: the LaunchAgent it was loaded from may be gone. launchd then
+/// answers before the job has ended, and refuses to load it again until it has.
 #[cfg(target_os = "macos")]
 fn boot_out(plan: &MacOsServicePlan) {
     let _ = std::process::Command::new("launchctl")
         .arg("bootout")
         .arg(service_target(plan))
         .output();
+    // launchd kills a job that takes longer than its `ExitTimeOut` to end.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while is_launch_agent_loaded(plan) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 #[cfg(target_os = "macos")]

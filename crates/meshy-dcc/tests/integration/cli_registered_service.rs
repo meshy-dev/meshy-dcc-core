@@ -31,6 +31,10 @@ if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
   pid=
 fi
 if [ "$1" = bootstrap ]; then
+  if [ -e "$FAKE_MANAGER/loaded" ]; then
+    echo 'Bootstrap failed: 5: Input/output error' >&2
+    exit 5
+  fi
   echo "$3" > "$FAKE_MANAGER/loaded"
   set -- kickstart
 fi
@@ -54,9 +58,11 @@ case "$1" in
     ) </dev/null >>"$FAKE_MANAGER/log" 2>&1 &
     echo $! > "$FAKE_MANAGER/pid" ;;
   kill) kill "$pid" ;;
+  # By label, launchd answers before the job is gone.
   bootout)
-    rm "$FAKE_MANAGER/loaded"
-    [ -z "$pid" ] || kill -KILL -- "-$pid" ;;
+    ( sleep 1
+      [ -z "$pid" ] || kill -KILL -- "-$pid"
+      rm "$FAKE_MANAGER/loaded" ) </dev/null >/dev/null 2>&1 & ;;
 esac
 "#;
 
@@ -432,7 +438,13 @@ fn a_service_that_would_take_open_apps_with_it_is_not_stopped() {
     }
     std::thread::sleep(Duration::from_millis(200));
     service.run(&["gateway", "restart", "--port", &port]);
-    assert_ne!(service.service_pid(), before.0);
+    let restarted = service.service_pid().unwrap();
+    assert_ne!(Some(restarted), before.0);
+
+    // launchd refuses to load a service again until the old job is gone, so a
+    // stop that `service install` builds on has to last until then.
+    service.run(&["service", "uninstall"]);
+    assert!(!runs(restarted) && !service.path("loaded").exists());
 }
 
 /// Update now of a release up to 0.4.2 replaces the program and then runs the
