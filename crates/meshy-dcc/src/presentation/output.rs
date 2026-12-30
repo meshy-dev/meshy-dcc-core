@@ -178,6 +178,7 @@ pub fn error_envelope(error: &anyhow::Error) -> ErrorEnvelope {
     use crate::application::client::ClientError;
     use crate::domain::refusal::{Refusal, RefusalKind};
     use crate::infra::http::HttpError;
+    use meshy_dcc_gateway_ensure::open_apps;
 
     let message = format!("{error:#}");
     if let Some(refusal) = error
@@ -198,6 +199,15 @@ pub fn error_envelope(error: &anyhow::Error) -> ErrorEnvelope {
         return ErrorEnvelope::new(code, message, exit_code)
             .with_retryable(refusal.kind == RefusalKind::Unavailable)
             .with_details(Value::Object(details));
+    }
+
+    if let Some(open) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<open_apps::AppsOpen>())
+    {
+        return ErrorEnvelope::new("CONFLICT", message, ExitCode::Conflict).with_details(
+            serde_json::json!({ "reason": open_apps::APPS_OPEN, "processes": open.apps }),
+        );
     }
 
     #[cfg(feature = "meshy-cloud")]

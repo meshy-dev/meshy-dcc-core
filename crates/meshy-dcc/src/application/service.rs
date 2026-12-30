@@ -7,6 +7,8 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+#[cfg(target_os = "macos")]
+use meshy_dcc_gateway_ensure::open_apps;
 use meshy_dcc_gateway_ensure::registered_service::DEFAULT_GATEWAY_PORT;
 use serde::Serialize;
 
@@ -557,27 +559,12 @@ pub fn install_service(opts: &InstallOptions) -> anyhow::Result<serde_json::Valu
 
     #[cfg(target_os = "macos")]
     {
-        let (cli_bin, runtime, handler) = match &opts.app {
-            Some(app) => {
-                let app = validate_packaged_app(app)?;
-                let from_dir = exe
-                    .parent()
-                    .context("meshy-dcc executable has no parent directory")?
-                    .to_path_buf();
-                let to_dir = home.join(".local").join("bin");
-                let runtime = plan_runtime_copy(&from_dir, &to_dir);
-                (
-                    to_dir.join("meshy-dcc"),
-                    Some(runtime),
-                    MacUrlHandler::App(app),
-                )
-            }
-            None => match find_packaged_app(&home) {
-                Some(app) => (exe.clone(), None, MacUrlHandler::App(app)),
-                None => (exe.clone(), None, MacUrlHandler::Generated),
-            },
-        };
-        let plan = build_macos_plan(&home, &cli_bin);
+        let MacInstall {
+            cli_bin,
+            runtime,
+            handler,
+            plan,
+        } = plan_macos_install(opts, &exe, &home)?;
         let profile = opts.app.as_ref().and_then(|_| {
             let dir = cli_bin.parent()?;
             let profile = shell_profile_for(login_shell().as_deref(), &home)?;
@@ -597,13 +584,7 @@ pub fn install_service(opts: &InstallOptions) -> anyhow::Result<serde_json::Valu
                 })),
             }));
         }
-        if let Some(runtime) = &runtime {
-            apply_runtime_copy(runtime)?;
-        }
-        let reload = runtime
-            .as_ref()
-            .is_some_and(|runtime| runtime.action == RuntimeCopyAction::Copy);
-        apply_macos_install(&plan, &handler, reload)?;
+        apply_macos_install(&plan, &handler, runtime.as_ref())?;
         if let Some((path, line)) = &profile {
             append_path_line(path, line)?;
         }
@@ -812,6 +793,87 @@ pub fn uninstall_service(dry_run: bool) -> anyhow::Result<serde_json::Value> {
     }
 }
 
+/// What `service install` is going to do on macOS.
+#[cfg(target_os = "macos")]
+struct MacInstall {
+    cli_bin: PathBuf,
+    runtime: Option<RuntimeCopyPlan>,
+    handler: MacUrlHandler,
+    plan: MacOsServicePlan,
+}
+
+#[cfg(target_os = "macos")]
+fn plan_macos_install(
+    opts: &InstallOptions,
+    exe: &Path,
+    home: &Path,
+) -> anyhow::Result<MacInstall> {
+    let (cli_bin, runtime, handler) = match &opts.app {
+        Some(app) => {
+            let app = validate_packaged_app(app)?;
+            let from_dir = exe
+                .parent()
+                .context("meshy-dcc executable has no parent directory")?
+                .to_path_buf();
+            let to_dir = home.join(".local").join("bin");
+            let runtime = plan_runtime_copy(&from_dir, &to_dir);
+            (
+                to_dir.join("meshy-dcc"),
+                Some(runtime),
+                MacUrlHandler::App(app),
+            )
+        }
+        None => match find_packaged_app(home) {
+            Some(app) => (exe.to_path_buf(), None, MacUrlHandler::App(app)),
+            None => (exe.to_path_buf(), None, MacUrlHandler::Generated),
+        },
+    };
+    let plan = build_macos_plan(home, &cli_bin);
+    Ok(MacInstall {
+        cli_bin,
+        runtime,
+        handler,
+        plan,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn copies_runtime(runtime: Option<&RuntimeCopyPlan>) -> bool {
+    runtime.is_some_and(|runtime| runtime.action == RuntimeCopyAction::Copy)
+}
+
+/// Whether the LaunchAgent on disk is already the one `plan` writes.
+#[cfg(target_os = "macos")]
+fn launch_agent_unchanged(plan: &MacOsServicePlan) -> bool {
+    std::fs::read_to_string(&plan.plist_path).is_ok_and(|existing| existing == plan.plist_xml)
+}
+
+/// Refuse a `service install` that would stop the running service while apps
+/// would close with it. Changes nothing; installing checks once more right
+/// before it stops the service.
+#[cfg(target_os = "macos")]
+pub async fn check_open_apps(opts: &InstallOptions, base_url: &str) -> anyhow::Result<()> {
+    let Err(error) = open_apps::check(None) else {
+        return Ok(());
+    };
+    let exe = meshy_dcc_updater::current_exe().context("resolving current meshy-dcc executable")?;
+    let home = dirs::home_dir().context("could not determine user home directory")?;
+    let install = plan_macos_install(opts, &exe, &home)?;
+    let version = install
+        .runtime
+        .as_ref()
+        .filter(|runtime| runtime.action == RuntimeCopyAction::KeepInstalled)
+        .and_then(|runtime| runtime.installed_version.as_deref())
+        .unwrap_or(env!("CARGO_PKG_VERSION"));
+    if copies_runtime(install.runtime.as_ref())
+        || !launch_agent_unchanged(&install.plan)
+        || super::update::service_install_stops_gateway(base_url, version).await
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Which app handles `meshy-dcc://` on macOS.
 #[cfg(target_os = "macos")]
 enum MacUrlHandler {
@@ -917,43 +979,56 @@ fn plan_runtime_copy(from_dir: &Path, to_dir: &Path) -> RuntimeCopyPlan {
     }
 }
 
-/// Copy the binaries (each through a temporary file and a rename, so a running
-/// gateway keeps its open file), executable and without the quarantine flag
-/// the app may carry from the download.
+/// Copies of the app's binaries next to the installed ones, which they do not
+/// replace yet. Dropping them removes the copies.
 #[cfg(target_os = "macos")]
-fn apply_runtime_copy(plan: &RuntimeCopyPlan) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+struct StagedRuntime<'a> {
+    plan: &'a RuntimeCopyPlan,
+    copies: Vec<(tempfile::TempPath, PathBuf)>,
+}
 
-    let server = plan.to_dir.join("meshy-dcc-server");
-    if plan.action != RuntimeCopyAction::Copy {
-        // Repair an earlier single-binary install without replacing a real
-        // server belonging to a newer installation.
-        if !server.exists() {
-            install_server_link(&plan.to_dir, &server)?;
+#[cfg(target_os = "macos")]
+impl<'a> StagedRuntime<'a> {
+    /// Copy the binaries, executable and without the quarantine flag the app
+    /// may carry from the download.
+    fn new(plan: &'a RuntimeCopyPlan) -> anyhow::Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut copies = Vec::new();
+        if plan.action == RuntimeCopyAction::Copy {
+            std::fs::create_dir_all(&plan.to_dir)
+                .with_context(|| format!("creating {}", plan.to_dir.display()))?;
+            for name in RUNTIME_BINARIES {
+                let src = plan.from_dir.join(name);
+                let tmp = plan.to_dir.join(format!(".{name}.{}", std::process::id()));
+                let tmp = tempfile::TempPath::try_from_path(tmp)?;
+                std::fs::copy(&src, &tmp).with_context(|| {
+                    format!("copying {} to {}", src.display(), plan.to_dir.display())
+                })?;
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+                clear_quarantine(&tmp);
+                copies.push((tmp, plan.to_dir.join(name)));
+            }
         }
-        return Ok(());
+        Ok(Self { plan, copies })
     }
-    std::fs::create_dir_all(&plan.to_dir)
-        .with_context(|| format!("creating {}", plan.to_dir.display()))?;
-    for name in RUNTIME_BINARIES {
-        let src = plan.from_dir.join(name);
-        let dst = plan.to_dir.join(name);
-        let tmp = plan.to_dir.join(format!(".{name}.{}", std::process::id()));
-        let result = (|| -> anyhow::Result<()> {
-            std::fs::copy(&src, &tmp).with_context(|| {
-                format!("copying {} to {}", src.display(), plan.to_dir.display())
-            })?;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
-            clear_quarantine(&tmp);
-            std::fs::rename(&tmp, &dst).with_context(|| format!("replacing {}", dst.display()))?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
+
+    /// Put the copies in place, each with a rename, so a running gateway keeps
+    /// its open file.
+    fn install(self) -> anyhow::Result<()> {
+        let server = self.plan.to_dir.join("meshy-dcc-server");
+        // Without a copy, only repair an earlier single-binary install. A real
+        // server there belongs to a newer installation.
+        let link = !self.copies.is_empty() || !server.exists();
+        for (copy, target) in self.copies {
+            copy.persist(&target)
+                .with_context(|| format!("replacing {}", target.display()))?;
         }
-        result?;
+        if link {
+            install_server_link(&self.plan.to_dir, &server)?;
+        }
+        Ok(())
     }
-    install_server_link(&plan.to_dir, &server)
 }
 
 #[cfg(target_os = "macos")]
@@ -1143,13 +1218,14 @@ fn install_macos_shell_fallback_app(plan: &MacOsServicePlan) -> anyhow::Result<(
     Ok(())
 }
 
+/// Reload the service when its LaunchAgent or its runtime changes. Otherwise
+/// leave a running one alone. The CLI checks the running version after
+/// registration.
 #[cfg(target_os = "macos")]
-/// Reload when a new runtime was copied in. Otherwise leave an unchanged
-/// running agent alone. The CLI checks the running version after registration.
 fn apply_macos_install(
     plan: &MacOsServicePlan,
     handler: &MacUrlHandler,
-    reload: bool,
+    runtime: Option<&RuntimeCopyPlan>,
 ) -> anyhow::Result<()> {
     // Only the generated applet may be replaced: anything else at that path
     // (the Meshy DCC app dragged to ~/Applications is found as `App` above)
@@ -1164,14 +1240,36 @@ fn apply_macos_install(
         );
     }
 
-    if let Some(parent) = plan.plist_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::create_dir_all(&plan.log_dir)?;
-    let unchanged =
-        std::fs::read_to_string(&plan.plist_path).is_ok_and(|existing| existing == plan.plist_xml);
-    if !unchanged {
-        std::fs::write(&plan.plist_path, &plan.plist_xml)?;
+    let staged = runtime.map(StagedRuntime::new).transpose()?;
+    let install_files = || -> anyhow::Result<()> {
+        if let Some(staged) = staged {
+            staged.install()?;
+        }
+        if let Some(parent) = plan.plist_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::create_dir_all(&plan.log_dir)?;
+        if !launch_agent_unchanged(plan) {
+            std::fs::write(&plan.plist_path, &plan.plist_xml)?;
+        }
+        Ok(())
+    };
+    if is_launch_agent_loaded(plan) {
+        if copies_runtime(runtime) || !launch_agent_unchanged(plan) {
+            replace_launch_agent(
+                || open_apps::check(None),
+                || boot_out(plan),
+                install_files,
+                || boot_in(plan),
+            )?;
+        } else {
+            install_files()?;
+            // Without -k this starts a stopped job but never replaces a live one.
+            launchctl_start(&["kickstart", &format!("{}/{}", gui_domain(), plan.label)])?;
+        }
+    } else {
+        install_files()?;
+        boot_in(plan)?;
     }
 
     match handler {
@@ -1198,40 +1296,71 @@ fn apply_macos_install(
             }
         }
     }
+    Ok(())
+}
 
-    let uid = unsafe { libc::getuid() };
-    let domain = format!("gui/{uid}");
-    let loaded = std::process::Command::new("launchctl")
+/// Stop the service, change its files and start it, unless `check` refuses.
+/// Nothing comes between the check and the stop, so an app opened in between
+/// has the least time to be missed. Once stopped, the service is started again
+/// even if its files could not all be changed.
+#[cfg(target_os = "macos")]
+fn replace_launch_agent(
+    check: impl FnOnce() -> anyhow::Result<()>,
+    stop: impl FnOnce(),
+    install_files: impl FnOnce() -> anyhow::Result<()>,
+    start: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    check()?;
+    stop();
+    let installed = install_files();
+    let started = start();
+    installed.and(started)
+}
+
+#[cfg(target_os = "macos")]
+fn gui_domain() -> String {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    format!("gui/{}", unsafe { libc::getuid() })
+}
+
+#[cfg(target_os = "macos")]
+fn is_launch_agent_loaded(plan: &MacOsServicePlan) -> bool {
+    std::process::Command::new("launchctl")
         .arg("print")
-        .arg(format!("{domain}/{}", plan.label))
+        .arg(format!("{}/{}", gui_domain(), plan.label))
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
-        .is_ok_and(|status| status.success());
-    let output = if loaded && unchanged && !reload {
-        // Without -k this starts a stopped job but never replaces a live one.
-        std::process::Command::new("launchctl")
-            .arg("kickstart")
-            .arg(format!("{domain}/{}", plan.label))
-            .output()?
-    } else {
-        if loaded {
-            let _ = std::process::Command::new("launchctl")
-                .args(["bootout", &domain])
-                .arg(&plan.plist_path)
-                .output();
-        }
-        std::process::Command::new("launchctl")
-            .args(["bootstrap", &domain])
-            .arg(&plan.plist_path)
-            .output()?
-    };
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(target_os = "macos")]
+fn boot_out(plan: &MacOsServicePlan) {
+    let _ = std::process::Command::new("launchctl")
+        .args(["bootout", &gui_domain()])
+        .arg(&plan.plist_path)
+        .output();
+}
+
+#[cfg(target_os = "macos")]
+fn boot_in(plan: &MacOsServicePlan) -> anyhow::Result<()> {
+    launchctl_start(&[
+        "bootstrap",
+        &gui_domain(),
+        &plan.plist_path.display().to_string(),
+    ])
+}
+
+#[cfg(target_os = "macos")]
+fn launchctl_start(args: &[&str]) -> anyhow::Result<()> {
+    let output = std::process::Command::new("launchctl")
+        .args(args)
+        .output()?;
     anyhow::ensure!(
         output.status.success(),
         "Could not start the login service: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     );
-
     Ok(())
 }
 
@@ -1245,6 +1374,7 @@ pub(super) fn restart_service() -> anyhow::Result<()> {
 
 #[cfg(target_os = "macos")]
 pub(super) fn restart_service() -> anyhow::Result<()> {
+    open_apps::check(None)?;
     let uid = unsafe { libc::getuid() };
     let output = std::process::Command::new("launchctl")
         .args([
@@ -1263,13 +1393,9 @@ pub(super) fn restart_service() -> anyhow::Result<()> {
 
 #[cfg(target_os = "macos")]
 fn apply_macos_uninstall(plan: &MacOsServicePlan) -> anyhow::Result<()> {
-    let uid = unsafe { libc::getuid() };
-    let domain = format!("gui/{uid}");
     if plan.plist_path.exists() {
-        let _ = std::process::Command::new("launchctl")
-            .args(["bootout", &domain])
-            .arg(&plan.plist_path)
-            .status();
+        open_apps::check(None)?;
+        boot_out(plan);
         std::fs::remove_file(&plan.plist_path)?;
     }
     if is_generated_applet(&plan.app_bundle_path) {
@@ -1339,6 +1465,67 @@ fn query_windows_reg_value(key: &str, value_name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An app can open after the first check, while the new files are prepared.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_app_that_opens_before_the_service_stops_leaves_everything_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("bundle");
+        let bin = dir.path().join("bin");
+        for (folder, text) in [(&bundle, "new"), (&bin, "old")] {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join("meshy-dcc"), text).unwrap();
+        }
+        let runtime = RuntimeCopyPlan {
+            from_dir: bundle,
+            to_dir: bin.clone(),
+            bundled_version: "0.4.3".into(),
+            installed_version: Some("0.4.2".into()),
+            action: RuntimeCopyAction::Copy,
+        };
+        let files = || {
+            let mut files: Vec<_> = std::fs::read_dir(&bin)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .map(|path| (path.clone(), std::fs::read_to_string(path).unwrap()))
+                .collect();
+            files.sort();
+            files
+        };
+        let before = files();
+
+        let staged = StagedRuntime::new(&runtime).unwrap();
+        assert_eq!(files().len(), 2, "the copy is ready before the check");
+        let refused = replace_launch_agent(
+            || anyhow::bail!("Blender is open"),
+            || panic!("the service was stopped"),
+            || staged.install(),
+            || panic!("the service was started"),
+        );
+        assert_eq!(refused.unwrap_err().to_string(), "Blender is open");
+        assert_eq!(files(), before);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_stopped_service_is_started_again_even_when_its_files_cannot_be_changed() {
+        let steps = std::cell::RefCell::new(Vec::new());
+        let result = replace_launch_agent(
+            || Ok(()),
+            || steps.borrow_mut().push("stop"),
+            || {
+                steps.borrow_mut().push("files");
+                anyhow::bail!("disk full")
+            },
+            || {
+                steps.borrow_mut().push("start");
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap_err().to_string(), "disk full");
+        assert_eq!(*steps.borrow(), ["stop", "files", "start"]);
+    }
 
     #[test]
     fn macos_plan_generates_valid_launch_agent_plist_and_url_handler_bundle() {
@@ -1695,7 +1882,7 @@ mod tests {
         let plan = plan_runtime_copy(&from, &to);
         assert_eq!(plan.action, RuntimeCopyAction::Copy);
         assert_eq!(plan.installed_version, None);
-        apply_runtime_copy(&plan).unwrap();
+        StagedRuntime::new(&plan).unwrap().install().unwrap();
 
         let mut names: Vec<String> = std::fs::read_dir(&to)
             .unwrap()
@@ -1724,11 +1911,11 @@ mod tests {
         };
         std::fs::remove_file(&server).unwrap();
         std::fs::remove_dir_all(from).unwrap();
-        apply_runtime_copy(&kept).unwrap();
+        StagedRuntime::new(&kept).unwrap().install().unwrap();
         assert_eq!(std::fs::read_link(&server).unwrap(), Path::new("meshy-dcc"));
         std::fs::remove_file(&server).unwrap();
         std::fs::write(&server, "separate").unwrap();
-        apply_runtime_copy(&kept).unwrap();
+        StagedRuntime::new(&kept).unwrap().install().unwrap();
         assert_eq!(std::fs::read_to_string(&server).unwrap(), "separate");
     }
 }

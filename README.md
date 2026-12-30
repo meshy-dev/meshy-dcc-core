@@ -111,6 +111,12 @@ on macOS and Linux, or set `$env:MESHY_DCC_NO_SERVICE = "1"` before running the
 PowerShell command. To remove them later, run `meshy-dcc service uninstall`;
 `meshy-dcc service status` shows what is registered.
 
+**Updating from 0.4.2 or earlier on macOS:** save your work and quit the apps
+that Meshy DCC opened first. The old version closes them when it stops. The
+install script and the Meshy DCC app check for this and change nothing while
+such an app is open; the old `meshy-dcc update apply --yes` does not check. Apps
+you opened yourself stay open.
+
 Then add a connector for each app, from `meshy-dcc ui` or with
 `meshy-dcc install --dcc-type <app>`.
 

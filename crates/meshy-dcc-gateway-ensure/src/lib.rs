@@ -27,6 +27,7 @@ use serde::Serialize;
 pub mod identity;
 pub mod idle_timeout;
 pub mod launch_flags;
+pub mod open_apps;
 mod port_holders;
 pub mod port_use;
 pub mod registered_service;

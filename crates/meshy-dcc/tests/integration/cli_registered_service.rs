@@ -23,8 +23,17 @@ const STOPPED: &str = "kill";
 #[cfg(target_os = "macos")]
 const MANAGER_SCRIPT: &str = r#"#!/bin/sh
 echo "$*" >> "$FAKE_MANAGER/calls"
+# A job leads its own process group, and launchd ends the group with the job.
+set -m
 pid=$(cat "$FAKE_MANAGER/pid" 2>/dev/null)
-kill -0 "$pid" 2>/dev/null || pid=
+if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+  kill -KILL -- "-$pid" 2>/dev/null
+  pid=
+fi
+if [ "$1" = bootstrap ]; then
+  echo "$3" > "$FAKE_MANAGER/loaded"
+  set -- kickstart
+fi
 [ -e "$FAKE_MANAGER/loaded" ] || exit 113
 case "$1" in
   print)
@@ -35,12 +44,19 @@ case "$1" in
     printf '\t}\n}\n' ;;
   kickstart)
     [ -z "$pid" ] || exit 0
-    # launchd passes on its own environment, not the caller's.
-    env -u MESHY_DCC_TELEMETRY -u DO_NOT_TRACK $(cat "$FAKE_MANAGER/environment") \
-      "$FAKE_MANAGER/meshy-dcc" gateway --gateway-persist --standby --port "$FAKE_PORT" \
-      </dev/null >>"$FAKE_MANAGER/log" 2>&1 &
+    # The apps of a gateway up to 0.4.2, which left them in its group.
+    ( for app in "$FAKE_MANAGER"/apps/*.app/Contents/MacOS/*; do
+        if [ -e "$app" ]; then "$app" 600 & fi
+      done
+      # launchd passes on its own environment, not the caller's.
+      exec env -u MESHY_DCC_TELEMETRY -u DO_NOT_TRACK $(cat "$FAKE_MANAGER/environment") \
+        "$FAKE_MANAGER/meshy-dcc" gateway --gateway-persist --standby --port "$FAKE_PORT" \
+    ) </dev/null >>"$FAKE_MANAGER/log" 2>&1 &
     echo $! > "$FAKE_MANAGER/pid" ;;
   kill) kill "$pid" ;;
+  bootout)
+    rm "$FAKE_MANAGER/loaded"
+    [ -z "$pid" ] || kill -KILL -- "-$pid" ;;
 esac
 "#;
 
@@ -236,6 +252,10 @@ impl Drop for Service {
         self.stop(self.port);
         if let Some(pid) = self.service_pid() {
             let _ = Command::new("kill").arg(pid.to_string()).output();
+            // With what launchd would end together with the service.
+            let _ = Command::new("kill")
+                .args(["--", &format!("-{pid}")])
+                .output();
         }
     }
 }
@@ -307,6 +327,179 @@ fn a_link_starts_the_registered_service_and_a_restart_leaves_it_to_launchd() {
     assert_eq!(idle_timeout(service.port), 0);
     // A forced restart would cut off the request that asked for the restart.
     assert!(!service.manager_calls().contains(FORCED));
+}
+
+#[cfg(target_os = "macos")]
+impl Service {
+    /// The running service has `names` open, as a release up to 0.4.2 leaves
+    /// them. Returns their processes, in the order of `names`.
+    fn with_open_apps(names: &[&str]) -> (Self, Vec<u32>) {
+        let service = Self::registered(true);
+        for name in names {
+            let program = service.path(&format!("apps/{name}.app/Contents/MacOS"));
+            std::fs::create_dir_all(&program).unwrap();
+            std::os::unix::fs::symlink("/bin/sleep", program.join(name)).unwrap();
+        }
+        service.run(&["ui", "--no-open"]);
+        std::fs::remove_dir_all(service.path("apps")).unwrap();
+        let listing = Command::new("ps")
+            .args(["-axww", "-o", "pid=,comm="])
+            .output()
+            .unwrap();
+        let listing = String::from_utf8_lossy(&listing.stdout).into_owned();
+        let pids = names
+            .iter()
+            .map(|name| {
+                let program = service.path(&format!("apps/{name}.app/Contents/MacOS/{name}"));
+                let line = listing
+                    .lines()
+                    .find(|line| line.ends_with(program.to_str().unwrap()))
+                    .unwrap_or_else(|| panic!("{name} does not run: {listing}"));
+                line.trim().split_once(' ').unwrap().0.parse().unwrap()
+            })
+            .collect();
+        (service, pids)
+    }
+
+    /// Everything a refused command must leave alone.
+    fn state(&self) -> (Option<u32>, Vec<u8>, String, Value) {
+        let agent = self.path("Library/LaunchAgents/ai.meshy.dcc.gateway.plist");
+        (
+            self.service_pid(),
+            std::fs::read(self.path("meshy-dcc")).unwrap(),
+            std::fs::read_to_string(agent).unwrap(),
+            get(self.port, "/admin/api/health").unwrap().1["version"].clone(),
+        )
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn runs(pid: u32) -> bool {
+    // SAFETY: signal 0 only asks whether the process exists.
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+/// A release up to 0.4.2 left the apps it opened in the service's process
+/// group, so stopping it for a new version closes them.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_service_that_would_take_open_apps_with_it_is_not_stopped() {
+    let (service, pids) = Service::with_open_apps(&["Fake Blender", "Fake Maya"]);
+    let before = service.state();
+    let port = service.port.to_string();
+    // `--restart` only knows the gateway by a file like the one it writes.
+    let pidfile = service.path("gateway.pid");
+    std::fs::write(&pidfile, before.0.unwrap().to_string()).unwrap();
+    for args in [
+        &["gateway", "restart", "--port", &port][..],
+        &["gateway", "stop", "--port", &port],
+        &[
+            "gateway",
+            "--restart",
+            "--daemon",
+            "--port",
+            &port,
+            "--pidfile",
+            pidfile.to_str().unwrap(),
+        ],
+        &["service", "install"],
+        &["service", "uninstall"],
+    ] {
+        let output = service.cli(service.port, args).output().unwrap();
+        assert_eq!(output.status.code(), Some(7), "{args:?}: {output:?}");
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["error"]["details"]["reason"], "apps_open", "{args:?}");
+        let mut expected = [
+            json!({"name": "Fake Blender", "pid": pids[0]}),
+            json!({"name": "Fake Maya", "pid": pids[1]}),
+        ];
+        expected.sort_by_key(|app| app["pid"].as_u64());
+        assert_eq!(
+            error["error"]["details"]["processes"],
+            json!(expected),
+            "{args:?}"
+        );
+        assert!(pids.iter().all(|pid| runs(*pid)), "{args:?}");
+        assert_eq!(service.state(), before, "{args:?}");
+    }
+    assert!(!service.path("Applications").exists());
+
+    // Saved and quit. The gateway that started them runs on, and so they stay
+    // zombies when they are its children.
+    for pid in pids {
+        // SAFETY: a process this test started.
+        unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    service.run(&["gateway", "restart", "--port", &port]);
+    assert_ne!(service.service_pid(), before.0);
+}
+
+/// Update now of a release up to 0.4.2 replaces the program and then runs the
+/// `gateway restart` of the new one.
+#[cfg(target_os = "macos")]
+#[test]
+fn update_now_can_be_repeated_after_a_refused_restart() {
+    let service = Service::registered(true);
+    let app = service.path("apps/Fake Blender.app/Contents/MacOS/Fake Blender");
+    std::fs::create_dir_all(app.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("/bin/sleep", &app).unwrap();
+    let manifest = serve_release(std::fs::read(service.path("meshy-dcc")).unwrap());
+    let mut start = service.cli(service.port, &["handle-url", "meshy-dcc://open?quiet=1"]);
+    json_output(
+        &start
+            .env("MESHY_DCC_UPDATE_MANIFEST_URL", manifest)
+            .output()
+            .unwrap(),
+    );
+    std::fs::remove_file(&app).unwrap();
+    let before = service.service_pid().unwrap();
+    let find_app = || {
+        let output = Command::new("pgrep").arg("-f").arg(&app).output().unwrap();
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .ok()
+    };
+    let pid = find_app().unwrap();
+    let restarts_end = || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let restart = format!("{} .*gateway restart", service.path("meshy-dcc").display());
+        std::thread::sleep(Duration::from_millis(500));
+        while Command::new("pgrep")
+            .args(["-f", &restart])
+            .output()
+            .unwrap()
+            .status
+            .success()
+        {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    for _ in 0..2 {
+        let (status, reply) = request("POST", service.port, "/admin/api/update").unwrap();
+        assert_eq!(
+            (status, &reply["status"]),
+            (202, &json!("restarting")),
+            "{reply}"
+        );
+        restarts_end();
+        assert_eq!(service.service_pid(), Some(before));
+        assert!(get(service.port, "/health").is_some() && find_app() == Some(pid));
+    }
+
+    // SAFETY: a process this test started.
+    unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+    let (status, reply) = request("POST", service.port, "/admin/api/update").unwrap();
+    assert_eq!(status, 202, "{reply}");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while service.service_pid() == Some(before) || get(service.port, "/health").is_none() {
+        assert!(Instant::now() < deadline, "{}", service.manager_calls());
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 /// The registry of this command knows nothing of the service, so it may not

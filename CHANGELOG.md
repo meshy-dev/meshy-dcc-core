@@ -62,6 +62,17 @@ one version line.
 
 ### Fixed
 
+- On macOS, updating from 0.4.2 or earlier no longer closes the apps that Meshy
+  DCC opened. The install script, the Meshy DCC app, `meshy-dcc service install`
+  and `meshy-dcc gateway restart` or `stop` name the open apps and leave the
+  running version alone. Save your work, quit those apps, then do the same
+  again. Apps you opened yourself are not affected.
+  **Before you update from 0.4.2 or earlier with
+  `meshy-dcc update apply --yes`, save your work and quit the apps that Meshy
+  DCC opened.** That command is part of the old version and still closes them,
+  and so does a crash of the old version. After "Update now" the page can say
+  that Meshy DCC did not come back as the new version: quit those apps, then
+  press the button again.
 - After a Windows script install, the Windows installer puts its copy first
   on the user PATH and removes verified older script binaries. Open a new
   terminal and restart agents. `meshy-dcc doctor` lists competing command

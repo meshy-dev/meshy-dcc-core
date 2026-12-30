@@ -284,6 +284,8 @@ pub async fn restart_gateway(args: &GatewayArgs) -> anyhow::Result<()> {
         return restart_spawn_new(args, args.launch_flags()).await;
     }
 
+    meshy_dcc_gateway_ensure::open_apps::check(Some(old_pid))?;
+
     // What this restart sets, then what the old gateway was started with.
     // Read before it stops and its registry row goes.
     let flags = args.launch_flags().or(recorded_launch_flags(args, old_pid));

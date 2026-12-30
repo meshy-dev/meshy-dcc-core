@@ -1,0 +1,12 @@
+    1     0     1 Ss   /sbin/launchd
+  603     1   603 S    /Users/a b/.local/bin/meshy-dcc
+  650   603   603 Z    <defunct>
+  700     1   700 S    /Users/a b/.local/bin/meshy-dcc
+  701   700   700 S    /Applications/Godot.app/Contents/MacOS/Godot
+  819   603   603 S    /Applications/Blender.app/Contents/MacOS/Blender
+  820   819   603 S    /Users/a b/Library/Application Support/Blender/meshy_dcc_core/bin/meshy-dcc-server
+  821   819   603 R    /Applications/Blender.app/Contents/Resources/5.3/python/bin/python3.13
+  900   603   603 S+   /Applications/Autodesk/Autodesk Maya 2026.app/Contents/MacOS/Maya
+  950   603   603 S    some tool
+  970     1   603 S    /Applications/Unity Hub/6000.3/Unity.app/Contents/Helpers/UnityLicensingClient.app/Contents/MacOS/Unity.Licensing.Client
+ 1000     1  1000 S    /Applications/Blender.app/Contents/MacOS/Blender

@@ -107,12 +107,30 @@ case "$1" in
     -m) echo %ARCH% ;;
     *) exit 1 ;;
 esac
-"""
-            .replace("%OS%", os_name)
-            .replace("%ARCH%", arch)
+""".replace("%OS%", os_name).replace("%ARCH%", arch)
         )
-    curl.chmod(0o755)
-    uname.chmod(0o755)
+    # Never the launchd of whoever runs the tests. SERVICE_PID is the process of
+    # an installed background service.
+    launchctl = bin_dir / "launchctl"
+    with launchctl.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(
+            """#!/bin/sh
+[ -n "${SERVICE_PID:-}" ] || exit 113
+printf 'gui/501/ai.meshy.dcc.gateway = {\\n\\tstate = running\\n\\tpid = %s\\n}\\n' "$SERVICE_PID"
+"""
+        )
+    # The processes in PROCESSES, or in PROCESSES_LATER once it was asked.
+    ps = bin_dir / "ps"
+    with ps.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(
+            """#!/bin/sh
+[ -n "${PROCESSES:-}" ] || exit 1
+if [ -e "$ARG_LOG.ps" ]; then cat "${PROCESSES_LATER:-$PROCESSES}"; else cat "$PROCESSES"; fi
+echo "$*" >> "$ARG_LOG.ps"
+"""
+        )
+    for tool in (curl, uname, launchctl, ps):
+        tool.chmod(0o755)
 
 
 def _run_sh_installer(
@@ -462,6 +480,113 @@ NEEDS_SYMLINKS = pytest.mark.skipif(
 )
 # Folder names with what a double-quoted shell line treats specially; Windows
 # folder names can't hold " or \, nor a line break or ':'.
+SERVICE_GROUP = ROOT / "tests" / "fixtures" / "macos-service-group.txt"
+OPEN_APPS = "Blender (PID 819), Autodesk Maya 2026 (PID 900), some tool (PID 950), Unity (PID 970)"
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    return {str(path.relative_to(root)): path.read_bytes() for path in sorted(root.rglob("*")) if path.is_file()}
+
+
+def _installed(tmp_path: Path) -> dict[str, bytes]:
+    install = tmp_path / "install"
+    install.mkdir()
+    for name in ("meshy-dcc", "meshy-dcc-server"):
+        (install / name).write_bytes(b"earlier version")
+    return _tree(install)
+
+
+def _processes(tmp_path: Path, name: str, text: str) -> str:
+    path = tmp_path / name
+    path.write_text(text, encoding="utf-8")
+    return _shell_path(path)
+
+
+@pytest.mark.parametrize("piped_to_bash", [False, True])
+def test_sh_installs_nothing_while_apps_would_close_with_the_service(tmp_path: Path, piped_to_bash: bool) -> None:
+    before = _installed(tmp_path)
+    env = {"SERVICE_PID": "603", "PROCESSES": _shell_path(SERVICE_GROUP)}
+    result = _install_sh(tmp_path, env=env, piped_to_bash=piped_to_bash)
+
+    assert result.returncode == 1
+    assert f"nothing was installed: {OPEN_APPS}\n" in result.stderr
+    assert "Save your work and quit them" in result.stderr
+    assert "then run this installer again." in result.stderr
+    # Names and process IDs only.
+    assert "/Applications" not in result.stderr
+    assert _tree(tmp_path / "install") == before
+    assert _home_files(tmp_path) == {}
+    assert not (tmp_path / "requests.log").exists()
+    assert not (tmp_path / "args.log").exists()
+
+
+def test_sh_an_app_opened_during_the_download_still_stops_the_install(tmp_path: Path) -> None:
+    before = _installed(tmp_path)
+    alone = _processes(tmp_path, "alone", "  603     1   603 S    /home/a/meshy-dcc\n")
+    env = {"SERVICE_PID": "603", "PROCESSES": alone, "PROCESSES_LATER": _shell_path(SERVICE_GROUP)}
+    result = _install_sh(tmp_path, env=env)
+
+    assert result.returncode == 1
+    assert OPEN_APPS in result.stderr
+    assert (tmp_path / "requests.log").exists()
+    assert _tree(tmp_path / "install") == before
+    assert not (tmp_path / "args.log").exists()
+
+
+@pytest.mark.parametrize(
+    "listing",
+    [
+        pytest.param("  603     1   603 S    /a b/meshy-dcc\n", id="no app"),
+        pytest.param(
+            "  603     1   603 S    /a b/meshy-dcc\n  604   603   603 Z    (Blender)\n"
+            "  605     1   603 S    /a b/bin/meshy-dcc-server\n  606     1   603 S    dcc-cua\n",
+            id="only our own helpers and an app that quit",
+        ),
+        pytest.param(
+            "  603     1   603 S    /a b/meshy-dcc\n"
+            "  819     1   819 S    /Applications/Blender.app/Contents/MacOS/Blender\n",
+            id="an app in a group of its own",
+        ),
+    ],
+)
+def test_sh_installs_when_no_app_would_close_with_the_service(tmp_path: Path, listing: str) -> None:
+    env = {"SERVICE_PID": "603", "PROCESSES": _processes(tmp_path, "processes", listing)}
+    result = _install_sh(tmp_path, env=env)
+
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "install" / "meshy-dcc").read_bytes() == SH_BINARY
+    assert (tmp_path / "args.log").read_text(encoding="utf-8").splitlines() == [
+        "--output human agent-skill --execute",
+        "--output human service install",
+    ]
+
+
+def test_sh_without_the_service_step_open_apps_do_not_matter(tmp_path: Path) -> None:
+    env = {"SERVICE_PID": "603", "PROCESSES": _shell_path(SERVICE_GROUP)}
+    result = _install_sh(tmp_path, env=env, args=("--no-service",))
+
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "args.log").read_text(encoding="utf-8").splitlines() == ["--output human agent-skill --execute"]
+
+
+def test_sh_stops_when_the_processes_cannot_be_listed(tmp_path: Path) -> None:
+    before = _installed(tmp_path)
+    result = _install_sh(tmp_path, env={"SERVICE_PID": "603"})
+
+    assert result.returncode == 1
+    assert "could not check which apps would close" in result.stderr
+    assert _tree(tmp_path / "install") == before
+
+
+def test_sh_fails_when_the_service_step_finds_an_app_opened_just_now(tmp_path: Path) -> None:
+    binary = b'#!/bin/sh\n[ "$3" != service ] || { echo "Blender (PID 819) is open" >&2; exit 7; }\n'
+    result = _run_sh_installer(tmp_path, _manifest(platform="macos-arm64", binary=binary), binary)
+
+    assert result.returncode == 1
+    assert "Blender (PID 819) is open" in result.stderr
+    assert "Could not finish background service setup" not in result.stderr
+
+
 SPECIAL_DIR_NAMES = ["dollar$(touch PWNED)x", "tick`touch PWNED`x", "sp ace$HOME"]
 UNUSABLE_DIRS = [("{tmp}/a:b", None)]
 if os.name != "nt":
@@ -1102,9 +1227,7 @@ def test_sh_falls_back_to_the_github_release_when_both_cdn_hosts_are_unreachable
 
 def test_sh_a_failed_check_does_not_move_to_another_source(tmp_path: Path) -> None:
     binary = b"tampered"
-    result = _run_sh_installer(
-        tmp_path, _manifest(platform="macos-arm64", binary=binary, sha256="0" * 64), binary
-    )
+    result = _run_sh_installer(tmp_path, _manifest(platform="macos-arm64", binary=binary, sha256="0" * 64), binary)
 
     assert result.returncode != 0
     requests = (tmp_path / "requests.log").read_text(encoding="utf-8").splitlines()
@@ -1202,9 +1325,7 @@ def test_powershell_launcher_checksum_mismatch_installs_nothing(tmp_path: Path) 
 @pytest.mark.skipif(os.name == "nt", reason="Git Bash emulates Unix symlinks with copies")
 @pytest.mark.parametrize("transitional", [False, True])
 @pytest.mark.parametrize("upgrade", [False, True])
-def test_sh_multicall_installs_a_relative_server_link(
-    tmp_path: Path, transitional: bool, upgrade: bool
-) -> None:
+def test_sh_multicall_installs_a_relative_server_link(tmp_path: Path, transitional: bool, upgrade: bool) -> None:
     install_dir = tmp_path / "install"
     cli = install_dir / "meshy-dcc"
     server = install_dir / "meshy-dcc-server"
@@ -1245,9 +1366,7 @@ def test_sh_multicall_installs_a_relative_server_link(
 
 @pytest.mark.parametrize("transitional", [False, True])
 @pytest.mark.parametrize("upgrade", [False, True])
-def test_powershell_multicall_installs_a_server_hard_link(
-    tmp_path: Path, transitional: bool, upgrade: bool
-) -> None:
+def test_powershell_multicall_installs_a_server_hard_link(tmp_path: Path, transitional: bool, upgrade: bool) -> None:
     install_dir = tmp_path / "install"
     cli = install_dir / "meshy-dcc.exe"
     server = install_dir / "meshy-dcc-server.exe"

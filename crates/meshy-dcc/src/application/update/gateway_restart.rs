@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use meshy_dcc_gateway_ensure::open_apps::{APPS_OPEN, AppsOpen};
 use meshy_dcc_gateway_ensure::registered_service::replacement_idle_timeout;
 use serde_json::{Value, json};
 
@@ -124,6 +125,18 @@ pub async fn restart_local_gateway_with(
         persist,
         restart.err(),
     )
+}
+
+/// Whether [`restart_local_gateway_with`] would stop the running gateway to
+/// put the service of `target_version` in its place.
+#[cfg(target_os = "macos")]
+pub async fn service_install_stops_gateway(base_url: &str, target_version: &str) -> bool {
+    let Some((host, port)) = local_auto_gateway_target(&Endpoint::new(base_url)) else {
+        return false;
+    };
+    admin_health(&host, port).await.is_some_and(|health| {
+        refuse(&Running::from_health(&health), Some(target_version), true).is_none()
+    })
 }
 
 fn restart_request(
@@ -256,6 +269,16 @@ fn verify(
     persist: bool,
     error: Option<anyhow::Error>,
 ) -> Value {
+    if let Some(open) = error.as_ref().and_then(|it| it.downcast_ref::<AppsOpen>()) {
+        return json!({
+            "status": "failed",
+            "reason": APPS_OPEN,
+            "processes": open.apps,
+            "old_version": before.version,
+            "new_version": after.and_then(|after| after.version.clone()),
+            "message": open.to_string(),
+        });
+    }
     let message = error.as_ref().map(|error| format!("{error:#}"));
     let Some(after) = after else {
         // Nothing answers. After a refused restart that means it is stopped;

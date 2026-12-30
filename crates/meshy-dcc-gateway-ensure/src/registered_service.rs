@@ -239,7 +239,7 @@ impl RegisteredService {
     /// knows jobs by user and label only, so the path is what tells this home's
     /// service from another's.
     fn loaded_job(&self) -> Option<String> {
-        self.job().filter(|job| {
+        loaded_job().filter(|job| {
             job_field(job, "path").is_some_and(|path| same_path(Path::new(path), &self.definition))
         })
     }
@@ -252,7 +252,7 @@ impl RegisteredService {
     /// The process launchd runs for the service now.
     #[must_use]
     pub fn pid(&self) -> Option<u32> {
-        job_field(&self.job()?, "pid")?.parse().ok()
+        service_process()
     }
 
     /// Ask launchd to start the service. Does nothing while it runs.
@@ -270,10 +270,18 @@ impl RegisteredService {
             let _ = launchctl(&["kill", "SIGTERM", &launch_target()]);
         }
     }
+}
 
-    fn job(&self) -> Option<String> {
-        launchctl(&["print", &launch_target()])
-    }
+/// What launchd says about the job with our label, whichever home it is from.
+#[cfg(target_os = "macos")]
+fn loaded_job() -> Option<String> {
+    launchctl(&["print", &launch_target()])
+}
+
+/// The process launchd runs for that job now.
+#[cfg(target_os = "macos")]
+pub(crate) fn service_process() -> Option<u32> {
+    job_field(&loaded_job()?, "pid")?.parse().ok()
 }
 
 #[cfg(target_os = "macos")]
