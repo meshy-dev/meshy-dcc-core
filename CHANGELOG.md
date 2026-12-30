@@ -3,134 +3,115 @@
 Meshy DCC Core release notes. Crates, the Python wheel and the product share
 one version line.
 
-## 0.4.3 (unreleased)
+## 0.4.3 (2026-12-30)
+
+**On macOS, before updating from 0.4.2 or earlier, save your work and
+quit the apps that Meshy DCC opened.** The old version's
+`meshy-dcc update apply --yes` closes those apps without checking first.
 
 ### Added
 
-- The gateway has a read-only MCP tool, `lifecycle_read`, to list software,
-  check or wait for a lifecycle operation and see active work. Clients that
-  grant permission by tool name can allow it without a prompt. `lifecycle`
-  keeps all its actions, and still needs permission to change anything.
-- `meshy-dcc service install` works on Linux. A systemd user service starts
-  Meshy DCC at sign-in and again after a crash, and `meshy-dcc://` links open
-  it. Where systemd does not run user services, as in a container or in WSL with
-  systemd off, only the links are registered and the command says how to start
-  Meshy DCC yourself. `meshy-dcc doctor` and `meshy-dcc service status` report
-  how the service is doing, and name the program that holds its port.
-- Connectors can read the animations of a binary FBX file with
-  `meshy_dcc_core.fbx_takes`: list them, write temporary copies that hold one
-  each, or write a copy whose `Takes` section names them all, for apps that
-  otherwise import one animation or none.
-- Meshy DCC Core is published for Linux x86_64 with glibc 2.28 or newer: through
-  `install.sh`, npm, and a `manylinux_2_28` wheel. No app has a Linux connector
-  yet.
-- Models sent from the Meshy website can bring several animations. Meshy DCC
-  tells the connector which ones the file holds and whether it has a skeleton.
-  When some of them do not arrive, the Meshy DCC window says so instead of
-  showing a plain success, and the website learns how many did.
-- Connectors can declare `accepts_multiple_animations`, which `/webapp/v1/status`
-  reports, and check what they imported with
-  `meshy_dcc_core.asset_import.check_imported_animations`.
-- `meshy-dcc auth status --verify` asks Meshy for the email and plan of the
-  account that imports use, also with `MESHY_API_KEY`; add `--region cn` for a
-  meshy.cn key. It renews an expiring sign-in first. When Meshy cannot be asked, `account_error` says why and the
-  rest of the status is still shown. Without `--verify`, `auth status` reads
-  only this computer, as before.
-- Failed calls to Meshy's cloud have error codes of their own in the structured
-  output: `NOT_SIGNED_IN`, `ACCESS_DENIED`, `TASK_NOT_FOUND`, `PLAN_OR_CREDITS`,
-  `RATE_LIMITED` and `MESHY_UNAVAILABLE`, in place of `GENERAL_ERROR`. The exit
-  code stays 1.
+- Meshy DCC Core runs on Linux x86_64 with glibc 2.28 or newer. Install it
+  with `install.sh` or npm. A `manylinux_2_28` Python wheel is also available.
+  The bundled catalog does not yet include Linux connectors.
+- On Linux, `meshy-dcc service install` registers `meshy-dcc://` links and
+  sets up a systemd user service that starts at sign-in and after a crash.
+  Without a user service manager, it registers the links and shows how to
+  start the gateway by hand. Use `service status` or `doctor` to check it.
+- Models sent from the Meshy website can include several animations. Meshy
+  DCC tells the connector which animations to expect and whether the model
+  has a skeleton. If any animations are missing after import, the window
+  shows a warning and the website receives the counts.
+- Connectors can advertise `accepts_multiple_animations` in
+  `/webapp/v1/status` and check what arrived with
+  `meshy_dcc_core.asset_import.check_imported_animations`. The Python SDK's
+  `meshy_dcc_core.fbx_takes` can list animations in a binary FBX, split them
+  into temporary files or write a copy with a complete `Takes` section.
+- `meshy-dcc auth status --verify` checks the email and plan of the account
+  used for imports, including when you use `MESHY_API_KEY`. Add `--region cn`
+  for a meshy.cn key. If verification fails, `account_error` explains why.
+  Without `--verify`, the command still reads only local information.
+- The read-only MCP tool `lifecycle_read` lists software, checks or waits for
+  an operation and shows active work. Clients can allow these checks
+  separately from actions that change a project. `lifecycle` keeps all its
+  actions and permissions.
 
 ### Changed
 
-- The Windows installer starts installing when opened, without a welcome
-  page. When done it sends you back to the web page to continue sending, and
-  no longer opens the management page unless you tick "Open Meshy DCC".
-- The Windows installer shows the Meshy DCC logo and uses the Windows system
-  font, also in Chinese.
-- Sending a model to an app that is not running asks for your Meshy account
-  first when none is connected or it has to be connected again. The app
-  starts by itself once you have connected, and stays closed if you cancel.
-- A model with several animations is no longer sent to a connector that would
-  import only some of them. The import stops before the download with
-  `multiple_animations_not_supported` and says how to update the connector.
-- When telemetry is turned off only in the current terminal, a gateway started
-  there runs without the background service on macOS and Linux. The command now
-  says so, and how to turn telemetry off for good and keep the service.
-- When `meshy-dcc import --task-id` finds no such task, the error names the
-  account it looked in and says how to import the file with `--path`.
+- The Windows installer starts immediately and uses Meshy artwork and
+  Windows system fonts. It leaves the sending page in front when it finishes
+  unless you select "Open Meshy DCC". Browser prompts now name Meshy DCC.
+- The catalog includes updated builds of all 16 connectors from the 0.4.2
+  release, with further updates to Maya and 3ds Max 0.1.7.
+- When a send requires both sign-in and an app launch, Meshy DCC asks you
+  to connect your account first. Cancelling leaves the app closed. If you
+  open it while signing in, Meshy DCC uses that instance.
+- Sending several animations to a connector known to lose some stops before
+  download with `multiple_animations_not_supported` and update instructions.
+- Imports get two minutes for zero or one animation, plus 15 seconds for
+  each additional animation, up to ten minutes. An unknown count gets five
+  minutes. After a timeout, check the scene before sending again.
+- Cloud errors in CLI output now distinguish `NOT_SIGNED_IN`, `ACCESS_DENIED`,
+  `TASK_NOT_FOUND`, `PLAN_OR_CREDITS`, `RATE_LIMITED` and `MESHY_UNAVAILABLE`.
+  The exit code stays 1. If `import --task-id` cannot find a task, it helps
+  you check the account and suggests importing a local file with `--path`.
+- On macOS and Linux, disabling telemetry just for the current terminal
+  starts the gateway outside the background service. The command explains
+  how to keep the service with telemetry disabled permanently.
 
 ### Fixed
 
-- On macOS, updating from 0.4.2 or earlier no longer closes the apps that Meshy
-  DCC opened. The install script, the Meshy DCC app, `meshy-dcc service install`
-  and `meshy-dcc gateway restart` or `stop` name the open apps and leave the
-  running version alone. Save your work, quit those apps, then do the same
-  again. Apps you opened yourself are not affected.
-  **Before you update from 0.4.2 or earlier with
-  `meshy-dcc update apply --yes`, save your work and quit the apps that Meshy
-  DCC opened.** That command is part of the old version and still closes them,
-  and so does a crash of the old version. After "Update now" the page can say
-  that Meshy DCC did not come back as the new version: quit those apps, then
-  press the button again.
-- On macOS, an app that Meshy DCC opened stays open, with its unsaved work, when
-  the background service stops, restarts, crashes or is updated. Its connector
-  finds the new service by itself. Before, the app was closed without asking.
-  This covers apps opened by this release or a newer one.
-- After a Windows script install, the Windows installer puts its copy first
-  on the user PATH and removes verified older script binaries. Open a new
-  terminal and restart agents. `meshy-dcc doctor` lists competing command
-  paths and points out older versions that come first.
-- On Windows, a connector using this release can find the newer registered
-  gateway even if its app still has the old script directory first on PATH.
-- `install.ps1` no longer stops before it sets up the background service when
-  the step that installs the agent Skill ends very quickly.
-- The Windows link handler identifies itself as Meshy DCC in browser prompts.
-- Running an older CLI leaves an agent Skill updated by this release alone.
-- The overview says the gateway keeps running when its idle timer is off.
-- After an update from 0.4.1 or earlier, the background service reports that it
-  keeps running (`persist` in `/admin/api/health`). It did keep running, but
-  reported `false`.
-
-- If a project launch times out before its connector registers, `start-instance`
-  and MCP `lifecycle` report how to check the app without launching it again.
-  After a verified late registration, `list` shows the original operation ID
-  and `stop-instance --operation-id` can request a safe stop through the connector.
+- On macOS, apps opened by Meshy DCC 0.4.3 or later stay open with unsaved
+  work when the background service stops, restarts, crashes or updates.
+  Their connectors reconnect when the service returns.
+- If stopping the old macOS service would close an app, the new installer
+  and `install.sh` name the app and leave files and services untouched.
+  The same check protects service installation and removal, gateway stops
+  and restarts. If "Update now" could not finish, save your work, quit
+  the listed apps and click it again. Apps you opened yourself can stay open.
+- On Windows, `install.ps1` now finishes setting up the background service
+  even when the agent skill installs very quickly in PowerShell 5.1.
+- After an update from 0.4.1 or earlier, a background service with no idle
+  timeout now correctly reports `persist: true` in `/admin/api/health`.
+  An explicit `--gateway-persist=false` still takes precedence.
+- Sending to an app that was open when its connector was installed asks you
+  to save and restart the app. It no longer opens a second, empty copy.
+  Retrying an import clears the previous result from the import card.
+- A compatible connector that has just registered gets up to ten seconds to
+  finish starting. If it needs longer, the import reports a retryable
+  `launch_timeout` without asking for an update or switching to an older
+  plugin. When a connector refuses an import, the CLI shows the reason and
+  includes `details.connector_code`.
+- `meshy-dcc install --version` rejects a version that differs from the
+  catalog before downloading. Install reports and receipts use the package
+  version. If a connector needs a newer Core, `install` and `dcc-types --json`
+  show `required_core_version`.
+- On Windows, installing over a script installation puts the installer copy
+  first on the user PATH and removes only verified older script binaries.
+  Open a new terminal and restart agents. `doctor` flags competing copies,
+  and updated connectors can find the newer gateway even with an old PATH.
+  An older CLI also leaves newer agent skills in place.
+- `start-instance` and MCP `lifecycle` explain missing or invalid project
+  paths before starting anything. The CLI returns `INVALID_INPUT` (exit 2)
+  with `project_not_found` or `project_not_directory`.
+- If an app starts but misses its readiness deadline, the result is
+  `outcome_unknown` (exit 3). Check the running app before trying again.
+  Once a late connector registration is verified, `list` shows the original
+  operation ID and `stop-instance --operation-id` can request a safe stop.
   An unregistered app stays open even with `--discard-unsaved`.
-- `meshy-dcc start-instance` and the MCP `lifecycle` tool say what is wrong with
-  a refused project path. `category` is `invalid_input`, and `reason` tells a
-  missing path (`project_not_found`) from a file given in place of a folder
-  (`project_not_directory`). The command now exits 2 with `INVALID_INPUT`
-  instead of 3 with `UNAVAILABLE`, and starts neither the app nor the gateway.
-- When an app was started but was not ready in time, `category` and `reason` are
-  `outcome_unknown`, `retryable` is false, and the next action checks on the
-  running app instead of starting it again. The exit status stays 3.
-- On Linux, `meshy-dcc update apply` runs the new version right away and restarts
-  the gateway onto it. Updates are staged in `~/.local/share/meshy-dcc`, and
-  Meshy DCC works on systems without a `kill` program.
-- `meshy-dcc service install` no longer asks for a gateway restart when the
-  service it started comes up while it is being checked.
-- `meshy-dcc import --path` waits for a connector whose app has just started
-  instead of reporting that the connector has to be updated.
-- When a connector refuses an import, the error of `meshy-dcc import` names the
-  reason and carries the connector's own code in `details.connector_code`.
-- On macOS, `meshy-dcc service install` no longer stops a gateway on the port
-  in `MESHY_DCC_GATEWAY_PORT`: the service always uses the default port.
-- `meshy-dcc gateway restart` fails with the next step when another gateway
-  answers afterwards, instead of reporting success. After a restart that was
-  cut short, the next gateway start within ten minutes keeps the options that
-  were turned on or off.
-- On/off variables such as `MESHY_DCC_NO_ADMIN` accept `1`, `yes` and `on` in
-  every program, not only `true`.
-- When a connector needs a newer Meshy DCC Core, `meshy-dcc install` says to
-  update it first. The version is in `required_core_version`, also in
-  `meshy-dcc dcc-types --json`.
-- A gateway restart that waits for another start says so in plain text, without
-  the system's own error message.
-- Sending a model no longer opens a second, empty copy of an app that was
-  already open when its connector was installed. The website and the Meshy
-  Library ask you to save and restart the app instead, and an app that is
-  still loading is waited for.
+- Gateway restarts verify that the replacement process answers on the port
+  and leave an unexpected process alone. A restart interrupted partway
+  through preserves its options for the next start within ten minutes.
+  The overview now explains when the gateway's idle timer is off.
+- `service install` recognizes a service that started during the check. On
+  macOS it leaves gateways on custom ports alone. Switches such as
+  `MESHY_DCC_NO_ADMIN` consistently accept `1`, `yes` and `on`.
+- On Linux, `update apply` runs the new version and restarts the gateway.
+  Staged updates use the user's data directory. Process checks work without
+  the `kill` program, and ARM64 imports no longer look for x86_64 connectors.
+- The Python SDK reports `FbxParseError` for damaged FBX take settings
+  instead of writing a broken copy.
+- Lifecycle recordings omit local paths and launch arguments.
 
 ## 0.4.2 (2026-12-25)
 
