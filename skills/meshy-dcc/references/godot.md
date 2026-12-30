@@ -1,8 +1,9 @@
 # Godot
 
-Adapter `meshy-dcc-godot`, for Godot 4.4 and later on macOS and Windows. On Windows the
-editor executable is never named `godot`: set `MESHY_DCC_GODOT_EXECUTABLE` to it (or put it
-on `PATH` under that name) before install and start.
+Adapter `meshy-dcc-godot`, for Godot 4.4 and later on macOS, Windows and Linux. On Windows
+the editor executable is never named `godot`: set `MESHY_DCC_GODOT_EXECUTABLE` to it (or put
+it on `PATH` under that name) before install and start. On Linux the Snap and Flatpak are
+refused.
 
 - The adapter has two parts:
   - the EditorPlugin, copied into each project's `addons/meshy_dcc_godot` and enabled in

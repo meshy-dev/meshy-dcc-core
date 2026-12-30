@@ -1,7 +1,8 @@
 # FreeCAD
 
-Adapter `meshy-dcc-freecad`, on macOS and Windows. It accepts FreeCAD 1.0.x and 1.1.x and
-refuses other versions.
+Adapter `meshy-dcc-freecad`, on macOS, Windows and Linux. It accepts FreeCAD 1.0.x and
+1.1.x and refuses other versions. On Linux use the AppImage or a distribution package;
+the Snap and Flatpak do not work.
 
 - The adapter is a headless service, not a FreeCAD plugin. No FreeCAD window opens, and
   nothing is installed into FreeCAD or its preferences.

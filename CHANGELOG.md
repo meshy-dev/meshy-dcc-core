@@ -13,7 +13,9 @@ quit the apps that Meshy DCC opened.** The old version's
 
 - Meshy DCC Core runs on Linux x86_64 with glibc 2.28 or newer. Install it
   with `install.sh` or npm. A `manylinux_2_28` Python wheel is also available.
-  The bundled catalog does not yet include Linux connectors.
+  Linux connectors for Blender, Unity, Godot, FreeCAD, OpenSCAD and OpenUSD
+  come from the online catalog; the copy built into 0.4.3 does not list them.
+  Unity's is not yet tested in a running Linux Editor.
 - On Linux, `meshy-dcc service install` registers `meshy-dcc://` links and
   sets up a systemd user service that starts at sign-in and after a crash.
   Without a user service manager, it registers the links and shows how to
@@ -43,6 +45,10 @@ quit the apps that Meshy DCC opened.** The old version's
   unless you select "Open Meshy DCC". Browser prompts now name Meshy DCC.
 - The catalog includes updated builds of all 16 connectors from the 0.4.2
   release, with further updates to Maya and 3ds Max 0.1.7.
+- The online catalog has new versions of ten connectors: the six with Linux
+  builds, Unreal Engine, Maya, 3ds Max and TouchDesigner. The new Blender,
+  Unity, Godot, Unreal Engine, Maya, 3ds Max and TouchDesigner connectors need
+  Meshy DCC Core 0.4.3.
 - When a send requires both sign-in and an app launch, Meshy DCC asks you
   to connect your account first. Cancelling leaves the app closed. If you
   open it while signing in, Meshy DCC uses that instance.

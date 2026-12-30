@@ -1,6 +1,6 @@
 # Blender
 
-Adapter `meshy-dcc-blender`, for Blender 4.5 and later on macOS and Windows.
+Adapter `meshy-dcc-blender`, for Blender 4.5 and later on macOS, Windows and Linux.
 
 - The adapter is a Blender extension.
 - Its server starts with Blender, and each Blender process is one instance.

@@ -1,7 +1,7 @@
 # OpenUSD
 
-Adapter `meshy-dcc-openusd`, on macOS (Apple Silicon) and Windows x64. It authors and reads
-USD files with Pixar's `usd-core` 26.8 (`pxr`).
+Adapter `meshy-dcc-openusd`, on macOS (Apple Silicon), Windows x64 and Linux x86_64. It
+authors and reads USD files with Pixar's `usd-core` 26.8 (`pxr`).
 
 - There is no application to open. The adapter is a headless service, and the package
   carries its own Python and `usd-core`. Nothing is installed into any other app.

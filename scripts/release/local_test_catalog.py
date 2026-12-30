@@ -2,10 +2,10 @@
 """Make an install catalog that serves locally built adapter packages.
 
   local_test_catalog.py --builds <dir> --base-url http://127.0.0.1:<port>/ --out <file>
-                        [--catalog meshy-dcc-catalog.yml] [--platform macos-arm64|windows-x86_64]
+                        [--catalog meshy-dcc-catalog.yml] [--platform macos-arm64|windows-x86_64|linux-x86_64]
 
 <dir> holds adapter zips under their release names
-(meshy-dcc-<host>-<macos-arm64|windows-x64>.zip, as scripts/build_release.py in
+(meshy-dcc-<host>-<macos-arm64|windows-x64|linux-x64>.zip, as scripts/build_release.py in
 meshy-dcc-adapters writes them). Every entry with a zip for the platform gets
 that zip's URL under --base-url and its SHA-256, no mirrors, and is made
 installable; the rest stay as they are. Serve <dir> on loopback
@@ -23,11 +23,11 @@ import platform as host_platform
 
 import yaml
 
-CDN_PLATFORM = {"macos-arm64": "macos-arm64", "windows-x86_64": "windows-x64"}
+CDN_PLATFORM = {"macos-arm64": "macos-arm64", "windows-x86_64": "windows-x64", "linux-x86_64": "linux-x64"}
 
 
 def this_platform() -> str:
-    return "windows-x86_64" if host_platform.system() == "Windows" else "macos-arm64"
+    return {"Windows": "windows-x86_64", "Linux": "linux-x86_64"}.get(host_platform.system(), "macos-arm64")
 
 
 def main() -> None:
