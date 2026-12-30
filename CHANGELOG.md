@@ -5,6 +5,10 @@ one version line.
 
 ## 0.4.3 (unreleased)
 
+**On macOS, before updating from 0.4.2 or earlier, save your work and
+quit the apps that Meshy DCC opened.** The old version's
+`meshy-dcc update apply --yes` closes those apps without checking first.
+
 ### Added
 
 - Meshy DCC Core runs on Linux x86_64 with glibc 2.28 or newer. Install it
@@ -57,6 +61,19 @@ one version line.
 
 ### Fixed
 
+- On macOS, apps opened by Meshy DCC 0.4.3 or later stay open with unsaved
+  work when the background service stops, restarts, crashes or updates.
+  Their connectors reconnect when the service returns.
+- If stopping the old macOS service would close an app, the new installer
+  and `install.sh` name the app and leave files and services untouched.
+  The same check protects service installation and removal, gateway stops
+  and restarts. If "Update now" could not finish, save your work, quit
+  the listed apps and click it again. Apps you opened yourself can stay open.
+- On Windows, `install.ps1` now finishes setting up the background service
+  even when the agent skill installs very quickly in PowerShell 5.1.
+- After an update from 0.4.1 or earlier, a background service with no idle
+  timeout now correctly reports `persist: true` in `/admin/api/health`.
+  An explicit `--gateway-persist=false` still takes precedence.
 - Sending to an app that was open when its connector was installed asks you
   to save and restart the app. It no longer opens a second, empty copy.
   Retrying an import clears the previous result from the import card.

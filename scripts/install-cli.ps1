@@ -274,34 +274,40 @@ try {
 $cli = Join-Path $InstallDir "meshy-dcc.exe"
 Write-Host "Installed verified meshy-dcc $manifestVersion to $InstallDir"
 
+# Runs the installed CLI and returns its exit code. It waits only for the CLI:
+# the whole process tree would include the background service that the CLI
+# starts. Start-Process -Wait does that, and in Windows PowerShell 5.1 it also
+# fails when the CLI has already exited.
+function Invoke-InstalledCli([string] $Arguments) {
+    # Keep the process handle so Windows PowerShell 5.1 can read the exit code.
+    $start = [System.Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $cli
+    $start.Arguments = $Arguments
+    $start.UseShellExecute = $false
+    $process = [System.Diagnostics.Process]::Start($start)
+    try {
+        $process.WaitForExit()
+        return $process.ExitCode
+    } finally {
+        $process.Dispose()
+    }
+}
+
 Write-Host "Installing the meshy-dcc Skill for the agents on this computer:"
-$skill = Start-Process -FilePath $cli -ArgumentList @(
-    "--output", "human", "agent-skill", "--execute"
-) -Wait -PassThru -NoNewWindow
-if ($skill.ExitCode -ne 0) {
+try {
+    $skillExit = Invoke-InstalledCli "--output human agent-skill --execute"
+} catch {
+    $skillExit = 1
+}
+if ($skillExit -ne 0) {
     Write-Warning "The meshy-dcc Skill was not installed for every agent; run: meshy-dcc agent-skill"
 }
 
 $skipService = $NoService.IsPresent -or ($env:MESHY_DCC_NO_SERVICE -in @("1", "true", "TRUE", "yes", "YES"))
 if ($skipService) {
     Write-Host "Skipping background service and meshy-dcc:// registration (-NoService / MESHY_DCC_NO_SERVICE=1)."
-} else {
-    # Wait only for the CLI. Waiting for the whole process tree would
-    # include the persistent background service it starts.
-    # Keep the process handle so Windows PowerShell 5.1 can read the exit code.
-    $start = [System.Diagnostics.ProcessStartInfo]::new()
-    $start.FileName = $cli
-    $start.Arguments = "--output human service install"
-    $start.UseShellExecute = $false
-    $svc = [System.Diagnostics.Process]::Start($start)
-    try {
-        $svc.WaitForExit()
-        if ($svc.ExitCode -ne 0) {
-            Write-Warning "Could not finish background service setup. Run: meshy-dcc service install"
-        }
-    } finally {
-        $svc.Dispose()
-    }
+} elseif ((Invoke-InstalledCli "--output human service install") -ne 0) {
+    Write-Warning "Could not finish background service setup. Run: meshy-dcc service install"
 }
 
 # A matching service may still hold its image. Retry on subsequent installs.

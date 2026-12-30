@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use meshy_dcc_gateway_ensure::open_apps::{APPS_OPEN, AppsOpen};
 use meshy_dcc_gateway_ensure::registered_service::replacement_idle_timeout;
 use serde_json::{Value, json};
 
@@ -124,6 +125,18 @@ pub async fn restart_local_gateway_with(
         persist,
         restart.err(),
     )
+}
+
+/// Whether [`restart_local_gateway_with`] would stop the running gateway to
+/// put the service of `target_version` in its place.
+#[cfg(target_os = "macos")]
+pub async fn service_install_stops_gateway(base_url: &str, target_version: &str) -> bool {
+    let Some((host, port)) = local_auto_gateway_target(&Endpoint::new(base_url)) else {
+        return false;
+    };
+    admin_health(&host, port).await.is_some_and(|health| {
+        refuse(&Running::from_health(&health), Some(target_version), true).is_none()
+    })
 }
 
 fn restart_request(
@@ -256,6 +269,16 @@ fn verify(
     persist: bool,
     error: Option<anyhow::Error>,
 ) -> Value {
+    if let Some(open) = error.as_ref().and_then(|it| it.downcast_ref::<AppsOpen>()) {
+        return json!({
+            "status": "failed",
+            "reason": APPS_OPEN,
+            "processes": open.apps,
+            "old_version": before.version,
+            "new_version": after.and_then(|after| after.version.clone()),
+            "message": open.to_string(),
+        });
+    }
     let message = error.as_ref().map(|error| format!("{error:#}"));
     let Some(after) = after else {
         // Nothing answers. After a refused restart that means it is stopped;
@@ -592,6 +615,78 @@ mod tests {
             assert_eq!(
                 refuse(&before, Some("0.2.1"), true).unwrap()["status"],
                 "not_needed"
+            );
+        }
+    }
+
+    /// The replacement of a gateway that ran as each release records it: one
+    /// that stayed up still says so, although 0.4.0 and 0.4.1 did not record
+    /// their options, and an idle timeout someone chose stays.
+    #[cfg(feature = "gateway")]
+    #[test]
+    fn a_replacement_keeps_the_lifetime_each_release_recorded() {
+        use clap::Parser;
+        use meshy_dcc_gateway_ensure::gateway_command_args;
+        use meshy_dcc_gateway_ensure::launch_flags::LAUNCH_FLAGS_METADATA;
+        use meshy_dcc_sidecar::gateway_daemon::{GatewayArgs, build_gateway_config};
+        use meshy_dcc_transport::discovery::file_registry::FileRegistry;
+        use meshy_dcc_transport::discovery::types::{GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry};
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: GatewayArgs,
+        }
+        let set = Some("--gateway-persist");
+        let off = Some("--gateway-persist=false");
+        for (version, persist, idle, recorded, expected) in [
+            ("0.4.0", true, 30, None, (true, 0)),
+            ("0.4.1", true, 30, None, (true, 0)),
+            ("0.4.2", true, 30, set, (true, 0)),
+            // What replaced a 0.4.0 or 0.4.1 service.
+            ("0.4.2", false, 0, None, (true, 0)),
+            ("0.4.0", false, 600, None, (false, 600)),
+            ("0.4.2", false, 600, off, (false, 600)),
+            ("0.4.2", false, 0, off, (false, 0)),
+        ] {
+            let case = format!("{version} persist={persist} idle={idle} {recorded:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let pid = std::process::id();
+            let mut entry = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", 19884);
+            entry.pid = Some(pid);
+            for (key, value) in [
+                ("gateway_process_pid", Some(pid.to_string())),
+                ("gateway_persist", Some(persist.to_string())),
+                ("gateway_idle_timeout_secs", Some(idle.to_string())),
+                (LAUNCH_FLAGS_METADATA, recorded.map(str::to_owned)),
+            ] {
+                if let Some(value) = value {
+                    entry.metadata.insert(key.into(), value);
+                }
+            }
+            let registry = FileRegistry::new(dir.path().to_path_buf()).unwrap();
+            registry.register(entry).unwrap();
+            let before = Running::from_health(&json!({
+                "version": version,
+                "service": {"started_by": "gateway", "persist": persist, "idle_timeout_secs": idle},
+            }));
+
+            let start = start_request("127.0.0.1", 19884, &before);
+            let mut command = gateway_command_args(
+                &start.host,
+                start.port,
+                start.name.as_deref(),
+                &start.remote_host,
+                start.remote_port,
+                start.gateway_idle_timeout_secs,
+            );
+            command.extend(gateway_ctrl::recorded_launch_flags(dir.path(), pid).args());
+            let gateway = Cli::try_parse_from(command).unwrap().args;
+            let config = build_gateway_config(&gateway, "replacement");
+            assert_eq!(
+                (config.gateway_persist, config.gateway_idle_timeout_secs),
+                expected,
+                "{case}"
             );
         }
     }

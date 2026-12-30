@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use meshy_dcc_gateway_ensure::launch_flags::{LAUNCH_FLAGS_METADATA, LaunchFlags};
+use meshy_dcc_gateway_ensure::open_apps;
 use meshy_dcc_gateway_ensure::port_use::inspect_port;
 use meshy_dcc_gateway_ensure::registered_service::registered_service;
 use meshy_dcc_gateway_ensure::{LaunchLock, lock_launches_for_restart, restart_options};
@@ -152,6 +153,7 @@ pub async fn gateway_stop(
     }
 
     verify_gateway_pid_ownership(args, pid)?;
+    open_apps::check(Some(pid))?;
     gateway_ensure::stop_process(pid)?;
     // Wait for the health endpoint to go dark and the sentinel to go away. A
     // gateway still shutting down keeps its sentinel, and a successor that

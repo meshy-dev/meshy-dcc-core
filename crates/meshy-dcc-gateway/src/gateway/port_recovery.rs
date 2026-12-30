@@ -120,6 +120,10 @@ pub(crate) async fn reap_service_dead_port_holder(
     pid: u32,
     release_timeout: Duration,
 ) -> bool {
+    if let Err(err) = meshy_dcc_gateway_ensure::open_apps::check(Some(pid)) {
+        tracing::warn!(pid = pid, error = %err, "Challenger: leaving the stale gateway holder running");
+        return false;
+    }
     tracing::warn!(
         pid = pid,
         port = port,

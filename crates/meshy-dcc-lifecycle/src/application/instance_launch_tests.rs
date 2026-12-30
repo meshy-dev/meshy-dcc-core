@@ -106,6 +106,54 @@ fn host_spawn_rebinds_ui_target_without_losing_launch_context() {
     assert!(root.path().join("child-context.txt").is_file());
 }
 
+/// launchd ends the process group of a service with it, so an app the gateway
+/// starts leads a group of its own, with and without a project.
+#[test]
+#[cfg(unix)]
+fn a_host_and_what_it_starts_get_a_process_group_of_their_own() {
+    let root = tempfile::tempdir().unwrap();
+    for project in [None, Some(root.path())] {
+        let started = root.path().join("started");
+        let plan = LaunchPlan {
+            dcc_type: "custom-host".into(),
+            executable: "/bin/sh".into(),
+            argv: [
+                "/bin/sh",
+                "-c",
+                "sleep 60 & echo $! > \"$1.part\" && mv \"$1.part\" \"$1\" && wait",
+                "fixture",
+                started.to_str().unwrap(),
+            ]
+            .map(String::from)
+            .to_vec(),
+            version: None,
+            project_markers: vec![],
+            cwd: None,
+            source: crate::domain::start_instance::LaunchPlanSource::Explicit,
+            plan_path: None,
+        };
+        let mut host = spawn_host(&plan, "custom-host", project, "operation", root.path()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !started.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let child: i32 = std::fs::read_to_string(&started)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let pid = host.id() as i32;
+        // SAFETY: getpgid takes any process ID and only reads.
+        let groups = unsafe { [libc::getpgid(pid), libc::getpgid(child)] };
+        let _ = host.kill();
+        let _ = host.wait();
+        // SAFETY: the fixture's own child, which the wait above did not end.
+        unsafe { libc::kill(child, libc::SIGKILL) };
+        assert_eq!(groups, [pid, pid], "project: {project:?}");
+        std::fs::remove_file(&started).unwrap();
+    }
+}
+
 /// A cross-platform executable that exits immediately. Used to prove the launch
 /// stage really spawns a process without needing a DCC installed.
 fn noop_executable() -> (std::path::PathBuf, &'static str) {

@@ -1048,6 +1048,14 @@ fn spawn_host(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // launchd ends the process group of the background service with it, so
+        // in that group the app would close, unsaved work and all, whenever the
+        // service stops, restarts or crashes.
+        command.process_group(0);
+    }
     command.spawn()
 }
 
