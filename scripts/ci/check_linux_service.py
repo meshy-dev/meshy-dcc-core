@@ -125,6 +125,61 @@ def port_is_open() -> bool:
         return client.connect_ex(("127.0.0.1", PORT)) == 0
 
 
+def call_tool(name: str, arguments: dict) -> str:
+    """Call a tool of the gateway as an MCP client does."""
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "MCP-Protocol-Version": "2025-06-18",
+    }
+
+    def post(message: dict):
+        body = json.dumps({"jsonrpc": "2.0", **message}).encode()
+        request = urllib.request.Request(f"http://127.0.0.1:{PORT}/mcp", body, headers)
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return response.headers, response.read().decode()
+
+    client = {"name": "service-check", "version": "0"}
+    hello = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": client}
+    headers["Mcp-Session-Id"] = post({"id": 1, "method": "initialize", "params": hello})[0]["mcp-session-id"]
+    post({"method": "notifications/initialized", "params": {}})
+    return post({"id": 2, "method": "tools/call", "params": {"name": name, "arguments": arguments}})[1]
+
+
+def start_app() -> int:
+    """Have the service open a project with a stand-in for an app; return its process."""
+    project = HOME / "project"
+    started = project / "started"
+    (project / ".meshy-dcc").mkdir(parents=True)
+    script = 'echo $$ > "$1.part" && mv "$1.part" "$1" && exec sleep 3600'
+    plan = {
+        "schema_version": 1,
+        "dcc_type": "fakehost",
+        "executable": "/bin/sh",
+        "argv": ["{executable}", "-c", script, "fakehost", str(started)],
+    }
+    (project / ".meshy-dcc/launch-plan.json").write_text(json.dumps(plan), encoding="utf-8")
+    start = {
+        "action": "start",
+        "dcc_type": "fakehost",
+        "project": str(project),
+        "request_id": "start-app",
+        "timeout_ms": 5000,
+    }
+    answer = call_tool("lifecycle", start)
+    wait_for(f"the app starts ({answer})", started.exists)
+    app = int(started.read_text())
+    expect("the app belongs to the service", UNIT in Path(f"/proc/{app}/cgroup").read_text(), True)
+    return app
+
+
+def app_runs(app: int) -> bool:
+    """Tell whether the app still runs; one that ended is gone or a zombie."""
+    with suppress(OSError):
+        return Path(f"/proc/{app}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+    return False
+
+
 def restarting_process() -> int | None:
     """Return the ``gateway restart`` that the gateway started, if there is one."""
     for command in Path("/proc").glob("[0-9]*/cmdline"):
@@ -207,10 +262,17 @@ def check_service(built: Path) -> None:
     expect("doctor", (service()["state"], service()["pid"]), ("running", pid))
     expect("a second install leaves it running", (cli("service", "install")["status"], main_pid()), ("installed", pid))
 
+    # The app stays in the service's cgroup, where systemd would end it by default.
+    app = start_app()
     os.kill(pid, signal.SIGKILL)
     pid = wait_supervised("comes back after kill -9", not_pid=pid)
+    expect("the app outlives kill -9", app_runs(app), True)
     cli("gateway", "restart")
     pid = wait_supervised("gateway restart", not_pid=pid)
+    expect("the app outlives gateway restart", app_runs(app), True)
+    systemctl("restart", UNIT)
+    pid = wait_supervised("systemctl restart", not_pid=pid)
+    expect("the app outlives systemctl restart", app_runs(app), True)
     restarts = []
 
     def begin(*args: str) -> int:
@@ -231,6 +293,7 @@ def check_service(built: Path) -> None:
     cli("gateway", "stop")
     wait_for("the gateway stops", lambda: main_pid() == 0)
     expect("doctor after a stop", service()["state"], "stopped")
+    expect("the app outlives gateway stop", app_runs(app), True)
     cli("ui", "--no-open")
     pid = wait_supervised("meshy-dcc ui")
 
@@ -270,6 +333,7 @@ def check_service(built: Path) -> None:
     # command says so. Who runs the gateway is what counts here.
     cli("update", "apply", "--yes", check=False)
     pid = wait_supervised("update apply", not_pid=pid)
+    expect("the app outlives both ways to update", app_runs(app), True)
     pid = check_restart_lock("update apply", exe, pid, lambda: begin("update", "apply", "--yes"))
     systemctl("unset-environment", "MESHY_DCC_UPDATE_MANIFEST_URL")
 
@@ -286,6 +350,13 @@ def check_service(built: Path) -> None:
     pid = wait_supervised("a service that sends no telemetry either")
     systemctl("unset-environment", "MESHY_DCC_TELEMETRY")
     cli("telemetry", "off")
+
+    # What `service install` does when the unit changed.
+    UNIT_FILE.write_text(UNIT_FILE.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    cli("service", "install")
+    pid = wait_supervised("a changed unit", not_pid=pid)
+    expect("the app outlives a changed unit", app_runs(app), True)
+    os.kill(app, signal.SIGKILL)
 
     run("sudo", "systemctl", "restart", f"user@{os.getuid()}.service")
     pid = wait_supervised("a new sign-in", not_pid=pid)
