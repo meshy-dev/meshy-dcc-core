@@ -62,6 +62,10 @@ one version line.
 
 ### Fixed
 
+- On macOS, an app that Meshy DCC opened stays open, with its unsaved work, when
+  the background service stops, restarts, crashes or is updated. Its connector
+  finds the new service by itself. Before, the app was closed without asking.
+  This covers apps opened by this release or a newer one.
 - After a Windows script install, the Windows installer puts its copy first
   on the user PATH and removes verified older script binaries. Open a new
   terminal and restart agents. `meshy-dcc doctor` lists competing command
