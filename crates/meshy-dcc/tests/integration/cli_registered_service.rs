@@ -514,6 +514,145 @@ fn update_now_can_be_repeated_after_a_refused_restart() {
     }
 }
 
+/// An app that a gateway started, and the process the app started.
+struct StartedApp {
+    app: u32,
+    helper: u32,
+}
+
+impl StartedApp {
+    /// Have the gateway of `service` open a project with an app that keeps running.
+    fn from_gateway(service: &Service) -> Self {
+        let project = service.path("project");
+        let started = project.join("started");
+        std::fs::create_dir_all(project.join(".meshy-dcc")).unwrap();
+        let script = "sleep 600 & echo $$ $! > \"$1.part\" && mv \"$1.part\" \"$1\" && wait";
+        let plan = json!({
+            "schema_version": 1,
+            "dcc_type": "fakehost",
+            "executable": "/bin/sh",
+            "argv": ["{executable}", "-c", script, "fakehost", started],
+        });
+        std::fs::write(
+            project.join(".meshy-dcc/launch-plan.json"),
+            plan.to_string(),
+        )
+        .unwrap();
+        let answer = call_tool(
+            service.port,
+            "lifecycle",
+            &json!({"action": "start", "dcc_type": "fakehost", "project": project,
+                    "request_id": "start-app", "timeout_ms": 5000}),
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !started.exists() {
+            assert!(Instant::now() < deadline, "the app never ran: {answer}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let pids = std::fs::read_to_string(&started).unwrap();
+        let (app, helper) = pids.trim().split_once(' ').unwrap();
+        Self {
+            app: app.parse().unwrap(),
+            helper: helper.parse().unwrap(),
+        }
+    }
+
+    /// Whether both still run. One that ended stays a zombie while the gateway
+    /// that started it runs.
+    fn runs(&self) -> bool {
+        [self.app, self.helper].iter().all(|pid| {
+            let output = Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            let state = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            !state.is_empty() && !state.starts_with('Z')
+        })
+    }
+}
+
+impl Drop for StartedApp {
+    fn drop(&mut self) {
+        for pid in [self.app, self.helper] {
+            let _ = Command::new("kill").arg(pid.to_string()).output();
+        }
+    }
+}
+
+/// Call a tool of the gateway on `port` as an MCP client does.
+fn call_tool(port: u16, name: &str, arguments: &Value) -> String {
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    let post = |session: Option<&str>, body: Value| {
+        let mut command = Command::new("curl");
+        command.args(["-s", "-i", "--noproxy", "*", "-m", "60", &url]);
+        command.args(["-H", "content-type: application/json"]);
+        command.args(["-H", "accept: application/json, text/event-stream"]);
+        command.args(["-H", "mcp-protocol-version: 2025-06-18"]);
+        if let Some(session) = session {
+            command.args(["-H", &format!("mcp-session-id: {session}")]);
+        }
+        let output = command.args(["-d", &body.to_string()]).output().unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let initialized = post(
+        None,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "service-test", "version": "0"}}}),
+    );
+    let session = initialized
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(header, _)| header.eq_ignore_ascii_case("mcp-session-id"))
+        .unwrap_or_else(|| panic!("no session: {initialized}"))
+        .1
+        .trim();
+    post(
+        Some(session),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}),
+    );
+    post(
+        Some(session),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": name, "arguments": arguments}}),
+    )
+}
+
+#[test]
+fn an_app_the_gateway_started_outlives_every_end_of_the_gateway() {
+    let service = Service::registered(true);
+    service.run(&["ui", "--no-open"]);
+    let port = service.port.to_string();
+    let app = StartedApp::from_gateway(&service);
+    assert!(app.runs());
+
+    let mut before = service.service_pid();
+    let mut replaced = |how: &str| {
+        // launchd ends what is left of the group when the job is gone.
+        service.run(&["ui", "--no-open"]);
+        assert_ne!(
+            service.service_pid(),
+            before,
+            "{how}: the gateway did not end"
+        );
+        before = service.service_pid();
+        assert!(app.runs(), "{how} ended the app");
+    };
+    service.run(&["gateway", "restart", "--port", &port]);
+    replaced("gateway restart");
+    service.run(&["gateway", "stop", "--port", &port]);
+    replaced("gateway stop");
+    let gateway = service.service_pid().unwrap().to_string();
+    Command::new("kill")
+        .args(["-9", &gateway])
+        .status()
+        .unwrap();
+    while get(service.port, "/health").is_some() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    replaced("a crash of the gateway");
+}
+
 /// The registry of this command knows nothing of the service, so it may not
 /// touch it, running or not.
 #[test]
