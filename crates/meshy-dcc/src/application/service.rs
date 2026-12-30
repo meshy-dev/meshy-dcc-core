@@ -1265,7 +1265,7 @@ fn apply_macos_install(
         } else {
             install_files()?;
             // Without -k this starts a stopped job but never replaces a live one.
-            launchctl_start(&["kickstart", &format!("{}/{}", gui_domain(), plan.label)])?;
+            launchctl_start(&["kickstart", &service_target(plan)])?;
         }
     } else {
         install_files()?;
@@ -1324,21 +1324,27 @@ fn gui_domain() -> String {
 }
 
 #[cfg(target_os = "macos")]
+fn service_target(plan: &MacOsServicePlan) -> String {
+    format!("{}/{}", gui_domain(), plan.label)
+}
+
+#[cfg(target_os = "macos")]
 fn is_launch_agent_loaded(plan: &MacOsServicePlan) -> bool {
     std::process::Command::new("launchctl")
         .arg("print")
-        .arg(format!("{}/{}", gui_domain(), plan.label))
+        .arg(service_target(plan))
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
 }
 
+/// By its label: the LaunchAgent it was loaded from may be gone.
 #[cfg(target_os = "macos")]
 fn boot_out(plan: &MacOsServicePlan) {
     let _ = std::process::Command::new("launchctl")
-        .args(["bootout", &gui_domain()])
-        .arg(&plan.plist_path)
+        .arg("bootout")
+        .arg(service_target(plan))
         .output();
 }
 
