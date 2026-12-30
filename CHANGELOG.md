@@ -3,7 +3,7 @@
 Meshy DCC Core release notes. Crates, the Python wheel and the product share
 one version line.
 
-## 0.4.3 (unreleased)
+## 0.4.3 (2026-12-30)
 
 **On macOS, before updating from 0.4.2 or earlier, save your work and
 quit the apps that Meshy DCC opened.** The old version's
@@ -112,8 +112,6 @@ quit the apps that Meshy DCC opened.** The old version's
 - The Python SDK reports `FbxParseError` for damaged FBX take settings
   instead of writing a broken copy.
 - Lifecycle recordings omit local paths and launch arguments.
-- Tests on busy machines now allow enough time for telemetry delivery and
-  process startup. Telemetry delivery itself is unchanged.
 
 ## 0.4.2 (2026-12-25)
 
