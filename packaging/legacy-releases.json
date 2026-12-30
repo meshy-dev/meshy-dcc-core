@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.4.3",
+    "cli": "a445ad234b5c78cf3b23a4c544ba8c5f7f7ee96b83d2cb3cf72f53920ce775e3",
+    "server": "a445ad234b5c78cf3b23a4c544ba8c5f7f7ee96b83d2cb3cf72f53920ce775e3",
+    "launcher": "c9a2dacadf12e1456abcf696e93aba906003df3aa6ae6e796fa800d246d87d20",
+    "macos": "62046e3d7411794043bfeffd460c89129c333dbbaa34e0c7b32e4143131dd2dc"
+  },
+  {
     "version": "0.4.2",
     "cli": "4e163d452af2bba8bdbf0182b3c2b69d2c378b55e6627ec8f66e490d42622f6d",
     "server": "4e163d452af2bba8bdbf0182b3c2b69d2c378b55e6627ec8f66e490d42622f6d",
