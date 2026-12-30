@@ -234,10 +234,6 @@ function Invoke-WebRequest {
         throw "Unexpected URL: $Uri"
     }
 }
-if ($env:MESHY_DCC_NO_SERVICE -eq "1") {
-    # File replacement tests install inert bytes, so skip agent setup too.
-    function Start-Process { [pscustomobject]@{ ExitCode = 0 } }
-}
 if ($env:TEST_NO_FILE_HASH -eq "1") {
     function Get-FileHash { throw "Get-FileHash unavailable" }
 }
@@ -340,13 +336,14 @@ def test_powershell_verifies_downloads_without_get_file_hash(
         assert cli.read_bytes() == binary
 
 
-def test_powershell_waits_only_for_the_service_installer() -> None:
+def test_powershell_waits_for_the_cli_alone_and_not_with_start_process() -> None:
+    # Start-Process -Wait also fails in Windows PowerShell 5.1 when the program
+    # has already exited, which stops the install before the service step.
     source = PS_INSTALLER.read_text(encoding="utf-8")
-    service = source.split("if ($skipService)", 1)[1].split("if ($svc.ExitCode", 1)[0]
-    assert "-Wait" not in service
-    assert "Start-Process" not in service
-    assert "[System.Diagnostics.Process]::Start(" in service
-    assert "$svc.WaitForExit()" in service
+    code = "\n".join(line for line in source.splitlines() if not line.lstrip().startswith("#"))
+    assert "Start-Process" not in code
+    assert code.count("[System.Diagnostics.Process]::Start(") == 1
+    assert "$process.WaitForExit()" in code
 
 
 @pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"] if os.name == "nt" else ["pwsh"])

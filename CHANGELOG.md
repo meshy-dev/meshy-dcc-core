@@ -79,6 +79,8 @@ one version line.
   paths and points out older versions that come first.
 - On Windows, a connector using this release can find the newer registered
   gateway even if its app still has the old script directory first on PATH.
+- `install.ps1` no longer stops before it sets up the background service when
+  the step that installs the agent Skill ends very quickly.
 - The Windows link handler identifies itself as Meshy DCC in browser prompts.
 - Running an older CLI leaves an agent Skill updated by this release alone.
 - The overview says the gateway keeps running when its idle timer is off.
