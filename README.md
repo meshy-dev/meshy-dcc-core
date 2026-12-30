@@ -31,9 +31,10 @@ Documentation: [docs.meshy.ai](https://docs.meshy.ai/en/webapp/plugins/meshy-dcc
 | TouchDesigner | 2025 with Python 3.11 |
 | SketchUp | 2021 and newer |
 
-On macOS (Apple Silicon) and Windows x64; 3ds Max on Windows only. Meshy DCC
-Core also installs on Linux x86_64 (glibc 2.28 or newer, as in RHEL 8, Debian 10
-and Ubuntu 20.04), where no app has a connector yet.
+On macOS (Apple Silicon) and Windows x64; 3ds Max on Windows only. On Linux
+x86_64 (glibc 2.28 or newer, as in RHEL 8, Debian 10 and Ubuntu 20.04), Blender,
+Godot, FreeCAD, OpenSCAD and OpenUSD have a connector. Unity's connector installs
+there too, but is not yet tested in a running Linux Editor.
 
 ## Install
 

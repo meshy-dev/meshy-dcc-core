@@ -336,6 +336,12 @@ fn software_observation_fixtures() -> Vec<(&'static str, &'static str, &'static 
             "drive-c/Program Files/Blender Foundation/Blender 5.0/blender.exe",
         ),
         (
+            "blender",
+            "linux-x86_64",
+            "absolute/usr/bin/blender",
+            "absolute/opt/blender-5.2.6-linux-x64/blender",
+        ),
+        (
             "unity",
             "macos-arm64",
             "absolute/Applications/Unity/Hub/Editor/2022.3.46f1c1/Unity.app/Contents/MacOS/Unity",
@@ -348,6 +354,12 @@ fn software_observation_fixtures() -> Vec<(&'static str, &'static str, &'static 
             "drive-c/Program Files (x86)/Unity/Hub/Editor/2022.3.46f1c1/Editor/Unity.exe",
         ),
         (
+            "unity",
+            "linux-x86_64",
+            "home/Unity/Hub/Editor/2022.3.46f1/Editor/Unity",
+            "home/Unity/Hub/Editor/6000.6.12f1/Editor/Unity",
+        ),
+        (
             "godot",
             "macos-arm64",
             "absolute/Applications/Godot.app/Contents/MacOS/Godot",
@@ -358,6 +370,12 @@ fn software_observation_fixtures() -> Vec<(&'static str, &'static str, &'static 
             "windows-x86_64",
             "drive-c/Program Files/Godot/Godot.exe",
             "home/Downloads/Godot_v4.7-stable_win64.exe",
+        ),
+        (
+            "godot",
+            "linux-x86_64",
+            "absolute/usr/bin/godot4",
+            "home/Applications/Godot_v4.8-stable_linux.x86_64",
         ),
         (
             "unreal",
@@ -474,6 +492,12 @@ fn software_observation_fixtures() -> Vec<(&'static str, &'static str, &'static 
             "home/AppData/Local/Programs/FreeCAD 1.1/bin/FreeCAD.exe",
         ),
         (
+            "freecad",
+            "linux-x86_64",
+            "absolute/usr/bin/freecadcmd",
+            "home/Applications/FreeCAD_1.1.4-Linux-x86_64-py311.AppImage",
+        ),
+        (
             "openscad",
             "macos-arm64",
             "absolute/Applications/OpenSCAD.app/Contents/MacOS/OpenSCAD",
@@ -484,6 +508,12 @@ fn software_observation_fixtures() -> Vec<(&'static str, &'static str, &'static 
             "windows-x86_64",
             "drive-c/Program Files/OpenSCAD/openscad.exe",
             "program-files/OpenSCAD/openscad.exe",
+        ),
+        (
+            "openscad",
+            "linux-x86_64",
+            "absolute/usr/bin/openscad",
+            "home/Applications/OpenSCAD-2026.10.31-x86_64.AppImage",
         ),
         (
             "material-maker",
@@ -544,7 +574,7 @@ fn every_available_editor_platform_observes_missing_single_and_multiple_installa
         available, covered,
         "every available catalog platform needs a discovery fixture"
     );
-    assert_eq!(covered.len(), 29);
+    assert_eq!(covered.len(), 34);
 
     for (dcc, platform, first, second) in fixtures {
         let root = tempfile::tempdir().unwrap();
@@ -653,7 +683,7 @@ fn headless_openusd_has_no_editor_to_observe() {
     let data = root.path().join("data");
     let _env = meshy_dcc_test_utils::EnvVarGuard::set("MESHY_DCC_DATA_DIR", data.to_str());
     let catalog = root.path().join("catalog.json");
-    for platform in ["macos-arm64", "windows-x86_64"] {
+    for platform in ["macos-arm64", "windows-x86_64", "linux-x86_64"] {
         let mut selected = entry.clone();
         let install = selected.install.as_mut().unwrap();
         install.select_platform(platform).unwrap();
@@ -773,8 +803,8 @@ fn project_adapter_preparation_does_not_select_an_editor_on_any_published_platfo
     }
     assert_eq!(
         checked.len(),
-        14,
-        "seven project adapters on both platforms"
+        19,
+        "seven project adapters on macOS and Windows, five of them on Linux"
     );
 }
 

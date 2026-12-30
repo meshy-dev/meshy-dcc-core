@@ -1,6 +1,7 @@
 # OpenSCAD
 
-Adapter `meshy-dcc-openscad`, on macOS and Windows.
+Adapter `meshy-dcc-openscad`, on macOS, Windows and Linux. On Linux the Snap and Flatpak do not
+work.
 
 - OpenSCAD has no embedded Python. The instance is the adapter process, which
   runs the `openscad` command line once per call; no OpenSCAD window opens.

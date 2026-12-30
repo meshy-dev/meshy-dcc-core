@@ -1886,11 +1886,7 @@ fn dcc_types_lists_release_catalog_without_a_gateway() {
         .find(|entry| entry["dcc_type"] == "blender")
         .unwrap();
     assert_eq!(blender["adapters"][0]["name"], "meshy-dcc-blender");
-    // No Linux connector is published yet.
-    assert_eq!(
-        blender["adapters"][0]["catalog_install_available"],
-        cfg!(not(target_os = "linux"))
-    );
+    assert_eq!(blender["adapters"][0]["catalog_install_available"], true);
     let c4d = types
         .iter()
         .find(|entry| entry["dcc_type"] == "c4d")

@@ -66,7 +66,16 @@ mod tests {
                 );
             }
         }
-        assert!(commands_of(&hosts("linux-x86_64")).is_empty());
+        let linux = commands_of(&hosts("linux-x86_64"));
+        assert_eq!(
+            linux
+                .iter()
+                .map(|connector| connector.dcc_type.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "blender", "freecad", "godot", "openscad", "openusd", "unity"
+            ]
+        );
     }
 
     #[test]

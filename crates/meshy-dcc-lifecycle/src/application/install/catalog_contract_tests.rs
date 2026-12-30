@@ -546,8 +546,7 @@ fn bundled_catalog_rewritten_for_local_builds_is_a_valid_local_catalog() {
         entry["policy"] = serde_json::json!({"installation": "available"});
         served += 1;
     }
-    // No Linux connector is published yet.
-    assert!(served > 0 || cfg!(target_os = "linux"));
+    assert!(served > 0);
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("local-test-catalog.json");
     std::fs::write(
@@ -562,7 +561,7 @@ fn bundled_catalog_rewritten_for_local_builds_is_a_valid_local_catalog() {
         service.catalog_provenance(Some(&path)).source,
         CatalogSource::Explicit
     );
-    if served > 0 && meshy_dcc_updater::meshy_release::current_platform().is_some() {
+    if meshy_dcc_updater::meshy_release::current_platform().is_some() {
         let blender = loaded
             .iter()
             .find(|entry| entry.name == "meshy-dcc-blender")

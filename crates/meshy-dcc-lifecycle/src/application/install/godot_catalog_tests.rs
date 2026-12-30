@@ -75,7 +75,7 @@ fn godot_catalog_forwards_the_explicit_editor_for_each_platform() {
     let root = tempfile::tempdir().unwrap();
     let selected = root.path().join("custom editor with spaces/Godot");
     editor(&selected);
-    for platform in ["macos-arm64", "windows-x86_64"] {
+    for platform in ["macos-arm64", "windows-x86_64", "linux-x86_64"] {
         let plan = plan(godot_entry(platform), Some(selected.clone()), root.path());
         assert_editor_argument(&plan, &selected, &root.path().join("adapter.zip"));
     }
@@ -93,6 +93,11 @@ fn godot_catalog_discovers_one_editor_and_requires_a_choice_for_several() {
             "windows-x86_64",
             "drive-c/Program Files/Godot/Godot_v4.7.2-stable_win64.exe",
             "home/Downloads/Godot_v4.6.1-stable_win64.exe",
+        ),
+        (
+            "linux-x86_64",
+            "absolute/usr/bin/godot4",
+            "home/Downloads/Godot_v4.8-stable_linux.x86_64",
         ),
     ] {
         let root = tempfile::tempdir().unwrap();

@@ -1,6 +1,7 @@
 # Unity
 
-Adapter `meshy-dcc-unity`, for the Unity Editor 2018.4 and later on macOS and Windows.
+Adapter `meshy-dcc-unity`, for the Unity Editor 2018.4 and later on macOS, Windows and
+Linux. On Linux it is not tested in a running Editor.
 
 - The adapter has two parts:
   - the Editor package `ai.meshy.dcc`, copied into each project's `Packages/`;

@@ -15,6 +15,10 @@ project (`--project`); see their references. Blender, Maya, Houdini, Substance 3
 TouchDesigner and SketchUp install once per computer, 3ds Max once per Windows user and
 3ds Max version, with the app closed.
 
+On Linux (x86_64) there are connectors for Blender, Unity, Godot, FreeCAD, OpenSCAD and
+OpenUSD only. Unity's is not tested in a running Linux Editor: tell the user that before
+installing it, and read back every change you make with it.
+
 Roblox Studio and ZBrush install once per computer, without `--project`, from Meshy DCC
 Core 0.4.2 (`meshy-dcc --version`). On an earlier Core, or if `install` asks for
 `--project`, pass the project folder. If it says the connector requires a newer
@@ -60,14 +64,15 @@ There is no uninstall command. With the user's go-ahead and the host closed:
 | SketchUp | Run `<package>/bin/meshy-dcc-sketchup-sidecar uninstall --dcc-path <SketchUp> --json --yes` (Windows: `.cmd`), which removes the extension from the Plugins folder |
 
 `<package>` is the connector's folder in the data directory (below):
-`adapters/meshy-dcc-<host>/<version>/meshy-dcc-<host>-<macos-arm64 or windows-x64>`. After
-the host's uninstall step, delete that folder too.
+`adapters/meshy-dcc-<host>/<version>/meshy-dcc-<host>-<macos-arm64, windows-x64 or linux-x64>`.
+After the host's uninstall step, delete that folder too.
 
 Then delete the install record so the Meshy DCC Core window stops listing it: the file
 in the `installs` folder of the data directory (`MESHY_DCC_DATA_DIR`, otherwise
-`~/Library/Application Support/meshy-dcc` on macOS and `%APPDATA%\meshy-dcc` on
-Windows) named `<host>.json`, or for a project `<host>-<hash>.json` whose `project` field
-is that project.
+`~/Library/Application Support/meshy-dcc` on macOS, `%APPDATA%\meshy-dcc` on Windows and
+`~/.local/share/meshy-dcc` on Linux, or `meshy-dcc` in `XDG_DATA_HOME` when that is set)
+named `<host>.json`, or for a project `<host>-<hash>.json` whose `project` field is that
+project.
 
 Blender, Maya, 3ds Max, Houdini, Substance 3D Painter and SketchUp also have a launch
 plan, which Meshy DCC Core uses to start the app: delete `blender.json`, `maya.json`,

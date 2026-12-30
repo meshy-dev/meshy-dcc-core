@@ -4,8 +4,8 @@
 # has no per-DCC code, it only runs what the entry declares.
 #
 # `host-package` installs download the running platform's build from
-# `platforms` (`macos-arm64`, `windows-x86_64`), check its `sha256`, then run the `host`
-# commands (argv lists, no shell) with the host executable: the one the
+# `platforms` (`macos-arm64`, `windows-x86_64`, `linux-x86_64`), check its `sha256`, then run
+# the `host` commands (argv lists, no shell) with the host executable: the one the
 # operator passed via `--dcc-path`, else the single match of the platform's
 # `dcc_paths` globs (`~/` is home; Windows leading roots are `%ProgramFiles%`,
 # `%ProgramFiles(x86)%` and `%LOCALAPPDATA%`). Expanded roots are literal paths.
@@ -29,8 +29,8 @@ entries:
     dcc: ["blender"]
     url: "https://www.meshy.ai"
     tags: ["adapter", "meshy", "blender"]
-    version: "0.1.6"
-    min_core_version: "0.4.0"
+    version: "0.1.7"
+    min_core_version: "0.4.3"
     maintainer: "Meshy"
     policy:
       installation: available
@@ -38,22 +38,34 @@ entries:
       type: host-package
       platforms:
         macos-arm64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/blender/v0-1-6/meshy-dcc-blender-macos-arm64.zip"
-          sha256: "48072455574099f77bc3f7de724f0d8e0af5d909830205729e30e6050064cabf"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/blender/v0-1-6/meshy-dcc-blender-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/blender-v0.1.6/meshy-dcc-blender-macos-arm64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/blender/v0-1-7/meshy-dcc-blender-macos-arm64.zip"
+          sha256: "951365f465da4d78cb6431ba6f611060c02bfcd85735eecd9184337f28eeacb3"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/blender/v0-1-7/meshy-dcc-blender-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/blender-v0.1.7/meshy-dcc-blender-macos-arm64.zip"]
           dcc_paths:
             - "/Applications/Blender.app/Contents/MacOS/Blender"
             - "~/Applications/Blender.app/Contents/MacOS/Blender"
             - "~/Library/Application Support/Steam/steamapps/common/Blender/Blender.app/Contents/MacOS/Blender"
         windows-x86_64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/blender/v0-1-6/meshy-dcc-blender-windows-x64.zip"
-          sha256: "fdc04d0ff63437cdeab15c24c13aad0c209d5af38424260196f5db6a577b168a"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/blender/v0-1-6/meshy-dcc-blender-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/blender-v0.1.6/meshy-dcc-blender-windows-x64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/blender/v0-1-7/meshy-dcc-blender-windows-x64.zip"
+          sha256: "675e5b13a159dda525df79d6c588deb9485466da493bd916a2410d84483fa0ac"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/blender/v0-1-7/meshy-dcc-blender-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/blender-v0.1.7/meshy-dcc-blender-windows-x64.zip"]
           dcc_paths:
             - "%ProgramFiles%/Blender Foundation/Blender */blender.exe"
             - "C:/Program Files/Blender Foundation/Blender */blender.exe"
             - "%ProgramFiles(x86)%/Steam/steamapps/common/Blender/blender.exe"
             - "C:/Program Files (x86)/Steam/steamapps/common/Blender/blender.exe"
+        linux-x86_64:
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/blender/v0-1-7/meshy-dcc-blender-linux-x64.zip"
+          sha256: "561272b6ba5122a5cb6bd5a596e0961d8525877cfdb411603b2902c18e6f16d7"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/blender/v0-1-7/meshy-dcc-blender-linux-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/blender-v0.1.7/meshy-dcc-blender-linux-x64.zip"]
+          dcc_paths:
+            - "/usr/bin/blender"
+            - "/usr/local/bin/blender"
+            - "/snap/bin/blender"
+            - "/opt/blender*/blender"
+            - "~/blender*/blender"
+            - "~/Applications/blender*/blender"
+            - "~/.local/share/Steam/steamapps/common/Blender/blender"
       host:
         software_homepage: "https://www.blender.org/"
         uninstall:
@@ -67,8 +79,8 @@ entries:
     dcc: ["unity"]
     url: "https://www.meshy.ai"
     tags: ["adapter", "meshy", "unity"]
-    version: "0.1.5"
-    min_core_version: "0.4.0"
+    version: "0.1.6"
+    min_core_version: "0.4.3"
     maintainer: "Meshy"
     policy:
       installation: available
@@ -77,16 +89,16 @@ entries:
       type: host-package
       platforms:
         macos-arm64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/unity/v0-1-5/meshy-dcc-unity-macos-arm64.zip"
-          sha256: "0a0a2524183baf4f3bc713f38803d620c2fa719e08c90ce6738ba38b153d7a74"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/unity/v0-1-5/meshy-dcc-unity-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/unity-v0.1.5/meshy-dcc-unity-macos-arm64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/unity/v0-1-6/meshy-dcc-unity-macos-arm64.zip"
+          sha256: "0dfa953d9cfc65f9ed6408e5da9c8652ddecb5425b66a7dffeb47ce3fe6845cb"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/unity/v0-1-6/meshy-dcc-unity-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/unity-v0.1.6/meshy-dcc-unity-macos-arm64.zip"]
           # Observation only; the adapter selects the project's editor version.
           dcc_paths:
             - "/Applications/Unity/Hub/Editor/*/Unity.app/Contents/MacOS/Unity"
         windows-x86_64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/unity/v0-1-5/meshy-dcc-unity-windows-x64.zip"
-          sha256: "f2db3b73744c4b2785345e79a9b1e949e45220129f25f811ca88ed789dddd4aa"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/unity/v0-1-5/meshy-dcc-unity-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/unity-v0.1.5/meshy-dcc-unity-windows-x64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/unity/v0-1-6/meshy-dcc-unity-windows-x64.zip"
+          sha256: "728a5714459109ab070f0e0af13e04d4e07075fa7b7d4e33ac48a0ee1d2fbf43"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/unity/v0-1-6/meshy-dcc-unity-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/unity-v0.1.6/meshy-dcc-unity-windows-x64.zip"]
           dcc_paths:
             - "%ProgramFiles%/Unity/Hub/Editor/*/Editor/Unity.exe"
             - "C:/Program Files/Unity/Hub/Editor/*/Editor/Unity.exe"
@@ -96,6 +108,13 @@ entries:
             extract: true
             project_steps:
               - ["{package_dir}/bin/meshy-dcc-unity-sidecar.cmd", "install", "--project", "{project}", "--sidecar", "{package_dir}/bin/meshy-dcc-unity-sidecar.cmd", "--files-only", "--yes", "--json"]
+        linux-x86_64:
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/unity/v0-1-6/meshy-dcc-unity-linux-x64.zip"
+          sha256: "521cbe3da14fa980873450c05d4558733a030b6c9b93a72909ac7f49b8a48c5d"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/unity/v0-1-6/meshy-dcc-unity-linux-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/unity-v0.1.6/meshy-dcc-unity-linux-x64.zip"]
+          # Observation only; the adapter selects the project's editor version, wherever the Hub put it.
+          dcc_paths:
+            - "~/Unity/Hub/Editor/*/Editor/Unity"
       host:
         extract: true
         project_steps:
@@ -106,8 +125,8 @@ entries:
     dcc: ["godot"]
     url: "https://www.meshy.ai"
     tags: ["adapter", "meshy", "godot"]
-    version: "0.1.6"
-    min_core_version: "0.4.0"
+    version: "0.1.7"
+    min_core_version: "0.4.3"
     maintainer: "Meshy"
     policy:
       installation: available
@@ -116,16 +135,16 @@ entries:
       type: host-package
       platforms:
         macos-arm64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/godot/v0-1-6/meshy-dcc-godot-macos-arm64.zip"
-          sha256: "3c4320cb04a02048ce5864a5a3c1034686961a59ee5aebb3f5bb991f8f70651c"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/godot/v0-1-6/meshy-dcc-godot-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/godot-v0.1.6/meshy-dcc-godot-macos-arm64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/godot/v0-1-7/meshy-dcc-godot-macos-arm64.zip"
+          sha256: "de4a32824e6cd8adecc310da5deee47ad276748f1d9f4845684544e1a1b43d31"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/godot/v0-1-7/meshy-dcc-godot-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/godot-v0.1.7/meshy-dcc-godot-macos-arm64.zip"]
           dcc_paths:
             - "/Applications/Godot.app/Contents/MacOS/Godot"
             - "~/Applications/Godot.app/Contents/MacOS/Godot"
         windows-x86_64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/godot/v0-1-6/meshy-dcc-godot-windows-x64.zip"
-          sha256: "9aadb1e0282d95a393f138979b4a3cdfcc244a9d2459b06de934adbb2b7fb5a9"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/godot/v0-1-6/meshy-dcc-godot-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/godot-v0.1.6/meshy-dcc-godot-windows-x64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/godot/v0-1-7/meshy-dcc-godot-windows-x64.zip"
+          sha256: "a3954d8a25e9424e97b59b3646da9396fdc40e28e48b90e5d0b5bf0e2d8b8d11"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/godot/v0-1-7/meshy-dcc-godot-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/godot-v0.1.7/meshy-dcc-godot-windows-x64.zip"]
           # Godot's Windows editor is portable; other locations use --dcc-path.
           dcc_paths:
             - "%ProgramFiles%/Godot/Godot.exe"
@@ -139,6 +158,27 @@ entries:
             extract: true
             project_steps:
               - ["{package_dir}/python/python.exe", "-m", "meshy_dcc_godot", "install", "{project}", "--dcc-path", "{dcc_path}", "--sidecar", "{package_dir}/bin/meshy-dcc-godot-sidecar.cmd", "--files-only", "--yes", "--json"]
+        linux-x86_64:
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/godot/v0-1-7/meshy-dcc-godot-linux-x64.zip"
+          sha256: "3714a0a185a900d0edd4d9ebde35545764f375bde2e503cf4f0a2d12cd7c13b7"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/godot/v0-1-7/meshy-dcc-godot-linux-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/godot-v0.1.7/meshy-dcc-godot-linux-x64.zip"]
+          # The official downloads; the installer refuses Snap and Flatpak builds.
+          dcc_paths:
+            - "/usr/bin/godot4"
+            - "/usr/bin/godot"
+            - "/usr/local/bin/godot4"
+            - "/usr/local/bin/godot"
+            - "~/.local/bin/godot4"
+            - "~/.local/bin/godot"
+            - "~/Applications/Godot_v4*_linux.x86_64"
+            - "~/Applications/*/Godot_v4*_linux.x86_64"
+            - "~/Downloads/Godot_v4*_linux.x86_64"
+            - "~/Downloads/*/Godot_v4*_linux.x86_64"
+            - "~/.local/bin/Godot_v4*_linux.x86_64"
+            - "~/.local/bin/*/Godot_v4*_linux.x86_64"
+            - "/opt/Godot_v4*_linux.x86_64"
+            - "/opt/*/Godot_v4*_linux.x86_64"
+            - "~/.local/share/Steam/steamapps/common/Godot Engine/godot.x11.opt.tools.64"
       host:
         software_homepage: "https://godotengine.org/"
         extract: true
@@ -150,8 +190,8 @@ entries:
     dcc: ["unreal"]
     url: "https://www.meshy.ai"
     tags: ["adapter", "meshy", "unreal"]
-    version: "0.1.6"
-    min_core_version: "0.4.0"
+    version: "0.1.7"
+    min_core_version: "0.4.3"
     maintainer: "Meshy"
     policy:
       installation: available
@@ -160,16 +200,16 @@ entries:
       type: host-package
       platforms:
         macos-arm64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/unreal/v0-1-6/meshy-dcc-unreal-macos-arm64.zip"
-          sha256: "e39894e508d780df2626475c0eccc7fcc69083b8b14d975f186408d4c5ee58bb"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/unreal/v0-1-6/meshy-dcc-unreal-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/unreal-v0.1.6/meshy-dcc-unreal-macos-arm64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/unreal/v0-1-7/meshy-dcc-unreal-macos-arm64.zip"
+          sha256: "f2da9e0d269e1d385cb09cbfb086296e23c2ad17424219641cbe421c3b21d66d"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/unreal/v0-1-7/meshy-dcc-unreal-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/unreal-v0.1.7/meshy-dcc-unreal-macos-arm64.zip"]
           # Observation only; the adapter resolves the project's EngineAssociation.
           dcc_paths:
             - "/Users/Shared/Epic Games/UE_*/Engine/Binaries/Mac/UnrealEditor.app/Contents/MacOS/UnrealEditor"
         windows-x86_64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/unreal/v0-1-6/meshy-dcc-unreal-windows-x64.zip"
-          sha256: "4fa082477dab47cc9315a801b755f7c6d9ac5062a352786ce152b39e24034270"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/unreal/v0-1-6/meshy-dcc-unreal-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/unreal-v0.1.6/meshy-dcc-unreal-windows-x64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/unreal/v0-1-7/meshy-dcc-unreal-windows-x64.zip"
+          sha256: "ebb75a7f1080b6099eb653a6b704d1f9b5fd4333072e74b0e1a769fe3ff72dbb"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/unreal/v0-1-7/meshy-dcc-unreal-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/unreal-v0.1.7/meshy-dcc-unreal-windows-x64.zip"]
           dcc_paths:
             - "%ProgramFiles%/Epic Games/UE_*/Engine/Binaries/Win64/UnrealEditor.exe"
             - "C:/Program Files/Epic Games/UE_*/Engine/Binaries/Win64/UnrealEditor.exe"
@@ -277,8 +317,8 @@ entries:
     dcc: ["maya"]
     url: "https://www.meshy.ai"
     tags: ["adapter", "meshy", "maya"]
-    version: "0.1.7"
-    min_core_version: "0.4.0"
+    version: "0.1.8"
+    min_core_version: "0.4.3"
     maintainer: "Meshy"
     policy:
       installation: available
@@ -290,15 +330,15 @@ entries:
       type: host-package
       platforms:
         macos-arm64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/maya/v0-1-7/meshy-dcc-maya-macos-arm64.zip"
-          sha256: "a78249a63842866d41da98e344fed49bfa1ba763caccbc6b381208558788ad00"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/maya/v0-1-7/meshy-dcc-maya-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/maya-v0.1.7/meshy-dcc-maya-macos-arm64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/maya/v0-1-8/meshy-dcc-maya-macos-arm64.zip"
+          sha256: "92dee1b69609de9674030bed4711113fb9b421b807483e0fbad786615612487a"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/maya/v0-1-8/meshy-dcc-maya-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/maya-v0.1.8/meshy-dcc-maya-macos-arm64.zip"]
           dcc_paths:
             - "/Applications/Autodesk/maya*/Maya.app/Contents/MacOS/Maya"
         windows-x86_64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/maya/v0-1-7/meshy-dcc-maya-windows-x64.zip"
-          sha256: "c11a660ea01b412dc0004402ac0f168f559c52ba31c24222b43368b6e9302d23"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/maya/v0-1-7/meshy-dcc-maya-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/maya-v0.1.7/meshy-dcc-maya-windows-x64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/maya/v0-1-8/meshy-dcc-maya-windows-x64.zip"
+          sha256: "f3f80b698359bab56d979717c938f9e3db524db9091b08d64e1c03f85d173dcf"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/maya/v0-1-8/meshy-dcc-maya-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/maya-v0.1.8/meshy-dcc-maya-windows-x64.zip"]
           dcc_paths:
             - "%ProgramFiles%/Autodesk/Maya*/bin/maya.exe"
             - "C:/Program Files/Autodesk/Maya*/bin/maya.exe"
@@ -322,8 +362,8 @@ entries:
     dcc: ["3dsmax"]
     url: "https://www.meshy.ai"
     tags: ["adapter", "meshy", "3dsmax"]
-    version: "0.1.7"
-    min_core_version: "0.4.0"
+    version: "0.1.8"
+    min_core_version: "0.4.3"
     maintainer: "Meshy"
     policy:
       installation: available
@@ -333,9 +373,9 @@ entries:
       type: host-package
       platforms:
         windows-x86_64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/3dsmax/v0-1-7/meshy-dcc-3dsmax-windows-x64.zip"
-          sha256: "944316854bde44e701cc1deee16e055af742ff8072c56b36ccba53422b40e2ff"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/3dsmax/v0-1-7/meshy-dcc-3dsmax-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/3dsmax-v0.1.7/meshy-dcc-3dsmax-windows-x64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/3dsmax/v0-1-8/meshy-dcc-3dsmax-windows-x64.zip"
+          sha256: "527bf01cdcc2d1f3cf21a978536128cde9feb71faaf76ecdf951ff95178b1837"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/3dsmax/v0-1-8/meshy-dcc-3dsmax-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/3dsmax-v0.1.8/meshy-dcc-3dsmax-windows-x64.zip"]
           dcc_paths:
             - "%ProgramFiles%/Autodesk/3ds Max */3dsmax.exe"
             - "C:/Program Files/Autodesk/3ds Max */3dsmax.exe"
@@ -523,7 +563,7 @@ entries:
     dcc: ["openusd"]
     url: "https://www.meshy.ai"
     tags: ["adapter", "meshy", "openusd"]
-    version: "0.1.4"
+    version: "0.1.5"
     min_core_version: "0.4.0"
     maintainer: "Meshy"
     policy:
@@ -532,17 +572,21 @@ entries:
       type: host-package
       platforms:
         macos-arm64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/openusd/v0-1-4/meshy-dcc-openusd-macos-arm64.zip"
-          sha256: "147865db65d42234dde8e841c99bea5105b70c242ddcb6b3ec10083ca5c8a7d8"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/openusd/v0-1-4/meshy-dcc-openusd-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/openusd-v0.1.4/meshy-dcc-openusd-macos-arm64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/openusd/v0-1-5/meshy-dcc-openusd-macos-arm64.zip"
+          sha256: "fcae7a33d0c668676e909491bab1385e1be14e33c286d208653a28cbae1217db"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/openusd/v0-1-5/meshy-dcc-openusd-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/openusd-v0.1.5/meshy-dcc-openusd-macos-arm64.zip"]
         windows-x86_64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/openusd/v0-1-4/meshy-dcc-openusd-windows-x64.zip"
-          sha256: "5f7638fd51a0d84616dea4bfad6ec85ca4e08be61ac27e868186564b76de8aea"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/openusd/v0-1-4/meshy-dcc-openusd-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/openusd-v0.1.4/meshy-dcc-openusd-windows-x64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/openusd/v0-1-5/meshy-dcc-openusd-windows-x64.zip"
+          sha256: "5f4fe1e2e350c6c5d3b351312eab71ab85e2d3928a8e627d44676d0c1e4a728b"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/openusd/v0-1-5/meshy-dcc-openusd-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/openusd-v0.1.5/meshy-dcc-openusd-windows-x64.zip"]
           host:
             extract: true
             project_steps:
               - ["{package_dir}/bin/meshy-dcc-openusd.cmd", "install-project", "{project}", "--sidecar", "{package_dir}/bin/meshy-dcc-openusd.cmd"]
+        linux-x86_64:
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/openusd/v0-1-5/meshy-dcc-openusd-linux-x64.zip"
+          sha256: "1458e72f09ee198109c8924d1dac657b7a0075ea5025b7876c9d2893571899a5"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/openusd/v0-1-5/meshy-dcc-openusd-linux-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/openusd-v0.1.5/meshy-dcc-openusd-linux-x64.zip"]
       host:
         extract: true
         project_steps:
@@ -621,8 +665,8 @@ entries:
     dcc: ["touchdesigner"]
     url: "https://www.meshy.ai"
     tags: ["adapter", "meshy", "touchdesigner"]
-    version: "0.1.2"
-    min_core_version: "0.4.0"
+    version: "0.1.3"
+    min_core_version: "0.4.3"
     maintainer: "Meshy"
     policy:
       installation: available
@@ -630,16 +674,16 @@ entries:
       type: host-package
       platforms:
         macos-arm64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/touchdesigner/v0-1-2/meshy-dcc-touchdesigner-macos-arm64.zip"
-          sha256: "d03d8cf4a3b59f5681fcdbd67ff59542a50da8bf40f40d737b894831864ae00c"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/touchdesigner/v0-1-2/meshy-dcc-touchdesigner-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/touchdesigner-v0.1.2/meshy-dcc-touchdesigner-macos-arm64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/touchdesigner/v0-1-3/meshy-dcc-touchdesigner-macos-arm64.zip"
+          sha256: "31289c0428dd81e83cfc33e05f870c6e1a290d20ebf1fd5f5804b4782cf35306"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/touchdesigner/v0-1-3/meshy-dcc-touchdesigner-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/touchdesigner-v0.1.3/meshy-dcc-touchdesigner-macos-arm64.zip"]
           dcc_paths:
             - "/Applications/TouchDesigner*.app/Contents/MacOS/TouchDesigner"
             - "~/Applications/TouchDesigner*.app/Contents/MacOS/TouchDesigner"
         windows-x86_64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/touchdesigner/v0-1-2/meshy-dcc-touchdesigner-windows-x64.zip"
-          sha256: "eb68957da736d981de141718accaf9c08ef648d4ae350c494592a40b61315ae5"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/touchdesigner/v0-1-2/meshy-dcc-touchdesigner-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/touchdesigner-v0.1.2/meshy-dcc-touchdesigner-windows-x64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/touchdesigner/v0-1-3/meshy-dcc-touchdesigner-windows-x64.zip"
+          sha256: "cf8d2ba5ebc1e7cba97d73b7d9f2b0dcad65126bd8739cda9394c9f01cca54ad"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/touchdesigner/v0-1-3/meshy-dcc-touchdesigner-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/touchdesigner-v0.1.3/meshy-dcc-touchdesigner-windows-x64.zip"]
           dcc_paths:
             - "%ProgramFiles%/Derivative/TouchDesigner*/bin/TouchDesigner.exe"
             - "C:/Program Files/Derivative/TouchDesigner*/bin/TouchDesigner.exe"
@@ -657,7 +701,7 @@ entries:
     dcc: ["freecad"]
     url: "https://www.meshy.ai"
     tags: ["adapter", "meshy", "freecad"]
-    version: "0.1.5"
+    version: "0.1.6"
     min_core_version: "0.4.0"
     maintainer: "Meshy"
     policy:
@@ -669,16 +713,16 @@ entries:
       type: host-package
       platforms:
         macos-arm64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/freecad/v0-1-5/meshy-dcc-freecad-macos-arm64.zip"
-          sha256: "20bc3e2b358ca4a65a2cd297fb563aff18fe1dab09c487fec459009c2fe51de9"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/freecad/v0-1-5/meshy-dcc-freecad-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/freecad-v0.1.5/meshy-dcc-freecad-macos-arm64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/freecad/v0-1-6/meshy-dcc-freecad-macos-arm64.zip"
+          sha256: "308f22ee6d808108bf82bbd3883af5205d3ce61e27eece4ed2aa92e1371fa2b8"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/freecad/v0-1-6/meshy-dcc-freecad-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/freecad-v0.1.6/meshy-dcc-freecad-macos-arm64.zip"]
           dcc_paths:
             - "/Applications/FreeCAD.app/Contents/MacOS/FreeCAD"
             - "~/Applications/FreeCAD.app/Contents/MacOS/FreeCAD"
         windows-x86_64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/freecad/v0-1-5/meshy-dcc-freecad-windows-x64.zip"
-          sha256: "cba0fb4dc0f85398e57b976e12d5682aa9ed33d21bfbaf4af57049957e1f86df"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/freecad/v0-1-5/meshy-dcc-freecad-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/freecad-v0.1.5/meshy-dcc-freecad-windows-x64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/freecad/v0-1-6/meshy-dcc-freecad-windows-x64.zip"
+          sha256: "aebeba192025c490bb5443afce570526ccc4e8750c6b441dae6b461f642487cb"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/freecad/v0-1-6/meshy-dcc-freecad-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/freecad-v0.1.6/meshy-dcc-freecad-windows-x64.zip"]
           dcc_paths:
             - "%ProgramFiles%/FreeCAD/bin/FreeCAD.exe"
             - "C:/Program Files/FreeCAD/bin/FreeCAD.exe"
@@ -690,6 +734,17 @@ entries:
             extract: true
             project_steps:
               - ["{package_dir}/python/python.exe", "-I", "-m", "meshy_dcc_freecad", "install", "--project", "{project}", "--dcc-path", "{dcc_path}", "--yes", "--json"]
+        linux-x86_64:
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/freecad/v0-1-6/meshy-dcc-freecad-linux-x64.zip"
+          sha256: "71a0087b68bd1c7b65afb2eb9d4699dec366db5d67795e45a05b4ff413920006"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/freecad/v0-1-6/meshy-dcc-freecad-linux-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/freecad-v0.1.6/meshy-dcc-freecad-linux-x64.zip"]
+          dcc_paths:
+            - "/usr/bin/freecadcmd"
+            - "/usr/bin/FreeCADCmd"
+            - "/usr/local/bin/freecadcmd"
+            - "/usr/local/bin/FreeCADCmd"
+            - "~/Applications/FreeCAD*.AppImage"
+            - "/opt/FreeCAD*.AppImage"
       host:
         extract: true
         project_steps:
@@ -700,7 +755,7 @@ entries:
     dcc: ["openscad"]
     url: "https://www.meshy.ai"
     tags: ["adapter", "meshy", "openscad"]
-    version: "0.1.5"
+    version: "0.1.6"
     min_core_version: "0.4.0"
     maintainer: "Meshy"
     policy:
@@ -710,16 +765,16 @@ entries:
       type: host-package
       platforms:
         macos-arm64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/openscad/v0-1-5/meshy-dcc-openscad-macos-arm64.zip"
-          sha256: "dc792569b3f699d7d0bbae29f9ad849aec85294be6db29fccd170b2839f0ef1f"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/openscad/v0-1-5/meshy-dcc-openscad-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/openscad-v0.1.5/meshy-dcc-openscad-macos-arm64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/openscad/v0-1-6/meshy-dcc-openscad-macos-arm64.zip"
+          sha256: "5fe820948c4afd0130781fcf1ce704022dc73e3a1cdf69452466987c739d775c"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/openscad/v0-1-6/meshy-dcc-openscad-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/openscad-v0.1.6/meshy-dcc-openscad-macos-arm64.zip"]
           dcc_paths:
             - "/Applications/OpenSCAD.app/Contents/MacOS/OpenSCAD"
             - "~/Applications/OpenSCAD.app/Contents/MacOS/OpenSCAD"
         windows-x86_64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/openscad/v0-1-5/meshy-dcc-openscad-windows-x64.zip"
-          sha256: "61d30612a04205512b362c831e41a25c3552e3fc58fa84f7bdf6ef6288cc40de"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/openscad/v0-1-5/meshy-dcc-openscad-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/openscad-v0.1.5/meshy-dcc-openscad-windows-x64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/openscad/v0-1-6/meshy-dcc-openscad-windows-x64.zip"
+          sha256: "8d617ee8f8c18638537095e00cad3bf0c67b31c7eef6bb898ef6bc9ee3aa4eda"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/openscad/v0-1-6/meshy-dcc-openscad-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/openscad-v0.1.6/meshy-dcc-openscad-windows-x64.zip"]
           dcc_paths:
             - "%ProgramFiles%/OpenSCAD/openscad.exe"
             - "C:/Program Files/OpenSCAD/openscad.exe"
@@ -727,6 +782,16 @@ entries:
             extract: true
             project_steps:
               - ["{package_dir}/bin/meshy-dcc-openscad-sidecar.cmd", "install-project", "{project}", "--openscad", "{dcc_path}", "--sidecar", "{package_dir}/bin/meshy-dcc-openscad-sidecar.cmd"]
+        linux-x86_64:
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/openscad/v0-1-6/meshy-dcc-openscad-linux-x64.zip"
+          sha256: "919666075c6af4c1fffa20e3cad9aa63a28e93b9d2b314610292b0a41c597acb"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/openscad/v0-1-6/meshy-dcc-openscad-linux-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/openscad-v0.1.6/meshy-dcc-openscad-linux-x64.zip"]
+          dcc_paths:
+            - "/usr/bin/openscad"
+            - "/usr/local/bin/openscad"
+            - "/usr/bin/openscad-nightly"
+            - "~/Applications/OpenSCAD*.AppImage"
+            - "/opt/OpenSCAD*.AppImage"
       host:
         extract: true
         project_steps:
