@@ -1,4 +1,4 @@
-//! Capture this crate's log lines in a test.
+//! Capture the log lines of this crate and of asset staging in a test.
 
 use std::cell::RefCell;
 use std::io;
@@ -11,7 +11,7 @@ thread_local! {
     static CAPTURING: RefCell<Option<Logs>> = const { RefCell::new(None) };
 }
 
-/// What this crate logged on the capturing thread, at every level.
+/// What they logged on the capturing thread, at every level.
 #[derive(Clone, Default)]
 pub(crate) struct Logs(Arc<Mutex<Vec<u8>>>);
 
@@ -37,7 +37,9 @@ impl Logs {
         static INSTALL: Once = Once::new();
         INSTALL.call_once(|| {
             let subscriber = tracing_subscriber::fmt()
-                .with_env_filter(EnvFilter::new("meshy_dcc_cloud=trace"))
+                .with_env_filter(EnvFilter::new(
+                    "meshy_dcc_cloud=trace,meshy_dcc_models=trace",
+                ))
                 .with_ansi(false)
                 .with_writer(|| ThreadCapture)
                 .finish();

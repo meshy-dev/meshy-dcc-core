@@ -5,6 +5,7 @@
 //! archive staging, texture discovery, and handoff receipts available without
 //! pulling OAuth, Hosted MCP, or CDN download code.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
@@ -13,6 +14,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+use crate::textures::meshy_texture_channels;
 
 /// Default maximum asset size (1 GiB).
 pub const DEFAULT_MAX_ASSET_BYTES: u64 = 1024 * 1024 * 1024;
@@ -32,6 +35,22 @@ pub const ZIP_CONTAINER_FORMATS: &[&str] = &["usdz", "3mf"];
 pub const TEXTURE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "tga", "exr", "webp", "bmp", "tif", "tiff",
 ];
+
+/// Directory a zip archive is unpacked into, inside its staging directory.
+pub const UNPACK_DIR_NAME: &str = "x";
+
+/// The longest path of a staged model, in UTF-16 units, or `None` for no
+/// limit. Some importers on Windows crash on an FBX with a long path. A
+/// `<model path>.fbm\` folder with a 64-character texture name in it stays
+/// within 240.
+pub const MODEL_PATH_BUDGET: Option<usize> = if cfg!(windows) {
+    Some(240 - ".fbm\\".len() - 64)
+} else {
+    None
+};
+
+/// A model's name is never shortened below this many UTF-16 units.
+const SHORTEST_STEM: usize = 16;
 
 /// Directory name kept from earlier releases, so assets they staged stay in
 /// the directory this version uses.
@@ -72,6 +91,9 @@ pub struct StagedAsset {
     pub staging_dir: PathBuf,
     /// Primary model file path passed to the adapter's import tool.
     pub primary_file: PathBuf,
+    /// The model's file name before any shortening. Its textures are named
+    /// after it.
+    pub model_name: String,
     /// Optional directory containing extracted textures.
     pub texture_dir: Option<PathBuf>,
     /// Texture images extracted next to the model, sorted.
@@ -84,6 +106,14 @@ pub struct StagedAsset {
     pub bytes: u64,
     /// Path to the written `handoff-receipt.json`.
     pub receipt_path: PathBuf,
+}
+
+impl StagedAsset {
+    /// The material channels of the textures staged with the model.
+    #[must_use]
+    pub fn texture_channels(&self) -> BTreeMap<String, PathBuf> {
+        meshy_texture_channels(Path::new(&self.model_name), &self.texture_files)
+    }
 }
 
 /// Receipt written atomically into each unique staging directory.
@@ -129,6 +159,110 @@ pub fn default_staging_root() -> PathBuf {
         .join(STAGING_DIR_NAME)
 }
 
+/// Create a marked staging directory of its own under `staging_root`. The
+/// name is short, because some importers crash on long paths; `create_dir`
+/// refuses one that is taken. The returned cleanup removes the directory unless
+/// staging disarms it.
+pub fn create_staging_dir(
+    staging_root: &Path,
+) -> Result<(PathBuf, StagingCleanup), AssetStagingError> {
+    let failed = |err: io::Error| AssetStagingError::Io(format!("create staging dir: {err}"));
+    fs::create_dir_all(staging_root).map_err(failed)?;
+    let dir = loop {
+        let id = Uuid::new_v4().simple().to_string();
+        let dir = staging_root.join(&id[..8]);
+        match fs::create_dir(&dir) {
+            Ok(()) => break dir,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(failed(err)),
+        }
+    };
+    let cleanup = StagingCleanup::new(dir.clone());
+    fs::write(dir.join(STAGING_MARKER), b"")
+        .map_err(|err| AssetStagingError::Io(format!("mark staging dir: {err}")))?;
+    Ok((dir, cleanup))
+}
+
+fn utf16_units(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+fn is_fbx(extension: &std::ffi::OsStr) -> bool {
+    extension.eq_ignore_ascii_case("fbx")
+}
+
+/// `file_name`, shortened when it is an FBX whose path in `dir` would exceed
+/// `budget`. A shortened name ends in a hash of the full one, and no file or
+/// folder in `dir` shares its stem. When the path of a model stays over the
+/// budget, a warning is logged.
+#[must_use]
+pub fn fit_model_name(dir: &Path, file_name: &str, budget: Option<usize>) -> String {
+    let dir_units = utf16_units(&dir.to_string_lossy()) + 1;
+    let Some(budget) = budget.filter(|budget| dir_units + utf16_units(file_name) > *budget) else {
+        return file_name.to_string();
+    };
+    let Some((stem, extension)) = file_name.rsplit_once('.') else {
+        return file_name.to_string();
+    };
+    let room = budget
+        .saturating_sub(dir_units + utf16_units(extension) + 1)
+        .max(SHORTEST_STEM);
+    let fitted = if !is_fbx(extension.as_ref()) || utf16_units(stem) <= room {
+        file_name.to_string()
+    } else {
+        let taken: Vec<String> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| Some(entry.path().file_stem()?.to_string_lossy().to_lowercase()))
+            .collect();
+        let mut hash = hex_encode(&Sha256::digest(file_name));
+        loop {
+            let tag = &hash[..6];
+            let mut used = tag.len() + 1;
+            let kept: String = stem
+                .chars()
+                .take_while(|ch| {
+                    used += ch.len_utf16();
+                    used <= room
+                })
+                .collect();
+            let short = format!("{kept}_{tag}");
+            if !taken.contains(&short.to_lowercase()) {
+                break format!("{short}.{extension}");
+            }
+            hash = hex_encode(&Sha256::digest(&hash));
+        }
+    };
+    let length = dir_units + utf16_units(&fitted);
+    if length > budget {
+        tracing::warn!(
+            length,
+            budget,
+            "the path of a staged model is long and some applications may fail to import it; \
+             set MESHY_DCC_DATA_DIR to a shorter directory"
+        );
+    }
+    fitted
+}
+
+/// Fit the name of the unpacked `model` to `budget` ([`fit_model_name`]). Only the model
+/// is renamed: it may refer to the files around it by their names. Returns
+/// its path and its name before.
+pub fn fit_unpacked_model(
+    model: PathBuf,
+    budget: Option<usize>,
+) -> Result<(PathBuf, String), AssetStagingError> {
+    let dir = model.parent().unwrap_or_else(|| Path::new(""));
+    let name = model.file_name().unwrap_or_default().to_string_lossy();
+    let fitted = dir.join(fit_model_name(dir, &name, budget));
+    if fitted != model {
+        fs::rename(&model, &fitted)
+            .map_err(|err| AssetStagingError::Io(format!("shorten model name: {err}")))?;
+    }
+    Ok((fitted, name.into_owned()))
+}
+
 /// Write `receipt` atomically into its parent directory.
 pub fn write_receipt_atomic(
     path: &Path,
@@ -144,13 +278,49 @@ pub fn write_receipt_atomic(
     Ok(())
 }
 
+/// The folders around every file in `archive`, when the path of an FBX in
+/// it would exceed `budget` below `dest_dir`; otherwise an empty path.
+/// Folders the archive lists do not count, only the files do. An entry that
+/// cannot be read is left for the extraction to refuse.
+fn wrapping_folder(archive: &mut zip::ZipArchive<File>, dest_dir: &Path, budget: usize) -> PathBuf {
+    let mut too_long = false;
+    let mut common: Option<PathBuf> = None;
+    for i in 0..archive.len() {
+        let Ok(entry) = archive.by_index_raw(i) else {
+            return PathBuf::new();
+        };
+        let Some(path) = entry.enclosed_name() else {
+            return PathBuf::new();
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        too_long |= path.extension().is_some_and(is_fbx)
+            && utf16_units(&dest_dir.join(&path).to_string_lossy()) > budget;
+        let folder = path.parent().unwrap_or_else(|| Path::new(""));
+        common = Some(match common {
+            None => folder.to_path_buf(),
+            Some(common) => common
+                .components()
+                .zip(folder.components())
+                .take_while(|(ours, theirs)| ours == theirs)
+                .map(|(ours, _)| ours)
+                .collect(),
+        });
+    }
+    common.filter(|_| too_long).unwrap_or_default()
+}
+
 /// Safely extract a zip archive into `dest_dir`, defending against zip-slip,
-/// symlinks, file count explosions, and decompression size bombs.
+/// symlinks, file count explosions, and decompression size bombs. An FBX
+/// package comes with its `fbx_budget`: when the model's path would exceed
+/// it, folders around all files of the archive are left out.
 pub fn extract_zip_safely(
     archive_path: &Path,
     dest_dir: &Path,
     max_extracted_bytes: u64,
     max_entries: usize,
+    fbx_budget: Option<usize>,
 ) -> Result<(), AssetStagingError> {
     fs::create_dir_all(dest_dir)
         .map_err(|err| AssetStagingError::Io(format!("create extract dir: {err}")))?;
@@ -169,6 +339,9 @@ pub fn extract_zip_safely(
         )));
     }
 
+    let wrapper = fbx_budget.map_or_else(PathBuf::new, |budget| {
+        wrapping_folder(&mut archive, dest_dir, budget)
+    });
     let mut total_written: u64 = 0;
 
     for i in 0..archive.len() {
@@ -221,7 +394,11 @@ pub fn extract_zip_safely(
             )));
         }
 
-        let out_path = canonical_root.join(&rel_path);
+        let Ok(rel_path) = rel_path.strip_prefix(&wrapper) else {
+            // A listed folder outside those around the files: nothing is in it.
+            continue;
+        };
+        let out_path = canonical_root.join(rel_path);
 
         if entry.is_dir() {
             fs::create_dir_all(&out_path)
@@ -345,6 +522,26 @@ pub fn stage_local_archive(
     max_file_bytes: u64,
     max_extracted_bytes: u64,
 ) -> Result<StagedAsset, AssetStagingError> {
+    stage_archive_within(
+        archive_path,
+        staging_root,
+        request_id,
+        format,
+        max_file_bytes,
+        max_extracted_bytes,
+        MODEL_PATH_BUDGET,
+    )
+}
+
+fn stage_archive_within(
+    archive_path: &Path,
+    staging_root: &Path,
+    request_id: &str,
+    format: &str,
+    max_file_bytes: u64,
+    max_extracted_bytes: u64,
+    model_path_budget: Option<usize>,
+) -> Result<StagedAsset, AssetStagingError> {
     let meta = fs::metadata(archive_path)
         .map_err(|err| AssetStagingError::Io(format!("stat local archive: {err}")))?;
     if meta.len() > max_file_bytes {
@@ -375,24 +572,19 @@ pub fn stage_local_archive(
     }
     let sha256 = hex_encode(&hasher.finalize());
 
-    let safe_req = sanitize_filename_component(request_id, "local");
-    let staging_dir = staging_root.join(format!("{safe_req}-{}", Uuid::new_v4().simple()));
-    fs::create_dir_all(&staging_dir)
-        .map_err(|err| AssetStagingError::Io(format!("create staging dir: {err}")))?;
-    let mut cleanup = StagingCleanup::new(staging_dir.clone());
-    fs::write(staging_dir.join(STAGING_MARKER), b"")
-        .map_err(|err| AssetStagingError::Io(format!("mark staging dir: {err}")))?;
-
-    let extracted_dir = staging_dir.join("extracted");
+    let (staging_dir, mut cleanup) = create_staging_dir(staging_root)?;
+    let extracted_dir = staging_dir.join(UNPACK_DIR_NAME);
     let normalized_format = format.trim().to_ascii_lowercase();
     extract_zip_safely(
         archive_path,
         &extracted_dir,
         max_extracted_bytes,
         MAX_ZIP_ENTRIES,
+        model_path_budget.filter(|_| normalized_format == "fbx"),
     )?;
     let (primary_file, texture_files, effective_format) =
         locate_extracted_assets(&extracted_dir, &normalized_format)?;
+    let (primary_file, model_name) = fit_unpacked_model(primary_file, model_path_budget)?;
     let texture_dir = texture_files
         .first()
         .and_then(|path| path.parent().map(Path::to_path_buf));
@@ -418,6 +610,7 @@ pub fn stage_local_archive(
     Ok(StagedAsset {
         staging_dir,
         primary_file,
+        model_name,
         texture_dir,
         texture_files,
         sha256,
@@ -485,7 +678,7 @@ mod tests {
     use std::io::Write;
 
     use super::*;
-    use crate::textures::meshy_texture_channels;
+    use crate::import_params::SceneImportRequest;
 
     fn make_zip(path: &Path, entries: &[(&str, &[u8])]) {
         let file = File::create(path).unwrap();
@@ -526,7 +719,7 @@ mod tests {
         assert!(staged.primary_file.is_file());
         assert!(staged.receipt_path.is_file());
         assert!(staged.staging_dir.join(STAGING_MARKER).is_file());
-        let channels = meshy_texture_channels(&staged.primary_file, &staged.texture_files);
+        let channels = staged.texture_channels();
         assert_eq!(
             channels.keys().map(String::as_str).collect::<Vec<_>>(),
             ["base_color", "normal", "roughness"]
@@ -555,5 +748,295 @@ mod tests {
             .filter_map(Result::ok)
             .collect();
         assert!(remaining.is_empty());
+    }
+
+    /// The default staging root of a Windows user with a 20-character name.
+    const WINDOWS_ROOT: &str =
+        r"C:\Users\ABCDEFGHIJKLMNOPQRST\AppData\Local\meshy-dcc\webapp-staging";
+
+    /// `.fbm\` and a 64-character texture name.
+    const BESIDE_MODEL: usize = 5 + 64;
+
+    /// The budget that leaves the paths below `staging_root` what
+    /// [`MODEL_PATH_BUDGET`] on Windows leaves them below [`WINDOWS_ROOT`].
+    fn windows_budget(staging_root: &Path) -> Option<usize> {
+        let root = utf16_units(&staging_root.to_string_lossy());
+        Some(240 - BESIDE_MODEL - WINDOWS_ROOT.len() + root)
+    }
+
+    fn stage(archive: &Path, staging_root: &Path, budget: Option<usize>) -> StagedAsset {
+        stage_as("fbx", archive, staging_root, budget)
+    }
+
+    fn stage_as(
+        format: &str,
+        archive: &Path,
+        staging_root: &Path,
+        budget: Option<usize>,
+    ) -> StagedAsset {
+        let request = "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9";
+        stage_archive_within(
+            archive,
+            staging_root,
+            request,
+            format,
+            1 << 20,
+            1 << 21,
+            budget,
+        )
+        .unwrap()
+    }
+
+    /// A package has its name on its folder, its model and its images. Only
+    /// the model is renamed, and only when it has to be: the images keep
+    /// their names and places, and still get their channels.
+    #[test]
+    fn a_packaged_model_has_a_short_path_and_its_textures() {
+        for (stem, kept) in [
+            ("Knight_1".repeat(7), true),
+            ("Knight_".repeat(12), true),
+            ("Knight_1".repeat(11), false),
+            ("Knight_1".repeat(15), false),
+            ("机甲战士".repeat(14), true),
+            ("机甲战士Knight_1".repeat(10), false),
+            // Two UTF-16 units a character.
+            ("𠮷".repeat(56), false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let staging_root = root.path().join("staging");
+            let pack = |name: &str| {
+                let archive = root.path().join("pack.zip");
+                make_zip(
+                    &archive,
+                    &[
+                        (&format!("{name}/{name}.fbx"), b"model"),
+                        (&format!("{name}/{name}.png"), b"base"),
+                        (&format!("{name}/textures/a_normal.png"), b"normal"),
+                    ],
+                );
+                stage(&archive, &staging_root, windows_budget(&staging_root))
+            };
+            let staged = pack(&stem);
+            let below = staged.primary_file.strip_prefix(&staging_root).unwrap();
+            let below = below.to_string_lossy();
+            let length = WINDOWS_ROOT.len() + 1 + utf16_units(&below) + BESIDE_MODEL;
+            assert!(length <= 240, "{length}: {below}");
+
+            let name = staged.primary_file.file_name().unwrap().to_str().unwrap();
+            assert_eq!(staged.model_name, format!("{stem}.fbx"));
+            assert_eq!(name == staged.model_name, kept, "{name}");
+            assert!(name.starts_with(&stem.chars().take(8).collect::<String>()));
+            assert!(name.ends_with(".fbx"));
+            assert_eq!(fs::read(&staged.primary_file).unwrap(), b"model");
+
+            let dir = staged.primary_file.parent().unwrap();
+            let channels = staged.texture_channels();
+            assert_eq!(channels["base_color"], dir.join(format!("{stem}.png")));
+            assert_eq!(channels["normal"], dir.join("textures/a_normal.png"));
+            assert!(channels.values().all(|path| path.is_file()));
+            let receipt: HandoffReceipt =
+                serde_json::from_slice(&fs::read(&staged.receipt_path).unwrap()).unwrap();
+            assert_eq!(Path::new(&receipt.primary_file), staged.primary_file);
+
+            // Another name with the same beginning stays another name.
+            let other = pack(&format!("{stem}2"));
+            assert_ne!(
+                other.primary_file.file_name(),
+                staged.primary_file.file_name()
+            );
+        }
+    }
+
+    #[test]
+    fn a_shortened_name_is_not_one_already_in_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("{}.fbx", "a".repeat(100));
+        let budget = Some(utf16_units(&dir.path().to_string_lossy()) + 40);
+        let first = fit_model_name(dir.path(), &name, budget);
+        assert_eq!(first.len(), 39);
+        fs::create_dir(dir.path().join(first.replace(".fbx", ".FBM"))).unwrap();
+        let second = fit_model_name(dir.path(), &name, budget);
+        assert_eq!(second.len(), 39);
+        assert_ne!(first, second);
+    }
+
+    /// A data directory, or folders in the package, too deep for any name.
+    #[test]
+    fn a_path_that_cannot_fit_is_staged_whole() {
+        let folder = "f".repeat(80);
+        let model = format!("{folder}/{folder}/{}.fbx", "m".repeat(80));
+        let root = tempfile::tempdir().unwrap();
+        let staging_root = root.path().join("staging");
+        let archive = root.path().join("pack.zip");
+        make_zip(
+            &archive,
+            &[(&model, b"model"), ("textures/a_normal.png", b"normal")],
+        );
+
+        for budget in [windows_budget(&staging_root), Some(10)] {
+            let staged = stage(&archive, &staging_root, budget);
+            assert_eq!(fs::read(&staged.primary_file).unwrap(), b"model");
+            let unpacked = staged.staging_dir.join(UNPACK_DIR_NAME);
+            assert_eq!(
+                staged.primary_file.parent().unwrap(),
+                unpacked.join(&folder).join(&folder)
+            );
+            assert_eq!(
+                fs::read(unpacked.join("textures/a_normal.png")).unwrap(),
+                b"normal"
+            );
+            let name = staged.primary_file.file_stem().unwrap().to_str().unwrap();
+            assert_eq!(name.len(), SHORTEST_STEM);
+        }
+    }
+
+    /// Of an FBX package whose path is too long.
+    #[test]
+    fn only_folders_around_the_whole_archive_are_left_out() {
+        let root = tempfile::tempdir().unwrap();
+        for (entries, model) in [
+            (
+                &["Pack/source/m.fbx", "Pack/textures/a.png"][..],
+                "source/m.fbx",
+            ),
+            (&["Pack/v1/m.fbx", "Pack/v1/a.png"], "m.fbx"),
+            (&["Pack/m.fbx", "readme.txt"], "Pack/m.fbx"),
+            (&["Pack/m.fbx", "Pack2/a.png"], "Pack/m.fbx"),
+        ] {
+            let archive = root.path().join("pack.zip");
+            let files: Vec<(&str, &[u8])> = entries.iter().map(|name| (*name, &b"x"[..])).collect();
+            make_zip(&archive, &files);
+            let staged = stage(&archive, &root.path().join("staging"), Some(10));
+            let unpacked = staged.staging_dir.join(UNPACK_DIR_NAME);
+            assert_eq!(staged.primary_file, unpacked.join(model), "{entries:?}");
+        }
+    }
+
+    /// A 60-character folder around a model with a 60-character file name,
+    /// for a Windows user with a 5-character name: leaving the folder out is
+    /// enough. Without a limit, in another format or with a path that fits,
+    /// the package is staged as it is.
+    #[test]
+    fn a_package_changes_only_for_an_fbx_with_a_long_path() {
+        let folder = "Knight_1".repeat(8)[..60].to_string();
+        let long = "Knight_1".repeat(7);
+        let root = tempfile::tempdir().unwrap();
+        let staging_root = root.path().join("staging");
+        let shorter_user = windows_budget(&staging_root).map(|budget| budget + 15);
+        for (format, stem, budget, left_out) in [
+            ("fbx", long.as_str(), shorter_user, true),
+            ("fbx", long.as_str(), None, false),
+            ("fbx", "Knight", shorter_user, false),
+            ("obj", long.as_str(), shorter_user, false),
+            ("obj", long.as_str(), Some(10), false),
+        ] {
+            let archive = root.path().join("pack.zip");
+            make_zip(
+                &archive,
+                &[
+                    (&format!("{folder}/{stem}.{format}"), b"model"),
+                    (&format!("{folder}/{stem}.png"), b"base"),
+                ],
+            );
+            let staged = stage_as(format, &archive, &staging_root, budget);
+            let mut expected = staged.staging_dir.join(UNPACK_DIR_NAME);
+            if !left_out {
+                expected.push(&folder);
+            }
+            assert_eq!(
+                staged.primary_file,
+                expected.join(format!("{stem}.{format}")),
+                "{budget:?}"
+            );
+            assert!(expected.join(format!("{stem}.png")).is_file());
+        }
+    }
+
+    #[test]
+    fn imports_at_the_same_time_get_directories_of_their_own() {
+        let root = tempfile::tempdir().unwrap();
+        let staging_root = root.path().join("staging");
+        let dirs: std::collections::BTreeSet<PathBuf> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..16)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let (dir, mut cleanup) = create_staging_dir(&staging_root).unwrap();
+                        cleanup.disarm();
+                        dir
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(dirs.len(), 16);
+        assert!(dirs.iter().all(|dir| dir.join(STAGING_MARKER).is_file()));
+    }
+
+    /// Archives list their folders or leave them to the file paths. Either
+    /// way every folder around the files is left out.
+    #[test]
+    fn listed_folders_do_not_keep_the_folders_around_the_files() {
+        let root = tempfile::tempdir().unwrap();
+        let staging_root = root.path().join("staging");
+        let inner = format!("Pack/{}", "Knight_1".repeat(12));
+        let model = format!("{inner}/{}.fbx", "Knight_1".repeat(7));
+        let texture = format!("{inner}/textures/a_normal.png");
+        for folders in [
+            &[][..],
+            &["Pack/"],
+            &["Pack/", &format!("{inner}/")],
+            &["Pack/", &format!("{inner}/"), &format!("{inner}/textures/")],
+            // Nothing is in this one.
+            &["Pack/", "Pack/empty/"],
+        ] {
+            let archive = root.path().join("pack.zip");
+            let mut writer = zip::ZipWriter::new(File::create(&archive).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            for folder in folders {
+                writer.add_directory(*folder, options).unwrap();
+            }
+            for name in [&model, &texture] {
+                writer.start_file(name.as_str(), options).unwrap();
+                writer.write_all(b"x").unwrap();
+            }
+            writer.finish().unwrap();
+
+            let staged = stage(&archive, &staging_root, windows_budget(&staging_root));
+            let unpacked = staged.staging_dir.join(UNPACK_DIR_NAME);
+            assert_eq!(staged.primary_file.parent(), Some(unpacked.as_path()));
+            assert_eq!(
+                staged.primary_file.file_name().unwrap().to_str(),
+                Some(staged.model_name.as_str()),
+                "{folders:?}"
+            );
+            assert!(unpacked.join("textures/a_normal.png").is_file());
+        }
+    }
+
+    /// Without a name, the asset is named after the model in the package,
+    /// also where that name is shortened.
+    #[test]
+    fn a_shortened_model_keeps_its_asset_id() {
+        let stem = "Knight_1".repeat(15);
+        let root = tempfile::tempdir().unwrap();
+        let staging_root = root.path().join("staging");
+        let archive = root.path().join("pack.zip");
+        make_zip(&archive, &[(&format!("{stem}.fbx"), b"model")]);
+        for budget in [None, windows_budget(&staging_root)] {
+            let staged = stage(&archive, &staging_root, budget);
+            let arguments = SceneImportRequest {
+                local_path: &staged.primary_file,
+                model_name: &staged.model_name,
+                format: &staged.format,
+                name: None,
+                animation: None,
+                skeletal: None,
+                animation_names: None,
+                conflict_policy: None,
+                textures: &BTreeMap::new(),
+            }
+            .to_arguments();
+            assert_eq!(arguments["descriptor"]["asset_id"], stem);
+        }
     }
 }

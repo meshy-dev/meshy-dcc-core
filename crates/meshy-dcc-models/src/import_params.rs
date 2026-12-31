@@ -323,8 +323,10 @@ pub fn host_delivery_path(path: &Path) -> &Path {
 #[derive(Debug, Clone, Copy)]
 pub struct SceneImportRequest<'a> {
     pub local_path: &'a Path,
+    /// The model's file name, which `local_path` may have shortened.
+    pub model_name: &'a str,
     pub format: &'a str,
-    /// Display name; the file stem names the asset otherwise.
+    /// Display name; the stem of `model_name` names the asset otherwise.
     pub name: Option<&'a str>,
     /// Set only for a connector that accepts animation.
     pub animation: Option<bool>,
@@ -346,7 +348,7 @@ impl SceneImportRequest<'_> {
     pub fn to_arguments(&self) -> Value {
         let asset_id = self.name.map_or_else(
             || {
-                self.local_path
+                Path::new(self.model_name)
                     .file_stem()
                     .and_then(|stem| stem.to_str())
                     .filter(|stem| !stem.is_empty())
@@ -532,6 +534,7 @@ mod tests {
         let extra = |skeletal, names: Option<&AnimationNames>| {
             SceneImportRequest {
                 local_path: Path::new("model.fbx"),
+                model_name: "model.fbx",
                 format: "fbx",
                 name: None,
                 animation: None,
@@ -576,6 +579,7 @@ mod tests {
             .collect();
         SceneImportRequest {
             local_path: Path::new(request_path),
+            model_name: "model.obj",
             format: "obj",
             name: None,
             animation: None,
@@ -609,6 +613,7 @@ mod tests {
     fn windows_delivers_a_plain_main_model_path_without_textures() {
         let args = SceneImportRequest {
             local_path: Path::new(r"\\?\C:\Temp\qa-040\qa_textured_cube.glb"),
+            model_name: "qa_textured_cube.glb",
             format: "glb",
             name: None,
             animation: None,

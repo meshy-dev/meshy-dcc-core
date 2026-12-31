@@ -31,7 +31,6 @@ use meshy_dcc_cloud::import_params::{FileContents, PrivateValue};
 use meshy_dcc_cloud::redeem::{
     MAX_REDEEM_FORMATS, RedeemAnswer, RedeemFailure, RedeemedAsset, TicketRedeemer,
 };
-use meshy_dcc_cloud::textures::meshy_texture_channels;
 use meshy_dcc_cloud::token_store::SignIn;
 use meshy_dcc_models::DccName;
 
@@ -2009,7 +2008,7 @@ impl JobContext {
         deadline: Option<Instant>,
     ) {
         // Meshy packages name their images by material channel.
-        let textures = meshy_texture_channels(&staged.primary_file, &staged.texture_files);
+        let textures = staged.texture_channels();
         let (outcome, diagnostics) = execute_import(
             self.host.as_ref(),
             target,
@@ -2256,6 +2255,7 @@ mod tests {
         StagedAsset {
             staging_dir: dir.to_path_buf(),
             primary_file: dir.join("a.glb"),
+            model_name: "a.glb".into(),
             texture_dir: None,
             texture_files: Vec::new(),
             sha256: String::new(),

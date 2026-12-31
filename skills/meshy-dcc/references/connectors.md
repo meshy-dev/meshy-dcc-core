@@ -74,6 +74,9 @@ in the `installs` folder of the data directory (`MESHY_DCC_DATA_DIR`, otherwise
 named `<host>.json`, or for a project `<host>-<hash>.json` whose `project` field is that
 project.
 
+If you set `MESHY_DCC_DATA_DIR` on Windows, choose a short path: models are stored there
+for import, and some applications fail on long file paths.
+
 Blender, Maya, 3ds Max, Houdini, Substance 3D Painter and SketchUp also have a launch
 plan, which Meshy DCC Core uses to start the app: delete `blender.json`, `maya.json`,
 `3dsmax.json`, `houdini.json`, `substance3d_painter.json` or `sketchup.json` from

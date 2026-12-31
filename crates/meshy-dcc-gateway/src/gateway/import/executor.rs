@@ -161,6 +161,7 @@ pub(crate) fn import_request(
     let contract = &declaration.contract;
     SceneImportRequest {
         local_path: &staged.primary_file,
+        model_name: &staged.model_name,
         format: &staged.format,
         name: request.name.as_deref(),
         animation: contents.animation.filter(|_| contract.accepts_animation),

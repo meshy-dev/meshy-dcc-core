@@ -27,7 +27,6 @@ mod proxy;
 pub mod redeem;
 #[cfg(test)]
 mod test_logs;
-pub use meshy_dcc_models::textures;
 pub mod token_store;
 
 pub use link::{LINK_TTL, LinkOutcome, LinkParams, LinkSession};

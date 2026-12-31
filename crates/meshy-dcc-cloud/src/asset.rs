@@ -28,14 +28,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use meshy_dcc_models::asset_staging::{
-    self, AssetStagingError, MAX_ZIP_ENTRIES, StagingCleanup, ZIP_CONTAINER_FORMATS,
-    default_staging_root, hex_encode, locate_extracted_assets, sanitize_filename_component,
+    self, AssetStagingError, MAX_ZIP_ENTRIES, MODEL_PATH_BUDGET, StagingCleanup, UNPACK_DIR_NAME,
+    ZIP_CONTAINER_FORMATS, create_staging_dir, default_staging_root, fit_model_name,
+    fit_unpacked_model, hex_encode, locate_extracted_assets, sanitize_filename_component,
     write_receipt_atomic,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use url::Url;
-use uuid::Uuid;
 
 use crate::profile::{CDN_ALLOWED_HOSTS, ENV_ALLOWED_ASSET_HOSTS, extra_asset_hosts};
 use crate::proxy::ProxySettings;
@@ -346,6 +346,7 @@ pub struct AssetFetcher {
     staging_root: PathBuf,
     default_max_bytes: u64,
     max_extracted_bytes: u64,
+    model_path_budget: Option<usize>,
 }
 
 impl AssetFetcher {
@@ -423,6 +424,7 @@ impl AssetFetcher {
             staging_root,
             default_max_bytes,
             max_extracted_bytes,
+            model_path_budget: MODEL_PATH_BUDGET,
         }
     }
 
@@ -522,15 +524,7 @@ impl AssetFetcher {
             });
         }
 
-        let safe_req = sanitize_filename_component(request_id, "req");
-        let staging_dir = self
-            .staging_root
-            .join(format!("{safe_req}-{}", Uuid::new_v4().simple()));
-        fs::create_dir_all(&staging_dir)
-            .map_err(|err| AssetFetchError::Io(format!("create staging dir: {err}")))?;
-        let mut cleanup = StagingCleanup::new(staging_dir.clone());
-        fs::write(staging_dir.join(STAGING_MARKER), b"")
-            .map_err(|err| AssetFetchError::Io(format!("mark staging dir: {err}")))?;
+        let (staging_dir, mut cleanup) = create_staging_dir(&self.staging_root)?;
 
         let temp_path = staging_dir.join("download.part");
         let mut out_file = tokio::fs::File::create(&temp_path)
@@ -585,13 +579,13 @@ impl AssetFetcher {
             || (!ZIP_CONTAINER_FORMATS.contains(&normalized_format.as_str())
                 && magic_prefix.as_slice() == b"PK\x03\x04");
 
-        let (primary_file, texture_files, effective_format) = if is_zip {
-            let extracted_dir = staging_dir.join("extracted");
+        let (primary_file, model_name, texture_files, effective_format) = if is_zip {
+            let extracted_dir = staging_dir.join(UNPACK_DIR_NAME);
             let max_uncompressed = self
                 .max_extracted_bytes
                 .min(effective_cap.saturating_mul(2).max(effective_cap));
             let archive_path = temp_path.clone();
-            let extracted_dir_clone = extracted_dir.clone();
+            let model_path_budget = self.model_path_budget;
             let requested_fmt = normalized_format.clone();
             // The unpacking holds the cleanup while it runs. Dropping this
             // fetch (a cancelled import) does not stop it, so the staging
@@ -600,13 +594,16 @@ impl AssetFetcher {
             let (extract_res, returned_cleanup) = tokio::task::spawn_blocking(move || {
                 let found = extract_zip_safely(
                     &archive_path,
-                    &extracted_dir_clone,
+                    &extracted_dir,
                     max_uncompressed,
                     MAX_ZIP_ENTRIES,
+                    model_path_budget.filter(|_| requested_fmt == "fbx"),
                 )
                 .and_then(|()| {
-                    locate_extracted_assets(&extracted_dir_clone, &requested_fmt)
-                        .map_err(Into::into)
+                    let (model, textures, format) =
+                        locate_extracted_assets(&extracted_dir, &requested_fmt)?;
+                    let (model, name) = fit_unpacked_model(model, model_path_budget)?;
+                    Ok((model, name, textures, format))
                 });
                 (found, unpacking_cleanup)
             })
@@ -629,10 +626,15 @@ impl AssetFetcher {
             } else {
                 normalized_format.clone()
             };
-            let final_path = staging_dir.join(format!("{stem}.{ext}"));
+            let model_name = format!("{stem}.{ext}");
+            let final_path = staging_dir.join(fit_model_name(
+                &staging_dir,
+                &model_name,
+                self.model_path_budget,
+            ));
             fs::rename(&temp_path, &final_path)
                 .map_err(|err| AssetFetchError::Io(format!("finalize staged file: {err}")))?;
-            (final_path, Vec::new(), ext)
+            (final_path, model_name, Vec::new(), ext)
         };
         let texture_dir = texture_files
             .first()
@@ -659,6 +661,7 @@ impl AssetFetcher {
         Ok(StagedAsset {
             staging_dir,
             primary_file,
+            model_name,
             texture_dir,
             texture_files,
             sha256,
@@ -708,9 +711,16 @@ pub fn extract_zip_safely(
     dest_dir: &Path,
     max_extracted_bytes: u64,
     max_entries: usize,
+    fbx_budget: Option<usize>,
 ) -> Result<(), AssetFetchError> {
-    asset_staging::extract_zip_safely(archive_path, dest_dir, max_extracted_bytes, max_entries)
-        .map_err(Into::into)
+    asset_staging::extract_zip_safely(
+        archive_path,
+        dest_dir,
+        max_extracted_bytes,
+        max_entries,
+        fbx_budget,
+    )
+    .map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -726,7 +736,10 @@ mod tests {
     use serde_json::Value;
     use sha2::{Digest, Sha256};
 
-    use super::{AssetFetchError, AssetFetcher, extract_zip_safely, resolved_address_allowed};
+    use super::{
+        AssetFetchError, AssetFetcher, StagedAsset, UNPACK_DIR_NAME, extract_zip_safely,
+        resolved_address_allowed,
+    };
 
     #[test]
     fn tun_fake_addresses_pass_only_as_resolved_names() {
@@ -1050,8 +1063,8 @@ mod tests {
             writer.write_all(b"pwned").unwrap();
             writer.finish().unwrap();
         }
-        let err =
-            extract_zip_safely(&traversal_zip, &zip_dir.path().join("out1"), 4096, 64).unwrap_err();
+        let err = extract_zip_safely(&traversal_zip, &zip_dir.path().join("out1"), 4096, 64, None)
+            .unwrap_err();
         assert!(
             matches!(err, AssetFetchError::UnsafeArchive(_)),
             "got {err:?}"
@@ -1071,8 +1084,8 @@ mod tests {
                 .unwrap();
             writer.finish().unwrap();
         }
-        let err =
-            extract_zip_safely(&symlink_zip, &zip_dir.path().join("out2"), 4096, 64).unwrap_err();
+        let err = extract_zip_safely(&symlink_zip, &zip_dir.path().join("out2"), 4096, 64, None)
+            .unwrap_err();
         assert!(
             matches!(err, AssetFetchError::UnsafeArchive(_)),
             "got {err:?}"
@@ -1089,7 +1102,8 @@ mod tests {
             writer.write_all(&vec![0u8; 8192]).unwrap();
             writer.finish().unwrap();
         }
-        let err = extract_zip_safely(&bomb_zip, &zip_dir.path().join("out3"), 512, 64).unwrap_err();
+        let err =
+            extract_zip_safely(&bomb_zip, &zip_dir.path().join("out3"), 512, 64, None).unwrap_err();
         assert!(
             matches!(err, AssetFetchError::DecompressionBomb { .. }),
             "got {err:?}"
@@ -1150,7 +1164,7 @@ mod tests {
         let waiting = std::time::Instant::now();
         while !entries(staging.path())
             .iter()
-            .any(|dir| dir.join("extracted").exists())
+            .any(|dir| dir.join(UNPACK_DIR_NAME).exists())
         {
             assert!(
                 waiting.elapsed() < std::time::Duration::from_secs(10),
@@ -1172,5 +1186,122 @@ mod tests {
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert!(entries(staging.path()).is_empty());
+    }
+
+    /// Serve `body` at `/model` and stage it as an FBX called `name`, with
+    /// the path budget `budget` gives for the staging root's length.
+    async fn stage_fbx(
+        body: Vec<u8>,
+        name: &str,
+        budget: impl Fn(usize) -> usize,
+    ) -> (tempfile::TempDir, StagedAsset) {
+        let (port, _stop) = spawn_axum(Router::new().route(
+            "/model",
+            get(move || {
+                let body = body.clone();
+                async move { body }
+            }),
+        ))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let mut fetcher = AssetFetcher::for_loopback_test(
+            vec!["127.0.0.1".to_string()],
+            Some(vec![port]),
+            root.path().to_path_buf(),
+            1024 * 1024,
+            2 * 1024 * 1024,
+        );
+        fetcher.model_path_budget = Some(budget(units(&root.path().to_string_lossy())));
+        let staged = fetcher
+            .fetch_and_stage(
+                &format!("http://127.0.0.1:{port}/model"),
+                "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9",
+                "fbx",
+                Some(name),
+                None,
+            )
+            .await
+            .unwrap();
+        (root, staged)
+    }
+
+    fn units(text: &str) -> usize {
+        text.encode_utf16().count()
+    }
+
+    /// Under the default staging root of a Windows user with a 20-character
+    /// name, a downloaded model's path with `.fbm\` and a 64-character texture
+    /// name stays within 240. A name is shortened only when it has to be.
+    #[tokio::test]
+    async fn a_downloaded_model_has_a_short_path() {
+        let windows_root =
+            r"C:\Users\ABCDEFGHIJKLMNOPQRST\AppData\Local\meshy-dcc\webapp-staging".len();
+        for (name, kept_in_zip, kept_alone) in [
+            ("Knight_1".repeat(7), true, true),
+            ("Knight_1".repeat(11), false, true),
+            ("Knight_1".repeat(15), false, true),
+            ("机甲战士".repeat(14), true, true),
+            ("机甲战士Knight_1".repeat(10), false, true),
+            // Two UTF-16 units a character.
+            ("𠮷".repeat(56), false, false),
+        ] {
+            let mut pack = Vec::new();
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut pack));
+            let options = zip::write::SimpleFileOptions::default();
+            for (file, content) in [
+                (format!("{name}/{name}.fbx"), &b"fbx-model"[..]),
+                (format!("{name}/textures/base_color.png"), b"base"),
+            ] {
+                writer.start_file(file, options).unwrap();
+                writer.write_all(content).unwrap();
+            }
+            writer.finish().unwrap();
+
+            for (body, zipped) in [(b"fbx-model".to_vec(), false), (pack, true)] {
+                let (root, staged) =
+                    stage_fbx(body, &name, |root| 240 - 69 - windows_root + root).await;
+                let below = staged.primary_file.strip_prefix(root.path()).unwrap();
+                let length = windows_root + 1 + units(&below.to_string_lossy()) + 69;
+                assert!(length <= 240, "{length}: {}", below.display());
+                assert_eq!(std::fs::read(&staged.primary_file).unwrap(), b"fbx-model");
+                // A file of its own is named after the request, up to 64 characters.
+                let full: String = name.chars().take(if zipped { 200 } else { 64 }).collect();
+                assert_eq!(staged.model_name, format!("{full}.fbx"));
+                let kept = if zipped { kept_in_zip } else { kept_alone };
+                assert_eq!(
+                    staged.primary_file.file_name().unwrap().to_str() == Some(&staged.model_name),
+                    kept
+                );
+                let beside = staged.primary_file.with_file_name("textures");
+                assert_eq!(beside.join("base_color.png").is_file(), zipped);
+                let receipt: Value =
+                    serde_json::from_slice(&std::fs::read(&staged.receipt_path).unwrap()).unwrap();
+                assert_eq!(
+                    receipt["request_id"],
+                    "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9"
+                );
+            }
+        }
+    }
+
+    /// In a data directory too deep for any name, the model is staged whole
+    /// and a warning, without its path or name, says what to change.
+    #[tokio::test]
+    async fn a_model_that_cannot_fit_is_staged_with_a_warning() {
+        let (logs, guard) = crate::test_logs::Logs::capture();
+        let (root, staged) =
+            stage_fbx(b"fbx-model".to_vec(), &"Knight".repeat(9), |root| root).await;
+        drop(guard);
+        assert_eq!(std::fs::read(&staged.primary_file).unwrap(), b"fbx-model");
+        let logs = logs.text();
+        let warning = logs.lines().find(|line| line.contains("WARN")).unwrap();
+        assert!(warning.contains("MESHY_DCC_DATA_DIR"), "{warning}");
+        let length = units(&staged.primary_file.to_string_lossy());
+        assert!(warning.contains(&format!("length={length} ")), "{warning}");
+        assert!(!warning.contains("Knight"), "{warning}");
+        assert!(
+            !warning.contains(root.path().to_str().unwrap()),
+            "{warning}"
+        );
     }
 }
