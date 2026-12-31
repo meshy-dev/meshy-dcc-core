@@ -796,7 +796,7 @@ async fn import_local_path(
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
 
-    let (staged_dir, local_path, format, textures) = if is_zip {
+    let (staged_dir, local_path, model_name, format, textures) = if is_zip {
         let requested_format = format
             .map(|f| f.trim().to_ascii_lowercase())
             .filter(|f| !f.is_empty())
@@ -840,6 +840,7 @@ async fn import_local_path(
         (
             Some(staged.staging_dir),
             staged.primary_file,
+            staged.model_name,
             staged.format,
             textures,
         )
@@ -861,7 +862,12 @@ async fn import_local_path(
         } else {
             Default::default()
         };
-        (None, canonical, format, textures)
+        let model_name = canonical
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_string();
+        (None, canonical, model_name, format, textures)
     };
     if !declared.formats.contains(&format) {
         if let Some(dir) = staged_dir {
@@ -907,6 +913,7 @@ async fn import_local_path(
     }
     let arguments = SceneImportRequest {
         local_path: &local_path,
+        model_name: &model_name,
         format: &format,
         name,
         animation: None,

@@ -271,10 +271,13 @@ pub fn write_receipt_atomic(
     Ok(())
 }
 
-/// The folder that holds everything in `archive`, or an empty path. An entry
-/// that cannot be read is left for the extraction to refuse.
-fn wrapping_folder(archive: &mut zip::ZipArchive<File>) -> PathBuf {
-    let mut common: Option<PathBuf> = None;
+/// The folders around every file in `archive` that can be left out, or an
+/// empty path. A folder that a file refers to, as in `../Pack/hero.mtl`,
+/// cannot, nor can those below it. Folders the archive lists do not count,
+/// only the files do. An entry that cannot be read is left for the
+/// extraction to refuse.
+fn wrapping_folder(archive: &mut zip::ZipArchive<File>, max_extracted_bytes: u64) -> PathBuf {
+    let mut files = Vec::new();
     for i in 0..archive.len() {
         let Ok(entry) = archive.by_index_raw(i) else {
             return PathBuf::new();
@@ -282,27 +285,122 @@ fn wrapping_folder(archive: &mut zip::ZipArchive<File>) -> PathBuf {
         let Some(path) = entry.enclosed_name() else {
             return PathBuf::new();
         };
-        let folder = if entry.is_dir() {
-            path.as_path()
-        } else {
-            path.parent().unwrap_or_else(|| Path::new(""))
-        };
-        common = Some(match common {
-            None => folder.to_path_buf(),
-            Some(common) => common
+        if !entry.is_dir() {
+            files.push((i, path));
+        }
+    }
+    let wrapper = files
+        .iter()
+        .map(|(_, path)| path.parent().unwrap_or_else(|| Path::new("")).to_path_buf())
+        .reduce(|common, folder| {
+            common
                 .components()
                 .zip(folder.components())
                 .take_while(|(ours, theirs)| ours == theirs)
                 .map(|(ours, _)| ours)
-                .collect(),
-        });
+                .collect()
+        })
+        .unwrap_or_default();
+    if wrapper.as_os_str().is_empty() {
+        return wrapper;
     }
-    common.unwrap_or_default()
+
+    let normalized = |path: &Path| {
+        let names: Vec<_> = path
+            .components()
+            .map(|name| name.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        names.join("/").into_bytes()
+    };
+    let mut folders = normalized(&wrapper);
+    folders.push(b'/');
+    let mut names: Vec<Vec<u8>> = files
+        .iter()
+        .filter_map(|(_, path)| Some(normalized(path.strip_prefix(&wrapper).ok()?)))
+        .collect();
+    names.sort();
+    let mut left_out = wrapper.components().count();
+    let mut unread = max_extracted_bytes;
+    for (i, path) in &files {
+        let is_image = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                TEXTURE_EXTENSIONS
+                    .iter()
+                    .any(|image| image.eq_ignore_ascii_case(ext))
+            });
+        if is_image {
+            continue;
+        }
+        let Ok(entry) = archive.by_index(*i) else {
+            return PathBuf::new();
+        };
+        let mut content = entry.take(unread);
+        let Ok(referenced) = outermost_reference(&mut content, &folders, &names) else {
+            return PathBuf::new();
+        };
+        unread = content.limit();
+        left_out = left_out.min(referenced.unwrap_or(left_out));
+    }
+    wrapper.components().take(left_out).collect()
+}
+
+/// The first of `folders` (`outer/pack/`) that `content` refers to a file
+/// through: `../`, that folder, those below it and one of the sorted
+/// `names`. Either slash separates, once or repeated, and case is ignored.
+fn outermost_reference(
+    content: &mut impl Read,
+    folders: &[u8],
+    names: &[Vec<u8>],
+) -> io::Result<Option<usize>> {
+    const UP: &[u8] = b"../";
+    let starts: Vec<usize> = std::iter::once(0)
+        .chain((1..folders.len()).filter(|at| folders[at - 1] == b'/'))
+        .collect();
+    let longest = UP.len() + folders.len() + names.iter().map(Vec::len).max().unwrap_or(0);
+    let mut found: Option<usize> = None;
+    let mut text = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let read = content.read(&mut chunk)?;
+        for byte in &chunk[..read] {
+            let byte = if *byte == b'\\' { b'/' } else { *byte };
+            if byte != b'/' || text.last() != Some(&b'/') {
+                text.push(byte.to_ascii_lowercase());
+            }
+        }
+        // What a reference starting later needs is not all read yet.
+        let end = if read == 0 {
+            text.len()
+        } else {
+            text.len().saturating_sub(longest)
+        };
+        for at in 0..end {
+            let Some(target) = text[at..].strip_prefix(UP) else {
+                continue;
+            };
+            for (depth, start) in starts.iter().enumerate() {
+                let Some(target) = target.strip_prefix(&folders[*start..]) else {
+                    continue;
+                };
+                let after = names.partition_point(|name| name.as_slice() <= target);
+                if after > 0 && target.starts_with(&names[after - 1]) {
+                    found = Some(found.map_or(depth, |found| found.min(depth)));
+                }
+            }
+        }
+        if read == 0 {
+            return Ok(found);
+        }
+        text.drain(..end);
+    }
 }
 
 /// Safely extract a zip archive into `dest_dir`, defending against zip-slip,
 /// symlinks, file count explosions, and decompression size bombs. Folders
-/// that wrap the whole archive are left out, which keeps paths short.
+/// around all of its files are left out, which keeps paths short, unless a
+/// file refers to another through them.
 pub fn extract_zip_safely(
     archive_path: &Path,
     dest_dir: &Path,
@@ -326,7 +424,7 @@ pub fn extract_zip_safely(
         )));
     }
 
-    let wrapper = wrapping_folder(&mut archive);
+    let wrapper = wrapping_folder(&mut archive, max_extracted_bytes);
     let mut total_written: u64 = 0;
 
     for i in 0..archive.len() {
@@ -379,7 +477,10 @@ pub fn extract_zip_safely(
             )));
         }
 
-        let rel_path = rel_path.strip_prefix(&wrapper).unwrap_or(&rel_path);
+        let Ok(rel_path) = rel_path.strip_prefix(&wrapper) else {
+            // A listed folder outside those around the files: nothing is in it.
+            continue;
+        };
         let out_path = canonical_root.join(rel_path);
 
         if entry.is_dir() {
@@ -659,6 +760,7 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+    use crate::import_params::SceneImportRequest;
 
     fn make_zip(path: &Path, entries: &[(&str, &[u8])]) {
         let file = File::create(path).unwrap();
@@ -904,5 +1006,116 @@ mod tests {
         });
         assert_eq!(dirs.len(), 16);
         assert!(dirs.iter().all(|dir| dir.join(STAGING_MARKER).is_file()));
+    }
+
+    /// Archives list their folders or leave them to the file paths. Either
+    /// way every folder around the files is left out.
+    #[test]
+    fn listed_folders_do_not_keep_the_folders_around_the_files() {
+        let root = tempfile::tempdir().unwrap();
+        let staging_root = root.path().join("staging");
+        let inner = format!("Pack/{}", "Knight_1".repeat(12));
+        let model = format!("{inner}/{}.fbx", "Knight_1".repeat(7));
+        let texture = format!("{inner}/textures/a_normal.png");
+        for folders in [
+            &[][..],
+            &["Pack/"],
+            &["Pack/", &format!("{inner}/")],
+            &["Pack/", &format!("{inner}/"), &format!("{inner}/textures/")],
+            // Nothing is in this one.
+            &["Pack/", "Pack/empty/"],
+        ] {
+            let archive = root.path().join("pack.zip");
+            let mut writer = zip::ZipWriter::new(File::create(&archive).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            for folder in folders {
+                writer.add_directory(*folder, options).unwrap();
+            }
+            for name in [&model, &texture] {
+                writer.start_file(name.as_str(), options).unwrap();
+                writer.write_all(b"x").unwrap();
+            }
+            writer.finish().unwrap();
+
+            let staged = stage(&archive, &staging_root, windows_budget(&staging_root));
+            let unpacked = staged.staging_dir.join(UNPACK_DIR_NAME);
+            assert_eq!(staged.primary_file.parent(), Some(unpacked.as_path()));
+            assert_eq!(
+                staged.primary_file.file_name().unwrap().to_str(),
+                Some(staged.model_name.as_str()),
+                "{folders:?}"
+            );
+            assert!(unpacked.join("textures/a_normal.png").is_file());
+        }
+    }
+
+    /// A file may name another through the folder around both. That folder
+    /// stays, and those around it are still left out.
+    #[test]
+    fn a_folder_that_a_file_refers_to_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let pack = |folder: &str, model: &[u8]| {
+            let archive = root.path().join("pack.zip");
+            make_zip(
+                &archive,
+                &[
+                    (&format!("{folder}/hero.fbx"), model),
+                    (&format!("{folder}/hero.mtl"), b"newmtl hero"),
+                ],
+            );
+            let staged = stage(&archive, &root.path().join("staging"), None);
+            let unpacked = staged.staging_dir.join(UNPACK_DIR_NAME);
+            let below = staged.primary_file.strip_prefix(unpacked).unwrap();
+            (staged.primary_file.clone(), below.to_path_buf())
+        };
+        for (folder, reference, kept) in [
+            ("Pack", "../Pack/hero.mtl", "Pack"),
+            ("Pack", r"..\Pack\hero.mtl", "Pack"),
+            ("Pack", r"..\\pack\\hero.mtl", "Pack"),
+            ("外层 1", "../外层 1/hero.mtl", "外层 1"),
+            ("Outer/Pack", "../Pack/hero.mtl", "Pack"),
+            ("Outer/Pack", "../../Outer/Pack/hero.mtl", "Outer/Pack"),
+            // Neither leads to a file of the archive.
+            ("Pack", "../Pack/other.mtl", ""),
+            ("Pack", "../../work/hero.mtl", ""),
+            ("Pack", "hero.mtl", ""),
+        ] {
+            let (_, below) = pack(folder, format!("mtllib {reference}\nv 0 0 0").as_bytes());
+            assert_eq!(below, Path::new(kept).join("hero.fbx"), "{reference}");
+        }
+        // Wherever in the file the reference is.
+        for at in (64 * 1024 - 24)..(64 * 1024 + 4) {
+            let mut model = vec![b'#'; at];
+            model.extend_from_slice(b"../Pack/hero.mtl");
+            let (model, _) = pack("Pack", &model);
+            assert!(model.with_file_name("../Pack/hero.mtl").is_file(), "{at}");
+        }
+    }
+
+    /// Without a name, the asset is named after the model in the package,
+    /// also where that name is shortened.
+    #[test]
+    fn a_shortened_model_keeps_its_asset_id() {
+        let stem = "Knight_1".repeat(15);
+        let root = tempfile::tempdir().unwrap();
+        let staging_root = root.path().join("staging");
+        let archive = root.path().join("pack.zip");
+        make_zip(&archive, &[(&format!("{stem}.fbx"), b"model")]);
+        for budget in [None, windows_budget(&staging_root)] {
+            let staged = stage(&archive, &staging_root, budget);
+            let arguments = SceneImportRequest {
+                local_path: &staged.primary_file,
+                model_name: &staged.model_name,
+                format: &staged.format,
+                name: None,
+                animation: None,
+                skeletal: None,
+                animation_names: None,
+                conflict_policy: None,
+                textures: &BTreeMap::new(),
+            }
+            .to_arguments();
+            assert_eq!(arguments["descriptor"]["asset_id"], stem);
+        }
     }
 }
