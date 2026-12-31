@@ -317,7 +317,7 @@ entries:
     dcc: ["maya"]
     url: "https://www.meshy.ai"
     tags: ["adapter", "meshy", "maya"]
-    version: "0.1.8"
+    version: "0.1.9"
     min_core_version: "0.4.3"
     maintainer: "Meshy"
     policy:
@@ -330,15 +330,15 @@ entries:
       type: host-package
       platforms:
         macos-arm64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/maya/v0-1-8/meshy-dcc-maya-macos-arm64.zip"
-          sha256: "92dee1b69609de9674030bed4711113fb9b421b807483e0fbad786615612487a"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/maya/v0-1-8/meshy-dcc-maya-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/maya-v0.1.8/meshy-dcc-maya-macos-arm64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/maya/v0-1-9/meshy-dcc-maya-macos-arm64.zip"
+          sha256: "2be05caa7409a9a528a429f2cc64be823321c6a0eb040e5838b2f0870f9c0ed2"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/maya/v0-1-9/meshy-dcc-maya-macos-arm64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/maya-v0.1.9/meshy-dcc-maya-macos-arm64.zip"]
           dcc_paths:
             - "/Applications/Autodesk/maya*/Maya.app/Contents/MacOS/Maya"
         windows-x86_64:
-          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/maya/v0-1-8/meshy-dcc-maya-windows-x64.zip"
-          sha256: "f3f80b698359bab56d979717c938f9e3db524db9091b08d64e1c03f85d173dcf"
-          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/maya/v0-1-8/meshy-dcc-maya-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/maya-v0.1.8/meshy-dcc-maya-windows-x64.zip"]
+          url: "https://cdn.meshy.ai/meshy-dcc-core/adapters/maya/v0-1-9/meshy-dcc-maya-windows-x64.zip"
+          sha256: "097a6a1fb28cb51efc5f92d118a803a8bdbd085d2a4cda2dd1781d177163108e"
+          mirrors: ["https://cdn.meshy.cn/meshy-dcc-core/adapters/maya/v0-1-9/meshy-dcc-maya-windows-x64.zip", "https://github.com/meshy-dev/meshy-dcc-adapters/releases/download/maya-v0.1.9/meshy-dcc-maya-windows-x64.zip"]
           dcc_paths:
             - "%ProgramFiles%/Autodesk/Maya*/bin/maya.exe"
             - "C:/Program Files/Autodesk/Maya*/bin/maya.exe"
