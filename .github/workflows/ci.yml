@@ -109,7 +109,7 @@ jobs:
       - name: cargo test -p meshy-dcc-db --all-features
         run: cargo test --no-fail-fast -p meshy-dcc-db --all-features
       - name: Test Windows path delivery to hosts
-        run: cargo test --no-fail-fast -p meshy-dcc-models --lib import_params
+        run: cargo test --no-fail-fast -p meshy-dcc-models --features asset-staging --lib -- import_params asset_staging
 
   rust-linux:
     runs-on: ubuntu-latest

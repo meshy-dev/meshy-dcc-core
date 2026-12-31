@@ -3,6 +3,17 @@
 Meshy DCC Core release notes. Crates, the Python wheel and the product share
 one version line.
 
+## Unreleased
+
+### Fixed
+
+- On Windows, importing a textured FBX whose file path is long could crash
+  Maya. Models sent from the website and archives imported with
+  `meshy-dcc import --path` are now stored under much shorter paths. The
+  model keeps its file name unless the path would still be too long; then
+  only the end of the name is shortened. If `MESHY_DCC_DATA_DIR` is set on
+  Windows, choose a short directory.
+
 ## 0.4.3 (2026-12-30)
 
 **On macOS, before updating from 0.4.2 or earlier, save your work and

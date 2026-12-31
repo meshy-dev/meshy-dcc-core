@@ -25,7 +25,7 @@ use meshy_dcc_models::import_params::{
     DECLARATION_GRACE, FileContents, SceneImport, SceneImportRefusal, SceneImportRequest,
     parse_scene_import, scene_import_value,
 };
-use meshy_dcc_models::textures::{loose_local_texture_channels, meshy_texture_channels};
+use meshy_dcc_models::textures::loose_local_texture_channels;
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
@@ -836,7 +836,7 @@ async fn import_local_path(
                 format!("could not stage local archive: {err}"),
             )
         })?;
-        let textures = meshy_texture_channels(&staged.primary_file, &staged.texture_files);
+        let textures = staged.texture_channels();
         (
             Some(staged.staging_dir),
             staged.primary_file,

@@ -900,7 +900,7 @@
               "asset_id": "Bundle",
               "variants": [
                 {
-                  "local_path": "<staging>/extracted/model.fbx",
+                  "local_path": "<staging>/x/model.fbx",
                   "format": "fbx",
                   "preferred": true
                 }
@@ -908,7 +908,7 @@
               "extra": {
                 "display_name": "Bundle",
                 "textures": {
-                  "base_color": "<staging>/extracted/textures/base_color.png"
+                  "base_color": "<staging>/x/textures/base_color.png"
                 }
               }
             },
