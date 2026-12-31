@@ -1202,7 +1202,7 @@ mod tests {
             1024 * 1024,
             2 * 1024 * 1024,
         );
-        fetcher.model_path_budget = Some(budget(root.path().to_string_lossy().len()));
+        fetcher.model_path_budget = Some(budget(units(&root.path().to_string_lossy())));
         let staged = fetcher
             .fetch_and_stage(
                 &format!("http://127.0.0.1:{port}/model"),
@@ -1216,6 +1216,10 @@ mod tests {
         (root, staged)
     }
 
+    fn units(text: &str) -> usize {
+        text.encode_utf16().count()
+    }
+
     /// Under the default staging root of a Windows user with a 20-character
     /// name, a downloaded model's path with `.fbm\` and a 64-character texture
     /// name stays within 240. A name is shortened only when it has to be.
@@ -1223,13 +1227,14 @@ mod tests {
     async fn a_downloaded_model_has_a_short_path() {
         let windows_root =
             r"C:\Users\ABCDEFGHIJKLMNOPQRST\AppData\Local\meshy-dcc\webapp-staging".len();
-        for (name, kept) in [
-            ("Knight_1".repeat(7), true),
-            ("Knight_1".repeat(11), false),
-            ("Knight_1".repeat(15), false),
-            ("机甲战士".repeat(14), false),
-            // Four bytes a character.
-            ("𠮷".repeat(56), false),
+        for (name, kept_in_zip, kept_alone) in [
+            ("Knight_1".repeat(7), true, true),
+            ("Knight_1".repeat(11), false, true),
+            ("Knight_1".repeat(15), false, true),
+            ("机甲战士".repeat(14), true, true),
+            ("机甲战士Knight_1".repeat(10), false, true),
+            // Two UTF-16 units a character.
+            ("𠮷".repeat(56), false, false),
         ] {
             let mut pack = Vec::new();
             let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut pack));
@@ -1247,13 +1252,13 @@ mod tests {
                 let (root, staged) =
                     stage_fbx(body, &name, |root| 240 - 69 - windows_root + root).await;
                 let below = staged.primary_file.strip_prefix(root.path()).unwrap();
-                let length = windows_root + 1 + below.to_string_lossy().len() + 69;
+                let length = windows_root + 1 + units(&below.to_string_lossy()) + 69;
                 assert!(length <= 240, "{length}: {}", below.display());
                 assert_eq!(std::fs::read(&staged.primary_file).unwrap(), b"fbx-model");
                 // A file of its own is named after the request, up to 64 characters.
                 let full: String = name.chars().take(if zipped { 200 } else { 64 }).collect();
                 assert_eq!(staged.model_name, format!("{full}.fbx"));
-                let kept = kept || (!zipped && name.is_ascii());
+                let kept = if zipped { kept_in_zip } else { kept_alone };
                 assert_eq!(
                     staged.primary_file.file_name().unwrap().to_str() == Some(&staged.model_name),
                     kept
@@ -1282,7 +1287,7 @@ mod tests {
         let logs = logs.text();
         let warning = logs.lines().find(|line| line.contains("WARN")).unwrap();
         assert!(warning.contains("MESHY_DCC_DATA_DIR"), "{warning}");
-        let length = staged.primary_file.to_string_lossy().len();
+        let length = units(&staged.primary_file.to_string_lossy());
         assert!(warning.contains(&format!("length={length} ")), "{warning}");
         assert!(!warning.contains("Knight"), "{warning}");
         assert!(

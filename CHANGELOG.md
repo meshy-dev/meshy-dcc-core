@@ -7,7 +7,7 @@ one version line.
 
 ### Fixed
 
-- On Windows, importing a textured FBX whose file path is long could crash
+- On Windows, importing an FBX whose file path is long could crash
   Maya. Models sent from the website and archives imported with
   `meshy-dcc import --path` are now stored under much shorter paths. The
   model keeps its file name unless the path would still be too long; then

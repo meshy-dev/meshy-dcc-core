@@ -39,18 +39,17 @@ pub const TEXTURE_EXTENSIONS: &[&str] = &[
 /// Directory a zip archive is unpacked into, inside its staging directory.
 pub const UNPACK_DIR_NAME: &str = "x";
 
-/// The longest path of a staged model, or `None` for no limit. Some
-/// importers on Windows crash on a model with a long path. A
+/// The longest path of a staged model, in UTF-16 units, or `None` for no
+/// limit. Some importers on Windows crash on a model with a long path. A
 /// `<model path>.fbm\` folder with a 64-character texture name in it stays
-/// within 240. Counted in UTF-8 bytes, which are never fewer than the UTF-16
-/// units Windows counts, because importers may count either.
+/// within 240.
 pub const MODEL_PATH_BUDGET: Option<usize> = if cfg!(windows) {
     Some(240 - ".fbm\\".len() - 64)
 } else {
     None
 };
 
-/// A model's name is never shortened below this many bytes.
+/// A model's name is never shortened below this many UTF-16 units.
 const SHORTEST_STEM: usize = 16;
 
 /// Directory name kept from earlier releases, so assets they staged stay in
@@ -190,17 +189,18 @@ pub fn create_staging_dir(
 /// stays over the budget and a warning is logged.
 #[must_use]
 pub fn fit_model_name(dir: &Path, file_name: &str, budget: Option<usize>) -> String {
-    let dir_length = dir.to_string_lossy().len() + 1;
-    let Some(budget) = budget.filter(|budget| dir_length + file_name.len() > *budget) else {
+    let units = |text: &str| text.encode_utf16().count();
+    let dir_units = units(&dir.to_string_lossy()) + 1;
+    let Some(budget) = budget.filter(|budget| dir_units + units(file_name) > *budget) else {
         return file_name.to_string();
     };
     let Some((stem, extension)) = file_name.rsplit_once('.') else {
         return file_name.to_string();
     };
     let room = budget
-        .saturating_sub(dir_length + extension.len() + 1)
+        .saturating_sub(dir_units + units(extension) + 1)
         .max(SHORTEST_STEM);
-    let fitted = if stem.len() <= room {
+    let fitted = if units(stem) <= room {
         file_name.to_string()
     } else {
         let taken: Vec<String> = fs::read_dir(dir)
@@ -212,7 +212,14 @@ pub fn fit_model_name(dir: &Path, file_name: &str, budget: Option<usize>) -> Str
         let mut hash = hex_encode(&Sha256::digest(file_name));
         loop {
             let tag = &hash[..6];
-            let kept = &stem[..stem.floor_char_boundary(room - tag.len() - 1)];
+            let mut used = tag.len() + 1;
+            let kept: String = stem
+                .chars()
+                .take_while(|ch| {
+                    used += ch.len_utf16();
+                    used <= room
+                })
+                .collect();
             let short = format!("{kept}_{tag}");
             if !taken.contains(&short.to_lowercase()) {
                 break format!("{short}.{extension}");
@@ -220,7 +227,7 @@ pub fn fit_model_name(dir: &Path, file_name: &str, budget: Option<usize>) -> Str
             hash = hex_encode(&Sha256::digest(&hash));
         }
     };
-    let length = dir_length + fitted.len();
+    let length = dir_units + units(&fitted);
     if length > budget {
         tracing::warn!(
             length,
@@ -730,10 +737,14 @@ mod tests {
     /// `.fbm\` and a 64-character texture name.
     const BESIDE_MODEL: usize = 5 + 64;
 
+    fn units(text: &str) -> usize {
+        text.encode_utf16().count()
+    }
+
     /// The budget that leaves the paths below `staging_root` what
     /// [`MODEL_PATH_BUDGET`] on Windows leaves them below [`WINDOWS_ROOT`].
     fn windows_budget(staging_root: &Path) -> Option<usize> {
-        let root = staging_root.to_string_lossy().len();
+        let root = units(&staging_root.to_string_lossy());
         Some(240 - BESIDE_MODEL - WINDOWS_ROOT.len() + root)
     }
 
@@ -761,8 +772,9 @@ mod tests {
             ("Knight_".repeat(12), true),
             ("Knight_1".repeat(11), false),
             ("Knight_1".repeat(15), false),
-            ("机甲战士".repeat(14), false),
-            // Four bytes a character.
+            ("机甲战士".repeat(14), true),
+            ("机甲战士Knight_1".repeat(10), false),
+            // Two UTF-16 units a character.
             ("𠮷".repeat(56), false),
         ] {
             let root = tempfile::tempdir().unwrap();
@@ -782,11 +794,8 @@ mod tests {
             let staged = pack(&stem);
             let below = staged.primary_file.strip_prefix(&staging_root).unwrap();
             let below = below.to_string_lossy();
-            let longer = below.len().max(below.encode_utf16().count());
-            assert!(
-                WINDOWS_ROOT.len() + 1 + longer + BESIDE_MODEL <= 240,
-                "{below}"
-            );
+            let length = WINDOWS_ROOT.len() + 1 + units(&below) + BESIDE_MODEL;
+            assert!(length <= 240, "{length}: {below}");
 
             let name = staged.primary_file.file_name().unwrap().to_str().unwrap();
             assert_eq!(staged.model_name, format!("{stem}.fbx"));
@@ -817,7 +826,7 @@ mod tests {
     fn a_shortened_name_is_not_one_already_in_the_folder() {
         let dir = tempfile::tempdir().unwrap();
         let name = format!("{}.fbx", "a".repeat(100));
-        let budget = Some(dir.path().to_string_lossy().len() + 40);
+        let budget = Some(units(&dir.path().to_string_lossy()) + 40);
         let first = fit_model_name(dir.path(), &name, budget);
         assert_eq!(first.len(), 39);
         fs::create_dir(dir.path().join(first.replace(".fbx", ".FBM"))).unwrap();
