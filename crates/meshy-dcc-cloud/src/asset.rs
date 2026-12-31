@@ -597,6 +597,7 @@ impl AssetFetcher {
                     &extracted_dir,
                     max_uncompressed,
                     MAX_ZIP_ENTRIES,
+                    model_path_budget.filter(|_| requested_fmt == "fbx"),
                 )
                 .and_then(|()| {
                     let (model, textures, format) =
@@ -710,9 +711,16 @@ pub fn extract_zip_safely(
     dest_dir: &Path,
     max_extracted_bytes: u64,
     max_entries: usize,
+    fbx_budget: Option<usize>,
 ) -> Result<(), AssetFetchError> {
-    asset_staging::extract_zip_safely(archive_path, dest_dir, max_extracted_bytes, max_entries)
-        .map_err(Into::into)
+    asset_staging::extract_zip_safely(
+        archive_path,
+        dest_dir,
+        max_extracted_bytes,
+        max_entries,
+        fbx_budget,
+    )
+    .map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -1055,8 +1063,8 @@ mod tests {
             writer.write_all(b"pwned").unwrap();
             writer.finish().unwrap();
         }
-        let err =
-            extract_zip_safely(&traversal_zip, &zip_dir.path().join("out1"), 4096, 64).unwrap_err();
+        let err = extract_zip_safely(&traversal_zip, &zip_dir.path().join("out1"), 4096, 64, None)
+            .unwrap_err();
         assert!(
             matches!(err, AssetFetchError::UnsafeArchive(_)),
             "got {err:?}"
@@ -1076,8 +1084,8 @@ mod tests {
                 .unwrap();
             writer.finish().unwrap();
         }
-        let err =
-            extract_zip_safely(&symlink_zip, &zip_dir.path().join("out2"), 4096, 64).unwrap_err();
+        let err = extract_zip_safely(&symlink_zip, &zip_dir.path().join("out2"), 4096, 64, None)
+            .unwrap_err();
         assert!(
             matches!(err, AssetFetchError::UnsafeArchive(_)),
             "got {err:?}"
@@ -1094,7 +1102,8 @@ mod tests {
             writer.write_all(&vec![0u8; 8192]).unwrap();
             writer.finish().unwrap();
         }
-        let err = extract_zip_safely(&bomb_zip, &zip_dir.path().join("out3"), 512, 64).unwrap_err();
+        let err =
+            extract_zip_safely(&bomb_zip, &zip_dir.path().join("out3"), 512, 64, None).unwrap_err();
         assert!(
             matches!(err, AssetFetchError::DecompressionBomb { .. }),
             "got {err:?}"

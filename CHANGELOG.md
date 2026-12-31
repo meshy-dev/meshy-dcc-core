@@ -7,12 +7,12 @@ one version line.
 
 ### Fixed
 
-- On Windows, importing an FBX whose file path is long could crash
-  Maya. Models sent from the website and archives imported with
-  `meshy-dcc import --path` are now stored under much shorter paths. The
-  model keeps its file name unless the path would still be too long; then
-  only the end of the name is shortened. If `MESHY_DCC_DATA_DIR` is set on
-  Windows, choose a short directory.
+- On Windows, importing an FBX whose file path is long could crash Maya.
+  Models sent from the website and archives imported with
+  `meshy-dcc import --path` are now stored under much shorter paths. When
+  the path of an FBX would still be too long, folders around the whole
+  archive are left out, then the end of the file name is shortened. If
+  `MESHY_DCC_DATA_DIR` is set on Windows, choose a short directory.
 
 ## 0.4.3 (2026-12-30)
 
